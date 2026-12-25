@@ -8,30 +8,41 @@ const equal = std.testing.expectEqual;
 const ane = @import("../codegen/ane/mod.zig");
 const ir_ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
+const Io = std.Io;
+const mem = std.mem;
+const testing = std.testing;
 
 test "neural backend Rust CLI elementwise package" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(io, .{ .sub_path = "kernel.rs", .data = "pub fn kernel(x: f32, y: f32) -> f32 { x * y + x }" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "kernel.rs",
+        .data = "pub fn kernel(x: f32, y: f32) -> f32 { x * y + x }",
+    });
     const path = try tmp.dir.realPathFileAlloc(io, "kernel.rs", a);
     const dest = try std.fmt.allocPrint(a, "{s}.mlpackage", .{path});
-    var w: std.Io.Writer.Allocating = .init(a);
+    var w: Io.Writer.Allocating = .init(a);
     const cmd = @import("../cli/gpu_cmd.zig");
     try equal(@as(u8, 0), try cmd.command(a, io, &.{ "emit", "--target=ane", path, dest }, &w.writer));
-    for ([_][]const u8{ "program(1.3)", "func main<ios16>", "mul(", "add(" }) |s| try expect(std.mem.indexOf(u8, w.written(), s) != null);
+    for ([_][]const u8{ "program(1.3)", "func main<ios16>", "mul(", "add(" }) |s| {
+        try expect(mem.indexOf(u8, w.written(), s) != null);
+    }
     if (builtin.os.tag == .macos) {
-        var result: std.Io.Writer.Allocating = .init(a);
+        var result: Io.Writer.Allocating = .init(a);
         const output = try std.fmt.allocPrint(a, "{s}.run.mlpackage", .{path});
-        try equal(@as(u8, 0), try cmd.command(a, io, &.{ "run", "--target=ane", path, output, "3", "4" }, &result.writer));
-        try std.testing.expectEqualStrings("15\n", result.written());
+        try equal(
+            @as(u8, 0),
+            try cmd.command(a, io, &.{ "run", "--target=ane", path, output, "3", "4" }, &result.writer),
+        );
+        try testing.expectEqualStrings("15\n", result.written());
     }
 }
 
 test "neural backend SSA matrix multiply and elementwise CPU parity" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -50,10 +61,10 @@ test "neural backend SSA matrix multiply and elementwise CPU parity" {
     const bindings = [_]ane.mil.Binding{.{ .callee = 7, .op = .matmul }};
     const left = ane.mil.Tensor{ .shape = .{ 2, 3 }, .dtype = .fp16 };
     const right = ane.mil.Tensor{ .shape = .{ 3, 2 }, .dtype = .fp16 };
-    try std.testing.expectError(error.InvalidShape, ane.mil.lower(a, &f, &.{ left, left }, &bindings));
+    try testing.expectError(error.InvalidShape, ane.mil.lower(a, &f, &.{ left, left }, &bindings));
     const nodes = try ane.mil.lower(a, &f, &.{ left, right }, &bindings);
     const text = try ane.mil.emit(a, nodes);
-    try expect(std.mem.indexOf(u8, text, "tensor<fp16, [2, 2]> v2 = matmul(") != null);
+    try expect(mem.indexOf(u8, text, "tensor<fp16, [2, 2]> v2 = matmul(") != null);
     const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "matrix.mlpackage" });
     try ane.package(a, io, path, nodes, text);
     const l = [_]f32{ 1, 2, 3, 4, 5, 6 };
@@ -81,7 +92,12 @@ test "neural backend poly dedup measures emitted AArch64 bytes and redirects cal
         b.switchToBlock(block);
         try b.sealBlock(block);
         const x = try b.param(0);
-        try b.ret(if (i == 4) try b.call(2, .u64, &.{x}) else if (i == 3) try b.sub(x, try b.constU64(1)) else try b.add(x, try b.constU64(1)));
+        try b.ret(if (i == 4)
+            try b.call(2, .u64, &.{x})
+        else if (i == 3)
+            try b.sub(x, try b.constU64(1))
+        else
+            try b.add(x, try b.constU64(1)));
         _ = try module.addFunction(allocator, try b.finish());
     }
     var before = try arm.compileModule(allocator, &module, .native, .native());
@@ -93,13 +109,13 @@ test "neural backend poly dedup measures emitted AArch64 bytes and redirects cal
     const report = try opt.deduplicateModule(allocator, &module, .{ .code_sizes = &sizes });
     try equal(@as(u64, 12), module.functions.items[0].profile_count);
     defer report.deinit(allocator);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2 }, report.aliases);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2 }, report.aliases);
     try equal(@as(usize, 2), report.folded);
     try equal(@as(usize, 3), module.functions.items.len);
     try expect(sizes[0] > 0);
     try equal(2 * (sizes[0] + sizes[1] + sizes[2]), 3 * report.code_bytes_saved.?);
     const caller = &module.functions.items[2];
-    const call = std.mem.indexOfScalar(ir_ssa.Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
+    const call = mem.indexOfScalar(ir_ssa.Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
     try equal(@as(u32, 0), caller.insts.items(.aux)[call]);
     var after = try arm.compileModule(allocator, &module, .native, .native());
     defer after.deinit(allocator);
@@ -116,7 +132,7 @@ const KernelCase = struct {
 
     fn check(case: KernelCase) !void {
         errdefer std.debug.print("kernel {s} failed\n", .{case.file});
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -124,15 +140,23 @@ const KernelCase = struct {
         try tmp.dir.writeFile(io, .{ .sub_path = case.file, .data = case.source });
         const path = try tmp.dir.realPathFileAlloc(io, case.file, a);
         const dest = try std.fmt.allocPrint(a, "{s}.mlpackage", .{path});
-        var w: std.Io.Writer.Allocating = .init(a);
+        var w: Io.Writer.Allocating = .init(a);
         const cmd = @import("../cli/gpu_cmd.zig");
         const flags = [_][]const u8{ "--target=ane", path } ++ case.flags;
         try equal(@as(u8, 0), try cmd.command(a, io, &([_][]const u8{"emit"} ++ flags), &w.writer));
-        for (case.operations) |op| try expect(std.mem.indexOf(u8, w.written(), op) != null);
+        for (case.operations) |op| try expect(mem.indexOf(u8, w.written(), op) != null);
         if (builtin.os.tag == .macos) {
-            var result: std.Io.Writer.Allocating = .init(a);
-            try equal(@as(u8, 0), try cmd.command(a, io, &([_][]const u8{"run"} ++ flags ++ [_][]const u8{dest} ++ case.inputs), &result.writer));
-            try std.testing.expectEqualStrings(case.expected, result.written());
+            var result: Io.Writer.Allocating = .init(a);
+            try equal(
+                @as(u8, 0),
+                try cmd.command(
+                    a,
+                    io,
+                    &([_][]const u8{"run"} ++ flags ++ [_][]const u8{dest} ++ case.inputs),
+                    &result.writer,
+                ),
+            );
+            try testing.expectEqualStrings(case.expected, result.written());
         }
     }
 };
@@ -180,15 +204,15 @@ test "neural backend poly dedup pins observable function identities" {
         try b.ret(if (i == 5) try b.fnPtr(3) else try b.constU64(42));
         _ = try m.addFunction(allocator, try b.finish());
     }
-    try std.testing.expectError(error.InvalidFunctionReference, opt.deduplicateModule(allocator, &m, .{ .roots = &.{6} }));
+    try testing.expectError(error.InvalidFunctionReference, opt.deduplicateModule(allocator, &m, .{ .roots = &.{6} }));
     m.functions.items[0].profile_count = std.math.maxInt(u64);
     m.functions.items[1].profile_count = 1;
     const folded = try opt.deduplicateModule(allocator, &m, .{ .roots = &.{4} });
     try equal(@as(u64, std.math.maxInt(u64)), m.functions.items[0].profile_count);
     defer folded.deinit(allocator);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2, 3 }, folded.aliases);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2, 3 }, folded.aliases);
     const addr = &m.functions.items[3];
-    const idx = std.mem.indexOfScalar(ir_ssa.Op, addr.insts.items(.op), .fn_ptr) orelse return error.MissingAddress;
+    const idx = mem.indexOfScalar(ir_ssa.Op, addr.insts.items(.op), .fn_ptr) orelse return error.MissingAddress;
     try equal(@as(u32, 1), addr.insts.items(.aux)[idx]);
 }
 
@@ -196,5 +220,5 @@ test "poly dedup body identity is stable while samples accumulate" {
     const f: ir_ssa.Function = .{ .name = "body", .profile_count = 1 };
     var hot = f;
     hot.profile_count = 1 + (@as(u64, 1) << 40);
-    try std.testing.expect(std.mem.eql(u8, &opt.testing.valId(&f), &opt.testing.valId(&hot)));
+    try expect(mem.eql(u8, &opt.testing.valId(&f), &opt.testing.valId(&hot)));
 }

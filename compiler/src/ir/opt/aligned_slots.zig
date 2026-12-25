@@ -40,9 +40,11 @@ pub fn run(f: *Function, scratch: std.mem.Allocator) !bool {
     @memset(uses, 0);
     for (0..ops.len) |i| {
         var inputs = f.operands(i);
-        while (inputs.next()) |use| if (use.value < uses.len) {
-            uses[use.value] +|= 1;
-        };
+        while (inputs.next()) |use| {
+            if (use.value < uses.len) {
+                uses[use.value] +|= 1;
+            }
+        }
     }
     var unseen = try Bits.init(scratch, ops.len);
     defer unseen.deinit(scratch);

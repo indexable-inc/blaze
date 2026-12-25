@@ -21,6 +21,7 @@ pub const Slot = struct {
     value: u64,
 
     pub const is_bind = @as(u64, 1) << 63;
+
     pub fn bind(import: u64) u64 {
         return is_bind | import;
     }
@@ -35,16 +36,33 @@ pub const Plan = struct {
     pub fn of(threads: ssa.Threads, globals_len: usize) error{InvalidThreadLocal}!?Plan {
         if (threads.offsets.len == 0) return null;
         if (threads.offsets.len > 1 << 24) return error.InvalidThreadLocal;
-        return .{ .threads = threads, .template = try threads.template(globals_len), .aligned = threads.alignment > 16 };
+        return .{
+            .threads = threads,
+            .template = try threads.template(globals_len),
+            .aligned = threads.alignment > 16,
+        };
     }
 
     pub fn sections(p: Plan) wire.ThreadSections {
         const count: u32 = @intCast(p.threads.offsets.len);
-        if (p.aligned) return .{ .descriptors = count + 1, .loaded = 1, .template = 0, .zeros = @as(u64, p.threads.size) + p.slack() };
+        if (p.aligned) {
+            return .{
+                .descriptors = count + 1,
+                .loaded = 1,
+                .template = 0,
+                .zeros = @as(u64, p.threads.size) + p.slack(),
+            };
+        }
         // The loader ignores a block without a size.
         const zeros = p.threads.size - p.template;
-        return .{ .descriptors = count, .loaded = count, .template = p.template, .zeros = if (p.threads.size == 0) 8 else zeros };
+        return .{
+            .descriptors = count,
+            .loaded = count,
+            .template = p.template,
+            .zeros = if (p.threads.size == 0) 8 else zeros,
+        };
     }
+
     fn slack(p: Plan) u32 {
         return 8 + p.threads.alignment - 1;
     }
@@ -76,6 +94,7 @@ pub const Plan = struct {
     }
 
     const code_words = 27;
+
     pub fn codeSize(p: Plan) usize {
         return if (p.aligned) code_words * 4 else 0;
     }
@@ -85,7 +104,10 @@ pub const Plan = struct {
         if (!p.aligned) return;
         const shift: u6 = @intCast(@ctz(p.threads.alignment));
         const from = globals + p.threads.at;
-        const pages = std.math.cast(i21, @as(i64, @intCast(from >> 12)) - @as(i64, @intCast((address + 16 * 4) >> 12))) orelse return error.AdrpOutOfRange;
+        const pages = std.math.cast(
+            i21,
+            @as(i64, @intCast(from >> 12)) - @as(i64, @intCast((address + 16 * 4) >> 12)),
+        ) orelse return error.AdrpOutOfRange;
         const words = [code_words]u32{
             0xA9BF7BE0, // stp x0, x30, [sp, #-16]!
             0xF9400400, // ldr x0, [x0, #8]

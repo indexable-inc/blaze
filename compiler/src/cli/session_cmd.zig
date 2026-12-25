@@ -21,7 +21,8 @@ pub const help =
 pub fn run(a: A, io: Io, args: []const S) !u8 {
     if (!@import("live_runtime.zig").supported) return error.LiveUnavailable;
     const attach = args.len > 0 and common.eq(args[args.len - 1], "--attach");
-    const given = try @import("eval_cmd.zig").parseFlags(a, args[0 .. args.len - @intFromBool(attach)]) orelse return common.diagnose("{s}", .{help});
+    const given = try @import("eval_cmd.zig").parseFlags(a, args[0 .. args.len - @intFromBool(attach)]) orelse
+        return common.diagnose("{s}", .{help});
     const flags = given.flags;
     if (flags.json or (attach and (args.len != 3 or flags.session == null))) return common.diagnose("{s}", .{help});
     var server: Server = .{ .io = io, .base = .{
@@ -40,16 +41,28 @@ pub fn run(a: A, io: Io, args: []const S) !u8 {
         const home = try Io.Dir.openDirAbsolute(io, root, .{});
         defer home.close(io);
         const path = try std.fmt.allocPrint(a, ".blaze/session/{x}", .{name});
-        const dir = try home.createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
+        const dir = try home.createDirPathOpen(io, path, .{
+            .permissions = .fromMode(0o700),
+            .open_options = .{ .follow_symlinks = false },
+        });
         defer dir.close(io);
         if (attach) return follow(io, dir);
-        const guard = dir.createFile(io, "lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) }) catch |err| return if (err == error.WouldBlock) error.SessionBusy else err;
+        const guard = dir.createFile(io, "lock", .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = .fromMode(0o600),
+        }) catch |err| return if (err == error.WouldBlock) error.SessionBusy else err;
         defer guard.close(io);
         // A reader follows an inode, never a name that can change sessions.
         var id: [16]u8 = undefined;
         try io.randomSecure(&id);
         const temp = std.fmt.bytesToHex(id, .lower);
-        const file = try dir.createFile(io, &temp, .{ .exclusive = true, .lock = .exclusive, .permissions = .fromMode(0o600) });
+        const file = try dir.createFile(io, &temp, .{
+            .exclusive = true,
+            .lock = .exclusive,
+            .permissions = .fromMode(0o600),
+        });
         defer file.close(io);
         var journal_path: S = &temp;
         defer dir.deleteFile(io, journal_path) catch |err| std.debug.print("session cleanup failed ({t})\n", .{err});
@@ -204,7 +217,13 @@ const Server = struct {
                 const a = memory.allocator();
                 const req = try events.request(a, partial.items);
                 if (req == .Stop) {
-                    if (s.current != 0 and req.Stop.cell == s.current and c.shutdown(s.control, c.SHUT.WR) != 0 and c.errno(-1) != .NOTCONN) return error.HostPipe;
+                    if (s.current != 0 and
+                        req.Stop.cell == s.current and
+                        c.shutdown(s.control, c.SHUT.WR) != 0 and
+                        c.errno(-1) != .NOTCONN)
+                    {
+                        return error.HostPipe;
+                    }
                     memory.deinit();
                     continue;
                 }

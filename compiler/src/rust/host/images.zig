@@ -35,15 +35,23 @@ const environment = @import("environment.zig");
 const Runtime = environment.Runtime;
 const S = []const u8;
 const A = std.mem.Allocator;
+const Io = std.Io;
+const crypto = std.crypto;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
+
+const worker_name = "worker";
+const bin_folder = "bin";
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
 const join = std.fs.path.join;
 
 fn hex(a: A, digest: Digest) !S {
-    return a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+    return a.dupe(u8, &fmt.bytesToHex(digest, .lower));
 }
 
-fn exists(io: std.Io, path: S) !bool {
+fn exists(io: Io, path: S) !bool {
     Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -54,14 +62,14 @@ fn exists(io: std.Io, path: S) !bool {
 /// The file of a program that the compiler with this digest made. The digest is in the names of its output directories
 /// too, so two compilers never share an answer.
 fn fileBy(a: A, by: Digest) !S {
-    return std.mem.concat(a, u8, &.{ "native-", (try hex(a, by))[0..16] });
+    return mem.concat(a, u8, &.{ "native-", (try hex(a, by))[0..16] });
 }
 
 /// Why `script` has no output, or a macro crate no program.
 pub const Refusal = struct { id: S, script: S, err: S, detail: S };
 
 pub const Store = struct {
-    io: std.Io,
+    io: Io,
     home: S,
     tools: S,
     /// The library that runs macros, by its name in HOME. Null until this checkout brought its own.
@@ -78,31 +86,41 @@ pub const Store = struct {
     known: ?*Known = null,
 
     /// Null when no run of this scheme finished yet.
-    pub fn open(a: A, io: std.Io, home: S) !?Store {
+    pub fn open(a: A, io: Io, home: S) !?Store {
         return openWith(a, io, home, bridge.text);
     }
 
-    fn openWith(a: A, io: std.Io, home: S, text: S) !?Store {
-        const raw = Dir.cwd().readFileAlloc(io, try join(a, &.{ home, try ready(a) }), a, .limited(8192)) catch |err| switch (err) {
+    fn openWith(a: A, io: Io, home: S, text: S) !?Store {
+        const raw = Dir.cwd().readFileAlloc(
+            io,
+            try join(a, &.{ home, try ready(a) }),
+            a,
+            .limited(8192),
+        ) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
-        var lines = std.mem.splitScalar(u8, raw, '\n');
+        var lines = mem.splitScalar(u8, raw, '\n');
         var part: [2]S = undefined;
         for (&part) |*line| line.* = lines.next() orelse return error.CorruptHostStore;
         if (part[0].len != 64) return error.CorruptHostStore;
         var store = Store{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .tools = part[0] };
-        store.count = std.fmt.parseUnsigned(usize, part[1], 10) catch return error.CorruptHostStore;
+        store.count = fmt.parseUnsigned(usize, part[1], 10) catch return error.CorruptHostStore;
         const native = lines.next() orelse "";
         if (native.len != 0) {
             var digest: Digest = undefined;
             if (native.len != 64) return error.CorruptHostStore;
-            _ = std.fmt.hexToBytes(&digest, native) catch return error.CorruptHostStore;
+            _ = fmt.hexToBytes(&digest, native) catch return error.CorruptHostStore;
             store.native = digest;
         }
         const roots = lines.next() orelse "";
-        if (roots.len != 0) store.roots = std.fmt.parseUnsigned(usize, roots, 10) catch return error.CorruptHostStore;
-        store.library = Dir.cwd().readFileAlloc(io, try join(a, &.{ store.home, try bridgeFile(a, text) }), a, .limited(64)) catch |err| switch (err) {
+        if (roots.len != 0) store.roots = fmt.parseUnsigned(usize, roots, 10) catch return error.CorruptHostStore;
+        store.library = Dir.cwd().readFileAlloc(
+            io,
+            try join(a, &.{ store.home, try bridgeFile(a, text) }),
+            a,
+            .limited(64),
+        ) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -116,16 +134,22 @@ pub const Store = struct {
 
     /// What `open` reads.
     pub fn readyText(self: Store, a: A) !S {
-        return std.fmt.allocPrint(a, "{s}\n{d}\n{s}\n{d}\n", .{ self.tools, self.count, if (self.native) |digest| try hex(a, digest) else "", self.roots });
+        return fmt.allocPrint(a, "{s}\n{d}\n{s}\n{d}\n", .{
+            self.tools,
+            self.count,
+            if (self.native) |digest| try hex(a, digest) else "",
+            self.roots,
+        });
     }
 
-    /// What decides, with an id, which program and output are read. The two counts of `readyText` only say how far a run got.
+    /// What decides, with an id, which program and output are read. The two counts of `readyText` only say how far a
+    /// run got.
     pub fn makers(self: Store, a: A) !S {
-        return std.mem.concat(a, u8, &.{ self.tools, "\n", if (self.native) |digest| try hex(a, digest) else "" });
+        return mem.concat(a, u8, &.{ self.tools, "\n", if (self.native) |digest| try hex(a, digest) else "" });
     }
 
     pub fn tool(self: Store, a: A, name: S) !S {
-        return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "tools-", self.tools }), name });
+        return join(a, &.{ self.home, try mem.concat(a, u8, &.{ "tools-", self.tools }), name });
     }
 
     pub fn macroLibrary(self: Store, a: A) !S {
@@ -147,10 +171,10 @@ pub const Store = struct {
     fn bringWith(self: *Store, a: A, file: S, text: S) !void {
         const bytes = try Dir.cwd().readFileAlloc(self.io, file, a, .limited(256 << 20));
         // One that an earlier build left there could answer with a tag that this compiler does not know.
-        if (std.mem.find(u8, bytes, text) == null) return error.MacroLibraryOfAnotherBridge;
+        if (mem.find(u8, bytes, text) == null) return error.MacroLibraryOfAnotherBridge;
         var digest: Digest = undefined;
-        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
-        const name = try std.mem.concat(a, u8, &.{ "macros-", (try hex(a, digest))[0..16] });
+        crypto.hash.Blake3.hash(bytes, &digest, .{});
+        const name = try mem.concat(a, u8, &.{ "macros-", (try hex(a, digest))[0..16] });
         const to = try join(a, &.{ self.home, name });
         if (!try exists(self.io, to)) _ = try Dir.cwd().updateFile(self.io, file, Dir.cwd(), to, .{});
         try replace(self.io, try join(a, &.{ self.home, try bridgeFile(a, text) }), name);
@@ -159,15 +183,24 @@ pub const Store = struct {
 
     /// Null for tools that were installed before scripts had a C compiler.
     pub fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
-        const raw = Dir.cwd().readFileAlloc(self.io, try self.tool(a, "toolchain"), a, .limited(8192)) catch |err| switch (err) {
+        const raw = Dir.cwd().readFileAlloc(
+            self.io,
+            try self.tool(a, "toolchain"),
+            a,
+            .limited(8192),
+        ) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        var tools = host.tool_broker.Tools{ .zig = lines.first(), .shims = try self.tool(a, "bin"), .digest = undefined };
+        var lines = mem.splitScalar(u8, raw, '\n');
+        var tools = host.tool_broker.Tools{
+            .zig = lines.first(),
+            .shims = try self.tool(a, bin_folder),
+            .digest = undefined,
+        };
         const digest = lines.next() orelse return error.CorruptHostStore;
         if (digest.len != 64) return error.CorruptHostStore;
-        _ = std.fmt.hexToBytes(&tools.digest, digest) catch return error.CorruptHostStore;
+        _ = fmt.hexToBytes(&tools.digest, digest) catch return error.CorruptHostStore;
         return tools;
     }
 
@@ -195,23 +228,28 @@ pub const Store = struct {
         };
         var first: Digest = undefined;
         if (text.len != 64) return error.CorruptHostStore;
-        _ = std.fmt.hexToBytes(&first, text) catch return error.CorruptHostStore;
+        _ = fmt.hexToBytes(&first, text) catch return error.CorruptHostStore;
         return first;
     }
 
     fn same(a: A, file: S) !S {
-        return std.mem.concat(a, u8, &.{ file, ".same" });
+        return mem.concat(a, u8, &.{ file, ".same" });
     }
 
     /// What the macros gave to the script that asked as `asks`. Null when nothing compiled it yet.
     pub fn answers(self: Store, a: A, asks: Digest) !?Digest {
-        const text = Dir.cwd().readFileAlloc(self.io, try join(a, &.{ self.home, try hex(a, asks), "answers" }), a, .limited(65)) catch |err| switch (err) {
+        const text = Dir.cwd().readFileAlloc(
+            self.io,
+            try join(a, &.{ self.home, try hex(a, asks), "answers" }),
+            a,
+            .limited(65),
+        ) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
         var out: Digest = undefined;
         if (text.len != 64) return error.CorruptHostStore;
-        _ = std.fmt.hexToBytes(&out, text) catch return error.CorruptHostStore;
+        _ = fmt.hexToBytes(&out, text) catch return error.CorruptHostStore;
         return out;
     }
 
@@ -223,7 +261,12 @@ pub const Store = struct {
 
     /// Why `id` has nothing to read, if a run with these tools and this compiler tried.
     pub fn refusal(self: Store, a: A, id: Digest) !?Refusal {
-        const text = Dir.cwd().readFileAlloc(self.io, try self.refusalFile(a, id), a, .limited(1 << 20)) catch |err| switch (err) {
+        const text = Dir.cwd().readFileAlloc(
+            self.io,
+            try self.refusalFile(a, id),
+            a,
+            .limited(1 << 20),
+        ) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
@@ -237,9 +280,12 @@ pub const Store = struct {
     }
 
     fn refusalFile(self: Store, a: A, id: Digest) !S {
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h = crypto.hash.Blake3.init(.{});
         cache.add(&h, try self.makers(a));
-        return join(a, &.{ try self.of(a, id), try std.mem.concat(a, u8, &.{ "refused-", (try hex(a, cache.finish(&h)))[0..16] }) });
+        return join(
+            a,
+            &.{ try self.of(a, id), try mem.concat(a, u8, &.{ "refused-", (try hex(a, cache.finish(&h)))[0..16] }) },
+        );
     }
 
     /// The program that runs the macros of the crate with this identity.
@@ -250,21 +296,23 @@ pub const Store = struct {
 
     /// Names the two files that run a macro. The shim is not one of them.
     pub fn expanding(self: Store, a: A) !S {
-        var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
+        var h = crypto.hash.Blake3.init(.{});
+        for ([_]S{ try self.tool(a, worker_name), try self.macroLibrary(a) }) |path| {
+            cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
+        }
         return hex(a, cache.finish(&h));
     }
 
     /// Opens a cache over the records. Closing `store` is the caller's.
     pub fn cached(self: Store, a: A, replay: bool) !cache.Cache {
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h = crypto.hash.Blake3.init(.{});
         cache.add(&h, macros.answers);
         cache.add(&h, macros.version);
         cache.add(&h, macros.program);
         return .{
             .arena = a,
             .macros = try hex(a, cache.finish(&h)),
-            .runner = .{ .io = self.io, .worker = try self.tool(a, "worker") },
+            .runner = .{ .io = self.io, .worker = try self.tool(a, worker_name) },
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
             .immutable = replay,
@@ -273,27 +321,55 @@ pub const Store = struct {
     }
 
     /// Null when nothing compiled the script yet.
-    pub fn image(self: Store, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output) !?cache.Image {
+    pub fn image(
+        self: Store,
+        a: A,
+        units: []const Unit,
+        index: usize,
+        id: Digest,
+        outputs: []const ?host.Output,
+    ) !?cache.Image {
         return try self.imageBy(a, units, index, id, outputs, try self.compiled(a, id) orelse return null);
     }
 
     /// The image of one compiler's program, for example to compare two of them.
-    pub fn imageBy(self: Store, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output, by: Digest) !cache.Image {
+    pub fn imageBy(
+        self: Store,
+        a: A,
+        units: []const Unit,
+        index: usize,
+        id: Digest,
+        outputs: []const ?host.Output,
+        by: Digest,
+    ) !cache.Image {
         const unit = units[index];
         var tools = try self.toolchain(a) orelse return error.CorruptHostStore;
-        for (unit.run_env) |v| if (std.mem.eql(u8, v.name, "TARGET")) {
-            tools.libraries = host.libraries.of(v.value);
-            tools.machine = host.libraries.here(v.value);
-        };
+        for (unit.run_env) |v| {
+            if (mem.eql(u8, v.name, "TARGET")) {
+                tools.libraries = host.libraries.of(v.value);
+                tools.machine = host.libraries.here(v.value);
+            }
+        }
         var reads: std.ArrayList(S) = .empty;
         try reads.appendSlice(a, host.modules.reads(unit));
         for (try closure(a, units, index), 0..) |used, i| {
-            if (!used or i == index or std.mem.eql(u8, units[i].package.dir, unit.package.dir)) continue;
+            if (!used or i == index or mem.eql(u8, units[i].package.dir, unit.package.dir)) continue;
             for (reads.items) |dir| {
-                if (std.mem.eql(u8, dir, units[i].package.dir)) break;
+                if (mem.eql(u8, dir, units[i].package.dir)) break;
             } else try reads.append(a, units[i].package.dir);
         }
-        var runtime: Runtime = .{ .path = tools.shims, .out_dir = self.home, .cargo = try self.tool(a, "cargo"), .rustc_probe = try join(a, &.{ tools.shims, "rustc" }), .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} };
+        var runtime: Runtime = .{
+            .path = tools.shims,
+            .out_dir = self.home,
+            .cargo = try self.tool(a, "cargo"),
+            .rustc_probe = try join(a, &.{ tools.shims, "rustc" }),
+            .rustdoc = try self.tool(a, "rustdoc"),
+            .jobs = 1,
+            .debug_info = true,
+            .opt_level = .@"0",
+            .profile = .debug,
+            .rustflags = &.{},
+        };
         const metadata = try a.alloc(?[]const Env, index);
         @memset(metadata, null);
         const before = try a.alloc(host.modules.Before, unit.metadata_sources.len);
@@ -303,23 +379,26 @@ pub const Store = struct {
             const output = outputs[src.script] orelse return error.MissingScriptOutput;
             metadata[src.script] = try output.metadata(a);
             // Two of the same content can lie apart, and this script may read both.
-            var h = std.crypto.hash.Blake3.init(.{});
+            var h = crypto.hash.Blake3.init(.{});
             cache.add(&h, &output.digest);
             cache.add(&h, output.out_dir);
             const package = units[src.script].package;
             one.* = .{ .given = cache.finish(&h), .package = host.modules.published(package) };
             const checksum = package.checksum orelse continue;
             for (reads.items) |dir| {
-                if (std.mem.eql(u8, dir, package.dir)) break;
+                if (mem.eql(u8, dir, package.dir)) break;
             } else for (published.items) |old| {
-                if (std.mem.eql(u8, old.dir, package.dir)) break;
+                if (mem.eql(u8, old.dir, package.dir)) break;
             } else try published.append(a, .{ .dir = package.dir, .checksum = checksum });
         }
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h = crypto.hash.Blake3.init(.{});
         for ([_]S{ &id, self.tools, &by }) |part| cache.add(&h, part);
         // Its own directory is the one thing that it is told and that follows from the rest.
         const run = host.modules.run(cache.finish(&h), try environment.ofScript(a, unit, runtime, metadata), before);
-        runtime.out_dir = try join(a, &.{ self.home, try hex(a, id), try std.mem.concat(a, u8, &.{ "out-", (try hex(a, run))[0..16] }) });
+        runtime.out_dir = try join(
+            a,
+            &.{ self.home, try hex(a, id), try mem.concat(a, u8, &.{ "out-", (try hex(a, run))[0..16] }) },
+        );
         return .{
             .module_id = id,
             .run = run,
@@ -343,19 +422,21 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
     var i = index + 1;
     while (i != 0) {
         i -= 1;
-        if (used[i]) for (units[i].dependencies) |dep| {
-            if (dep.unit >= i) return error.InvalidBuildOrder;
-            if (units[i].target.kind == .build and units[dep.unit].target.kind == .proc_macro) continue;
-            used[dep.unit] = true;
-        };
+        if (used[i]) {
+            for (units[i].dependencies) |dep| {
+                if (dep.unit >= i) return error.InvalidBuildOrder;
+                if (units[i].target.kind == .build and units[dep.unit].target.kind == .proc_macro) continue;
+                used[dep.unit] = true;
+            }
+        }
     }
     return used;
 }
 
 fn bridgeFile(a: A, text: S) !S {
     var digest: Digest = undefined;
-    std.crypto.hash.Blake3.hash(text, &digest, .{});
-    return std.mem.concat(a, u8, &.{ "bridge-", (try hex(a, digest))[0..16] });
+    crypto.hash.Blake3.hash(text, &digest, .{});
+    return mem.concat(a, u8, &.{ "bridge-", (try hex(a, digest))[0..16] });
 }
 
 /// Two checkouts that make the same keys for the same input have the same file.
@@ -364,26 +445,50 @@ fn bridgeFile(a: A, text: S) !S {
 /// that someone has to raise.
 fn ready(a: A) !S {
     const m = @import("../package/model.zig");
-    const targets = [_]m.Target{ .{ .kind = .build, .name = "build", .path = "build.rs" }, .{ .kind = .lib, .name = "lib", .path = "lib.rs" } };
-    const nodes = [_]m.Node{.{ .pkg = .{ .name = "a", .version = "1.0.0", .dir = "a", .links = "a", .targets = &targets }, .root = true, .host = false, .features = &.{"b"}, .edges = &.{} }};
-    var h = std.crypto.hash.Blake3.init(.{});
+    const targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "lib", .path = "lib.rs" },
+    };
+    const nodes = [_]m.Node{.{
+        .pkg = .{ .name = "a", .version = "1.0.0", .dir = "a", .links = "a", .targets = &targets },
+        .root = true,
+        .host = false,
+        .features = &.{"b"},
+        .edges = &.{},
+    }};
+    var h = crypto.hash.Blake3.init(.{});
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .own)) |unit| {
         if (unit.target.kind != .build) continue;
         cache.add(&h, &try host.modules.module(unit, .{ .sources = @splat(0) }, &.{}));
-        const env = try environment.ofScript(a, unit, .{ .out_dir = absolute, .cargo = absolute, .rustc_probe = absolute, .rustdoc = absolute, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} }, &.{});
+        const env = try environment.ofScript(
+            a,
+            unit,
+            .{
+                .out_dir = absolute,
+                .cargo = absolute,
+                .rustc_probe = absolute,
+                .rustdoc = absolute,
+                .jobs = 1,
+                .debug_info = true,
+                .opt_level = .@"0",
+                .profile = .debug,
+                .rustflags = &.{},
+            },
+            &.{},
+        );
         for (env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
         }
     }
-    return std.mem.concat(a, u8, &.{ "ready-", (try hex(a, cache.finish(&h)))[0..16] });
+    return mem.concat(a, u8, &.{ "ready-", (try hex(a, cache.finish(&h)))[0..16] });
 }
 
 /// The id of the program that runs the macros of one crate.
 pub fn macroProgram(id: Digest) Digest {
-    var h = std.crypto.hash.Blake3.init(.{});
+    var h = crypto.hash.Blake3.init(.{});
     cache.add(&h, macros.version);
     cache.add(&h, macros.program);
     cache.add(&h, &id);
@@ -400,9 +505,15 @@ pub const Parts = struct {
 
     /// Those that were installed with this program, whether they are there or not.
     /// `home` is the person's, which has the C compiler.
-    pub fn beside(a: A, io: std.Io, home: S) !Parts {
+    pub fn beside(a: A, io: Io, home: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
-        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try compiler(a, home) };
+        return .{
+            .worker = try join(a, &.{ bin, "blaze-host-worker" }),
+            .library = try join(a, &.{ bin, macro_library }),
+            .shim = try join(a, &.{ bin, "blaze-host-tool" }),
+            .parents = try join(a, &.{ bin, parents_name }),
+            .zig = try compiler(a, home),
+        };
     }
 
     /// The directory of the C compiler that scripts get.
@@ -414,17 +525,29 @@ pub const Parts = struct {
     pub fn installed(a: A, store: Store) !?Parts {
         const chain = try store.toolchain(a) orelse return null;
         if (store.library == null) return null;
-        return .{ .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .shim = try join(a, &.{ chain.shims, "rustc" }), .parents = try join(a, &.{ chain.shims, parents_name }), .zig = chain.zig };
+        return .{
+            .worker = try store.tool(a, worker_name),
+            .library = try store.macroLibrary(a),
+            .shim = try join(a, &.{ chain.shims, "rustc" }),
+            .parents = try join(a, &.{ chain.shims, parents_name }),
+            .zig = chain.zig,
+        };
     }
 
     /// Whether `store` has these, and all of them.
     pub fn same(self: Parts, a: A, store: Store) !bool {
         const other = try installed(a, store) orelse return false;
-        for ([_][2]S{ .{ self.worker, other.worker }, .{ self.library, other.library }, .{ self.shim, other.shim }, .{ self.parents, other.parents } }) |pair| {
-            const there = cache.fileHash(store.io, Dir.cwd(), pair[1]) catch |err| if (err == error.FileNotFound) return false else return err;
-            if (!std.mem.eql(u8, &try cache.fileHash(store.io, Dir.cwd(), pair[0]), &there)) return false;
+        for ([_][2]S{
+            .{ self.worker, other.worker },   .{ self.library, other.library }, .{ self.shim, other.shim },
+            .{ self.parents, other.parents },
+        }) |pair| {
+            const there = cache.fileHash(store.io, Dir.cwd(), pair[1]) catch |err|
+                if (err == error.FileNotFound) return false else return err;
+            if (!mem.eql(u8, &try cache.fileHash(store.io, Dir.cwd(), pair[0]), &there)) return false;
         }
-        for (host.tool_broker.Tools.names) |name| if (!try exists(store.io, try join(a, &.{ try store.tool(a, "bin"), name }))) return false;
+        for (host.tool_broker.Tools.names) |name| {
+            if (!try exists(store.io, try join(a, &.{ try store.tool(a, bin_folder), name }))) return false;
+        }
         return true;
     }
 };
@@ -437,28 +560,43 @@ pub const Builder = struct {
     store: Store,
 
     /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
-    pub fn install(a: A, io: std.Io, home: S, from: Parts) !Builder {
+    pub fn install(a: A, io: Io, home: S, from: Parts) !Builder {
         const worker, const library, const shim, const zig = .{ from.worker, from.library, from.shim, from.zig };
         const cwd = Dir.cwd();
-        const toolchain = cwd.realPathFileAlloc(io, zig, a) catch |err| return if (err == error.FileNotFound) error.MissingScriptCompiler else err;
+        const toolchain = cwd.realPathFileAlloc(io, zig, a) catch |err|
+            return if (err == error.FileNotFound) error.MissingScriptCompiler else err;
         const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
-        var store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned) };
+        var store = Store{
+            .io = io,
+            .home = try cwd.realPathFileAlloc(io, home, a),
+            .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned),
+        };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         try store.bring(a, library);
         if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
-        try cwd.createDirPath(io, try store.tool(a, "bin"));
-        _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, "worker"), .{});
+        try cwd.createDirPath(io, try store.tool(a, bin_folder));
+        _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, worker_name), .{});
         for (host.tool_broker.Tools.names) |name| {
-            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
+            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, bin_folder), name }), .{});
         }
-        _ = try cwd.updateFile(io, from.parents, cwd, try join(a, &.{ try store.tool(a, "bin"), parents_name }), .{});
-        try replace(io, try store.tool(a, "toolchain"), try std.mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }));
+        _ = try cwd.updateFile(
+            io,
+            from.parents,
+            cwd,
+            try join(a, &.{ try store.tool(a, bin_folder), parents_name }),
+            .{},
+        );
+        try replace(
+            io,
+            try store.tool(a, "toolchain"),
+            try mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }),
+        );
         return .{ .store = store };
     }
 
     /// All of the tools that a script can see: no path of this Mac, and not the library that runs macros.
-    fn sees(a: A, io: std.Io, programs: []const S, pinned: Digest) !S {
-        var h = std.crypto.hash.Blake3.init(.{});
+    fn sees(a: A, io: Io, programs: []const S, pinned: Digest) !S {
+        var h = crypto.hash.Blake3.init(.{});
         for (programs) |path| cache.add(&h, &try cache.fileHash(io, Dir.cwd(), path));
         cache.add(&h, &pinned);
         for (host.tool_broker.Tools.names) |name| cache.add(&h, name);
@@ -466,7 +604,14 @@ pub const Builder = struct {
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
-    pub fn image(self: *const Builder, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output) !?cache.Image {
+    pub fn image(
+        self: *const Builder,
+        a: A,
+        units: []const Unit,
+        index: usize,
+        id: Digest,
+        outputs: []const ?host.Output,
+    ) !?cache.Image {
         const result = try self.store.image(a, units, index, id, outputs) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
@@ -478,18 +623,26 @@ pub const Builder = struct {
         const to = try self.store.program(a, id, native);
         const io = self.store.io;
         try Dir.cwd().createDirPath(io, std.fs.path.dirname(to).?);
-        if (self.store.earlier) |last| if (!std.mem.eql(u8, &last, &native)) if (try self.store.ours(a, id, last)) |first| {
-            const file = try self.store.program(a, id, first);
-            if (std.mem.eql(u8, &try cache.fileHash(io, Dir.cwd(), file), &try cache.fileHash(io, Dir.cwd(), path))) {
-                try replace(io, try Store.same(a, to), try hex(a, first));
-                return Dir.cwd().deleteFile(io, path);
+        if (self.store.earlier) |last| {
+            if (!mem.eql(u8, &last, &native)) {
+                if (try self.store.ours(a, id, last)) |first| {
+                    const file = try self.store.program(a, id, first);
+                    if (mem.eql(
+                        u8,
+                        &try cache.fileHash(io, Dir.cwd(), file),
+                        &try cache.fileHash(io, Dir.cwd(), path),
+                    )) {
+                        try replace(io, try Store.same(a, to), try hex(a, first));
+                        return Dir.cwd().deleteFile(io, path);
+                    }
+                }
             }
-        };
+        }
         try Dir.cwd().rename(path, Dir.cwd(), to, io);
     }
 };
 
-fn replace(io: std.Io, path: S, text: S) !void {
+fn replace(io: Io, path: S, text: S) !void {
     var file = try Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, text);
@@ -497,20 +650,34 @@ fn replace(io: std.Io, path: S, text: S) !void {
 }
 
 fn withTools(a: A, store: Store) !void {
-    try Dir.cwd().createDirPath(store.io, try store.tool(a, "bin"));
+    try Dir.cwd().createDirPath(store.io, try store.tool(a, bin_folder));
     try replace(store.io, try store.tool(a, "toolchain"), "/zig\n" ++ @as([64]u8, @splat('0')) ++ "\n");
 }
 
 test "rust.host an image may read its libraries, and a reader sees only finished runs" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]S{ "tool", "app", "shared" }) |name| try tmp.dir.createDirPath(t.io, name);
-    const tool = Unit{ .package = .{ .dir = try join(a, &.{ base, "tool" }), .name = "a-tool", .version = "1.0.0" }, .target = .{ .kind = .lib, .name = "a_tool", .path = "entry.rs" }, .root = try join(a, &.{ base, "tool", "entry.rs" }), .crate_name = "a_tool", .edition = .rust2015, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    const tool = Unit{
+        .package = .{ .dir = try join(a, &.{ base, "tool" }), .name = "a-tool", .version = "1.0.0" },
+        .target = .{ .kind = .lib, .name = "a_tool", .path = "entry.rs" },
+        .root = try join(a, &.{ base, "tool", "entry.rs" }),
+        .crate_name = "a_tool",
+        .edition = .rust2015,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    };
     var script = tool;
     script.package = .{ .dir = try join(a, &.{ base, "app" }), .name = "app", .version = "2.0.0", .workspace = base };
     script.root = try join(a, &.{ base, "app", "entry.rs" });
@@ -520,21 +687,27 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     const store = Store{ .io = t.io, .home = base, .tools = "0" };
     try withTools(a, store);
     // Sources outside the package belong to the script and to its identity.
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "#[path = \"../shared/configure.rs\"]\nmod configure;\nfn main() {}\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/entry.rs",
+        .data = "#[path = \"../shared/configure.rs\"]\nmod configure;\nfn main() {}\n",
+    });
     var planner = host.modules.Planner{ .a = a, .io = t.io };
     var ids: [2]Digest = undefined;
     for (&ids, [_]S{ "pub fn a() {}", "pub fn b() {}" }) |*id, data| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/configure.rs", .data = data });
         id.* = try planner.next(units[1], &.{@splat(3)}, null);
     }
-    try t.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
+    try t.expect(!mem.eql(u8, &ids[0], &ids[1]));
     // That it is compiled from them gives it no right to read what lies there while it runs.
     const made = try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5));
     try t.expectEqual(1, made.reads.len);
     try t.expectEqualStrings(tool.package.dir, made.reads[0]);
     // A script below the package's top reaches the package's own files that way.
     try tmp.dir.createDirPath(t.io, "app/build");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/build/main.rs", .data = "#[path = \"../src/log.rs\"]\nmod log;\n#[path = \"../../shared/configure.rs\"]\nmod configure;\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/build/main.rs",
+        .data = "#[path = \"../src/log.rs\"]\nmod log;\n#[path = \"../../shared/configure.rs\"]\nmod configure;\n",
+    });
     var deeper = units[1];
     deeper.root = try join(a, &.{ base, "app", "build", "main.rs" });
     const beside = try host.modules.beside(a, t.io, deeper);
@@ -557,7 +730,7 @@ test "rust.host an image may read its libraries, and a reader sees only finished
 
 test "rust.host a script gets the package of a direct dependency from the registry whose metadata it reads" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -571,7 +744,21 @@ test "rust.host a script gets the package of a direct dependency from the regist
         const dir = try join(a, &.{ base, name });
         try tmp.dir.createDirPath(t.io, name);
         try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ name, "build.rs" }), .data = "" });
-        unit.* = .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0", .checksum = @splat(@intCast(i)) }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .root = try join(a, &.{ dir, "build.rs" }), .crate_name = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+        unit.* = .{
+            .package = .{ .dir = dir, .name = name, .version = "1.0.0", .checksum = @splat(@intCast(i)) },
+            .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+            .root = try join(a, &.{ dir, "build.rs" }),
+            .crate_name = "build",
+            .edition = .rust2021,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = true,
+            .harness = false,
+        };
     }
     units[1].metadata_sources = &.{.{ .script = 0, .links = "far" }};
     units[2].metadata_sources = &.{.{ .script = 1, .links = "near" }};
@@ -579,7 +766,10 @@ test "rust.host a script gets the package of a direct dependency from the regist
     const outputs = [_]?host.Output{ given, given, null };
     const first = try store.imageBy(a, &units, 2, @splat(2), &outputs, @splat(5));
     try t.expectEqual(0, first.reads.len);
-    try t.expectEqualDeep(@as([]const cache.Published, &.{.{ .dir = units[1].package.dir, .checksum = @splat(1) }}), first.published);
+    try t.expectEqualDeep(
+        @as([]const cache.Published, &.{.{ .dir = units[1].package.dir, .checksum = @splat(1) }}),
+        first.published,
+    );
     var runs: [4]Digest = .{ first.run, undefined, undefined, undefined };
     const near = &units[1].package;
     const old = near.*;
@@ -594,12 +784,12 @@ test "rust.host a script gets the package of a direct dependency from the regist
         try t.expectEqual(@as(usize, if (i == 2) 0 else 1), image.published.len);
         run.* = image.run;
     }
-    for (runs, 0..) |x, i| for (runs[0..i]) |y| try t.expect(!std.mem.eql(u8, &x, &y));
+    for (runs, 0..) |x, i| for (runs[0..i]) |y| try t.expect(!mem.eql(u8, &x, &y));
 }
 
 test "rust.host two compilers never share a program or an output directory" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -640,15 +830,32 @@ test "rust.host two compilers never share a program or an output directory" {
     try tmp.dir.createDirPath(t.io, "script");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "script/build.rs", .data = "fn main() {}" });
     const dir = try join(a, &.{ home, "script" });
-    const units = [_]Unit{.{ .package = .{ .dir = dir, .name = "s", .version = "1.0.0" }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .root = try join(a, &.{ dir, "build.rs" }), .crate_name = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
+    const units = [_]Unit{.{
+        .package = .{ .dir = dir, .name = "s", .version = "1.0.0" },
+        .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .root = try join(a, &.{ dir, "build.rs" }),
+        .crate_name = "build",
+        .edition = .rust2021,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    }};
     const one = try store.imageBy(a, &units, 0, id, &.{}, @splat(5));
     const two = try store.imageBy(a, &units, 0, id, &.{}, native);
-    try t.expect(!std.mem.eql(u8, one.library, two.library));
-    try t.expect(!std.mem.eql(u8, one.runtime.out_dir, two.runtime.out_dir));
+    try t.expect(!mem.eql(u8, one.library, two.library));
+    try t.expect(!mem.eql(u8, one.runtime.out_dir, two.runtime.out_dir));
     // What a script before it gave can change under the same key, and both outputs stay.
     var fed = [_]Unit{ units[0], units[0] };
     fed[1].metadata_sources = &.{.{ .script = 0, .links = "x" }};
-    var given = [_]?host.Output{ .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" }, null };
+    var given = [_]?host.Output{
+        .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" },
+        null,
+    };
     const before = try store.imageBy(a, &fed, 1, id, &given, @splat(5));
     const first = given[0].?;
     var other = [_]host.Output{ first, first, first };
@@ -657,34 +864,47 @@ test "rust.host two compilers never share a program or an output directory" {
     other[2].ordered = &.{.{ .metadata = .{ .name = "root", .value = "/r" } }};
     for (other) |o| {
         given[0] = o;
-        try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, @splat(5))).runtime.out_dir));
+        try t.expect(!mem.eql(
+            u8,
+            before.runtime.out_dir,
+            (try store.imageBy(a, &fed, 1, id, &given, @splat(5))).runtime.out_dir,
+        ));
     }
 }
 
 test "rust.host the C compiler of scripts is the pinned one of the person's home" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const parts = try Parts.beside(arena.allocator(), t.io, "/home");
-    try t.expectEqualStrings(try join(arena.allocator(), &.{ "/home", ".blaze", "zig", @import("../../store/pins.zig").zig_version }), parts.zig);
+    try t.expectEqualStrings(
+        try join(arena.allocator(), &.{ "/home", ".blaze", "zig", @import("../../store/pins.zig").zig_version }),
+        parts.zig,
+    );
 }
 
 test "rust.host a new macro library keeps the tools and the output directories of scripts" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]S{ "zig/lib", "moved/lib", "home" }) |name| try tmp.dir.createDirPath(t.io, name);
-    for ([_][2]S{ .{ "worker", "w" }, .{ "shim", "s" }, .{ "shim2", "t" }, .{ "one", bridge.text ++ "1" }, .{ "two", bridge.text ++ "2" }, .{ "parents", "p" }, .{ "zig/zig", "z" }, .{ "moved/zig", "z" } }) |file|
+    for ([_][2]S{
+        .{ "worker", "w" },             .{ "shim", "s" },               .{ "shim2", "t" },
+        .{ "one", bridge.text ++ "1" }, .{ "two", bridge.text ++ "2" }, .{ "parents", "p" },
+        .{ "zig/zig", "z" },            .{ "moved/zig", "z" },
+    }) |file|
         try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
             var from = Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
-            inline for (comptime std.meta.fieldNames(Parts)) |name| @field(from, name) = try join(b, &.{ root, @field(from, name) });
+            inline for (comptime std.meta.fieldNames(Parts)) |name| {
+                @field(from, name) = try join(b, &.{ root, @field(from, name) });
+            }
             return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), from)).store;
         }
     };
@@ -693,11 +913,12 @@ test "rust.host a new macro library keeps the tools and the output directories o
     const shimmed = try Made.with(a, base, "one", "shim2", "zig");
     const two = try Made.with(a, base, "two", "shim", "moved");
     try t.expectEqualStrings(one.tools, two.tools);
-    try t.expect(!std.mem.eql(u8, try one.expanding(a), try two.expanding(a)));
-    try t.expect(!std.mem.eql(u8, one.tools, shimmed.tools));
+    try t.expect(!mem.eql(u8, try one.expanding(a), try two.expanding(a)));
+    try t.expect(!mem.eql(u8, one.tools, shimmed.tools));
     try two.commit(a);
     try t.expectEqualDeep(two, (try Store.open(a, t.io, home)).?);
-    // A checkout with another bridge has the same outputs. It runs macros only with a library that was made from its text.
+    // A checkout with another bridge has the same outputs. It runs macros only with a library that was made from its
+    // text.
     const id: Digest = @splat(3);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "program" });
     var filled = two;
@@ -706,7 +927,10 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try filled.commit(a);
     var other = (try Store.openWith(a, t.io, home, "another bridge")).?;
     try t.expectError(error.MissingMacroLibrary, other.macroLibrary(a));
-    try t.expectError(error.MacroLibraryOfAnotherBridge, other.bringWith(a, try join(a, &.{ base, "two" }), "another bridge"));
+    try t.expectError(
+        error.MacroLibraryOfAnotherBridge,
+        other.bringWith(a, try join(a, &.{ base, "two" }), "another bridge"),
+    );
     try tmp.dir.writeFile(t.io, .{ .sub_path = "three", .data = "3 another bridge" });
     try other.bringWith(a, try join(a, &.{ base, "three" }), "another bridge");
     const mine = (try Store.open(a, t.io, home)).?;
@@ -714,7 +938,7 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try t.expectEqualDeep(filled.native, try mine.compiled(a, id));
     try t.expectEqualDeep(filled.native, try theirs.compiled(a, id));
     try t.expectEqualStrings(try mine.program(a, id, filled.native.?), try theirs.program(a, id, filled.native.?));
-    try t.expect(!std.mem.eql(u8, try mine.expanding(a), try theirs.expanding(a)));
+    try t.expect(!mem.eql(u8, try mine.expanding(a), try theirs.expanding(a)));
     var caches: [2]cache.Cache = undefined;
     for (&caches, [_]Store{ mine, theirs }) |*c, store| c.* = try store.cached(a, true);
     defer for (caches) |c| c.store.?.close(t.io);

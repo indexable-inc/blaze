@@ -7,6 +7,11 @@ const tree = @import("../syntax/tree.zig");
 const tokens = @import("../syntax/tokens.zig");
 const Def = ids.Def;
 const Map = @import("../map.zig").Map;
+const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const meta = std.meta;
 
 /// One parsed buffer: a file, or the output of one macro call.
 pub const Source = struct {
@@ -36,13 +41,17 @@ pub const Reflection = struct {
         if (!@import("../edition.zig").enabled(.reflection, src.tokens.editionAt(tok))) return null;
         const args = t.as(.segment, seg).args;
         const word = symbols.get(src.tokens.text.at(tok));
-        if (call.args.len == 1 and args == .none and src.tokens.editionAt(tok).isBlaze() and std.mem.eql(u8, word, "fields_of")) {
+        if (call.args.len == 1 and
+            args == .none and
+            src.tokens.editionAt(tok).isBlaze() and
+            std.mem.eql(u8, word, "fields_of"))
+        {
             const value = t.list(call.args)[0];
             if (t.tag(value) == .expr_mode or t.tag(value) == .expr_attrs) return null;
             return .{ .kind = .fields, .args = value, .from_value = true };
         }
         if (call.args.len != 0 or args == .none or t.tag(args) != .angle_args) return null;
-        return .{ .kind = std.meta.stringToEnum(@FieldType(Reflection, "kind"), word) orelse return null, .args = args };
+        return .{ .kind = meta.stringToEnum(@FieldType(Reflection, "kind"), word) orelse return null, .args = args };
     }
 };
 
@@ -153,11 +162,16 @@ pub const Res = union(enum) {
 pub const Partial = struct { res: Res, unresolved: u32 = 0 };
 
 /// The ones of `nodes` that no `cfg` removes.
-pub fn active(a: std.mem.Allocator, names: anytype, buffer: ids.Buffer, nodes: []const tree.Index) std.mem.Allocator.Error![]const tree.Index {
-    if (comptime !@hasDecl(std.meta.Child(@TypeOf(names)), "active")) return nodes;
+pub fn active(
+    a: Allocator,
+    names: anytype,
+    buffer: ids.Buffer,
+    nodes: []const tree.Index,
+) Allocator.Error![]const tree.Index {
+    if (comptime !@hasDecl(meta.Child(@TypeOf(names)), "active")) return nodes;
     for (nodes, 0..) |n, i| {
         if (names.active(.{ .buffer = buffer, .node = n })) continue;
-        var kept: std.ArrayList(tree.Index) = .empty;
+        var kept: ArrayList(tree.Index) = .empty;
         try kept.appendSlice(a, nodes[0..i]);
         for (nodes[i + 1 ..]) |x| if (names.active(.{ .buffer = buffer, .node = x })) try kept.append(a, x);
         return kept.items;
@@ -250,7 +264,8 @@ pub const Code = enum {
     compile_error,
     /// Syntax that this edition has only behind a feature. `text` names the feature.
     feature_gate,
-    /// The crate asks for what its build script makes only with a system library that is not here. `text` names the library.
+    /// The crate asks for what its build script makes only with a system library that is not here. `text` names the
+    /// library.
     missing_library,
     /// Valid Rust that blaze does not handle yet. `text` names the construct.
     gap,
@@ -260,7 +275,43 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library, .missing_env => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .refused_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
+            .syntax,
+            .unresolved_import,
+            .unresolved_path,
+            .unresolved_unstable,
+            .outer_parameter,
+            .outer_label,
+            .outer_local,
+            .constant_local,
+            .shadowed,
+            .no_module,
+            .unrelated_module,
+            .dependent_parameter,
+            .module_arguments,
+            .needless_visibility,
+            .parameter_pattern,
+            .dotted_range,
+            .lifetime_name,
+            .unresolved_macro,
+            .no_rule_matched,
+            .ambiguous,
+            .private,
+            .duplicate,
+            .missing_file,
+            .refused_file,
+            .recursion_limit,
+            .invalid_attribute,
+            .malformed_attribute,
+            .attribute_arguments,
+            .attribute_count,
+            .attribute_twice,
+            .attribute_alignment,
+            .attribute_reason,
+            .attribute_since,
+            .attribute_feature,
+            .compile_error,
+            .feature_gate,
+            => .wrong,
         };
     }
 };
@@ -280,7 +331,7 @@ pub const Code = enum {
 pub const interface = {};
 
 // A single identifier parses as a type even when it names a const parameter.
-pub fn constPath(c: anytype, owner: Def, p: Place) std.mem.Allocator.Error!?tree.Index {
+pub fn constPath(c: anytype, owner: Def, p: Place) Allocator.Error!?tree.Index {
     const t = c.ast(p.buffer);
     if (p.node == .none or t.tag(p.node) != .ty_path) return null;
     const i = t.as(.ty_path, p.node).path;
@@ -317,7 +368,15 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
     const at = h.column(target, .place);
     const decl = h.ast(at.buffer);
     const generics = switch (decl.get(at.node)) {
-        inline .item_fn, .item_struct, .item_enum, .item_union, .item_type, .item_trait, .item_trait_alias, .item_const => |x| x.generics,
+        inline .item_fn,
+        .item_struct,
+        .item_enum,
+        .item_union,
+        .item_type,
+        .item_trait,
+        .item_trait_alias,
+        .item_const,
+        => |x| x.generics,
         else => return,
     };
     if (generics == .none or decl.tag(generics) != .generics) return;
@@ -340,12 +399,13 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
 // Files and expansions already number their nodes densely, so a table by node serves the crate while it is made. Few
 // nodes have a definition or an answer, so what stays has room for those only.
 pub const Places = struct {
-    const A = std.mem.Allocator;
+    const A = Allocator;
     const Slot = extern struct {
         owner: Def = Def.none,
         result: u32 = 0,
 
         const lane = 8;
+
         /// A bit for each slot that is not the default.
         inline fn used(slots: []const Slot) u8 {
             var all: [lane]Slot = @splat(.{});
@@ -355,8 +415,8 @@ pub const Places = struct {
             return @bitCast(@as(@Vector(lane, u64), read.*) != empty);
         }
     };
-    buffers: std.ArrayList([]Slot) = .empty,
-    results: std.ArrayList(Partial) = .empty,
+    buffers: ArrayList([]Slot) = .empty,
+    results: ArrayList(Partial) = .empty,
     settled: ?Settled = null,
     /// What came after `settle`: of the body that an edit put into a crate that was done.
     later: Map(Place, Later) = .empty,
@@ -375,23 +435,48 @@ pub const Places = struct {
             const i = @backingInt(p.buffer);
             if (i + 1 >= s.starts.len) return null;
             const node = @backingInt(p.node);
-            return if (node / Sparse(Def).group < s.starts[i + 1] - s.starts[i]) s.starts[i] * Sparse(Def).group + node else null;
+            return if (node / Sparse(Def).group < s.starts[i + 1] - s.starts[i])
+                s.starts[i] * Sparse(Def).group + node
+            else
+                null;
         }
     };
 
     const Small = packed struct(u64) {
-        kind: enum(u8) { def, prim, self_type, self_constructor, local, static_lifetime, inferred_lifetime, tool, err, large },
+        kind: enum(u8) {
+            def,
+            prim,
+            self_type,
+            self_constructor,
+            local,
+            static_lifetime,
+            inferred_lifetime,
+            tool,
+            err,
+            large,
+        },
         unresolved: u24,
         word: u32,
 
         /// Null: it has no room.
         fn of(buffer: ids.Buffer, r: Partial) ?Small {
-            const unresolved = std.math.cast(u24, r.unresolved) orelse return null;
+            const unresolved = math.cast(u24, r.unresolved) orelse return null;
             return switch (r.res) {
-                inline .def, .self_type, .self_constructor => |d, tag| .{ .kind = @field(@FieldType(Small, "kind"), @tagName(tag)), .unresolved = unresolved, .word = @bitCast(d) },
+                inline .def, .self_type, .self_constructor => |d, tag| .{
+                    .kind = @field(@FieldType(Small, "kind"), @tagName(tag)),
+                    .unresolved = unresolved,
+                    .word = @bitCast(d),
+                },
                 .prim => |x| .{ .kind = .prim, .unresolved = unresolved, .word = @backingInt(x) },
-                .local => |x| if (x.buffer == buffer) .{ .kind = .local, .unresolved = unresolved, .word = @backingInt(x.node) } else null,
-                inline .static_lifetime, .inferred_lifetime, .tool, .err => |_, tag| .{ .kind = @field(@FieldType(Small, "kind"), @tagName(tag)), .unresolved = unresolved, .word = 0 },
+                .local => |x| if (x.buffer == buffer)
+                    .{ .kind = .local, .unresolved = unresolved, .word = @backingInt(x.node) }
+                else
+                    null,
+                inline .static_lifetime, .inferred_lifetime, .tool, .err => |_, tag| .{
+                    .kind = @field(@FieldType(Small, "kind"), @tagName(tag)),
+                    .unresolved = unresolved,
+                    .word = 0,
+                },
                 .arbitrary_int, .qualified, .bound_lifetime, .label => null,
             };
         }
@@ -424,7 +509,7 @@ pub const Places = struct {
     }
 
     fn ensure(self: *Places, a: A, p: Place, n: usize) !*Slot {
-        std.debug.assert(self.settled == null);
+        assert(self.settled == null);
         if (self.slot(p)) |r| return r;
         // cfg_attr can materialize extra attribute paths after parsing.
         const j = @backingInt(p.node);
@@ -454,7 +539,7 @@ pub const Places = struct {
     }
 
     pub fn forget(self: *Places, p: Place) void {
-        std.debug.assert(self.settled == null);
+        assert(self.settled == null);
         if (self.slot(p)) |cell| cell.owner = .none;
     }
 
@@ -477,7 +562,7 @@ pub const Places = struct {
     pub fn record(self: *Places, a: A, p: Place, n: usize, r: Partial) !?Partial {
         if (self.settled != null) {
             const old = self.path(p);
-            if (old == null or !std.meta.eql(old.?, r)) try self.add(a, p, "result", r);
+            if (old == null or !meta.eql(old.?, r)) try self.add(a, p, "result", r);
             return old;
         }
         const cell = try self.ensure(a, p, n);
@@ -486,7 +571,7 @@ pub const Places = struct {
             self.results.items[cell.result - 1] = r;
             return old;
         }
-        if (self.results.items.len == std.math.maxInt(u32)) return error.TooManyResolutions;
+        if (self.results.items.len == math.maxInt(u32)) return error.TooManyResolutions;
         try self.results.append(a, r);
         cell.result = @intCast(self.results.items.len);
         return null;
@@ -502,11 +587,12 @@ pub const Places = struct {
             groups += (rows.len + Sparse(Def).group - 1) / Sparse(Def).group;
             for (rows) |r| owners += @intFromBool(r.owner != Def.none);
         }
-        const total = std.math.mul(u32, std.math.cast(u32, groups) orelse return error.TooManyNodes, Sparse(Def).group) catch return error.TooManyNodes;
+        const total = math.mul(u32, math.cast(u32, groups) orelse return error.TooManyNodes, Sparse(Def).group) catch
+            return error.TooManyNodes;
         starts[starts.len - 1] = @intCast(groups);
         var defs: Sparse(Def).Builder = try .init(a, total, owners);
         var results: Sparse(Small).Builder = try .init(a, total, self.results.items.len);
-        var rest: std.ArrayList(Partial) = .empty;
+        var rest: ArrayList(Partial) = .empty;
         for (self.buffers.items, starts[0 .. starts.len - 1], 0..) |rows, start, i| {
             const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(i)));
             var from: usize = 0;
@@ -527,7 +613,12 @@ pub const Places = struct {
                 }
             }
         }
-        self.* = .{ .settled = .{ .starts = starts, .owners = defs.finish(), .results = results.finish(), .large = rest.items } };
+        self.* = .{ .settled = .{
+            .starts = starts,
+            .owners = defs.finish(),
+            .results = results.finish(),
+            .large = rest.items,
+        } };
     }
 };
 
@@ -539,18 +630,28 @@ test "rust.names settled places give what was recorded" {
     const n = 70;
     const of = struct {
         fn of(b: usize, node: usize) Place {
-            return .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(node))) };
+            return .{
+                .buffer = @fromBackingInt(@as(u32, @intCast(b))),
+                .node = @fromBackingInt(@as(u32, @intCast(node))),
+            };
         }
     }.of;
     const d: Def = .{ .crate = 3, .index = 9 };
     const cases = [_]Partial{
-        .{ .res = .{ .def = d }, .unresolved = 2 },                     .{ .res = .{ .arbitrary_int = .{ .signed = true, .bits = 7 } } },
-        .{ .res = .{ .prim = .f128 }, .unresolved = 1 },                .{ .res = .{ .self_type = d } },
-        .{ .res = .{ .qualified = of(1, 5) } },                         .{ .res = .{ .self_constructor = d } },
-        .{ .res = .{ .local = of(0, 5) } },                             .{ .res = .{ .local = of(2, 5) } },
-        .{ .res = .static_lifetime },                                   .{ .res = .inferred_lifetime },
-        .{ .res = .{ .bound_lifetime = .{ .depth = 1, .index = 2 } } }, .{ .res = .{ .label = of(2, 1) } },
-        .{ .res = .tool },                                              .{ .res = .err, .unresolved = std.math.maxInt(u32) },
+        .{ .res = .{ .def = d }, .unresolved = 2 },
+        .{ .res = .{ .arbitrary_int = .{ .signed = true, .bits = 7 } } },
+        .{ .res = .{ .prim = .f128 }, .unresolved = 1 },
+        .{ .res = .{ .self_type = d } },
+        .{ .res = .{ .qualified = of(1, 5) } },
+        .{ .res = .{ .self_constructor = d } },
+        .{ .res = .{ .local = of(0, 5) } },
+        .{ .res = .{ .local = of(2, 5) } },
+        .{ .res = .static_lifetime },
+        .{ .res = .inferred_lifetime },
+        .{ .res = .{ .bound_lifetime = .{ .depth = 1, .index = 2 } } },
+        .{ .res = .{ .label = of(2, 1) } },
+        .{ .res = .tool },
+        .{ .res = .err, .unresolved = math.maxInt(u32) },
     };
     var places: Places = .{};
     for ([_]usize{ n, 0, 3 }) |rows| try places.addBuffer(a, rows);
@@ -563,20 +664,30 @@ test "rust.names settled places give what was recorded" {
     // A buffer can get more nodes.
     try places.put(a, of(1, 2), 40, d);
     for (0..2) |round| {
-        for (0..4) |b| for (0..n + 40) |i| {
-            const p = of(b, i);
-            const def: ?Def = if (b == 0 and i % 3 == 0 and i / 3 < cases.len and i != 3) .{ .crate = 1, .index = @intCast(i / 3) } else if (b == 1 and i == 2) d else null;
-            try t.expectEqual(def, places.get(p));
-            try t.expectEqual(@as(?Partial, if (b == 0 and i % 5 == 0 and i / 5 < cases.len) cases[i / 5] else null), places.path(p));
-        };
+        for (0..4) |b| {
+            for (0..n + 40) |i| {
+                const p = of(b, i);
+                const def: ?Def = if (b == 0 and i % 3 == 0 and i / 3 < cases.len and i != 3)
+                    .{ .crate = 1, .index = @intCast(i / 3) }
+                else if (b == 1 and i == 2)
+                    d
+                else
+                    null;
+                try t.expectEqual(def, places.get(p));
+                try t.expectEqual(
+                    @as(?Partial, if (b == 0 and i % 5 == 0 and i / 5 < cases.len) cases[i / 5] else null),
+                    places.path(p),
+                );
+            }
+        }
         if (round == 0) try places.settle(a);
     }
 }
 
 // Every visited node checks this set, but most buffers have no disabled nodes.
 pub const Inactive = struct {
-    const A = std.mem.Allocator;
-    buffers: std.ArrayList(std.ArrayList(u64)) = .empty,
+    const A = Allocator;
+    buffers: ArrayList(ArrayList(u64)) = .empty,
     /// Of a finished crate that is not edited, in place of `buffers`. Few buffers have such a node.
     settled: ?struct { spans: Sparse(Span), words: []const u64 } = null,
 
@@ -587,7 +698,7 @@ pub const Inactive = struct {
     pub fn settle(self: *Inactive, a: A, more: bool) A.Error!void {
         const from = self.buffers.items;
         if (more) {
-            const lists = try a.alloc(std.ArrayList(u64), from.len);
+            const lists = try a.alloc(ArrayList(u64), from.len);
             for (lists, from) |*to, x| to.* = .fromOwnedSlice(try a.dupe(u64, x.items));
             self.buffers = .fromOwnedSlice(lists);
             return;
@@ -601,12 +712,14 @@ pub const Inactive = struct {
         const words = try a.alloc(u64, n);
         var spans: Sparse(Span).Builder = try .init(a, from.len, used);
         var at: usize = 0;
-        for (from, 0..) |x, i| if (x.items.len != 0) {
-            @memcpy(words[at..][0..x.items.len], x.items);
-            // Nodes have 32 bits, and a word holds 64 of them.
-            spans.put(@intCast(i), .{ .start = @intCast(at), .len = @intCast(x.items.len) });
-            at += x.items.len;
-        };
+        for (from, 0..) |x, i| {
+            if (x.items.len != 0) {
+                @memcpy(words[at..][0..x.items.len], x.items);
+                // Nodes have 32 bits, and a word holds 64 of them.
+                spans.put(@intCast(i), .{ .start = @intCast(at), .len = @intCast(x.items.len) });
+                at += x.items.len;
+            }
+        }
         self.* = .{ .settled = .{ .spans = spans.finish(), .words = words } };
     }
 
@@ -626,7 +739,7 @@ pub const Inactive = struct {
     }
 
     pub fn put(self: *Inactive, a: A, p: Place, _: void) A.Error!void {
-        std.debug.assert(self.settled == null);
+        assert(self.settled == null);
         const i: usize = @backingInt(p.buffer);
         const old = self.buffers.items.len;
         if (i >= old) {
@@ -655,9 +768,19 @@ test "rust.names disabled nodes stay local to their buffer across word growth" {
     try more.settle(arena.allocator(), true);
     var last = set;
     try last.settle(arena.allocator(), false);
-    for ([_]*const Inactive{ &set, &more, &last }) |x| for (0..5) |b| {
-        for (0..130) |n| try std.testing.expectEqual(b == 3 and (n == 63 or n == 128 or n == 64 or n == 0), x.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(n))) }));
-    };
+    for ([_]*const Inactive{ &set, &more, &last }) |x| {
+        for (0..5) |b| {
+            for (0..130) |n| {
+                try std.testing.expectEqual(
+                    b == 3 and (n == 63 or n == 128 or n == 64 or n == 0),
+                    x.contains(.{
+                        .buffer = @fromBackingInt(@as(u32, @intCast(b))),
+                        .node = @fromBackingInt(@as(u32, @intCast(n))),
+                    }),
+                );
+            }
+        }
+    }
 }
 
 pub const Prim = enum(u32) {
@@ -702,15 +825,15 @@ pub const Number = struct {
 };
 
 pub fn number(raw: []const u8, tag: tokens.Tag) Number {
-    std.debug.assert(tag == .int_lit or tag == .float_lit);
-    std.debug.assert(raw.len != 0);
+    assert(tag == .int_lit or tag == .float_lit);
+    assert(raw.len != 0);
     const base: u8 = if (raw.len >= 2 and raw[0] == '0') switch (raw[1]) {
         'x' => 16,
         'o' => 8,
         'b' => 2,
         else => 10,
     } else 10;
-    inline for (comptime std.meta.fieldNames(Prim)) |s| {
+    inline for (comptime meta.fieldNames(Prim)) |s| {
         if ((s[0] == 'i' or s[0] == 'u' or (s[0] == 'f' and base == 10)) and std.mem.endsWith(u8, raw, s))
             return .{ .base = base, .end = raw.len - s.len, .primitive = @field(Prim, s) };
     }
@@ -731,6 +854,7 @@ pub fn suffix(raw: []const u8, end: *usize) ?@FieldType(Res, "arbitrary_int") {
     }
     return null;
 }
+
 pub fn within(q: anytype, scope: Def, from: Def) !bool {
     var at = from;
     for (0..256) |_| {

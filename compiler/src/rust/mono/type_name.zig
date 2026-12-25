@@ -4,6 +4,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const Def = @import("../ids.zig").Def;
 const T = ty.Term;
+const mem = std.mem;
 const Args = []const ty.Arg;
 const Writer = std.Io.Writer;
 
@@ -37,7 +38,8 @@ pub fn Printer(comptime Queue: type) type {
             return at;
         }
 
-        /// Whether the body of `d` is a future's: that of an `async fn` or an async closure. An `async` block is one itself.
+        /// Whether the body of `d` is a future's: that of an `async fn` or an async closure. An `async` block is one
+        /// itself.
         fn deferred(p: *Self, d: Def) bool {
             const q = p.queue.q;
             return switch (q.kind(d)) {
@@ -66,7 +68,11 @@ pub fn Printer(comptime Queue: type) type {
 
         fn simple(p: *Self, d: Def, up: Def, args: Args) anyerror!void {
             const q = p.queue.q;
-            if (q.kind(up) == .trait and args.len != 0) try p.qualified(args[0].term(), up, args) else try p.path(up, args);
+            if (q.kind(up) == .trait and args.len != 0) {
+                try p.qualified(args[0].term(), up, args);
+            } else {
+                try p.path(up, args);
+            }
             // What stands in the body stands in the future.
             const inside = switch (q.kind(d)) {
                 .opaque_type, .param_impl, .param_type, .param_const, .param_lifetime => false,
@@ -76,7 +82,10 @@ pub fn Printer(comptime Queue: type) type {
             try p.w.writeAll("::");
             try p.w.writeAll(switch (q.kind(d)) {
                 // The future that `call_once` of an async closure makes has the place of the closure.
-                .closure => if (inside and std.meta.eql(q.column(d, .place), q.column(up, .place))) "{{call_once}}" else "{{closure}}",
+                .closure => if (inside and std.meta.eql(q.column(d, .place), q.column(up, .place)))
+                    "{{call_once}}"
+                else
+                    "{{closure}}",
                 .anon_const => "{{constant}}",
                 .constructor => "{{constructor}}",
                 .foreign_mod => "{{extern}}",
@@ -84,11 +93,33 @@ pub fn Printer(comptime Queue: type) type {
                 .use => "{{use}}",
                 .global_asm => "{{global_asm}}",
                 .impl => unreachable,
-                .module, .struct_, .union_, .enum_, .variant, .trait, .trait_alias, .type_alias, .foreign_type, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .extern_crate, .macro => q.text(q.name(d)),
+                .module,
+                .struct_,
+                .union_,
+                .enum_,
+                .variant,
+                .trait,
+                .trait_alias,
+                .type_alias,
+                .foreign_type,
+                .fn_,
+                .const_,
+                .static,
+                .assoc_type,
+                .assoc_fn,
+                .assoc_const,
+                .field,
+                .param_type,
+                .param_const,
+                .param_lifetime,
+                .extern_crate,
+                .macro,
+                => q.text(q.name(d)),
             });
         }
 
-        /// The arguments that `d` declares itself, without `Self` and without the last ones that say what the default says.
+        /// The arguments that `d` declares itself, without `Self` and without the last ones that say what the default
+        /// says.
         fn own(p: *Self, g: anytype, args: Args) !?Args {
             if (g.own.len == 0 or args.len < g.count()) return null;
             const first: usize = @intFromBool(g.has_self and g.parent == null);
@@ -177,7 +208,10 @@ pub fn Printer(comptime Queue: type) type {
             const q = p.queue.q;
             switch (p.ts.get(t)) {
                 .prim => |x| try w.writeAll(if (x == .never) "!" else @tagName(x)),
-                .arbitrary_int => |x| try w.print("{c}{d}", .{ @as(u8, if (x.value.signed) 'i' else 'u'), x.value.bits }),
+                .arbitrary_int => |x| try w.print("{c}{d}", .{
+                    @as(u8, if (x.value.signed) 'i' else 'u'),
+                    x.value.bits,
+                }),
                 inline .adt, .fn_def, .closure, .coroutine_closure, .alias => |x| try p.path(x.def, p.ts.items(x.args)),
                 .coroutine => |x| {
                     try p.path(x.def, p.ts.items(x.args));
@@ -208,7 +242,7 @@ pub fn Printer(comptime Queue: type) type {
                 },
                 .tuple => |x| {
                     if (x.names != .empty) {
-                        var names = std.mem.splitScalar(u8, q.text(x.names)[1..], ',');
+                        var names = mem.splitScalar(u8, q.text(x.names)[1..], ',');
                         try w.writeByte('{');
                         for (p.ts.items(x.elems), 0..) |elem, i| {
                             if (i != 0) try w.writeAll(", ");
@@ -225,7 +259,7 @@ pub fn Printer(comptime Queue: type) type {
                     const sig = p.ts.get(x.sig).sig;
                     if (sig.flags.is_unsafe) try w.writeAll("unsafe ");
                     const abi = q.text(sig.abi);
-                    if (abi.len != 0 and !std.mem.eql(u8, abi, "Rust")) try w.print("extern \"{s}\" ", .{abi});
+                    if (abi.len != 0 and !mem.eql(u8, abi, "Rust")) try w.print("extern \"{s}\" ", .{abi});
                     try w.writeAll("fn");
                     const tys = p.ts.items(sig.tys);
                     try p.call(tys[0 .. tys.len - 1], sig.flags.variadic, tys[tys.len - 1].term());
@@ -240,14 +274,29 @@ pub fn Printer(comptime Queue: type) type {
                 .param => try w.writeByte('_'),
                 .re_static, .re_erased, .re_param, .re_bound => try w.writeAll("'_"),
                 .ct_param => |x| try w.writeAll(q.text(x.name)),
-                .ct_int => |x| try p.number(x.ty, @as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | (@as(u64, x.w1) << 32 | x.w0)),
+                .ct_int => |x| try p.number(
+                    x.ty,
+                    @as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | (@as(u64, x.w1) << 32 | x.w0),
+                ),
                 .ct_tree => |x| try p.tree(x.ty, p.ts.items(x.fields)),
                 .ct_str => |x| try p.quoted(q.text(x.text)),
                 // rustc shows the text of the expression.
                 .ct_unevaluated => return error.GapTypeNameConstant,
                 .pattern => return error.GapTypeNamePattern,
                 .infer, .placeholder, .err, .re_infer, .re_placeholder, .ct_infer => return error.GapOpenInstance,
-                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .list,
+                .sig,
+                .is_trait,
+                .is_projection,
+                .outlives_region,
+                .outlives_ty,
+                .const_has_type,
+                .each_field,
+                .const_holds,
+                .exists_trait,
+                .exists_projection,
+                .exists_auto,
+                => return error.NotAType,
             }
         }
 
@@ -264,8 +313,9 @@ pub fn Printer(comptime Queue: type) type {
         const Named = struct {
             name: []const u8,
             term: T,
+
             fn less(_: void, x: Named, y: Named) bool {
-                return std.mem.order(u8, x.name, y.name) == .lt;
+                return mem.order(u8, x.name, y.name) == .lt;
             }
         };
 
@@ -291,12 +341,18 @@ pub fn Printer(comptime Queue: type) type {
                 first = false;
                 const args = p.ts.items(x.args);
                 const sugar = switch (q.langOf(x.trait) orelse .sized) {
-                    .@"fn", .fn_mut, .fn_once => args.len == 1 and p.ts.tag(args[0].term()) == .tuple and items.items.len == 1,
+                    .@"fn", .fn_mut, .fn_once => args.len == 1 and
+                        p.ts.tag(args[0].term()) == .tuple and
+                        items.items.len == 1,
                     else => false,
                 };
                 if (sugar) {
                     try p.path(x.trait, &.{});
-                    try p.call(p.ts.items(p.ts.get(args[0].term()).tuple.elems), false, p.ts.get(items.items[0].term).exists_projection.term.term());
+                    try p.call(
+                        p.ts.items(p.ts.get(args[0].term()).tuple.elems),
+                        false,
+                        p.ts.get(items.items[0].term).exists_projection.term.term(),
+                    );
                 } else {
                     // `Self` is no argument that a default could name.
                     const all = try a.alloc(ty.Arg, args.len + 1);
@@ -304,7 +360,7 @@ pub fn Printer(comptime Queue: type) type {
                     @memcpy(all[1..], args);
                     const shown = try p.own(try q.generics(x.trait), all) orelse &.{};
                     const implied = if (items.items.len == 0) &.{} else try p.supers(x.trait, all);
-                    std.mem.sort(Named, items.items, {}, Named.less);
+                    mem.sort(Named, items.items, {}, Named.less);
                     try p.path(x.trait, &.{});
                     var open = false;
                     for (shown) |arg| {
@@ -316,7 +372,7 @@ pub fn Printer(comptime Queue: type) type {
                         const said = p.ts.get(item.term).exists_projection;
                         const text = try of(p.queue, said.term.term());
                         for (implied) |i| {
-                            if (i.def == said.def and std.mem.eql(u8, i.text, text)) break;
+                            if (i.def == said.def and mem.eql(u8, i.text, text)) break;
                         } else {
                             try p.w.print("{s}{s} = ", .{ if (open) ", " else "<", item.name });
                             try p.term(said.term.term());
@@ -326,7 +382,7 @@ pub fn Printer(comptime Queue: type) type {
                     if (open) try p.w.writeByte('>');
                 }
             }
-            std.mem.sort(Named, autos.items, {}, Named.less);
+            mem.sort(Named, autos.items, {}, Named.less);
             for (autos.items) |auto| {
                 if (!first) try p.w.writeAll(" + ");
                 first = false;
@@ -347,7 +403,8 @@ pub fn Printer(comptime Queue: type) type {
                 // Checking the object's type has refused supertraits without end.
                 const tr, const with = above.keys()[i];
                 for (try p.queue.q.superPredicates(tr)) |pred| switch (p.ts.get(try fold.subst(p.ts, pred, with))) {
-                    .is_trait => |x| if (p.ts.items(x.args)[0].term() == T.unit) try above.put(a, .{ x.trait, x.args }, {}),
+                    .is_trait => |x| if (p.ts.items(x.args)[0].term() == T.unit)
+                        try above.put(a, .{ x.trait, x.args }, {}),
                     .is_projection => |x| try out.append(a, .{ .def = x.def, .text = try of(p.queue, x.term.term()) }),
                     else => {},
                 };
@@ -400,7 +457,12 @@ pub fn Printer(comptime Queue: type) type {
                 '\r' => try w.writeAll("\\r"),
                 '\n' => try w.writeAll("\\n"),
                 '\\' => try w.writeAll("\\\\"),
-                else => if (byte == quote) try w.print("\\{c}", .{byte}) else if (std.ascii.isPrint(byte)) try w.writeByte(byte) else try w.print("\\u{{{x}}}", .{byte}),
+                else => if (byte == quote)
+                    try w.print("\\{c}", .{byte})
+                else if (std.ascii.isPrint(byte))
+                    try w.writeByte(byte)
+                else
+                    try w.print("\\u{{{x}}}", .{byte}),
             }
         }
 
@@ -433,7 +495,9 @@ pub fn Printer(comptime Queue: type) type {
                         return p.quoted(text);
                     }
                     const slice = p.ts.get(x.ty);
-                    if (slice == .slice and slice.slice.elem == T.prim(.u8)) return p.bytes(p.ts.items(inner.ct_tree.fields));
+                    if (slice == .slice and slice.slice.elem == T.prim(.u8)) {
+                        return p.bytes(p.ts.items(inner.ct_tree.fields));
+                    }
                     try w.writeByte('&');
                     try p.term(fields[0].term());
                 },

@@ -1,8 +1,8 @@
 //! What `pkg-config` answers. It knows the system libraries of `fast/system_libraries.zig` first, and then on Linux
 //! those of this machine, as D192 lets a compile read the Apple SDK: the driver reads the `.pc` files of pkg-config's
-//! default search path (never `PKG_CONFIG_PATH`: no answer depends on the driver's environment), and the script's record
-//! holds the digest of each that it asked for, also of one that is not there, so a change of either runs it again.
-//! A script that wanted one that is not here may fail for it, and then its refusal names it.
+//! default search path (never `PKG_CONFIG_PATH`: no answer depends on the driver's environment), and the script's
+//! record holds the digest of each that it asked for, also of one that is not there, so a change of either runs it
+//! again. A script that wanted one that is not here may fail for it, and then its refusal names it.
 const std = @import("std");
 const builtin = @import("builtin");
 const Asked = @import("probes.zig").Asked;
@@ -10,11 +10,26 @@ const system = @import("../../fast/system_libraries.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
+
+const blanks = " \t";
 
 const triple = @tagName(builtin.cpu.arch) ++ "-linux-gnu";
 /// pkg-config's own default `pc_path` on Debian and its children, and on Fedora, Enterprise Linux and openSUSE, whose
 /// 64-bit libraries are in `lib64` while `lib` has the 32-bit ones.
-pub const places = [_]S{ "/usr/local/lib/" ++ triple ++ "/pkgconfig", "/usr/local/lib/pkgconfig", "/usr/local/share/pkgconfig", "/usr/lib/" ++ triple ++ "/pkgconfig", "/usr/lib64/pkgconfig", "/usr/lib/pkgconfig", "/usr/share/pkgconfig" };
+pub const places = [_]S{
+    "/usr/local/lib/" ++ triple ++ "/pkgconfig",
+    "/usr/local/lib/pkgconfig",
+    "/usr/local/share/pkgconfig",
+    "/usr/lib/" ++ triple ++ "/pkgconfig",
+    "/usr/lib64/pkgconfig",
+    "/usr/lib/pkgconfig",
+    "/usr/share/pkgconfig",
+};
 /// What pkg-config leaves out of `--cflags` and `--libs`, and what a compile that read a library here may read after
 /// Zig's own headers.
 pub const include = [_]S{ "/usr/include/" ++ triple, "/usr/include" };
@@ -26,18 +41,22 @@ pub const Found = struct { library: ?Library, digest: [32]u8 };
 /// The names of the libraries that `args` ask about, as `answer` reads them.
 pub fn asks(a: A, args: []const S) ![]const S {
     const words = try wordsOf(a, args);
-    var names: std.ArrayList(S) = .empty;
+    var names: ArrayList(S) = .empty;
     var i: usize = 0;
     while (i < words.len) : (i += 1) {
         try names.append(a, words[i]);
-        if (i + 2 < words.len and std.mem.findAny(u8, words[i + 1], "<>=") == 0) i += 2;
+        if (i + 2 < words.len and mem.findAny(u8, words[i + 1], "<>=") == 0) i += 2;
     }
     return names.items;
 }
 
 /// pkg-config's options that take a value, which comes after `=` or as the next argument, with the comparison that each
 /// version bound makes.
-const valued = [_]struct { S, S }{ .{ "--atleast-version", ">=" }, .{ "--exact-version", "=" }, .{ "--max-version", "<=" }, .{ "--atleast-pkgconfig-version", "" }, .{ "--variable", "" }, .{ "--define-variable", "" } };
+const valued = [_]struct { S, S }{
+    .{ "--atleast-version", ">=" }, .{ "--exact-version", "=" },
+    .{ "--max-version", "<=" },     .{ "--atleast-pkgconfig-version", "" },
+    .{ "--variable", "" },          .{ "--define-variable", "" },
+};
 
 const Valued = struct { name: S, op: S, value: S, len: usize };
 
@@ -45,8 +64,10 @@ const Valued = struct { name: S, op: S, value: S, len: usize };
 fn valuedAt(args: []const S, i: usize) ?Valued {
     for (valued) |v| {
         const name, const op = v;
-        if (std.mem.eql(u8, args[i], name)) return if (i + 1 < args.len) .{ .name = name, .op = op, .value = args[i + 1], .len = 2 } else null;
-        if (std.mem.startsWith(u8, args[i], name) and args[i].len > name.len and args[i][name.len] == '=')
+        if (mem.eql(u8, args[i], name)) {
+            return if (i + 1 < args.len) .{ .name = name, .op = op, .value = args[i + 1], .len = 2 } else null;
+        }
+        if (mem.startsWith(u8, args[i], name) and args[i].len > name.len and args[i][name.len] == '=')
             return .{ .name = name, .op = op, .value = args[i][name.len + 1 ..], .len = 1 };
     }
     return null;
@@ -55,14 +76,14 @@ fn valuedAt(args: []const S, i: usize) ?Valued {
 /// The words that name libraries and bound their versions, without the values of options: in
 /// `--atleast-version 2.9.4 libxml-2.0`, `2.9.4` is no library.
 fn wordsOf(a: A, args: []const S) ![]const S {
-    var words: std.ArrayList(S) = .empty;
+    var words: ArrayList(S) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (valuedAt(args, i)) |v| {
             i += v.len - 1;
-        } else if (!std.mem.startsWith(u8, args[i], "-")) {
+        } else if (!mem.startsWith(u8, args[i], "-")) {
             // `glib-2.0 >= 2.66` comes as one argument or as three.
-            var parts = std.mem.tokenizeAny(u8, args[i], " ,\t\n");
+            var parts = mem.tokenizeAny(u8, args[i], " ,\t\n");
             while (parts.next()) |part| try words.append(a, part);
         }
     }
@@ -95,31 +116,37 @@ pub fn asked(name: S, found: Found) Asked {
 
 /// Names of libraries must be file names. The script chooses the word, and so does a `Requires`.
 fn isFileName(name: S) bool {
-    return name.len != 0 and name.len < 250 and std.mem.findAny(u8, name, "/\\:\x00") == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+    return name.len != 0 and
+        name.len < 250 and
+        mem.findAny(u8, name, "/\\:\x00") == null and
+        !mem.eql(u8, name, ".") and
+        !mem.eql(u8, name, "..");
 }
 
 /// The `-I` directories of `lib` that the C compiler may read after its answer: those of the system's packages, each
 /// by its own path. A variable that a `.pc` never sets is empty, and what is left of `-I${dir}/` is then the root.
 pub fn headers(a: A, io: Io, lib: Library) ![]const S {
-    var dirs: std.ArrayList(S) = .empty;
-    var flags = std.mem.tokenizeAny(u8, lib.cflags, " \t");
-    while (flags.next()) |flag| if (std.mem.startsWith(u8, flag, "-I")) {
-        const dir = flag[2..];
-        if (!std.mem.startsWith(u8, dir, "/usr/") and !std.mem.startsWith(u8, dir, "/opt/")) continue;
-        const real = Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => continue,
-        };
-        // No path with a link, `..` or a slash at its end is its own, so this one lies strictly inside.
-        if (std.mem.eql(u8, dir, real)) try dirs.append(a, dir);
-    };
+    var dirs: ArrayList(S) = .empty;
+    var flags = mem.tokenizeAny(u8, lib.cflags, blanks);
+    while (flags.next()) |flag| {
+        if (mem.startsWith(u8, flag, "-I")) {
+            const dir = flag[2..];
+            if (!mem.startsWith(u8, dir, "/usr/") and !mem.startsWith(u8, dir, "/opt/")) continue;
+            const real = Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            // No path with a link, `..` or a slash at its end is its own, so this one lies strictly inside.
+            if (mem.eql(u8, dir, real)) try dirs.append(a, dir);
+        }
+    }
     return dirs.items;
 }
 
-/// Those of `dirs` that are there. Debian has a directory of headers for each processor, and Fedora has none; a compiler
-/// that is granted a directory that is not there does not start.
+/// Those of `dirs` that are there. Debian has a directory of headers for each processor, and Fedora has none; a
+/// compiler that is granted a directory that is not there does not start.
 pub fn present(a: A, io: Io, dirs: []const S) ![]const S {
-    var there: std.ArrayList(S) = .empty;
+    var there: ArrayList(S) = .empty;
     for (dirs) |dir| {
         Io.Dir.cwd().access(io, dir, .{}) catch continue;
         try there.append(a, dir);
@@ -130,7 +157,7 @@ pub fn present(a: A, io: Io, dirs: []const S) ![]const S {
 fn load(a: A, io: Io, dirs: []const S, name: S, h: *std.crypto.hash.Blake3, depth: u8) !?Library {
     if (depth > 16) return null;
     const text = for (if (isFileName(name)) dirs else &.{}) |dir| {
-        const path = try std.fmt.allocPrint(a, "{s}/{s}.pc", .{ dir, name });
+        const path = try fmt.allocPrint(a, "{s}/{s}.pc", .{ dir, name });
         break Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             else => return err,
@@ -146,48 +173,50 @@ fn load(a: A, io: Io, dirs: []const S, name: S, h: *std.crypto.hash.Blake3, dept
     var vars: std.StringHashMapUnmanaged(S) = .empty;
     var lib: Library = .{ .name = name, .version = "" };
     var requires: S = "";
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw[0 .. std.mem.findScalar(u8, raw, '#') orelse raw.len], " \t\r");
-        const at = std.mem.findAny(u8, line, "=:") orelse continue;
-        const key = std.mem.trim(u8, line[0..at], " \t");
-        const value = try expand(a, &vars, std.mem.trim(u8, line[at + 1 ..], " \t"));
+        const line = mem.trim(u8, raw[0 .. mem.findScalar(u8, raw, '#') orelse raw.len], " \t\r");
+        const at = mem.findAny(u8, line, "=:") orelse continue;
+        const key = mem.trim(u8, line[0..at], blanks);
+        const value = try expand(a, &vars, mem.trim(u8, line[at + 1 ..], blanks));
         if (line[at] == '=') {
             try vars.put(a, key, value);
-        } else if (std.mem.eql(u8, key, "Version")) {
+        } else if (mem.eql(u8, key, "Version")) {
             lib.version = value;
-        } else if (std.mem.eql(u8, key, "Cflags")) {
+        } else if (mem.eql(u8, key, "Cflags")) {
             lib.cflags = try drop(a, value, "-I", &include);
-        } else if (std.mem.eql(u8, key, "Libs")) {
+        } else if (mem.eql(u8, key, "Libs")) {
             lib.libs = try drop(a, value, "-L", &lib_dirs);
-        } else if (std.mem.eql(u8, key, "Requires")) {
+        } else if (mem.eql(u8, key, "Requires")) {
             requires = value;
         }
     }
-    var words = std.mem.tokenizeAny(u8, requires, " ,\t");
+    var words = mem.tokenizeAny(u8, requires, " ,\t");
     while (words.next()) |word| {
         // `glib-2.0 >= 2.66`: the bound is the script's to check.
-        if (std.mem.findAny(u8, word, "<>=!") == 0) {
+        if (mem.findAny(u8, word, "<>=!") == 0) {
             _ = words.next();
             continue;
         }
         const more = try load(a, io, dirs, word, h, depth + 1) orelse return null;
-        lib.cflags = std.mem.trim(u8, try std.mem.join(a, " ", &.{ lib.cflags, more.cflags }), " ");
-        lib.libs = std.mem.trim(u8, try std.mem.join(a, " ", &.{ lib.libs, more.libs }), " ");
+        lib.cflags = mem.trim(u8, try mem.join(a, " ", &.{ lib.cflags, more.cflags }), " ");
+        lib.libs = mem.trim(u8, try mem.join(a, " ", &.{ lib.libs, more.libs }), " ");
     }
     return lib;
 }
 
 /// `${name}` by the variables above it.
 fn expand(a: A, vars: *const std.StringHashMapUnmanaged(S), text: S) !S {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) {
-        if (std.mem.startsWith(u8, text[i..], "${")) if (std.mem.findScalarPos(u8, text, i, '}')) |end| {
-            try out.appendSlice(a, vars.get(text[i + 2 .. end]) orelse "");
-            i = end + 1;
-            continue;
-        };
+        if (mem.startsWith(u8, text[i..], "${")) {
+            if (mem.findScalarPos(u8, text, i, '}')) |end| {
+                try out.appendSlice(a, vars.get(text[i + 2 .. end]) orelse "");
+                i = end + 1;
+                continue;
+            }
+        }
         try out.append(a, text[i]);
         i += 1;
     }
@@ -196,13 +225,13 @@ fn expand(a: A, vars: *const std.StringHashMapUnmanaged(S), text: S) !S {
 
 /// Without `-Ldir` or `-Idir` for the directories that every compile or link has.
 fn drop(a: A, flags: S, prefix: S, dirs: []const S) !S {
-    var kept: std.ArrayList(S) = .empty;
-    var it = std.mem.tokenizeAny(u8, flags, " \t");
+    var kept: ArrayList(S) = .empty;
+    var it = mem.tokenizeAny(u8, flags, blanks);
     next: while (it.next()) |flag| {
-        if (std.mem.startsWith(u8, flag, prefix)) for (dirs) |dir| if (std.mem.eql(u8, flag[prefix.len..], dir)) continue :next;
+        if (mem.startsWith(u8, flag, prefix)) for (dirs) |dir| if (mem.eql(u8, flag[prefix.len..], dir)) continue :next;
         try kept.append(a, flag);
     }
-    return std.mem.join(a, " ", kept.items);
+    return mem.join(a, " ", kept.items);
 }
 
 /// A part of the tool set. Its digest covers every field.
@@ -210,13 +239,13 @@ pub const Library = struct { name: S, version: S, cflags: S = "", libs: S = "" }
 
 /// What a program for this system may load.
 pub fn of(target: S) []const Library {
-    return if (std.mem.endsWith(u8, target, "-linux-gnu")) &linux else &.{};
+    return if (mem.endsWith(u8, target, "-linux-gnu")) &linux else &.{};
 }
 
 /// Whether a program for `target`, a Rust target, runs on this machine, so that a library of this machine is one that
 /// it may link. The `.pc` files of an x86-64 machine say nothing of a program for aarch64.
 pub fn here(target: S) bool {
-    return builtin.os.tag == .linux and std.mem.eql(u8, target, @tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu");
+    return builtin.os.tag == .linux and mem.eql(u8, target, @tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu");
 }
 
 /// No row has `cflags`: a program that needs only the file needs no header.
@@ -260,53 +289,62 @@ pub fn answer(a: A, have: []const Library, args: []const S) !Answer {
                 bound = v;
                 exists = true;
             }
-        } else if (!std.mem.startsWith(u8, arg, "-")) {
+        } else if (!mem.startsWith(u8, arg, "-")) {
             continue;
-        } else if (std.mem.eql(u8, arg, "--modversion")) {
+        } else if (mem.eql(u8, arg, "--modversion")) {
             modversion = true;
-        } else if (std.mem.eql(u8, arg, "--cflags")) {
+        } else if (mem.eql(u8, arg, "--cflags")) {
             cflags = true;
-        } else if (std.mem.eql(u8, arg, "--libs")) {
+        } else if (mem.eql(u8, arg, "--libs")) {
             libs = true;
-        } else if (std.mem.eql(u8, arg, "--exists")) {
+        } else if (mem.eql(u8, arg, "--exists")) {
             exists = true;
         } else {
-            for ([_]S{ "--print-errors", "--short-errors", "--silence-errors", "--static", "--print-system-libs", "--print-system-cflags" }) |known| {
-                if (std.mem.eql(u8, arg, known)) break;
+            for ([_]S{
+                "--print-errors",      "--short-errors",        "--silence-errors", "--static",
+                "--print-system-libs", "--print-system-cflags",
+            }) |known| {
+                if (mem.eql(u8, arg, known)) break;
             } else odd = arg;
         }
     }
     const words = try wordsOf(a, args);
-    var wants: std.ArrayList(Want) = .empty;
+    var wants: ArrayList(Want) = .empty;
     var i: usize = 0;
     while (i < words.len) {
-        const compares = i + 2 < words.len and std.mem.findAny(u8, words[i + 1], "<>=") == 0;
+        const compares = i + 2 < words.len and mem.findAny(u8, words[i + 1], "<>=") == 0;
         if (compares) {
             try wants.append(a, .{ .name = words[i], .op = words[i + 1], .version = words[i + 2] });
             i += 3;
         } else {
-            try wants.append(a, if (bound) |b| .{ .name = words[i], .op = b.op, .version = b.value } else .{ .name = words[i] });
+            try wants.append(
+                a,
+                if (bound) |b| .{ .name = words[i], .op = b.op, .version = b.value } else .{ .name = words[i] },
+            );
             i += 1;
         }
     }
     if (wants.items.len == 0) return .{ .unknown = odd orelse "no library is named" };
-    var out: std.ArrayList(S) = .empty;
-    var missing: std.ArrayList(S) = .empty;
+    var out: ArrayList(S) = .empty;
+    var missing: ArrayList(S) = .empty;
     for (wants.items) |want| {
         const lib = for (have) |lib| {
-            if (std.mem.eql(u8, lib.name, want.name) and satisfies(lib.version, want.op, want.version)) break lib;
+            if (mem.eql(u8, lib.name, want.name) and satisfies(lib.version, want.op, want.version)) break lib;
         } else {
-            try missing.append(a, if (want.op.len == 0) want.name else try std.mem.join(a, " ", &.{ want.name, want.op, want.version }));
+            try missing.append(
+                a,
+                if (want.op.len == 0) want.name else try mem.join(a, " ", &.{ want.name, want.op, want.version }),
+            );
             continue;
         };
         if (modversion) try out.append(a, lib.version);
         if (cflags and lib.cflags.len != 0) try out.append(a, lib.cflags);
         if (libs and lib.libs.len != 0) try out.append(a, lib.libs);
     }
-    if (missing.items.len != 0) return .{ .missing = try std.mem.join(a, ", ", missing.items) };
+    if (missing.items.len != 0) return .{ .missing = try mem.join(a, ", ", missing.items) };
     if (odd) |arg| return .{ .unknown = arg };
     if (out.items.len == 0) return .{ .stdout = if (cflags or libs) "\n" else "" };
-    return .{ .stdout = try std.mem.concat(a, u8, &.{ try std.mem.join(a, if (modversion) "\n" else " ", out.items), "\n" }) };
+    return .{ .stdout = try mem.concat(a, u8, &.{ try mem.join(a, if (modversion) "\n" else " ", out.items), "\n" }) };
 }
 
 fn satisfies(version: S, op: S, wanted: S) bool {
@@ -325,26 +363,29 @@ fn satisfies(version: S, op: S, wanted: S) bool {
 
 /// Number by number, as `2.9` is before `2.66`.
 fn compare(x: S, y: S) std.math.Order {
-    var xs = std.mem.tokenizeAny(u8, x, ".-_");
-    var ys = std.mem.tokenizeAny(u8, y, ".-_");
+    var xs = mem.tokenizeAny(u8, x, ".-_");
+    var ys = mem.tokenizeAny(u8, y, ".-_");
     while (true) {
         const l = xs.next();
         const r = ys.next();
         if (l == null or r == null) return std.math.order(@intFromBool(l != null), @intFromBool(r != null));
-        const order = if (std.fmt.parseInt(u64, l.?, 10)) |n| blk: {
-            break :blk std.math.order(n, std.fmt.parseInt(u64, r.?, 10) catch break :blk std.mem.order(u8, l.?, r.?));
-        } else |_| std.mem.order(u8, l.?, r.?);
+        const order = if (fmt.parseInt(u64, l.?, 10)) |n| blk: {
+            break :blk std.math.order(n, fmt.parseInt(u64, r.?, 10) catch break :blk mem.order(u8, l.?, r.?));
+        } else |_| mem.order(u8, l.?, r.?);
         if (order != .eq) return order;
     }
 }
 
 test "rust.host pkg-config knows the tool set's libraries and names what is missing" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const have = [_]Library{.{ .name = "glib-2.0", .version = "2.66.1", .cflags = "-I/g", .libs = "-lglib-2.0" }};
     for ([_]struct { []const S, Answer }{
-        .{ &.{ "--libs", "--cflags", "glib-2.0", "glib-2.0 >= 2.9" }, .{ .stdout = "-I/g -lglib-2.0 -I/g -lglib-2.0\n" } },
+        .{
+            &.{ "--libs", "--cflags", "glib-2.0", "glib-2.0 >= 2.9" },
+            .{ .stdout = "-I/g -lglib-2.0 -I/g -lglib-2.0\n" },
+        },
         .{ &.{ "--modversion", "glib-2.0" }, .{ .stdout = "2.66.1\n" } },
         .{ &.{ "--exists", "glib-2.0", ">=", "2.66" }, .{ .stdout = "" } },
         .{ &.{ "--libs", "glib-2.0 >= 2.70", "gio-2.0" }, .{ .missing = "glib-2.0 >= 2.70, gio-2.0" } },
@@ -359,23 +400,28 @@ test "rust.host pkg-config knows the tool set's libraries and names what is miss
         .{ &.{"--version"}, .{ .unknown = "--version" } },
         .{ &.{ "--libs-only-L", "glib-2.0" }, .{ .unknown = "--libs-only-L" } },
         .{ &.{ "--variable=prefix", "gio-2.0" }, .{ .missing = "gio-2.0" } },
-    }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, &have, case[0]));
+    }) |case| try testing.expectEqualDeep(case[1], try answer(a, &have, case[0]));
     // What the driver looks up is what `answer` reads.
     for ([_]struct { []const S, []const S }{
         .{ &.{ "--atleast-version", "2.9.4", "libxml-2.0" }, &.{"libxml-2.0"} },
         .{ &.{ "--libs", "glib-2.0 >= 2.9", "gio-2.0", "--max-version=3" }, &.{ "glib-2.0", "gio-2.0" } },
-    }) |case| try std.testing.expectEqualDeep(case[1], try asks(a, case[0]));
+    }) |case| try testing.expectEqualDeep(case[1], try asks(a, case[0]));
 }
 
 test "rust.host pkg-config reads this machine's .pc files and records what they said" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "libzip.pc", .data = "prefix=/usr\nlibdir=${prefix}/lib/" ++ triple ++ "\nincludedir=${prefix}/include\n\nName: libzip\nVersion: 1.7.3\nRequires.private: zlib\nRequires: zlib >= 1.2\nLibs: -L${libdir} -lzip\nCflags: -I${includedir} -I${libdir}/libzip/include\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "libzip.pc",
+        .data = "prefix=/usr\nlibdir=${prefix}/lib/" ++
+            triple ++
+            "\nincludedir=${prefix}/include\n\nName: libzip\nVersion: 1.7.3\nRequires.private: zlib\nRequires: zlib >= 1.2\nLibs: -L${libdir} -lzip\nCflags: -I${includedir} -I${libdir}/libzip/include\n",
+    });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "zlib.pc", .data = "prefix=/usr\nVersion: 1.3\nLibs: -lz\nCflags:\n" });
     const found = try machine(a, t.io, &.{dir}, "libzip");
     const lib = found.library.?;
@@ -385,15 +431,15 @@ test "rust.host pkg-config reads this machine's .pc files and records what they 
     try t.expectEqualDeep(Answer{ .stdout = "1.7.3\n" }, try answer(a, &.{lib}, &.{ "--modversion", "libzip" }));
     // A change of one file it read, and a library that is not there, give other answers.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "zlib.pc", .data = "prefix=/usr\nVersion: 1.3.1\nLibs: -lz\n" });
-    try t.expect(!std.mem.eql(u8, &found.digest, &(try machine(a, t.io, &.{dir}, "libzip")).digest));
+    try t.expect(!mem.eql(u8, &found.digest, &(try machine(a, t.io, &.{dir}, "libzip")).digest));
     const none = try machine(a, t.io, &.{dir}, "oniguruma");
     try t.expectEqual(null, none.library);
-    try t.expect(!std.mem.eql(u8, &none.digest, &(try machine(a, t.io, &.{dir}, "icu-uc")).digest));
+    try t.expect(!mem.eql(u8, &none.digest, &(try machine(a, t.io, &.{dir}, "icu-uc")).digest));
 }
 
 test "rust.host pkg-config takes only a file name for the name of a library, also from another library" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -407,32 +453,39 @@ test "rust.host pkg-config takes only a file name for the name of a library, als
     const dirs = [_]S{try std.fs.path.join(a, &.{ root, "places" })};
     try t.expect((try machine(a, t.io, &dirs, "x")).library != null);
     const own = try std.fs.path.join(a, &.{ root, "out", "x" });
-    for ([_]S{ "../out/x", "./x", own, "", ".", "..", "x\x00", "..\\out\\x", "C:x", &@as([300]u8, @splat('x')), "asks" }) |name| {
+    for ([_]S{
+        "../out/x", "./x",                      own,     "",
+        ".",        "..",                       "x\x00", "..\\out\\x",
+        "C:x",      &@as([300]u8, @splat('x')), "asks",
+    }) |name| {
         try t.expectEqual(null, (try machine(a, t.io, &dirs, name)).library);
     }
 }
 
 test "rust.host pkg-config lets the C compiler read only directories of the system's packages" {
-    const t = std.testing;
+    const t = testing;
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "open.pc", .data = "Version: 1\nCflags: -I${sysroot}/ -I/ -I/usr -I/usr/ -I/usr/../etc -I/opt -I/etc -I/home -I. -I -I/usr/lib/ -I/usr/lib/../lib -I/usr/none-of-it -I/usr/lib\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "open.pc",
+        .data = "Version: 1\nCflags: -I${sysroot}/ -I/ -I/usr -I/usr/ -I/usr/../etc -I/opt -I/etc -I/home -I. -I -I/usr/lib/ -I/usr/lib/../lib -I/usr/none-of-it -I/usr/lib\n",
+    });
     const lib = (try machine(a, t.io, &.{root}, "open")).library.?;
     try t.expectEqualDeep(&[_]S{"/usr/lib"}, try headers(a, t.io, lib));
     const absent = try std.fs.path.join(a, &.{ root, "absent" });
     try t.expectEqualDeep(&[_]S{root}, try present(a, t.io, &.{ absent, root }));
-    const mine = try std.fmt.allocPrint(a, "-I{s}", .{root});
-    if (!std.mem.startsWith(u8, root, "/usr/") and !std.mem.startsWith(u8, root, "/opt/"))
+    const mine = try fmt.allocPrint(a, "-I{s}", .{root});
+    if (!mem.startsWith(u8, root, "/usr/") and !mem.startsWith(u8, root, "/opt/"))
         try t.expectEqual(0, (try headers(a, t.io, .{ .name = "x", .version = "1", .cflags = mine })).len);
 }
 
 test "rust.host pkg-config answers for Linux alone what every promised system has" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const have = of("aarch64-unknown-linux-gnu");
@@ -442,17 +495,20 @@ test "rust.host pkg-config answers for Linux alone what every promised system ha
         .{ &.{ "--libs", "x11-xcb", "xi >= 1.7" }, .{ .stdout = "-lX11-xcb -lX11 -lxcb -lXi\n" } },
         .{ &.{ "--libs", "alsa >= 1.2.9" }, .{ .missing = "alsa >= 1.2.9" } },
         .{ &.{ "--libs", "alsa", "jack" }, .{ .missing = "jack" } },
-    }) |case| try std.testing.expectEqualDeep(case[1], try answer(a, have, case[0]));
+    }) |case| try testing.expectEqualDeep(case[1], try answer(a, have, case[0]));
     for ([_]S{ "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl" }) |target| {
-        try std.testing.expectEqualDeep(Answer{ .missing = "alsa" }, try answer(a, of(target), &.{ "--libs", "alsa" }));
+        try testing.expectEqualDeep(Answer{ .missing = "alsa" }, try answer(a, of(target), &.{ "--libs", "alsa" }));
     }
 }
 
 test "rust.host pkg-config asks this machine only for a program that runs on it" {
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(builtin.os.tag == .linux, here(@tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu"));
     const other = if (builtin.cpu.arch == .x86_64) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
-    for ([_]S{ other, "x86_64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-pc-windows-gnu", "wasm32-unknown-unknown" }) |target| {
+    for ([_]S{
+        other,                   "x86_64-unknown-linux-musl", "aarch64-apple-darwin",
+        "x86_64-pc-windows-gnu", "wasm32-unknown-unknown",
+    }) |target| {
         try t.expect(!here(target));
     }
 }

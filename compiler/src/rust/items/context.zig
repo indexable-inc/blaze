@@ -14,6 +14,7 @@ pub const Said = struct {
     pub fn output(s: Said) ?ty.Region {
         return if (s.several) null else s.only;
     }
+
     pub fn add(s: *Said, q: anytype, r: ty.Region, depth: u32) !void {
         var at = r;
         switch (q.types.get(r)) {
@@ -69,10 +70,15 @@ pub const Context = struct {
     errors: tree.Index = .none,
 
     pub fn hole(c: Context, q: anytype, d: Def, n: tree.Index, sort: ty.Sort) query.Error!ty.Term {
-        const table = c.holes orelse return if (q.source(d).tokens.editionAt(@backingInt(q.source(d).tree.token(n))).isBlaze())
-            q.failAt(d, n, "E0121 `_` can stand only for the errors of a function that returns `Result<T, _>`: write the type")
-        else
-            q.fail(d, "E0121");
+        const table = c.holes orelse
+            return if (q.source(d).tokens.editionAt(@backingInt(q.source(d).tree.token(n))).isBlaze())
+                q.failAt(
+                    d,
+                    n,
+                    "E0121 `_` can stand only for the errors of a function that returns `Result<T, _>`: write the type",
+                )
+            else
+                q.fail(d, "E0121");
         return table.fresh(sort, .general) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => q.failed(d, err),

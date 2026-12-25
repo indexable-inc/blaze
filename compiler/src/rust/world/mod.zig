@@ -1,5 +1,6 @@
-//! One crate as records that a database takes: its items, what each uses, and what the compiler knows of it. The format is
-//! `blaze world`'s: a JSON object a line, first the crate, then its items by file and position, then what was not read.
+//! One crate as records that a database takes: its items, what each uses, and what the compiler knows of it. The format
+//! is `blaze world`'s: a JSON object a line, first the crate, then its items by file and position, then what was not
+//! read.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const outline = @import("outline.zig");
@@ -20,6 +21,10 @@ pub const machine = @import("machine.zig");
 pub const Decision = @import("keep.zig").Decision;
 pub const hasBody = bodies.hasBody;
 pub const fact = @import("fact.zig");
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const json = std.json;
+const mem = std.mem;
 
 pub const version = 1;
 pub const Claim = bodies.Claim;
@@ -28,7 +33,7 @@ pub const Claim = bodies.Claim;
 /// for review, never permission to merge two declarations.
 pub const Copies = struct {
     const Item = struct { package: S, id: S };
-    groups: std.AutoArrayHashMapUnmanaged(digest.Pair, std.ArrayList(Item)) = .empty,
+    groups: std.AutoArrayHashMapUnmanaged(digest.Pair, ArrayList(Item)) = .empty,
 
     pub fn collect(c: *Copies, a: A, package: S, w: *const World) !void {
         for (w.used, 0..) |used, i| {
@@ -79,9 +84,10 @@ pub const World = struct {
     /// By definition, then by place.
     facts: []const bodies.Fact,
     table: []const fact.Row = &.{},
-    claims: []const std.ArrayList(Claim),
+    claims: []const ArrayList(Claim),
     unsafe_count: usize,
-    /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing is kept.
+    /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing
+    /// is kept.
     made: ?@FieldType(Keep, "made") = null,
 
     /// `a` keeps all of it, and `backing` has what one body needs. Files are shown from `dir`.
@@ -89,13 +95,22 @@ pub const World = struct {
         return query(a, backing, db, c, dir, read, keeping, null);
     }
 
-    pub fn query(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping, request: ?fact.Request) !World {
+    pub fn query(
+        a: A,
+        backing: A,
+        db: *Database,
+        c: *const Crate,
+        dir: S,
+        read: Read,
+        keeping: ?reuse.Keeping,
+        request: ?fact.Request,
+    ) !World {
         const o = try a.create(outline.Outline);
         o.* = try .of(a, c, dir, read);
         var uses: Uses = try .of(a, o);
         var kept: ?Keep = if (keeping) |x| try .of(a, undefined, db.symbols, x, &uses) else null;
-        var table: std.ArrayList(fact.Row) = .empty;
-        const claims = try a.alloc(std.ArrayList(Claim), o.definitions.len);
+        var table: ArrayList(fact.Row) = .empty;
+        const claims = try a.alloc(ArrayList(Claim), o.definitions.len);
         @memset(claims, .empty);
         const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null, claims, request, &table);
         var unsafe_count: usize = 0;
@@ -103,7 +118,17 @@ pub const World = struct {
             if (f.name == .unsafe) unsafe_count += 1;
         }
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .table = table.items, .claims = claims, .unsafe_count = unsafe_count, .made = if (kept) |*k| k.made else null };
+        return .{
+            .outline = o,
+            .uses = uses,
+            .used = used,
+            .digests = try digest.all(a, o, used),
+            .facts = facts,
+            .table = table.items,
+            .claims = claims,
+            .unsafe_count = unsafe_count,
+            .made = if (kept) |*k| k.made else null,
+        };
     }
 
     pub const Rename = union(enum) { edits: []const @import("../check.zig").Edit, refusal: S };
@@ -113,23 +138,23 @@ pub const World = struct {
     pub fn rename(w: *const World, a: A, id: S, label: S) !Rename {
         const o = w.outline;
         const x = for (o.definitions) |item| {
-            if (std.mem.eql(u8, item.id, id)) break item;
+            if (mem.eql(u8, item.id, id)) break item;
         } else return .{ .refusal = "no such definition in this crate" };
         if (x.def == Def.none or !o.isSource(x.place.buffer) or o.c.column(x.def, .kind) != .fn_)
             return .{ .refusal = "select a free function written in source" };
         const tr = o.c.ast(x.place.buffer);
         if (tr.tag(x.place.node) != .item_fn) return .{ .refusal = "expected a function declaration" };
         const f = tr.as(.item_fn, x.place.node);
-        if (f.vis != .none or f.flags.is_extern or std.mem.eql(u8, x.name, "main"))
+        if (f.vis != .none or f.flags.is_extern or mem.eql(u8, x.name, "main"))
             return .{ .refusal = "cannot establish all external uses of this function" };
         var lex = try @import("../syntax/lexer.zig").lex(a, label);
         defer lex.deinit(a);
         if (lex.invalid_count != 0 or lex.tokens.len != 2 or lex.tokens.items(.tag)[0] != .ident or
-            lex.slice(label, 0).len != label.len or std.mem.eql(u8, label, "_"))
+            lex.slice(label, 0).len != label.len or mem.eql(u8, label, "_"))
             return .{ .refusal = "choose one non-keyword identifier" };
-        var edits: std.ArrayList(@import("../check.zig").Edit) = .empty;
-        const link = try std.fmt.allocPrint(a, "[`{s}`]", .{id});
-        const short = try std.fmt.allocPrint(a, "[`{s}`]", .{x.name});
+        var edits: ArrayList(@import("../check.zig").Edit) = .empty;
+        const link = try fmt.allocPrint(a, "[`{s}`]", .{id});
+        const short = try fmt.allocPrint(a, "[`{s}`]", .{x.name});
         var declaration = false;
         for (o.files, 0..) |file, index| {
             const b = file.buffer;
@@ -143,29 +168,49 @@ pub const World = struct {
                     const local = tag == .doc_outer and owner.parent == x.parent;
                     for ([_]S{ link, short }, 0..) |needle, k| {
                         if (k == 1 and !local) continue;
-                        var it = std.mem.splitSequence(u8, doc, needle);
+                        var it = mem.splitSequence(u8, doc, needle);
                         while (it.next()) |_| {
                             const end = it.index orelse break;
                             const pos = o.start(b, token) + end - 2 - x.name.len;
-                            try edits.append(a, .{ .file = path, .original = file.bytes, .start = pos, .end = pos + x.name.len, .text = label });
+                            try edits.append(a, .{
+                                .file = path,
+                                .original = file.bytes,
+                                .start = pos,
+                                .end = pos + x.name.len,
+                                .text = label,
+                            });
                         }
                     }
                     continue;
                 }
                 if (tag != .ident and tag != .raw_ident) continue;
                 const word = v.word(token);
-                if (std.mem.eql(u8, word, label)) return .{ .refusal = try std.fmt.allocPrint(a, "{s} is already used in {s} at byte {d}", .{ label, path, o.start(b, token) }) };
-                if (!std.mem.eql(u8, word, x.name)) continue;
+                if (mem.eql(u8, word, label)) {
+                    return .{ .refusal = try fmt.allocPrint(a, "{s} is already used in {s} at byte {d}", .{
+                        label,
+                        path,
+                        o.start(b, token),
+                    }) };
+                }
+                if (!mem.eql(u8, word, x.name)) continue;
                 switch (w.uses.meaning(@intCast(index), token)) {
                     .item => |d| if (d != x.def) continue,
                     .nothing => continue,
-                    .off, .dead, .typed, .several, .unknown => return .{ .refusal = "an occurrence is inactive or unresolved" },
+                    .off, .dead, .typed, .several, .unknown => return .{
+                        .refusal = "an occurrence is inactive or unresolved",
+                    },
                 }
                 if (w.uses.shorthand.contains(.{ .buffer = b, .token = token }))
                     return .{ .refusal = "a shorthand field needs an explicit binding" };
                 if (b == x.place.buffer and token == @backingInt(f.name)) declaration = true;
                 const pos = o.start(b, token);
-                try edits.append(a, .{ .file = path, .original = file.bytes, .start = pos, .end = pos + o.spelling(b, token).len, .text = label });
+                try edits.append(a, .{
+                    .file = path,
+                    .original = file.bytes,
+                    .start = pos,
+                    .end = pos + o.spelling(b, token).len,
+                    .text = label,
+                });
             }
         }
         if (!declaration) return .{ .refusal = "the declaration has no unique source location" };
@@ -201,7 +246,7 @@ pub const World = struct {
             if (path.res != .prim or path.res.prim == .str) return null;
             label.* = o.spelling(b, @backingInt(bound.name));
         }
-        var edits: std.ArrayList(check.Edit) = .empty;
+        var edits: ArrayList(check.Edit) = .empty;
         var calls: usize = 0;
         var refs: usize = 0;
         for (o.c.sources(), 0..) |*src, index| {
@@ -217,7 +262,10 @@ pub const World = struct {
                 if (t.tag(n) != .expr_call) continue;
                 const call = t.as(.expr_call, n);
                 if (t.tag(call.callee) != .expr_path) continue;
-                const callee = @import("../names/late.zig").functionTarget(o.c, .{ .buffer = buffer, .node = call.callee }) orelse continue;
+                const callee = @import("../names/late.zig").functionTarget(o.c, .{
+                    .buffer = buffer,
+                    .node = call.callee,
+                }) orelse continue;
                 if (callee != x.def) continue;
                 if (home == outline.none or call.args.len != labels.len) return null;
                 const first = @backingInt(t.token(call.callee));
@@ -225,9 +273,11 @@ pub const World = struct {
                 if (!view.tokens.editionAt(first).isBlaze() or view.tokens.tags[first + 1] != .l_paren) return null;
                 const path = o.files[home].path;
                 for (t.list(call.args), labels) |arg, label| {
-                    if (t.tag(arg) == .expr_struct_field or t.tag(arg) == .expr_mode or t.tag(arg) == .expr_attrs) return null;
+                    if (t.tag(arg) == .expr_struct_field or t.tag(arg) == .expr_mode or t.tag(arg) == .expr_attrs) {
+                        return null;
+                    }
                     const pos = o.start(buffer, @backingInt(t.token(arg)));
-                    const insert = try std.fmt.allocPrint(a, "{s}: ", .{label});
+                    const insert = try fmt.allocPrint(a, "{s}: ", .{label});
                     try edits.append(a, .{ .file = path, .start = pos, .end = pos, .text = insert });
                 }
                 calls += 1;
@@ -239,11 +289,11 @@ pub const World = struct {
 
     pub fn writeFacts(w: *const World, to: *Writer) !void {
         for (w.table) |row| {
-            try std.json.Stringify.value(row, .{}, to);
+            try json.Stringify.value(row, .{}, to);
             try to.writeByte('\n');
         }
         for (w.outline.unread.items) |x| {
-            try std.json.Stringify.value(.{ .unread = x }, .{}, to);
+            try json.Stringify.value(.{ .unread = x }, .{}, to);
             try to.writeByte('\n');
         }
     }
@@ -256,19 +306,23 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, @field(header, f));
         }
-        inline for (.{ "program", "tests" }) |f| if (@field(header, f)) |x| {
-            try to.writeAll(",\"" ++ f ++ "\":");
-            try string(to, x);
-        };
+        inline for (.{ "program", "tests" }) |f| {
+            if (@field(header, f)) |x| {
+                try to.writeAll(",\"" ++ f ++ "\":");
+                try string(to, x);
+            }
+        }
         try to.print(",\"unsafe_count\":{d},\"known\":[", .{w.unsafe_count});
-        for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
+        for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| {
+            try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
+        }
         try to.writeAll("],\"cfg\":");
         try list(to, try active(a, o.c.unkeyed.cfg));
         try to.writeAll(",\"files\":[");
         var before: S = "";
         for (o.files, 0..) |f, i| {
             // One file can be two modules.
-            if (i != 0 and std.mem.eql(u8, before, f.path)) continue;
+            if (i != 0 and mem.eql(u8, before, f.path)) continue;
             before = f.path;
             try to.writeAll(if (i == 0) "{\"path\":" else ",{\"path\":");
             try string(to, f.path);
@@ -277,7 +331,7 @@ pub const World = struct {
             try to.print(",\"digest\":\"{x}\",\"size\":{d}}}", .{ sum, f.bytes.len });
         }
         try to.writeAll("]}\n");
-        var unread: std.ArrayList(outline.Unread) = .empty;
+        var unread: ArrayList(outline.Unread) = .empty;
         try unread.appendSlice(a, o.unread.items);
         var facts = w.facts;
         for (0..o.definitions.len) |i| {
@@ -302,7 +356,14 @@ pub const World = struct {
         try to.writeAll("]}\n");
     }
 
-    fn definition(w: *const World, a: A, i: u32, facts: []const bodies.Fact, unread: *std.ArrayList(outline.Unread), to: *Writer) !void {
+    fn definition(
+        w: *const World,
+        a: A,
+        i: u32,
+        facts: []const bodies.Fact,
+        unread: *ArrayList(outline.Unread),
+        to: *Writer,
+    ) !void {
         const o = w.outline;
         const x = &o.definitions[i];
         const file = o.homes[@backingInt(x.place.buffer)].file;
@@ -315,12 +376,18 @@ pub const World = struct {
         if (file == outline.none) try to.writeAll(",\"file\":null,\"span\":null") else {
             try to.writeAll(",\"file\":");
             try string(to, o.files[file].path);
-            const span: [2]u32 = if (x.parent == outline.none) .{ 0, @intCast(o.files[file].bytes.len) } else o.span(x.place.buffer, x.extent);
+            const span: [2]u32 = if (x.parent == outline.none)
+                .{ 0, @intCast(o.files[file].bytes.len) }
+            else
+                o.span(x.place.buffer, x.extent);
             try to.print(",\"span\":[{d},{d}]", .{ span[0], span[1] });
         }
         try to.writeAll(",\"made_by\":");
         try reference(to, o, x.maker);
-        try to.print(",\"head\":\"{x}\",\"body\":\"{x}\",\"uses\":{{\"head\":", .{ w.digests[i].head, w.digests[i].body });
+        try to.print(",\"head\":\"{x}\",\"body\":\"{x}\",\"uses\":{{\"head\":", .{
+            w.digests[i].head,
+            w.digests[i].body,
+        });
         try list(to, w.used[i].head);
         try to.writeAll(",\"body\":");
         try list(to, w.used[i].body);
@@ -340,7 +407,9 @@ pub const World = struct {
                 }
                 const tag = v.tokens.tags[token];
                 if (tag == .bang and token >= macro) switch (v.tokens.tags[token + 1]) {
-                    .l_paren, .l_bracket, .l_brace => if (token > x.extent.first and v.tokens.tags[token - 1] == .ident) {
+                    .l_paren, .l_bracket, .l_brace => if (token > x.extent.first and
+                        v.tokens.tags[token - 1] == .ident)
+                    {
                         macro = v.mate(token + 1);
                     },
                     else => {},
@@ -356,21 +425,36 @@ pub const World = struct {
                     },
                     .dead => try w.unresolved(x, token, .off, &n, &lost, to),
                     .several => try w.unresolved(x, token, .several, &n, &lost, to),
-                    .typed => try w.unresolved(x, token, if (token > 0 and v.tokens.tags[token - 1] == .dot) .receiver else .typed, &n, &lost, to),
+                    .typed => try w.unresolved(
+                        x,
+                        token,
+                        if (token > 0 and v.tokens.tags[token - 1] == .dot) .receiver else .typed,
+                        &n,
+                        &lost,
+                        to,
+                    ),
                     .item => |d| {
                         const at = o.start(x.place.buffer, token);
-                        try to.print("{s}[{d},{d},", .{ if (n == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len });
+                        try to.print("{s}[{d},{d},", .{
+                            if (n == 0) "" else ",",
+                            at,
+                            at + o.spelling(x.place.buffer, token).len,
+                        });
                         n += 1;
                         try string(to, try o.names.get(d));
-                        if (w.uses.shorthand.contains(.{ .buffer = x.place.buffer, .token = token })) try to.writeAll(",\"shorthand\"");
+                        if (w.uses.shorthand.contains(.{ .buffer = x.place.buffer, .token = token })) {
+                            try to.writeAll(",\"shorthand\"");
+                        }
                         try to.writeByte(']');
                     },
                 }
             }
-            for (lost, std.enums.values(Lost)) |yes, why| if (yes) try unread.append(a, .{ .id = x.id, .why = why.text() });
+            for (lost, std.enums.values(Lost)) |yes, why| {
+                if (yes) try unread.append(a, .{ .id = x.id, .why = why.text() });
+            }
         }
         try to.writeAll("],\"claims\":");
-        try std.json.Stringify.value(w.claims[i].items, .{ .emit_null_optional_fields = false }, to);
+        try json.Stringify.value(w.claims[i].items, .{ .emit_null_optional_fields = false }, to);
         try to.writeAll(",\"facts\":[");
         for (facts, 0..) |f, k| {
             try to.print("{s}{{\"fact\":\"{t}\",\"at\":", .{ if (k == 0) "" else ",", f.name });
@@ -405,10 +489,23 @@ pub const World = struct {
         }
     };
 
-    fn unresolved(w: *const World, x: *const outline.Definition, token: u32, why: Lost, n: *usize, lost: *[std.enums.values(Lost).len]bool, to: *Writer) !void {
+    fn unresolved(
+        w: *const World,
+        x: *const outline.Definition,
+        token: u32,
+        why: Lost,
+        n: *usize,
+        lost: *[std.enums.values(Lost).len]bool,
+        to: *Writer,
+    ) !void {
         const o = w.outline;
         const at = o.start(x.place.buffer, token);
-        try to.print("{s}[{d},{d},\"unresolved\",\"{s}\"]", .{ if (n.* == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len, why.text() });
+        try to.print("{s}[{d},{d},\"unresolved\",\"{s}\"]", .{
+            if (n.* == 0) "" else ",",
+            at,
+            at + o.spelling(x.place.buffer, token).len,
+            why.text(),
+        });
         n.* += 1;
         lost[@backingInt(why)] = true;
     }
@@ -416,20 +513,22 @@ pub const World = struct {
 
 /// What `cfg` says yes to, sorted and as it is written there.
 fn active(a: A, set: @import("../names/cfg.zig").Set) ![]const S {
-    var out: std.ArrayList(S) = .empty;
+    var out: ArrayList(S) = .empty;
     try out.appendSlice(a, set.flags);
-    for (set.values) |v| try out.append(a, try std.fmt.allocPrint(a, "{s}=\"{s}\"", .{ v.key, v.value }));
-    for (set.features) |f| try out.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{f}));
-    std.mem.sort(S, out.items, {}, struct {
+    for (set.values) |v| try out.append(a, try fmt.allocPrint(a, "{s}=\"{s}\"", .{ v.key, v.value }));
+    for (set.features) |f| try out.append(a, try fmt.allocPrint(a, "feature=\"{s}\"", .{f}));
+    mem.sort(S, out.items, {}, struct {
         fn before(_: void, x: S, y: S) bool {
-            return std.mem.lessThan(u8, x, y);
+            return mem.lessThan(u8, x, y);
         }
     }.before);
     var n: usize = 0;
-    for (out.items) |x| if (n == 0 or !std.mem.eql(u8, out.items[n - 1], x)) {
-        out.items[n] = x;
-        n += 1;
-    };
+    for (out.items) |x| {
+        if (n == 0 or !mem.eql(u8, out.items[n - 1], x)) {
+            out.items[n] = x;
+            n += 1;
+        }
+    }
     return out.items[0..n];
 }
 
@@ -440,12 +539,14 @@ fn grouped(a: A, o: *outline.Outline, uses: *const Uses) ![]const digest.UsesOf 
     defer a.free(flat);
     var it = uses.all.keyIterator();
     var n: usize = 0;
-    while (it.next()) |x| : (n += 1) flat[n] = .{ .owner = x.owner, .hidden = x.hidden, .name = try o.names.get(x.target) };
-    std.mem.sort(Named, flat, {}, struct {
+    while (it.next()) |x| : (n += 1) {
+        flat[n] = .{ .owner = x.owner, .hidden = x.hidden, .name = try o.names.get(x.target) };
+    }
+    mem.sort(Named, flat, {}, struct {
         fn before(_: void, x: Named, y: Named) bool {
             if (x.owner != y.owner) return x.owner < y.owner;
             if (x.hidden != y.hidden) return x.hidden < y.hidden;
-            return std.mem.lessThan(u8, x.name, y.name);
+            return mem.lessThan(u8, x.name, y.name);
         }
     }.before);
     const names = try a.alloc(S, flat.len);
@@ -464,7 +565,7 @@ fn grouped(a: A, o: *outline.Outline, uses: *const Uses) ![]const digest.UsesOf 
 }
 
 fn string(to: *Writer, s: S) !void {
-    try std.json.Stringify.encodeJsonString(s, .{}, to);
+    try json.Stringify.encodeJsonString(s, .{}, to);
 }
 
 fn list(to: *Writer, names: []const S) !void {
@@ -501,13 +602,15 @@ pub fn openClaims(a: A, units: []const Asked) ![]const OpenClaim {
         const w = try unit.made;
         var it = w.uses.all.keyIterator();
         while (it.next()) |use| {
-            if (use.hidden != 0 and w.uses.all.contains(.{ .owner = use.owner, .hidden = 0, .target = use.target })) continue;
+            if (use.hidden != 0 and w.uses.all.contains(.{ .owner = use.owner, .hidden = 0, .target = use.target })) {
+                continue;
+            }
             const count = try counts.getOrPut(a, use.target);
             if (!count.found_existing) count.value_ptr.* = 0;
             count.value_ptr.* += 1;
         }
     }
-    var rows: std.ArrayList(OpenClaim) = .empty;
+    var rows: ArrayList(OpenClaim) = .empty;
     for (units, 0..) |unit, i| {
         const w = try unit.made;
         for (w.claims, w.outline.definitions, 0..) |group, item, owner| {
@@ -519,6 +622,6 @@ pub fn openClaims(a: A, units: []const Asked) ![]const OpenClaim {
             }
         }
     }
-    std.mem.sort(OpenClaim, rows.items, {}, OpenClaim.before);
+    mem.sort(OpenClaim, rows.items, {}, OpenClaim.before);
     return rows.items;
 }

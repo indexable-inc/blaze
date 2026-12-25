@@ -6,6 +6,7 @@ const Crate = @import("../rust/names/crate.zig").Crate;
 const again = @import("files.zig").again;
 const A = std.mem.Allocator;
 const S = []const u8;
+const mem = std.mem;
 const Sources = std.StringHashMapUnmanaged(S);
 
 // The module reader is a bare function pointer. Trials disable the parse queue and run on this thread.
@@ -17,7 +18,7 @@ fn read(_: A, file: S) !S {
 }
 
 fn before(_: void, x: check.Edit, y: check.Edit) bool {
-    const order = std.mem.order(u8, x.file, y.file);
+    const order = mem.order(u8, x.file, y.file);
     if (order != .eq) return order == .lt;
     return x.start < y.start;
 }
@@ -31,18 +32,18 @@ fn overlay(a: A, c: *const Crate, edits: []const check.Edit) !Sources {
         const t = entry.value_ptr;
         const bytes = try t.read(a, again);
         const slot = try sources.getOrPut(a, t.file);
-        if (slot.found_existing and !std.mem.eql(u8, slot.value_ptr.*, bytes)) return error.SourceChanged;
+        if (slot.found_existing and !mem.eql(u8, slot.value_ptr.*, bytes)) return error.SourceChanged;
         slot.value_ptr.* = bytes;
     }
     const sorted = try a.dupe(check.Edit, edits);
-    std.mem.sortUnstable(check.Edit, sorted, {}, before);
+    mem.sortUnstable(check.Edit, sorted, {}, before);
     var i: usize = 0;
     while (i < sorted.len) {
         const file = sorted[i].file;
         const slot = sources.getPtr(file) orelse return error.FileNotFound;
         const old = slot.*;
         const first = i;
-        while (i < sorted.len and std.mem.eql(u8, file, sorted[i].file)) : (i += 1) {}
+        while (i < sorted.len and mem.eql(u8, file, sorted[i].file)) : (i += 1) {}
         slot.* = try applySorted(a, old, sorted[first..i]);
     }
     return sources;
@@ -50,7 +51,7 @@ fn overlay(a: A, c: *const Crate, edits: []const check.Edit) !Sources {
 
 pub fn apply(a: A, old: S, edits: []const check.Edit) !S {
     const sorted = try a.dupe(check.Edit, edits);
-    std.mem.sortUnstable(check.Edit, sorted, {}, before);
+    mem.sortUnstable(check.Edit, sorted, {}, before);
     return applySorted(a, old, sorted);
 }
 
@@ -58,7 +59,7 @@ fn applySorted(a: A, old: S, sorted: []const check.Edit) !S {
     var out: std.ArrayList(u8) = .empty;
     var at: usize = 0;
     for (sorted, 0..) |e, i| {
-        if (!std.mem.eql(u8, e.original, old)) return error.SourceChanged;
+        if (!mem.eql(u8, e.original, old)) return error.SourceChanged;
         if (e.start < at or e.end < e.start or e.end > old.len or
             (i != 0 and sorted[i - 1].start == e.start)) return error.InvalidSourceEdit;
         try out.appendSlice(a, old[at..e.start]);
@@ -87,10 +88,12 @@ pub fn trial(a: A, c: *const Crate, edits: []const check.Edit, original: ?*const
     defer current = previous;
 
     var front: session.Session = try .init(a, crates[0..index]);
-    if (original) |db| if (db.base) |base| {
-        if (index < base.crates.unkept.len) return error.InvalidLibraryIndex;
-        front.base = base;
-    };
+    if (original) |db| {
+        if (db.base) |base| {
+            if (index < base.crates.unkept.len) return error.InvalidLibraryIndex;
+            front.base = base;
+        }
+    }
     var options = @import("../rust/names/settings.zig").options(c);
     options.symbols = front.symbols;
     options.read = read;
@@ -103,7 +106,16 @@ pub fn trial(a: A, c: *const Crate, edits: []const check.Edit, original: ?*const
     options.again = false;
     const changed = try front.add(options);
     var db = try front.queries(1);
-    return check.program(a, @import("../fast/general.zig").general, &db, &.{.{ .crate = changed }}, .{}, null, .flow, null);
+    return check.program(
+        a,
+        @import("../fast/general.zig").general,
+        &db,
+        &.{.{ .crate = changed }},
+        .{},
+        null,
+        .flow,
+        null,
+    );
 }
 
 test "project rechecks each import in the original module and sees the new error" {
@@ -113,8 +125,9 @@ test "project rechecks each import in the original module and sees the new error
     const a = arena.allocator();
     const fixture = struct {
         const source = "fn f() -> bool { value() }";
+
         fn open(_: A, path: S) !S {
-            if (std.mem.eql(u8, path, "job.rs")) return source;
+            if (mem.eql(u8, path, "job.rs")) return source;
             return error.FileNotFound;
         }
     };
@@ -144,18 +157,28 @@ test "project rechecks each import in the original module and sees the new error
     try t.expectEqual(2, fixes.len);
     try t.expect(fixes[0].outcome == .checks and fixes[0].removed.len != 0);
     try t.expect(fixes[1].outcome == .then and fixes[1].first.len != 0);
-    try t.expect(std.mem.find(u8, out.written(), "project.fix(\"job.rs:1\", \"a\")") != null);
+    try t.expect(mem.find(u8, out.written(), "project.fix(\"job.rs:1\", \"a\")") != null);
     var noop = fault;
-    noop.fixes = &.{.{ .kind = .choice, .name = "same", .edits = &.{.{ .file = "job.rs", .start = 0, .end = 0, .text = "" }} }};
+    noop.fixes = &.{.{
+        .kind = .choice,
+        .name = "same",
+        .edits = &.{.{ .file = "job.rs", .start = 0, .end = 0, .text = "" }},
+    }};
     try diagnostics.diagnose(a, &out.writer, ".", "app", .{ .faults = &.{noop} }, &rows, &db);
     try t.expect(rows.items.items[1].fixes[0].outcome == .unchanged);
-    var edit: check.Edit = .{ .file = "job.rs", .start = 0, .end = 0, .text = "use crate::a::value;\n", .original = fixture.source };
+    var edit: check.Edit = .{
+        .file = "job.rs",
+        .start = 0,
+        .end = 0,
+        .text = "use crate::a::value;\n",
+        .original = fixture.source,
+    };
     try t.expectEqual(0, (try run(a, fault, &.{edit}, &db)).status());
     edit.text = "use crate::b::value;\n";
     const after = try run(a, fault, &.{edit}, &db);
     try t.expectEqual(1, after.status());
     for (after.faults) |f| {
-        if (std.mem.findScalar(u16, f.codes, 308) != null) break;
+        if (mem.findScalar(u16, f.codes, 308) != null) break;
     } else return error.TestUnexpectedResult;
     try t.expectError(error.InvalidSourceEdit, overlay(a, c, &.{ edit, edit }));
     edit.original = "different";
@@ -171,7 +194,13 @@ test "project retries the return type edit for an unhandled End error" {
     var front: session.Session = try .init(a, &.{});
     var product: @import("../rust/mono/mod.zig").Product = .{};
     const dep = try @import("../rust/compile.zig").add(&front, fixtures.ending, &product, .rust2024, &.{});
-    const app = try @import("../rust/compile.zig").add(&front, fixtures.guard ++ "fn save(move file: Guard) {}", &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+    const app = try @import("../rust/compile.zig").add(
+        &front,
+        fixtures.guard ++ "fn save(move file: Guard) {}",
+        &product,
+        .blaze2027,
+        &.{.{ .name = "dep", .crate = dep }},
+    );
     var db = try front.queries(1);
     const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
     var rows: @import("rows.zig").Rows = .{ .a = a };
@@ -180,7 +209,7 @@ test "project retries the return type edit for an unhandled End error" {
     try t.expectEqual(1, rows.tried);
     try t.expectEqual(1, rows.items.items.len);
     const row = rows.items.items[0];
-    try t.expect(std.mem.find(u8, row.message, "file.end()") != null);
+    try t.expect(mem.find(u8, row.message, "file.end()") != null);
     try t.expectEqual(1, row.fixes.len);
     try t.expect(row.fixes[0].outcome == .checks);
 }
@@ -234,15 +263,21 @@ fn adapterEdits(a: A, c: *const Crate, db: *const session.Database, rule: ErrorR
             const method = tree.as(.expr_method, call);
             const name = @backingInt(method.name);
             if (method.args.len != 1 or method.generics != .none or name == 0 or name + 1 >= tags.len) continue;
-            if (tags[name - 1] != .dot or tags[name + 1] != .l_paren or !std.mem.eql(u8, view.word(name), rule.method)) continue;
+            if (tags[name - 1] != .dot or tags[name + 1] != .l_paren or !mem.eql(u8, view.word(name), rule.method)) {
+                continue;
+            }
             const close = view.mate(name + 1);
             if (close <= name + 1 or close + 1 >= tags.len or tags[close + 1] != .question) continue;
             const start = starts.at(name - 1);
             const end = @as(usize, starts.at(close)) + 1;
             if (start >= end or end > bytes.len) continue;
             const old = bytes[start..end];
-            if (std.mem.find(u8, old, "//") != null or std.mem.find(u8, old, "/*") != null) continue;
-            const proof = rule.evidence(db, .{ .crate = c, .place = .{ .buffer = buffer, .node = call }, .token = name });
+            if (mem.find(u8, old, "//") != null or mem.find(u8, old, "/*") != null) continue;
+            const proof = rule.evidence(db, .{
+                .crate = c,
+                .place = .{ .buffer = buffer, .node = call },
+                .token = name,
+            });
             const text: S = switch (proof) {
                 .keep => continue,
                 .same_conversion, .same_injection, .redundant_words => "",
@@ -260,7 +295,8 @@ test "project error rules keep unproved conversions, comments and calls without 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const source = "fn f() { a.map_err(E::from)?; b.map_err(other)?; c.map_err(/* why */ E::from)?; d.map_err(E::from); }";
+    const source =
+        "fn f() { a.map_err(E::from)?; b.map_err(other)?; c.map_err(/* why */ E::from)?; d.map_err(E::from); }";
     var front: session.Session = try .init(a, &.{});
     const c = try front.add(.{
         .symbols = front.symbols,
@@ -277,10 +313,18 @@ test "project error rules keep unproved conversions, comments and calls without 
             const method = tree.as(.expr_method, site.place.node);
             const arg = tree.list(method.args)[0];
             const view = site.crate.view(site.place.buffer);
-            return if (std.mem.eql(u8, view.word(@backingInt(tree.token(arg))), "E")) .same_conversion else .keep;
+            return if (mem.eql(u8, view.word(@backingInt(tree.token(arg))), "E")) .same_conversion else .keep;
         }
     };
     const db = try front.queries(1);
-    const edits = try adapterEdits(a, c, &db, .{ .method = "map_err", .harness = "harness", .context = "context", .evidence = fixture.evidence });
-    try t.expectEqualStrings("fn f() { a?; b.map_err(other)?; c.map_err(/* why */ E::from)?; d.map_err(E::from); }", try apply(a, source, edits));
+    const edits = try adapterEdits(a, c, &db, .{
+        .method = "map_err",
+        .harness = "harness",
+        .context = "context",
+        .evidence = fixture.evidence,
+    });
+    try t.expectEqualStrings(
+        "fn f() { a?; b.map_err(other)?; c.map_err(/* why */ E::from)?; d.map_err(E::from); }",
+        try apply(a, source, edits),
+    );
 }

@@ -16,7 +16,8 @@ pub const Tag = blk: {
 };
 
 pub fn isIdentLike(tag: Tag) bool {
-    return @backingInt(tag) <= @backingInt(Tag.kw_gen) and @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isIdentLike();
+    return @backingInt(tag) <= @backingInt(Tag.kw_gen) and
+        @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isIdentLike();
 }
 
 /// Parallel columns, ended by one `eof`.
@@ -188,7 +189,12 @@ pub const Tokens = struct {
                             spilled = true;
                         }
                         // Some later tokens come from before this one.
-                        runs.appendAssumeCapacity(.{ .context = x.context, .buffer = x.span.buffer, .first = x.span.token -| (1 << 12), .edition = x.edition });
+                        runs.appendAssumeCapacity(.{
+                            .context = x.context,
+                            .buffer = x.span.buffer,
+                            .first = x.span.token -| (1 << 12),
+                            .edition = x.edition,
+                        });
                     }
                 }
                 w.* = .{
@@ -218,7 +224,15 @@ pub const Tokens = struct {
                 x.span.token >= r.first and x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
         }
     };
-    const Word = packed struct(u32) { run: u12, past: u13, joint: bool, spacing: Spacing, wrap: Wrap, dollar: bool, arguments: bool };
+    const Word = packed struct(u32) {
+        run: u12,
+        past: u13,
+        joint: bool,
+        spacing: Spacing,
+        wrap: Wrap,
+        dollar: bool,
+        arguments: bool,
+    };
     pub const Kept = struct {
         const most = 1 << 12;
         words: []const Word,
@@ -293,7 +307,10 @@ test "rust.syntax kept origins are the ones that were made" {
         const list = try a.alloc(Tokens.Origin, case.n);
         for (list) |*x| x.* = .{
             .context = @fromBackingInt(r.uintLessThan(u32, 3)),
-            .span = .{ .buffer = @fromBackingInt(r.uintLessThan(u32, case.buffers)), .token = r.uintLessThan(u32, case.tokens) },
+            .span = .{
+                .buffer = @fromBackingInt(r.uintLessThan(u32, case.buffers)),
+                .token = r.uintLessThan(u32, case.tokens),
+            },
             .edition = r.enumValue(ids.Edition),
             .joint = r.boolean(),
             .spacing = r.enumValue(Tokens.Spacing),
@@ -301,7 +318,12 @@ test "rust.syntax kept origins are the ones that were made" {
             .dollar = r.boolean(),
             .arguments = r.boolean(),
         };
-        const tokens: Tokens = .{ .tags = &.{}, .text = .{ .all = &.{} }, .edition = .rust2015, .origin = try (Tokens.Origins{ .loose = list }).keep(a) };
+        const tokens: Tokens = .{
+            .tags = &.{},
+            .text = .{ .all = &.{} },
+            .edition = .rust2015,
+            .origin = try (Tokens.Origins{ .loose = list }).keep(a),
+        };
         try t.expectEqual(case.kept, tokens.origin == .kept);
         try t.expectEqual(list.len, tokens.origin.len());
         for (list, 0..) |x, i| {

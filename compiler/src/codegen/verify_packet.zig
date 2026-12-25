@@ -2,6 +2,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const MAGIC = "IXTV1";
 pub const VERSION: u8 = 1;
@@ -25,21 +28,26 @@ pub const PacketSummary = struct {
     code_len: u32,
 };
 
-const Reader = struct {
+/// Of a packet, from its start.
+pub const Reader = struct {
     rest: []const u8,
-    fn take(r: *Reader, n: usize) ![]const u8 {
+
+    pub fn take(r: *Reader, n: usize) ![]const u8 {
         if (n > r.rest.len) return error.Truncated;
         const bytes = r.rest[0..n];
         r.rest = r.rest[n..];
         return bytes;
     }
-    fn get(r: *Reader, comptime T: type) !T {
+
+    pub fn get(r: *Reader, comptime T: type) !T {
         const n = @sizeOf(T);
-        return std.mem.readInt(T, (try r.take(n))[0..n], .little);
+        return mem.readInt(T, (try r.take(n))[0..n], .little);
     }
-    fn args(r: *Reader) !void {
+
+    pub fn args(r: *Reader) !void {
         _ = try r.take(2 * @as(usize, try r.get(u8)));
     }
+
     fn graph(r: *Reader, visitor: anytype) !u16 {
         const count = try r.get(u16);
         for (0..count) |_| {
@@ -91,7 +99,7 @@ pub fn verifyPacketForIsa(bytes: []const u8, expected_isa: u8) !PacketSummary {
 pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: anytype) !PacketSummary {
     if (expected_isa != ISA_AARCH64 and expected_isa != ISA_X86_64) return error.BadIsa;
     var r = Reader{ .rest = bytes };
-    if (!std.mem.eql(u8, try r.take(MAGIC.len), MAGIC)) return error.BadMagic;
+    if (!mem.eql(u8, try r.take(MAGIC.len), MAGIC)) return error.BadMagic;
     if (try r.get(u8) != VERSION) return error.BadVersion;
     if (try r.get(u8) != expected_isa) return error.BadIsa;
     if (try r.get(u8) != FLAGS_STRICT_SFI) return error.BadFlags;
@@ -128,18 +136,20 @@ pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: any
 }
 
 fn narrow(comptime T: type, x: anytype) !T {
-    return std.math.cast(T, x) orelse error.PacketOverflow;
+    return math.cast(T, x) orelse error.PacketOverflow;
 }
 
 const Writer = struct {
     gpa: Allocator,
     isa: u8,
     bytes: std.ArrayList(u8) = .empty,
+
     fn put(w: *Writer, comptime T: type, x: anytype) !void {
         var buf: [@sizeOf(T)]u8 = undefined;
-        std.mem.writeInt(T, &buf, try narrow(T, x), .little);
+        mem.writeInt(T, &buf, try narrow(T, x), .little);
         try w.bytes.appendSlice(w.gpa, &buf);
     }
+
     fn inst(w: *Writer, op: u8, dst: usize, a: u32, b: u32, aux: u8, imm: u64) !void {
         try w.put(u8, op);
         try w.put(u16, dst);
@@ -155,10 +165,12 @@ const Interval = struct {
     end: u32 = 0,
     loc: u16 = 0,
     spill: bool = false,
+
     fn touch(v: *Interval, pos: u32) void {
         v.start = @min(v.start, pos);
         v.end = @max(v.end, pos);
     }
+
     fn less(v: []Interval, a: u32, b: u32) bool {
         return if (v[a].start == v[b].start) a < b else v[a].start < v[b].start;
     }
@@ -181,10 +193,12 @@ const Graph = struct {
         g.live[id].touch(pos);
         return g.wire(id);
     }
+
     fn edge(g: Graph, from: usize, target: u32, pos: u32) !void {
         if (target >= g.back.len) return error.BadTarget;
         if (target <= from) g.back[target] = @max(g.back[target], pos);
     }
+
     fn args(g: Graph, from: usize, target: u32, pos: u32) !void {
         const blk = g.f.blocks.items[target];
         const at = g.w.bytes.items.len;
@@ -213,7 +227,24 @@ const Graph = struct {
             .param => try w.inst(15, dst, x.aux, dst, 0, 0),
             .phi => try w.inst(15, dst, phi, dst, 0, 0),
             .copy => try w.inst(16, dst, try g.use(x.lhs, i), 0, 0, 0),
-            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .umulh, .adds_c, .gep => {
+            .add,
+            .sub,
+            .mul,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .lsr,
+            .cmp_eq,
+            .cmp_ne,
+            .cmp_lt,
+            .cmp_le,
+            .cmp_ult,
+            .cmp_ule,
+            .umulh,
+            .adds_c,
+            .gep,
+            => {
                 if (x.op == .gep and x.aux != 1) {
                     try w.inst(3, dst, try g.use(x.rhs, i), 0, 1, x.aux);
                     return w.inst(1, dst, try g.use(x.lhs, i), dst, 0, 0);
@@ -241,16 +272,89 @@ const Graph = struct {
                 };
                 try w.inst(op, dst, try g.use(x.lhs, i), try g.use(x.rhs, i), aux, 0);
             },
-            .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64 => try w.inst(10, dst, try g.use(x.lhs, i), 0, 0, if (x.op == .sfi_load8 or x.op == .sfi_load64) 0 else x.rhs),
-            .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64 => try w.inst(11, 0, try g.use(x.lhs, i), try g.use(x.rhs, i), 0, if (x.op == .sfi_store8 or x.op == .sfi_store64) 0 else x.aux),
+            .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64 => try w.inst(
+                10,
+                dst,
+                try g.use(x.lhs, i),
+                0,
+                0,
+                if (x.op == .sfi_load8 or x.op == .sfi_load64) 0 else x.rhs,
+            ),
+            .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64 => try w.inst(
+                11,
+                0,
+                try g.use(x.lhs, i),
+                try g.use(x.rhs, i),
+                0,
+                if (x.op == .sfi_store8 or x.op == .sfi_store64) 0 else x.aux,
+            ),
             .call => {
                 if (x.rhs > 2) return error.UnsupportedCallArity;
                 if (@as(u64, x.lhs) + x.rhs > g.f.call_args.items.len) return error.BadCall;
                 const a = g.f.callArgsOf(i);
-                try w.inst(14, dst, if (a.len > 0) try g.use(a[0], i) else dst, if (a.len > 1) try g.use(a[1], i) else dst, @intCast(a.len), x.aux);
+                try w.inst(
+                    14,
+                    dst,
+                    if (a.len > 0) try g.use(a[0], i) else dst,
+                    if (a.len > 1) try g.use(a[1], i) else dst,
+                    @intCast(a.len),
+                    x.aux,
+                );
             },
             .block, .trap, .jump, .branch, .unwind, .ret, .nop => return error.BadLayout,
-            .caught, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .udiv, .sdiv, .urem, .smulh, .asr, .ror, .ror32, .select, .syscall, .vector, .v128, .encoded, .load128, .store128, .peek128, .memchr, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedOperation,
+            .caught,
+            .str_ptr,
+            .fn_ptr,
+            .global_addr,
+            .extern_addr,
+            .thread_addr,
+            .argument_area,
+            .stack_alloc,
+            .udiv,
+            .sdiv,
+            .urem,
+            .smulh,
+            .asr,
+            .ror,
+            .ror32,
+            .select,
+            .syscall,
+            .vector,
+            .v128,
+            .encoded,
+            .load128,
+            .store128,
+            .peek128,
+            .memchr,
+            .subs_b,
+            .call_indirect,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
+            .reinterpret,
+            .float_resize,
+            .fneg,
+            .fsqrt,
+            .u64_to_f64,
+            .i64_to_f64,
+            .f64_to_u64,
+            .f64_to_i64,
+            .atomic_load,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_cas,
+            .atomic_fence,
+            => return error.UnsupportedOperation,
         }
     }
 
@@ -307,7 +411,7 @@ const Graph = struct {
                 if (x.op == .phi) phi += 1 else body = true;
             }
             const count = try narrow(u16, (w.bytes.items.len - at - 2) / 16);
-            std.mem.writeInt(u16, w.bytes.items[at..][0..2], count, .little);
+            mem.writeInt(u16, w.bytes.items[at..][0..2], count, .little);
             const t = g.f.insts.get(pos);
             switch (t.op.terminator() orelse return error.MissingTerminator) {
                 .ret => {
@@ -354,12 +458,12 @@ const Graph = struct {
                 if (v.start < blk.inst_end and v.end >= blk.inst_start) v.end = @max(v.end, end);
             }
         }
-        std.mem.sort(u32, order[0..n], g.live, Interval.less);
+        mem.sort(u32, order[0..n], g.live, Interval.less);
         var free: [7]u32 = @splat(0);
         var spills: u16 = 0;
         const arm = w.isa == ISA_AARCH64;
         const regs: []const u16 = if (arm) &.{ 9, 10, 11, 12, 13, 14, 15 } else &.{ 7, 6, 2, 1, 8, 9 };
-        const base: u16 = @intFromBool(arm and std.mem.indexOfScalar(ssa.Op, g.f.insts.items(.op), .call) != null);
+        const base: u16 = @intFromBool(arm and mem.indexOfScalar(ssa.Op, g.f.insts.items(.op), .call) != null);
         for (order[0..n]) |id| {
             const v = &g.live[id];
             if (!arm or g.calls[v.end] <= v.start + 1) {
@@ -390,7 +494,7 @@ const Graph = struct {
             max_wire = @max(max_wire, g.wire(@intCast(id)));
             next += 1;
         }
-        if (!arm) std.mem.sort(u32, ids, g, wireLess);
+        if (!arm) mem.sort(u32, ids, g, wireLess);
         for (ids, 0..) |id, i| {
             const v = g.live[id];
             if (i != 0 and g.wire(ids[i - 1]) == g.wire(id)) return error.DuplicateWireId;
@@ -413,7 +517,7 @@ const Graph = struct {
             }
         }
         try w.put(u8, 0);
-        try w.put(u16, std.mem.alignForward(u32, @max(frame, (base + spills) * 8), 16));
+        try w.put(u16, mem.alignForward(u32, @max(frame, (base + spills) * 8), 16));
         try w.put(u16, spills);
         for (order[0..n]) |id| {
             const v = g.live[id];
@@ -501,7 +605,7 @@ fn buildPostVregMap(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const
             vmap[pi] = @intCast(pi);
             used[pi] = true;
         } else {
-            if (next_free > std.math.maxInt(u16)) return error.PacketOverflow;
+            if (next_free > math.maxInt(u16)) return error.PacketOverflow;
             vmap[pi] = next_free;
             next_free += 1;
         }
@@ -518,7 +622,7 @@ fn scanArm64AbiScratchRegs(code_bytes: []const u8) u32 {
     var mask: u32 = 0;
     var off: usize = 0;
     while (off + 4 <= code_bytes.len) : (off += 4) {
-        const w = std.mem.readInt(u32, code_bytes[off..][0..4], .little);
+        const w = mem.readInt(u32, code_bytes[off..][0..4], .little);
         const top6 = w >> 26;
         // Skip branches, system, compare-and-branch, and test-and-branch.
         if (top6 == 0b000101 or top6 == 0b100101 or top6 == 0b010101 or top6 == 0b110101 or
@@ -551,20 +655,35 @@ fn graph(w: *Writer, f: *const ssa.Function, frame: ?u16, vmap: ?[]const u32, ex
     if (frame) |size| try g.allocation(size, extra_arm_regs);
 }
 
-pub fn emitFromSsa(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_words: []const u32, frame_size: u32) ![]u8 {
-    if (code_words.len > std.math.maxInt(u32) / 4) return error.PacketOverflow;
-    const code = std.mem.sliceAsBytes(code_words);
-    if (@import("builtin").target.cpu.arch.endian() == .little) return emitFromSsaForIsa(gpa, ISA_AARCH64, pre_fn, post_fn, code, frame_size);
+pub fn emitFromSsa(
+    gpa: Allocator,
+    pre_fn: *const ssa.Function,
+    post_fn: *const ssa.Function,
+    code_words: []const u32,
+    frame_size: u32,
+) ![]u8 {
+    if (code_words.len > math.maxInt(u32) / 4) return error.PacketOverflow;
+    const code = mem.sliceAsBytes(code_words);
+    if (@import("builtin").target.cpu.arch.endian() == .little) {
+        return emitFromSsaForIsa(gpa, ISA_AARCH64, pre_fn, post_fn, code, frame_size);
+    }
     const le = try gpa.alloc(u8, code.len);
     defer gpa.free(le);
-    for (code_words, 0..) |word, i| std.mem.writeInt(u32, le[i * 4 ..][0..4], word, .little);
+    for (code_words, 0..) |word, i| mem.writeInt(u32, le[i * 4 ..][0..4], word, .little);
     return emitFromSsaForIsa(gpa, ISA_AARCH64, pre_fn, post_fn, le, frame_size);
 }
 
-pub fn emitFromSsaForIsa(gpa: Allocator, isa: u8, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_bytes: []const u8, frame_size: u32) ![]u8 {
+pub fn emitFromSsaForIsa(
+    gpa: Allocator,
+    isa: u8,
+    pre_fn: *const ssa.Function,
+    post_fn: *const ssa.Function,
+    code_bytes: []const u8,
+    frame_size: u32,
+) ![]u8 {
     if (isa != ISA_AARCH64 and isa != ISA_X86_64) return error.BadIsa;
     if (frame_size > 65520) return error.FrameTooLarge;
-    if (code_bytes.len > std.math.maxInt(u32)) return error.PacketOverflow;
+    if (code_bytes.len > math.maxInt(u32)) return error.PacketOverflow;
     var w = Writer{ .gpa = gpa, .isa = isa };
     errdefer w.bytes.deinit(gpa);
     try w.bytes.appendSlice(gpa, MAGIC);
@@ -590,29 +709,37 @@ pub fn emitFromSsaForIsa(gpa: Allocator, isa: u8, pre_fn: *const ssa.Function, p
 }
 
 test "loop arguments, snapshot isolation and exact packet boundaries" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var f = ssa.Function{ .name = "loop" };
     defer f.deinit(a);
-    try f.blocks.appendSlice(a, &.{ .{ .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 6 }, .{ .inst_start = 6, .inst_end = 8 } });
+    try f.blocks.appendSlice(
+        a,
+        &.{ .{ .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 6 }, .{ .inst_start = 6, .inst_end = 8 } },
+    );
     try f.phi_incomings.appendSlice(a, &.{ .{ .block = 0, .value = 1 }, .{ .block = 1, .value = 4 } });
     for ([_]ssa.Inst{
-        .{ .op = .block, .ty = .void, .aux = 0 }, ssa.Inst.makeConst(.u64, 42),                              .{ .op = .jump, .ty = .void, .aux = 1 },
-        .{ .op = .block, .ty = .void, .aux = 1 }, .{ .op = .phi, .ty = .u64, .lhs = 0, .rhs = 2, .aux = 1 }, .{ .op = .branch, .ty = .void, .lhs = 4, .rhs = 1, .aux = 2 },
-        .{ .op = .block, .ty = .void, .aux = 2 }, .{ .op = .ret, .ty = .void, .lhs = 4 },
+        .{ .op = .block, .ty = .void, .aux = 0 },
+        ssa.Inst.makeConst(.u64, 42),
+        .{ .op = .jump, .ty = .void, .aux = 1 },
+        .{ .op = .block, .ty = .void, .aux = 1 },
+        .{ .op = .phi, .ty = .u64, .lhs = 0, .rhs = 2, .aux = 1 },
+        .{ .op = .branch, .ty = .void, .lhs = 4, .rhs = 1, .aux = 2 },
+        .{ .op = .block, .ty = .void, .aux = 2 },
+        .{ .op = .ret, .ty = .void, .lhs = 4 },
     }) |x| try f.insts.append(a, x);
     var pre = try f.clone(a);
     defer pre.deinit(a);
     f.insts.items(.lhs)[1] = 43;
-    try std.testing.expectEqual(@as(u64, 42), pre.constValueAt(1));
+    try testing.expectEqual(@as(u64, 42), pre.constValueAt(1));
     const bytes = try emitFromSsa(a, &pre, &f, &.{0xd65f03c0}, 17);
     defer a.free(bytes);
     const s = try verifyPacket(bytes);
-    try std.testing.expectEqual(@as(u16, 32), s.frame_size);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 0, 1, 1, 0, 1, 0, 1 }, bytes[37..46]);
-    try std.testing.expectEqualSlices(u8, &.{ 0xc0, 3, 0x5f, 0xd6 }, bytes[bytes.len - 4 ..]);
-    for (0..bytes.len) |i| try std.testing.expectError(error.Truncated, verifyPacket(bytes[0..i]));
+    try testing.expectEqual(@as(u16, 32), s.frame_size);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 1, 1, 0, 1, 0, 1 }, bytes[37..46]);
+    try testing.expectEqualSlices(u8, &.{ 0xc0, 3, 0x5f, 0xd6 }, bytes[bytes.len - 4 ..]);
+    for (0..bytes.len) |i| try testing.expectError(error.Truncated, verifyPacket(bytes[0..i]));
     bytes[bytes.len - 8] = 0;
-    try std.testing.expectError(error.TrailingData, verifyPacket(bytes));
+    try testing.expectError(error.TrailingData, verifyPacket(bytes));
 }
 
 test "switch cases, saved registers, spills and invalid discriminants" {
@@ -628,11 +755,14 @@ test "switch cases, saved registers, spills and invalid discriminants" {
         0,   0,   0,   0,   0,
     };
     const s = try verifyPacket(&packet);
-    try std.testing.expectEqual(@as(u16, 1), s.spill_count);
-    inline for (.{ 0, 5, 6, 7, 16, 21, 47, 70, 79 }, .{ 0, 2, 2, 0, 2, 4, 27, 2, 15 }, .{ error.BadMagic, error.BadVersion, error.BadIsa, error.BadFlags, error.BadLoopMarker, error.BadTerminator, error.BadOpcode, error.BadLocation, error.BadFrame }) |offset, value, err| {
+    try testing.expectEqual(@as(u16, 1), s.spill_count);
+    inline for (.{ 0, 5, 6, 7, 16, 21, 47, 70, 79 }, .{ 0, 2, 2, 0, 2, 4, 27, 2, 15 }, .{
+        error.BadMagic,      error.BadVersion, error.BadIsa,      error.BadFlags, error.BadLoopMarker,
+        error.BadTerminator, error.BadOpcode,  error.BadLocation, error.BadFrame,
+    }) |offset, value, err| {
         const old = packet[offset];
         packet[offset] = value;
-        try std.testing.expectError(err, verifyPacket(&packet));
+        try testing.expectError(err, verifyPacket(&packet));
         packet[offset] = old;
     }
     packet[47] = 9;
@@ -641,18 +771,18 @@ test "switch cases, saved registers, spills and invalid discriminants" {
         _ = try verifyPacket(&packet);
     }
     packet[54] = 20;
-    try std.testing.expectError(error.BadComparison, verifyPacket(&packet));
+    try testing.expectError(error.BadComparison, verifyPacket(&packet));
     inline for (.{ 17, 18 }, .{ 1, 7 }) |op, limit| {
         packet[47] = op;
         packet[54] = limit;
         _ = try verifyPacket(&packet);
         packet[54] += 1;
-        try std.testing.expectError(error.BadOpcode, verifyPacket(&packet));
+        try testing.expectError(error.BadOpcode, verifyPacket(&packet));
     }
 }
 
 test "entry parameters compete for seven guard4g registers" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var f = ssa.Function{ .name = "pressure", .param_count = 8 };
     defer f.deinit(a);
     try f.blocks.append(a, .{ .inst_end = 10 });
@@ -662,19 +792,19 @@ test "entry parameters compete for seven guard4g registers" {
     const packet = try emitFromSsa(a, &f, &f, &.{}, 16);
     defer a.free(packet);
     const s = try verifyPacket(packet);
-    try std.testing.expectEqual(@as(u16, 8), s.alloc_count);
-    try std.testing.expectEqual(@as(u16, 1), s.spill_count);
-    try std.testing.expectError(error.FrameTooLarge, emitFromSsa(a, &f, &f, &.{}, 65521));
+    try testing.expectEqual(@as(u16, 8), s.alloc_count);
+    try testing.expectEqual(@as(u16, 1), s.spill_count);
+    try testing.expectError(error.FrameTooLarge, emitFromSsa(a, &f, &f, &.{}, 65521));
     const x86 = try emitFromSsaForIsa(a, ISA_X86_64, &f, &f, &.{0xc3}, 0);
     defer a.free(x86);
     const summary = try verifyPacketForIsa(x86, ISA_X86_64);
-    try std.testing.expectEqual(@as(u16, 2), summary.spill_count);
-    try std.testing.expectEqual(@as(u16, 16), summary.frame_size);
-    try std.testing.expectError(error.BadIsa, verifyPacket(x86));
+    try testing.expectEqual(@as(u16, 2), summary.spill_count);
+    try testing.expectEqual(@as(u16, 16), summary.frame_size);
+    try testing.expectError(error.BadIsa, verifyPacket(x86));
 }
 
 test "allocated padding operands and frameless leaf" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var f = ssa.Function{ .name = "padding", .param_count = 1 };
     defer f.deinit(a);
     try f.blocks.appendSlice(a, &.{ .{ .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 6 } });
@@ -689,7 +819,7 @@ test "allocated padding operands and frameless leaf" {
     }) |x| try f.insts.append(a, x);
     const leaf = try emitFromSsa(a, &f, &f, &.{}, 0);
     defer a.free(leaf);
-    try std.testing.expectEqual(@as(u16, 0), (try verifyPacket(leaf)).frame_size);
+    try testing.expectEqual(@as(u16, 0), (try verifyPacket(leaf)).frame_size);
 
     f.blocks.items[1].inst_end = 8;
     f.insts.set(5, .{ .op = .call, .ty = .u64, .lhs = 0, .rhs = 0, .aux = 2 });
@@ -698,21 +828,21 @@ test "allocated padding operands and frameless leaf" {
     try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = ssa.NONE });
     const packet = try emitFromSsa(a, &f, &f, &.{}, 16);
     defer a.free(packet);
-    try std.testing.expectEqual(@as(u16, 4), (try verifyPacket(packet)).alloc_count);
+    try testing.expectEqual(@as(u16, 4), (try verifyPacket(packet)).alloc_count);
     var r = Reader{ .rest = packet[12..] };
     for (0..2) |_| {
         _ = try r.take(2 + 7); // graph count and entry header
-        try std.testing.expectEqualSlices(u8, &.{ 15, 1, 0, 0, 0, 1, 0 }, (try r.take(16))[0..7]);
+        try testing.expectEqualSlices(u8, &.{ 15, 1, 0, 0, 0, 1, 0 }, (try r.take(16))[0..7]);
         _ = try r.take(6 + 7); // jump with one argument and successor header
-        try std.testing.expectEqualSlices(u8, &.{ 15, 4, 0, 0, 0, 4, 0 }, (try r.take(16))[0..7]);
-        try std.testing.expectEqualSlices(u8, &.{ 14, 5, 0, 5, 0, 5, 0 }, (try r.take(16))[0..7]);
-        try std.testing.expectEqualSlices(u8, &.{ 14, 6, 0, 5, 0, 6, 0 }, (try r.take(16))[0..7]);
-        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 0 }, try r.take(3));
+        try testing.expectEqualSlices(u8, &.{ 15, 4, 0, 0, 0, 4, 0 }, (try r.take(16))[0..7]);
+        try testing.expectEqualSlices(u8, &.{ 14, 5, 0, 5, 0, 5, 0 }, (try r.take(16))[0..7]);
+        try testing.expectEqualSlices(u8, &.{ 14, 6, 0, 5, 0, 6, 0 }, (try r.take(16))[0..7]);
+        try testing.expectEqualSlices(u8, &.{ 0, 1, 0 }, try r.take(3));
     }
 }
 
 test "loop CSE aligns post_cfg BlockArg and reg_alloc vreg IDs with pre_cfg" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     // pre_fn mimics `sum_to(n)` before aegraph CSE: bb0 has duplicate Const(0) at v2 and v3,
     // so bb1's two loop phis sit at pre v6 and v7.
     var pre = ssa.Function{ .name = "sum_to", .param_count = 1 };
@@ -789,14 +919,14 @@ test "loop CSE aligns post_cfg BlockArg and reg_alloc vreg IDs with pre_cfg" {
 
     const vmap = try buildPostVregMap(a, &pre, &post);
     defer a.free(vmap);
-    try std.testing.expectEqual(@as(u32, 1), vmap[1]); // param 0 stays v1
-    try std.testing.expectEqual(@as(u32, 2), vmap[2]); // Const(0) stays v2
-    try std.testing.expectEqual(@as(u32, 6), vmap[5]); // bb1 phi 0 aligns to pre v6
-    try std.testing.expectEqual(@as(u32, 7), vmap[6]); // bb1 phi 1 aligns to pre v7
+    try testing.expectEqual(@as(u32, 1), vmap[1]); // param 0 stays v1
+    try testing.expectEqual(@as(u32, 2), vmap[2]); // Const(0) stays v2
+    try testing.expectEqual(@as(u32, 6), vmap[5]); // bb1 phi 0 aligns to pre v6
+    try testing.expectEqual(@as(u32, 7), vmap[6]); // bb1 phi 1 aligns to pre v7
 
     const packet = try emitFromSsa(a, &pre, &post, &.{0xd65f_03c0}, 16);
     defer a.free(packet);
     const s = try verifyPacket(packet);
-    try std.testing.expectEqual(@as(u16, 4), s.pre_blocks);
-    try std.testing.expectEqual(@as(u16, 4), s.post_blocks);
+    try testing.expectEqual(@as(u16, 4), s.pre_blocks);
+    try testing.expectEqual(@as(u16, 4), s.post_blocks);
 }

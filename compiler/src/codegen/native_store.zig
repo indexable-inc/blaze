@@ -63,7 +63,10 @@ pub const Inventory = struct {
             const bytes = if (@hasField(@TypeOf(code), "words")) std.mem.sliceAsBytes(code.words) else code.bytes;
             var hash = Hash.init(.{});
             add(&hash, code);
-            row.* = .{ .digest = try inv.a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)), .size_bytes = bytes.len };
+            row.* = .{
+                .digest = try inv.a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)),
+                .size_bytes = bytes.len,
+            };
         }
     }
 };
@@ -71,7 +74,16 @@ pub const Inventory = struct {
 pub const Store = struct {
     inventory: ?*Inventory = null,
     pack: pack.Store,
-    pub fn open(a: A, io: Io, home: S, options: Options, target: @import("executable.zig").Target, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module) !Store {
+
+    pub fn open(
+        a: A,
+        io: Io,
+        home: S,
+        options: Options,
+        target: @import("executable.zig").Target,
+        cpu: @import("../cpu_features.zig").CpuFeatures,
+        m: *const ssa.Module,
+    ) !Store {
         return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, null) };
     }
 
@@ -98,10 +110,12 @@ pub const Store = struct {
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
         ssa.digest.nativeBody(&h, body);
         if (masks) |table| {
-            for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) {
-                if (id >= table.len) return null;
-                add(&h, table[id]);
-            };
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
+                if (op == .call) {
+                    if (id >= table.len) return null;
+                    add(&h, table[id]);
+                }
+            }
         }
         return h.finalResult();
     }

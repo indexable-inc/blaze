@@ -6,6 +6,7 @@ const r = @import("run.zig");
 const S = []const u8;
 const Index = syntax.tree.Index;
 const Token = syntax.tree.Token;
+const testing = std.testing;
 
 pub const usage =
     \\dev end-impl FILE...          list DropWith impls and field-only candidates
@@ -41,7 +42,9 @@ const File = struct {
             const expr = tree.as(.stmt_expr, stmt);
             if (expr.attrs.len != 0 or tree.tag(expr.value) != .expr_method) return false;
             const call = tree.as(.expr_method, expr.value);
-            if (!f.named(call.name, "drop_with") or call.args.len != 1 or tree.tag(call.receiver) != .expr_field) return false;
+            if (!f.named(call.name, "drop_with") or call.args.len != 1 or tree.tag(call.receiver) != .expr_field) {
+                return false;
+            }
             const base = tree.as(.expr_field, call.receiver).value;
             if (tree.tag(base) != .expr_path or f.tokens.tags[@backingInt(tree.token(base))] != .kw_self) return false;
             const arg = tree.list(call.args)[0];
@@ -81,7 +84,10 @@ const File = struct {
                 const member = tree.list(impl.items)[0];
                 if (tree.tag(member) == .item_fn) {
                     const method = tree.as(.item_fn, member);
-                    if (method.params.len == 2 and f.named(method.name, "drop_with") and try f.forwards(a, method.body, tree.list(method.params)[1])) {
+                    if (method.params.len == 2 and
+                        f.named(method.name, "drop_with") and
+                        try f.forwards(a, method.body, tree.list(method.params)[1]))
+                    {
                         const at = @backingInt(tree.as(.lazy_body, method.body).body.end);
                         if (at < tokens.tags.len and tokens.tags[at] == .r_brace) {
                             row.end = tokens.starts.?.at(at) + 1;
@@ -116,7 +122,11 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
             count += 1;
             candidates += @intFromBool(row.fields);
             if (!omit) {
-                try d.say("{s}:{d} {s}\n", .{ path, std.mem.count(u8, source[0..row.start], "\n") + 1, if (row.fields) "fields" else "review" });
+                try d.say("{s}:{d} {s}\n", .{
+                    path,
+                    std.mem.count(u8, source[0..row.start], "\n") + 1,
+                    if (row.fields) "fields" else "review",
+                });
             } else if (row.fields) {
                 try d.say("{s}", .{source[last..row.start]});
                 last = row.end;
@@ -129,7 +139,7 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
 }
 
 test "end-impl only omits direct field calls forwarding the same binding" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source =
         \\// impl DropWith<A> for Example {}
@@ -138,13 +148,13 @@ test "end-impl only omits direct field calls forwarding the same binding" {
         \\impl DropWith<A> for Z { fn drop_with(self, a:A){self.release(a);} }
     ;
     const rows = try File.rows(arena.allocator(), source);
-    try std.testing.expectEqual(3, rows.len);
-    try std.testing.expect(rows[0].fields and !rows[1].fields and !rows[2].fields);
-    try std.testing.expectEqualStrings("}\nimpl", source[rows[0].end - 1 ..][0..6]);
+    try testing.expectEqual(3, rows.len);
+    try testing.expect(rows[0].fields and !rows[1].fields and !rows[2].fields);
+    try testing.expectEqualStrings("}\nimpl", source[rows[0].end - 1 ..][0..6]);
     const current = try File.rows(arena.allocator(),
         \\type Wrapper(x: X)
         \\impl DropWith<A> for Wrapper { fn drop_with(move self, move a:A){self.x.drop_with(a);} }
     );
-    try std.testing.expectEqual(1, current.len);
-    try std.testing.expect(current[0].fields);
+    try testing.expectEqual(1, current.len);
+    try testing.expect(current[0].fields);
 }

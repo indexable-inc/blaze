@@ -1,6 +1,7 @@
 //! Decimal text to f128. The standard parser reaches a correct answer by shifting
 //! a decimal of thousands of digits: a millisecond for one literal like `f128::MAX`.
 const std = @import("std");
+const fmt = std.fmt;
 
 /// `m` has its top bit set. The value is `m * 2^e`, short by a few units of `m` at most.
 const Wide = struct {
@@ -12,6 +13,7 @@ const Wide = struct {
         const top: u1 = @truncate(p >> 511);
         return .{ .m = @truncate(p >> (@as(u9, 255) + top)), .e = x.e + y.e + 255 + top };
     }
+
     fn of(v: u128) Wide {
         const shift: u8 = @intCast(@clz(@as(u256, v)));
         return .{ .m = @as(u256, v) << shift, .e = -@as(i32, shift) };
@@ -36,7 +38,7 @@ fn scan(text: []const u8) ?struct { digits: u128, exponent: i32 } {
             point = true;
         },
         'e', 'E' => {
-            const written = std.fmt.parseInt(i32, text[i + 1 ..], 10) catch return null;
+            const written = fmt.parseInt(i32, text[i + 1 ..], 10) catch return null;
             if (@abs(written) > 6000) return null;
             exponent += written;
             break;
@@ -75,8 +77,8 @@ fn normal(text: []const u8) ?f128 {
     return @bitCast(@as(u128, @intCast(exponent)) << 112 | @as(u112, @truncate(top)));
 }
 
-pub fn parse(text: []const u8) std.fmt.ParseFloatError!f128 {
-    return normal(text) orelse std.fmt.parseFloat(f128, text);
+pub fn parse(text: []const u8) fmt.ParseFloatError!f128 {
+    return normal(text) orelse fmt.parseFloat(f128, text);
 }
 
 test "rust.flow quad literals equal the exact parser" {
@@ -92,7 +94,7 @@ test "rust.flow quad literals equal the exact parser" {
     };
     var fast: usize = 0;
     for (fixed) |s| {
-        try t.expectEqual(@as(u128, @bitCast(try std.fmt.parseFloat(f128, s))), @as(u128, @bitCast(try parse(s))));
+        try t.expectEqual(@as(u128, @bitCast(try fmt.parseFloat(f128, s))), @as(u128, @bitCast(try parse(s))));
         fast += @intFromBool(normal(s) != null);
     }
     // The halfway integer and the one with 40 digits go the exact way.
@@ -101,9 +103,9 @@ test "rust.flow quad literals equal the exact parser" {
     var buffer: [80]u8 = undefined;
     for (0..200) |_| {
         const digits = random.random().int(u112);
-        const s = try std.fmt.bufPrint(&buffer, "{d}e{d}", .{ digits, random.random().intRangeAtMost(i32, -4960, 4890) });
+        const s = try fmt.bufPrint(&buffer, "{d}e{d}", .{ digits, random.random().intRangeAtMost(i32, -4960, 4890) });
         const fine = normal(s) orelse continue;
-        try t.expectEqual(@as(u128, @bitCast(try std.fmt.parseFloat(f128, s))), @as(u128, @bitCast(fine)));
+        try t.expectEqual(@as(u128, @bitCast(try fmt.parseFloat(f128, s))), @as(u128, @bitCast(fine)));
     }
     try t.expect(normal("1e5000") == null and normal("inf") == null and normal("0x1p3") == null);
 }

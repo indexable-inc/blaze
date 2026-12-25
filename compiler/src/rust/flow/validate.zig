@@ -131,7 +131,20 @@ fn rvalue(b: *const g.Body, v: g.Rvalue) !void {
         inline .binary, .checked, .unchecked => |op, k| {
             if (k == .checked) switch (op.op) {
                 .add, .sub, .mul, .shl, .shr => {},
-                .div, .rem, .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidCheckedOp,
+                .div,
+                .rem,
+                .bit_xor,
+                .bit_and,
+                .bit_or,
+                .eq,
+                .lt,
+                .le,
+                .ne,
+                .ge,
+                .gt,
+                .cmp,
+                .offset,
+                => return error.InvalidCheckedOp,
             };
             try operand(b, op.lhs);
             try operand(b, op.rhs);
@@ -281,7 +294,12 @@ test "rust.flow graph ranges, phases and cleanup boundaries" {
     body.phase = .checked;
     try t.expectError(error.BorrowCheckArtifact, validate(&body));
     statements[0] = .{ .assume = .{ .copy = p } };
-    blocks[0].terminator = .{ .yield = .{ .value = .{ .copy = p }, .resume_arg = p, .resume_at = .entry, .on_drop = null } };
+    blocks[0].terminator = .{ .yield = .{
+        .value = .{ .copy = p },
+        .resume_arg = p,
+        .resume_at = .entry,
+        .on_drop = null,
+    } };
     try validate(&body);
     body.phase = .lowered;
     try t.expectError(error.UnloweredYield, validate(&body));
@@ -299,6 +317,9 @@ test "rust.flow graph ranges, phases and cleanup boundaries" {
     try t.expectError(error.InvalidLocal, validate(&body));
     statements[0] = .{ .assume = .{ .copy = .{ .local = .ret, .path = .{ .len = 1 } } } };
     try t.expectError(error.InvalidRange, validate(&body));
-    statements[0] = .{ .assign = .{ .place = p, .value = .{ .ref = .{ .region = .erased, .kind = .two_phase, .place = p } } } };
+    statements[0] = .{ .assign = .{
+        .place = p,
+        .value = .{ .ref = .{ .region = .erased, .kind = .two_phase, .place = p } },
+    } };
     try t.expectError(error.BorrowCheckArtifact, validate(&body));
 }

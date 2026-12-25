@@ -4,20 +4,27 @@ const check = @import("../check.zig");
 const reuse = @import("../reuse.zig");
 const Session = @import("../session.zig").Session;
 const Database = @import("../session.zig").Database;
-const Def = @import("../ids.zig").Def;
+const Def = ids.Def;
 const prelude = @import("programs.zig").items;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ids = @import("../ids.zig");
+const builtin = @import("../names/builtin.zig");
+const ArrayList = std.ArrayList;
+const debug = std.debug;
+const heap = std.heap;
+const testing = std.testing;
 
 threadlocal var text: S = "";
 threadlocal var schema: S = "";
+
 fn read(_: A, file: S) !S {
     if (std.mem.eql(u8, file, "schema")) return schema;
     return text;
 }
 
 test "rust.reuse field obligations determine impl overlap" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const prefix = prelude ++
@@ -29,13 +36,13 @@ test "rust.reuse field obligations determine impl overlap" {
         \\struct Row { pub x: i32,
     ;
     const apart = try Run.in(a, .blaze, prefix ++ "pub y: bool }", &.{}, .flow);
-    try std.testing.expectEqual(0, apart.status);
+    try testing.expectEqual(0, apart.status);
     const overlap = try Run.in(a, .blaze, prefix ++ "}", try apart.left(a, &.{}), .flow);
-    try std.testing.expect(std.mem.indexOf(u8, overlap.report, "E0119") != null);
+    try testing.expect(std.mem.indexOf(u8, overlap.report, "E0119") != null);
 }
 
 test "rust.reuse adding a field invalidates a caller's finite proof" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const prefix = prelude ++
@@ -48,14 +55,14 @@ test "rust.reuse adding a field invalidates a caller's finite proof" {
         \\struct Row { pub ok: i32,
     ;
     const first = try Run.in(a, .blaze, prefix ++ "}", &.{}, .flow);
-    errdefer std.debug.print("initial check:\n{s}", .{first.report});
-    try std.testing.expectEqual(0, first.status);
+    errdefer debug.print("initial check:\n{s}", .{first.report});
+    try testing.expectEqual(0, first.status);
     const edited = prefix ++ "pub bad: bool }";
     const again = try Run.in(a, .blaze, edited, try first.left(a, &.{}), .flow);
     const fresh = try Run.in(a, .blaze, edited, null, .flow);
-    try std.testing.expectEqual(1, again.status);
-    try std.testing.expectEqualStrings(fresh.report, again.report);
-    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "call") != null);
+    try testing.expectEqual(1, again.status);
+    try testing.expectEqualStrings(fresh.report, again.report);
+    try testing.expect(std.mem.indexOf(u8, again.bodies, "call") != null);
 }
 
 const Run = struct {
@@ -72,59 +79,112 @@ const Run = struct {
     fn of(a: A, source: S, before: ?[]align(16) const u8) !Run {
         return deep(a, source, before, .flow);
     }
+
     /// A build keeps the graphs and a check does not, and each starts from what the other left.
     fn deep(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
         return in(a, .rust2024, source, before, depth);
     }
-    fn in(a: A, edition: @import("../ids.zig").Edition, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
+
+    fn in(a: A, edition: ids.Edition, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
         return crates(a, .{ .edition = edition, .source = source }, before, depth);
     }
+
     /// `env` and `cfg` are what a build script of the lowest crate printed.
     const Crates = struct {
-        edition: @import("../ids.zig").Edition = .rust2021,
+        edition: ids.Edition = .rust2021,
         source: S,
         /// `dep`.
         below: ?S = null,
-        env: []const @import("../names/builtin.zig").Env = &.{},
+        env: []const builtin.Env = &.{},
         cfg: @import("../names/cfg.zig").Set = .{},
     };
+
     fn crates(a: A, given: Crates, before: ?[]align(16) const u8, depth: check.Depth) !Run {
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        var arena: heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = given.source;
         var s: Session = try .init(mem, &.{});
-        var all: std.ArrayList(check.Root) = .empty;
-        if (given.below) |source| try all.append(mem, .{ .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = read, .source = source, .edition = given.edition, .env = given.env, .cfg = given.cfg }) });
+        var all: ArrayList(check.Root) = .empty;
+        if (given.below) |source| {
+            try all.append(mem, .{ .crate = try s.add(.{
+                .symbols = s.symbols,
+                .id = @fromBackingInt(0),
+                .name = "dep",
+                .file = "dep.rs",
+                .read = read,
+                .source = source,
+                .edition = given.edition,
+                .env = given.env,
+                .cfg = given.cfg,
+            }) });
+        }
         const deps = try mem.alloc(@import("../names/crate.zig").Dependency, all.items.len);
         for (deps, all.items) |*dep, unit| dep.* = .{ .name = "dep", .crate = unit.crate };
-        try all.append(mem, .{ .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(@as(u32, @intCast(deps.len))), .name = "small", .file = "small.rs", .read = read, .edition = given.edition, .deps = deps, .env = if (deps.len == 0) given.env else &.{}, .cfg = if (deps.len == 0) given.cfg else .{} }) });
+        try all.append(mem, .{ .crate = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(@as(u32, @intCast(deps.len))),
+            .name = "small",
+            .file = "small.rs",
+            .read = read,
+            .edition = given.edition,
+            .deps = deps,
+            .env = if (deps.len == 0) given.env else &.{},
+            .cfg = if (deps.len == 0) given.cfg else .{},
+        }) });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
-        const found = try check.program(mem, std.testing.allocator, &db, all.items, .{}, if (before == null) null else &past, depth, null);
-        var out: std.ArrayList(u8) = .empty;
+        const found = try check.program(
+            mem,
+            testing.allocator,
+            &db,
+            all.items,
+            .{},
+            if (before == null) null else &past,
+            depth,
+            null,
+        );
+        var out: ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
             const at = if (f.at) |x| try x.crate.find(x.place, x.token) else null;
-            try out.print(a, "{t} {s} {s} {s} {any} {d}\n", .{ f.cause, f.reason, f.left, f.right, f.certain, if (at) |x| x.offset else 0 });
+            try out.print(a, "{t} {s} {s} {s} {any} {d}\n", .{
+                f.cause, f.reason,  f.left,
+                f.right, f.certain, if (at) |x| x.offset else 0,
+            });
         }
-        var bodies: std.ArrayList(u8) = .empty;
+        var bodies: ArrayList(u8) = .empty;
         if (past.left) |x| {
             const to = try a.alignedAlloc(u8, .@"16", x.len);
             @memcpy(to, x);
             past.left = to;
         }
-        for (past.bodies) |d| if (db.crates.unkept[d.crate].column(d, .parent) != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
+        for (past.bodies) |d| {
+            if (db.crates.unkept[d.crate].column(d, .parent) != Def.none) {
+                try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
+            }
+        }
         past.bodies = &.{};
-        return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
+        return .{
+            .total = found.bodies,
+            .status = found.status(),
+            .report = out.items,
+            .past = past,
+            .bodies = bodies.items,
+        };
     }
+
     fn path(a: A, db: *Database, d: Def) A.Error!S {
         const c = db.crates.unkept[d.crate];
         const row = c.row(d);
         const own = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         const up = row.parent;
-        return if (c.column(up, .parent) == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
+        return if (c.column(up, .parent) == Def.none)
+            own
+        else
+            std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
     }
+
     /// What the next check starts from.
     fn left(r: *const Run, a: A, before: []align(16) const u8) ![]align(16) const u8 {
         const new = r.past.left orelse return before;
@@ -136,10 +196,11 @@ const Run = struct {
 
 /// What a build script printed, and a file that the crate includes.
 const Printed = struct {
-    env: []const @import("../names/builtin.zig").Env = hash("abc"),
+    env: []const builtin.Env = hash("abc"),
     flags: []const S = &.{},
     file: S = "",
-    fn hash(comptime value: S) []const @import("../names/builtin.zig").Env {
+
+    fn hash(comptime value: S) []const builtin.Env {
         return &.{.{ .key = "HASH", .value = value }};
     }
 };
@@ -152,12 +213,13 @@ const Told = struct {
     checked: S,
     right: bool = true,
 };
+
 fn each(head: S, case: Told, tail: S) !void {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    errdefer std.debug.print("{s}\n{s}\n", .{ case.below, case.above });
+    errdefer debug.print("{s}\n{s}\n", .{ case.below, case.above });
     defer schema = "";
     const below = try std.mem.concat(a, u8, &.{ head, case.below });
     const above = try std.mem.concat(a, u8, &.{ case.above, tail });
@@ -168,12 +230,12 @@ fn each(head: S, case: Told, tail: S) !void {
         }
     }.of;
     const first = try Run.crates(a, given(&case.first, below, above), &.{}, .flow);
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     const again = try Run.crates(a, given(&case.then, below, above), before, .flow);
     const fresh = try Run.crates(a, given(&case.then, below, above), null, .flow);
-    errdefer std.debug.print("then {s}checks {s}\n", .{ fresh.report, again.bodies });
+    errdefer debug.print("then {s}checks {s}\n", .{ fresh.report, again.bodies });
     try t.expectEqualStrings(fresh.report, again.report);
     try t.expectEqual(case.right, fresh.status == 0);
     try t.expectEqualStrings(case.checked, again.bodies);
@@ -185,7 +247,7 @@ fn each(head: S, case: Told, tail: S) !void {
 // What a build script printed is in no key of the check. So each answer that follows from it has to be found again, and
 // the others must not be asked again, here and in the crate above.
 test "rust.reuse what a build script prints costs the bodies that read it, and no wrong answer" {
-    const t = std.testing;
+    const t = testing;
     const head = "#![no_core] " ++ prelude ++
         \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
         \\#[rustc_builtin_macro] macro_rules! env {()=>{}} #[rustc_builtin_macro] macro_rules! concat {()=>{}}
@@ -201,24 +263,97 @@ test "rust.reuse what a build script prints costs the bodies that read it, and n
     for ([_]Told{
         // Nothing reads it.
         .{ .below = "", .then = .{ .env = Printed.hash("xyz"), .flags = &.{"other"} }, .checked = "" },
-        .{ .below = "pub fn hash() -> &'static str { env!(\"HASH\") } pub fn uses() -> &'static str { hash() }", .above = "pub fn above() -> &'static str { dep::hash() }", .then = .{ .env = Printed.hash("longer") }, .checked = "hash" },
-        .{ .below = "pub fn hash() -> &'static str { concat!(\"a\", env!(\"HASH\")) }", .then = .{ .env = Printed.hash("xyz") }, .checked = "hash" },
-        .{ .below = "pub fn file() -> &'static str { include_str!(\"schema\") } pub fn uses() -> &'static str { file() }", .then = .{ .file = "other" }, .checked = "file" },
-        .{ .below = "pub fn file() -> &'static str { concat!(\"a\", include_str!(\"schema\")) }", .then = .{ .file = "other" }, .checked = "file" },
+        .{
+            .below = "pub fn hash() -> &'static str { env!(\"HASH\") } pub fn uses() -> &'static str { hash() }",
+            .above = "pub fn above() -> &'static str { dep::hash() }",
+            .then = .{ .env = Printed.hash("longer") },
+            .checked = "hash",
+        },
+        .{
+            .below = "pub fn hash() -> &'static str { concat!(\"a\", env!(\"HASH\")) }",
+            .then = .{ .env = Printed.hash("xyz") },
+            .checked = "hash",
+        },
+        .{
+            .below = "pub fn file() -> &'static str { include_str!(\"schema\") } pub fn uses() -> &'static str { file() }",
+            .then = .{ .file = "other" },
+            .checked = "file",
+        },
+        .{
+            .below = "pub fn file() -> &'static str { concat!(\"a\", include_str!(\"schema\")) }",
+            .then = .{ .file = "other" },
+            .checked = "file",
+        },
         // Code that a script wrote.
-        .{ .below = "include!(\"schema\"); pub fn uses() -> i32 { made() }", .above = "pub fn above() -> i32 { dep::other() }", .first = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> i32 { 2 }" }, .then = .{ .file = "pub fn made() -> i32 { 3 } pub fn other() -> i32 { 2 }" }, .checked = "made" },
-        .{ .below = "include!(\"schema\"); pub fn uses() -> i32 { made() }", .above = "pub fn above() -> i32 { dep::other() }", .first = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> i32 { 2 }" }, .then = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> u8 { 2 }" }, .checked = "other above", .right = false },
+        .{
+            .below = "include!(\"schema\"); pub fn uses() -> i32 { made() }",
+            .above = "pub fn above() -> i32 { dep::other() }",
+            .first = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> i32 { 2 }" },
+            .then = .{ .file = "pub fn made() -> i32 { 3 } pub fn other() -> i32 { 2 }" },
+            .checked = "made",
+        },
+        .{
+            .below = "include!(\"schema\"); pub fn uses() -> i32 { made() }",
+            .above = "pub fn above() -> i32 { dep::other() }",
+            .first = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> i32 { 2 }" },
+            .then = .{ .file = "pub fn made() -> i32 { 1 } pub fn other() -> u8 { 2 }" },
+            .checked = "other above",
+            .right = false,
+        },
         // A length in the type of another function, which another crate calls. An equal one is the end of it.
-        .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .env = Printed.hash("xyz") }, .checked = "N" },
-        .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .env = Printed.hash("four") }, .checked = "N row above", .right = false },
+        .{
+            .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }",
+            .above = "pub fn above() -> [u8; 3] { dep::row() }",
+            .then = .{ .env = Printed.hash("xyz") },
+            .checked = "N",
+        },
+        .{
+            .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }",
+            .above = "pub fn above() -> [u8; 3] { dep::row() }",
+            .then = .{ .env = Printed.hash("four") },
+            .checked = "N row above",
+            .right = false,
+        },
         // A constant that has no value then.
-        .{ .below = "pub const N: usize = len(env!(\"HASH\")) - 3; pub fn uses() -> usize { N }", .above = "pub fn above() -> usize { dep::uses() }", .then = .{ .env = Printed.hash("a") }, .checked = "N", .right = false },
+        .{
+            .below = "pub const N: usize = len(env!(\"HASH\")) - 3; pub fn uses() -> usize { N }",
+            .above = "pub fn above() -> usize { dep::uses() }",
+            .then = .{ .env = Printed.hash("a") },
+            .checked = "N",
+            .right = false,
+        },
         // A method that is gone, or new.
-        .{ .below = "pub struct M; impl M { #[cfg(not(less))] pub fn go(&self) -> i32 { 1 } }", .above = "pub fn above(m: &dep::M) -> i32 { m.go() }", .then = .{ .flags = &.{"less"} }, .checked = "above", .right = false },
-        .{ .below = "pub struct M; impl M { #[cfg(more)] pub fn go(&self) -> i32 { 1 } }", .above = "trait Go { fn go(&self) -> u8; } impl Go for dep::M { fn go(&self) -> u8 { 1 } } pub fn above(m: &dep::M) -> u8 { m.go() }", .then = .{ .flags = &.{"more"} }, .checked = "impl.go above", .right = false },
-        .{ .below = "pub struct One { pub a: i32, #[cfg(more)] pub b: i32 }", .above = "pub fn above() -> dep::One { dep::One { a: 1 } }", .then = .{ .flags = &.{"more"} }, .checked = "above", .right = false },
-        .{ .below = "global_asm!(concat!(\".globl _\", env!(\"HASH\")));", .then = .{ .env = Printed.hash("xyz") }, .checked = "global_asm" },
-        .{ .below = "#[unsafe(export_name = env!(\"HASH\"))] pub extern \"C\" fn named() -> i32 { 1 }", .then = .{ .env = Printed.hash("xyz") }, .checked = "named" },
+        .{
+            .below = "pub struct M; impl M { #[cfg(not(less))] pub fn go(&self) -> i32 { 1 } }",
+            .above = "pub fn above(m: &dep::M) -> i32 { m.go() }",
+            .then = .{ .flags = &.{"less"} },
+            .checked = "above",
+            .right = false,
+        },
+        .{
+            .below = "pub struct M; impl M { #[cfg(more)] pub fn go(&self) -> i32 { 1 } }",
+            .above = "trait Go { fn go(&self) -> u8; } impl Go for dep::M { fn go(&self) -> u8 { 1 } } pub fn above(m: &dep::M) -> u8 { m.go() }",
+            .then = .{ .flags = &.{"more"} },
+            .checked = "impl.go above",
+            .right = false,
+        },
+        .{
+            .below = "pub struct One { pub a: i32, #[cfg(more)] pub b: i32 }",
+            .above = "pub fn above() -> dep::One { dep::One { a: 1 } }",
+            .then = .{ .flags = &.{"more"} },
+            .checked = "above",
+            .right = false,
+        },
+        .{
+            .below = "global_asm!(concat!(\".globl _\", env!(\"HASH\")));",
+            .then = .{ .env = Printed.hash("xyz") },
+            .checked = "global_asm",
+        },
+        .{
+            .below = "#[unsafe(export_name = env!(\"HASH\"))] pub extern \"C\" fn named() -> i32 { 1 }",
+            .then = .{ .env = Printed.hash("xyz") },
+            .checked = "named",
+        },
     }) |case| {
         each(head, case, tail) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -229,8 +364,8 @@ test "rust.reuse what a build script prints costs the bodies that read it, and n
 }
 
 test "rust.reuse a build script that takes the names away leaves no answer of before" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const below = "#![no_core] " ++ prelude ++
@@ -275,15 +410,19 @@ const program = prelude ++
 
 // The graph has tuples that the source does not name, and an array of them can lie in no other body.
 test "rust.reuse checked arithmetic owes nothing beside a linear type" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const r: Run = try .of(arena.allocator(), program ++ "#[blaze::linear] struct Token(i32); fn less(n: usize) -> usize { n - 1 }\n", null);
-    try std.testing.expect(std.mem.indexOf(u8, r.report, "GapLinearType") == null);
+    const r: Run = try .of(
+        arena.allocator(),
+        program ++ "#[blaze::linear] struct Token(i32); fn less(n: usize) -> usize { n - 1 }\n",
+        null,
+    );
+    try testing.expect(std.mem.indexOf(u8, r.report, "GapLinearType") == null);
 }
 
 test "rust.reuse changing a declared bound rechecks just the headers that inherit it" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const start = "#![feature(blaze_anon_params)]\n" ++ prelude ++ "trait A{} trait B{} struct W<T:";
@@ -296,8 +435,8 @@ test "rust.reuse changing a declared bound rechecks just the headers that inheri
 }
 
 test "rust.reuse inferred named constants read the initializer before a caller reuses their type" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const head = prelude ++
@@ -309,7 +448,7 @@ test "rust.reuse inferred named constants read the initializer before a caller r
     const yes = head ++ " true;";
     const other = head ++ " 9u8;";
     const first = try Run.in(a, .blaze2027, yes, &.{}, .flow);
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     const change = try Run.in(a, .blaze2027, other, before, .flow);
@@ -322,8 +461,8 @@ test "rust.reuse inferred named constants read the initializer before a caller r
 }
 
 test "rust.reuse Blaze checks a found name again when a second item appears and disappears" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const callers = prelude ++
@@ -347,18 +486,24 @@ test "rust.reuse Blaze checks a found name again when a second item appears and 
     const back = try Run.in(a, .blaze2027, one, try clash.left(a, before), .flow);
     try t.expectEqualStrings(first.report, back.report);
     try t.expectEqual(0, back.status);
-    const moved = try Run.in(a, .blaze2027, callers ++ "mod right { pub fn pick() -> i32 { 2 } }", try back.left(a, before), .flow);
+    const moved = try Run.in(
+        a,
+        .blaze2027,
+        callers ++ "mod right { pub fn pick() -> i32 { 2 } }",
+        try back.left(a, before),
+        .flow,
+    );
     try t.expectEqual(0, moved.status);
     try t.expectEqualStrings("call right.pick", moved.bodies);
 }
 
 test "rust.reuse an edit checks the bodies that read what it changed" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const first: Run = try .of(a, program, &.{});
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     // What is replaced, by what, and the bodies that are checked again.
@@ -378,7 +523,7 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
         .{ "|y: i32| y;", "|y: i32| y + 1;", "apart" },
         .{ "struct Wide", "struct New { a: i32 }\nstruct Wide", "" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, program, case[0]));
         const source = try std.mem.replaceOwned(u8, a, program, case[0], case[1]);
         const whole: Run = try .of(a, source, null);
@@ -393,8 +538,8 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
 
 // The body of a function that returns `Result<T, _>` says its errors, and who calls it reads those and not the body.
 test "rust.reuse a caller reads the errors that a body says and not the body" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const chain = prelude ++
@@ -409,7 +554,7 @@ test "rust.reuse a caller reads the errors that a body says and not the body" {
         \\
     ;
     const first: Run = try .in(a, .blaze, chain, &.{}, .flow);
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     for ([_][3]S{
@@ -423,7 +568,7 @@ test "rust.reuse a caller reads the errors that a body says and not the body" {
         // Written out, the set is the same.
         .{ "fn first(n: i32) -> Result<i32, _>", "fn first(n: i32) -> Result<i32, Low>", "first" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, chain, case[0]));
         const source = try std.mem.replaceOwned(u8, a, chain, case[0], case[1]);
         const whole: Run = try .in(a, .blaze, source, null, .flow);
@@ -436,18 +581,28 @@ test "rust.reuse a caller reads the errors that a body says and not the body" {
 }
 
 test "rust.reuse errors that depend on themselves are said once, where the set is to be written" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const defs = prelude ++ "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop { fn drop(&mut self); } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*;\n";
+    const defs = prelude ++
+        "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop { fn drop(&mut self); } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*;\n";
     for ([_][2]S{
         .{ "fn a() -> Result<u8, _> { a() }", "the errors of `a` depend on themselves: " },
-        .{ "fn a() -> Result<u8, _> { b() } fn b() -> Result<u8, _> { c() } fn c() -> Result<u8, _> { a() } fn d() { let x = b(); }", "the errors of `a` depend on themselves through `b` and `c`: " },
+        .{
+            "fn a() -> Result<u8, _> { b() } fn b() -> Result<u8, _> { c() } fn c() -> Result<u8, _> { a() } fn d() { let x = b(); }",
+            "the errors of `a` depend on themselves through `b` and `c`: ",
+        },
     }) |case| {
-        const run: Run = try .in(arena.allocator(), .blaze, try std.mem.concat(arena.allocator(), u8, &.{ defs, case[0] }), null, .flow);
-        errdefer std.debug.print("{s}", .{run.report});
-        try std.testing.expectEqual(1, std.mem.count(u8, run.report, "depend on themselves"));
-        try std.testing.expect(std.mem.find(u8, run.report, case[1]) != null);
-        try std.testing.expectEqual(null, std.mem.find(u8, run.report, "cycle"));
+        const run: Run = try .in(
+            arena.allocator(),
+            .blaze,
+            try std.mem.concat(arena.allocator(), u8, &.{ defs, case[0] }),
+            null,
+            .flow,
+        );
+        errdefer debug.print("{s}", .{run.report});
+        try testing.expectEqual(1, std.mem.count(u8, run.report, "depend on themselves"));
+        try testing.expect(std.mem.find(u8, run.report, case[1]) != null);
+        try testing.expectEqual(null, std.mem.find(u8, run.report, "cycle"));
     }
 }
 
@@ -466,14 +621,14 @@ test "rust.reuse a computed type reads both the included text and the describing
         \\fn consume(x: Value) -> u8 { x }
         \\
     ;
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     schema = "x";
     defer schema = "";
     const first = try Run.in(a, .blaze, source, &.{}, .flow);
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     const edited = try std.mem.replaceOwned(u8, a, source, "n == 1", "n == 2");
@@ -493,7 +648,7 @@ test "rust.reuse a computed type reads both the included text and the describing
 // One lane evaluates them all and remembers what any of them needed: bodies, layouts, the constants inside.
 // `flow/sure.zig` says that `F` and `L` have a value without one of `E`.
 test "rust.reuse an edit evaluates the constants that read what it changed" {
-    const t = std.testing;
+    const t = testing;
     const constants = prelude ++
         \\#[lang="copy"] trait Copy {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\const fn less(n: u8) -> u8 { n - 1 }
@@ -528,11 +683,11 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         \\static Y: Link = Link { to: &X, n: less(4) };
         \\
     ;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const first: Run = try .of(a, constants, &.{});
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     for ([_][3]S{
@@ -548,7 +703,7 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         // Both name the same type, by different terms, so the second takes the form that the first made.
         .{ "type Of = u8", "type Of = u16", "O P" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, constants, case[0]));
         const source = try std.mem.replaceOwned(u8, a, constants, case[0], case[1]);
         const whole: Run = try .of(a, source, null);
@@ -563,7 +718,7 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
 // One lane keeps the answer of every goal that a search opens. `big` proves `u8: Sized` on the way to `Two: Sized`, and
 // `Square: Shape<Out = _>` on the way to `Left<Square>: Draw`, before the others ask for them.
 test "rust.reuse a goal reads what its own proof read, not what the search around it did" {
-    const t = std.testing;
+    const t = testing;
     const goals = prelude ++
         \\#[lang="copy"] trait Copy {} impl Copy for u8 {} impl Copy for u16 {}
         \\struct Two { a: u8, b: u8 }
@@ -583,11 +738,11 @@ test "rust.reuse a goal reads what its own proof read, not what the search aroun
         \\fn right() { drawn::<Right<Square>>(); }
         \\
     ;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const first: Run = try .of(a, goals, &.{});
-    errdefer std.debug.print("{s}", .{first.report});
+    errdefer debug.print("{s}", .{first.report});
     try t.expectEqual(0, first.status);
     const before = try first.left(a, &.{});
     for ([_][3]S{
@@ -595,7 +750,7 @@ test "rust.reuse a goal reads what its own proof read, not what the search aroun
         .{ "Out = u8", "Out = u16", "big right" },
         .{ "Out = u8", "Out = Two", "big right" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, goals, case[0]));
         const source = try std.mem.replaceOwned(u8, a, goals, case[0], case[1]);
         const whole: Run = try .of(a, source, null);
@@ -607,8 +762,8 @@ test "rust.reuse a goal reads what its own proof read, not what the search aroun
 
 // `recursion_limit` decides about every question of the crate, and no question says that it reads it.
 test "rust.reuse a crate with another recursion limit is checked from nothing" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const limited = "#![recursion_limit = \"50\"]\n" ++ program;
@@ -621,8 +776,8 @@ test "rust.reuse a crate with another recursion limit is checked from nothing" {
 
 // Of two impls that overlap, the later one is refused, and neither text nor either bucket says which that is.
 test "rust.reuse the order of two impls is read" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const start = prelude ++ "trait A {} struct W<T> { t: T }\n";
@@ -638,12 +793,15 @@ test "rust.reuse the order of two impls is read" {
 // Which question meets a refused item first is chance, and a check that keeps its reads repeats the reason to all.
 // One lane checks all bodies, so each but the first takes the impl that ends a value from what the solver remembers.
 test "rust.reuse a body reads the impl that was selected for another one" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ends = "impl Drop for Full { fn drop(&mut self) {} }\n";
-    const all = program ++ "struct Full { a: i32 }\n" ++ ends ++ "fn one(x: Full) {}\nfn two(x: Full) {}\nfn three(x: Wide<Full>) {}\nfn four(x: Wide<Full>) {}\n";
+    const all = program ++
+        "struct Full { a: i32 }\n" ++
+        ends ++
+        "fn one(x: Full) {}\nfn two(x: Full) {}\nfn three(x: Wide<Full>) {}\nfn four(x: Wide<Full>) {}\n";
     const before = try (try Run.of(a, all, &.{})).left(a, &.{});
     for ([_]S{ "", ends ++ ends, "impl Drop for Full { fn drop(&mut self) { let x = 1; } }\n" }) |now| {
         const source = try std.mem.replaceOwned(u8, a, all, ends, now);
@@ -655,14 +813,17 @@ test "rust.reuse a body reads the impl that was selected for another one" {
 }
 
 test "rust.reuse a definition that uses a refused item says so once in every check" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const own = "struct Square { side: i32 }\nfn area(&self) -> i32 { self.side }\n";
-    for ([_]struct { S, usize }{ .{ prelude ++ own, 0 }, .{ prelude ++ own ++ "fn uses() -> i32 { area() }\nfn more() -> i32 { area() }\n", 2 } }) |case| {
+    for ([_]struct { S, usize }{
+        .{ prelude ++ own, 0 },
+        .{ prelude ++ own ++ "fn uses() -> i32 { area() }\nfn more() -> i32 { area() }\n", 2 },
+    }) |case| {
         const whole: Run = try .of(a, case[0], null);
-        errdefer std.debug.print("{s}", .{whole.report});
+        errdefer debug.print("{s}", .{whole.report});
         try t.expectEqual(case[1], std.mem.count(u8, whole.report, "cut "));
         const first: Run = try .of(a, case[0], &.{});
         try t.expectEqualStrings(whole.report, first.report);
@@ -672,50 +833,231 @@ test "rust.reuse a definition that uses a refused item says so once in every che
 
 /// Each piece in the forms that an edit can give it. An empty one removes it.
 pub const pieces = [_][]const S{
-    &.{ "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() + self.area() } }", "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() } }", "trait Shape { const SIDES: i32 = 1; fn area(&self) -> i32; fn twice(&self) -> i32 { Self::SIDES } }", "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> bool { true } }" },
-    &.{ "struct Square { side: i32 }", "struct Square { side: i32, more: i32 }", "struct Square { side: u32 }", "struct Square { more: bool, side: i32 }" },
+    &.{
+        "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() + self.area() } }",
+        "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() } }",
+        "trait Shape { const SIDES: i32 = 1; fn area(&self) -> i32; fn twice(&self) -> i32 { Self::SIDES } }",
+        "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> bool { true } }",
+    },
+    &.{
+        "struct Square { side: i32 }",
+        "struct Square { side: i32, more: i32 }",
+        "struct Square { side: u32 }",
+        "struct Square { more: bool, side: i32 }",
+    },
     &.{ "struct Wide<T> { of: T }", "struct Wide<T: Shape> { of: T }", "struct Wide<T> { of: T, n: [i32; SIZE] }" },
-    &.{ "impl Shape for Square { const SIDES: i32 = 4; fn area(&self) -> i32 { self.side } }", "impl Shape for Square { const SIDES: i32 = 4; fn area(&self) -> i32 { 1 } }", "impl Shape for Square { fn area(&self) -> i32 { self.side } }", "", "impl Shape for Square { const SIDES: bool = true; fn area(&self) -> i32 { self.side } }" },
-    &.{ "impl<T: Shape> Shape for Wide<T> { const SIDES: i32 = T::SIDES; fn area(&self) -> i32 { self.of.area() } }", "impl<T> Shape for Wide<T> { const SIDES: i32 = 2; fn area(&self) -> i32 { 2 } }", "impl Shape for Wide<Square> { const SIDES: i32 = 2; fn area(&self) -> i32 { self.of.side } }", "" },
-    &.{ "", "impl<T> Shape for T { const SIDES: i32 = 9; fn area(&self) -> i32 { 9 } }", "impl Shape for i32 { const SIDES: i32 = 0; fn area(&self) -> i32 { *self } }", "impl Copy for Square {}", "impl Drop for Square { fn drop(&mut self) {} }" },
-    &.{ "", "impl Square { fn area(&self) -> bool { true } }", "impl Square { fn twice(&self) -> i32 { self.side } }", "impl Square { fn new() -> Square { Square { side: 1 } } }", "impl Square { fn new(a: i32) -> Square { Square { side: a } } }" },
-    &.{ "macro_rules! plus { ($a:expr, $b:expr) => { $a + $b } }", "macro_rules! plus { ($a:expr, $b:expr) => { $b + $a } }", "macro_rules! plus { ($a:expr, $b:expr) => { { let c = $a; c + $b } } }", "macro_rules! plus { ($a:expr, $b:expr) => { true } }" },
-    &.{ "macro_rules! make { ($n:ident) => { fn $n(a: i32) -> i32 { a } } }", "macro_rules! make { ($n:ident) => { fn $n(a: i32) -> bool { a } } }", "macro_rules! make { ($n:ident) => { struct Other; fn $n(a: i32) -> i32 { let o = Other; a } } }" },
+    &.{
+        "impl Shape for Square { const SIDES: i32 = 4; fn area(&self) -> i32 { self.side } }",
+        "impl Shape for Square { const SIDES: i32 = 4; fn area(&self) -> i32 { 1 } }",
+        "impl Shape for Square { fn area(&self) -> i32 { self.side } }",
+        "",
+        "impl Shape for Square { const SIDES: bool = true; fn area(&self) -> i32 { self.side } }",
+    },
+    &.{
+        "impl<T: Shape> Shape for Wide<T> { const SIDES: i32 = T::SIDES; fn area(&self) -> i32 { self.of.area() } }",
+        "impl<T> Shape for Wide<T> { const SIDES: i32 = 2; fn area(&self) -> i32 { 2 } }",
+        "impl Shape for Wide<Square> { const SIDES: i32 = 2; fn area(&self) -> i32 { self.of.side } }",
+        "",
+    },
+    &.{
+        "",
+        "impl<T> Shape for T { const SIDES: i32 = 9; fn area(&self) -> i32 { 9 } }",
+        "impl Shape for i32 { const SIDES: i32 = 0; fn area(&self) -> i32 { *self } }",
+        "impl Copy for Square {}",
+        "impl Drop for Square { fn drop(&mut self) {} }",
+    },
+    &.{
+        "",
+        "impl Square { fn area(&self) -> bool { true } }",
+        "impl Square { fn twice(&self) -> i32 { self.side } }",
+        "impl Square { fn new() -> Square { Square { side: 1 } } }",
+        "impl Square { fn new(a: i32) -> Square { Square { side: a } } }",
+    },
+    &.{
+        "macro_rules! plus { ($a:expr, $b:expr) => { $a + $b } }",
+        "macro_rules! plus { ($a:expr, $b:expr) => { $b + $a } }",
+        "macro_rules! plus { ($a:expr, $b:expr) => { { let c = $a; c + $b } } }",
+        "macro_rules! plus { ($a:expr, $b:expr) => { true } }",
+    },
+    &.{
+        "macro_rules! make { ($n:ident) => { fn $n(a: i32) -> i32 { a } } }",
+        "macro_rules! make { ($n:ident) => { fn $n(a: i32) -> bool { a } } }",
+        "macro_rules! make { ($n:ident) => { struct Other; fn $n(a: i32) -> i32 { let o = Other; a } } }",
+    },
     &.{ "make!(made);", "// here\nmake!(made);", "fn made(a: i32) -> i32 { a }", "fn made(a: bool) -> i32 { 1 }" },
-    &.{ "const SIZE: usize = 3;", "const SIZE: usize = 4;", "const SIZE: usize = size();", "const SIZE: i32 = 3;", "static SIZE: usize = 3;" },
-    &.{ "const fn size() -> usize { SIZE }", "const fn size() -> usize { 3 }", "const fn size() -> usize { 4 }", "fn size() -> usize { 3 }", "const fn size() -> usize { let a = SIZE; a }" },
-    &.{ "const fn less(n: usize) -> usize { n - 1 }", "const fn less(n: usize) -> usize { n - 4 }", "const fn less(n: usize) -> usize { lower(n) }", "fn less(n: usize) -> usize { n }", "" },
-    &.{ "const fn lower(n: usize) -> usize { less(n) }", "const fn lower(n: usize) -> usize { n - SIZE }", "const fn lower(n: usize) -> usize { n }", "" },
-    &.{ "const LOW: usize = less(4);", "const LOW: usize = lower(SIZE);", "const LOW: usize = LOWER;", "static LOW: usize = less(3);", "const LOW: usize = Held { of: 1, n: less(9) }.n;" },
-    &.{ "const LOWER: usize = lower(4);", "const LOWER: usize = less(LOW);", "const LOWER: usize = [1, 2, 3][less(3)];", "const LOWER: usize = Held { of: LOW, n: 2 }.of;" },
-    &.{ "struct Held { of: usize, n: usize }", "struct Held { n: usize, of: usize }", "struct Held { of: usize, n: u8 }" },
-    &.{ "impl Square { const SIDE: usize = less(LOW); }", "impl<T: Shape> Wide<T> { const SIDE: i32 = T::SIDES - 4; } const WIDE: i32 = Wide::<Square>::SIDE;", "impl<T> Wide<T> { const SIDE: usize = less(SIZE); } static WIDE: &usize = &Wide::<bool>::SIDE;", "" },
-    &.{ "static AT: &usize = &LOWER;", "static AT: &usize = &TO; static TO: usize = less(LOWER);", "enum Count { A = less(LOW) as isize, B = 2 }", "fn at() -> [u8; less(LOWER)] { [0; LOW] }" },
-    &.{ "fn row() -> [i32; size()] { [1; 3] }", "fn row() -> [i32; SIZE] { [1; 3] }", "fn row() -> [i32; 3] { [1; size()] }" },
-    &.{ "fn small(s: &Square) -> i32 { s.side }", "fn small(s: &Square) -> i32 { s.area() }", "unsafe fn small(s: &Square) -> i32 { s.side }", "fn small<T: Shape>(s: &T) -> i32 { s.area() + T::SIDES }", "fn small(s: Square) -> i32 { s.side }" },
-    &.{ "fn total(s: &Square) -> i32 { small(s) + s.twice() }", "fn total(s: &Square) -> i32 { let t: i32 = s.area(); t + made(1) }", "fn total(s: &Square) -> i32 { Square::new().side }", "" },
-    &.{ "fn sum(a: i32) -> i32 { plus!(a, 1) }", "fn sum(a: i32) -> i32 { plus!(1, made(a)) }", "fn sum(b: i32) -> i32 { /* b */ plus!(b, 1) }" },
-    &.{ "fn hidden(s: Square) -> impl Shape { s }", "fn hidden(s: Square) -> impl Shape { Wide { of: s } }", "fn hidden(s: Square) -> Square { s }", "fn hidden(s: Square) -> impl Shape + Copy { s }", "fn hidden(s: Square) -> impl Shape { 1 }" },
-    &.{ "fn shown(s: Square) -> i32 { hidden(s).area() }", "fn shown(s: Square) -> i32 { let h = hidden(s); let i = h; h.area() }", "fn shown(s: Square) -> i32 { hidden(s).side }", "fn shown(s: Square) -> i32 { small(&s); small(&hidden(s)) }" },
-    &.{ "fn apart(x: i32) -> i32 { let f = |y: i32| y; x }", "fn apart(x: i32) -> i32 { let f = |y| -> i32 { y }; x }", "fn apart(s: Square) -> i32 { let f = move || s; s.side }" },
-    &.{ "fn kept(s: Square) -> Square { let r = &s; let t = s; r.side; t }", "fn kept(s: Square) -> Square { let r = &s; r.side; let t = s; t }", "fn kept(s: Square) -> Square { let r = &s; let t = r.side; s }" },
-    &.{ "fn long<'a, 'b>(a: &'a Square, b: &'b Square) -> &'a Square { a }", "fn long<'a, 'b>(a: &'a Square, b: &'b Square) -> &'a Square { b }", "fn long<'a, 'b: 'a>(a: &'a Square, b: &'b Square) -> &'a Square { b }", "fn long<'a>(a: &'a Square, b: &'a Square) -> &'a Square { b }" },
-    &.{ "fn longer<'a>(a: &'a Square) -> &'a Square { let s = Square { side: 1 }; long(a, &s) }", "fn longer<'a>(a: &'a Square) -> &'a Square { long(a, a) }", "" },
-    &.{ "mod inner { pub trait Far { fn far(&self) -> i32 { 1 } } impl Far for super::Square {} pub fn go(s: &super::Square) -> i32 { s.far() } }", "mod inner { pub trait Far { fn far(&self) -> i32; } impl Far for super::Square { fn far(&self) -> i32 { super::small(self) } } pub fn go(s: &super::Square) -> i32 { s.far() } }", "mod inner { pub trait Far { fn far(&self) -> i32 { 1 } } pub fn go(s: &super::Square) -> i32 { s.far() } }", "mod inner { pub trait Far { fn far(&self) -> i32 { 1 } } impl<T: super::Shape> Far for T {} pub fn go(s: &super::Square) -> i32 { use super::Shape; s.far() + s.area() } }" },
+    &.{
+        "const SIZE: usize = 3;", "const SIZE: usize = 4;",  "const SIZE: usize = size();",
+        "const SIZE: i32 = 3;",   "static SIZE: usize = 3;",
+    },
+    &.{
+        "const fn size() -> usize { SIZE }",
+        "const fn size() -> usize { 3 }",
+        "const fn size() -> usize { 4 }",
+        "fn size() -> usize { 3 }",
+        "const fn size() -> usize { let a = SIZE; a }",
+    },
+    &.{
+        "const fn less(n: usize) -> usize { n - 1 }",
+        "const fn less(n: usize) -> usize { n - 4 }",
+        "const fn less(n: usize) -> usize { lower(n) }",
+        "fn less(n: usize) -> usize { n }",
+        "",
+    },
+    &.{
+        "const fn lower(n: usize) -> usize { less(n) }",
+        "const fn lower(n: usize) -> usize { n - SIZE }",
+        "const fn lower(n: usize) -> usize { n }",
+        "",
+    },
+    &.{
+        "const LOW: usize = less(4);",
+        "const LOW: usize = lower(SIZE);",
+        "const LOW: usize = LOWER;",
+        "static LOW: usize = less(3);",
+        "const LOW: usize = Held { of: 1, n: less(9) }.n;",
+    },
+    &.{
+        "const LOWER: usize = lower(4);",
+        "const LOWER: usize = less(LOW);",
+        "const LOWER: usize = [1, 2, 3][less(3)];",
+        "const LOWER: usize = Held { of: LOW, n: 2 }.of;",
+    },
+    &.{
+        "struct Held { of: usize, n: usize }", "struct Held { n: usize, of: usize }",
+        "struct Held { of: usize, n: u8 }",
+    },
+    &.{
+        "impl Square { const SIDE: usize = less(LOW); }",
+        "impl<T: Shape> Wide<T> { const SIDE: i32 = T::SIDES - 4; } const WIDE: i32 = Wide::<Square>::SIDE;",
+        "impl<T> Wide<T> { const SIDE: usize = less(SIZE); } static WIDE: &usize = &Wide::<bool>::SIDE;",
+        "",
+    },
+    &.{
+        "static AT: &usize = &LOWER;",
+        "static AT: &usize = &TO; static TO: usize = less(LOWER);",
+        "enum Count { A = less(LOW) as isize, B = 2 }",
+        "fn at() -> [u8; less(LOWER)] { [0; LOW] }",
+    },
+    &.{
+        "fn row() -> [i32; size()] { [1; 3] }", "fn row() -> [i32; SIZE] { [1; 3] }",
+        "fn row() -> [i32; 3] { [1; size()] }",
+    },
+    &.{
+        "fn small(s: &Square) -> i32 { s.side }",
+        "fn small(s: &Square) -> i32 { s.area() }",
+        "unsafe fn small(s: &Square) -> i32 { s.side }",
+        "fn small<T: Shape>(s: &T) -> i32 { s.area() + T::SIDES }",
+        "fn small(s: Square) -> i32 { s.side }",
+    },
+    &.{
+        "fn total(s: &Square) -> i32 { small(s) + s.twice() }",
+        "fn total(s: &Square) -> i32 { let t: i32 = s.area(); t + made(1) }",
+        "fn total(s: &Square) -> i32 { Square::new().side }",
+        "",
+    },
+    &.{
+        "fn sum(a: i32) -> i32 { plus!(a, 1) }",
+        "fn sum(a: i32) -> i32 { plus!(1, made(a)) }",
+        "fn sum(b: i32) -> i32 { /* b */ plus!(b, 1) }",
+    },
+    &.{
+        "fn hidden(s: Square) -> impl Shape { s }",
+        "fn hidden(s: Square) -> impl Shape { Wide { of: s } }",
+        "fn hidden(s: Square) -> Square { s }",
+        "fn hidden(s: Square) -> impl Shape + Copy { s }",
+        "fn hidden(s: Square) -> impl Shape { 1 }",
+    },
+    &.{
+        "fn shown(s: Square) -> i32 { hidden(s).area() }",
+        "fn shown(s: Square) -> i32 { let h = hidden(s); let i = h; h.area() }",
+        "fn shown(s: Square) -> i32 { hidden(s).side }",
+        "fn shown(s: Square) -> i32 { small(&s); small(&hidden(s)) }",
+    },
+    &.{
+        "fn apart(x: i32) -> i32 { let f = |y: i32| y; x }",
+        "fn apart(x: i32) -> i32 { let f = |y| -> i32 { y }; x }",
+        "fn apart(s: Square) -> i32 { let f = move || s; s.side }",
+    },
+    &.{
+        "fn kept(s: Square) -> Square { let r = &s; let t = s; r.side; t }",
+        "fn kept(s: Square) -> Square { let r = &s; r.side; let t = s; t }",
+        "fn kept(s: Square) -> Square { let r = &s; let t = r.side; s }",
+    },
+    &.{
+        "fn long<'a, 'b>(a: &'a Square, b: &'b Square) -> &'a Square { a }",
+        "fn long<'a, 'b>(a: &'a Square, b: &'b Square) -> &'a Square { b }",
+        "fn long<'a, 'b: 'a>(a: &'a Square, b: &'b Square) -> &'a Square { b }",
+        "fn long<'a>(a: &'a Square, b: &'a Square) -> &'a Square { b }",
+    },
+    &.{
+        "fn longer<'a>(a: &'a Square) -> &'a Square { let s = Square { side: 1 }; long(a, &s) }",
+        "fn longer<'a>(a: &'a Square) -> &'a Square { long(a, a) }",
+        "",
+    },
+    &.{
+        "mod inner { pub trait Far { fn far(&self) -> i32 { 1 } } impl Far for super::Square {} pub fn go(s: &super::Square) -> i32 { s.far() } }",
+        "mod inner { pub trait Far { fn far(&self) -> i32; } impl Far for super::Square { fn far(&self) -> i32 { super::small(self) } } pub fn go(s: &super::Square) -> i32 { s.far() } }",
+        "mod inner { pub trait Far { fn far(&self) -> i32 { 1 } } pub fn go(s: &super::Square) -> i32 { s.far() } }",
+        "mod inner { pub trait Far { fn far(&self) -> i32 { 1 } } impl<T: super::Shape> Far for T {} pub fn go(s: &super::Square) -> i32 { use super::Shape; s.far() + s.area() } }",
+    },
     &.{ "use inner::Far;", "", "use inner::*;", "use inner::Far as _;" },
-    &.{ "fn reach(s: &Square) -> i32 { s.far() }", "fn reach(s: &Square) -> i32 { inner::go(s) }", "fn reach(s: &Square) -> i32 { inner::Far::far(s) }" },
-    &.{ "enum Kind { A(Square), B }", "enum Kind { A(Square), B, C }", "enum Kind { B, A(Square) }", "enum Kind { A(i32), B }" },
-    &.{ "fn pick(k: Kind) -> i32 { match k { Kind::A(s) => 1, Kind::B => 2 } }", "fn pick(k: Kind) -> i32 { match k { Kind::A(s) => s.side, _ => 2 } }" },
+    &.{
+        "fn reach(s: &Square) -> i32 { s.far() }",
+        "fn reach(s: &Square) -> i32 { inner::go(s) }",
+        "fn reach(s: &Square) -> i32 { inner::Far::far(s) }",
+    },
+    &.{
+        "enum Kind { A(Square), B }", "enum Kind { A(Square), B, C }", "enum Kind { B, A(Square) }",
+        "enum Kind { A(i32), B }",
+    },
+    &.{
+        "fn pick(k: Kind) -> i32 { match k { Kind::A(s) => 1, Kind::B => 2 } }",
+        "fn pick(k: Kind) -> i32 { match k { Kind::A(s) => s.side, _ => 2 } }",
+    },
     &.{ "type Same = Square;", "type Same = i32;", "type Same = Wide<Square>;" },
-    &.{ "fn same(s: Same) -> Square { s }", "fn same(s: &Same) -> i32 { s.area() }", "impl Same { fn mine(&self) -> i32 { 1 } }" },
-    &.{ "trait Assoc { type Out; fn out(&self) -> Self::Out; }", "trait Assoc { type Out: Shape; fn out(&self) -> Self::Out; }" },
-    &.{ "impl Assoc for Square { type Out = i32; fn out(&self) -> i32 { self.side } }", "impl Assoc for Square { type Out = bool; fn out(&self) -> bool { true } }", "impl Assoc for Square { type Out = Square; fn out(&self) -> Self::Out { Square { side: 2 } } }" },
-    &.{ "fn uses(s: &Square) -> i32 { s.out() }", "fn uses<T: Assoc<Out = i32>>(t: &T) -> i32 { t.out() }", "fn uses<T: Assoc>(t: &T) -> T::Out { t.out() }" },
+    &.{
+        "fn same(s: Same) -> Square { s }",
+        "fn same(s: &Same) -> i32 { s.area() }",
+        "impl Same { fn mine(&self) -> i32 { 1 } }",
+    },
+    &.{
+        "trait Assoc { type Out; fn out(&self) -> Self::Out; }",
+        "trait Assoc { type Out: Shape; fn out(&self) -> Self::Out; }",
+    },
+    &.{
+        "impl Assoc for Square { type Out = i32; fn out(&self) -> i32 { self.side } }",
+        "impl Assoc for Square { type Out = bool; fn out(&self) -> bool { true } }",
+        "impl Assoc for Square { type Out = Square; fn out(&self) -> Self::Out { Square { side: 2 } } }",
+    },
+    &.{
+        "fn uses(s: &Square) -> i32 { s.out() }",
+        "fn uses<T: Assoc<Out = i32>>(t: &T) -> i32 { t.out() }",
+        "fn uses<T: Assoc>(t: &T) -> T::Out { t.out() }",
+    },
     &.{ "fn calls(s: &Square) -> i32 { uses(s) }", "fn calls(s: &Square) -> i32 { let v = uses(s); v }", "" },
-    &.{ "struct Token(i32);", "#[blaze::linear] struct Token(i32);", "#[blaze::must_handle] struct Token(i32);", "#[blaze::linear] struct Token(Square);" },
-    &.{ "struct Holds { t: Token, n: i32 }", "struct Holds { t: Wide<Token>, n: i32 }", "struct Holds { t: i32, n: i32 }", "#[blaze::linear] struct Holds { t: i32, n: i32 }" },
-    &.{ "fn end(t: Token) -> i32 { let Token(n) = t; 1 }", "#[blaze::consumes] fn end(t: Token) -> i32 { 1 }", "fn end(t: Token) -> i32 { 1 }" },
-    &.{ "fn given(h: Holds) -> i32 { h.n }", "fn given(h: Holds) -> i32 { let Holds { t, n } = h; end(t); n }", "fn given(h: (Holds, i32)) -> i32 { h.1 }", "fn given(h: Holds) -> Holds { h }" },
+    &.{
+        "struct Token(i32);",
+        "#[blaze::linear] struct Token(i32);",
+        "#[blaze::must_handle] struct Token(i32);",
+        "#[blaze::linear] struct Token(Square);",
+    },
+    &.{
+        "struct Holds { t: Token, n: i32 }",
+        "struct Holds { t: Wide<Token>, n: i32 }",
+        "struct Holds { t: i32, n: i32 }",
+        "#[blaze::linear] struct Holds { t: i32, n: i32 }",
+    },
+    &.{
+        "fn end(t: Token) -> i32 { let Token(n) = t; 1 }",
+        "#[blaze::consumes] fn end(t: Token) -> i32 { 1 }",
+        "fn end(t: Token) -> i32 { 1 }",
+    },
+    &.{
+        "fn given(h: Holds) -> i32 { h.n }",
+        "fn given(h: Holds) -> i32 { let Holds { t, n } = h; end(t); n }",
+        "fn given(h: (Holds, i32)) -> i32 { h.1 }",
+        "fn given(h: Holds) -> Holds { h }",
+    },
 };
 
 const Edit = enum { form, remove, move, comment };
@@ -727,7 +1069,7 @@ pub const State = struct {
     said: [pieces.len]u8 = @splat(0),
 
     pub fn source(s: *const State, a: A) !S {
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         try out.appendSlice(a, program[0..std.mem.indexOf(u8, program, "trait Shape").?]);
         for (s.order) |i| {
             for (0..s.said[i]) |_| try out.appendSlice(a, "// said\n");
@@ -735,7 +1077,9 @@ pub const State = struct {
         }
         return out.items;
     }
+
     const gone = 255;
+
     pub fn edit(s: *State, random: std.Random) Edit {
         const i = random.uintLessThan(usize, pieces.len);
         const kind: Edit = switch (random.uintLessThan(u8, 10)) {
@@ -764,7 +1108,7 @@ pub const EditRun = struct {
     verbose: bool,
 
     pub fn init() !EditRun {
-        const t = std.testing;
+        const t = testing;
         var env = try t.environ.createMap(t.allocator);
         defer env.deinit();
         return parse(env.get("BLAZE_EDIT_FUEL"), env.get("BLAZE_SEED"));
@@ -773,19 +1117,23 @@ pub const EditRun = struct {
     fn parse(raw: ?[]const u8, seed: ?[]const u8) !EditRun {
         const count = if (raw) |n| try std.fmt.parseUnsigned(usize, n, 10) else 160;
         if (count == 0) return error.EmptyEditRun;
-        return .{ .count = count, .seed = if (seed) |n| try std.fmt.parseUnsigned(u64, n, 10) else 1, .verbose = raw != null };
+        return .{
+            .count = count,
+            .seed = if (seed) |n| try std.fmt.parseUnsigned(u64, n, 10) else 1,
+            .verbose = raw != null,
+        };
     }
 };
 
 test "rust.reuse deterministic edit fuel" {
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(EditRun{ .count = 160, .seed = 1, .verbose = false }, try EditRun.parse(null, null));
     try t.expectEqual(EditRun{ .count = 1, .seed = 0, .verbose = true }, try EditRun.parse("1", "0"));
     try t.expectError(error.EmptyEditRun, EditRun.parse("0", null));
 }
 
 test "rust.reuse moving a constant or static across its dependency keeps a cycle visible" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     inline for (.{ "const", "static" }, .{ "X", "Y X" }) |kind, checked| {
@@ -794,28 +1142,29 @@ test "rust.reuse moving a constant or static across its dependency keeps a cycle
         const first = try Run.of(a, prelude ++ x ++ y, &.{});
         const edited = prelude ++ y ++ x;
         const fresh = try Run.of(a, edited, null);
-        try std.testing.expect(std.mem.indexOf(u8, fresh.report, "E0391") != null);
+        try testing.expect(std.mem.indexOf(u8, fresh.report, "E0391") != null);
         const again = try Run.of(a, edited, try first.left(a, &.{}));
-        try std.testing.expectEqualStrings(fresh.report, again.report);
-        try std.testing.expectEqualStrings(checked, again.bodies);
+        try testing.expectEqualStrings(fresh.report, again.report);
+        try testing.expectEqualStrings(checked, again.bodies);
     }
 }
 
 test "rust.reuse after any edits the report is that of a check from nothing" {
-    const t = std.testing;
+    const t = testing;
     const trial = try EditRun.init();
-    errdefer std.debug.print("BLAZE_EDIT_FUEL={d} BLAZE_SEED={d}\n", .{ trial.count, trial.seed });
+    errdefer debug.print("BLAZE_EDIT_FUEL={d} BLAZE_SEED={d}\n", .{ trial.count, trial.seed });
     var prng: std.Random.DefaultPrng = .init(trial.seed);
     const random = prng.random();
     var state: State = .{ .order = std.simd.iota(u8, pieces.len) };
-    var held: std.heap.ArenaAllocator = .init(t.allocator);
+    var held: heap.ArenaAllocator = .init(t.allocator);
     defer held.deinit();
     var before: []align(16) const u8 = &.{};
-    // By kind of edit: how many, those that had names and an old graph, their bodies, those checked again, answers compared.
+    // By kind of edit: how many, those that had names and an old graph, their bodies, those checked again, answers
+    // compared.
     var sums: [std.enums.values(Edit).len][5]usize = @splat(@splat(0));
     var n: usize = 0;
     while (n < trial.count) : (n += 1) {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         // A program that fell too far apart asks nothing new.
@@ -823,7 +1172,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
         const last = state;
         const kind = state.edit(random);
         const source = try state.source(a);
-        errdefer std.debug.print("edit {d} {t} of\n{s}\nto\n{s}\n", .{ n, kind, last.source(a) catch "", source });
+        errdefer debug.print("edit {d} {t} of\n{s}\nto\n{s}\n", .{ n, kind, last.source(a) catch "", source });
         const whole: Run = try .of(a, source, null);
         const again: Run = try .deep(a, source, before, if (random.boolean()) .flow else .graph);
         try t.expectEqualStrings(whole.report, again.report);
@@ -843,30 +1192,67 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
             state = last;
         }
     }
-    if (trial.verbose) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
+    if (trial.verbose) {
+        for (std.enums.values(Edit), sums) |kind, sum| {
+            debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{
+                kind,
+                sum[0],
+                sum[1],
+                sum[2],
+                sum[3],
+                sum[4],
+            });
+        }
+    }
 }
 
 fn readTwo(_: A, name: S) !S {
     return if (std.mem.eql(u8, name, "below.rs"))
-        "#![no_core] " ++ prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } pub trait Has { fn has(&self) -> i32; fn more(&self) -> i32 { self.has() } } pub struct Held; impl Has for Held { fn has(&self) -> i32 { 1 } } pub fn held<T: Has>(x: &T) -> i32 { x.has() } pub fn all() -> i32 { held(&Held) } pub struct Ref<'a>(&'a i32); impl<'a> Has for Ref<'a> { fn has(&self) -> i32 { *self.0 } } pub fn one<'a>(x: &'a i32) -> i32 { held(&Ref(x)) } pub trait Two {} impl<T: Has> Two for T {} pub struct Other; impl Two for Other {}"
+        "#![no_core] " ++
+            prelude ++
+            "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } pub trait Has { fn has(&self) -> i32; fn more(&self) -> i32 { self.has() } } pub struct Held; impl Has for Held { fn has(&self) -> i32 { 1 } } pub fn held<T: Has>(x: &T) -> i32 { x.has() } pub fn all() -> i32 { held(&Held) } pub struct Ref<'a>(&'a i32); impl<'a> Has for Ref<'a> { fn has(&self) -> i32 { *self.0 } } pub fn one<'a>(x: &'a i32) -> i32 { held(&Ref(x)) } pub trait Two {} impl<T: Has> Two for T {} pub struct Other; impl Two for Other {}"
     else
         "pub struct Own<T>(T); impl<T> below::Has for Own<Self> { fn has(&self) -> i32 { 1 } } pub fn above() -> i32 { below::held(&below::Held) }";
 }
 
 // The crate below was checked before anyone wrote the one above, so nothing there can change what is said of it.
 test "rust.check an impl without a header says nothing in a crate that cannot see it" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s: Session = try .init(a, &.{});
-    const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "below", .file = "below.rs", .read = readTwo, .edition = .rust2021 });
-    const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = readTwo, .edition = .rust2021, .deps = &.{.{ .name = "below", .crate = below }} });
+    const below = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "below",
+        .file = "below.rs",
+        .read = readTwo,
+        .edition = .rust2021,
+    });
+    const above = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(1),
+        .name = "above",
+        .file = "above.rs",
+        .read = readTwo,
+        .edition = .rust2021,
+        .deps = &.{.{ .name = "below", .crate = below }},
+    });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow, null);
+    const found = try check.program(
+        a,
+        t.allocator,
+        &db,
+        &.{ .{ .crate = below }, .{ .crate = above } },
+        .{},
+        null,
+        .flow,
+        null,
+    );
     try t.expect(found.faults.len != 0);
     for (found.faults) |f| {
-        errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+        errdefer debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(above, f.at.?.crate);
     }
 }
@@ -885,20 +1271,20 @@ test "rust.ext_comptime description diagnostics identify the field or the produc
         .{ "Shape::Record(&[ONE, ONE])", "Record[1].name: duplicate field" },
         .{ "Shape::Error(\"line 3: bad column\")", "line 3: bad column" },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const source = try std.mem.concat(a, u8, &.{ prefix, case[0], " }; fn use_it(x: Made) {}" });
         const run = try Run.in(a, .blaze, source, null, .flow);
-        errdefer std.debug.print("{s}", .{run.report});
-        try std.testing.expectEqual(1, run.status);
-        try std.testing.expectEqual(1, std.mem.count(u8, run.report, case[1]));
+        errdefer debug.print("{s}", .{run.report});
+        try testing.expectEqual(1, run.status);
+        try testing.expectEqual(1, std.mem.count(u8, run.report, case[1]));
     }
 }
 
 test "rust.reuse adding a foreign panic declaration checks the handler again" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const handler = program ++ "#[panic_handler] fn stop(x:i32)->i32{x}";
@@ -913,19 +1299,46 @@ test "rust.reuse adding a foreign panic declaration checks the handler again" {
 
 fn twoCrates(a: A, dep: S, source: S, past: *reuse.Past) !check.Report {
     var s: Session = try .init(a, &.{});
-    const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = read, .source = dep, .edition = .rust2021 });
-    const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = read, .source = source, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = below }} });
+    const below = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "dep",
+        .file = "dep.rs",
+        .read = read,
+        .source = dep,
+        .edition = .rust2021,
+    });
+    const above = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(1),
+        .name = "above",
+        .file = "above.rs",
+        .read = read,
+        .source = source,
+        .edition = .rust2021,
+        .deps = &.{.{ .name = "dep", .crate = below }},
+    });
     const db = try a.create(Database);
     db.* = try s.queries(1);
-    return check.program(a, std.testing.allocator, db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, past, .types, null);
+    return check.program(
+        a,
+        testing.allocator,
+        db,
+        &.{ .{ .crate = below }, .{ .crate = above } },
+        .{},
+        past,
+        .types,
+        null,
+    );
 }
 
 test "rust.reuse method lookup reads loaded crates and inherited stability" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const base = prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }";
+    const base = prelude ++
+        "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }";
     const primitive = "#![rustc_coherence_is_core] " ++ base ++ "impl u8 { pub fn away(&self)->u8{0} }";
     const call = "fn g(x:u8)->u8{x.away()}";
     const method = "pub mod m { impl super::M { pub fn a(&self)->u8{0} } }";
@@ -949,7 +1362,7 @@ test "rust.reuse method lookup reads loaded crates and inherited stability" {
 
 // Isolate the read from signature queries which may also have read the same attribute.
 test "rust.reuse a link name reads its declaration and a crate search sees new items" {
-    const t = std.testing;
+    const t = testing;
     const Probe = struct {
         link: S = "",
         count: usize = 0,
@@ -979,7 +1392,7 @@ test "rust.reuse a link name reads its declaration and a crate search sees new i
             }
         }
     };
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const start = "unsafe extern \"C\" { #[link_name=\"";
@@ -997,7 +1410,7 @@ test "rust.reuse a link name reads its declaration and a crate search sees new i
 }
 
 test "rust.reuse changing an omitted record default checks its caller again" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const prefix = prelude ++
@@ -1008,21 +1421,21 @@ test "rust.reuse changing an omitted record default checks its caller again" {
     ;
     const end = ")) -> i32 { opts.value }";
     const first = try Run.in(a, .blaze, prefix ++ "1" ++ end, &.{}, .flow);
-    try std.testing.expectEqual(0, first.status);
+    try testing.expectEqual(0, first.status);
     const again = try Run.in(a, .blaze, prefix ++ "2" ++ end, try first.left(a, &.{}), .flow);
-    try std.testing.expectEqual(0, again.status);
-    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "omitted") != null);
-    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "unrelated") == null);
+    try testing.expectEqual(0, again.status);
+    try testing.expect(std.mem.indexOf(u8, again.bodies, "omitted") != null);
+    try testing.expect(std.mem.indexOf(u8, again.bodies, "unrelated") == null);
 }
 
 test "rust.ext_named an unused default must be constant and have the declared type" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = prelude ++ "fn runtime() -> bool { true } fn choose(opts: (hide: bool = ";
     for ([_]S{ "1i32", "runtime()" }) |bad| {
         const program_text = try std.mem.concat(a, u8, &.{ src, bad, ")) {}" });
         const result = try Run.in(a, .blaze, program_text, null, .flow);
-        try std.testing.expectEqual(1, result.status);
+        try testing.expectEqual(1, result.status);
     }
 }

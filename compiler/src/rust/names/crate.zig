@@ -1,13 +1,14 @@
 test {
     _ = @import("../scratch.zig");
-    _ = @import("tt.zig");
-    _ = @import("imports.zig");
-    _ = @import("modules.zig");
+    _ = tt;
+    _ = imports;
+    _ = modules;
     _ = @import("cfg.zig");
     _ = @import("transcribe.zig");
     _ = @import("builtin.zig");
     _ = @import("format.zig");
 }
+
 const std = @import("std");
 const ids = @import("../ids.zig");
 const paths = @import("../paths.zig");
@@ -31,6 +32,11 @@ const Place = defs.Place;
 const Symbol = ids.Symbol;
 const Str = []const u8;
 pub const Symbols = tt.Symbols;
+const collect = @import("collect.zig");
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 pub const Dependency = struct { name: Str, crate: *const Crate };
 pub const Proc = struct {
     call: Place,
@@ -48,7 +54,7 @@ pub const Printed = struct {
         const rest = try paths.slashed(a, below);
         if (p.as.len == 0) return rest;
         defer a.free(rest);
-        return std.mem.concat(a, u8, &.{ p.as, "/", rest });
+        return mem.concat(a, u8, &.{ p.as, "/", rest });
     }
 };
 
@@ -103,6 +109,7 @@ pub const Options = struct {
 const Item = struct { name: Symbol, def: Def };
 
 pub const Lack = struct { crate: Str, library: Str };
+
 /// The system libraries that `roots` and all that they depend on would need to be linked and that are not here. Each
 /// is named once, with the crate nearest to it.
 pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
@@ -126,6 +133,7 @@ pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
     for (out, w.found.keys(), w.found.values()) |*to, library, crate| to.* = .{ .crate = crate, .library = library };
     return out;
 }
+
 const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
@@ -209,7 +217,8 @@ pub const Crate = struct {
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
-    /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
+    /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it
+    /// gave.
     replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
     /// By file: what `line!()` and `column!()` in it gave.
@@ -224,7 +233,8 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     /// Which of `foreign` a program of this crate holds: not what a crate of procedural macros uses to run.
     loaded: List(bool) = .empty,
-    /// A call in it changed what the macros of a crate remember, so the answer of each call can follow from those before it.
+    /// A call in it changed what the macros of a crate remember, so the answer of each call can follow from those
+    /// before it.
     remembered: bool = false,
     /// It has procedural macros, so a crate that uses it gets nothing else of it.
     procedural: bool = false,
@@ -234,8 +244,8 @@ pub const Crate = struct {
     reader: @import("builtin/scope.zig").Reader = .items,
     eager_discovery: bool = false,
     current: Snapshot = .{},
-    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block and of each impl.
-    /// Only for a crate that `options.again` keeps.
+    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block
+    /// and of each impl. Only for a crate that `options.again` keeps.
     stops: Map(Place, Snapshot) = .empty,
     /// The items that their attributes left out, so that nobody read them. For a crate that is read `again`.
     left: List(Place) = .empty,
@@ -264,13 +274,31 @@ pub const Crate = struct {
 
     /// Has no definition. It stands for a number that a session does not use.
     pub fn empty(a: A, symbols: *Symbols) !Crate {
-        const o: Options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 };
-        return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = try .of(a, o), .unkeyed = .of(o), .symbols = symbols, .table = undefined };
+        const o: Options = .{
+            .symbols = symbols,
+            .file = "",
+            .name = "",
+            .id = @fromBackingInt(0),
+            .read = unread,
+            .edition = .rust2015,
+        };
+        return .{
+            .a = a,
+            .scratch = undefined,
+            .work = a,
+            .files = undefined,
+            .options = try .of(a, o),
+            .unkeyed = .of(o),
+            .symbols = symbols,
+            .table = undefined,
+        };
     }
+
     /// The crate's own module. An empty crate has none.
     pub fn rootModule(c: *const Crate) ?Def {
         return if (c.rows.len == 0) null else c.table.root;
     }
+
     fn unread(_: A, _: Str) anyerror!Str {
         return error.NoSource;
     }
@@ -294,17 +322,21 @@ pub const Crate = struct {
     fn know(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);
-        if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
-            if (prev != other) return error.InvalidDependency;
-            return;
-        };
+        if (id < c.foreign.items.len) {
+            if (c.foreign.items[id]) |prev| {
+                if (prev != other) return error.InvalidDependency;
+                return;
+            }
+        }
         const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
         try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
         try c.loaded.appendNTimes(c.a, false, len - c.loaded.items.len);
         c.foreign.items[id] = other;
-        for (other.foreign.items, c.foreign.items[0..other.foreign.items.len]) |x, *to| if (x) |crate| {
-            to.* = crate;
-        };
+        for (other.foreign.items, c.foreign.items[0..other.foreign.items.len]) |x, *to| {
+            if (x) |crate| {
+                to.* = crate;
+            }
+        }
         try c.table.borrow(&other.table);
     }
 
@@ -353,6 +385,7 @@ pub const Crate = struct {
         c.current.end += 1;
         try e.value_ptr.append(c.work, .{ .revision = c.current.end, .def = d });
     }
+
     pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
         var pos = owner;
         var scope_id = c.scope(owner);
@@ -365,15 +398,18 @@ pub const Crate = struct {
         }
         return c.previous(.none, pos, name);
     }
+
     fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
         const site = c.sites.items[pos.index];
         return c.emitted.lookup(c, c.scope(pos), name, site, c.atSite(boundary, name, site));
     }
+
     pub fn reopen(c: *Crate, caller: Snapshot) !void {
         const frame = c.frames.items.len;
         try c.frames.append(c.work, .{ .start = c.current.end, .caller = caller });
         c.current.parent = frame;
     }
+
     pub fn atSite(c: *const Crate, boundary: Def, name: Symbol, site: Snapshot) ?Def {
         const events = (c.history.get(.{ .owner = boundary, .name = name }) orelse return null).items;
         var cursor = site;
@@ -391,51 +427,66 @@ pub const Crate = struct {
             cursor = frame.caller;
         }
     }
+
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
+
     pub fn count(c: *const Crate) usize {
         return c.rows.len;
     }
+
     pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
+
     /// One field of the row, without a copy of the rest.
-    pub inline fn column(c: *const Crate, d: Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+    pub inline fn column(
+        c: *const Crate,
+        d: Def,
+        comptime field: std.meta.FieldEnum(defs.Row),
+    ) @FieldType(defs.Row, @tagName(field)) {
         return c.home(d).rows.items(field)[d.index];
     }
+
     pub fn children(c: *const Crate, d: Def) []const Def {
         const h = c.home(d);
         const r = h.ranges[d.index];
         return h.edges[r.start..][0..r.len];
     }
+
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         const h = c.home(d);
         return if (h.written.get(d.index)) |i| h.writings[i] else h.metadata.items[d.index].places;
     }
+
     pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
         return c.home(d).metadata.items[d.index].asked;
     }
+
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
+
     /// Everything in our language may change, so a `.bl` crate names no feature: it may use whatever a feature allows.
     /// What changes the meaning of code that is right without it belongs to the form of the crate and is still named.
     pub fn enables(c: *const Crate, feature: Symbol) bool {
-        if (c.options.edition.isBlaze() or std.mem.endsWith(u8, c.options.file, ".bl")) {
+        if (c.options.edition.isBlaze() or mem.endsWith(u8, c.options.file, ".bl")) {
             const name = c.text(feature);
             for (meanings) |m| {
-                if (std.mem.eql(u8, name, m)) break;
+                if (mem.eql(u8, name, m)) break;
             } else return true;
         }
-        return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
+        return mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
     }
+
     /// The feature that this crate must enable to use the item, and has not.
     pub fn needs(c: *const Crate, item: Def) ?Symbol {
         if (item.owner() == c.options.id) return null;
         const feature = c.unstable(item) orelse return null;
         return if (c.enables(feature)) null else feature;
     }
+
     /// The feature that the item is behind, enabled or not.
     pub fn unstable(c: *const Crate, item: Def) ?Symbol {
         return switch (c.stability(item)) {
@@ -443,6 +494,7 @@ pub const Crate = struct {
             else => null,
         };
     }
+
     pub fn stability(c: *const Crate, item: Def) attrs_mod.Stability {
         const h = c.home(item);
         var d = item;
@@ -452,40 +504,60 @@ pub const Crate = struct {
         }
         return .inherited;
     }
+
     pub fn sources(c: *const Crate) []const defs.Source {
         return c.buffers.items;
     }
+
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
-        return .{ .tokens = c.buffers.items[@backingInt(b)].tokens, .symbols = c.symbols, .buffer = b, .mates = c.mates.items[@backingInt(b)] };
+        return .{
+            .tokens = c.buffers.items[@backingInt(b)].tokens,
+            .symbols = c.symbols,
+            .buffer = b,
+            .mates = c.mates.items[@backingInt(b)],
+        };
     }
+
     pub fn ast(c: *const Crate, b: ids.Buffer) *const tree.Tree {
         return &c.sources()[@backingInt(b)].tree;
     }
+
     pub fn itemEnd(c: *const Crate, scratch: A, p: Place) !u32 {
         return (try @import("extent.zig").of(scratch, c.ast(p.buffer), c.view(p.buffer), p.node)).end;
     }
+
     pub fn symbol(c: *const Crate, p: Place, t: tree.Token) Symbol {
         return c.view(p.buffer).tokens.text.at(@backingInt(t));
     }
+
     pub fn intern(c: *const Crate, s: Str) !Symbol {
         return try c.symbols.intern(s);
     }
+
     pub fn text(c: *const Crate, s: Symbol) Str {
         return c.symbols.get(s);
     }
+
     pub fn langItems(c: *const Crate) []const Item {
         return c.langs.items;
     }
+
     pub fn diagnosticItems(c: *const Crate) []const Item {
         return c.diagnostics.items;
     }
+
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
-    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
+    pub fn whence(
+        c: *const Crate,
+        buffer: ids.Buffer,
+        token: u32,
+    ) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
         var before: usize = std.math.maxInt(usize);
         while (true) {
-            // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this ends.
+            // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this
+            // ends.
             if (@backingInt(at.buffer) >= before) return error.ExpansionTraceOrder;
             before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
@@ -494,7 +566,8 @@ pub const Crate = struct {
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
-                // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir` wrote the token.
+                // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir`
+                // wrote the token.
                 if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
                     at = o.span;
                     continue;
@@ -507,7 +580,8 @@ pub const Crate = struct {
 
     /// Where a person finds `place`, or its token `first`.
     pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
-        const token = first orelse if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
+        const token = first orelse
+            if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
         const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
         const src = &c.sources()[@backingInt(at.buffer)];
         const written = c.texts.getPtr(at.buffer) orelse return null;
@@ -516,14 +590,23 @@ pub const Crate = struct {
         // An argument is where the person wrote it, whatever macro it went through.
         const o = c.view(place.buffer).origin(token);
         const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
-        return .{ .file = written.file, .text = written, .offset = starts.at(at.token), .len = c.view(at.buffer).word(at.token).len, .expanded = added };
+        return .{
+            .file = written.file,
+            .text = written,
+            .offset = starts.at(at.token),
+            .len = c.view(at.buffer).word(at.token).len,
+            .expanded = added,
+        };
     }
+
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
     }
+
     pub fn proc(c: *const Crate, p: Place) ?Tokens {
         return (c.provided.get(p) orelse return null).tokens;
     }
+
     /// Whether `#[cfg]` keeps the node. A macro called as an element or as the
     /// last expression of a block is gone when what it gives is.
     pub fn active(c: *const Crate, p: Place) bool {
@@ -544,15 +627,19 @@ pub const Crate = struct {
             }
         }
     }
+
     pub fn output(c: *const Crate, p: Place) ?Place {
         return if (c.called.contains(p)) c.outputs.get(p) else null;
     }
+
     pub fn expansion(c: *const Crate, p: Place) ?ids.Buffer {
         return (c.output(p) orelse return null).buffer;
     }
+
     pub fn lookup(c: *const Crate, m: Def, ns: defs.Namespace, s: Symbol) ?defs.Res {
         return c.table.lookup(m, ns, s);
     }
+
     pub fn path(c: *const Crate, p: Place) ?defs.Partial {
         return c.owners.path(p) orelse c.table.imported(p);
     }
@@ -574,21 +661,26 @@ pub const Crate = struct {
         if (found.unresolved != 0 or found.res != .prim or found.res.prim != .usize) return null;
         return first;
     }
+
     /// The type aliases whose `impl Trait` the item at `p` gives a value, as `#[define_opaque]` says.
     pub fn definesOpaque(c: *const Crate, p: Place) []const Def {
         return c.builtins.attributes.opaque_defs.get(p) orelse &.{};
     }
+
     /// The items that give the `impl Trait` of `alias` a value.
     pub fn opaqueOwners(c: *const Crate, alias: Def) []const Def {
         return (c.builtins.attributes.opaque_owners.get(alias) orelse return &.{}).items;
     }
+
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
         return c.traits.get(c.scopeAt(p) orelse return &.{}) orelse &.{};
     }
+
     /// The module, or block with items, whose names the item or block at `p` sees.
     pub fn scopeAt(c: *const Crate, p: Place) ?Def {
         return c.scope(c.owners.get(p) orelse return null);
     }
+
     pub fn macroPathRefused(c: *Crate, p: Place, path_node: tree.Index, d: Def, attribute: bool) !bool {
         const t = c.ast(p.buffer);
         const parts = t.list(t.as(.path, path_node).segments);
@@ -597,9 +689,11 @@ pub const Crate = struct {
     }
 
     fn standardMacro(c: *const Crate, d: Def) bool {
-        for (c.options.libraries) |lib| if (lib.options.id == d.owner()) {
-            inline for (.{ "core", "alloc", "std" }) |name| if (std.mem.eql(u8, lib.options.name, name)) return true;
-        };
+        for (c.options.libraries) |lib| {
+            if (lib.options.id == d.owner()) {
+                inline for (.{ "core", "alloc", "std" }) |name| if (mem.eql(u8, lib.options.name, name)) return true;
+            }
+        }
         return false;
     }
 
@@ -616,7 +710,12 @@ pub const Crate = struct {
         else
             "blaze-2027 has no user macros. Use a function, a tagged generic type or a typed literal. For formatting, pass the allocator and core::format_args!(...) to a function. For comparisons, use core::assert_eq! or core::assert_ne!.";
         // Nested eager expansion has no syntax tree. A captured name still points to its input.
-        const site: tree.Token = if (span.buffer == p.buffer) @fromBackingInt(span.token) else if (v.tokens.tags.ptr == c.view(p.buffer).tokens.tags.ptr) @fromBackingInt(token) else c.ast(p.buffer).token(p.node);
+        const site: tree.Token = if (span.buffer == p.buffer)
+            @fromBackingInt(span.token)
+        else if (v.tokens.tags.ptr == c.view(p.buffer).tokens.tags.ptr)
+            @fromBackingInt(token)
+        else
+            c.ast(p.buffer).token(p.node);
         try c.issues.append(c.a, .{ .place = p, .token = site, .code = .compile_error, .text = message });
         return true;
     }
@@ -624,6 +723,7 @@ pub const Crate = struct {
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
     }
+
     /// Refuse the predicates that a `cfg` at `p` asked without the feature for them.
     pub fn gate(c: *Crate, p: Place, asked: *const @import("cfg.zig").Needs) !void {
         var each = @constCast(asked).iterator();
@@ -638,6 +738,7 @@ pub const Crate = struct {
             } else try c.issues.append(c.a, .{ .place = p, .token = token, .code = .feature_gate, .text = name });
         }
     }
+
     pub fn record(c: *Crate, p: Place, r: defs.Partial) !void {
         const old = try c.owners.record(c.work, p, c.ast(p.buffer).len(), r);
         const tag = c.ast(p.buffer).tag(p.node);
@@ -646,6 +747,7 @@ pub const Crate = struct {
             if (r.res != .err) c.resolved += 1;
         }
     }
+
     pub fn scope(c: *const Crate, d: Def) Def {
         const rows = c.home(d).rows;
         const kinds = rows.items(.kind);
@@ -654,6 +756,7 @@ pub const Crate = struct {
         while (kinds[cur.index] != .module) cur = parents[cur.index];
         return cur;
     }
+
     /// Whether `x` comes after `y`, both of one crate, when it is read from nothing: what stands in no body first, and
     /// then what each body has, in the order of those. An edited body gives its items higher numbers.
     pub fn follows(c: *const Crate, x: Def, y: Def) bool {
@@ -667,12 +770,14 @@ pub const Crate = struct {
         }
         return at[0].index > at[1].index;
     }
+
     fn bodiesAround(c: *const Crate, d: Def) usize {
         var n: usize = 0;
         var at = d;
         while (c.bodyOf(at)) |of| : (n += 1) at = of;
         return n;
     }
+
     /// The definition whose body declares `d`, or what `d` stands in.
     fn bodyOf(c: *const Crate, d: Def) ?Def {
         const h = c.home(d);
@@ -693,9 +798,11 @@ pub const Crate = struct {
             else => return at,
         };
     }
+
     pub fn candidate(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) ?defs.Res {
         return c.candidateThrough(owner, name, ns, &.{});
     }
+
     fn candidateThrough(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace, route: []Def) ?defs.Res {
         const rows = c.home(owner).rows;
         const kinds = rows.items(.kind);
@@ -703,7 +810,9 @@ pub const Crate = struct {
         var d = owner;
         // A body can still name its generics. An item declared inside it cannot.
         while (kinds[d.index] == .module and rows.items(.name)[d.index] == .empty and d != c.table.root) {
-            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolveThrough(d, ns, &.{name}, .scope, route)) |r| r.res else null;
+            if (c.table.blockBinding(d, ns, name)) {
+                return if (c.table.resolveThrough(d, ns, &.{name}, .scope, route)) |r| r.res else null;
+            }
             d = parents[d.index];
         }
         while (kinds[d.index] != .module) : (d = parents[d.index]) {
@@ -714,20 +823,26 @@ pub const Crate = struct {
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
         if (c.table.resolveThrough(d, ns, &.{name}, .scope, route)) |r| return r.res;
-        if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
+        if (ns == .types and !mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
             // The type of no value has a name where `!` separates a value from its errors.
-            if (name == @import("../symbols.zig").known("Never") and @import("../edition.zig").enabled(.signature, c.options.edition)) return .{ .prim = .never };
+            if (name == @import("../symbols.zig").known("Never") and
+                @import("../edition.zig").enabled(.signature, c.options.edition))
+            {
+                return .{ .prim = .never };
+            }
             return defs.integerName(c.text(name));
         }
         return null;
     }
+
     fn hasSelf(kind: defs.Kind) bool {
         return switch (kind) {
             .trait, .trait_alias, .impl, .struct_, .union_, .enum_ => true,
             else => false,
         };
     }
+
     /// Whether an item around `owner` has the parameter, which no item inside may name.
     pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
         const rows = c.home(owner).rows;
@@ -735,11 +850,14 @@ pub const Crate = struct {
         const parents = rows.items(.parent);
         var d = owner;
         while (d != c.table.root) : (d = parents[d.index]) {
-            if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
+            if (c.params.get(.{ .owner = d, .name = name })) |param| {
+                if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
+            }
             if (name == @import("../symbols.zig").known("Self") and hasSelf(kinds[d.index])) return true;
         }
         return false;
     }
+
     /// Whether a function around the item of `owner` binds the name before that item, in a block still open there.
     /// Only a name that means nothing asks.
     fn outerLocal(c: *const Crate, owner: Def, name: Symbol) bool {
@@ -755,10 +873,12 @@ pub const Crate = struct {
         }
         return false;
     }
+
     fn isBlock(c: *const Crate, d: Def) bool {
         const r = c.row(d);
         return d != c.table.root and r.kind == .module and r.name == .empty;
     }
+
     fn binds(c: *const Crate, body: Place, item: Place, name: Symbol) bool {
         if (body.buffer != item.buffer) return false;
         const t = c.ast(body.buffer);
@@ -779,6 +899,7 @@ pub const Crate = struct {
         }
         return false;
     }
+
     /// Whether this constructor takes nothing.
     pub fn unit(c: *const Crate, constructor: Def) bool {
         const from = c.home(constructor);
@@ -789,37 +910,49 @@ pub const Crate = struct {
             else => false,
         };
     }
+
     pub fn segments(c: *const Crate, p: Place, buf: []Symbol) []Symbol {
         const t = c.ast(p.buffer);
         const list = t.list(t.as(.path, p.node).segments);
         for (list, 0..) |n, i| buf[i] = c.symbol(p, t.token(n));
         return buf[0..list.len];
     }
+
     /// Where the path at `p` begins.
     pub fn start(c: *const Crate, p: Place) imports.Start {
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
         if (q.global != .yes) return .scope;
-        const colons = if (q.qself == .none) @backingInt(t.token(p.node)) else @backingInt(t.token(t.list(q.segments)[0])) - 1;
+        const colons = if (q.qself == .none)
+            @backingInt(t.token(p.node))
+        else
+            @backingInt(t.token(t.list(q.segments)[0])) - 1;
         return c.absolute(c.view(p.buffer).tokens.editionAt(colons));
     }
+
     /// Where a path begins after a `::` of `edition`.
     pub fn absolute(c: *const Crate, edition: ids.Edition) imports.Start {
         if (edition != .rust2015) return .@"extern";
         return if (c.options.edition == .rust2015) .root else .root_or_extern;
     }
+
     /// Where a `use` begins, by its first prefix. Edition 2015 writes no `::` for the root.
     pub fn useStart(c: *const Crate, p: Place) imports.Start {
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
         if (q.global == .yes or q.segments.len == 0) return c.start(p);
-        return if (c.view(p.buffer).tokens.editionAt(@backingInt(t.token(t.list(q.segments)[0]))) == .rust2015) c.absolute(.rust2015) else .scope;
+        return if (c.view(p.buffer).tokens.editionAt(@backingInt(t.token(t.list(q.segments)[0]))) == .rust2015)
+            c.absolute(.rust2015)
+        else
+            .scope;
     }
+
     /// The expansion that wrote a block's first token.
     fn wrote(c: *const Crate, block: Def) ids.Context {
         const at = c.column(block, .place);
         return c.view(at.buffer).tokens.context(@backingInt(c.ast(at.buffer).token(at.node)));
     }
+
     /// The name under which `scope` keeps what `token` declares or looks for. A name that an opaque
     /// macro writes into its caller's block is seen only by the same expansion, so the caller never
     /// meets it and two calls in one block do not collide. A block that the expansion wrote whole
@@ -830,32 +963,53 @@ pub const Crate = struct {
         if (ctx == .root or @backingInt(ctx) > c.contexts.items.len or scope_id == c.table.root) return name;
         const outer = c.row(scope_id);
         if (outer.kind != .module or outer.name != .empty) return name;
-        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1].macro) != .@"opaque") return name;
+        if (collect.transparency(c, c.contexts.items[@backingInt(ctx) - 1].macro) != .@"opaque") return name;
         if (c.wrote(scope_id) == ctx) return name;
         var buf: [256]u8 = undefined;
         const word = c.text(name);
         // No source can write a space in a name.
-        const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
+        const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch
+            return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
         return c.intern(marked);
     }
+
     pub fn invalidateFound(c: *const Crate) void {
         if (c.discovery) |cache| cache.index = null;
     }
-    pub fn candidates(c: *const Crate, module: Def, name: Symbol, ns: defs.Namespace, prefix: bool, a: A) A.Error![]const discovery_mod.Found {
+
+    pub fn candidates(
+        c: *const Crate,
+        module: Def,
+        name: Symbol,
+        ns: defs.Namespace,
+        prefix: bool,
+        a: A,
+    ) A.Error![]const discovery_mod.Found {
         return discovery_mod.candidates(c, module, name, ns, prefix, a);
     }
+
     pub fn foundTraits(c: *const Crate, parents: []const Def, module: Def, a: A) A.Error![]const discovery_mod.Found {
         return discovery_mod.traits(c, parents, module, a);
     }
+
     pub fn canFind(c: *const Crate, d: Def) bool {
         return discovery_mod.eligible(c, d);
     }
+
     pub fn foundMacro(c: *Crate, module: Def, seg: []const Symbol, p: Place, sort: imports.Sort) A.Error!?defs.Res {
         const r = try discovery_mod.resolve(c, module, seg, .macros, p, sort) orelse return null;
         return if (r.unresolved == 0) r.res else null;
     }
 
-    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res, discover: bool) !defs.Partial {
+    pub fn resolvePath(
+        c: *Crate,
+        owner: Def,
+        p: Place,
+        begin: imports.Start,
+        ns: defs.Namespace,
+        first: ?defs.Res,
+        discover: bool,
+    ) !defs.Partial {
         try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
@@ -869,15 +1023,20 @@ pub const Crate = struct {
         var scope_id = c.scope(owner);
         const tok = t.token(t.list(q.segments)[0]);
         const v = c.view(p.buffer);
-        if (c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(tok) })) |target| return .{ .res = .{ .def = target } };
+        if (c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(tok) })) |target| {
+            return .{ .res = .{ .def = target } };
+        }
         const ctx = v.tokens.context(@backingInt(tok));
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
             const d = c.contexts.items[@backingInt(ctx) - 1].macro;
             const h = c.home(d);
-            if (@import("collect.zig").transparency(c, d) == .@"opaque") {
+            if (collect.transparency(c, d) == .@"opaque") {
                 // What this expansion wrote into the blocks around precedes its definition site.
                 var around = scope_id;
-                while (!global and around != c.table.root and c.column(around, .name) == .empty) : (around = c.scope(c.column(around, .parent))) {
+                while (!global and
+                    around != c.table.root and
+                    c.column(around, .name) == .empty) : (around = c.scope(c.column(around, .parent)))
+                {
                     const written = seg[0];
                     seg[0] = try c.hygienic(around, p, tok);
                     defer seg[0] = written;
@@ -888,11 +1047,17 @@ pub const Crate = struct {
                 }
                 if (first) |local| return .{ .res = local };
                 scope_id = h.scope(d);
-                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, .scope) == null)
-                    if (std.meta.stringToEnum(defs.Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim } };
+                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, .scope) == null) {
+                    if (std.meta.stringToEnum(defs.Prim, c.text(seg[0]))) |prim| {
+                        if (prim != .never) return .{ .res = .{ .prim = prim } };
+                    }
+                }
             }
         }
-        if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
+        if (ctx != .root and
+            @backingInt(ctx) <= c.contexts.items.len and
+            v.tokens.tags[@backingInt(tok)] == .kw_crate)
+        {
             const root = c.home(c.contexts.items[@backingInt(ctx) - 1].macro).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
             if (c.table.fromRoot(scope_id, root, ns, seg)) |r| return r;
@@ -900,7 +1065,12 @@ pub const Crate = struct {
             return .{ .res = .err };
         }
         var local: [16]Def = undefined;
-        const route: []Def = if (c.options.rust_version == null) &.{} else if (seg.len <= local.len) local[0..seg.len] else try c.work.alloc(Def, seg.len);
+        const route: []Def = if (c.options.rust_version == null)
+            &.{}
+        else if (seg.len <= local.len)
+            local[0..seg.len]
+        else
+            try c.work.alloc(Def, seg.len);
         if (!global and scope_id == c.scope(owner)) {
             const head = route[0..@min(1, route.len)];
             if (head.len != 0) head[0] = Def.none;
@@ -917,17 +1087,28 @@ pub const Crate = struct {
         }
         const problem = c.table.problem(scope_id, ns, seg, begin);
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
-            if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
+            if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| {
+                if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
+            }
         }
         const outer = !global and c.outerParameter(owner, seg[0], if (seg.len > 1) .types else ns);
-        const in_constant = c.row(owner).kind == .const_ or c.row(owner).kind == .static or c.row(owner).kind == .enum_ or c.reader == .body and c.reader.body.constants != 0;
+        const in_constant = c.row(owner).kind == .const_ or
+            c.row(owner).kind == .static or
+            c.row(owner).kind == .enum_ or
+            c.reader == .body and c.reader.body.constants != 0;
         const code: defs.Code = problem orelse if (outer)
             .outer_parameter
         else if (!global and seg.len == 1 and ns == .values and c.outerLocal(owner, seg[0]))
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
-        if (discover and code == .unresolved_path and !global and c.options.edition == .blaze2027 and ns != .macros and scope_id == c.scope(owner)) {
+        if (discover and
+            code == .unresolved_path and
+            !global and
+            c.options.edition == .blaze2027 and
+            ns != .macros and
+            scope_id == c.scope(owner))
+        {
             if (try discovery_mod.resolve(c, scope_id, seg, ns, p, null)) |r| return r;
         }
         if (code == .unresolved_path and seg.len > 1 and ns != .macros) {
@@ -935,16 +1116,22 @@ pub const Crate = struct {
             if (lost.unstable) {
                 const whole = try c.a.alloc(Str, seg.len);
                 for (whole, seg) |*text_, s| text_.* = c.text(s);
-                try c.fault(p, .unresolved_unstable, try std.mem.join(c.a, "::", whole));
+                try c.fault(p, .unresolved_unstable, try mem.join(c.a, "::", whole));
             } else try c.fault(p, code, c.text(seg[lost.at]));
             return .{ .res = .err };
         }
         try c.fault(p, code, c.text(seg[0]));
         return .{ .res = .err };
     }
+
     /// The first segment of an unresolved path that is not there, and whether the module before it is another crate's
     /// and unstable.
-    fn absent(c: *Crate, scope_id: Def, seg: []const Symbol, begin: imports.Start) struct { at: usize, unstable: bool = false } {
+    fn absent(
+        c: *Crate,
+        scope_id: Def,
+        seg: []const Symbol,
+        begin: imports.Start,
+    ) struct { at: usize, unstable: bool = false } {
         var n = seg.len - 1;
         while (n != 0) : (n -= 1) {
             const r = c.table.resolve(scope_id, .types, seg[0..n], begin) orelse continue;
@@ -953,6 +1140,7 @@ pub const Crate = struct {
         }
         return .{ .at = 0 };
     }
+
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
         if (c.splice) |s| if (try s.next(c, r, m)) |d| return d;
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
@@ -973,6 +1161,7 @@ pub const Crate = struct {
         if (c.splice) |s| try s.added.append(c.work, d);
         return d;
     }
+
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
@@ -980,7 +1169,14 @@ pub const Crate = struct {
         defer c.scratch.rewind(top);
         const a = c.scratch.allocator();
         const parser = @import("../syntax/parse.zig");
-        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(a, &tokens.tokens) else try parser.parse(a, &tokens.tokens, kind, 0);
+        var parsed = if (kind == .file or
+            kind == .items or
+            kind == .impl_items or
+            kind == .trait_items or
+            kind == .foreign_items)
+            try parser.parseFull(a, &tokens.tokens)
+        else
+            try parser.parse(a, &tokens.tokens, kind, 0);
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
         if (kind == .stmts or kind == .whole_expr or kind == .called_expr or kind == .whole_ty or kind == .whole_pat) {
@@ -988,12 +1184,22 @@ pub const Crate = struct {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;
                 const range = parsed.tree.as(.lazy_body, n).body;
-                var state: parser.Parser = .{ .a = a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
+                var state: parser.Parser = .{
+                    .a = a,
+                    .tokens = &tokens.tokens,
+                    .tree = parsed.tree,
+                    .pos = @backingInt(range.start),
+                    .current = .l_brace,
+                    .full = true,
+                };
                 defer state.scratch.deinit(a);
                 const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Syntax => {
-                        try (try state.tree.more(a)).errors.append(a, .{ .token = state.at(), .message = state.message });
+                        try (try state.tree.more(a)).errors.append(a, .{
+                            .token = state.at(),
+                            .message = state.message,
+                        });
                         parsed.tree = state.tree;
                         continue;
                     },
@@ -1005,8 +1211,17 @@ pub const Crate = struct {
                 parsed.tree = state.tree;
             }
         }
-        return c.source(.{ .view = tokens, .src = src, .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)), .node = parsed.node }, from);
+        return c.source(
+            .{
+                .view = tokens,
+                .src = src,
+                .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)),
+                .node = parsed.node,
+            },
+            from,
+        );
     }
+
     /// The next buffer of this crate.
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
@@ -1021,13 +1236,16 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         c.lost = c.lost or parsed.lost;
-        for (kept.faults()) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        for (kept.faults()) |e| {
+            try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        }
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
             try c.called.put(c.a, from.call, {});
         }
         return p;
     }
+
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.
     fn settle(c: *Crate) !void {
         try c.table.settle(c.a);
@@ -1038,11 +1256,13 @@ pub const Crate = struct {
         for (all) |m| n += @intFromBool(m.places.len != 0);
         const writings = try c.a.alloc([]const Place, n);
         var places: Sparse(u32).Builder = try .init(c.a, all.len, n);
-        for (all, 0..) |m, i| if (m.places.len != 0) {
-            writings[places.count] = m.places;
-            places.put(@intCast(i), places.count);
-            m.asked = attrs_mod.asked(c.buffers.items, m.places);
-        };
+        for (all, 0..) |m, i| {
+            if (m.places.len != 0) {
+                writings[places.count] = m.places;
+                places.put(@intCast(i), places.count);
+                m.asked = attrs_mod.asked(c.buffers.items, m.places);
+            }
+        }
         c.written = places.finish();
         c.writings = writings;
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
@@ -1052,10 +1272,12 @@ pub const Crate = struct {
             @memset(mates, .{});
             // Other crates call them.
             const rows = c.rows.slice();
-            for (rows.items(.kind), rows.items(.place)) |kind, place| if (kind == .macro) {
-                const to = &mates[@backingInt(place.buffer)];
-                if (to.near.groups == 0) to.* = try c.mates.items[@backingInt(place.buffer)].copy(c.a);
-            };
+            for (rows.items(.kind), rows.items(.place)) |kind, place| {
+                if (kind == .macro) {
+                    const to = &mates[@backingInt(place.buffer)];
+                    if (to.near.groups == 0) to.* = try c.mates.items[@backingInt(place.buffer)].copy(c.a);
+                }
+            }
         } else for (mates, c.buffers.items) |*to, *from| {
             // That of a file lies there already.
             if (from.from == .call) to.* = try to.copy(c.a);
@@ -1078,15 +1300,18 @@ pub const Crate = struct {
         }
         if (c.files.texts == .own) {
             var texts = c.texts.iterator();
-            while (texts.next()) |e| if (c.buffers.items[@backingInt(e.key_ptr.*)].from == .file) {
-                e.value_ptr.bytes = null;
-            };
+            while (texts.next()) |e| {
+                if (c.buffers.items[@backingInt(e.key_ptr.*)].from == .file) {
+                    e.value_ptr.bytes = null;
+                }
+            }
         }
         c.macros = .{};
         c.scratch = undefined;
         c.files = undefined;
         c.work = undefined;
     }
+
     pub fn givenTraits(c: *const Crate, a: A) ![]const Def {
         var result: List(Def) = .empty;
         try result.appendSlice(a, c.given_traits.items);
@@ -1099,7 +1324,7 @@ pub const Crate = struct {
 
     fn finish(c: *Crate) !void {
         // Blocks add definitions and imports while their bodies are walked.
-        var lexical = std.heap.ArenaAllocator.init(c.scratch.child);
+        var lexical = heap.ArenaAllocator.init(c.scratch.child);
         defer lexical.deinit();
         var next: usize = 0;
         while (next < c.rows.len) : (next += 1) {
@@ -1153,16 +1378,25 @@ pub const Crate = struct {
             var seen: Map(Def, void) = .empty;
             defer seen.deinit(c.a);
             for (traits_list.items) |item| try seen.put(c.a, item, {});
-            for (inherited) |item| if (!seen.contains(item)) {
-                try traits_list.append(c.a, item);
-            };
-        } else if (c.table.prelude) |prelude| if (!c.table.withoutPrelude(d)) {
-            for (c.table.names(prelude)) |key| {
-                if (key.ns != .types) continue;
-                const res = c.lookup(prelude, .types, key.name) orelse continue;
-                if (res == .def and c.column(res.def, .kind) == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+            for (inherited) |item| {
+                if (!seen.contains(item)) {
+                    try traits_list.append(c.a, item);
+                }
             }
-        };
+        } else if (c.table.prelude) |prelude| {
+            if (!c.table.withoutPrelude(d)) {
+                for (c.table.names(prelude)) |key| {
+                    if (key.ns != .types) continue;
+                    const res = c.lookup(prelude, .types, key.name) orelse continue;
+                    if (res == .def and
+                        c.column(res.def, .kind) == .trait and
+                        mem.indexOfScalar(Def, traits_list.items, res.def) == null)
+                    {
+                        try traits_list.append(c.a, res.def);
+                    }
+                }
+            }
+        }
         try c.traits.put(c.a, d, traits_list.items);
     }
 
@@ -1188,8 +1422,26 @@ pub fn build(a: A, o: Options) !Crate {
     const work = lane.work.allocator();
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);
-    files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue, .unit = o.unit };
-    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = try .of(a, o), .unkeyed = .of(o), .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
+    files.* = .{
+        .a = a,
+        .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } },
+        .symbols = o.symbols,
+        .edition = o.edition,
+        .cfg = o.cfg,
+        .read = o.read,
+        .queue = o.queue,
+        .unit = o.unit,
+    };
+    var c: Crate = .{
+        .a = a,
+        .scratch = &lane.scratch,
+        .work = work,
+        .files = files,
+        .options = try .of(a, o),
+        .unkeyed = .of(o),
+        .symbols = o.symbols,
+        .table = try .init(work, o.symbols, root),
+    };
     c.table.prelude = o.prelude;
     if (o.edition == .blaze2027) {
         c.discovery = try a.create(discovery_mod.Cache);
@@ -1203,46 +1455,64 @@ pub fn build(a: A, o: Options) !Crate {
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     defer files.texts.leave();
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(a, files.texts.allocator(), c.scratch, o.symbols, o.source orelse try o.read(files.texts.allocator(), o.file), o.edition);
+    const first = try files_mod.parse(
+        a,
+        files.texts.allocator(),
+        c.scratch,
+        o.symbols,
+        o.source orelse try o.read(files.texts.allocator(), o.file),
+        o.edition,
+    );
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
     // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
     const on = try attrs_mod.read(&c, p, node.attrs);
     if (on == null) try c.inactive.put(work, p, {});
-    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
+    _ = try c.add(
+        .{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p },
+        on orelse .{},
+    );
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         c.table.old_macros = o.edition == .rust2015;
         c.table.open_items = o.edition == .blaze2027;
         c.table.modules.getPtr(root).?.bare = flags.no_implicit_prelude;
-        if (!flags.no_core) for (o.libraries) |lib| {
-            const meta = lib.metadata.items[0];
-            if (flags.no_std and !meta.no_core) continue;
-            // Only an explicit prelude import designates a provider.
-            const prelude_def = lib.table.prelude orelse continue;
-            if (prelude_def.owner() != lib.options.id) continue;
-            try c.borrow(lib);
-            const provider = lib.column(lib.table.root, .name);
-            try c.table.external(provider, lib.table.root);
-            // Edition 2015 use paths begin at the injected extern in the root.
-            if (o.edition == .rust2015 and flags.no_std == meta.no_core)
-                try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
-            {
-                const parent = lib.column(prelude_def, .parent);
-                const edition = try c.intern(o.edition.prelude());
-                if (lib.lookup(parent, .types, edition)) |r| {
-                    if (r != .def) return error.InvalidPrelude;
-                    c.table.prelude = r.def;
-                    c.table.macro_prelude = lib.table.root;
-                } else try c.fault(p, .gap, "edition prelude");
+        if (!flags.no_core) {
+            for (o.libraries) |lib| {
+                const meta = lib.metadata.items[0];
+                if (flags.no_std and !meta.no_core) continue;
+                // Only an explicit prelude import designates a provider.
+                const prelude_def = lib.table.prelude orelse continue;
+                if (prelude_def.owner() != lib.options.id) continue;
+                try c.borrow(lib);
+                const provider = lib.column(lib.table.root, .name);
+                try c.table.external(provider, lib.table.root);
+                // Edition 2015 use paths begin at the injected extern in the root.
+                if (o.edition == .rust2015 and flags.no_std == meta.no_core)
+                    try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
+                {
+                    const parent = lib.column(prelude_def, .parent);
+                    const edition = try c.intern(o.edition.prelude());
+                    if (lib.lookup(parent, .types, edition)) |r| {
+                        if (r != .def) return error.InvalidPrelude;
+                        c.table.prelude = r.def;
+                        c.table.macro_prelude = lib.table.root;
+                    } else try c.fault(p, .gap, "edition prelude");
+                }
             }
-        };
-        try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
+        }
+        try collect.run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
-    if (o.proc_macro_target and !c.macros.refused_proc and @import("../edition.zig").enabled(.no_user_macros, o.edition))
-        try c.fault(p, .compile_error, "blaze-2027 has no user macros. Put the proc-macro target in a small Rust-edition crate.");
+    if (o.proc_macro_target and
+        !c.macros.refused_proc and
+        @import("../edition.zig").enabled(.no_user_macros, o.edition))
+        try c.fault(
+            p,
+            .compile_error,
+            "blaze-2027 has no user macros. Put the proc-macro target in a small Rust-edition crate.",
+        );
     try c.settle();
     return c;
 }
@@ -1253,57 +1523,73 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
             return "macro_rules! make { ($x:ident) => {pub struct $x;} } make!(A); fn f(x:A){let _ = <A>::member; x}";
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(2, c.sources().len);
-    try std.testing.expectEqual(3, c.children(c.table.root).len);
-    try std.testing.expectEqual(5, c.resolved);
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    for (c.faults()) |f| debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try testing.expectEqual(0, c.faults().len);
+    try testing.expectEqual(2, c.sources().len);
+    try testing.expectEqual(3, c.children(c.table.root).len);
+    try testing.expectEqual(5, c.resolved);
     const s = try c.intern("A");
-    try std.testing.expectEqual(defs.Kind.struct_, c.column(c.lookup(c.table.root, .types, s).?.def, .kind));
-    try std.testing.expectEqual(defs.Kind.constructor, c.column(c.lookup(c.table.root, .values, s).?.def, .kind));
+    try testing.expectEqual(defs.Kind.struct_, c.column(c.lookup(c.table.root, .types, s).?.def, .kind));
+    try testing.expectEqual(defs.Kind.constructor, c.column(c.lookup(c.table.root, .values, s).?.def, .kind));
 }
 
 test "rust.names prelude, module attributes, opaque expressions and exported constructors" {
     const fixture = struct {
         fn read(_: A, file: Str) anyerror!Str {
-            if (std.mem.eql(u8, file, "src/lib.rs")) return
+            if (mem.eql(u8, file, "src/lib.rs")) return
             \\#[cfg_attr(enabled,path="other.rs")] mod nested;
             \\#[prelude_import] use crate::nested::*;
             \\#[cfg(disabled)] mod absent; mod off;
             \\macro_rules! pick { ($x:expr) => { $x } }
             \\mod user { pub fn pass(x:Arg)->Arg { pick!(x) } }
             ;
-            if (std.mem.eql(u8, file, "src/off.rs")) return "#![cfg(disabled)] mod missing;";
-            if (std.mem.eql(u8, file, "src/other.rs")) return
+            if (mem.eql(u8, file, "src/off.rs")) return "#![cfg(disabled)] mod missing;";
+            if (mem.eql(u8, file, "src/other.rs")) return
             \\macro_rules! make { ($v:vis,$name:ident) => { $v struct $name; } }
             \\make!(pub,Arg);
             ;
             return error.FileNotFound;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = &.{"enabled"} } });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(5, c.sources().len);
-    try std.testing.expect(c.lookup(c.table.root, .types, try c.intern("off")) == null);
-    try std.testing.expectEqual(c.total, c.resolved);
-    try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+        .cfg = .{ .flags = &.{"enabled"} },
+    });
+    for (c.faults()) |f| debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try testing.expectEqual(0, c.faults().len);
+    try testing.expectEqual(5, c.sources().len);
+    try testing.expect(c.lookup(c.table.root, .types, try c.intern("off")) == null);
+    try testing.expectEqual(c.total, c.resolved);
+    try testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }
 
 test "rust.names a const closure and an unstable cfg need their feature" {
     const fixture = struct {
         threadlocal var text: Str = "";
+
         fn read(_: A, _: Str) anyerror!Str {
             return text;
         }
@@ -1314,34 +1600,58 @@ test "rust.names a const closure and an unstable cfg need their feature" {
         .{ ids.Edition.rust2024, "#![feature(const_closures)] " ++ plain, 0 },
         .{ ids.Edition.blaze, plain, 0 },
         .{ ids.Edition.rust2024, "fn f() { let x = const { || {} }; }", 0 },
-        .{ ids.Edition.rust2024, "#[cfg(version(\"1.42\"))] fn f() {} #[cfg(any(true, target(os = \"x\")))] fn g() {}", 2 },
-        .{ ids.Edition.rust2024, "#[cfg(not(version(\"1.42\")))] fn f() {} struct A { #[cfg_attr(false, x)] a: u8, #[cfg(fmt_debug = \"full\")] b: u8 }", 2 },
-        .{ ids.Edition.rust2024, "macro_rules! m { () => { #[cfg(target_object_format = \"elf\")] fn f() {} } } m!{}", 1 },
+        .{
+            ids.Edition.rust2024,
+            "#[cfg(version(\"1.42\"))] fn f() {} #[cfg(any(true, target(os = \"x\")))] fn g() {}",
+            2,
+        },
+        .{
+            ids.Edition.rust2024,
+            "#[cfg(not(version(\"1.42\")))] fn f() {} struct A { #[cfg_attr(false, x)] a: u8, #[cfg(fmt_debug = \"full\")] b: u8 }",
+            2,
+        },
+        .{
+            ids.Edition.rust2024,
+            "macro_rules! m { () => { #[cfg(target_object_format = \"elf\")] fn f() {} } } m!{}",
+            1,
+        },
         .{ ids.Edition.rust2024, "#[cfg(ub_checks)] fn f() {} #[cfg(overflow_checks)] fn g() {}", 2 },
         .{ ids.Edition.rust2024, "#[cfg(false)] mod a { #[cfg(version(\"1.42\"))] fn f() {} }", 0 },
         .{ ids.Edition.rust2024, "#![feature(cfg_version)] #[cfg(version(\"1.42\"))] fn f() {}", 0 },
-        .{ ids.Edition.rust2024, "#![cfg_attr(version(\"1.42\"), feature(cfg_version))] #[cfg(version(\"1\"))] fn f() {}", 0 },
+        .{
+            ids.Edition.rust2024,
+            "#![cfg_attr(version(\"1.42\"), feature(cfg_version))] #[cfg(version(\"1\"))] fn f() {}",
+            0,
+        },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(Symbols);
         try syms.init(a);
         fixture.text = case[1];
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = case[0] });
-        try std.testing.expectEqual(case[2], c.faults().len);
-        for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
+        const c = try build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = "lib.rs",
+            .read = fixture.read,
+            .edition = case[0],
+        });
+        try testing.expectEqual(case[2], c.faults().len);
+        for (c.faults()) |f| try testing.expectEqual(defs.Code.feature_gate, f.code);
     }
 }
 
 test "rust.names a feature that a crate writes needs its gate" {
     const fixture = struct {
         threadlocal var text: Str = "";
+
         fn read(_: A, _: Str) anyerror!Str {
             return text;
         }
     };
-    const t = std.testing;
+    const t = testing;
     // Every verdict is rustc's.
     for ([_]struct { Str, ?Str }{
         .{ "#[coverage(off)] fn f(){}", "coverage_attribute" },
@@ -1369,9 +1679,15 @@ test "rust.names a feature that a crate writes needs its gate" {
         .{ "fn g(){let _=(#[allow(unused)] 1);}", "stmt_expr_attributes" },
         .{ "fn g(){let _=||#[allow(unused)] 1;}", "stmt_expr_attributes" },
         .{ "fn g()->u8{#[allow(unused)] 1}", null },
-        .{ "fn f(x:u8)->u8{x} fn g(){f(#[allow(unused)] 1); let _=[#[allow(unused)] 1]; let _=(#[allow(unused)] 1,2);}", null },
+        .{
+            "fn f(x:u8)->u8{x} fn g(){f(#[allow(unused)] 1); let _=[#[allow(unused)] 1]; let _=(#[allow(unused)] 1,2);}",
+            null,
+        },
         .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] 1);}", "stmt_expr_attributes" },
-        .{ "macro_rules! m{($e:expr)=>{$e}} fn h(x:u8){} fn g(){h(m!(m!(#[allow(unused)] 1))); m!(#[allow(unused)] 1);}", null },
+        .{
+            "macro_rules! m{($e:expr)=>{$e}} fn h(x:u8){} fn g(){h(m!(m!(#[allow(unused)] 1))); m!(#[allow(unused)] 1);}",
+            null,
+        },
         .{ "macro_rules! m{($e:expr)=>{if true {$e} else {1}}} fn g()->u8{m!(#[allow(unused)] {1})}", null },
         .{ "macro_rules! m{($e:expr)=>{($e)}} fn g(){let _=m!(#[allow(unused)] 1);}", "stmt_expr_attributes" },
         .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] 1u8).count_ones();}", null },
@@ -1387,25 +1703,43 @@ test "rust.names a feature that a crate writes needs its gate" {
         .{ "fn f(){let x=0x1f16;}", null },
         .{ "struct f128; fn g(x:f128){}", null },
         .{ "fn f(){let _=for<'a> |x:&'a u8|->(){};}", "closure_lifetime_binder" },
-    }) |case| for ([_]ids.Edition{ .rust2021, .blaze }) |edition| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        for ([_]bool{ false, true }) |enabled| {
-            const syms = try a.create(Symbols);
-            try syms.init(a);
-            fixture.text = if (enabled) try std.fmt.allocPrint(a, "#![feature({s})] {s}", .{ case[1] orelse continue, case[0] }) else case[0];
-            var c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
-            try @import("gates.zig").check(a, &c);
-            var got: ?Str = null;
-            for (c.faults()) |f| if (f.code == .feature_gate) {
-                got = f.text;
-            };
-            const want = if (enabled or edition == .blaze) null else case[1];
-            if (want) |w| try t.expectEqualStrings(w, got orelse return error.Accepted) else try t.expectEqual(null, got);
+    }) |case| {
+        for ([_]ids.Edition{ .rust2021, .blaze }) |edition| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            errdefer debug.print("{s}\n", .{case[0]});
+            for ([_]bool{ false, true }) |enabled| {
+                const syms = try a.create(Symbols);
+                try syms.init(a);
+                fixture.text = if (enabled)
+                    try std.fmt.allocPrint(a, "#![feature({s})] {s}", .{ case[1] orelse continue, case[0] })
+                else
+                    case[0];
+                var c = try build(a, .{
+                    .symbols = syms,
+                    .id = @fromBackingInt(0),
+                    .name = "sample",
+                    .file = "lib.rs",
+                    .read = fixture.read,
+                    .edition = edition,
+                });
+                try @import("gates.zig").check(a, &c);
+                var got: ?Str = null;
+                for (c.faults()) |f| {
+                    if (f.code == .feature_gate) {
+                        got = f.text;
+                    }
+                }
+                const want = if (enabled or edition == .blaze) null else case[1];
+                if (want) |w| {
+                    try t.expectEqualStrings(w, got orelse return error.Accepted);
+                } else {
+                    try t.expectEqual(null, got);
+                }
+            }
         }
-    };
+    }
 }
 
 test "rust.names builtin dispatch uses declared keys and ignores local shadows" {
@@ -1419,33 +1753,42 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(3, c.sources().len);
-    try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    for (c.faults()) |f| debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try testing.expectEqual(0, c.faults().len);
+    try testing.expectEqual(3, c.sources().len);
+    try testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
     const buf: ids.Buffer = @fromBackingInt(1);
     for (0..c.ast(buf).len()) |idx| {
         const result = c.path(.{ .buffer = buf, .node = @fromBackingInt(@as(u32, @intCast(idx))) }) orelse continue;
         if (result.res == .def) {
-            try std.testing.expectEqual(c.langItems()[0].def, result.res.def);
+            try testing.expectEqual(c.langItems()[0].def, result.res.def);
             seen = true;
         }
     }
-    try std.testing.expect(seen);
+    try testing.expect(seen);
 }
 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X, _:provider::X) {}}";
-            if (std.mem.eql(u8, file, "provider")) return
+            if (mem.eql(u8, file, "legacy")) {
+                return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X, _:provider::X) {}}";
+            }
+            if (mem.eql(u8, file, "provider")) return
             \\#![no_core] pub struct X; pub mod pre { pub mod rust_2015 {} pub mod rust_2021 {} }
             \\#[prelude_import] use crate::pre::rust_2021::*;
             \\#[macro_export] macro_rules! leaf { () => { 1 } }
@@ -1469,25 +1812,49 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
-    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
-    try std.testing.expectEqual(0, c.faults().len);
-    const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
-    try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(11, c.sources().len);
+    const lib = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "provider",
+        .file = "provider",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "client",
+        .file = "client",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .libraries = &.{&lib},
+    });
+    try testing.expectEqual(0, c.faults().len);
+    const legacy = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "legacy",
+        .file = "legacy",
+        .read = fixture.read,
+        .edition = .rust2015,
+        .libraries = &.{&lib},
+    });
+    try testing.expectEqual(0, legacy.faults().len);
+    try testing.expectEqual(11, c.sources().len);
 }
 
 test "rust.names no_implicit_prelude leaves the crates and the compiler's macros, in the modules inside too" {
-    const t = std.testing;
+    const t = testing;
     const fixture = struct {
         var text: Str = "";
+
         fn read(_: A, file: Str) !Str {
-            if (!std.mem.eql(u8, file, "provider")) return text;
+            if (!mem.eql(u8, file, "provider")) return text;
             return
             \\#![no_core] pub struct X; #[rustc_builtin_macro] pub macro line(){} #[macro_export] macro_rules! own { () => { 1 } }
             \\pub mod pre { pub mod rust_2015 { pub use crate::{X, line}; } pub mod rust_2021 { pub use crate::{X, line}; } pub mod rust_2024 { pub use crate::{X, line}; } }
@@ -1505,27 +1872,51 @@ test "rust.names no_implicit_prelude leaves the crates and the compiler's macros
         .{ inside ++ "const A: ::provider::X = line!(); } } const B: X = own!();", 0, 0 },
         .{ inside ++ "const A: X = line!(); } }", 1, 1 },
         .{ inside ++ "fn f() { own!() } } }", 1, 1 },
-    }) |row| inline for (.{ ids.Edition.rust2021, ids.Edition.rust2015, ids.Edition.blaze }, .{ row[1], row[2], row[1] }) |edition, faults| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
-        fixture.text = row[0];
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = edition, .libraries = &.{&lib} });
-        errdefer for (c.faults()) |f| std.debug.print("{s}: {s} {s}\n", .{ row[0], @tagName(f.code), f.text });
-        try t.expectEqual(faults, c.faults().len);
-    };
+    }) |row| {
+        inline for (.{
+            ids.Edition.rust2021,
+            ids.Edition.rust2015,
+            ids.Edition.blaze,
+        }, .{ row[1], row[2], row[1] }) |edition, faults| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const syms = try a.create(Symbols);
+            try syms.init(a);
+            defer syms.deinit();
+            const lib = try build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(0),
+                .name = "provider",
+                .file = "provider",
+                .read = fixture.read,
+                .edition = .rust2021,
+            });
+            fixture.text = row[0];
+            const c = try build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(1),
+                .name = "client",
+                .file = "client",
+                .read = fixture.read,
+                .edition = edition,
+                .libraries = &.{&lib},
+            });
+            errdefer for (c.faults()) |f| debug.print("{s}: {s} {s}\n", .{ row[0], @tagName(f.code), f.text });
+            try t.expectEqual(faults, c.faults().len);
+        }
+    }
 }
 
 test "rust.names a path begins where the edition of the macro that wrote it says" {
-    const t = std.testing;
+    const t = testing;
     const fixture = struct {
         var call: Str = "";
+
         fn read(a: A, file: Str) !Str {
-            if (!std.mem.eql(u8, file, "m")) return std.mem.concat(a, u8, &.{ "pub struct Own; mod inner { m::", call, "!(); }" });
+            if (!mem.eql(u8, file, "m")) {
+                return mem.concat(a, u8, &.{ "pub struct Own; mod inner { m::", call, "!(); }" });
+            }
             return
             \\pub struct X;
             \\#[macro_export] macro_rules! dep { () => { fn d(_: ::m::X) {} } }
@@ -1546,28 +1937,45 @@ test "rust.names a path begins where the edition of the macro that wrote it says
         .{ "use_own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
         .{ "own_in", .{ .neither = false, .caller = false, .macro = true, .both = true } },
         .{ "near", .{ .neither = true, .caller = true, .macro = false, .both = false } },
-    }) |row| inline for (comptime std.enums.values(Old)) |old| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(Symbols);
-        try syms.init(a);
-        fixture.call = row[0];
-        const of = [_]ids.Edition{ .rust2021, .rust2015 };
-        const m = try a.create(Crate);
-        m.* = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = "m", .read = fixture.read, .edition = of[@intFromBool(old == .macro or old == .both)] });
-        try t.expectEqual(0, m.faults().len);
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "c", .file = "c", .read = fixture.read, .edition = of[@intFromBool(old == .caller or old == .both)], .deps = &.{.{ .name = "m", .crate = m }} });
-        t.expectEqual(@field(row[1], @tagName(old)), c.faults().len == 0) catch |err| {
-            std.debug.print("{s} with {t} of 2015\n", .{ row[0], old });
-            for (c.faults()) |f| std.debug.print("  {t} {s}\n", .{ f.code, f.text });
-            return err;
-        };
-    };
+    }) |row| {
+        inline for (comptime std.enums.values(Old)) |old| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const syms = try a.create(Symbols);
+            try syms.init(a);
+            fixture.call = row[0];
+            const of = [_]ids.Edition{ .rust2021, .rust2015 };
+            const m = try a.create(Crate);
+            m.* = try build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(0),
+                .name = "m",
+                .file = "m",
+                .read = fixture.read,
+                .edition = of[@intFromBool(old == .macro or old == .both)],
+            });
+            try t.expectEqual(0, m.faults().len);
+            const c = try build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(1),
+                .name = "c",
+                .file = "c",
+                .read = fixture.read,
+                .edition = of[@intFromBool(old == .caller or old == .both)],
+                .deps = &.{.{ .name = "m", .crate = m }},
+            });
+            t.expectEqual(@field(row[1], @tagName(old)), c.faults().len == 0) catch |err| {
+                debug.print("{s} with {t} of 2015\n", .{ row[0], old });
+                for (c.faults()) |f| debug.print("  {t} {s}\n", .{ f.code, f.text });
+                return err;
+            };
+        }
+    }
 }
 
 test "rust.names a printed path replaces only the directory it stands for" {
-    const t = std.testing;
+    const t = testing;
     const p: Printed = .{ .dir = "/a/library", .as = "/rustc/c0/library" };
     inline for (.{
         .{ "/a/library/core/src/lib.rs", "/rustc/c0/library/core/src/lib.rs" },
@@ -1584,11 +1992,11 @@ test "rust.names a printed path replaces only the directory it stands for" {
 }
 
 test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {
-    const t = std.testing;
+    const t = testing;
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "/a/app/src/text")) return "included";
-            if (!std.mem.eql(u8, file, "/a/app/src/lib.rs")) return error.FileNotFound;
+            if (mem.eql(u8, file, "/a/app/src/text")) return "included";
+            if (!mem.eql(u8, file, "/a/app/src/lib.rs")) return error.FileNotFound;
             return
             \\#[rustc_builtin_macro] pub macro file(){}
             \\#[rustc_builtin_macro] pub macro concat($($t:tt)*){}
@@ -1597,27 +2005,37 @@ test "rust.names file!() is the printed path wherever it stands, and an include 
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
     defer syms.deinit();
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "/a/app/src/lib.rs", .printed = .{ .dir = "/a/app", .as = "" }, .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "/a/app/src/lib.rs",
+        .printed = .{ .dir = "/a/app", .as = "" },
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
     try t.expectEqual(0, c.faults().len);
     for ([_]Str{ "\"src/lib.rs\"", "\"<src/lib.rs\"", "\"<included\"" }) |want| {
         for (0..c.sources().len) |i| {
             const v = c.view(@fromBackingInt(@as(u32, @intCast(i))));
-            if (v.tokens.tags.len == 2 and std.mem.eql(u8, v.word(0), want)) break;
+            if (v.tokens.tags.len == 2 and mem.eql(u8, v.word(0), want)) break;
         } else return error.TestExpectedEqual;
     }
 }
 
 test "rust.names an unresolved path names the segment that is not there, and an unstable module of another crate" {
-    const t = std.testing;
+    const t = testing;
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "provider")) return "#[unstable(feature = \"inner\", issue = \"none\")] pub mod inner { pub fn here() {} #[stable(feature = \"x\", since = \"1\")] pub mod kept {} } pub mod open {}";
+            if (mem.eql(u8, file, "provider")) {
+                return "#[unstable(feature = \"inner\", issue = \"none\")] pub mod inner { pub fn here() {} #[stable(feature = \"x\", since = \"1\")] pub mod kept {} } pub mod open {}";
+            }
             return
             \\#![feature(inner)]
             \\mod own { pub mod deep {} }
@@ -1631,13 +2049,28 @@ test "rust.names an unresolved path names the segment that is not there, and an 
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
-    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "provider", .crate = &lib }} });
+    const lib = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "provider",
+        .file = "provider",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "client",
+        .file = "client",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .deps = &.{.{ .name = "provider", .crate = &lib }},
+    });
     const want = [_]struct { defs.Code, Str }{
         .{ .unresolved_unstable, "provider::inner::gone" },
         .{ .unresolved_path, "gone" },
@@ -1649,7 +2082,7 @@ test "rust.names an unresolved path names the segment that is not there, and an 
     var found: usize = 0;
     for (c.faults()) |f| {
         if (f.code != .unresolved_path and f.code != .unresolved_unstable) continue;
-        errdefer std.debug.print("{d}: {t} {s}\n", .{ found, f.code, f.text });
+        errdefer debug.print("{d}: {t} {s}\n", .{ found, f.code, f.text });
         try t.expectEqual(want[found][0], f.code);
         try t.expectEqualStrings(want[found][1], f.text);
         found += 1;
@@ -1664,14 +2097,21 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
         }
     };
     for ([_]Str{ "lib.bl", "lib.rs" }) |file| {
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        var arena: heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const symbols = try a.create(Symbols);
         try symbols.init(a);
-        var c = try build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = file, .read = Files.read, .edition = .rust2024 });
+        var c = try build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "sample",
+            .file = file,
+            .read = Files.read,
+            .edition = .rust2024,
+        });
         try @import("gates.zig").check(a, &c);
-        try std.testing.expectEqual(std.mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
-        for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
+        try testing.expectEqual(mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
+        for (c.faults()) |f| try testing.expectEqual(defs.Code.feature_gate, f.code);
     }
 }

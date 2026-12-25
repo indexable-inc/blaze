@@ -3,7 +3,11 @@ const h = @import("../hir.zig");
 const t = @import("../../syntax/tree.zig");
 
 fn mark(b: anytype) h.Unroll.Mark {
-    return .{ .expr = @intCast(b.exprs.items.len), .pat = @intCast(b.pats.items.len), .local = @intCast(b.locals.items.len) };
+    return .{
+        .expr = @intCast(b.exprs.items.len),
+        .pat = @intCast(b.pats.items.len),
+        .local = @intCast(b.locals.items.len),
+    };
 }
 
 pub fn loop(b: anytype, i: t.Index, x: @FieldType(t.Node, "expr_for")) @import("mod.zig").Error!h.Expr {

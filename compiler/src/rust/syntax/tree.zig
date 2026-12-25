@@ -7,6 +7,8 @@ const A = std.mem.Allocator;
 const Near = @import("../../store/near.zig").Near;
 const Sparse = @import("../../store/sparse.zig").Sparse;
 const Hazards = @import("hazard.zig").Set;
+const ArrayList = std.ArrayList;
+const meta = std.meta;
 
 pub const Index = enum(u32) {
     /// Node 0 is the root, which nothing refers to. An absent child is 0.
@@ -23,6 +25,7 @@ pub const Token = enum(u32) { _ };
 pub const OptToken = enum(u32) {
     none = std.math.maxInt(u32),
     _,
+
     pub fn unwrap(self: OptToken) ?Token {
         return if (self == .none) null else @fromBackingInt(@backingInt(self));
     }
@@ -86,16 +89,60 @@ pub const BoundFlags = packed struct(u32) {
     once: bool = false,
     _: u25 = 0,
 };
-pub const BindingFlags = packed struct(u32) { by_ref: bool = false, is_mut: bool = false, ref_mut: bool = false, _: u29 = 0 };
-pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, gen, gen_move, async_gen, async_gen_move, try_ };
-pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, row: bool = false, result: bool = false, _: u25 = 0 };
+pub const BindingFlags = packed struct(u32) {
+    by_ref: bool = false,
+    is_mut: bool = false,
+    ref_mut: bool = false,
+    _: u29 = 0,
+};
+pub const BlockKind = enum(u32) {
+    plain,
+    unsafe_,
+    const_,
+    async_,
+    async_move,
+    gen,
+    gen_move,
+    async_gen,
+    async_gen_move,
+    try_,
+};
+pub const ClosureFlags = packed struct(u32) {
+    is_move: bool = false,
+    is_async: bool = false,
+    is_gen: bool = false,
+    is_const: bool = false,
+    is_static: bool = false,
+    row: bool = false,
+    result: bool = false,
+    _: u25 = 0,
+};
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
 pub const Seal = enum(u32) { no, yes };
 /// `dotted` is `...`, which only patterns have.
 pub const RangeKind = enum(u32) { half_open, closed, dotted };
 pub const Unary = enum(u32) { neg, not, deref };
-pub const Binary = enum(u32) { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge, and_, or_ };
+pub const Binary = enum(u32) {
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    shr,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    and_,
+    or_,
+};
 
 /// Attributes, visibility and name live in the item's payload, never in a side table.
 /// `attrs` lists `attr` nodes, inner ones last. Doc comments are `attr` nodes too.
@@ -117,22 +164,76 @@ pub const Node = union(enum(u8)) {
 
     // Items. `vis` is none when nothing was written.
     item_use: struct { attrs: List, vis: Index, tree: Index },
-    item_mod: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, inline_: enum(u32) { file, inline_ }, items: List },
+    item_mod: struct {
+        attrs: List,
+        vis: Index,
+        name: Token,
+        flags: ItemFlags,
+        inline_: enum(u32) { file, inline_ },
+        items: List,
+    },
     item_extern_crate: struct { attrs: List, vis: Index, name: Token, rename: OptToken },
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
     item_foreign_mod: struct { attrs: List, vis: Index, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
-    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, from: List = .{}, body: Index },
+    item_fn: struct {
+        attrs: List,
+        vis: Index,
+        name: Token,
+        flags: FnFlags,
+        abi: OptToken,
+        generics: Index,
+        params: List,
+        ret: Index,
+        hazards: Hazards = .{},
+        effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) },
+        using: OptToken = .none,
+        from: List = .{},
+        body: Index,
+    },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index, sealed: Seal = .no },
     item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index, sealed: Seal = .no },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
-    item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
+    item_trait: struct {
+        impl_vis: Index = .none,
+        attrs: List,
+        vis: Index,
+        name: Token,
+        flags: ItemFlags,
+        generics: Index,
+        bounds: List,
+        items: List,
+    },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
-    item_impl: struct { attrs: List, vis: Index, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
+    item_impl: struct {
+        attrs: List,
+        vis: Index,
+        flags: ItemFlags,
+        generics: Index,
+        trait: Index,
+        self: Index,
+        items: List,
+    },
     /// Also associated types: `bounds` and an absent `ty` occur there.
-    item_type: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, ty: Index },
+    item_type: struct {
+        attrs: List,
+        vis: Index,
+        name: Token,
+        flags: ItemFlags,
+        generics: Index,
+        bounds: List,
+        ty: Index,
+    },
     /// Also associated constants. The name may be `_`.
-    item_const: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, ty: Index, value: Index },
+    item_const: struct {
+        attrs: List,
+        vis: Index,
+        name: Token,
+        flags: ItemFlags,
+        generics: Index,
+        ty: Index,
+        value: Index,
+    },
     item_static: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, ty: Index, value: Index },
     /// `macro_rules! name {..}`. `body` is inside the delimiters.
     item_macro_rules: struct { attrs: List, name: Token, body: Range },
@@ -173,11 +274,25 @@ pub const Node = union(enum(u8)) {
     /// `ty` is absent for untyped closure parameters. A function declared without
     /// parameter names in edition 2015 has no pattern.
     /// `mut` and `move` before the pattern are `mode`, not part of the pattern.
-    param: struct { attrs: List, pat: Index, ty: Index, default: Index = .none, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
+    param: struct {
+        attrs: List,
+        pat: Index,
+        ty: Index,
+        default: Index = .none,
+        mode: Mode = .rust,
+        code: enum(u32) { no, yes } = .no,
+    },
     /// `a` or `a.b` in `-> &T from a, b.c`: the parameter, or its field, that the result borrows from.
     from_source: struct { name: Token, field: OptToken },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
-    param_self: struct { attrs: List, by_ref: enum(u32) { no, yes }, lifetime: OptToken, mutability: Mutability, name: Token, ty: Index },
+    param_self: struct {
+        attrs: List,
+        by_ref: enum(u32) { no, yes },
+        lifetime: OptToken,
+        mutability: Mutability,
+        name: Token,
+        ty: Index,
+    },
 
     /// Segments are `segment` nodes. `global` means a leading `::`.
     /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;
@@ -216,7 +331,11 @@ pub const Node = union(enum(u8)) {
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},
-    ty_impl: struct { bounds: List, callback: Index = .none, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) } },
+    ty_impl: struct {
+        bounds: List,
+        callback: Index = .none,
+        effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) },
+    },
     /// `dyn A + B`, or the bare 2015 form.
     ty_dyn: struct { bounds: List, bare: enum(u32) { no, yes } },
     /// Parameters are `param` nodes; a name, when written, is a binding pattern.
@@ -259,7 +378,14 @@ pub const Node = union(enum(u8)) {
     pat_macro: struct { path: Index, open: Token, args: Range },
 
     // Statements. An item, or a macro call in statement position, is its own node.
-    stmt_let: struct { is_super: enum(u32) { no, yes } = .no, attrs: List, pat: Index, ty: Index, init: Index, else_: Index },
+    stmt_let: struct {
+        is_super: enum(u32) { no, yes } = .no,
+        attrs: List,
+        pat: Index,
+        ty: Index,
+        init: Index,
+        else_: Index,
+    },
     /// `semi` tells `e;` from `e`.
     stmt_expr: struct { attrs: List, value: Index, semi: enum(u32) { no, yes } },
     /// `braces` or `semi` decide whether its value can be the block's tail.
@@ -308,7 +434,13 @@ pub const Node = union(enum(u8)) {
     expr_handle: struct { value: Index, arms: List, rest: enum(u32) { no, yes } },
     arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
     expr_while: struct { label: OptToken, cond: Index, body: Index },
-    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, await, @"inline" } },
+    expr_for: struct {
+        label: OptToken,
+        pat: Index,
+        iter: Index,
+        body: Index,
+        kind: enum(u32) { plain, await, @"inline" },
+    },
     expr_loop: struct { label: OptToken, body: Index },
     expr_break: struct { label: OptToken, value: Index },
     expr_continue: struct { label: OptToken },
@@ -345,7 +477,7 @@ pub const Node = union(enum(u8)) {
     invalid: struct {},
 };
 
-pub const Tag = std.meta.Tag(Node);
+pub const Tag = meta.Tag(Node);
 
 pub const Error = struct { token: Token, message: []const u8 };
 
@@ -360,7 +492,7 @@ const Path = @FieldType(Node, "path");
 pub const Tree = struct {
     /// The nodes of a parsed tree. Those in `grown` came after them.
     kept: Kept = .{},
-    lists: std.ArrayList(Index) = .empty,
+    lists: ArrayList(Index) = .empty,
     /// A crate has a tree for each macro call, and hardly one of them grows once it is made.
     grown: ?*Grown = null,
 
@@ -368,9 +500,9 @@ pub const Tree = struct {
     pub const Grown = struct {
         rows: std.MultiArrayList(Row) = .empty,
         /// The words of a node that has more than two.
-        payloads: std.ArrayList(u32) = .empty,
+        payloads: ArrayList(u32) = .empty,
         /// Messages are static text.
-        errors: std.ArrayList(Error) = .empty,
+        errors: ArrayList(Error) = .empty,
         /// The functions whose body was replaced after the tree was made, by an edit, and where it is now.
         bodies: []const Body = &.{},
     };
@@ -450,7 +582,7 @@ pub const Tree = struct {
     /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
     /// attributes of one segment.
     pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
-        var lists: std.ArrayList(Index) = try .initCapacity(a, self.lists.items.len + paths);
+        var lists: ArrayList(Index) = try .initCapacity(a, self.lists.items.len + paths);
         lists.appendSliceAssumeCapacity(self.lists.items);
         std.debug.assert(self.kept.tags.len == 0);
         const from: Grown = if (self.grown) |g| g.* else .{};
@@ -460,7 +592,9 @@ pub const Tree = struct {
             try g.rows.setCapacity(a, 3 * paths);
             g.payloads = try .initCapacity(a, paths * comptime words(@FieldType(Node, "attr")));
         }
-        if (from.errors.items.len != 0) (try out.more(a)).errors = .fromOwnedSlice(try a.dupe(Error, from.errors.items));
+        if (from.errors.items.len != 0) {
+            (try out.more(a)).errors = .fromOwnedSlice(try a.dupe(Error, from.errors.items));
+        }
         return out;
     }
 
@@ -558,7 +692,12 @@ pub const Tree = struct {
         for (parts) |part| if (self.as(.segment, part).args != .none) return null;
         return .{
             .container = self.list(self.as(.angle_args, args).args)[0],
-            .written = .{ .path = tr.path, .parameter = f.name, .subject = self.token(parts[0]), .projection = self.token(parts[1]) },
+            .written = .{
+                .path = tr.path,
+                .parameter = f.name,
+                .subject = self.token(parts[0]),
+                .projection = self.token(parts[1]),
+            },
         };
     }
 
@@ -569,7 +708,7 @@ pub const Tree = struct {
             .ty_infer, .expr_infer => return true,
             inline else => |t| {
                 const node = self.as(t, n);
-                inline for (comptime std.meta.fieldNames(@TypeOf(node))) |name| switch (@FieldType(@TypeOf(node), name)) {
+                inline for (comptime meta.fieldNames(@TypeOf(node))) |name| switch (@FieldType(@TypeOf(node), name)) {
                     Index => if (self.inferred(@field(node, name))) return true,
                     List => for (self.list(@field(node, name))) |child| if (self.inferred(child)) return true,
                     else => {},
@@ -579,13 +718,15 @@ pub const Tree = struct {
         }
     }
 
-    /// How many of a function's last parameters its `using` clause declares. `params` are the ones that no `cfg` removes.
+    /// How many of a function's last parameters its `using` clause declares. `params` are the ones that no `cfg`
+    /// removes.
     pub fn hidden(self: *const Tree, f: @FieldType(Node, "item_fn"), params: []const Index) u32 {
         const using = f.using.unwrap() orelse return 0;
         var n: u32 = 0;
         for (params) |param| n += @intFromBool(@backingInt(self.token(param)) > @backingInt(using));
         return n;
     }
+
     pub fn list(self: *const Tree, l: List) []const Index {
         return self.lists.items[l.start..][0..l.len];
     }
@@ -599,11 +740,17 @@ pub const Tree = struct {
     /// The payload of a node whose tag is known.
     pub fn as(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
         std.debug.assert(self.tag(n) == t);
-        if (t == .item_fn) if (self.grown) |g| for (g.bodies) |x| if (x.function == n) {
-            var out = self.stored(t, n);
-            out.body = x.body;
-            return out;
-        };
+        if (t == .item_fn) {
+            if (self.grown) |g| {
+                for (g.bodies) |x| {
+                    if (x.function == n) {
+                        var out = self.stored(t, n);
+                        out.body = x.body;
+                        return out;
+                    }
+                }
+            }
+        }
         return self.stored(t, n);
     }
 
@@ -614,7 +761,9 @@ pub const Tree = struct {
         const a = self.word(.a, n);
         if (P == Path) {
             const b = self.word(.b, n);
-            if (b != long_path) return .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = a, .len = b ^ 1 } };
+            if (b != long_path) {
+                return .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = a, .len = b ^ 1 } };
+            }
         }
         if (n_words > 2) {
             const kept = self.kept.payloads.len();
@@ -640,7 +789,10 @@ pub const Tree = struct {
             inline else => |payload, t| {
                 const encoded = encode(@TypeOf(payload), payload);
                 var row: Row = .{ .tag = t, .token = at, .a = 0, .b = 0 };
-                const short = t == .path and payload.global == .no and payload.qself == .none and payload.trait_len == 0;
+                const short = t == .path and
+                    payload.global == .no and
+                    payload.qself == .none and
+                    payload.trait_len == 0;
                 if (short) {
                     row.a = payload.segments.start;
                     row.b = payload.segments.len ^ 1;
@@ -672,10 +824,13 @@ fn words(comptime T: type) usize {
 fn encode(comptime T: type, value: T) [words(T)]u32 {
     var out: [words(T)]u32 = undefined;
     comptime var at: usize = 0;
-    inline for (comptime std.meta.fieldNames(T)) |name| {
+    inline for (comptime meta.fieldNames(T)) |name| {
         const F = @FieldType(T, name);
         const n = comptime words(F);
-        const part: [n]u32 = if (F == List or F == Range) encode(F, @field(value, name)) else @bitCast(@field(value, name));
+        const part: [n]u32 = if (F == List or F == Range)
+            encode(F, @field(value, name))
+        else
+            @bitCast(@field(value, name));
         out[at..][0..n].* = part;
         at += n;
     }
@@ -685,7 +840,7 @@ fn encode(comptime T: type, value: T) [words(T)]u32 {
 fn decode(comptime T: type, from: []const u32) T {
     var out: T = undefined;
     comptime var at: usize = 0;
-    inline for (comptime std.meta.fieldNames(T)) |name| {
+    inline for (comptime meta.fieldNames(T)) |name| {
         const F = @FieldType(T, name);
         const n = comptime words(F);
         const part = from[at..][0..n];
@@ -699,7 +854,7 @@ test "rust.syntax every node kind survives a round trip through its words" {
     const t = std.testing;
     var tree: Tree = .{};
     defer tree.deinit(t.allocator);
-    inline for (comptime std.meta.fieldNames(Node), 0..) |name, i| {
+    inline for (comptime meta.fieldNames(Node), 0..) |name, i| {
         const P = @FieldType(Node, name);
         var raw: [words(P)]u32 = undefined;
         // One is a legal value of every enum field that has two or more.
@@ -707,7 +862,7 @@ test "rust.syntax every node kind survives a round trip through its words" {
         const payload = decode(P, &raw);
         const id = try tree.add(t.allocator, @fromBackingInt(@as(u32, i)), @unionInit(Node, name, payload));
         try t.expectEqual(payload, tree.as(@field(Tag, name), id));
-        try t.expectEqual(@field(Tag, name), std.meta.activeTag(tree.get(id)));
+        try t.expectEqual(@field(Tag, name), meta.activeTag(tree.get(id)));
     }
     const full = tree.payloadsGrown().len;
     for ([_]Path{
@@ -728,7 +883,12 @@ test "rust.syntax every node kind survives a round trip through its words" {
     try t.expectEqual(before, tree.len());
     try t.expectEqual(null, (try tree.exact(arena.allocator(), 0)).grown);
     var copy = try tree.exact(arena.allocator(), 1);
-    const more: Node = .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = 9, .len = 3 } } };
+    const more: Node = .{ .path = .{
+        .global = .no,
+        .qself = .none,
+        .trait_len = 0,
+        .segments = .{ .start = 9, .len = 3 },
+    } };
     const added = try copy.add(arena.allocator(), @fromBackingInt(5), more);
     try t.expectEqual(added, try tree.add(t.allocator, @fromBackingInt(5), more));
     try t.expectEqual(tree.len(), copy.len());

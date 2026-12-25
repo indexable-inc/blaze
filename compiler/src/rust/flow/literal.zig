@@ -29,7 +29,9 @@ pub const Call = struct {
 
     pub fn body(call: Call, a: A, ts: ty.Types, owner: ids.Def, result: T, value: Literal, origin: hir.Origin) !g.Body {
         const borrow = result != call.output;
-        if (borrow and (ts.tag(result) != .ref or ts.get(result).ref.ty != call.output)) return error.InvalidLiteralResult;
+        if (borrow and (ts.tag(result) != .ref or ts.get(result).ref.ty != call.output)) {
+            return error.InvalidLiteralResult;
+        }
         const dest = g.Place.of(if (borrow) @fromBackingInt(1) else .ret);
         const locals = try a.alloc(g.LocalInfo, if (borrow) 2 else 1);
         locals[0] = .{ .ty = result, .mutable = true, .origin = origin };
@@ -50,7 +52,16 @@ pub const Call = struct {
             .locals = locals,
             .blocks = blocks,
             .operands = try a.dupe(g.Operand, &.{try scalar(ts, call.input, value)}),
-            .statements = if (borrow) try a.dupe(g.Statement, &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } } } }}) else &.{},
+            .statements = if (borrow)
+                try a.dupe(
+                    g.Statement,
+                    &.{.{ .assign = .{
+                        .place = .of(.ret),
+                        .value = .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } },
+                    } }},
+                )
+            else
+                &.{},
             .statement_origins = if (borrow) try a.dupe(hir.Origin, &.{origin}) else &.{},
             .projections = &.{},
             .targets = &.{},

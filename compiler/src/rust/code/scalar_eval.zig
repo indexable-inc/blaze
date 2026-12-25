@@ -1,10 +1,15 @@
 const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const enums = std.enums;
+const math = std.math;
 
-/// Zig's own x86-64 generator reads the f16 of Apple's `__truncdfhf2` from the wrong register. The way through f128 rounds once.
+/// Zig's own x86-64 generator reads the f16 of Apple's `__truncdfhf2` from the wrong register. The way through f128
+/// rounds once.
 pub fn cast(comptime To: type, x: anytype) To {
-    if (To == f16 and @TypeOf(x) == f64 and @import("builtin").zig_backend == .stage2_x86_64) return @floatCast(@as(f128, x));
+    if (To == f16 and @TypeOf(x) == f64 and @import("builtin").zig_backend == .stage2_x86_64) {
+        return @floatCast(@as(f128, x));
+    }
     return @floatCast(x);
 }
 
@@ -15,9 +20,10 @@ pub const Float = enum {
     quad,
 
     pub fn of(t: ty.Ty) ?Float {
-        inline for (comptime std.enums.values(Float)) |f| if (t == ty.Ty.prim(f.prim())) return f;
+        inline for (comptime enums.values(Float)) |f| if (t == ty.Ty.prim(f.prim())) return f;
         return null;
     }
+
     fn prim(self: Float) ty.Prim {
         return switch (self) {
             .half => .f16,
@@ -26,6 +32,7 @@ pub const Float = enum {
             .quad => .f128,
         };
     }
+
     fn Of(comptime self: Float) type {
         return switch (self) {
             .half => f16,
@@ -43,7 +50,7 @@ pub const Float = enum {
 
     pub fn isNan(self: Float, value: u128) bool {
         return switch (self) {
-            inline else => |f| std.math.isNan(decode(f.Of(), value)),
+            inline else => |f| math.isNan(decode(f.Of(), value)),
         };
     }
 
@@ -77,7 +84,7 @@ pub const Float = enum {
         const x: f128 = switch (self) {
             inline else => |f| decode(f.Of(), bits),
         };
-        if (std.math.isNan(x)) return 0;
+        if (math.isNan(x)) return 0;
         switch (width) {
             inline 1, 2, 4, 8, 16 => |n| {
                 if (signed) return saturate(@Int(.signed, 8 * n), x);
@@ -93,8 +100,8 @@ fn fromInteger(comptime F: type, value: u128, signed: bool) F {
 }
 
 fn saturate(comptime T: type, x: f128) u128 {
-    const low = std.math.minInt(T);
-    const high = std.math.maxInt(T);
+    const low = math.minInt(T);
+    const high = math.maxInt(T);
     // A rounded high bound is the next power of two, so no representable
     // out-of-range input below it can reach @intFromFloat.
     const value: T = if (x <= @as(f128, @floatFromInt(low)))
@@ -114,9 +121,10 @@ fn encode(x: anytype) u128 {
     return @as(@Int(.unsigned, @bitSizeOf(@TypeOf(x))), @bitCast(x));
 }
 
-/// The machines differ in the sign of the NaN that two numbers give, and a constant may not depend on where it was built.
+/// The machines differ in the sign of the NaN that two numbers give, and a constant may not depend on where it was
+/// built.
 fn made(x: anytype, y: @TypeOf(x), result: @TypeOf(x)) @TypeOf(x) {
-    return if (std.math.isNan(result) and !std.math.isNan(x) and !std.math.isNan(y)) std.math.nan(@TypeOf(x)) else result;
+    return if (math.isNan(result) and !math.isNan(x) and !math.isNan(y)) math.nan(@TypeOf(x)) else result;
 }
 
 fn compute(comptime float: Float, op: graph.BinaryOp, a: u128, b: u128, dest: ty.Ty) !u128 {
@@ -134,7 +142,7 @@ fn compute(comptime float: Float, op: graph.BinaryOp, a: u128, b: u128, dest: ty
         .sub => encode(made(x, y, x - y)),
         .mul => encode(made(x, y, x * y)),
         .div => encode(made(x, y, x / y)),
-        .rem => encode(if (y == 0 or std.math.isInf(x)) std.math.nan(F) else @rem(x, @abs(y))),
+        .rem => encode(if (y == 0 or math.isInf(x)) math.nan(F) else @rem(x, @abs(y))),
         .eq => @intFromBool(x == y),
         .ne => @intFromBool(x != y),
         .lt => @intFromBool(x < y),
@@ -150,14 +158,14 @@ test "rust.code.eval floats preserve signs and saturate integer casts" {
     inline for (.{ f32, f64 }) |F| {
         const term = ty.Ty.prim(if (F == f32) .f32 else .f64);
         const float = Float.of(term).?;
-        const nan = encode(std.math.nan(F));
-        const inf = encode(std.math.inf(F));
+        const nan = encode(math.nan(F));
+        const inf = encode(math.inf(F));
         const zero = encode(@as(F, 0));
         const negative = encode(@as(F, -3.75));
         try t.expectEqual(0, try float.toInt(nan, 16, true));
         try t.expectEqual(0, try float.toInt(negative, 8, false));
         try t.expectEqual(253, try float.toInt(negative, 1, true));
-        try t.expectEqual(std.math.maxInt(u128), try float.toInt(inf, 16, false));
+        try t.expectEqual(math.maxInt(u128), try float.toInt(inf, 16, false));
         try t.expectEqual(@as(u128, 1) << 127, try float.toInt(float.negate(inf), 16, true));
         try t.expectEqual(1, try float.binary(.ne, nan, nan, .bool));
         try t.expectEqual(0, try float.binary(.le, nan, zero, .bool));
@@ -166,8 +174,8 @@ test "rust.code.eval floats preserve signs and saturate integer casts" {
         for ([_]graph.BinaryOp{ .div, .rem }) |op| try t.expectEqual(nan, try float.binary(op, zero, zero, term));
         try t.expectEqual(nan, try float.binary(.sub, inf, inf, term));
         try t.expectEqual(nan, try float.binary(.mul, inf, zero, term));
-        try t.expect(std.math.isNan(decode(F, try float.binary(.rem, negative, zero, term))));
-        try t.expectEqual(encode(@as(F, -1)), float.fromInt(std.math.maxInt(u128), true));
+        try t.expect(math.isNan(decode(F, try float.binary(.rem, negative, zero, term))));
+        try t.expectEqual(encode(@as(F, -1)), float.fromInt(math.maxInt(u128), true));
     }
 }
 
@@ -178,10 +186,10 @@ pub const Int = struct {
     /// Bits at the top of the storage that repeat the sign, or are zero.
     spare: u8 = 0,
 
-    const Prims = std.enums.EnumArray(ty.Prim, ?Int);
+    const Prims = enums.EnumArray(ty.Prim, ?Int);
     const integers = blk: {
         var out: Prims = .initFill(null);
-        for (std.enums.values(ty.Prim)) |p| {
+        for (enums.values(ty.Prim)) |p| {
             const signed = switch (p) {
                 .bool, .u8, .u16, .char, .u32, .usize, .u64, .u128 => false,
                 .i8, .i16, .i32, .isize, .i64, .i128 => true,
@@ -193,9 +201,10 @@ pub const Int = struct {
     };
     const stored = blk: {
         var out = integers;
-        for (std.enums.values(Float)) |f| out.set(f.prim(), .{ .bytes = f.bytes(), .signed = false });
+        for (enums.values(Float)) |f| out.set(f.prim(), .{ .bytes = f.bytes(), .signed = false });
         break :blk out;
     };
+
     /// Every step of an evaluation asks this, so a primitive type is one load.
     pub fn primitive(ts: ty.Types, t: ty.Ty) ?Int {
         return stored.get(ts.fixed(ty.primOf(t) orelse return null));
@@ -221,7 +230,7 @@ pub const Int = struct {
     }
 
     pub fn mask(self: Int) u128 {
-        return if (self.bytes > 8) std.math.maxInt(u128) else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - self.bytes * 8);
+        return if (self.bytes > 8) math.maxInt(u128) else @as(u64, math.maxInt(u64)) >> @intCast(64 - self.bytes * 8);
     }
 
     pub fn extend(self: Int, bits: u128) u128 {
@@ -259,7 +268,8 @@ pub const Int = struct {
         switch (op) {
             .eq, .ne, .lt, .le, .gt, .ge => return r,
             .shl, .shr => return .{ .bits = self.word(r.bits), .overflow = y >= width },
-            .div, .rem => if (self.signed and b == std.math.maxInt(u128) and self.low(0 -% a) == self.low(a) and a != 0) return error.DivisionOverflow,
+            .div, .rem => if (self.signed and b == math.maxInt(u128) and self.low(0 -% a) == self.low(a) and a != 0)
+                return error.DivisionOverflow,
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {},
             .cmp, .offset => unreachable,
         }
@@ -286,18 +296,23 @@ fn computeInteger(comptime T: type, op: graph.BinaryOp, x: u128, y: u128) !Resul
     const U = @Int(.unsigned, width);
     const lhs: T = @bitCast(@as(U, @truncate(x)));
     const rhs: T = @bitCast(@as(U, @truncate(y)));
-    const shift: std.math.Log2Int(T) = @truncate(y);
+    const shift: math.Log2Int(T) = @truncate(y);
     var overflow = false;
     const result: T = switch (op) {
         .add, .sub, .mul => blk: {
-            const r = if (op == .add) @addWithOverflow(lhs, rhs) else if (op == .sub) @subWithOverflow(lhs, rhs) else @mulWithOverflow(lhs, rhs);
+            const r = if (op == .add)
+                @addWithOverflow(lhs, rhs)
+            else if (op == .sub)
+                @subWithOverflow(lhs, rhs)
+            else
+                @mulWithOverflow(lhs, rhs);
             overflow = r[1] != 0;
             break :blk r[0];
         },
         .div, .rem => blk: {
             if (rhs == 0) return error.DivisionByZero;
-            if (comptime std.math.minInt(T) < 0) {
-                if (lhs == std.math.minInt(T) and rhs == -1) return error.DivisionOverflow;
+            if (comptime math.minInt(T) < 0) {
+                if (lhs == math.minInt(T) and rhs == -1) return error.DivisionOverflow;
             }
             break :blk if (op == .div) @divTrunc(lhs, rhs) else @rem(lhs, rhs);
         },
@@ -350,9 +365,14 @@ test "rust.code.eval checked overflow branches through a reference and respects 
     const ts: ty.Types = .{ .global = g };
     const pair = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, .i32), .of(.ty, .bool) }) } });
     const ptr = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .not } });
-    const origin: @import("../body/hir.zig").Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const origin: @import("../body/hir.zig").Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = .none },
+        .token = @fromBackingInt(0),
+    };
     var locals: [5]graph.LocalInfo = undefined;
-    for (&locals, [_]ty.Ty{ .i32, .i32, .i32, pair, ptr }) |*local, local_ty| local.* = .{ .ty = local_ty, .mutable = true, .origin = origin };
+    for (&locals, [_]ty.Ty{ .i32, .i32, .i32, pair, ptr }) |*local, local_ty| {
+        local.* = .{ .ty = local_ty, .mutable = true, .origin = origin };
+    }
     const a: graph.Place = .of(@fromBackingInt(1));
     const b: graph.Place = .of(@fromBackingInt(2));
     const c: graph.Place = .of(@fromBackingInt(3));
@@ -361,7 +381,10 @@ test "rust.code.eval checked overflow branches through a reference and respects 
     const high: graph.Place = .{ .local = c.local, .path = .{ .start = 1, .len = 1 } };
     const deref: graph.Place = .{ .local = d.local, .path = .{ .start = 2, .len = 1 } };
     var statements = [_]graph.Statement{
-        .{ .assign = .{ .place = c, .value = .{ .checked = .{ .op = .add, .lhs = .{ .copy = a }, .rhs = .{ .copy = b } } } } },
+        .{ .assign = .{
+            .place = c,
+            .value = .{ .checked = .{ .op = .add, .lhs = .{ .copy = a }, .rhs = .{ .copy = b } } },
+        } },
         .{ .assign = .{ .place = d, .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = low } } } },
         .{ .assume = .{ .copy = high } },
         .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .copy = deref } } } },
@@ -372,12 +395,25 @@ test "rust.code.eval checked overflow branches through a reference and respects 
         .args = 2,
         .locals = &locals,
         .blocks = &.{
-            .{ .origin = origin, .statements = .{ .len = 2 }, .terminator = .{ .switch_int = .{ .value = .{ .copy = high }, .ty = .bool, .targets = .{ .len = 1 }, .otherwise = .entry } } },
+            .{
+                .origin = origin,
+                .statements = .{ .len = 2 },
+                .terminator = .{ .switch_int = .{
+                    .value = .{ .copy = high },
+                    .ty = .bool,
+                    .targets = .{ .len = 1 },
+                    .otherwise = .entry,
+                } },
+            },
             .{ .origin = origin, .statements = .{ .start = 2, .len = 2 }, .terminator = .return_ },
         },
         .statements = &statements,
         .statement_origins = &@as([4]@TypeOf(origin), @splat(origin)),
-        .projections = &.{ .{ .field = .{ .index = 0, .ty = .i32 } }, .{ .field = .{ .index = 1, .ty = .bool } }, .deref },
+        .projections = &.{
+            .{ .field = .{ .index = 0, .ty = .i32 } },
+            .{ .field = .{ .index = 1, .ty = .bool } },
+            .deref,
+        },
         .targets = &.{.{ .value = 1, .block = @fromBackingInt(1) }},
         .operands = &.{},
         .promoted = &.{},

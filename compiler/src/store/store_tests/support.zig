@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn now() std.Io.Clock.Timestamp {
     return std.Io.Clock.Timestamp.now(std.testing.io, .boot);
 }
+
 pub fn elapsed(start: std.Io.Clock.Timestamp) u64 {
     return @intCast(start.durationTo(now()).raw.toNanoseconds());
 }

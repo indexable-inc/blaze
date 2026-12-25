@@ -6,6 +6,8 @@ const Source = @import("../package/environment.zig").Source;
 const variable = @import("../package/environment.zig").variable;
 const S = m.S;
 const A = std.mem.Allocator;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const Runtime = struct {
     out_dir: S,
@@ -32,8 +34,10 @@ const Variables = struct {
     table: std.StringArrayHashMapUnmanaged(S) = .empty,
 
     fn put(self: *Variables, name: S, value: S) !void {
-        if (name.len == 0 or std.mem.findScalar(u8, name, '=') != null or std.mem.findScalar(u8, name, 0) != null) return error.InvalidScriptVariable;
-        if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidScriptValue;
+        if (name.len == 0 or mem.findScalar(u8, name, '=') != null or mem.findScalar(u8, name, 0) != null) {
+            return error.InvalidScriptVariable;
+        }
+        if (mem.findScalar(u8, value, 0) != null) return error.InvalidScriptValue;
         try self.table.put(self.a, name, value);
     }
 
@@ -49,13 +53,26 @@ pub fn temporary(a: A, out_dir: S) !S {
 }
 
 /// metadata_by_unit[script] is null until the script completes, even if it emits no keys.
-pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, metadata_by_unit: []const ?[]const m.Env) ![]const m.Env {
+pub fn complete(
+    a: A,
+    base: []const m.Env,
+    r: Runtime,
+    sources: []const Source,
+    metadata_by_unit: []const ?[]const m.Env,
+) ![]const m.Env {
     if (!std.fs.path.isAbsolute(r.out_dir)) return error.ExpectedAbsoluteOutDir;
     if (r.jobs == 0) return error.MissingJobCapacity;
-    if ((r.rustflags.len != 0 or r.profile != .debug or r.opt_level != .@"0") and r.effective_cfg == null) return error.MissingEffectiveCfg;
+    if ((r.rustflags.len != 0 or r.profile != .debug or r.opt_level != .@"0") and r.effective_cfg == null) {
+        return error.MissingEffectiveCfg;
+    }
     var vars = Variables{ .a = a };
     for (base) |v| {
-        if (r.effective_cfg != null and std.mem.startsWith(u8, v.name, "CARGO_CFG_") and !std.mem.eql(u8, v.name, "CARGO_CFG_FEATURE")) continue;
+        if (r.effective_cfg != null and
+            mem.startsWith(u8, v.name, "CARGO_CFG_") and
+            !mem.eql(u8, v.name, "CARGO_CFG_FEATURE"))
+        {
+            continue;
+        }
         try vars.put(v.name, v.value);
     }
     if (r.effective_cfg) |flags| {
@@ -75,12 +92,15 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
     try vars.put("DEBUG", if (r.debug_info) "true" else "false");
     try vars.put("OPT_LEVEL", @tagName(r.opt_level));
     try vars.put("PROFILE", @tagName(r.profile));
-    // The crate `pkg-config` asks nothing for another system without it. Ours answers for the target, never the machine.
-    if (vars.table.get("HOST")) |host| if (vars.table.get("TARGET")) |target| {
-        if (!std.mem.eql(u8, host, target)) try vars.put("PKG_CONFIG_ALLOW_CROSS", "1");
-    };
-    for (r.rustflags) |flag| if (std.mem.findScalar(u8, flag, 0x1f) != null) return error.InvalidEncodedRustflag;
-    try vars.put("CARGO_ENCODED_RUSTFLAGS", try std.mem.join(a, "\x1f", r.rustflags));
+    // The crate `pkg-config` asks nothing for another system without it. Ours answers for the target, never the
+    // machine.
+    if (vars.table.get("HOST")) |host| {
+        if (vars.table.get("TARGET")) |target| {
+            if (!mem.eql(u8, host, target)) try vars.put("PKG_CONFIG_ALLOW_CROSS", "1");
+        }
+    }
+    for (r.rustflags) |flag| if (mem.findScalar(u8, flag, 0x1f) != null) return error.InvalidEncodedRustflag;
+    try vars.put("CARGO_ENCODED_RUSTFLAGS", try mem.join(a, "\x1f", r.rustflags));
     for (sources) |src| {
         if (src.script >= metadata_by_unit.len) return error.MissingDependencyMetadata;
         const entries = metadata_by_unit[src.script] orelse return error.MissingDependencyMetadata;
@@ -91,7 +111,9 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
         }
     }
     const result = try a.alloc(m.Env, vars.table.count());
-    for (result, vars.table.keys(), vars.table.values()) |*entry, name, value| entry.* = .{ .name = name, .value = value };
+    for (result, vars.table.keys(), vars.table.values()) |*entry, name, value| {
+        entry.* = .{ .name = name, .value = value };
+    }
     return result;
 }
 
@@ -101,7 +123,7 @@ pub fn ofScript(a: A, unit: units.Unit, r: Runtime, metadata_by_unit: []const ?[
 }
 
 test "rust.host script environment carries direct links across a target edge" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const targets = [_]m.Target{
@@ -144,11 +166,11 @@ test "rust.host script environment carries direct links across a target edge" {
         .rustflags = &.{ "-C", "opt-level=s" },
     };
     const script = list[2];
-    try std.testing.expectEqual(0, script.dependencies.len);
-    try std.testing.expectError(error.ExpectedBuildScript, ofScript(a, list[3], runtime, &.{}));
-    try std.testing.expectError(error.MissingEffectiveCfg, ofScript(a, script, runtime, &.{}));
+    try testing.expectEqual(0, script.dependencies.len);
+    try testing.expectError(error.ExpectedBuildScript, ofScript(a, list[3], runtime, &.{}));
+    try testing.expectError(error.MissingEffectiveCfg, ofScript(a, script, runtime, &.{}));
     runtime.effective_cfg = &.{.{ .name = "target_feature", .value = "a,b" }};
-    try std.testing.expectError(error.MissingDependencyMetadata, ofScript(a, script, runtime, &.{null}));
+    try testing.expectError(error.MissingDependencyMetadata, ofScript(a, script, runtime, &.{null}));
     const completed = try ofScript(a, script, runtime, &.{&.{.{ .name = "lib-path", .value = "foo" }}});
     for ([_][2]S{
         .{ "CARGO_CFG_FEATURE", "a-b,d" },
@@ -163,19 +185,28 @@ test "rust.host script environment carries direct links across a target edge" {
         .{ "RUSTC", dir },
     }) |pair| {
         for (completed) |v| {
-            if (std.mem.eql(u8, v.name, pair[0])) {
-                try std.testing.expectEqualStrings(pair[1], v.value);
+            if (mem.eql(u8, v.name, pair[0])) {
+                try testing.expectEqualStrings(pair[1], v.value);
                 break;
             }
         } else return error.MissingScriptVariable;
     }
     // The crate `pkg-config` refuses to ask for another system unless this is set.
     for ([_]S{ "aarch64-apple-darwin", "x86_64-unknown-linux-gnu" }, [_]bool{ false, true }) |target, crosses| {
-        const env = try complete(a, &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = target } }, runtime, &.{}, &.{});
+        const env = try complete(
+            a,
+            &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = target } },
+            runtime,
+            &.{},
+            &.{},
+        );
         const set = for (env) |v| {
-            if (std.mem.eql(u8, v.name, "PKG_CONFIG_ALLOW_CROSS")) break true;
+            if (mem.eql(u8, v.name, "PKG_CONFIG_ALLOW_CROSS")) break true;
         } else false;
-        try std.testing.expectEqual(crosses, set);
+        try testing.expectEqual(crosses, set);
     }
-    try std.testing.expectError(error.InvalidScriptValue, ofScript(a, script, runtime, &.{&.{.{ .name = "data", .value = "bad\x00" }}}));
+    try testing.expectError(
+        error.InvalidScriptValue,
+        ofScript(a, script, runtime, &.{&.{.{ .name = "data", .value = "bad\x00" }}}),
+    );
 }

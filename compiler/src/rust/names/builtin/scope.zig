@@ -4,10 +4,17 @@ const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
-const Crate = @import("../crate.zig").Crate;
+const Crate = crate.Crate;
 const Start = @import("../imports.zig").Start;
 const Def = ids.Def;
 const Snapshot = Crate.Snapshot;
+const crate = @import("../crate.zig");
+const tokens = @import("../../syntax/tokens.zig");
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const Key = struct { scope: Def, name: ids.Symbol };
 
 pub const Emitted = struct {
@@ -41,13 +48,20 @@ pub const Emitted = struct {
             // imports unlock many earlier declarations of the same name.
             const len = list.items.len;
             const size = len & (0 -% len);
-            if (size > 1) std.mem.sortUnstable(Def, list.items[len - size ..], c, before);
+            if (size > 1) mem.sortUnstable(Def, list.items[len - size ..], c, before);
             if (scope == c.table.root or !c.metadata.items[scope.index].macro_use) break;
             scope = c.scope(c.column(scope, .parent));
         }
     }
 
-    pub fn lookup(self: *const Emitted, c: *const Crate, start: Def, name: ids.Symbol, site: Snapshot, initial: ?Def) ?Def {
+    pub fn lookup(
+        self: *const Emitted,
+        c: *const Crate,
+        start: Def,
+        name: ids.Symbol,
+        site: Snapshot,
+        initial: ?Def,
+    ) ?Def {
         if (self.names.count() == 0) return initial;
         var scope = start;
         var best = initial;
@@ -62,7 +76,9 @@ pub const Emitted = struct {
                         const mid = lo + (hi - lo) / 2;
                         if (earlier(c, c.sites.items[list.items[mid].index], site)) lo = mid + 1 else hi = mid;
                     }
-                    if (lo > start_run and (best == null or before(c, best.?, list.items[lo - 1]))) best = list.items[lo - 1];
+                    if (lo > start_run and (best == null or before(c, best.?, list.items[lo - 1]))) {
+                        best = list.items[lo - 1];
+                    }
                     end = start_run;
                 }
             }
@@ -84,7 +100,10 @@ pub const Reader = union(enum) {
     pub fn find(r: Reader, c: *const Crate, scope: Def, name: Symbol, context: ids.Context) ?Def {
         return switch (r) {
             // The module's own definition predates what is visible at the call.
-            .items => if (c.column(scope, .kind) == .module) c.emitted.lookup(c, scope, name, c.current, c.atSite(.none, name, c.current)) else c.textual(scope, name),
+            .items => if (c.column(scope, .kind) == .module)
+                c.emitted.lookup(c, scope, name, c.current, c.atSite(.none, name, c.current))
+            else
+                c.textual(scope, name),
             .body => |w| w.macroNamed(name, context) orelse c.textual(scope, name),
             .block => |x| c.emitted.lookup(c, scope, name, c.current, c.atSite(x.boundary, name, c.current)) orelse
                 x.around.macroNamed(name, context) orelse c.textual(x.boundary, name),
@@ -111,7 +130,12 @@ pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
     const t = c.ast(place.buffer);
     if (t.tag(place.node) != .item_macro_rules) return null;
     const tok = t.as(.item_macro_rules, place.node).name;
-    return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)), .written = mark.written };
+    return .{
+        .def = def,
+        .name = row.name,
+        .context = c.view(place.buffer).tokens.context(@backingInt(tok)),
+        .written = mark.written,
+    };
 }
 
 pub fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
@@ -132,7 +156,8 @@ pub fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
 pub fn transparency(c: *const Crate, d: Def) attrs.Transparency {
     const at = c.column(d, .place);
     const h = c.home(d);
-    return h.metadata.items[d.index].transparency orelse if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
+    return h.metadata.items[d.index].transparency orelse
+        if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
 }
 
 pub fn opaqueMark(c: *Crate, site: ?Def) bool {
@@ -156,18 +181,30 @@ pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, start: S
     return markedPath(c, scope, site, .call, seg, start);
 }
 
-pub fn markedPath(c: *Crate, scope: Def, site: ?Def, sort: @import("../imports.zig").Sort, seg: []const Symbol, start: Start) ?defs.Partial {
+pub fn markedPath(
+    c: *Crate,
+    scope: Def,
+    site: ?Def,
+    sort: @import("../imports.zig").Sort,
+    seg: []const Symbol,
+    start: Start,
+) ?defs.Partial {
     if (site) |d| {
         const h = c.home(d);
         const own = transparency(c, d) == .@"opaque";
         // What such a macro names is private or not from where the macro is, also below its crate's root.
-        if (seg[0] == c.table.crate_kw) return if (own) h.table.fromRoot(h.scope(d), h.table.root, .macros, seg) else c.table.fromRoot(scope, h.table.root, .macros, seg);
+        if (seg[0] == c.table.crate_kw) {
+            return if (own)
+                h.table.fromRoot(h.scope(d), h.table.root, .macros, seg)
+            else
+                c.table.fromRoot(scope, h.table.root, .macros, seg);
+        }
         if (own) return h.table.macro(h.scope(d), sort, seg, start);
     }
     return c.table.macro(scope, sort, seg, start);
 }
 
-pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../../syntax/tokens.zig").Tokens {
+pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens.Tokens {
     try @import("special.zig").trace(c, p, d);
     const h = c.home(d);
     const r = c.row(d);
@@ -182,13 +219,13 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
     return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
 }
 
-pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../../syntax/tokens.zig").Tokens {
+pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !tokens.Tokens {
     return rules(c, d, source, raw_first, raw_last, null);
 }
 
 fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
     const at = i + @as(u32, @intFromBool(v.tokens.tags[i] == .kw_unsafe));
-    return if (at < end and v.tokens.tags[at] == .ident and std.mem.eql(u8, v.word(at), "attr")) at else null;
+    return if (at < end and v.tokens.tags[at] == .ident and mem.eql(u8, v.word(at), "attr")) at else null;
 }
 
 pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
@@ -204,7 +241,7 @@ pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
     return false;
 }
 
-pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: ?Place) !@import("../../syntax/tokens.zig").Tokens {
+pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: ?Place) !tokens.Tokens {
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -213,7 +250,12 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
     const scratch = c.scratch.allocator();
     const normalized = try tt.macroInput(scratch, source, raw_first, raw_last, .raw);
     const input = normalized.view;
-    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end, .caller = c };
+    var whole: @import("../match.zig").Input = .{
+        .view = input,
+        .first = normalized.start,
+        .last = normalized.end,
+        .caller = c,
+    };
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
@@ -245,20 +287,37 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
         }
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
-        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) return error.InvalidTemplate;
+        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) {
+            return error.InvalidTemplate;
+        }
         const key: Crate.Arm = .{ .def = d, .at = i };
         i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
         if (attr != (attribute != null)) continue;
         const matcher = c.matchers.get(key) orelse blk: {
-            const compiled = try @import("../match.zig").compile(c.a, scratch, v, first, if (attr) close + 1 else close);
+            const compiled = try @import("../match.zig").compile(
+                c.a,
+                scratch,
+                v,
+                first,
+                if (attr) close + 1 else close,
+            );
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
         if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
             if (attribute) |at| {
                 const wrapped = c.ast(at.buffer).as(.attr, at.node).is_unsafe == .yes;
-                if (wrapped != unsafe_arm) try c.fault(at, .invalid_attribute, if (wrapped) "unnecessary `unsafe` on safe attribute invocation" else "unsafe attribute invocation requires `unsafe`");
+                if (wrapped != unsafe_arm) {
+                    try c.fault(
+                        at,
+                        .invalid_attribute,
+                        if (wrapped)
+                            "unnecessary `unsafe` on safe attribute invocation"
+                        else
+                            "unsafe attribute invocation requires `unsafe`",
+                    );
+                }
             }
             try c.contexts.append(c.a, .{ .macro = d });
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
@@ -282,8 +341,8 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
 }
 
 test "rust.names block items hoist, preserve generic and module scope and stay private" {
-    const front = @import("../crate.zig");
-    const A = std.mem.Allocator;
+    const front = crate;
+    const A = Allocator;
     const Str = []const u8;
     const fixture = struct {
         fn read(_: A, _: Str) anyerror!Str {
@@ -324,22 +383,29 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
     try syms.init(a);
-    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
+    const c = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    for (c.faults()) |f| debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try testing.expectEqual(0, c.faults().len);
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, .scope).?.res.def;
-    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, .scope) == null);
-    try std.testing.expectEqual(10, c.sources().len);
+    try testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, .scope) == null);
+    try testing.expectEqual(10, c.sources().len);
 }
 
 test "rust.names statement macros declare for their whole block, once" {
-    const front = @import("../crate.zig");
-    const A = std.mem.Allocator;
+    const front = crate;
+    const A = Allocator;
     const Str = []const u8;
     const fixture = struct {
         fn read(_: A, source: Str) anyerror!Str {
@@ -359,13 +425,19 @@ test "rust.names statement macros declare for their whole block, once" {
     ;
     for ([_]struct { Str, usize }{
         // Before and after the call, in nested items and in the block's own code.
-        .{ "fn a() { fn early(_: X, _: U) {} uses!(U); fn both<A: T0 + Named>(_: X) {} use crate::deep::Named as T0; let x: U; }", 0 },
+        .{
+            "fn a() { fn early(_: X, _: U) {} uses!(U); fn both<A: T0 + Named>(_: X) {} use crate::deep::Named as T0; let x: U; }",
+            0,
+        },
         .{ "fn a() { nests!(U); fn f(_: X, _: U) {} }", 0 },
         .{ "fn a() { nests!(U); let x: U; }", 0 },
         .{ "fn a() { exported::far!(); fn f(_: X) {} }", 0 },
         .{ "fn a() { use exported::far as near; near!(); fn f(_: X) {} }", 0 },
         .{ "fn a() { macro_rules! own { () => { fn g() {} } } { own!(); fn f() { g() } } }", 0 },
-        .{ "fn a() { macro_rules! makes { () => { macro_rules! made { () => { struct Z; } } } } makes!(); made!(); fn f(_: Z) {} }", 0 },
+        .{
+            "fn a() { macro_rules! makes { () => { macro_rules! made { () => { struct Z; } } } } makes!(); made!(); fn f(_: Z) {} }",
+            0,
+        },
         .{ "fn a() { runs!(); struct S; runs!(); }", 0 },
         // What a block declares ends with it.
         .{ "fn a() { { uses!(U); } fn f(_: U) {} }", 1 },
@@ -375,22 +447,29 @@ test "rust.names statement macros declare for their whole block, once" {
         .{ "fn a() { struct S; absent!(); }", 1 },
         .{ "fn a() { again!(); }", 1 },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer debug.print("{s}\n", .{case[0]});
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(front.Symbols);
         try syms.init(a);
         defer syms.deinit();
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = try std.mem.concat(a, u8, &.{ provider, case[0] }), .read = fixture.read, .edition = .rust2021 });
-        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
-        try std.testing.expectEqual(case[1], c.faults().len);
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = try mem.concat(a, u8, &.{ provider, case[0] }),
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
+        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
+        try testing.expectEqual(case[1], c.faults().len);
     }
 }
 
 test "rust.builtin delayed macro definitions respect invocation order, module boundaries and hygiene" {
-    const front = @import("../crate.zig");
-    const A = std.mem.Allocator;
+    const front = crate;
+    const A = Allocator;
     const Str = []const u8;
     const fixture = struct {
         fn read(_: A, source: Str) anyerror!Str {
@@ -408,37 +487,60 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         \\}
     ;
     for ([_]struct { Str, usize }{
-        .{ provider ++ "mod consumer {use crate::factory::provide; provide!(); add_item!(); fn read(_:Generated)->u32{fresh!()}}", 0 },
+        .{
+            provider ++
+                "mod consumer {use crate::factory::provide; provide!(); add_item!(); fn read(_:Generated)->u32{fresh!()}}",
+            0,
+        },
         .{ provider ++ "fn early()->u32{fresh!()} factory::provide!(); fn late()->u32{fresh!()}", 1 },
         .{ provider ++ "mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 1 },
         .{ provider ++ "#[macro_use] mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 0 },
         .{ provider ++ "factory::hidden!(); fn read()->u32{fresh!()}", 1 },
         // An import in front of the call that makes the macro, and in a module before it.
-        .{ provider ++ "mod early {use crate::late::fresh; fn read()->u32{fresh!()}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
-        .{ provider ++ "macro_rules! fresh{(old)=>{6}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
-        .{ provider ++ "mod late {macro_rules! fresh{(old)=>{6}} pub(crate) use fresh; crate::factory::provide!();} fn read()->u32{late::fresh!(old)}", 0 },
+        .{
+            provider ++
+                "mod early {use crate::late::fresh; fn read()->u32{fresh!()}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}",
+            0,
+        },
+        .{
+            provider ++
+                "macro_rules! fresh{(old)=>{6}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}",
+            0,
+        },
+        .{
+            provider ++
+                "mod late {macro_rules! fresh{(old)=>{6}} pub(crate) use fresh; crate::factory::provide!();} fn read()->u32{late::fresh!(old)}",
+            0,
+        },
         .{ provider ++ "factory::provide!(); macro_rules! fresh{(later)=>{6}} fn read()->u32{fresh!(later)}", 0 },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(front.Symbols);
         try syms.init(a);
         defer syms.deinit();
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
-        try std.testing.expectEqual(case[1], c.faults().len);
-        for (c.faults()) |fault| try std.testing.expectEqualStrings("fresh", fault.text);
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = case[0],
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
+        try testing.expectEqual(case[1], c.faults().len);
+        for (c.faults()) |fault| try testing.expectEqualStrings("fresh", fault.text);
     }
 }
 
 test "rust.names a type may be 200 deep" {
-    const front = @import("../crate.zig");
+    const front = crate;
     const fixture = struct {
-        fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+        fn read(_: Allocator, source: []const u8) anyerror![]const u8 {
             return source;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
@@ -446,16 +548,27 @@ test "rust.names a type may be 200 deep" {
     defer syms.deinit();
     const open: [200][2]u8 = @splat("W<".*);
     const close: [200][2]u8 = @splat(" >".*);
-    const file = try std.mem.concat(a, u8, &.{ "struct W<T>(T); type A = ", std.mem.sliceAsBytes(&open), "u8", std.mem.sliceAsBytes(&close), ";" });
-    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
-    try std.testing.expectEqual(0, c.faults().len);
+    const file = try mem.concat(
+        a,
+        u8,
+        &.{ "struct W<T>(T); type A = ", mem.sliceAsBytes(&open), "u8", mem.sliceAsBytes(&close), ";" },
+    );
+    const c = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = file,
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    try testing.expectEqual(0, c.faults().len);
 }
 
 test "rust.names a macro expression in a .bl file can use with before changing edition" {
-    const front = @import("../crate.zig");
+    const front = crate;
     const fixture = struct {
-        fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "lib.rs")) return
+        fn read(_: Allocator, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "lib.rs")) return
             \\#[macro_export] macro_rules! pair {
             \\    ($left:expr, $right:expr $(,)?) => { pub struct Expression; };
             \\    ($($tokens:tt)*) => { pub struct Tokens; };
@@ -468,42 +581,65 @@ test "rust.names a macro expression in a .bl file can use with before changing e
             \\    () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } };
             \\}
             ;
-            if (std.mem.eql(u8, file, "generated.bl")) return "dep::generated!();";
-            if (std.mem.startsWith(u8, file, "forward")) return "dep::relay!(with rate = credit { paid(2) });";
+            if (mem.eql(u8, file, "generated.bl")) return "dep::generated!();";
+            if (mem.startsWith(u8, file, "forward")) return "dep::relay!(with rate = credit { paid(2) });";
             return "dep::pair!(with rate = credit { paid(2) }, 9,);";
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
     try syms.init(a);
-    const dep = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "dep", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
-    try std.testing.expectEqual(0, dep.faults().len);
-    for ([_][]const u8{ "main.rs", "main.bl", "forward.rs", "forward.bl", "generated.bl" }, [_]bool{ false, true, false, true, false }) |file, expression| {
-        errdefer std.debug.print("file {s}\n", .{file});
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "caller", .file = file, .read = fixture.read, .edition = .rust2024, .deps = &.{.{ .name = "dep", .crate = &dep }} });
-        try std.testing.expectEqual(0, c.faults().len);
+    const dep = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "dep",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    try testing.expectEqual(0, dep.faults().len);
+    for ([_][]const u8{
+        "main.rs",
+        "main.bl",
+        "forward.rs",
+        "forward.bl",
+        "generated.bl",
+    }, [_]bool{ false, true, false, true, false }) |file, expression| {
+        errdefer debug.print("file {s}\n", .{file});
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "caller",
+            .file = file,
+            .read = fixture.read,
+            .edition = .rust2024,
+            .deps = &.{.{ .name = "dep", .crate = &dep }},
+        });
+        try testing.expectEqual(0, c.faults().len);
         const expected = if (expression) "Expression" else "Tokens";
-        try std.testing.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
+        try testing.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
     }
 }
 
 test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
-    const front = @import("../crate.zig");
+    const front = crate;
     const fixture = struct {
-        fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
-            if (std.mem.eql(u8, file, "base")) return
+        fn read(_: Allocator, file: []const u8) anyerror![]const u8 {
+            if (mem.eql(u8, file, "base")) return
             \\pub fn origin()->u32{1}
             \\#[macro_export] macro_rules! leaf { ($x:tt) => { $crate::leaf!($x: $x) }; ($x:tt: $y:tt) => { $crate::origin() } }
             \\#[macro_export] macro_rules! make { ($n:ident) => { #[macro_export] macro_rules! $n { () => { ($crate::leaf!("a"), $crate::origin(), crate::own()) } } } }
             \\make!(near);
             ;
-            if (std.mem.eql(u8, file, "middle")) return "extern crate base; base::make!(far); pub fn own()->u32{2} fn f(){far!();}";
+            if (mem.eql(u8, file, "middle")) {
+                return "extern crate base; base::make!(far); pub fn own()->u32{2} fn f(){far!();}";
+            }
             return "extern crate base; extern crate middle; pub fn own()->u32{3} fn f(){base::near!(); middle::far!(); { use middle::far as again; again!(); }}";
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
@@ -512,53 +648,90 @@ test "rust.builtin a generated macro keeps the crate its author wrote through la
     var crates: [3]*const Crate = undefined;
     for (&crates, [_][]const u8{ "base", "middle", "client" }, 0..) |*slot, name, i| {
         const c = try a.create(Crate);
-        c.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(@as(u32, @intCast(i))), .name = name, .file = name, .read = fixture.read, .edition = .rust2021, .libraries = crates[0..i] });
-        for (c.faults()) |f| std.debug.print("{s}: {s} {s}\n", .{ name, @tagName(f.code), f.text });
-        try std.testing.expectEqual(0, c.faults().len);
+        c.* = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(@as(u32, @intCast(i))),
+            .name = name,
+            .file = name,
+            .read = fixture.read,
+            .edition = .rust2021,
+            .libraries = crates[0..i],
+        });
+        for (c.faults()) |f| debug.print("{s}: {s} {s}\n", .{ name, @tagName(f.code), f.text });
+        try testing.expectEqual(0, c.faults().len);
         slot.* = c;
     }
 }
 
 test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
-    const front = @import("../crate.zig");
+    const front = crate;
     const fixture = struct {
-        fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+        fn read(_: Allocator, source: []const u8) anyerror![]const u8 {
             return source;
         }
     };
-    const lib = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} #[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(cfg_select)] macro_rules! pick {()=>{}} #[rustc_builtin_macro(cfg)] macro_rules! on {()=>{}} ";
+    const lib =
+        "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} #[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(cfg_select)] macro_rules! pick {()=>{}} #[rustc_builtin_macro(cfg)] macro_rules! on {()=>{}} ";
     for ([_][2][]const u8{
         .{ "mod m{macro_rules! s{()=>{\"m\"}} fn f(){macro_rules! op{()=>{say!(join!(s!(),1))}} {op!()}}}", "m1" },
-        .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "a" },
-        .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!(); let x=1; let y={op!()};}}", "aa" },
-        .{ "macro_rules! s{()=>{\"o\"}} fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! s{()=>{\"b\"}} say!(join!(s!()));} say!(join!(s!()));}", "ab" },
-        .{ "say!(join!(s!(),x::t!())); mod x{macro_rules! t{()=>{\"t\"}} pub(crate) use t;} macro_rules! s{()=>{\"b\"}}", "say: UnresolvedEagerMacro" },
-        .{ "x::d!{{s}{t}} say!(join!(s!(),x::t!())); mod x{macro_rules! d{({$($n:ident)*}{$m:ident})=>{$crate::x::d!{$($n)*}}; ($($n:ident)*)=>{$(macro_rules! $n{()=>{\"n\"}})*}} pub(crate) use d; macro_rules! t{()=>{\"t\"}} pub(crate) use t;}", "nt" },
-        .{ "macro_rules! s{()=>{\"s\"}} say!(pick!{any()=>{1+1} all()=>{join!(s!(),on!(any()),on!(all()))}}); say!(join!(pick!{all()=>\"x\", _=>f()}, pick!{_=>{s!()}}));", "sfalsetruexs" },
+        .{
+            "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}",
+            "a",
+        },
+        .{
+            "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!(); let x=1; let y={op!()};}}",
+            "aa",
+        },
+        .{
+            "macro_rules! s{()=>{\"o\"}} fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! s{()=>{\"b\"}} say!(join!(s!()));} say!(join!(s!()));}",
+            "ab",
+        },
+        .{
+            "say!(join!(s!(),x::t!())); mod x{macro_rules! t{()=>{\"t\"}} pub(crate) use t;} macro_rules! s{()=>{\"b\"}}",
+            "say: UnresolvedEagerMacro",
+        },
+        .{
+            "x::d!{{s}{t}} say!(join!(s!(),x::t!())); mod x{macro_rules! d{({$($n:ident)*}{$m:ident})=>{$crate::x::d!{$($n)*}}; ($($n:ident)*)=>{$(macro_rules! $n{()=>{\"n\"}})*}} pub(crate) use d; macro_rules! t{()=>{\"t\"}} pub(crate) use t;}",
+            "nt",
+        },
+        .{
+            "macro_rules! s{()=>{\"s\"}} say!(pick!{any()=>{1+1} all()=>{join!(s!(),on!(any()),on!(all()))}}); say!(join!(pick!{all()=>\"x\", _=>f()}, pick!{_=>{s!()}}));",
+            "sfalsetruexs",
+        },
         .{ "say!(pick!{any()=>{\"x\"}});", "say: NoMatchingCfgArm" },
         .{ "say!(on!(all()));", "say: UnsupportedEagerMacro" },
         .{ "say!(pick!{target_thread_local=>{\"x\"} _=>{\"y\"}});", "cfg_target_thread_localy" },
-        .{ "fn f(){{macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "say: UnresolvedEagerMacro" },
+        .{
+            "fn f(){{macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}",
+            "say: UnresolvedEagerMacro",
+        },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(front.Symbols);
         try syms.init(a);
         defer syms.deinit();
-        const file = try std.mem.concat(a, u8, &.{ lib, case[0] });
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
+        const file = try mem.concat(a, u8, &.{ lib, case[0] });
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = file,
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
         var said: std.ArrayList(u8) = .empty;
         for (c.faults()) |fault| try said.appendSlice(a, fault.text);
-        try std.testing.expectEqualStrings(case[1], said.items);
+        try testing.expectEqualStrings(case[1], said.items);
     }
 }
 
 test "rust.names declarative attribute and bang arms share one macro" {
-    const front = @import("../crate.zig");
+    const front = crate;
     const fixture = struct {
-        fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
-            if (std.mem.eql(u8, file, "provider")) return
+        fn read(_: Allocator, file: []const u8) anyerror![]const u8 {
+            if (mem.eql(u8, file, "provider")) return
             \\#![no_core] #![feature(macro_attr)]
             \\#[macro_export]
             \\macro_rules! wrap {
@@ -578,17 +751,32 @@ test "rust.names declarative attribute and bang arms share one macro" {
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
     try syms.init(a);
-    const provider = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
-    try std.testing.expectEqual(0, provider.faults().len);
-    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021, .libraries = &.{&provider} });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(5, c.sources().len);
+    const provider = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "provider",
+        .file = "provider",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    try testing.expectEqual(0, provider.faults().len);
+    const c = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "sample",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .libraries = &.{&provider},
+    });
+    for (c.faults()) |f| debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try testing.expectEqual(0, c.faults().len);
+    try testing.expectEqual(5, c.sources().len);
 }
 
 pub fn requireAttribute(c: *Crate, p: Place) !void {
@@ -602,54 +790,60 @@ pub fn requireAttribute(c: *Crate, p: Place) !void {
 const wrapper = "#[macro_export] macro_rules! w { attr() ($($i:tt)*) => {$($i)*}; () => {}; }";
 const enabled = "#![feature(macro_attr)] ";
 
-fn attributeCrate(a: std.mem.Allocator, syms: *@import("../crate.zig").Symbols, edition: ids.Edition, source: []const u8, dep: ?*const Crate) !Crate {
-    return @import("../crate.zig").build(a, .{
+fn attributeCrate(
+    a: Allocator,
+    syms: *crate.Symbols,
+    edition: ids.Edition,
+    source: []const u8,
+    dep: ?*const Crate,
+) !Crate {
+    return crate.build(a, .{
         .symbols = syms,
         .id = @fromBackingInt(@as(u32, @intFromBool(dep != null))),
         .name = if (dep == null) "dep" else "caller",
         .file = source,
         .read = @import("../proc.zig").Fake.read,
         .edition = edition,
-        .deps = if (dep) |d| try a.dupe(@import("../crate.zig").Dependency, &.{.{ .name = "dep", .crate = d }}) else &.{},
+        .deps = if (dep) |d| try a.dupe(crate.Dependency, &.{.{ .name = "dep", .crate = d }}) else &.{},
     });
 }
 
 test "rust.names declarative attribute gates definitions and foreign calls independently" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const syms = try a.create(@import("../crate.zig").Symbols);
+    const syms = try a.create(crate.Symbols);
     try syms.init(a);
     const call = "#[dep::w] struct S;";
     const dep = try attributeCrate(a, syms, .rust2024, enabled ++ wrapper, null);
-    try std.testing.expectEqual(0, dep.faults().len);
+    try testing.expectEqual(0, dep.faults().len);
     for ([_]Crate{
         try attributeCrate(a, syms, .rust2024, wrapper, null),
         try attributeCrate(a, syms, .rust2024, call, &dep),
     }) |c| {
-        try std.testing.expectEqual(1, c.faults().len);
-        try std.testing.expectEqual(defs.Code.feature_gate, c.faults()[0].code);
-        try std.testing.expectEqualStrings("macro_attr", c.faults()[0].text);
+        try testing.expectEqual(1, c.faults().len);
+        try testing.expectEqual(defs.Code.feature_gate, c.faults()[0].code);
+        try testing.expectEqualStrings("macro_attr", c.faults()[0].text);
     }
     const blaze = try attributeCrate(a, syms, .blaze, wrapper, null);
-    try std.testing.expectEqual(0, blaze.faults().len);
-    try std.testing.expectEqual(0, (try attributeCrate(a, syms, .blaze, call, &blaze)).faults().len);
-    try std.testing.expectEqual(0, (try attributeCrate(a, syms, .rust2024, "dep::w!();", &dep)).faults().len);
+    try testing.expectEqual(0, blaze.faults().len);
+    try testing.expectEqual(0, (try attributeCrate(a, syms, .blaze, call, &blaze)).faults().len);
+    try testing.expectEqual(0, (try attributeCrate(a, syms, .rust2024, "dep::w!();", &dep)).faults().len);
 }
 
 test "rust.names declarative attribute safety follows the matching arm" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const syms = try a.create(@import("../crate.zig").Symbols);
+    const syms = try a.create(crate.Symbols);
     try syms.init(a);
     const dep = try attributeCrate(a, syms, .rust2024, enabled ++
         "#[macro_export] macro_rules! w { unsafe attr(a) ($i:item) => {$i}; attr() ($i:item) => {$i}; }", null);
-    try std.testing.expectEqual(0, dep.faults().len);
+    try testing.expectEqual(0, dep.faults().len);
     const c = try attributeCrate(a, syms, .rust2024, enabled ++
         "#[unsafe(dep::w)] struct A; #[dep::w(a)] struct B; #[dep::w] struct C; #[unsafe(dep::w(a))] struct D;", &dep);
-    try std.testing.expectEqual(2, c.faults().len);
-    for (c.faults()) |f| try std.testing.expectEqual(defs.Code.invalid_attribute, f.code);
-    try std.testing.expectEqualStrings("unnecessary `unsafe` on safe attribute invocation", c.faults()[0].text);
-    try std.testing.expectEqualStrings("unsafe attribute invocation requires `unsafe`", c.faults()[1].text);
+    try testing.expectEqual(2, c.faults().len);
+    for (c.faults()) |f| try testing.expectEqual(defs.Code.invalid_attribute, f.code);
+    try testing.expectEqualStrings("unnecessary `unsafe` on safe attribute invocation", c.faults()[0].text);
+    try testing.expectEqualStrings("unsafe attribute invocation requires `unsafe`", c.faults()[1].text);
 }

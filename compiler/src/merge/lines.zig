@@ -2,6 +2,8 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Text = []const u8;
+const heap = std.heap;
+const mem = std.mem;
 
 pub const Spans = struct {
     text: Text,
@@ -70,7 +72,7 @@ const Step = struct {
             while (step.run == 0 and step.prev != null) step = step.prev.?;
             try result.append(a, .{ .start = step.x, .end = end, .after = after });
         }
-        std.mem.reverse(Edit, result.items);
+        mem.reverse(Edit, result.items);
         return result.items;
     }
 };
@@ -80,7 +82,7 @@ const Step = struct {
 fn diff(a: A, base: Spans, side: Spans, limit: usize) ![]const Edit {
     var x = base.len();
     var y = side.len();
-    while (x > 0 and y > 0 and std.mem.eql(u8, base.part(x - 1, x), side.part(y - 1, y))) {
+    while (x > 0 and y > 0 and mem.eql(u8, base.part(x - 1, x), side.part(y - 1, y))) {
         x -= 1;
         y -= 1;
     }
@@ -103,7 +105,7 @@ fn diff(a: A, base: Spans, side: Spans, limit: usize) ![]const Edit {
                 const line = base.part(step.x, step.x + 1);
                 if (line.len > budget) break :search;
                 budget -= line.len;
-                if (!std.mem.eql(u8, line, side.part(step.y, step.y + 1))) break;
+                if (!mem.eql(u8, line, side.part(step.y, step.y + 1))) break;
                 step.run += 1;
                 step.x += 1;
                 step.y += 1;
@@ -150,8 +152,8 @@ const Cursor = struct {
 };
 
 pub fn merge(ctx: anytype, item: Text, base: Text, ours: Text, theirs: Text) A.Error!void {
-    if (std.mem.eql(u8, ours, theirs) or std.mem.eql(u8, base, theirs)) return ctx.write(ours);
-    if (std.mem.eql(u8, base, ours)) return ctx.write(theirs);
+    if (mem.eql(u8, ours, theirs) or mem.eql(u8, base, theirs)) return ctx.write(ours);
+    if (mem.eql(u8, base, ours)) return ctx.write(theirs);
     const b = try Spans.init(ctx.a, base);
     const o = try Spans.init(ctx.a, ours);
     const t = try Spans.init(ctx.a, theirs);
@@ -177,9 +179,9 @@ pub fn mergeSpans(ctx: anytype, item: Text, b: Spans, o: Spans, t: Spans) A.Erro
         const old = b.part(start, end);
         const x = left.take(l, start, end);
         const y = right.take(r, start, end);
-        if (std.mem.eql(u8, x, y) or std.mem.eql(u8, old, y)) {
+        if (mem.eql(u8, x, y) or mem.eql(u8, old, y)) {
             try ctx.write(x);
-        } else if (std.mem.eql(u8, old, x)) {
+        } else if (mem.eql(u8, old, x)) {
             try ctx.write(y);
         } else {
             try ctx.conflict(item, old, x, y, "overlapping lines");
@@ -193,7 +195,7 @@ const testing = std.testing;
 const mergeLines = @import("mod.zig").mergeLines;
 
 test "line merge preserves bytes for equal and one-sided changes" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const old = "a\nb\n";
@@ -206,15 +208,20 @@ test "line merge preserves bytes for equal and one-sided changes" {
 }
 
 test "line merge tracks insertions and deletions before independent changes" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const result = try mergeLines(arena.allocator(), "a\nb\nc\nd\ne\nf\ng", "a\nc\nd\ne\nF\ng", "a\nb\nc\nD\nmore\ne\nf\ng");
+    const result = try mergeLines(
+        arena.allocator(),
+        "a\nb\nc\nd\ne\nf\ng",
+        "a\nc\nd\ne\nF\ng",
+        "a\nb\nc\nD\nmore\ne\nf\ng",
+    );
     try testing.expectEqualStrings("a\nc\nD\nmore\ne\nF\ng", result.text);
     try testing.expect(result.conflicts.len == 0);
 }
 
 test "line merge emits a shared insertion once between independent edits" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const result = try mergeLines(arena.allocator(), "a\nb\nc\nd", "A\nb\nx\nc\nd", "a\nb\nx\nc\nD");
     try testing.expectEqualStrings("A\nb\nx\nc\nD", result.text);
@@ -222,7 +229,7 @@ test "line merge emits a shared insertion once between independent edits" {
 }
 
 test "line merge keeps separate conflicts for concurrent inserts and delete versus edit" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const result = try mergeLines(arena.allocator(), "a\nb\nc\nd\n", "x\na\nc\nD\n", "y\na\nB\nc\nd\n");
     try testing.expect(result.conflicts.len == 2);
@@ -232,7 +239,7 @@ test "line merge keeps separate conflicts for concurrent inserts and delete vers
 }
 
 test "line merge coalesces overlapping spans from both sides" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const result = try mergeLines(arena.allocator(), "a\nb\nc\nd\ne\n", "A\nb\nC\nd\nE\n", "all\n");
     try testing.expect(result.conflicts.len == 1);
@@ -240,7 +247,7 @@ test "line merge coalesces overlapping spans from both sides" {
 }
 
 test "line diff keeps the unmatched span on exhaustion" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const edits = try diff(a, try Spans.init(a, "a\nb\nc\nd\n"), try Spans.init(a, "a\nB\nextra\nc\nd\n"), 1);

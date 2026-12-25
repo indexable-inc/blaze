@@ -5,6 +5,7 @@ const rustc = @import("rustc.zig");
 const elf = @import("elf.zig");
 const Dev = r.Dev;
 const S = []const u8;
+const mem = std.mem;
 
 pub const usage =
     \\dev asm-cases                 writes the bytes of each text in the asm_cases.txt and att_cases.txt of codegen
@@ -13,8 +14,10 @@ pub const usage =
     \\
 ;
 
-const x86 = "+avx512f,+avx512cd,+avx512vl,+avx512dq,+avx512bw,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512ifma,+avx512bitalg,+avx512bf16,+avx512fp16,+avx512vpopcntdq,+avx512vp2intersect,+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnni,+avxifma,+avxneconvert,+avxvnniint8,+avxvnniint16,+xsaves,+crc32";
-const arm = "+v9a,+rcpc3,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve";
+const x86 =
+    "+avx512f,+avx512cd,+avx512vl,+avx512dq,+avx512bw,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512ifma,+avx512bitalg,+avx512bf16,+avx512fp16,+avx512vpopcntdq,+avx512vp2intersect,+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnni,+avxifma,+avxneconvert,+avxvnniint8,+avxvnniint16,+xsaves,+crc32";
+const arm =
+    "+v9a,+rcpc3,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve";
 
 const List = struct { file: S, target: S, features: S, options: S = "raw" };
 const lists = [_]List{
@@ -31,13 +34,13 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         var texts: std.array_hash_map.String(void) = .empty;
         var it = r.lines(try d.read(path));
         while (it.next()) |line| {
-            _, const text = std.mem.cutScalar(u8, line, ' ') orelse {
+            _, const text = mem.cutScalar(u8, line, ' ') orelse {
                 try d.note("asm-cases: {s}: not `BYTES TEXT`: {s}\n", .{ path, line });
                 return error.Refused;
             };
             try texts.put(d.a, text, {});
         }
-        if (std.mem.eql(u8, list.file, "x86_64/asm_cases.txt")) {
+        if (mem.eql(u8, list.file, "x86_64/asm_cases.txt")) {
             try vendor(d, &texts);
             if (!try covered(d, texts.keys())) result = .fail;
         }
@@ -53,16 +56,16 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 fn vendor(d: *Dev, texts: *std.array_hash_map.String(void)) !void {
     var it = r.lines(try d.read(try d.path(&.{ d.compiler, "src", "codegen", "x86_64", "vendor_texts.txt" })));
     while (it.next()) |line| {
-        _, var form = std.mem.cutScalar(u8, line, '|') orelse return error.NoText;
+        _, var form = mem.cutScalar(u8, line, '|') orelse return error.NoText;
         // `{feature}` before a text says when it has a form with VEX.
-        if (form[0] == '{') _, form = std.mem.cutScalar(u8, form, '}') orelse return error.NoText;
+        if (form[0] == '{') _, form = mem.cutScalar(u8, form, '}') orelse return error.NoText;
         var text: std.ArrayList(u8) = .empty;
         for (form) |c| switch (c) {
             '#' => try text.append(d.a, '4'),
             '@', '$' => {},
             else => try text.append(d.a, c),
         };
-        var each = std.mem.splitScalar(u8, text.items, ';');
+        var each = mem.splitScalar(u8, text.items, ';');
         while (each.next()) |one| try texts.put(d.a, one, {});
     }
 }
@@ -70,17 +73,19 @@ fn vendor(d: *Dev, texts: *std.array_hash_map.String(void)) !void {
 fn covered(d: *Dev, texts: []const S) !bool {
     var have: std.array_hash_map.String(void) = .empty;
     for (texts) |text| {
-        var words = std.mem.tokenizeScalar(u8, text, ' ');
-        while (words.next()) |word| if (word[0] != '{') {
-            try have.put(d.a, word, {});
-            break;
-        };
+        var words = mem.tokenizeScalar(u8, text, ' ');
+        while (words.next()) |word| {
+            if (word[0] != '{') {
+                try have.put(d.a, word, {});
+                break;
+            }
+        }
     }
     var all = true;
     var last: S = "";
     var it = r.lines(try d.read(try d.path(&.{ d.compiler, "src", "codegen", "x86_64", "evex_rows.txt" })));
     while (it.next()) |line| {
-        const name, _ = std.mem.cutScalar(u8, line, ' ') orelse return error.BadRow;
+        const name, _ = mem.cutScalar(u8, line, ' ') orelse return error.BadRow;
         if (have.contains(name) or r.eql(name, last)) continue;
         last = name;
         all = false;
@@ -109,6 +114,16 @@ fn assembled(d: *Dev, list: List, texts: []const S) ![]const S {
     const from = try d.path(&.{ dir, "a.rs" });
     const to = try d.path(&.{ dir, "a.o" });
     try d.write(from, source.written());
-    try d.run(.{ .argv = &.{ try rustc.program(d), from, "-Awarnings", "--target", list.target, "--emit=obj", "-o", to, try d.fmt("-Ctarget-feature={s}", .{list.features}) } });
+    try d.run(.{ .argv = &.{
+        try rustc.program(d),
+        from,
+        "-Awarnings",
+        "--target",
+        list.target,
+        "--emit=obj",
+        "-o",
+        to,
+        try d.fmt("-Ctarget-feature={s}", .{list.features}),
+    } });
     return elf.marked(d.a, try d.read(to), texts.len);
 }

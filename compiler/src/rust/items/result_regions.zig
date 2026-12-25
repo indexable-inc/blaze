@@ -8,7 +8,18 @@ const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Said = @import("context.zig").Said;
 
-pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, from: tree.List, first: u32, count: *u32, receiver: ?ty.Region, said: Said, carried: ?[]const ?ty.Region) Error!?ty.Region {
+pub fn select(
+    q: anytype,
+    d: Def,
+    params: []const tree.Index,
+    args: []ty.Arg,
+    from: tree.List,
+    first: u32,
+    count: *u32,
+    receiver: ?ty.Region,
+    said: Said,
+    carried: ?[]const ?ty.Region,
+) Error!?ty.Region {
     if (from.len == 0 and receiver != null) return receiver;
     var buf: [16]bool = undefined;
     const selected = if (count.* <= buf.len) buf[0..count.*] else try q.a.alloc(bool, count.*);
@@ -24,7 +35,9 @@ pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, fr
             if (fresh(q.types, first, k.ref.region)) |i| selected[i] = true;
         }
         if (outer.only == null) @memset(selected[first..], true);
-        if (std.mem.findScalar(bool, selected, true) == null) return if (outer.only != null) outer.output() else said.output();
+        if (std.mem.findScalar(bool, selected, true) == null) {
+            return if (outer.only != null) outer.output() else said.output();
+        }
     } else {
         const src = q.source(d);
         for (src.tree.list(from)) |n| {
@@ -36,7 +49,13 @@ pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, fr
             const input = args[i].term();
             const self = src.tree.tag(params[i]) == .param_self;
             const region = if (source.field.unwrap()) |token|
-                try held(q, d, if (self) try @import("lower.zig").selfType(q, d) else input, name, src.tokens.text.at(@backingInt(token)))
+                try held(
+                    q,
+                    d,
+                    if (self) try @import("lower.zig").selfType(q, d) else input,
+                    name,
+                    src.tokens.text.at(@backingInt(token)),
+                )
             else if (self and receiver != null)
                 receiver.?
             else if (q.types.tag(input) == .ref)
@@ -72,7 +91,10 @@ fn fresh(ts: ty.Types, first: u32, region: ty.Region) ?u32 {
 }
 
 fn refuse(q: anytype, d: Def, name: ids.Symbol, field: ?ids.Symbol, advice: []const u8) Error {
-    const message = try std.fmt.allocPrint(q.a, "invalid `from {s}{s}{s}`. {s}", .{ q.text(name), if (field != null) "." else "", if (field) |f| q.text(f) else "", advice });
+    const message = try std.fmt.allocPrint(q.a, "invalid `from {s}{s}{s}`. {s}", .{
+        q.text(name), if (field != null) "." else "", if (field) |f| q.text(f) else "",
+        advice,
+    });
     defer q.a.free(message);
     return q.fail(d, message);
 }
@@ -96,7 +118,8 @@ fn held(q: anytype, d: Def, input: ty.Ty, param: ids.Symbol, field: ?ids.Symbol)
         // Test the declaration before substitution can make two arguments identical.
         const formal = ts.items(try q.identity(adt.def))[0].term();
         const original = try q.typeOf(m);
-        const erased = fold.replaceFree(ts, original, formal, .of(.region, .re_erased)) catch |err| return q.failed(d, err);
+        const erased = fold.replaceFree(ts, original, formal, .of(.region, .re_erased)) catch |err|
+            return q.failed(d, err);
         if (original == erased) return refuse(q, d, param, field, absent);
     }
     return args[0].term();

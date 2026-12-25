@@ -14,6 +14,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const runs = @import("lex_runs.zig");
 const rules = @import("lex_scan.zig");
+const fmt = std.fmt;
+const mem = std.mem;
+const testing = std.testing;
+const unicode = std.unicode;
 const ParserScanner = rules.Scanner(.parser);
 
 pub const TokenTag = enum(u8) {
@@ -144,7 +148,8 @@ pub const TokenTag = enum(u8) {
     caret_eq, // ^=
 
     pub fn isWeakKeyword(self: TokenTag) bool {
-        return self == .kw_macro_rules or (@backingInt(self) >= @backingInt(TokenTag.kw_union) and @backingInt(self) <= @backingInt(TokenTag.kw_gen));
+        return self == .kw_macro_rules or
+            (@backingInt(self) >= @backingInt(TokenTag.kw_union) and @backingInt(self) <= @backingInt(TokenTag.kw_gen));
     }
 
     pub fn isIdentLike(self: TokenTag) bool {
@@ -310,7 +315,7 @@ test "SIMD runs stop at the same byte as scalar scanning in every lane" {
             for (0..256) |byte| {
                 src[lane] = @intCast(byte);
                 const expected: usize = if (runs.scan(false, run, src[lane .. lane + 1], 0) == 1) 16 else lane;
-                try std.testing.expectEqual(expected, runs.prefixLength(run, src));
+                try testing.expectEqual(expected, runs.prefixLength(run, src));
             }
             src[lane] = fill;
         }
@@ -319,13 +324,13 @@ test "SIMD runs stop at the same byte as scalar scanning in every lane" {
 
 test "lexer preserves counts and spans across vector boundaries" {
     const src = "///0123456789abcdef\n" ++ "                " ++ "abc_0123456789abcdefπ\u{a0}1234567890_1234567;\x01";
-    var result = try lex(std.testing.allocator, src);
-    defer result.deinit(std.testing.allocator);
-    try std.testing.expectEqual(1, result.doc_comment_count);
-    try std.testing.expectEqual(1, result.invalid_count);
-    try std.testing.expectEqualStrings("abc_0123456789abcdefπ", result.slice(src, 0));
-    try std.testing.expectEqualStrings("1234567890_1234567", result.slice(src, 1));
-    try std.testing.expectEqualSlices(TokenTag, &.{ .ident, .int_lit, .semi, .invalid, .eof }, result.tokens.items(.tag));
+    var result = try lex(testing.allocator, src);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(1, result.doc_comment_count);
+    try testing.expectEqual(1, result.invalid_count);
+    try testing.expectEqualStrings("abc_0123456789abcdefπ", result.slice(src, 0));
+    try testing.expectEqualStrings("1234567890_1234567", result.slice(src, 1));
+    try testing.expectEqualSlices(TokenTag, &.{ .ident, .int_lit, .semi, .invalid, .eof }, result.tokens.items(.tag));
 }
 
 test "string blocks preserve escape parity across boundaries and short tails" {
@@ -341,32 +346,39 @@ test "string blocks preserve escape parity across boundaries and short tails" {
             src[end + 64] = '"';
             for ([_]usize{ end, end + 1, end + 65 }) |len| {
                 const s = src[0..len];
-                try std.testing.expectEqual(scanner.nextToken(false, s), scanner.nextToken(true, s));
+                try testing.expectEqual(scanner.nextToken(false, s), scanner.nextToken(true, s));
             }
         }
     }
 }
 
 test "all token columns and counts match scalar scans through four vectors" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     const spaces = @as([64]u8, @splat(' '));
     const digits = @as([64]u8, @splat('9'));
     const hex = @as([64]u8, @splat('F'));
     for (0..65) |n| {
         var buf: [2048]u8 = undefined;
-        const src = try std.fmt.bufPrint(&buf, "\xef\xbb\xbf#!{0s}\n#![attr]\n///{0s}\n//! doc\n/**{0s}/*nested*/ */ /*!doc*/" ++
-            " {1s}abc{0s}π\u{a0}0x{2s}_1u32 0o75 0b11 0x0b, 0xff,  0x20, 0x10u8, 1{0s}.5e-2f32 4f64 " ++
-            "\"{0s}\\\"\" r##\"{0s}\"#\"## b\"a\" c\"a\" br#\"b\"# cr#\"c\"# " ++
-            "r#type 'x' 'static b'x' \x01" ++ "{3s}", .{ digits[0..n], spaces[0..n], hex[0..n], &@as([512]u8, @splat(';')) });
+        const src = try fmt.bufPrint(
+            &buf,
+            "\xef\xbb\xbf#!{0s}\n#![attr]\n///{0s}\n//! doc\n/**{0s}/*nested*/ */ /*!doc*/" ++
+                " {1s}abc{0s}π\u{a0}0x{2s}_1u32 0o75 0b11 0x0b, 0xff,  0x20, 0x10u8, 1{0s}.5e-2f32 4f64 " ++
+                "\"{0s}\\\"\" r##\"{0s}\"#\"## b\"a\" c\"a\" br#\"b\"# cr#\"c\"# " ++
+                "r#type 'x' 'static b'x' \x01" ++ "{3s}",
+            .{
+                digits[0..n],               spaces[0..n], hex[0..n],
+                &@as([512]u8, @splat(';')),
+            },
+        );
         var expected = try lexImpl(false, gpa, src);
         defer expected.deinit(gpa);
         var actual = try lex(gpa, src);
         defer actual.deinit(gpa);
-        try std.testing.expectEqual(expected.invalid_count, actual.invalid_count);
-        try std.testing.expectEqual(expected.doc_comment_count, actual.doc_comment_count);
+        try testing.expectEqual(expected.invalid_count, actual.invalid_count);
+        try testing.expectEqual(expected.doc_comment_count, actual.doc_comment_count);
         inline for (.{ .tag, .start, .len }) |field| {
             const column = expected.tokens.items(field);
-            try std.testing.expectEqualSlices(@TypeOf(column[0]), column, actual.tokens.items(field));
+            try testing.expectEqualSlices(@TypeOf(column[0]), column, actual.tokens.items(field));
         }
     }
 }
@@ -376,7 +388,13 @@ pub fn charValue(raw: []const u8) ?u32 {
     const s = if (raw.len != 0 and raw[0] == 'b') raw[1..] else raw;
     if (s.len < 3 or s[0] != '\'' or s[s.len - 1] != '\'') return null;
     const body = s[1 .. s.len - 1];
-    if (body[0] != '\\') return if (std.unicode.utf8ValidateSlice(body) and (std.unicode.utf8ByteSequenceLength(body[0]) catch return null) == body.len) std.unicode.utf8Decode(body) catch null else null;
+    if (body[0] != '\\') {
+        return if (unicode.utf8ValidateSlice(body) and
+            (unicode.utf8ByteSequenceLength(body[0]) catch return null) == body.len)
+            unicode.utf8Decode(body) catch null
+        else
+            null;
+    }
     if (body.len == 2) return switch (body[1]) {
         'n' => '\n',
         'r' => '\r',
@@ -385,10 +403,10 @@ pub fn charValue(raw: []const u8) ?u32 {
         '\\', '\'', '"' => |c| c,
         else => null,
     };
-    if (body.len == 4 and body[1] == 'x') return std.fmt.parseInt(u8, body[2..], 16) catch null;
-    if (body.len < 5 or !std.mem.startsWith(u8, body, "\\u{") or body[body.len - 1] != '}') return null;
-    const cp = std.fmt.parseInt(u21, body[3 .. body.len - 1], 16) catch return null;
-    return if (std.unicode.utf8ValidCodepoint(cp)) cp else null;
+    if (body.len == 4 and body[1] == 'x') return fmt.parseInt(u8, body[2..], 16) catch null;
+    if (body.len < 5 or !mem.startsWith(u8, body, "\\u{") or body[body.len - 1] != '}') return null;
+    const cp = fmt.parseInt(u21, body[3 .. body.len - 1], 16) catch return null;
+    return if (unicode.utf8ValidCodepoint(cp)) cp else null;
 }
 
 test "charValue decodes every escape and refuses malformed literals" {
@@ -399,16 +417,16 @@ test "charValue decodes every escape and refuses malformed literals" {
         .{ "'\\0'", 0 },       .{ "'\\u{D800}'", null },     .{ "'ab'", null },  .{ "'\\q'", null },
         .{ "''", null },
     };
-    for (cases) |c| try std.testing.expectEqual(c[1], charValue(c[0]));
+    for (cases) |c| try testing.expectEqual(c[1], charValue(c[0]));
 }
 
 pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 {
     const c_string = ttag == .c_str_lit or ttag == .raw_c_str_lit;
-    const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
-    const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
+    const first_q = mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
+    const last_q = mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
     if (last_q <= first_q) return error.InvalidLiteral;
     // Only the hashes of a raw literal can follow. A suffix is for macros, and no literal with one has a value.
-    if (raw.len - last_q - 1 != std.mem.countScalar(u8, raw[0..first_q], '#')) return error.InvalidLiteral;
+    if (raw.len - last_q - 1 != mem.countScalar(u8, raw[0..first_q], '#')) return error.InvalidLiteral;
     const inner = raw[first_q + 1 .. last_q];
     if (ttag == .raw_str_lit or ttag == .raw_byte_str_lit) return gpa.dupe(u8, inner);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -427,7 +445,7 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
                         if (i + 1 >= inner.len or inner[i + 1] != '\n') return error.InvalidLiteral;
                         i += 1;
                     }
-                    while (i + 1 < inner.len and std.mem.findScalar(u8, " \t\r\n", inner[i + 1]) != null) i += 1;
+                    while (i + 1 < inner.len and mem.findScalar(u8, " \t\r\n", inner[i + 1]) != null) i += 1;
                 },
                 'n' => try buf.append(gpa, '\n'),
                 'r' => try buf.append(gpa, '\r'),
@@ -438,16 +456,16 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
                 '\'' => try buf.append(gpa, '\''),
                 'u' => {
                     if (i + 1 >= inner.len or inner[i + 1] != '{') return error.InvalidLiteral;
-                    const end = std.mem.indexOfScalarPos(u8, inner, i + 2, '}') orelse return error.InvalidLiteral;
-                    const cp = std.fmt.parseInt(u21, inner[i + 2 .. end], 16) catch return error.InvalidLiteral;
+                    const end = mem.indexOfScalarPos(u8, inner, i + 2, '}') orelse return error.InvalidLiteral;
+                    const cp = fmt.parseInt(u21, inner[i + 2 .. end], 16) catch return error.InvalidLiteral;
                     var bytes: [4]u8 = undefined;
-                    const len = std.unicode.utf8Encode(cp, &bytes) catch return error.InvalidLiteral;
+                    const len = unicode.utf8Encode(cp, &bytes) catch return error.InvalidLiteral;
                     try buf.appendSlice(gpa, bytes[0..len]);
                     i = end;
                 },
                 'x' => {
                     if (i + 2 >= inner.len) return error.InvalidLiteral;
-                    const byte = std.fmt.parseInt(u8, inner[i + 1 .. i + 3], 16) catch return error.InvalidLiteral;
+                    const byte = fmt.parseInt(u8, inner[i + 1 .. i + 3], 16) catch return error.InvalidLiteral;
                     try buf.append(gpa, byte);
                     i += 2;
                 },
@@ -458,38 +476,54 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
         }
     }
     if (c_string) {
-        if (std.mem.indexOfScalar(u8, buf.items, 0) != null) return error.InvalidLiteral;
+        if (mem.indexOfScalar(u8, buf.items, 0) != null) return error.InvalidLiteral;
         try buf.append(gpa, 0);
     }
     return buf.toOwnedSlice(gpa);
 }
 
 test "a suffix belongs to its literal, and no literal with one has a value" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     const src =
         \\"a"i b"a"i r#"a"#i br"a"i c"a"i 'a'i b'a'i '\n'i "a" 'a
     ;
     var result = try lex(gpa, src);
     defer result.deinit(gpa);
     const tags = result.tokens.items(.tag);
-    try std.testing.expectEqualSlices(TokenTag, &.{ .str_lit, .byte_str_lit, .raw_str_lit, .raw_byte_str_lit, .c_str_lit, .char_lit, .byte_lit, .char_lit, .str_lit, .lifetime, .eof }, tags);
-    for (0..5) |i| try std.testing.expectError(error.InvalidLiteral, unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]));
-    for (5..8) |i| try std.testing.expectEqual(null, charValue(result.slice(src, @intCast(i))));
+    try testing.expectEqualSlices(
+        TokenTag,
+        &.{
+            .str_lit,  .byte_str_lit, .raw_str_lit, .raw_byte_str_lit, .c_str_lit,
+            .char_lit, .byte_lit,     .char_lit,    .str_lit,          .lifetime,
+            .eof,
+        },
+        tags,
+    );
+    for (0..5) |i| {
+        try testing.expectError(error.InvalidLiteral, unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]));
+    }
+    for (5..8) |i| try testing.expectEqual(null, charValue(result.slice(src, @intCast(i))));
 }
 
 test "C strings preserve raw bytes, decode escapes and forbid embedded NUL" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     const src =
         \\c"a\xFF" cr"\0" cr#"a"b"# c"\0" c"\x00" c"\u{0}"
     ;
     var result = try lex(gpa, src);
     defer result.deinit(gpa);
     const tags = result.tokens.items(.tag);
-    try std.testing.expectEqualSlices(TokenTag, &.{ .c_str_lit, .raw_c_str_lit, .raw_c_str_lit, .c_str_lit, .c_str_lit, .c_str_lit, .eof }, tags);
+    try testing.expectEqualSlices(
+        TokenTag,
+        &.{ .c_str_lit, .raw_c_str_lit, .raw_c_str_lit, .c_str_lit, .c_str_lit, .c_str_lit, .eof },
+        tags,
+    );
     for ([_][]const u8{ "a\xff\x00", "\\0\x00", "a\"b\x00" }, 0..) |expected, i| {
         const bytes = try unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]);
         defer gpa.free(bytes);
-        try std.testing.expectEqualStrings(expected, bytes);
+        try testing.expectEqualStrings(expected, bytes);
     }
-    for (3..6) |i| try std.testing.expectError(error.InvalidLiteral, unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]));
+    for (3..6) |i| {
+        try testing.expectError(error.InvalidLiteral, unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]));
+    }
 }

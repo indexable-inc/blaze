@@ -28,6 +28,10 @@ pub const ValidateError = validate.ValidateError;
 pub const validateFunc = validate.validateFunc;
 pub const validateFuncWithScratch = validate.validateFuncWithScratch;
 pub const validateModule = validate.validateModule;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const assert = std.debug.assert;
+const mem = std.mem;
+const sort = std.sort;
 
 /// Random programs, for tests of what changes or runs them.
 pub const testing = if (@import("builtin").is_test) struct {
@@ -62,9 +66,9 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
 /// - `extern_addr`: `lhs` = symbol index, `rhs` = SystemHeap origin or NONE
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
-/// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there, never
-///   one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address and
-///   cannot tell which of the two it means leaves it as it is.
+/// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there,
+///   never one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address
+///   and cannot tell which of the two it means leaves it as it is.
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
 /// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area, rhs `convention.Choice` of an outgoing one.
@@ -81,7 +85,8 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
 /// - `call`: `lhs` = start in `call_args`, `rhs` = arg count (`0..MAX_PARAMS`), `aux` = callee FnId
 /// - `ret`: `lhs` = return ValueId (or `NONE` for void), `rhs` = `TAIL` right after the call that it returns
-/// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number or reserved SMULH / VectorOp code
+/// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number or reserved
+///   SMULH / VectorOp code
 /// - Pointer atomics use lhs for the address, rhs for the input (CAS expected),
 ///   aux for CAS desired and ty for the access width. RMW and CAS return the old value.
 /// - `memchr`: `lhs` = ptr ValueId, `rhs` = needle byte ValueId, `aux` = length ValueId
@@ -235,9 +240,15 @@ pub const Attributes = packed struct(u64) {
     unwritten: u16 = 0,
 
     /// Whether argument `k` of call `i` goes to one of the parameters in a field.
-    pub fn takes(facts: []const Attributes, comptime field: enum { lent, unwritten }, f: *const Function, i: usize, k: usize) bool {
+    pub fn takes(
+        facts: []const Attributes,
+        comptime field: enum { lent, unwritten },
+        f: *const Function,
+        i: usize,
+        k: usize,
+    ) bool {
         const x = f.insts.get(i);
-        std.debug.assert(x.op == .call);
+        assert(x.op == .call);
         // The first operand of a call with two results is where they go.
         const pair = x.ty.isPair();
         if (pair and k == 0) return field == .lent;
@@ -260,7 +271,7 @@ pub const Attributes = packed struct(u64) {
     /// A dominating equal call proves return for this input only. Moving
     /// before a guard or dropping the first call requires totality.
     pub fn callOrder(facts: []const Attributes, f: *const Function, i: usize) CallOrder {
-        std.debug.assert(f.insts.items(.op)[i] == .call);
+        assert(f.insts.items(.op)[i] == .call);
         const target = f.insts.items(.aux)[i];
         if (target >= facts.len or f.insts.items(.ty)[i].isPair() or f.unwinds(i)) return .barrier;
         const proof = facts[target];
@@ -331,21 +342,27 @@ pub const Known = packed struct(u32) {
     }
 };
 
-/// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass that
-/// moves one to where its branch is not yet taken must take that away first, and is left with the word.
-/// It speaks of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
+/// What a copy says holds from where it stands: `if (p != 0) use(know(p))` says nothing of `p` before the test. A pass
+/// that moves one to where its branch is not yet taken must take that away first, and is left with the word. It speaks
+/// of every bit, so a pass that gives it another input needs the same word and not only the bits that are read.
 pub fn unsay(f: *Function, id: ValueId) void {
     if (f.insts.items(.op)[id] == .copy) f.insts.items(.rhs)[id] = NONE;
 }
 
-/// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says what a
-/// word is holds there too, and is no instruction. One that names a borrow does not: two of one scope are apart in one
-/// activation, and the copy at the end of a loop belongs to the next, though it stands behind the stores of this one.
+/// Whether a copied block may hold a second one of `inst`, where control gets to one or the other. A copy that says
+/// what a word is holds there too, and is no instruction. One that names a borrow does not: two of one scope are apart
+/// in one activation, and the copy at the end of a loop belongs to the next, though it stands behind the stores of this
+/// one.
 pub fn repeats(inst: Inst) bool {
     return inst.op == .phi or inst.op == .const_u64 or (inst.op == .copy and Borrow.decode(inst) == null);
 }
 
-pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
+pub const Signature = struct {
+    params: []const IrType,
+    result: IrType,
+    variadic: bool = false,
+    convention: convention.Choice = .system,
+};
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
 /// Code that already is machine code of the host, such as inline assembly with its register moves. It keeps the
@@ -396,6 +413,7 @@ pub const Machine = struct {
             tls_index,
         };
         pub const Kind = enum { pointer, unsigned32, signed32, pc32, pc64, rva, section, secrel, tpoff32, tpoff64 };
+
         pub fn width(f: Field) u32 {
             return switch (f.kind) {
                 .pointer, .pc64, .tpoff64 => 8,
@@ -445,11 +463,17 @@ pub const Function = struct {
 
     /// Whether `v` is a stack object that holds a result of type `ty`.
     pub fn pairSlot(self: *const Function, v: ValueId, ty: IrType) bool {
-        return v < self.insts.len and self.insts.items(.op)[v] == .stack_alloc and self.insts.items(.lhs)[v] >= ty.byteWidth();
+        return v < self.insts.len and
+            self.insts.items(.op)[v] == .stack_alloc and
+            self.insts.items(.lhs)[v] >= ty.byteWidth();
     }
 
     pub fn signature(self: *const Function) Signature {
-        return .{ .params = self.param_types[0..self.param_count], .result = self.ret_type, .convention = self.convention };
+        return .{
+            .params = self.param_types[0..self.param_count],
+            .result = self.ret_type,
+            .convention = self.convention,
+        };
     }
 
     /// The convention of call `i`. Only an indirect call can name one that is not the system's.
@@ -486,7 +510,7 @@ pub const Function = struct {
 
     /// Whole-body rebuilds with the same ABI must transfer every input.
     pub fn inheritInputs(self: *Function, source: *const Function) void {
-        std.debug.assert(self.param_count == source.param_count);
+        assert(self.param_count == source.param_count);
         self.param_noalias_mask = source.param_noalias_mask;
         var words: [MAX_PARAMS]u32 = @splat(NONE);
         for (source.insts.items(.op), source.insts.items(.aux), source.insts.items(.rhs)) |op, index, rhs| {
@@ -513,10 +537,10 @@ pub const Function = struct {
     convention: convention.Choice = .system,
 
     insts: std.MultiArrayList(Inst) = .{},
-    blocks: std.ArrayListUnmanaged(BlockInfo) = .empty,
-    block_preds: std.ArrayListUnmanaged(BlockId) = .empty,
-    phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty,
-    call_args: std.ArrayListUnmanaged(ValueId) = .empty,
+    blocks: ArrayListUnmanaged(BlockInfo) = .empty,
+    block_preds: ArrayListUnmanaged(BlockId) = .empty,
+    phi_incomings: ArrayListUnmanaged(PhiIncoming) = .empty,
+    call_args: ArrayListUnmanaged(ValueId) = .empty,
 
     /// Keep all metadata while rebuilding the owned instruction columns.
     pub fn emptyBody(self: *const Function) Function {
@@ -563,6 +587,13 @@ pub const Function = struct {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
     }
 
+    /// The value itself, behind any copies of it. What a copy says about it is lost.
+    pub fn original(self: *const Function, value: ValueId) ValueId {
+        var v = value;
+        while (self.insts.items(.op)[v] == .copy) v = self.insts.items(.lhs)[v];
+        return v;
+    }
+
     /// Whether call `i` is a tail call: the `ret` right after it is marked and returns what it gives.
     pub fn tailCall(self: *const Function, i: usize) bool {
         if (i + 1 >= self.insts.len) return false;
@@ -579,8 +610,8 @@ pub const Function = struct {
         return at;
     }
 
-    /// Where a slot for the whole function goes: behind the parameters. A variable that is read before it has a value is
-    /// a constant in front of them.
+    /// Where a slot for the whole function goes: behind the parameters. A variable that is read before it has a value
+    /// is a constant in front of them.
     pub fn top(self: *const Function) ValueId {
         const ops = self.insts.items(.op);
         var at = self.bodyOf(0);
@@ -662,7 +693,7 @@ pub const Import = struct {
     pub const host_path = "/@host";
 
     pub fn fromHost(i: Import) bool {
-        return std.mem.eql(u8, i.library orelse return false, host_path);
+        return mem.eql(u8, i.library orelse return false, host_path);
     }
 
     library: ?[]const u8 = null,
@@ -670,10 +701,10 @@ pub const Import = struct {
     weak: bool = false,
 
     pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
-        const text = std.mem.cutSuffix(u8, symbol, "?") orelse symbol;
-        if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
+        const text = mem.cutSuffix(u8, symbol, "?") orelse symbol;
+        if (text.len == 0 or mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
         const weak = text.len != symbol.len;
-        const at = std.mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
+        const at = mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
         if (at + 1 == text.len) return error.InvalidSymbol;
         return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
@@ -682,7 +713,12 @@ pub const Import = struct {
     pub fn found(i: Import) bool {
         const path = i.library orelse return true;
         // Windows looks for a file by its name alone.
-        if (std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv")) return true;
+        if (mem.findScalar(u8, path, '/') != null or
+            std.ascii.endsWithIgnoreCase(path, ".dll") or
+            std.ascii.endsWithIgnoreCase(path, ".drv"))
+        {
+            return true;
+        }
         // So does Linux, where only these have the same name everywhere.
         return @import("../../fast/system_libraries.zig").ofFile(path) != null;
     }
@@ -752,6 +788,7 @@ pub const Section = struct {
         }
         return out;
     }
+
     pub fn owned(s: Section, a: Allocator) error{OutOfMemory}!Section {
         var out = s;
         out.segment = try a.dupe(u8, s.segment);
@@ -759,22 +796,34 @@ pub const Section = struct {
         out.name = try a.dupe(u8, s.name);
         return out;
     }
+
     pub fn deinit(s: Section, a: Allocator) void {
         a.free(s.segment);
         a.free(s.name);
     }
+
     pub fn free(list: []const Section, a: Allocator) void {
         for (list) |s| s.deinit(a);
         a.free(list);
     }
+
     /// Apple's runtime for Objective-C fills these when it loads a file. Code in memory has no such loader.
     pub fn needLoader(list: []const Section) bool {
-        for (list) |s| if (s.len != 0 and std.mem.startsWith(u8, s.name, "__objc_")) return true;
+        for (list) |s| if (s.len != 0 and mem.startsWith(u8, s.name, "__objc_")) return true;
         return false;
     }
 
     /// Mach-O's numbers.
-    pub const Kind = enum(u8) { regular = 0, cstring_literals = 2, @"4byte_literals" = 3, @"8byte_literals" = 4, literal_pointers = 5, mod_term_funcs = 10, @"16byte_literals" = 14, coalesced = 11 };
+    pub const Kind = enum(u8) {
+        regular = 0,
+        cstring_literals = 2,
+        @"4byte_literals" = 3,
+        @"8byte_literals" = 4,
+        literal_pointers = 5,
+        mod_term_funcs = 10,
+        @"16byte_literals" = 14,
+        coalesced = 11,
+    };
 };
 
 /// What each thread's copy of a thread-local starts as.
@@ -804,13 +853,22 @@ pub const Threads = struct {
         own.shapes = &.{};
         return own;
     }
+
     /// How many bytes at `at`, the end of the globals, each block starts with. Checks what an image writer relies on.
     pub fn template(t: Threads, globals_len: usize) error{InvalidThreadLocal}!u32 {
         if (t.at > globals_len or globals_len - t.at > t.size) return error.InvalidThreadLocal;
         const len: u32 = @intCast(globals_len - t.at);
-        if (len % 8 != 0 or t.size % 8 != 0 or !Module.validGlobalAlignment(t.alignment) or t.alignment < 8 or t.at % t.alignment != 0) return error.InvalidThreadLocal;
+        if (len % 8 != 0 or
+            t.size % 8 != 0 or
+            !Module.validGlobalAlignment(t.alignment) or
+            t.alignment < 8 or
+            t.at % t.alignment != 0)
+        {
+            return error.InvalidThreadLocal;
+        }
         return len;
     }
+
     pub fn offset(t: Threads, number: u32) error{InvalidThreadLocal}!u32 {
         return if (number < t.offsets.len) t.offsets[number] else error.InvalidThreadLocal;
     }
@@ -822,31 +880,31 @@ pub const CalleeFacts = []const Attributes;
 pub const Module = struct {
     traces: ?[]@import("../explain.zig").Trace = null,
     threads: Threads = .{},
-    functions: std.ArrayListUnmanaged(Function) = .empty,
+    functions: ArrayListUnmanaged(Function) = .empty,
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
     /// does. Every frame then has an entry in the image's unwind tables.
     personality: ?FnId = null,
     /// Bytes of an address in memory. A register holds a shorter one without a sign.
     word: u8 = 8,
-    vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
-    rodata: std.ArrayListUnmanaged(u8) = .empty,
+    vtable_entries: ArrayListUnmanaged(VtableEntry) = .empty,
+    rodata: ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
-    globals: std.ArrayListUnmanaged(u8) = .empty,
+    globals: ArrayListUnmanaged(u8) = .empty,
     globals_alignment: u32 = 1,
-    data_pointers: std.ArrayListUnmanaged(DataPointer) = .empty,
-    fixed: std.ArrayListUnmanaged(Fixed) = .empty,
-    sections: std.ArrayListUnmanaged(Section) = .empty,
-    extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    data_pointers: ArrayListUnmanaged(DataPointer) = .empty,
+    fixed: ArrayListUnmanaged(Fixed) = .empty,
+    sections: ArrayListUnmanaged(Section) = .empty,
+    extern_syms: ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
     /// At most one for an import.
-    definitions: std.ArrayListUnmanaged(Definition) = .empty,
+    definitions: ArrayListUnmanaged(Definition) = .empty,
     /// What the outside calls. The optimizer drops what these do not reach. Null where someone asks for functions by
     /// number later.
     entries: ?[]const FnId = null,
     /// The functions that the host of a library calls, for a target where the image has their names.
     exports: []const Export = &.{},
     /// What `rodata` and `globals` consist of, for `ir/opt/reach.zig`. Thread-locals are not here.
-    pieces: std.ArrayListUnmanaged(Piece) = .empty,
+    pieces: ArrayListUnmanaged(Piece) = .empty,
 
     pub const Export = struct {
         name: []const u8,
@@ -911,7 +969,7 @@ pub const Module = struct {
     pub fn addGlobal(self: *Module, allocator: Allocator, bytes: []const u8, alignment: u32) !u32 {
         if (!validGlobalAlignment(alignment)) return error.InvalidGlobalAlignment;
         const old = self.globals.items.len;
-        const start = std.mem.alignForward(u64, @max(runtime_globals_size, old), alignment);
+        const start = mem.alignForward(u64, @max(runtime_globals_size, old), alignment);
         if (start >= NONE or bytes.len > NONE - start) return error.GlobalsTooLarge;
         const offset: u32 = @intCast(start);
         try self.globals.resize(allocator, offset + bytes.len);
@@ -925,7 +983,7 @@ pub const Module = struct {
     /// needs, and __DATA after them.
     pub fn startSegment(self: *Module, allocator: Allocator) !void {
         const page = 16384;
-        const to = std.mem.alignForward(usize, @max(runtime_globals_size, self.globals.items.len), page);
+        const to = mem.alignForward(usize, @max(runtime_globals_size, self.globals.items.len), page);
         if (to > NONE) return error.GlobalsTooLarge;
         try self.globals.appendNTimes(allocator, 0, to - self.globals.items.len);
     }
@@ -934,7 +992,10 @@ pub const Module = struct {
     pub fn reserveSection(self: *Module, allocator: Allocator, wanted: Section) !u32 {
         var made = wanted;
         const list = if (wanted.global) &self.globals else &self.rodata;
-        made.at = if (wanted.global) try self.addGlobal(allocator, &.{}, wanted.alignment) else try self.addAlignedRodata(allocator, &.{}, wanted.alignment);
+        made.at = if (wanted.global)
+            try self.addGlobal(allocator, &.{}, wanted.alignment)
+        else
+            try self.addAlignedRodata(allocator, &.{}, wanted.alignment);
         if (wanted.len > NONE - made.at) return error.GlobalsTooLarge;
         try list.appendNTimes(allocator, 0, wanted.len);
         try self.sections.ensureUnusedCapacity(allocator, 1);
@@ -951,17 +1012,22 @@ pub const Module = struct {
         errdefer allocator.free(offsets);
         const shapes = try allocator.alloc(Threads.Shape, images.len);
         errdefer allocator.free(shapes);
-        for (images, shapes) |image, *to| to.* = .{ .len = std.math.cast(u32, image.bytes.len) orelse return error.GlobalsTooLarge, .alignment = image.alignment };
+        for (images, shapes) |image, *to| {
+            to.* = .{
+                .len = std.math.cast(u32, image.bytes.len) orelse return error.GlobalsTooLarge,
+                .alignment = image.alignment,
+            };
+        }
         var out: Threads = .{ .offsets = offsets, .shapes = shapes };
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
         var size: u64 = 0;
         for ([_]bool{ false, true }) |zero| {
             for (images, offsets) |image, *offset| {
-                if (zero != (!image.linked and std.mem.allEqual(u8, image.bytes, 0))) continue;
+                if (zero != (!image.linked and mem.allEqual(u8, image.bytes, 0))) continue;
                 if (!validGlobalAlignment(image.alignment)) return error.InvalidGlobalAlignment;
                 out.alignment = @max(out.alignment, image.alignment);
-                const start = std.mem.alignForward(u64, size, image.alignment);
+                const start = mem.alignForward(u64, size, image.alignment);
                 size = start + image.bytes.len;
                 if (size > NONE - 8) return error.GlobalsTooLarge;
                 offset.* = @intCast(start);
@@ -970,7 +1036,7 @@ pub const Module = struct {
                 try bytes.appendSlice(allocator, image.bytes);
             }
             // Whole words, so that a first use can copy the bytes eight at a time.
-            size = std.mem.alignForward(u64, size, 8);
+            size = mem.alignForward(u64, size, 8);
             if (!zero) try bytes.appendNTimes(allocator, 0, @intCast(size - bytes.items.len));
         }
         out.size = @intCast(size);
@@ -982,7 +1048,12 @@ pub const Module = struct {
     /// higher, so the list stays sorted for the image's chains.
     pub fn addDataPointer(self: *Module, allocator: Allocator, pointer: DataPointer) !void {
         const list = self.data_pointers.items;
-        if (pointer.at % self.word != 0 or @as(u64, pointer.at) + self.word > self.globals.items.len or self.globals_alignment < self.word) return error.InvalidDataPointer;
+        if (pointer.at % self.word != 0 or
+            @as(u64, pointer.at) + self.word > self.globals.items.len or
+            self.globals_alignment < self.word)
+        {
+            return error.InvalidDataPointer;
+        }
         if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
         switch (pointer.target) {
             .rodata => |offset| if (offset > self.rodata.items.len) return error.InvalidDataPointer,
@@ -1002,7 +1073,9 @@ pub const Module = struct {
         defer @constCast(&own).deinit(allocator);
         var i: usize = 0;
         for (list) |pointer| {
-            while (i < own.items.len and own.items[i].at < pointer.at) : (i += 1) self.data_pointers.appendAssumeCapacity(own.items[i]);
+            while (i < own.items.len and own.items[i].at < pointer.at) : (i += 1) {
+                self.data_pointers.appendAssumeCapacity(own.items[i]);
+            }
             try self.addDataPointer(allocator, pointer);
         }
         if (i < own.items.len and own.items[i].at == list[list.len - 1].at) return error.InvalidDataPointer;
@@ -1016,7 +1089,7 @@ pub const Module = struct {
     pub fn addAlignedRodata(self: *Module, allocator: Allocator, bytes: []const u8, alignment: u32) !u32 {
         self.rodata_alignment = @max(self.rodata_alignment, alignment);
         if (alignment > 1) {
-            const aligned = std.mem.alignForward(usize, self.rodata.items.len, alignment);
+            const aligned = mem.alignForward(usize, self.rodata.items.len, alignment);
             const old_len = self.rodata.items.len;
             if (aligned > old_len) {
                 try self.rodata.resize(allocator, aligned);
@@ -1031,8 +1104,8 @@ pub const Module = struct {
     /// Nothing writes to these bytes of `globals` once the loader has filled in the addresses. The offsets go up.
     pub fn fix(self: *Module, allocator: Allocator, offset: u32, len: u32) !void {
         const list = self.fixed.items;
-        std.debug.assert(list.len == 0 or list[list.len - 1].at + list[list.len - 1].len <= offset);
-        std.debug.assert(@as(u64, offset) + len <= self.globals.items.len);
+        assert(list.len == 0 or list[list.len - 1].at + list[list.len - 1].len <= offset);
+        assert(@as(u64, offset) + len <= self.globals.items.len);
         try self.fixed.append(allocator, .{ .at = offset, .len = len });
     }
 
@@ -1053,7 +1126,7 @@ pub const Module = struct {
         if (offset > all.len) return "";
         const bytes = all[offset..][0..@min(len, most_constant, all.len - offset)];
         const entries = self.vtable_entries.items;
-        const next = std.sort.partitionPoint(VtableEntry, entries, offset, struct {
+        const next = sort.partitionPoint(VtableEntry, entries, offset, struct {
             fn before(at: u32, e: VtableEntry) bool {
                 return e.rodata_offset + 4 <= at;
             }
@@ -1063,7 +1136,7 @@ pub const Module = struct {
     }
 
     fn global(self: *const Module, offset: u32) Constant {
-        const n = std.sort.partitionPoint(Fixed, self.fixed.items, offset, struct {
+        const n = sort.partitionPoint(Fixed, self.fixed.items, offset, struct {
             fn before(at: u32, p: Fixed) bool {
                 return p.at + p.len <= at;
             }
@@ -1078,16 +1151,16 @@ pub const Module = struct {
                 return p.at + 8 <= at;
             }
         }.before;
-        const first = std.sort.partitionPoint(DataPointer, list, offset, before);
-        const last = std.sort.partitionPoint(DataPointer, list, offset + len + 7, before);
+        const first = sort.partitionPoint(DataPointer, list, offset, before);
+        const last = sort.partitionPoint(DataPointer, list, offset + len + 7, before);
         return .{ .bytes = self.globals.items[offset..][0..len], .pointers = list[first..last], .at = offset };
     }
 
     /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
         const alignment: u32 = if (header.len == 0) 4 else 8;
-        const at = std.mem.alignForward(usize, self.rodata.items.len, alignment);
-        const start = std.mem.alignForward(usize, at + header.len, 4);
+        const at = mem.alignForward(usize, self.rodata.items.len, alignment);
+        const start = mem.alignForward(usize, at + header.len, 4);
         if (start > NONE or callees.len > (NONE - start) / 4) return error.RodataTooLarge;
         const end = start + callees.len * 4;
         try self.vtable_entries.ensureUnusedCapacity(allocator, callees.len);
@@ -1113,7 +1186,11 @@ pub const Module = struct {
 };
 
 /// GPU archive profiles depend on the entire SSA implementation.
-pub const source_bytes = @embedFile("mod.zig") ++ @embedFile("ops.zig") ++ @embedFile("builder.zig") ++ @embedFile("graph.zig");
+pub const source_bytes = @embedFile("mod.zig") ++
+    @embedFile("ops.zig") ++
+    @embedFile("builder.zig") ++
+    @embedFile("graph.zig");
+
 /// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
 pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
     return struct {
@@ -1144,6 +1221,7 @@ pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
             if (x.len != y.len) return x.len < y.len;
             return @backingInt(rank(x.kind)) < @backingInt(rank(y.kind));
         }
+
         fn rank(k: Kind) enum(u2) { location, data, thread, shared } {
             return switch (k) {
                 .location => .location,

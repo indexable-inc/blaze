@@ -5,6 +5,10 @@ const functions = @import("jank_functions.zig");
 const Tag = lexer.TokenTag;
 const Function = functions.Function;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 
 const Mark = struct {
     line: u32,
@@ -14,14 +18,14 @@ const Mark = struct {
     macro_end: usize = 0,
 };
 
-fn delimiters(tmp: std.mem.Allocator, src: S, lexed: *const lexer.LexResult) ![]Mark {
+fn delimiters(tmp: mem.Allocator, src: S, lexed: *const lexer.LexResult) ![]Mark {
     const tags = lexed.tokens.items(.tag);
     const marks = try tmp.alloc(Mark, tags.len);
-    var stack: std.ArrayList(usize) = .empty;
+    var stack: ArrayList(usize) = .empty;
     var offset: usize = 0;
     var line: u32 = 1;
     for (tags, lexed.tokens.items(.start), 0..) |tag, start, i| {
-        line += @intCast(std.mem.countScalar(u8, src[offset..start], '\n'));
+        line += @intCast(mem.countScalar(u8, src[offset..start], '\n'));
         offset = start;
         marks[i] = .{ .line = line };
         if (tag == .l_brace or tag == .l_paren or tag == .l_bracket) {
@@ -56,11 +60,11 @@ fn bodyStart(tags: []const Tag, marks: []const Mark, start: usize) ?usize {
 
 fn testAttribute(src: S, lexed: *const lexer.LexResult, open: usize, close: usize) bool {
     const tags = lexed.tokens.items(.tag);
-    if (close == open + 5 and std.mem.eql(u8, lexed.slice(src, open + 1), "cfg") and
-        tags[open + 2] == .l_paren and std.mem.eql(u8, lexed.slice(src, open + 3), "test")) return true;
+    if (close == open + 5 and mem.eql(u8, lexed.slice(src, open + 1), "cfg") and
+        tags[open + 2] == .l_paren and mem.eql(u8, lexed.slice(src, open + 3), "test")) return true;
     var i = open + 1;
     while (i + 1 < close and tags[i + 1] == .colon_colon) i += 2;
-    return i < close and std.mem.eql(u8, lexed.slice(src, i), "test");
+    return i < close and mem.eql(u8, lexed.slice(src, i), "test");
 }
 
 fn items(src: S, lexed: *const lexer.LexResult, marks: []Mark) void {
@@ -120,9 +124,9 @@ fn canEndExpression(t: Tag) bool {
         (@backingInt(t) >= @backingInt(Tag.int_lit) and @backingInt(t) <= @backingInt(Tag.raw_c_str_lit));
 }
 
-pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.ArrayList(Function)) !void {
+pub fn extract(a: mem.Allocator, path: S, source: [:0]const u8, out: *ArrayList(Function)) !void {
     if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var scratch = heap.ArenaAllocator.init(heap.page_allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const lexed = try lexer.lex(tmp, source);
@@ -156,7 +160,7 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
             const line = marks[i].line;
             const text = lexed.slice(source, i);
             const local = t.isIdentLike() and tags[i - 1] != .dot and tags[i - 1] != .colon_colon and
-                tags[i + 1] != .colon and tags[i + 1] != .bang and !std.mem.eql(u8, text, "_");
+                tags[i + 1] != .colon and tags[i + 1] != .bang and !mem.eql(u8, text, "_");
             try builder.add(tmp, text, local, line);
             if (i <= macro_end) continue;
             if (t == .kw_if or t == .kw_for or t == .kw_while or t == .kw_loop or t == .kw_match) {
@@ -176,9 +180,9 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
 }
 
 test "jank Rust separates methods and nested functions from macros and tests" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
+    var list: ArrayList(Function) = .empty;
     try extract(arena.allocator(), "demo.rs",
         \\trait T { fn required(&self); }
         \\macro_rules! m { () => { fn ghost() {} }; }
@@ -196,21 +200,21 @@ test "jank Rust separates methods and nested functions from macros and tests" {
         \\#[cfg(test)] impl<T, U> Pair<T,U> { fn helper() {} }
     , &list);
     const fs = list.items;
-    try std.testing.expectEqual(3, fs.len);
-    try std.testing.expectEqualStrings("required", fs[0].name);
-    try std.testing.expectEqual(6, fs[0].line);
-    try std.testing.expectEqual(11, fs[0].end);
-    try std.testing.expectEqual(1, fs[0].complexity);
-    try std.testing.expectEqual(10, fs[0].peak_line);
-    try std.testing.expectEqualStrings("inner", fs[1].name);
-    try std.testing.expectEqual(3, fs[1].complexity);
-    try std.testing.expectEqualStrings("fail", fs[2].name);
+    try testing.expectEqual(3, fs.len);
+    try testing.expectEqualStrings("required", fs[0].name);
+    try testing.expectEqual(6, fs[0].line);
+    try testing.expectEqual(11, fs[0].end);
+    try testing.expectEqual(1, fs[0].complexity);
+    try testing.expectEqual(10, fs[0].peak_line);
+    try testing.expectEqualStrings("inner", fs[1].name);
+    try testing.expectEqual(3, fs[1].complexity);
+    try testing.expectEqualStrings("fail", fs[2].name);
 }
 
 test "jank Rust keeps fields, repeated names and literals in comparable bodies" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
+    var list: ArrayList(Function) = .empty;
     try extract(arena.allocator(), "demo.rs",
         \\fn a(x: T) -> A<{2+3}> { x.size + x.size + 1 }
         \\fn b(y: T) -> i32 { y.size + y.size + 1 }
@@ -219,8 +223,8 @@ test "jank Rust keeps fields, repeated names and literals in comparable bodies" 
         \\fn e(x: T) -> i32 { x.size + x.size + 2 }
     , &list);
     const fs = list.items;
-    try std.testing.expectEqual(5, fs.len);
-    try std.testing.expectEqualSlices(u64, fs[0].tokens, fs[1].tokens);
-    for (fs[2..]) |f| try std.testing.expect(!std.mem.eql(u64, fs[0].tokens, f.tokens));
-    try std.testing.expectError(error.InvalidRust, extract(arena.allocator(), "broken.rs", "fn f() { ]", &list));
+    try testing.expectEqual(5, fs.len);
+    try testing.expectEqualSlices(u64, fs[0].tokens, fs[1].tokens);
+    for (fs[2..]) |f| try testing.expect(!mem.eql(u64, fs[0].tokens, f.tokens));
+    try testing.expectError(error.InvalidRust, extract(arena.allocator(), "broken.rs", "fn f() { ]", &list));
 }

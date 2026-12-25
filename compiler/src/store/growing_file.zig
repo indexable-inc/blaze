@@ -6,6 +6,7 @@ const publication = @import("publication.zig");
 const os = @import("builtin").os.tag;
 const Io = std.Io;
 const page = std.heap.page_size_max;
+const posix = std.posix;
 
 pub const Growing = struct {
     io: Io,
@@ -13,15 +14,25 @@ pub const Growing = struct {
     memory: []align(std.heap.page_size_min) u8 = &.{},
     len: usize = 0,
 
-    pub const Error = error{ NoSpaceLeft, NoPreallocation } || Io.File.SetLengthError || std.posix.MMapError;
+    pub const Error = error{ NoSpaceLeft, NoPreallocation } || Io.File.SetLengthError || posix.MMapError;
 
     /// `expected` is what the file will hold, if known: growing past it maps all of it again.
-    pub fn init(io: Io, dir: Io.Dir, path: []const u8, expected: usize) (Error || Io.Dir.CreateFileAtomicError)!Growing {
+    pub fn init(
+        io: Io,
+        dir: Io.Dir,
+        path: []const u8,
+        expected: usize,
+    ) (Error || Io.Dir.CreateFileAtomicError)!Growing {
         if (os == .windows) return error.NoPreallocation;
-        var self: Growing = .{ .io = io, .atomic = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) }) };
+        var self: Growing = .{
+            .io = io,
+            .atomic = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) }),
+        };
         errdefer self.deinit();
         // The one it comes with is only for writing, which a mapping refuses.
-        const file = self.atomic.dir.openFile(io, &std.fmt.hex(self.atomic.file_basename_hex), .{ .mode = .read_write }) catch return error.AccessDenied;
+        const file = self.atomic.dir.openFile(io, &std.fmt.hex(self.atomic.file_basename_hex), .{
+            .mode = .read_write,
+        }) catch return error.AccessDenied;
         self.atomic.file.close(io);
         self.atomic.file = file;
         if (expected != 0) try self.reserve(expected);
@@ -34,7 +45,7 @@ pub const Growing = struct {
     }
 
     fn unmap(self: *Growing) void {
-        if (os != .windows and self.memory.len != 0) std.posix.munmap(self.memory);
+        if (os != .windows and self.memory.len != 0) posix.munmap(self.memory);
         self.memory = &.{};
     }
 
@@ -60,14 +71,22 @@ pub const Growing = struct {
         try allocate(self.atomic.file.handle, old, new - old);
         try self.atomic.file.setLength(self.io, new);
         self.unmap();
-        self.memory = try std.posix.mmap(null, new, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, self.atomic.file.handle, 0);
+        self.memory = try posix.mmap(
+            null,
+            new,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .SHARED },
+            self.atomic.file.handle,
+            0,
+        );
     }
 
-    /// Gives the file its name. A reader sees the old one or the whole new one, whatever ends this process or the machine.
+    /// Gives the file its name. A reader sees the old one or the whole new one, whatever ends this process or the
+    /// machine.
     pub fn publish(self: *Growing) !void {
         if (os == .windows) return error.NoPreallocation;
         // On Darwin a barrier does not take along what only the memory has.
-        if (self.memory.len != 0) try std.posix.msync(self.memory, std.posix.MSF.ASYNC);
+        if (self.memory.len != 0) try posix.msync(self.memory, posix.MSF.ASYNC);
         self.unmap();
         try self.atomic.file.setLength(self.io, self.len);
         try publication.replace(self.io, &self.atomic, true);
@@ -75,7 +94,7 @@ pub const Growing = struct {
 };
 
 /// The disk has room for `n` more bytes of a file that has `old`.
-fn allocate(fd: std.posix.fd_t, old: usize, n: usize) Growing.Error!void {
+fn allocate(fd: posix.fd_t, old: usize, n: usize) Growing.Error!void {
     if (os == .linux) {
         const linux = std.os.linux;
         while (true) switch (linux.errno(linux.fallocate(fd, 0, @intCast(old), @intCast(n)))) {
@@ -85,7 +104,7 @@ fn allocate(fd: std.posix.fd_t, old: usize, n: usize) Growing.Error!void {
             .FBIG => return error.FileTooBig,
             .IO => return error.InputOutput,
             .OPNOTSUPP, .NOSYS => return error.NoPreallocation,
-            else => |err| return std.posix.unexpectedErrno(err),
+            else => |err| return posix.unexpectedErrno(err),
         };
     }
     if (os != .macos) return error.NoPreallocation;
@@ -94,14 +113,14 @@ fn allocate(fd: std.posix.fd_t, old: usize, n: usize) Growing.Error!void {
     const all = 4;
     const from_end = 3;
     var store: Store = .{ .flags = all, .mode = from_end, .offset = 0, .length = @intCast(n) };
-    while (true) switch (std.posix.errno(std.c.fcntl(fd, std.c.F.PREALLOCATE, &store))) {
+    while (true) switch (posix.errno(std.c.fcntl(fd, std.c.F.PREALLOCATE, &store))) {
         .SUCCESS => return,
         .INTR => {},
         .NOSPC, .DQUOT => return error.NoSpaceLeft,
         .FBIG => return error.FileTooBig,
         .IO => return error.InputOutput,
         .OPNOTSUPP, .INVAL, .NOTTY => return error.NoPreallocation,
-        else => |err| return std.posix.unexpectedErrno(err),
+        else => |err| return posix.unexpectedErrno(err),
     };
 }
 

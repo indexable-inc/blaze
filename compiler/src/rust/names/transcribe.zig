@@ -11,6 +11,8 @@ const Tokens = token.Tokens;
 const A = std.mem.Allocator;
 const Symbol = ids.Symbol;
 const View = tt.View;
+const heap = std.heap;
+const mem = std.mem;
 const Row = struct { tag: Tag, text: Symbol, origin: Tokens.Origin };
 const Error = A.Error || error{
     InvalidTemplate,
@@ -24,8 +26,21 @@ const Error = A.Error || error{
     TranscriptionLimit,
 };
 
-pub fn run(keep: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
-    return marked(keep, keep, a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
+pub fn run(
+    keep: A,
+    a: A,
+    template: View,
+    start: u32,
+    end: u32,
+    input: View,
+    captures: matching.Captures,
+    context: ids.Context,
+) Error!Tokens {
+    return marked(keep, keep, a, template, start, end, input, captures, .{
+        .context = context,
+        .crate_keyword = context,
+        .dollar_crate = context,
+    });
 }
 
 /// Of a token that a macro was given as `$x`: the `$x` that put it into the answer. rustc's `METAVAR_SPANS`. The first
@@ -49,10 +64,28 @@ const Marks = struct {
         foreign: ?[]const ids.Mark,
     } = null,
 };
+
 /// The tokens live in `made` until a crate takes them. `a` is scratch.
-pub fn marked(keep: A, made: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
+pub fn marked(
+    keep: A,
+    made: A,
+    a: A,
+    template: View,
+    start: u32,
+    end: u32,
+    input: View,
+    captures: matching.Captures,
+    marks: Marks,
+) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
-    var state: State = .{ .keep = keep, .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
+    var state: State = .{
+        .keep = keep,
+        .a = a,
+        .template = template,
+        .input = input,
+        .captures = captures,
+        .marks = marks,
+    };
     try state.emit(start, end, 0, 0);
     try state.append(.eof, .empty, try state.mark(end));
     return .{
@@ -161,7 +194,13 @@ const State = struct {
         var i = first;
         while (i < end) {
             if (tags[i] != .dollar or matching.terminalDollar(s.template, i, end)) {
-                if (i >= call_end and i > first and tags[i - 1] == .bang and (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace)) call_end = s.template.mate(i);
+                if (i >= call_end and
+                    i > first and
+                    tags[i - 1] == .bang and
+                    (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace))
+                {
+                    call_end = s.template.mate(i);
+                }
                 try s.literal(i);
                 i += 1;
                 continue;
@@ -243,7 +282,12 @@ const State = struct {
         };
         var start = f.start;
         var end = f.end;
-        if (f.tail == null and f.kind != .tt and start < end and s.input.tokens.tags[start] == .open_none and s.input.mate(start) == end - 1) {
+        if (f.tail == null and
+            f.kind != .tt and
+            start < end and
+            s.input.tokens.tags[start] == .open_none and
+            s.input.mate(start) == end - 1)
+        {
             start += 1;
             end -= 1;
         }
@@ -264,8 +308,20 @@ const State = struct {
         var enclosed: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
-            if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate(k);
-            if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).wrap == .forward) continue;
+            if (k >= opaque_until and
+                k > start and
+                tags[k - 1] == .bang and
+                (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket))
+            {
+                opaque_until = s.input.mate(k);
+            }
+            if (!forwarded and
+                k >= opaque_until and
+                (tags[k] == .open_none or tags[k] == .close_none) and
+                s.input.origin(k).wrap == .forward)
+            {
+                continue;
+            }
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
                 var origin = s.input.origin(k + 1);
                 if (k + 3 >= end) origin.spacing = .alone;
@@ -274,7 +330,9 @@ const State = struct {
                 continue;
             }
             var origin = s.input.origin(k);
-            if (k == start and (f.kind == .path or f.kind == .ident)) origin.wrap = if (@backingInt(marker.edition) < @backingInt(ids.Edition.rust2021)) .bare else .syntax;
+            if (k == start and (f.kind == .path or f.kind == .ident)) {
+                origin.wrap = if (@backingInt(marker.edition) < @backingInt(ids.Edition.rust2021)) .bare else .syntax;
+            }
             // Inside of delimiters `<` can compare.
             if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
                 .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate(k),
@@ -320,16 +378,20 @@ const State = struct {
         if (end - first != 1) return error.InvalidMetavariableDepth;
         const tag = s.template.tokens.tags[first];
         if (tag != .int_lit and tag != .float_lit) return error.InvalidMetavariableDepth;
-        return @import("../syntax/scale.zig").unsigned(u32, s.template.word(first), 10) catch error.InvalidMetavariableDepth;
+        return @import("../syntax/scale.zig").unsigned(u32, s.template.word(first), 10) catch
+            error.InvalidMetavariableDepth;
     }
 
     fn meta(s: *State, open: u32, close: u32, depth: usize) Error!void {
         const tags = s.template.tokens.tags;
-        if (close - open < 4 or tags[open + 2] != .l_paren or s.template.mate(open + 2) != close - 1) return error.InvalidTemplate;
+        if (close - open < 4 or tags[open + 2] != .l_paren or s.template.mate(open + 2) != close - 1) {
+            return error.InvalidTemplate;
+        }
         const first = open + 3;
         const end = close - 1;
         const Op = enum { index, len, count, ignore, concat };
-        const op = std.meta.stringToEnum(Op, s.template.word(open + 1)) orelse return error.UnknownMetavariableExpression;
+        const op = std.meta.stringToEnum(Op, s.template.word(open + 1)) orelse
+            return error.UnknownMetavariableExpression;
         switch (op) {
             .index, .len => {
                 const up = try s.level(first, end);
@@ -381,7 +443,8 @@ const State = struct {
             if (view.tokens.tags[i] == .dollar) {
                 i += 1;
                 if (i == end) return error.InvalidConcat;
-                const value = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse return error.UnknownMetavariable;
+                const value = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse
+                    return error.UnknownMetavariable;
                 if (value != .fragment or value.fragment.end - value.fragment.start != 1) return error.InvalidConcat;
                 at = value.fragment.start;
                 view = s.input;
@@ -390,7 +453,11 @@ const State = struct {
             const part = view.word(at);
             try s.charge(part.len);
             if (tag == .str_lit or tag == .raw_str_lit) {
-                const raw = lexer.unescapeStringLit(s.a, part, @fromBackingInt(@backingInt(tag))) catch |err| switch (err) {
+                const raw = lexer.unescapeStringLit(
+                    s.a,
+                    part,
+                    @fromBackingInt(@backingInt(tag)),
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidConcat,
                 };
@@ -405,7 +472,7 @@ const State = struct {
             if (s.template.tokens.tags[i] != .comma) return error.InvalidConcat;
             i += 1;
         }
-        if (parts < 2 or std.mem.eql(u8, bytes.items, "_")) return error.InvalidConcat;
+        if (parts < 2 or mem.eql(u8, bytes.items, "_")) return error.InvalidConcat;
         var lexed = try lexer.lex(s.a, bytes.items);
         defer lexed.deinit(s.a);
         if (lexed.tokens.len != 2 or lexed.tokens.items(.len)[0] != bytes.items.len) return error.InvalidConcat;
@@ -414,9 +481,10 @@ const State = struct {
         try s.append(tag, try s.intern(bytes.items), try s.mark(open));
     }
 };
+
 test "rust.names transcribe nested repetition, counts, identifier construction and contexts" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
@@ -425,7 +493,16 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
 
     const p = try tt.lex(a, symbols, "$(($($x:ident),*))*", .rust2021);
     const input = try tt.lex(a, symbols, "(a,b)()(c)()", .rust2018);
-    const captures = (try matching.run(a, p, 0, @intCast(p.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null)).?;
+    const captures = (try matching.run(
+        a,
+        p,
+        0,
+        @intCast(p.tokens.tags.len - 1),
+        input,
+        0,
+        @intCast(input.tokens.tags.len - 1),
+        null,
+    )).?;
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "${count($x)} ${count($x, 1)}", "3 4" },
         .{ "$([${count($x)} $($x),*]);*", "[2 a,b];[0];[1 c];[0]" },
@@ -454,12 +531,15 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
         try t.expectEqual(Tokens.Spacing.alone, got.origin.at(2).spacing);
     }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
-    try t.expectError(error.MetavariableStillRepeating, run(a, a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
+    try t.expectError(
+        error.MetavariableStillRepeating,
+        run(a, a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context),
+    );
 }
 
 test "rust.names a captured path or name keeps that a macro from before 2021 puts it" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
@@ -469,13 +549,38 @@ test "rust.names a captured path or name keeps that a macro from before 2021 put
     const input = try tt.lex(a, symbols, "a::B", .rust2021);
     const name = try tt.lex(a, symbols, "B", .rust2021);
     // What rustc 1.101 takes for `&$x` of each kind, where the macro's crate is of the edition and `B` is a trait.
-    inline for (.{ .{ "$x:path", .rust2018, true }, .{ "$x:path", .rust2015, true }, .{ "$x:path", .rust2021, false }, .{ "$x:ident", .rust2018, true }, .{ "$x:ident", .rust2024, false }, .{ "$x:ty", .rust2018, false }, .{ "$x:tt", .rust2018, false } }) |case| {
-        const given = if (comptime std.mem.endsWith(u8, case[0], "path") or std.mem.endsWith(u8, case[0], "ty")) input else name;
+    inline for (.{
+        .{ "$x:path", .rust2018, true },  .{ "$x:path", .rust2015, true },   .{ "$x:path", .rust2021, false },
+        .{ "$x:ident", .rust2018, true }, .{ "$x:ident", .rust2024, false }, .{ "$x:ty", .rust2018, false },
+        .{ "$x:tt", .rust2018, false },
+    }) |case| {
+        const given = if (comptime mem.endsWith(u8, case[0], "path") or mem.endsWith(u8, case[0], "ty"))
+            input
+        else
+            name;
         const pattern = try tt.lex(a, symbols, case[0], case[1]);
-        const captures = (try matching.run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), given, 0, @intCast(given.tokens.tags.len - 1), parse)).?;
+        const captures = (try matching.run(
+            a,
+            pattern,
+            0,
+            @intCast(pattern.tokens.tags.len - 1),
+            given,
+            0,
+            @intCast(given.tokens.tags.len - 1),
+            parse,
+        )).?;
         const template = try tt.lex(a, symbols, "& $x", case[1]);
-        const got = try run(a, a, template, 0, @intCast(template.tokens.tags.len - 1), given, captures, @fromBackingInt(9));
-        const at = std.mem.indexOfScalar(Tag, got.tags, .ident).?;
+        const got = try run(
+            a,
+            a,
+            template,
+            0,
+            @intCast(template.tokens.tags.len - 1),
+            given,
+            captures,
+            @fromBackingInt(9),
+        );
+        const at = mem.indexOfScalar(Tag, got.tags, .ident).?;
         try t.expectEqual(case[2], got.origin.at(at).wrap == .bare);
         for (0..got.tags.len) |i| if (i != at) try t.expect(got.origin.at(i).wrap != .bare);
     }
@@ -483,7 +588,7 @@ test "rust.names a captured path or name keeps that a macro from before 2021 put
 
 test "rust.names forward nonterminals and desugar documentation before matching" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
@@ -505,14 +610,32 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         const raw = try tt.lex(a, symbols, source, .rust2021);
         const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1), .raw);
         const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
-        const nested = try run(a, a, forward, 0, @intCast(forward.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
+        const nested = try run(
+            a,
+            a,
+            forward,
+            0,
+            @intCast(forward.tokens.tags.len - 1),
+            input.view,
+            first,
+            @fromBackingInt(1),
+        );
         const view = try tt.index(a, symbols, nested, @fromBackingInt(1));
         const second = (try matcher.match(a, view, 3, view.mate(2), parse)).?;
         const result = try run(a, a, output, 0, @intCast(output.tokens.tags.len - 1), view, second, @fromBackingInt(2));
         const parsed = try parse(a, &result, .items, 0);
         try t.expectEqual(0, parsed.tree.faults().len);
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
-        const wrapped = try run(a, a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
+        const wrapped = try run(
+            a,
+            a,
+            relay,
+            0,
+            @intCast(relay.tokens.tags.len - 1),
+            input.view,
+            first,
+            @fromBackingInt(1),
+        );
         const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));
         try t.expect((try whole.match(a, args, 3, args.mate(2), parse)) != null);
         const captured = (try pass.match(a, args, 3, args.mate(2), parse)).?;
@@ -526,7 +649,7 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
     const tree = @import("../syntax/tree.zig");
     const fixture = struct {
         fn read(_: A, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "m")) return
+            if (mem.eql(u8, file, "m")) return
             \\pub mod pre { pub mod rust_2024 {} }
             \\#[prelude_import] use crate::pre::rust_2024::*;
             \\#[macro_export] macro_rules! both {
@@ -538,7 +661,7 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
     };
     const t = std.testing;
     for ([_]ids.Edition{ .rust2024, .blaze }) |provider| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(tt.Symbols);
@@ -546,9 +669,24 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
         defer syms.deinit();
         const caller = ids.Edition.blaze2027;
         const m = try a.create(front.Crate);
-        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "std", .file = "m", .read = fixture.read, .edition = provider });
+        m.* = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "std",
+            .file = "m",
+            .read = fixture.read,
+            .edition = provider,
+        });
         try t.expectEqual(0, m.faults().len);
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "c", .file = "c", .read = fixture.read, .edition = caller, .libraries = &.{m} });
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "c",
+            .file = "c",
+            .read = fixture.read,
+            .edition = caller,
+            .libraries = &.{m},
+        });
         try t.expectEqual(0, c.faults().len);
         for ([_][]const u8{ "template", "argument" }, [_]ids.Edition{ provider, caller }) |name, edition| {
             const d = (c.lookup(c.table.root, .values, try c.intern(name)) orelse return error.MissingFunction).def;
@@ -556,7 +694,10 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
             const tr = c.ast(p.buffer);
             const param = tr.list(tr.as(.item_fn, p.node).params)[0];
             try t.expectEqual(edition, c.view(p.buffer).tokens.editionAt(@backingInt(tr.token(param))));
-            try t.expectEqual(if (edition == .blaze2027) tree.Mode.change else tree.Mode.rust, tr.as(.param, param).mode);
+            try t.expectEqual(
+                if (edition == .blaze2027) tree.Mode.change else tree.Mode.rust,
+                tr.as(.param, param).mode,
+            );
         }
     }
 }

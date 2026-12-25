@@ -5,6 +5,8 @@ const Order = ssa.order;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
+const mem = std.mem;
+const testing = std.testing;
 
 pub fn runLicm(allocator: Allocator, func: *ssa.Function) !bool {
     if (func.blocks.items.len < 2) return false;
@@ -91,7 +93,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
 
         // Dominators precede uses in RPO. Phis never move, so one sweep
         // computes the invariant fixed point even across block boundaries.
-        std.mem.sortUnstable(u32, members, tree.rpo_num, earlier);
+        mem.sortUnstable(u32, members, tree.rpo_num, earlier);
         // Follow the mandatory prefix of each iteration. A block reached
         // through only unconditional jumps executes even on a zero-trip exit.
         var mandatory = h;
@@ -108,9 +110,16 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     } else true,
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
-                        const access = @import("memory_ssa.zig").Access.init(func, inst.lhs, inst.rhs, inst.op.accessWidth());
+                        const access = @import("memory_ssa.zig").Access.init(
+                            func,
+                            inst.lhs,
+                            inst.rhs,
+                            inst.op.accessWidth(),
+                        );
                         if (access.literal(func)) break :blk true;
-                        if (!access.frozen(func) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
+                        if (!access.frozen(func) and (writes == null or !writes.?.unchanged(func, inst))) {
+                            break :blk false;
+                        }
                         if (b == mandatory) break :blk true;
                         // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
                         const ptr = inst.lhs;
@@ -130,7 +139,17 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     // Even a disjoint store before a fault must remain observable.
                     if (inst.op.isSideEffecting()) mandatory = NONE;
                     switch (inst.op) {
-                        .udiv, .sdiv, .urem, .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64 => mandatory = NONE,
+                        .udiv,
+                        .sdiv,
+                        .urem,
+                        .load8,
+                        .load16,
+                        .load32,
+                        .load64,
+                        .load128,
+                        .sfi_load8,
+                        .sfi_load64,
+                        => mandatory = NONE,
                         else => {},
                     }
                     continue;
@@ -149,7 +168,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
 }
 
 /// Three turns with two arrays, which are one if they `meet`. `data` is what they hold before and after.
-fn run3(a: std.mem.Allocator, f: *const ssa.Function, meet: bool, data: *[64]u64) !u64 {
+fn run3(a: Allocator, f: *const ssa.Function, meet: bool, data: *[64]u64) !u64 {
     var module: ssa.Module = .{};
     defer module.deinit(a);
     _ = try module.addFunction(a, try f.clone(a));
@@ -164,8 +183,22 @@ fn run3(a: std.mem.Allocator, f: *const ssa.Function, meet: bool, data: *[64]u64
 }
 
 test "LICM keeps the entry memory version only across disjoint writes" {
-    const a = std.testing.allocator;
-    const Case = enum { exclusive_load, exclusive_store, independent_field, overlap, unknown, same_param, indirect, prior_store, fence, call, budget, frozen, short };
+    const a = testing.allocator;
+    const Case = enum {
+        exclusive_load,
+        exclusive_store,
+        independent_field,
+        overlap,
+        unknown,
+        same_param,
+        indirect,
+        prior_store,
+        fence,
+        call,
+        budget,
+        frozen,
+        short,
+    };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         var b = try ssa.SsaBuilder.init(a, "version", &.{ .ptr, .ptr, .u64 }, .u64);
@@ -206,9 +239,18 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         f.param_noalias_mask = if (case == .unknown) 0 else if (case == .exclusive_store) 2 else 1;
         if (case == .frozen or case == .short) {
             f.param_noalias_mask = 0;
-            f.insts.items(.rhs)[1] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = if (case == .short) 7 else 8 });
+            f.insts.items(.rhs)[1] = @bitCast(ssa.Borrow{
+                .input = 0,
+                .frozen = true,
+                .alignment = 8,
+                .bytes = if (case == .short) 7 else 8,
+            });
         }
-        const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field or case == .indirect or case == .frozen;
+        const moves = case == .exclusive_load or
+            case == .exclusive_store or
+            case == .independent_field or
+            case == .indirect or
+            case == .frozen;
         var data: [64]u64 = @splat(9);
         const compare = moves or case == .unknown;
         const expected = if (compare) try run3(a, &f, case == .unknown, &data) else 0;
@@ -216,18 +258,18 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         try ssa.validateFunc(a, &f, null);
         const target = f.blocks.items[if (moves) entry else header];
         const ops = f.insts.items(.op)[target.inst_start..target.inst_end];
-        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
-        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .add) != null);
+        try testing.expect(mem.findScalar(ssa.Op, ops, .load64) != null);
+        try testing.expect(mem.findScalar(ssa.Op, ops, .add) != null);
         if (compare) {
             var actual: [64]u64 = @splat(9);
-            try std.testing.expectEqual(expected, try run3(a, &f, case == .unknown, &actual));
-            try std.testing.expectEqualSlices(u64, &data, &actual);
+            try testing.expectEqual(expected, try run3(a, &f, case == .unknown, &actual));
+            try testing.expectEqualSlices(u64, &data, &actual);
         }
     }
 }
 
 test "LICM never speculates a disjoint load on a zero-trip path" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "guarded", &.{ .ptr, .ptr, .u64 }, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -249,12 +291,12 @@ test "LICM never speculates a disjoint load on a zero-trip path" {
     var f = try b.finish();
     defer f.deinit(a);
     f.param_noalias_mask = 2;
-    try std.testing.expect(!try runLicm(a, &f));
+    try testing.expect(!try runLicm(a, &f));
     try ssa.validateFunc(a, &f, null);
 }
 
 test "LICM hoists invariant float math and in-bounds local stack loads from guarded body" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "float_stack", &.{ .f64, .u64 }, .f64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -285,17 +327,17 @@ test "LICM hoists invariant float math and in-bounds local stack loads from guar
     try b.ret(acc);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try runLicm(a, &f));
+    try testing.expect(try runLicm(a, &f));
     try ssa.validateFunc(a, &f, null);
     const pre = f.blocks.items[entry];
     const pre_ops = f.insts.items(.op)[pre.inst_start..pre.inst_end];
-    try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .load64) != null);
-    try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .u64_to_f64) != null);
-    try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .fadd) != null);
+    try testing.expect(mem.findScalar(ssa.Op, pre_ops, .load64) != null);
+    try testing.expect(mem.findScalar(ssa.Op, pre_ops, .u64_to_f64) != null);
+    try testing.expect(mem.findScalar(ssa.Op, pre_ops, .fadd) != null);
 }
 
 test "LICM leaves what is known behind a branch behind it" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]bool{ false, true }) |always| {
         var b = try ssa.SsaBuilder.init(a, "known", &.{ .u64, .u64, .ptr }, .u64);
         defer b.deinit();
@@ -322,7 +364,7 @@ test "LICM leaves what is known behind a branch behind it" {
         defer f.deinit(a);
         _ = try runLicm(a, &f);
         try ssa.validateFunc(a, &f, null);
-        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), .copy).?;
-        try std.testing.expectEqual(always, at < f.blocks.items[entry].inst_end);
+        const at = mem.findScalar(ssa.Op, f.insts.items(.op), .copy).?;
+        try testing.expectEqual(always, at < f.blocks.items[entry].inst_end);
     }
 }

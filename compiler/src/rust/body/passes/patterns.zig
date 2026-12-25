@@ -13,6 +13,8 @@ const numbers = @import("../../types/numbers.zig");
 const integers = numbers.span;
 const integer = numbers.integer;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const math = std.math;
 const Error = A.Error || error{
     PatternDepth,
     PatternConstructor,
@@ -56,7 +58,7 @@ pub fn listed(ts: ty.Types, t: ty.Ty) bool {
 /// is needed to show that a match is exhaustive, so most are never evaluated here.
 pub const Constants = struct {
     values: IdMap(hir.Expr, ty.Term) = .empty,
-    missing: std.ArrayList(hir.Expr) = .empty,
+    missing: ArrayList(hir.Expr) = .empty,
 
     fn deinit(x: *Constants, a: A) void {
         x.values.deinit(a);
@@ -87,7 +89,10 @@ pub const Constants = struct {
             },
         };
         // No value depends on a lifetime.
-        const constant = try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
+        const constant = try fold.erase(
+            ts,
+            try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }),
+        );
         const constants = @import("../../types/solve/constant.zig");
         if (item.left and ts.flags(constant).has_param) {
             if (comptime !@hasDecl(@TypeOf(q.*), "typeOf") or !@hasField(@TypeOf(q.*), "db")) return null;
@@ -109,14 +114,25 @@ pub const Constants = struct {
     pub fn left(q: anytype, d: Def, args: ty.Term, owner: Def) A.Error!?@import("../../types/query.zig").Answer {
         const above = q.db.above orelse return null;
         const scope = .{ .a = q.query_scratch orelse q.a, .q = q, .ts = q.types };
-        const given = @import("../check/calls.zig").clauses(&scope, owner) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{ .fault = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } };
+        const given = @import("../check/calls.zig").clauses(&scope, owner) catch |err|
+            return if (err == error.OutOfMemory)
+                error.OutOfMemory
+            else
+                .{ .fault = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } };
         return try above.left(q, d, args, given);
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {
         if (b.exprs[@backingInt(e)] != .path) return false;
         const r = t.resolution[@backingInt(e)];
-        if (r != .item or !ts.flags(try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = r.item.def, .args = r.item.args } }))).has_param) return false;
+        if (r != .item or
+            !ts.flags(try fold.erase(
+                ts,
+                try ts.make(.{ .ct_unevaluated = .{ .def = r.item.def, .args = r.item.args } }),
+            )).has_param)
+        {
+            return false;
+        }
         return try value(ts, b, t, q, e) == null;
     }
 };
@@ -157,10 +173,10 @@ fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
             const words: [4]u32 = .{ n.w0, n.w1, n.w2, n.w3 };
             const bits = std.mem.readInt(u128, std.mem.sliceAsBytes(&words)[0..16], .little);
             return k == .prim and switch (k.prim) {
-                .f16 => std.math.isNan(@as(f16, @bitCast(@as(u16, @truncate(bits))))),
-                .f32 => std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(bits))))),
-                .f64 => std.math.isNan(@as(f64, @bitCast(@as(u64, @truncate(bits))))),
-                .f128 => std.math.isNan(@as(f128, @bitCast(bits))),
+                .f16 => math.isNan(@as(f16, @bitCast(@as(u16, @truncate(bits))))),
+                .f32 => math.isNan(@as(f32, @bitCast(@as(u32, @truncate(bits))))),
+                .f64 => math.isNan(@as(f64, @bitCast(@as(u64, @truncate(bits))))),
+                .f128 => math.isNan(@as(f128, @bitCast(bits))),
                 else => false,
             };
         },
@@ -204,9 +220,9 @@ pub const Matrix = struct {
     bounds: Span,
     constants: *Constants,
     /// Arms with a test that is not on a listed value, as of a string. They cover nothing.
-    opaque_: std.ArrayList(usize) = .empty,
-    pieces: std.ArrayList(Piece) = .empty,
-    cuts: std.ArrayList(i130) = .empty,
+    opaque_: ArrayList(usize) = .empty,
+    pieces: ArrayList(Piece) = .empty,
+    cuts: ArrayList(i130) = .empty,
 
     pub fn deinit(m: *Matrix) void {
         m.opaque_.deinit(m.a);
@@ -260,11 +276,18 @@ pub const Matrix = struct {
             },
             .range => |x| blk: {
                 const lo = if (x.start.unwrap()) |s| try m.endpoint(s) else all.lo;
-                const end = if (x.end.unwrap()) |e| if (try m.endpoint(e)) |v| v + @intFromBool(x.closed) else null else all.end;
-                break :blk .{ .lo = lo orelse return m.opaque_.append(m.a, arm), .end = end orelse return m.opaque_.append(m.a, arm) };
+                const end = if (x.end.unwrap()) |e|
+                    if (try m.endpoint(e)) |v| v + @intFromBool(x.closed) else null
+                else
+                    all.end;
+                break :blk .{
+                    .lo = lo orelse return m.opaque_.append(m.a, arm),
+                    .end = end orelse return m.opaque_.append(m.a, arm),
+                };
             },
             .path => |x| blk: {
-                const v = try m.endpoint(x.value.unwrap() orelse return error.PatternConstructor) orelse return m.opaque_.append(m.a, arm);
+                const v = try m.endpoint(x.value.unwrap() orelse return error.PatternConstructor) orelse
+                    return m.opaque_.append(m.a, arm);
                 break :blk .{ .lo = v, .end = v + 1 };
             },
             .tuple, .ref => if (try irrefutable(m.b, p, depth)) all else return error.PatternProduct,
@@ -323,19 +346,52 @@ pub const Matrix = struct {
 };
 
 /// A useless arm is a lint, not a type error.
-pub fn analyze(a: A, ts: ty.Types, b: *const hir.Body, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool) Error!bool {
+pub fn analyze(
+    a: A,
+    ts: ty.Types,
+    b: *const hir.Body,
+    scrutinee: ty.Ty,
+    arms: []const hir.Arm,
+    useful: []bool,
+) Error!bool {
     var constants: Constants = .{};
     defer constants.deinit(a);
-    var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = domain(ts, scrutinee) orelse whole, .constants = &constants };
+    var m: Matrix = .{
+        .a = a,
+        .ts = ts,
+        .b = b,
+        .bounds = domain(ts, scrutinee) orelse whole,
+        .constants = &constants,
+    };
     defer m.deinit();
     for (arms, 0..) |arm, i| try m.add(arm.pat, i, 0);
     return m.solve(arms, useful);
 }
 
-fn binding(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, p: hir.Pat, q: anytype, valid: bool) !?typed.Fault {
+fn binding(
+    a: A,
+    ts: ty.Types,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    p: hir.Pat,
+    q: anytype,
+    valid: bool,
+) !?typed.Fault {
     if (try irrefutable(b, p, 0)) return null;
     var useful: [1]bool = undefined;
-    if (try coverage(a, ts, b, t, q, t.pat_ty[@backingInt(p)], &.{.{ .pat = p, .guard = .none, .body = b.value }}, &useful, valid)) return null;
+    if (try coverage(
+        a,
+        ts,
+        b,
+        t,
+        q,
+        t.pat_ty[@backingInt(p)],
+        &.{.{ .pat = p, .guard = .none, .body = b.value }},
+        &useful,
+        valid,
+    )) {
+        return null;
+    }
     return .{ .code = .refutable, .origin = b.pat_origins[@backingInt(p)] };
 }
 
@@ -345,20 +401,40 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
             .path => |x| if (t.pat_resolution[i] == .variant) continue else .{ x.value, .none },
             .range => |x| .{ x.start, x.end },
             // The type of a C string has no parts that a pattern can name.
-            .value => |e| if (b.exprs[@backingInt(e)] == .lit and b.exprs[@backingInt(e)].lit == .c_str) return .{ .code = .other, .origin = b.pat_origins[i] } else continue,
+            .value => |e| if (b.exprs[@backingInt(e)] == .lit and b.exprs[@backingInt(e)].lit == .c_str)
+                return .{ .code = .other, .origin = b.pat_origins[i] }
+            else
+                continue,
             else => continue,
         };
-        for (ends) |end| if (end.unwrap()) |e| {
-            if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
-            if (b.exprs[@backingInt(e)] != .path or textual(ts, t.pat_ty[i]) or (ts.tag(t.pat_ty[i]) == .prim and domain(ts, t.pat_ty[i]) != null)) continue;
-            const v = try Constants.value(ts, b, t, q, e) orelse continue;
-            if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = b.pat_origins[i] };
-        };
+        for (ends) |end| {
+            if (end.unwrap()) |e| {
+                if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
+                if (b.exprs[@backingInt(e)] != .path or
+                    textual(ts, t.pat_ty[i]) or
+                    (ts.tag(t.pat_ty[i]) == .prim and domain(ts, t.pat_ty[i]) != null))
+                {
+                    continue;
+                }
+                const v = try Constants.value(ts, b, t, q, e) orelse continue;
+                if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = b.pat_origins[i] };
+            }
+        }
     }
     for (b.params) |p| if (try binding(a, ts, b, t, p, q, true)) |fault| return fault;
     for (b.stmts) |stmt| {
         if (stmt == .let and stmt.let.else_ == .none) {
-            if (try binding(a, ts, b, t, stmt.let.pat, q, if (stmt.let.init.unwrap()) |e| try known(b, ts, t, q, e, 0) else true)) |fault| return fault;
+            if (try binding(
+                a,
+                ts,
+                b,
+                t,
+                stmt.let.pat,
+                q,
+                if (stmt.let.init.unwrap()) |e| try known(b, ts, t, q, e, 0) else true,
+            )) |fault| {
+                return fault;
+            }
         }
     }
     for (b.exprs, 0..) |node, i| {
@@ -369,8 +445,21 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
         const arms = b.list(node.match.arms);
         const useful = try a.alloc(bool, arms.len);
         defer a.free(useful);
-        if (!try coverage(a, ts, b, t, q, t.expr_ty[@backingInt(node.match.value)], arms, useful, try known(b, ts, t, q, node.match.value, 0)))
-            return if (node.match.source == .for_) .{ .code = .refutable, .origin = b.pat_origins[@backingInt(arms[0].pat)] } else .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
+        if (!try coverage(
+            a,
+            ts,
+            b,
+            t,
+            q,
+            t.expr_ty[@backingInt(node.match.value)],
+            arms,
+            useful,
+            try known(b, ts, t, q, node.match.value, 0),
+        ))
+            return if (node.match.source == .for_)
+                .{ .code = .refutable, .origin = b.pat_origins[@backingInt(arms[0].pat)] }
+            else
+                .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
     }
     return null;
 }
@@ -390,7 +479,10 @@ pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span 
         .adt => |x| blk: {
             const adt = try q.adt(x.def);
             const hidden = adt.kind == .enum_ and adt.flags.non_exhaustive and x.def.crate != b.owner.crate;
-            break :blk Span{ .lo = 0, .end = adt.variants.len + @as(usize, @intFromBool(hidden or (borrowed and adt.variants.len == 0))) };
+            break :blk Span{
+                .lo = 0,
+                .end = adt.variants.len + @as(usize, @intFromBool(hidden or (borrowed and adt.variants.len == 0))),
+            };
         },
         .slice => Span{ .lo = 0, .end = 1 << 64 },
         else => whole,
@@ -444,7 +536,13 @@ pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usiz
             for (b.list(r)) |s| {
                 if (!try irrefutable(b, s, depth + 1)) return error.PatternProduct;
                 const n = b.pats[@backingInt(s)];
-                if (n == .rest or (n == .bind and n.bind.sub != .none and b.pats[@backingInt(n.bind.sub.unwrap().?)] == .rest)) rest = true else len += 1;
+                if (n == .rest or
+                    (n == .bind and n.bind.sub != .none and b.pats[@backingInt(n.bind.sub.unwrap().?)] == .rest))
+                {
+                    rest = true;
+                } else {
+                    len += 1;
+                }
             }
             if (ts.tag(t.pat_ty[index]) == .array) return m.emit(i, .{ .lo = 0, .end = 1 });
             return m.emit(i, .{ .lo = len, .end = if (rest) m.bounds.end else len + 1 });
@@ -454,7 +552,17 @@ pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usiz
     try m.add(p, i, depth);
 }
 
-pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool, valid: bool) !bool {
+pub fn coverage(
+    a: A,
+    ts: ty.Types,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    q: anytype,
+    scrutinee: ty.Ty,
+    arms: []const hir.Arm,
+    useful: []bool,
+    valid: bool,
+) !bool {
     var constants: Constants = .{};
     defer constants.deinit(a);
     if (try cover(a, ts, b, t, q, scrutinee, arms, useful, valid, &constants)) return true;
@@ -463,12 +571,29 @@ pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q
     return cover(a, ts, b, t, q, scrutinee, arms, useful, valid, &constants);
 }
 
-fn cover(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool, valid: bool, constants: *Constants) !bool {
+fn cover(
+    a: A,
+    ts: ty.Types,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    q: anytype,
+    scrutinee: ty.Ty,
+    arms: []const hir.Arm,
+    useful: []bool,
+    valid: bool,
+    constants: *Constants,
+) !bool {
     var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = try bounds(ts, b, q, scrutinee), .constants = constants };
     defer m.deinit();
     for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
         if (err != error.PatternProduct) return err;
-        var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .constants = constants } };
+        var z: @import("product.zig").Product = .{
+            .a = a,
+            .ts = ts,
+            .b = b,
+            .t = t,
+            .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .constants = constants },
+        };
         return try z.solve(q, arms, useful, valid) or valid and try empty(ts, q, b.owner, scrutinee, 0);
     };
     if (try m.solve(arms, useful)) return true;
@@ -478,7 +603,9 @@ fn cover(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anyty
             const adt = try q.adt(x.def);
             if (adt.kind == .union_) return false;
             for (adt.variants, 0..) |v, i| {
-                if (try hollow(ts, q, b.owner, adt.kind == .enum_, v, x.args, 0)) try m.emit(arms.len, .{ .lo = i, .end = @as(i130, i) + 1 });
+                if (try hollow(ts, q, b.owner, adt.kind == .enum_, v, x.args, 0)) {
+                    try m.emit(arms.len, .{ .lo = i, .end = @as(i130, i) + 1 });
+                }
             }
         },
         .tuple => if (try empty(ts, q, b.owner, scrutinee, 0)) return true,
@@ -516,7 +643,7 @@ fn known(b: *const hir.Body, ts: ty.Types, t: *const typed.Typed, q: anytype, e:
 }
 
 /// Adds the variants of the enum `t` that are visibly empty.
-pub fn hollows(a: A, ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, out: *std.ArrayList(u32)) !void {
+pub fn hollows(a: A, ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, out: *ArrayList(u32)) !void {
     const x = ts.get(t).adt;
     const adt = try q.adt(x.def);
     if (adt.kind != .enum_) return;
@@ -541,7 +668,9 @@ pub fn empty(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, depth: u32) anyerro
             for (ts.items(x.elems)) |e| if (try empty(ts, q, owner, e.term(), depth + 1)) return true;
             return false;
         },
-        .array => |x| return ts.tag(x.len) == .ct_int and ts.field(x.len, .ct_int, .w0) != 0 and try empty(ts, q, owner, x.elem, depth + 1),
+        .array => |x| return ts.tag(x.len) == .ct_int and
+            ts.field(x.len, .ct_int, .w0) != 0 and
+            try empty(ts, q, owner, x.elem, depth + 1),
         .adt => |x| {
             const adt = try q.adt(x.def);
             if (adt.kind == .union_ or (adt.flags.non_exhaustive and x.def.crate != owner.crate)) return false;

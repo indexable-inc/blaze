@@ -8,6 +8,7 @@ const mod = @import("mod.zig");
 const Error = mod.Error;
 const I = t.Index;
 const A = std.mem.Allocator;
+const math = std.math;
 
 pub const State = struct {
     assemblies: []h.Asm = &.{},
@@ -30,12 +31,13 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
     defer b.buffer = saved;
     if (state.offsets.get(place)) |offset| {
         b.buffer = offset.ty.buffer;
-        const count = std.math.cast(u32, offset.fields.len) orelse return error.BodyTooLarge;
+        const count = math.cast(u32, offset.fields.len) orelse return error.BodyTooLarge;
         const start = try mod.reserve(@TypeOf(offset.fields[0]), b.a, &b.field_names, count);
         @memcpy(b.field_names.items[start..], offset.fields);
         return .{ .offset_of = .{ .ty = try b.tyNode(offset.ty.node), .fields = .{ .start = start, .len = count } } };
     }
-    const input = state.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(x.name) }) orelse return error.BuiltinExpression;
+    const input = state.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(x.name) }) orelse
+        return error.BuiltinExpression;
     const out = b.names.output(place) orelse return error.BuiltinOperands;
     b.buffer = out.buffer;
     const tree = b.tree();
@@ -98,9 +100,12 @@ fn shown(b: anytype, lit: h.Lit) Error!?ids.Symbol {
         .int => |n| {
             if (n.width != null) return null;
             const max: u128 = switch (n.suffix orelse .i32) {
-                inline .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128 => |p| std.math.maxInt(@field(Ints, @tagName(p))),
-                .isize => std.math.maxInt(i64),
-                .usize => std.math.maxInt(u64),
+                inline .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128 => |p| math.maxInt(@field(
+                    Ints,
+                    @tagName(p),
+                )),
+                .isize => math.maxInt(i64),
+                .usize => math.maxInt(u64),
                 .f16, .f32, .f64, .f128, .bool, .char, .str, .never => return null,
             };
             if (n.value > max) return null;
@@ -120,7 +125,7 @@ fn folded(b: anytype, f: h.Format, folds: []const Fold) Error!h.Format {
     var text: std.ArrayList(u8) = .empty;
     const places = try b.a.alloc(u32, folds.len);
     for (places, folds, f.args) |*place, x, arg| {
-        place.* = std.math.cast(u32, args.items.len) orelse return error.BodyTooLarge;
+        place.* = math.cast(u32, args.items.len) orelse return error.BodyTooLarge;
         switch (x) {
             .none => try args.append(b.a, arg),
             .text => |x_| if (!x_.gone) try args.append(b.a, arg),
@@ -188,9 +193,11 @@ fn Operands(comptime B: type) type {
             defer self.index += 1;
             return self.nodes[self.index];
         }
+
         pub fn expr(self: *Self, range: assembly.Range) Error!h.Expr {
             return self.b.expr(try self.next(range));
         }
+
         pub fn constant(self: *Self, range: assembly.Range) Error!ids.Def {
             const b = self.b;
             const node = try self.next(range);
@@ -215,6 +222,7 @@ fn Operands(comptime B: type) type {
             if (b.names.column(d, .kind) != .anon_const) return error.AssemblyConstant;
             return d;
         }
+
         pub fn symbol(self: *Self, range: assembly.Range) Error!*const h.Path {
             const b = self.b;
             const node = try self.next(range);
@@ -222,6 +230,7 @@ fn Operands(comptime B: type) type {
             const path = b.tree().as(.expr_path, node).path;
             return b.path(path, try b.lookup(path));
         }
+
         pub fn expression(self: *Self, index: u32, _: format.Arg) Error!h.Expr {
             if (index >= self.nodes.len) return error.BuiltinOperands;
             const b = self.b;
@@ -229,7 +238,9 @@ fn Operands(comptime B: type) type {
             const e = try b.expr(self.nodes[index]);
             self.folds[index] = .none;
             var at = @backingInt(e);
-            while (b.exprs.items[at] == .borrow and !b.exprs.items[at].borrow.raw) at = @backingInt(b.exprs.items[at].borrow.value);
+            while (b.exprs.items[at] == .borrow and !b.exprs.items[at].borrow.raw) {
+                at = @backingInt(b.exprs.items[at].borrow.value);
+            }
             const use = self.uses[index];
             // The nodes from `at` on are the operand and its borrows only. Every node of a body has a type, so
             // those that are folded away must go.
@@ -248,6 +259,7 @@ fn Operands(comptime B: type) type {
             }
             return e;
         }
+
         pub fn formatConstructor(self: *Self, style: format.Style) Error!ids.Symbol {
             return switch (style) {
                 inline else => |v| self.b.symbols.intern("new_" ++ @tagName(v)),

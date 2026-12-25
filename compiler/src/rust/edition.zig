@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const cell: Edition = .blaze2027;
+const mem = std.mem;
 
 pub const Edition = enum(u8) {
     rust2015,
@@ -32,11 +33,11 @@ pub const Edition = enum(u8) {
     }
 
     pub fn fromString(s: []const u8) Edition {
-        if (std.mem.eql(u8, s, "2015")) return .rust2015;
-        if (std.mem.eql(u8, s, "2018")) return .rust2018;
-        if (std.mem.eql(u8, s, "2021")) return .rust2021;
-        if (std.mem.startsWith(u8, s, "blaze-2027")) return .blaze2027;
-        if (std.mem.eql(u8, s, "blaze") or std.mem.startsWith(u8, s, "blaze-")) return .blaze;
+        if (mem.eql(u8, s, "2015")) return .rust2015;
+        if (mem.eql(u8, s, "2018")) return .rust2018;
+        if (mem.eql(u8, s, "2021")) return .rust2021;
+        if (mem.startsWith(u8, s, "blaze-2027")) return .blaze2027;
+        if (mem.eql(u8, s, "blaze") or mem.startsWith(u8, s, "blaze-")) return .blaze;
         return .rust2024;
     }
 
@@ -81,9 +82,9 @@ pub const Origins = struct {
 };
 
 pub fn manifest(value: []const u8) ?Edition {
-    if (std.mem.eql(u8, value, "blaze-2026.11")) return .blaze;
+    if (mem.eql(u8, value, "blaze-2026.11")) return .blaze;
     const ed = Edition.fromString(value);
-    return if (ed != .blaze and std.mem.eql(u8, value, ed.name())) ed else null;
+    return if (ed != .blaze and mem.eql(u8, value, ed.name())) ed else null;
 }
 
 pub const Feature = enum {
@@ -114,7 +115,8 @@ pub const Feature = enum {
     checked_overflow,
     const_closures,
     gen_keyword,
-    /// `mut x: T`, `move x: T`, `f(mut x)`, `f(move x)`, `from`, `is`, `??`, `f"{x}"` and a struct's unwritten lifetime.
+    /// `mut x: T`, `move x: T`, `f(mut x)`, `f(move x)`, `from`, `is`, `??`, `f"{x}"` and a struct's unwritten
+    /// lifetime.
     modes,
     /// `T ! E`, `fail e`, the clauses `never`, `may`, `requires` and `ensures`, and the type `Never`.
     signature,
@@ -122,8 +124,32 @@ pub const Feature = enum {
 
 pub fn enabled(feature: Feature, ed: Edition) bool {
     return switch (feature) {
-        .unions, .pattern_types, .arbitrary_ints, .using_params, .with_bindings, .records, .named_args, .views, .uniq, .const_predicates, .const_exprs, .sealed, .postfix_match, .effects, .reflection, .contracts, .linear => true,
-        .macro_extensions, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed.isBlaze(),
+        .unions,
+        .pattern_types,
+        .arbitrary_ints,
+        .using_params,
+        .with_bindings,
+        .records,
+        .named_args,
+        .views,
+        .uniq,
+        .const_predicates,
+        .const_exprs,
+        .sealed,
+        .postfix_match,
+        .effects,
+        .reflection,
+        .contracts,
+        .linear,
+        => true,
+        .macro_extensions,
+        .implied_bounds,
+        .anonymous_params,
+        .early_drop,
+        .method_shadowing,
+        .checked_overflow,
+        .const_closures,
+        => ed.isBlaze(),
         .gen_keyword => ed == .rust2024 or ed.isBlaze(),
         .modes, .no_user_macros, .signature => ed == .blaze2027,
     };
@@ -135,5 +161,7 @@ test "rust.ext_types edition" {
         try t.expectEqual(ed, manifest(if (ed == .blaze) "blaze-2026.11" else ed.name()).?);
         try t.expectEqual(ed == .blaze2027, enabled(.no_user_macros, ed));
     }
-    for ([_][]const u8{ "blaze", "blaze-2026.12", "blaze-2027.1", "2025", "" }) |bad| try t.expect(manifest(bad) == null);
+    for ([_][]const u8{ "blaze", "blaze-2026.12", "blaze-2027.1", "2025", "" }) |bad| {
+        try t.expect(manifest(bad) == null);
+    }
 }

@@ -18,12 +18,14 @@ const records = @import("records.zig");
 const abi = @import("abi.zig");
 const Shape = @import("../types/select.zig").Shape;
 const A = std.mem.Allocator;
+const testing = std.testing;
 pub const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
     interface: ty.Ty,
     index: u32,
     signature: ty.FnShape,
-    /// The declaration is `#[track_caller]`, so every implementation is `Instance.location` and its slot takes the argument.
+    /// The declaration is `#[track_caller]`, so every implementation is `Instance.location` and its slot takes the
+    /// argument.
     location: bool = false,
     /// `self` is the object itself, as in `FnOnce::call_once`. `signature` and every entry take a pointer
     /// to it instead, and the entry moves the value out.
@@ -43,6 +45,7 @@ pub const Table = struct {
     info: Info,
 
     pub const Bytes = struct { offset: u32, len: u32 };
+
     /// All bytes of it, with the supertraits' tables.
     pub fn span(t: Table) Bytes {
         return .{ .offset = t.offset - t.before, .len = t.before + size(t.entries.len) };
@@ -92,9 +95,11 @@ pub const Interface = struct {
                 // Diamonds can double the bytes at every level.
                 if (before > 1 << 20) return error.VtableOverflow;
                 try supers.append(a, .{ .trait = super.trait, .before = at, .slots = super.slots });
-                for (inner[id]) |s| if (find(supers.items, s.trait, at + s.before) == null) {
-                    try supers.append(a, .{ .trait = s.trait, .before = at + s.before, .slots = s.slots });
-                };
+                for (inner[id]) |s| {
+                    if (find(supers.items, s.trait, at + s.before) == null) {
+                        try supers.append(a, .{ .trait = s.trait, .before = at + s.before, .slots = s.slots });
+                    }
+                }
             }
             // Until a subtrait places it, `before` holds the bytes that come with it.
             own.* = .{ .trait = trait, .before = before, .slots = mine };
@@ -114,11 +119,13 @@ pub const Interface = struct {
         return if (index < super.slots.len) super.slots[index] else error.InvalidVtableSlot;
     }
 };
+
 fn find(supers: []const Super, trait: ty.Ty, before: ?u32) ?Super {
     return for (supers) |s| {
         if (s.trait == trait and (before == null or before.? == s.before)) break s;
     } else null;
 }
+
 fn size(slots: usize) u32 {
     return @intCast(entries_at + slots * 4);
 }
@@ -145,9 +152,28 @@ pub const Registry = struct {
         return (find(have.supers, trait, null) orelse return error.GapObjectUpcast).before;
     }
 
-    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, functions: usize, instances: *const calls.Instances, known: ?*const records.Table, concrete: ty.Ty, info: Info, interface: ty.Ty, shape: Interface, entries: []const ty.Ty) !void {
+    pub fn bind(
+        self: *Registry,
+        a: A,
+        ts: ty.Types,
+        module: *ssa.Module,
+        functions: usize,
+        instances: *const calls.Instances,
+        known: ?*const records.Table,
+        concrete: ty.Ty,
+        info: Info,
+        interface: ty.Ty,
+        shape: Interface,
+        entries: []const ty.Ty,
+    ) !void {
         const slots = shape.slots;
-        if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u29)) return error.InvalidVtable;
+        if (ts.tag(interface) != .dynamic or
+            entries.len == 0 or
+            entries.len != slots.len or
+            entries.len > std.math.maxInt(u29))
+        {
+            return error.InvalidVtable;
+        }
         const key: Key = .{ .source = concrete, .interface = interface };
         if (self.tables.contains(key)) return error.DuplicateVtable;
         if (self.interfaces.get(interface)) |previous| {
@@ -157,7 +183,9 @@ pub const Registry = struct {
         defer a.free(ids);
         for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
-            if (instance.symbol() != null or instance.id >= functions or ts.tag(item) != .fn_def) return error.InvalidVtable;
+            if (instance.symbol() != null or instance.id >= functions or ts.tag(item) != .fn_def) {
+                return error.InvalidVtable;
+            }
             const sig = instance.signature.get(ts);
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
@@ -175,7 +203,9 @@ pub const Registry = struct {
             const actual = signature.items(ts);
             const expected = ts.items(declaration.tys);
             for (expected) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
-            if (declaration.flags.variadic or declaration.abi != .empty or actual.len != expected.len) return error.InvalidVtableSignature;
+            if (declaration.flags.variadic or declaration.abi != .empty or actual.len != expected.len) {
+                return error.InvalidVtableSignature;
+            }
             const ends = try behind(ts, known, actual[0].term(), expected[0].term());
             if (ends.from != concrete or ends.to != interface) return error.InvalidVtableSignature;
             for (actual[1..], expected[1..]) |x, y| if (!std.meta.eql(x, y)) return error.InvalidVtableSignature;
@@ -205,13 +235,24 @@ pub const Registry = struct {
             if (at != first.? + (shape.before - back)) return error.InvalidVtable;
             if (back == 0) {
                 // An upcast goes from one of them to another.
-                try module.pieces.append(a, .{ .at = first.?, .len = @intCast(module.rodata.items.len - first.?), .alignment = 8, .global = false });
+                try module.pieces.append(a, .{
+                    .at = first.?,
+                    .len = @intCast(module.rodata.items.len - first.?),
+                    .alignment = 8,
+                    .global = false,
+                });
                 break at;
             }
             back = nearer;
         };
         self.interfaces.putAssumeCapacity(interface, shape);
-        self.tables.putAssumeCapacity(key, .{ .key = key, .offset = offset, .before = shape.before, .entries = entries, .info = info });
+        self.tables.putAssumeCapacity(key, .{
+            .key = key,
+            .offset = offset,
+            .before = shape.before,
+            .entries = entries,
+            .info = info,
+        });
     }
 };
 
@@ -223,21 +264,25 @@ pub const View = struct {
     pub fn offset(v: View) u32 {
         return v.table.offset - v.before;
     }
+
     /// Every byte that code can read from here. Upcasts go further back.
     pub fn span(v: View) Table.Bytes {
         return v.table.span();
     }
 };
+
 /// The address of a table. Upcasts read the bytes in front of it, so the reference covers them.
 pub fn address(b: *ssa.SsaBuilder, v: View) !ssa.ValueId {
     const all = v.span();
     const start = try b.reinterpret(try b.strPtr(all.offset, all.len), .u64);
     return if (v.offset() == all.offset) start else b.add(start, try b.constU64(v.offset() - all.offset));
 }
+
 pub fn table(reg: ?*const Registry, source: ty.Ty, interface: ty.Ty) !Table {
     const r = reg orelse return error.GapVtable;
     return r.tables.get(.{ .source = source, .interface = interface }) orelse error.GapVtable;
 }
+
 pub fn method(reg: ?*const Registry, item: ty.Ty) !?Method {
     const r = reg orelse return null;
     const m = r.methods.get(item) orelse return null;
@@ -265,7 +310,9 @@ pub fn receiver(c: *lower.Context, m: Method, op: g.Operand) !lower.Pair {
     }
     const t = try c.operandType(op);
     const pointer = try abi.unwrapped(c.ts, c.records, t);
-    if (try records.tail(c.ts, c.records, try places.pointee(c.ts, pointer)) != m.interface) return error.InvalidVtableReceiver;
+    if (try records.tail(c.ts, c.records, try places.pointee(c.ts, pointer)) != m.interface) {
+        return error.InvalidVtableReceiver;
+    }
     if (pointer == t) return slices.pair(c, op);
     return switch (try calls.carried(c, op, t, pointer)) {
         .pair => |p| p,
@@ -288,13 +335,16 @@ pub const Loaded = struct {
     tables: IdMap(u32, View) = .empty,
     /// `declared` is the receiver's type in the trait.
     const Entry = struct { item: ty.Ty, receiver: eval.Slot, declared: ty.Ty };
+
     pub fn deinit(self: *Loaded, a: A) void {
         self.addresses.deinit(a);
         self.tables.deinit(a);
     }
+
     pub fn metadata(self: *Loaded, frame: *eval.Frame, source: ty.Ty, interface: ty.Ty) !mem.Pointer {
         return self.view(frame, .{ .table = try table(self.registry, source, interface), .before = 0 });
     }
+
     /// The table `by` bytes before the one at `meta`.
     pub fn raise(self: *Loaded, frame: *eval.Frame, meta: mem.Pointer, by: u32) !mem.Pointer {
         if (by == 0) return meta;
@@ -302,6 +352,7 @@ pub const Loaded = struct {
         if (by > v.table.before - v.before) return error.InvalidVtable;
         return self.view(frame, .{ .table = v.table, .before = v.before + by });
     }
+
     pub fn view(self: *Loaded, frame: *eval.Frame, v: View) !mem.Pointer {
         const entry = try self.addresses.getOrPut(frame.a, v.offset());
         if (!entry.found_existing) {
@@ -312,6 +363,7 @@ pub const Loaded = struct {
         }
         return entry.value_ptr.*;
     }
+
     pub fn resolve(self: *Loaded, frame: *eval.Frame, m: Method, args: []const g.Operand) !Entry {
         if (args.len == 0) return error.InvalidVtableReceiver;
         if (m.owned) {
@@ -322,17 +374,24 @@ pub const Loaded = struct {
         }
         const src = try frame.slotOperand(args[0]);
         const pointer = try abi.unwrapped(frame.ts, frame.table, src.t);
-        if (try records.tail(frame.ts, frame.table, try places.pointee(frame.ts, pointer)) != m.interface) return error.InvalidVtableReceiver;
+        if (try records.tail(frame.ts, frame.table, try places.pointee(frame.ts, pointer)) != m.interface) {
+            return error.InvalidVtableReceiver;
+        }
         const ptr = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
-        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, frame.mem.word), src.by(frame.mem.word));
+        const meta = try frame.mem.readPointer(
+            try frame.mem.offset(src.address, frame.mem.word),
+            src.by(frame.mem.word),
+        );
         const found = try self.select(frame.ts, m, ptr, meta);
         try frame.consume(args[0], src);
         return found;
     }
+
     pub fn of(self: *const Loaded, meta: mem.Pointer) !View {
         if (meta.offset != 0) return error.NotAVtable;
         return self.tables.get(meta.id) orelse error.NotAVtable;
     }
+
     fn select(self: *Loaded, ts: ty.Types, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
         const v = try self.of(meta);
         const t = v.table;
@@ -340,14 +399,18 @@ pub const Loaded = struct {
         const have = registry.interfaces.get(t.key.interface) orelse return error.GapVtable;
         const at = try have.slot(v.before, registry.interfaces.get(m.interface) orelse return error.GapVtable, m.index);
         if (at >= t.entries.len) return error.InvalidVtableSlot;
-        return .{ .item = t.entries[at], .receiver = .{ .address = ptr, .t = t.key.source }, .declared = m.signature.items(ts)[0].term() };
+        return .{
+            .item = t.entries[at],
+            .receiver = .{ .address = ptr, .t = t.key.source },
+            .declared = m.signature.items(ts)[0].term(),
+        };
     }
 };
 
 test "rust.code virtual methods select signed relative entries and preserve receiver identity" {
     const native = @import("native_test.zig");
     const calling = @import("../../codegen/tests/calling.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -363,13 +426,31 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         var known: records.Table = .{};
         var receivers = [2]ty.Ty{ ptr, object };
         const wrapper = @import("../ids.zig").Def.fromRaw(9);
-        if (wrapped) for (&receivers, [_]u64{ 8, 16 }) |*t, bytes| {
-            const inner = t.*;
-            t.* = try ts.make(.{ .adt = .{ .def = wrapper, .args = try ts.list(&.{.of(.ty, inner)}) } });
-            try known.put(a, t.*, .{ .fields = try a.dupe(ty.Ty, &.{inner}), .info = try @import("../layout/mod.zig").held(a, .{ .size = bytes, .alignment = 8, .offsets = &.{0} }), .c = false });
-        };
-        const concrete_sig: ty.FnShape = .{ .term = try ts.list(&.{ .of(.ty, receivers[0]), .of(.ty, word), .of(.ty, word) }) };
-        const abstract_sig: ty.FnShape = .{ .term = try ts.list(&.{ .of(.ty, receivers[1]), .of(.ty, word), .of(.ty, word) }) };
+        if (wrapped) {
+            for (&receivers, [_]u64{ 8, 16 }) |*t, bytes| {
+                const inner = t.*;
+                t.* = try ts.make(.{ .adt = .{ .def = wrapper, .args = try ts.list(&.{.of(.ty, inner)}) } });
+                try known.put(a, t.*, .{
+                    .fields = try a.dupe(ty.Ty, &.{inner}),
+                    .info = try @import("../layout/mod.zig").held(a, .{
+                        .size = bytes,
+                        .alignment = 8,
+                        .offsets = &.{0},
+                    }),
+                    .c = false,
+                });
+            }
+        }
+        const concrete_sig: ty.FnShape = .{ .term = try ts.list(&.{
+            .of(.ty, receivers[0]),
+            .of(.ty, word),
+            .of(.ty, word),
+        }) };
+        const abstract_sig: ty.FnShape = .{ .term = try ts.list(&.{
+            .of(.ty, receivers[1]),
+            .of(.ty, word),
+            .of(.ty, word),
+        }) };
         var registry: Registry = .{};
         var module: ssa.Module = .{};
         var instances: calls.Instances = .{};
@@ -380,7 +461,11 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         for (0..2) |i| {
             methods[i] = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(i + 1)), .args = .no_args } });
             impls[i] = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(i + 3)), .args = .no_args } });
-            try registry.methods.put(a, methods[i], .{ .interface = interface, .index = @intCast(i), .signature = abstract_sig });
+            try registry.methods.put(a, methods[i], .{
+                .interface = interface,
+                .index = @intCast(i),
+                .signature = abstract_sig,
+            });
             const f = &functions[i];
             f.* = try native.parse(a, if (i == 0) "2 u64 u64 u64; 0 sub 1 2; ret" else "2 u64 u64 u64; 0 add 1 2; ret");
             const args = try a.dupe(g.LocalInfo, f.locals);
@@ -389,12 +474,27 @@ test "rust.code virtual methods select signed relative entries and preserve rece
             const stmt = try a.dupe(g.Statement, f.statements);
             f.statements = stmt;
             stmt[0].assign.value.binary.lhs.copy.path.len = if (wrapped) 2 else 1;
-            f.projections = if (wrapped) try a.dupe(g.Projection, &.{ .{ .field = .{ .index = 0, .ty = ptr } }, .deref }) else &.{.deref};
+            f.projections = if (wrapped)
+                try a.dupe(g.Projection, &.{ .{ .field = .{ .index = 0, .ty = ptr } }, .deref })
+            else
+                &.{.deref};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, f, .{ .records = &known }));
             try instances.put(a, impls[i], .{ .id = id, .signature = concrete_sig });
             try bodies.put(a, impls[i], f);
         }
-        try registry.bind(a, ts, &module, module.functions.items.len, &instances, &known, word, .{ .size = 8, .alignment = 8 }, interface, .{ .slots = &methods }, &impls);
+        try registry.bind(
+            a,
+            ts,
+            &module,
+            module.functions.items.len,
+            &instances,
+            &known,
+            word,
+            .{ .size = 8, .alignment = 8 },
+            interface,
+            .{ .slots = &methods },
+            &impls,
+        );
         var caller = try native.parse(a, "2 u64 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 3; 5 copy 4; goto 1; ret");
         const locals = try a.dupe(g.LocalInfo, caller.locals);
         caller.locals = locals;
@@ -404,19 +504,45 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         const stmts = try a.dupe(g.Statement, caller.statements);
         caller.statements = stmts;
         stmts[0].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .of(@fromBackingInt(1)) } };
-        stmts[1].assign.value = .{ .cast = .{ .kind = .unsize, .value = .{ .copy = .of(@fromBackingInt(3)) }, .ty = object } };
+        stmts[1].assign.value = .{ .cast = .{
+            .kind = .unsize,
+            .value = .{ .copy = .of(@fromBackingInt(3)) },
+            .ty = object,
+        } };
         caller.projections = &.{.deref};
-        stmts[2].assign.value = if (wrapped) .{ .aggregate = .{ .kind = .{ .adt = .{ .def = wrapper, .variant = 0, .args = ts.get(receivers[1]).adt.args } }, .fields = .{ .start = 2, .len = 1 } } } else .{ .ref = .{ .kind = .shared, .region = .erased, .place = .{ .local = @fromBackingInt(4), .path = .{ .len = 1 } } } };
+        stmts[2].assign.value = if (wrapped)
+            .{ .aggregate = .{
+                .kind = .{ .adt = .{ .def = wrapper, .variant = 0, .args = ts.get(receivers[1]).adt.args } },
+                .fields = .{ .start = 2, .len = 1 },
+            } }
+        else
+            .{ .ref = .{
+                .kind = .shared,
+                .region = .erased,
+                .place = .{ .local = @fromBackingInt(4), .path = .{ .len = 1 } },
+            } };
         const blocks = try a.dupe(g.BlockInfo, caller.blocks);
         caller.blocks = blocks;
-        caller.operands = &.{ .{ .copy = .of(@fromBackingInt(5)) }, .{ .copy = .of(@fromBackingInt(2)) }, .{ .copy = .of(@fromBackingInt(4)) } };
+        caller.operands = &.{
+            .{ .copy = .of(@fromBackingInt(5)) }, .{ .copy = .of(@fromBackingInt(2)) },
+            .{ .copy = .of(@fromBackingInt(4)) },
+        };
         var random = std.Random.DefaultPrng.init(199);
         const rng = random.random();
-        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
         defer scratch.deinit();
         for (methods, 0..) |m, i| {
-            blocks[0].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = m, .value = .zero_sized } }, .dest = .of(.ret), .args = .{ .len = 2 }, .target = @fromBackingInt(1), .unwind = .unreachable_ } };
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .vtables = &registry, .records = &known }));
+            blocks[0].terminator = .{ .call = .{
+                .callee = .{ .constant = .{ .ty = m, .value = .zero_sized } },
+                .dest = .of(.ret),
+                .args = .{ .len = 2 },
+                .target = @fromBackingInt(1),
+                .unwind = .unreachable_,
+            } };
+            const id = try module.addFunction(
+                a,
+                try lower.lowerWith(a, ts, &caller, .{ .vtables = &registry, .records = &known }),
+            );
             var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
@@ -424,16 +550,19 @@ test "rust.code virtual methods select signed relative entries and preserve rece
                 defer _ = scratch.reset(.retain_capacity);
                 const x = rng.int(u64);
                 const y = rng.int(u64);
-                const expected = try eval.program(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, 100, .{ .vtables = &registry, .table = &known });
-                try std.testing.expectEqual(@as(u128, if (i == 0) x -% y else x +% y), expected);
-                try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+                const expected = try eval.program(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, 100, .{
+                    .vtables = &registry,
+                    .table = &known,
+                });
+                try testing.expectEqual(@as(u128, if (i == 0) x -% y else x +% y), expected);
+                try testing.expectEqual(expected, @as(u128, run(x, y)));
             }
         }
     }
 }
 
 test "rust.code virtual every supertrait's table is whole at the distance its subtrait says" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -458,7 +587,9 @@ test "rust.code virtual every supertrait's table is whole at the distance its su
         const alone = try a.dupe(Shape, shapes[0 .. i + 1]);
         for (alone) |*s| {
             const methods = try a.dupe(u32, s.methods);
-            for (methods) |*m| m.* = @intCast(std.mem.indexOfScalar(u32, shapes[i].methods, m.*) orelse shapes[i].methods.len);
+            for (methods) |*m| {
+                m.* = @intCast(std.mem.indexOfScalar(u32, shapes[i].methods, m.*) orelse shapes[i].methods.len);
+            }
             s.methods = methods;
         }
         // Those that it does not inherit are absent from a real one.
@@ -483,14 +614,17 @@ test "rust.code virtual every supertrait's table is whole at the distance its su
     // C in D has a table of its own, with that of B before it.
     try t.expectEqual(32, find(all[4].supers, traits[3], null).?.before);
     try t.expectEqual(56, all[4].before);
-    for (all) |object| for (object.supers) |super| {
-        const own = all[std.mem.indexOfScalar(ty.Ty, &traits, super.trait).?];
-        try t.expectEqual(own.slots.len, super.slots.len);
-        try t.expect(super.before + own.before <= object.before);
-        // Each cast from the supertrait lands on a table of the object with the same slots.
-        for (own.supers) |next| {
-            const far = find(object.supers, next.trait, super.before + next.before) orelse return error.MissingTable;
-            for (next.slots, far.slots) |inside, slot| try t.expectEqual(slot, super.slots[inside]);
+    for (all) |object| {
+        for (object.supers) |super| {
+            const own = all[std.mem.indexOfScalar(ty.Ty, &traits, super.trait).?];
+            try t.expectEqual(own.slots.len, super.slots.len);
+            try t.expect(super.before + own.before <= object.before);
+            // Each cast from the supertrait lands on a table of the object with the same slots.
+            for (own.supers) |next| {
+                const far = find(object.supers, next.trait, super.before + next.before) orelse
+                    return error.MissingTable;
+                for (next.slots, far.slots) |inside, slot| try t.expectEqual(slot, super.slots[inside]);
+            }
         }
-    };
+    }
 }

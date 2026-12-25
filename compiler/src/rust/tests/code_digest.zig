@@ -3,8 +3,12 @@ const std = @import("std");
 const mono = @import("../mono/mod.zig");
 const compile = @import("../compile.zig");
 const programs = @import("programs.zig");
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 
-const header = mono.closure_fixture[0..std.mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+const header = mono.closure_fixture[0..mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\impl Duplicable for bool {}
     \\impl Duplicable for u32 {}
     \\impl<T: PointeeSized> Duplicable for &T {}
@@ -30,7 +34,7 @@ const Pair = struct {
 };
 
 fn expectPairs(pairs: []const Pair, same: bool) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var failed = false;
     for (pairs) |pair| {
@@ -43,11 +47,11 @@ fn expectPairs(pairs: []const Pair, same: bool) !void {
             \\
         , .{ pair.one, pair.two });
         programs.expectProgram(header, source, if (same) 1 else 2) catch |err| {
-            std.debug.print("{s}: {t}\n", .{ pair.what, err });
+            debug.print("{s}: {t}\n", .{ pair.what, err });
             failed = true;
         };
     }
-    try std.testing.expect(!failed);
+    try testing.expect(!failed);
 }
 
 test "rust.digest what changes no meaning changes no digest" {
@@ -110,7 +114,11 @@ test "rust.digest a change in anything that is reached changes the digest" {
             .one = "fn b(n: i32) -> i32 { n + 2 } fn a(n: i32) -> i32 { b(n) } pub fn go(n: i32) -> i32 { a(n) }",
             .two = "fn b(n: i32) -> i32 { n * 2 } fn a(n: i32) -> i32 { b(n) } pub fn go(n: i32) -> i32 { a(n) }",
         },
-        .{ .what = "a type", .one = "pub fn go(n: i32) -> bool { n < 4 }", .two = "pub fn go(n: u32) -> bool { n < 4 }" },
+        .{
+            .what = "a type",
+            .one = "pub fn go(n: i32) -> bool { n < 4 }",
+            .two = "pub fn go(n: u32) -> bool { n < 4 }",
+        },
         .{
             .what = "an entry of a table",
             .one = "const T: [i32; 3] = [1, 2, 3]; pub fn go(i: usize) -> i32 { T[i] }",
@@ -192,7 +200,11 @@ test "rust.digest code that is not known is refused at its place" {
         },
         .{
             .source = "pub trait Get { fn get(&self) -> i32; }\npub fn go(x: &dyn Get) -> i32 { x.get() }",
-            .says = &.{ "`entry::one::go` calls a method of a trait object", "an argument can bring one", "entry.rs:3:35" },
+            .says = &.{
+                "`entry::one::go` calls a method of a trait object",
+                "an argument can bring one",
+                "entry.rs:3:35",
+            },
         },
         .{
             .source = "pub struct Job { run: fn() -> i32 } pub fn go(x: &Job) -> i32 { (x.run)() }",
@@ -215,49 +227,80 @@ test "rust.digest code that is not known is refused at its place" {
             .says = &.{ "`entry::one::go` calls the foreign function `outside`", "entry.rs:2:" },
         },
         // The constant would have itself in it.
-        .{ .source = "const OWN: [u64; 4] = digest(go); pub fn go() -> bool { equal(OWN, OWN) }", .err = error.ConstantCycle, .says = &.{} },
+        .{
+            .source = "const OWN: [u64; 4] = digest(go); pub fn go() -> bool { equal(OWN, OWN) }",
+            .err = error.ConstantCycle,
+            .says = &.{},
+        },
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const lines = std.mem.count(u8, header, "\n");
+    const lines = mem.count(u8, header, "\n");
     var failed = false;
     for (cases) |case| {
-        const source = try std.mem.concat(a, u8, &.{ header, "mod one { use super::*;\n", case.source, "\n}\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { const D: [u64; 4] = digest(one::go); if D[0] == 0 { 1 } else { 0 } }" });
+        const source = try mem.concat(
+            a,
+            u8,
+            &.{
+                header,
+                "mod one { use super::*;\n",
+                case.source,
+                "\n}\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { const D: [u64; 4] = digest(one::go); if D[0] == 0 { 1 } else { 0 } }",
+            },
+        );
         var product: mono.Product = .{};
         const got: anyerror!void = compile.single(a, source, null, &product);
         const said = product.fault orelse "nothing";
         if (got) |_| {
-            std.debug.print("not refused: {s}\n", .{case.source});
+            debug.print("not refused: {s}\n", .{case.source});
             failed = true;
         } else |err| if (err != case.err) {
-            std.debug.print("{s}\n  {t}: {s}\n", .{ case.source, err, said });
+            debug.print("{s}\n  {t}: {s}\n", .{ case.source, err, said });
             failed = true;
         } else for (case.says) |part| {
             // The header stands before each of them.
-            const wanted = if (std.mem.startsWith(u8, part, "entry.rs:")) try std.fmt.allocPrint(a, "entry.rs:{d}{s}", .{ lines + try std.fmt.parseInt(usize, part["entry.rs:".len..][0..1], 10), part["entry.rs:".len + 1 ..] }) else part;
-            if (std.mem.find(u8, said, wanted) != null) continue;
-            std.debug.print("{s}\n  {t}: {s}\n  has no \"{s}\"\n", .{ case.source, err, said, wanted });
+            const wanted = if (mem.startsWith(u8, part, "entry.rs:"))
+                try std.fmt.allocPrint(a, "entry.rs:{d}{s}", .{
+                    lines + try std.fmt.parseInt(usize, part["entry.rs:".len..][0..1], 10),
+                    part["entry.rs:".len + 1 ..],
+                })
+            else
+                part;
+            if (mem.find(u8, said, wanted) != null) continue;
+            debug.print("{s}\n  {t}: {s}\n  has no \"{s}\"\n", .{ case.source, err, said, wanted });
             failed = true;
         }
     }
-    try std.testing.expect(!failed);
+    try testing.expect(!failed);
 }
 
 test "rust.digest names the call of this crate that leads to code that is not known" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const public = try std.mem.replaceOwned(u8, a, header, "\nconst fn digest", "\npub const fn digest");
-    const dep = try std.mem.concat(a, u8, &.{ public, "pub fn on(f: fn() -> i32) -> i32 { inner(f) } fn inner(f: fn() -> i32) -> i32 { f() }" });
-    const source = "#![feature(no_core)] #![no_core] #![no_main]\nfn go(f: fn() -> i32) -> i32 { dep::on(f) }\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { const D: [u64; 4] = dep::digest(go); if D[0] == 0 { 1 } else { 0 } }";
+    const public = try mem.replaceOwned(u8, a, header, "\nconst fn digest", "\npub const fn digest");
+    const dep = try mem.concat(
+        a,
+        u8,
+        &.{ public, "pub fn on(f: fn() -> i32) -> i32 { inner(f) } fn inner(f: fn() -> i32) -> i32 { f() }" },
+    );
+    const source =
+        "#![feature(no_core)] #![no_core] #![no_main]\nfn go(f: fn() -> i32) -> i32 { dep::on(f) }\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { const D: [u64; 4] = dep::digest(go); if D[0] == 0 { 1 } else { 0 } }";
     var s = try @import("../session.zig").Session.init(a, &.{});
     var product: mono.Product = .{};
-    errdefer std.debug.print("{?s}\n", .{product.fault});
+    errdefer debug.print("{?s}\n", .{product.fault});
     const below = try compile.add(&s, dep, &product, .rust2024, &.{});
-    try std.testing.expectError(error.UnknownCode, compile.onTop(a, &s, source, null, &product, .rust2024, &.{.{ .name = "dep", .crate = below }}));
-    try std.testing.expect(std.mem.find(u8, product.fault.?, "a call in `entry::go`, at entry.rs:2:") != null);
-    try std.testing.expect(std.mem.find(u8, product.fault.?, "leads to `entry::inner`, which calls a function pointer") != null);
+    try testing.expectError(
+        error.UnknownCode,
+        compile.onTop(a, &s, source, null, &product, .rust2024, &.{.{ .name = "dep", .crate = below }}),
+    );
+    try testing.expect(mem.find(u8, product.fault.?, "a call in `entry::go`, at entry.rs:2:") != null);
+    try testing.expect(mem.find(
+        u8,
+        product.fault.?,
+        "leads to `entry::inner`, which calls a function pointer",
+    ) != null);
 }
 
 test "rust.digest is one number on every target" {
@@ -272,16 +315,20 @@ test "rust.digest is one number on every target" {
         \\static D: [u64; 4] = digest(work);
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { let d = &D; if d[0] == 0 { 1 } else { 0 } }
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var first: ?[]const u8 = null;
-    for ([_]struct { @FieldType(mono.Product, "target"), []const u8 }{ .{ .aapcs64, "linux" }, .{ .sysv, "linux" }, .{ .win64, "windows" } }) |target| {
+    for ([_]struct { @FieldType(mono.Product, "target"), []const u8 }{
+        .{ .aapcs64, "linux" },
+        .{ .sysv, "linux" },
+        .{ .win64, "windows" },
+    }) |target| {
         var product: mono.Product = .{ .target = target[0], .cfg = &.{.{ .key = "target_os", .value = target[1] }} };
-        errdefer std.debug.print("{s}: {?s}\n", .{ target[1], product.fault });
+        errdefer debug.print("{s}: {?s}\n", .{ target[1], product.fault });
         try compile.single(a, source, null, &product);
-        const data = try std.mem.concat(a, u8, &.{ product.module.rodata.items, product.module.globals.items });
-        try std.testing.expect(data.len >= 32);
-        if (first) |known| try std.testing.expectEqualSlices(u8, known, data) else first = data;
+        const data = try mem.concat(a, u8, &.{ product.module.rodata.items, product.module.globals.items });
+        try testing.expect(data.len >= 32);
+        if (first) |known| try testing.expectEqualSlices(u8, known, data) else first = data;
     }
 }

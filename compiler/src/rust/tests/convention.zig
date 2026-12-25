@@ -14,8 +14,50 @@ const Table = lower.calls.records_api.Table;
 const Target = abi.Target;
 const A = std.mem.Allocator;
 const t = std.testing;
+const native_test = @import("../code/native_test.zig");
+const Random = std.Random;
+const debug = std.debug;
 
-const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge, Lone, Three, Plane, Trio, Rect, Nested, Odd, Twelve, Mixed, Slice, Floats, Pairs, Twin, Row, Wide, Empty };
+const Kind = enum {
+    u8,
+    i8,
+    u16,
+    i16,
+    u32,
+    i32,
+    u64,
+    i64,
+    u128,
+    f16,
+    f32,
+    f64,
+    f128,
+    Bytes,
+    Small,
+    Singles,
+    Words,
+    Doubles,
+    WordDouble,
+    DoubleWord,
+    Large,
+    Huge,
+    Lone,
+    Three,
+    Plane,
+    Trio,
+    Rect,
+    Nested,
+    Odd,
+    Twelve,
+    Mixed,
+    Slice,
+    Floats,
+    Pairs,
+    Twin,
+    Row,
+    Wide,
+    Empty,
+};
 
 const Bytes = extern struct { a: u8, b: u8 };
 const Small = extern struct { a: u8, b: u32 };
@@ -34,10 +76,11 @@ const Nested = extern struct { a: u32, b: extern struct { a: u32 } };
 const Odd = extern struct { a: [3]u8 };
 const Twelve = extern struct { a: [3]u32 };
 const Mixed = extern struct { a: f32, b: u32, c: Lone };
-/// On our side the floats are in arrays, `ArrayOf`. A C convention sees no difference, but Zig 0.17.1 passes such an array
-/// in integer registers on arm64, so its side names each float.
+/// On our side the floats are in arrays, `ArrayOf`. A C convention sees no difference, but Zig 0.17.1 passes such an
+/// array in integer registers on arm64, so its side names each float.
 const Floats = Plane;
 const Pairs = Rect;
+
 fn ArrayOf(comptime kind: Kind) type {
     return switch (kind) {
         .Floats => extern struct { a: [4]f32 },
@@ -46,6 +89,7 @@ fn ArrayOf(comptime kind: Kind) type {
         else => Zig(kind),
     };
 }
+
 const Wide = extern struct { a: u128 };
 /// `&[u8]` on our side.
 const Slice = extern struct { a: u64, b: u64 };
@@ -88,7 +132,7 @@ const signatures = blk: {
     // kind is only there, as is the empty record, which win64 refuses.
     const every = std.enums.values(Kind);
     const kinds = every[0 .. every.len - 2];
-    std.debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Empty);
+    debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Empty);
     var out: [kinds.len + 24]Signature = undefined;
     for (kinds, out[0..kinds.len]) |kind, *s| s.* = all(kind);
     var state: u32 = 0x1221;
@@ -135,9 +179,25 @@ fn Callee(comptime s: Signature, comptime target: Target) type {
     const cc = native.callerConvention(target);
     const Result = native.Returned(Zig(s.result), target);
     return struct {
-        fn run(p: *Frame(s), a0: native.Passed(Zig(k[0])), a1: native.Passed(Zig(k[1])), a2: native.Passed(Zig(k[2])), a3: native.Passed(Zig(k[3])), a4: native.Passed(Zig(k[4])), a5: native.Passed(Zig(k[5])), a6: native.Passed(Zig(k[6])), a7: native.Passed(Zig(k[7])), a8: native.Passed(Zig(k[8])), a9: native.Passed(Zig(k[9])), a10: native.Passed(Zig(k[10])), a11: native.Passed(Zig(k[11]))) callconv(cc) Result {
+        fn run(
+            p: *Frame(s),
+            a0: native.Passed(Zig(k[0])),
+            a1: native.Passed(Zig(k[1])),
+            a2: native.Passed(Zig(k[2])),
+            a3: native.Passed(Zig(k[3])),
+            a4: native.Passed(Zig(k[4])),
+            a5: native.Passed(Zig(k[5])),
+            a6: native.Passed(Zig(k[6])),
+            a7: native.Passed(Zig(k[7])),
+            a8: native.Passed(Zig(k[8])),
+            a9: native.Passed(Zig(k[9])),
+            a10: native.Passed(Zig(k[10])),
+            a11: native.Passed(Zig(k[11])),
+        ) callconv(cc) Result {
             const out = p.seen;
-            inline for (0..arity) |i| @field(out, name(i)) = native.as(Zig(k[i]), .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 }[i]);
+            inline for (0..arity) |i| {
+                @field(out, name(i)) = native.as(Zig(k[i]), .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 }[i]);
+            }
             return native.as(Result, p.returned);
         }
     };
@@ -159,31 +219,66 @@ const Types = struct {
         if (self.table.contains(term)) return term;
         const infos = try self.a.alloc(layout.Layout, fields.len);
         for (fields, infos) |field, *info| {
-            const e = if (self.ts.tag(field) == .ptr) layout.known(.u64, 8).extent() else try @import("../code/values.zig").layoutOf(self.ts, &self.table, field);
+            const e = if (self.ts.tag(field) == .ptr)
+                layout.known(.u64, 8).extent()
+            else
+                try @import("../code/values.zig").layoutOf(self.ts, &self.table, field);
             info.* = .{ .size = e.size, .alignment = e.alignment, .class = e.class, .metadata = e.metadata };
         }
-        try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, fields), .info = try layout.held(self.a, try layout.record(self.a, infos, .{ .c = true })), .c = true });
+        try self.table.put(self.a, term, .{
+            .fields = try self.a.dupe(ty.Ty, fields),
+            .info = try layout.held(self.a, try layout.record(self.a, infos, .{ .c = true })),
+            .c = true,
+        });
         return term;
     }
+
     fn of(self: *Types, comptime kind: Kind) !ty.Ty {
-        if (kind == .Slice) return self.ts.make(.{ .ref = .{ .region = .re_erased, .ty = try self.ts.make(.{ .slice = .{ .elem = .prim(.u8) } }), .mutability = .not } });
+        if (kind == .Slice) {
+            return self.ts.make(.{ .ref = .{
+                .region = .re_erased,
+                .ty = try self.ts.make(.{ .slice = .{ .elem = .prim(.u8) } }),
+                .mutability = .not,
+            } });
+        }
         if (kind == .Twin) {
-            const term = try self.ts.make(.{ .tuple = .{ .elems = try self.ts.list(&.{ .of(.ty, .prim(.u32)), .of(.ty, .prim(.u64)) }) } });
+            const term = try self.ts.make(.{ .tuple = .{ .elems = try self.ts.list(&.{
+                .of(.ty, .prim(.u32)),
+                .of(.ty, .prim(.u64)),
+            }) } });
             const infos = [_]layout.Layout{ layout.known(.u32, 8).*, layout.known(.u64, 8).* };
-            if (!self.table.contains(term)) try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, &.{ .prim(.u32), .prim(.u64) }), .info = try layout.held(self.a, try layout.record(self.a, &infos, .{})), .c = false });
+            if (!self.table.contains(term)) {
+                try self.table.put(self.a, term, .{
+                    .fields = try self.a.dupe(ty.Ty, &.{ .prim(.u32), .prim(.u64) }),
+                    .info = try layout.held(self.a, try layout.record(self.a, &infos, .{})),
+                    .c = false,
+                });
+            }
             return term;
         }
         return self.zig(ArrayOf(kind), @as(u32, 100) + 100 * @as(u32, @backingInt(kind)));
     }
+
     /// `def` and the numbers after it name the record and the records in it.
     fn zig(self: *Types, comptime T: type, def: u32) !ty.Ty {
         switch (@typeInfo(T)) {
             .@"struct" => |info| {
                 var fields: [info.field_types.len]ty.Ty = undefined;
-                inline for (info.field_types, &fields, 1..) |F, *field, i| field.* = try self.zig(F, def + 10 * @as(u32, i));
+                inline for (info.field_types, &fields, 1..) |F, *field, i| {
+                    field.* = try self.zig(F, def + 10 * @as(u32, i));
+                }
                 return self.record(def, &fields);
             },
-            .array => |info| return self.ts.make(.{ .array = .{ .elem = try self.zig(info.child, def), .len = try self.ts.make(.{ .ct_int = .{ .ty = .prim(.usize), .w0 = info.len, .w1 = 0, .w2 = 0, .w3 = 0 } }) } }),
+            .array => |info| return self.ts.make(.{ .array = .{
+                .elem = try self.zig(info.child, def),
+                .len = try self.ts.make(.{ .ct_int = .{
+                    .ty = .prim(.usize),
+                    .w0 = info.len,
+                    .w1 = 0,
+                    .w2 = 0,
+                    .w3 = 0,
+                } }),
+            } }),
             else => return .prim(@field(ty.Prim, @typeName(T))),
         }
     }
@@ -206,7 +301,10 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
     const result = try types.of(s.result);
     fields[arity] = result;
     fields[arity + 1] = result;
-    const ptr = try ts.make(.{ .ptr = .{ .ty = try ts.make(.{ .adt = .{ .def = .fromRaw(def), .args = .no_args } }), .mutability = .mut } });
+    const ptr = try ts.make(.{ .ptr = .{
+        .ty = try ts.make(.{ .adt = .{ .def = .fromRaw(def), .args = .no_args } }),
+        .mutability = .mut,
+    } });
     fields[arity + 2] = ptr;
     _ = try types.record(def, &fields);
     var tys: [arity + 2]ty.Arg = undefined;
@@ -227,12 +325,12 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
             return p;
         }
     };
-    const origin = (try @import("../code/native_test.zig").parse(a, "0 u64; ret")).locals[0].origin;
+    const origin = (try native_test.parse(a, "0 u64; ret")).locals[0].origin;
     const origins = try a.alloc(@TypeOf(origin), arity + 2);
     @memset(origins, origin);
 
     // Locals: result, target, p, then a copy of every argument and the received value.
-    var caller = try @import("../code/native_test.zig").parse(a, "2 u64 u64 u64; goto 1; ret");
+    var caller = try native_test.parse(a, "2 u64 u64 u64; goto 1; ret");
     const cl = try a.alloc(g.LocalInfo, 3 + arity + 1);
     @memset(cl, .{ .ty = word, .mutable = true, .origin = origin });
     cl[0].ty = .unit;
@@ -248,7 +346,10 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
         cs[i] = .{ .assign = .{ .place = local(3 + i), .value = .{ .use = .{ .copy = Path.member(2, i) } } } };
         operands[1 + i] = .{ .copy = local(3 + i) };
     }
-    cs[arity] = .{ .assign = .{ .place = Path.member(2, arity + 1), .value = .{ .use = .{ .copy = local(3 + arity) } } } };
+    cs[arity] = .{ .assign = .{
+        .place = Path.member(2, arity + 1),
+        .value = .{ .use = .{ .copy = local(3 + arity) } },
+    } };
     caller.statements = cs;
     caller.statement_origins = origins[0..cs.len];
     caller.operands = operands;
@@ -264,7 +365,7 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
     });
 
     // Locals: result, p, the arguments, then `p.seen`.
-    var callee = try @import("../code/native_test.zig").parse(a, "1 u64 u64; ret");
+    var callee = try native_test.parse(a, "1 u64 u64; ret");
     const el = try a.alloc(g.LocalInfo, 2 + arity + 1);
     @memset(el, .{ .ty = word, .mutable = true, .origin = origin });
     el[0].ty = result;
@@ -276,15 +377,23 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
     callee.projections = projections;
     const es = try a.alloc(g.Statement, arity + 2);
     es[0] = .{ .assign = .{ .place = local(2 + arity), .value = .{ .use = .{ .copy = Path.member(1, arity + 2) } } } };
-    for (0..arity) |i| es[1 + i] = .{ .assign = .{ .place = Path.member(2 + arity, i), .value = .{ .use = .{ .copy = local(2 + i) } } } };
+    for (0..arity) |i| {
+        es[1 + i] = .{ .assign = .{
+            .place = Path.member(2 + arity, i),
+            .value = .{ .use = .{ .copy = local(2 + i) } },
+        } };
+    }
     es[arity + 1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .copy = Path.member(1, arity) } } } };
     callee.statements = es;
     callee.statement_origins = origins;
-    callee.blocks = try a.dupe(g.BlockInfo, &.{.{ .origin = origin, .statements = .{ .len = arity + 2 }, .terminator = .return_ }});
+    callee.blocks = try a.dupe(
+        g.BlockInfo,
+        &.{.{ .origin = origin, .statements = .{ .len = arity + 2 }, .terminator = .return_ }},
+    );
     return .{ .sig = sig, .caller = caller, .callee = callee };
 }
 
-fn fill(rng: std.Random, value: anytype) void {
+fn fill(rng: Random, value: anytype) void {
     switch (@typeInfo(@TypeOf(value.*))) {
         .int => value.* = rng.int(@TypeOf(value.*)),
         // Every bit but one that no infinity or NaN is without.
@@ -307,11 +416,28 @@ fn Convention(comptime target: Target, comptime system: Target, comptime s: Sign
 
         fn call(p: *F, callee: usize) void {
             const run: *const @TypeOf(Callee(s, target).run) = @ptrFromInt(callee);
-            p.received = native.as(Zig(s.result), run(p, native.pass(p.a0), native.pass(p.a1), native.pass(p.a2), native.pass(p.a3), native.pass(p.a4), native.pass(p.a5), native.pass(p.a6), native.pass(p.a7), native.pass(p.a8), native.pass(p.a9), native.pass(p.a10), native.pass(p.a11)));
+            p.received = native.as(
+                Zig(s.result),
+                run(
+                    p,
+                    native.pass(p.a0),
+                    native.pass(p.a1),
+                    native.pass(p.a2),
+                    native.pass(p.a3),
+                    native.pass(p.a4),
+                    native.pass(p.a5),
+                    native.pass(p.a6),
+                    native.pass(p.a7),
+                    native.pass(p.a8),
+                    native.pass(p.a9),
+                    native.pass(p.a10),
+                    native.pass(p.a11),
+                ),
+            );
         }
 
-        fn check(comptime what: []const u8, rng: std.Random, caller: ?Caller, callee: usize) !void {
-            errdefer std.debug.print("{s} {s} args {any} result {t}\n", .{ @tagName(target), what, s.args, s.result });
+        fn check(comptime what: []const u8, rng: Random, caller: ?Caller, callee: usize) !void {
+            errdefer debug.print("{s} {s} args {any} result {t}\n", .{ @tagName(target), what, s.args, s.result });
             for (0..32) |_| {
                 var in: F = undefined;
                 var seen: F = undefined;
@@ -322,7 +448,7 @@ fn Convention(comptime target: Target, comptime system: Target, comptime s: Sign
                 in.seen = &seen;
                 if (caller) |run| run(callee, &in) else call(&in, callee);
                 inline for (0..arity) |i| {
-                    errdefer std.debug.print("argument {d}\n", .{i});
+                    errdefer debug.print("argument {d}\n", .{i});
                     try t.expectEqual(@field(in, name(i)), @field(seen, name(i)));
                 }
                 try t.expectEqual(in.returned, in.received);
@@ -406,13 +532,16 @@ test "rust.code convention rows place arguments and results as their documents s
             .win64 = "g0 g1 *g2 *g3 *[0] *[8] [16:8]",
             .wasm32 = "g0 g1 *g2 *g3 *g4 *g5 v0",
         }) },
-        .{ .args = &.{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .Doubles, .f64, .Singles, .f32, .u8 }, .expected = .init(.{
-            .apple_arm64 = "v0 v1 v2 v3 v4 v5 v6 [0:16] [16:8] [24:8] [32:4] g0",
-            .aapcs64 = "v0 v1 v2 v3 v4 v5 v6 [0:16] [16:8] [24:8] [32:4] g0",
-            .sysv = "v0 v1 v2 v3 v4 v5 v6 [0:16] v7 [16:8] [24:4] g0",
-            .win64 = "v0 v1 v2 v3 [0:8] [8:8] [16:8] *[24] [32:8] [40:8] [48:4] [56:1]",
-            .wasm32 = "v0 v1 v2 v3 v4 v5 v6 *g0 v7 g1 v8 g2",
-        }) },
+        .{
+            .args = &.{ .f64, .f64, .f64, .f64, .f64, .f64, .f64, .Doubles, .f64, .Singles, .f32, .u8 },
+            .expected = .init(.{
+                .apple_arm64 = "v0 v1 v2 v3 v4 v5 v6 [0:16] [16:8] [24:8] [32:4] g0",
+                .aapcs64 = "v0 v1 v2 v3 v4 v5 v6 [0:16] [16:8] [24:8] [32:4] g0",
+                .sysv = "v0 v1 v2 v3 v4 v5 v6 [0:16] v7 [16:8] [24:4] g0",
+                .win64 = "v0 v1 v2 v3 [0:8] [8:8] [16:8] *[24] [32:8] [40:8] [48:4] [56:1]",
+                .wasm32 = "v0 v1 v2 v3 v4 v5 v6 *g0 v7 g1 v8 g2",
+            }),
+        },
         // Checked against clang: Apple packs scalars and float records, never other records.
         .{ .args = &.{ .Words, .Words, .Words, .Words, .u8, .Bytes, .Bytes, .u8 }, .expected = .init(.{
             .apple_arm64 = "g0+g1 g2+g3 g4+g5 g6+g7 [0:1] [8:2] [16:2] [24:1]",
@@ -486,8 +615,11 @@ test "rust.code convention rows place arguments and results as their documents s
             inline else => |k| try types.of(k),
         };
         for (std.enums.values(Target)) |target| {
-            errdefer std.debug.print("{t}\n", .{target});
-            try t.expectEqualStrings(row.expected.get(target), try describe(a, types.ts, &types.table, target, args, row.named));
+            errdefer debug.print("{t}\n", .{target});
+            try t.expectEqualStrings(
+                row.expected.get(target),
+                try describe(a, types.ts, &types.table, target, args, row.named),
+            );
         }
     }
     // `*` marks a result in memory, before the type that the call itself returns.
@@ -516,16 +648,27 @@ test "rust.code convention rows place arguments and results as their documents s
     }) |row| {
         var out: std.Io.Writer.Allocating = .init(a);
         for (std.enums.values(Target), 0..) |target, i| {
-            const plan = try abi.Plan.init(types.ts, try types.of(row[0]), target, .{ .records = &types.table, .target = target });
+            const plan = try abi.Plan.init(types.ts, try types.of(row[0]), target, .{
+                .records = &types.table,
+                .target = target,
+            });
             if (i != 0) try out.writer.writeByte(' ');
             try out.writer.print("{s}{t}", .{ if (plan.indirect or plan.indirect_pair) "*" else "", plan.output });
         }
-        errdefer std.debug.print("{t}\n", .{row[0]});
+        errdefer debug.print("{t}\n", .{row[0]});
         try t.expectEqualStrings(row[1], out.written());
     }
 }
 
-fn agree(comptime target: Target, comptime system: Target, comptime s: Signature, a: A, types: *Types, built: *const Built, rng: std.Random) !bool {
+fn agree(
+    comptime target: Target,
+    comptime system: Target,
+    comptime s: Signature,
+    a: A,
+    types: *Types,
+    built: *const Built,
+    rng: Random,
+) !bool {
     const ts = types.ts;
     if (target == .sysv and host.zig_backend == .stage2_llvm) {
         // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
@@ -543,12 +686,22 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
         // Zig cannot call AAPCS code here, so run what Apple places alike.
         var args: [arity + 1]ty.Ty = undefined;
         for (&args, ts.items(ts.get(built.sig).sig.tys)[0 .. arity + 1]) |*arg, item| arg.* = item.term();
-        if (!std.mem.eql(u8, try describe(a, ts, &types.table, .aapcs64, &args, 99), try describe(a, ts, &types.table, .apple_arm64, &args, 99))) return false;
+        if (!std.mem.eql(
+            u8,
+            try describe(a, ts, &types.table, .aapcs64, &args, 99),
+            try describe(a, ts, &types.table, .apple_arm64, &args, 99),
+        )) {
+            return false;
+        }
     }
-    errdefer std.debug.print("{t} on {t} args {any} result {t}\n", .{ target, system, s.args, s.result });
+    errdefer debug.print("{t} on {t} args {any} result {t}\n", .{ target, system, s.args, s.result });
     const C = Convention(target, system, s);
     const zig_callee = @intFromPtr(&Callee(s, target).run);
-    const opts: abi.Options = .{ .records = &types.table, .c_abi = .only(c_symbol, if (target == system) "C" else if (target == .sysv) "sysv64" else "win64"), .target = system };
+    const opts: abi.Options = .{
+        .records = &types.table,
+        .c_abi = .only(c_symbol, if (target == system) "C" else if (target == .sysv) "sysv64" else "win64"),
+        .target = system,
+    };
     var exported = opts;
     exported.export_c = target;
     var module: ssa.Module = .{};
@@ -556,11 +709,13 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
     const callee = try module.addFunction(a, try lower.lowerWith(a, ts, &built.callee, exported));
     var forward = try @import("../mono/dispatch.zig").thunk(a, ts, try .ofSig(ts, built.sig), 0, opts);
     // The linker's part: the foreign symbol is a function of this test.
-    for (forward.insts.items(.op), forward.insts.items(.lhs), forward.insts.items(.rhs)) |*op, *lo, *hi| if (op.* == .extern_addr) {
-        op.* = .const_u64;
-        lo.* = @truncate(zig_callee);
-        hi.* = @truncate(zig_callee >> 32);
-    };
+    for (forward.insts.items(.op), forward.insts.items(.lhs), forward.insts.items(.rhs)) |*op, *lo, *hi| {
+        if (op.* == .extern_addr) {
+            op.* = .const_u64;
+            lo.* = @truncate(zig_callee);
+            hi.* = @truncate(zig_callee >> 32);
+        }
+    }
     const thunk = try module.addFunction(a, forward);
     for (module.functions.items) |*f| try ssa.validateFunc(a, f, &module);
     var code = try native.publishAbi(a, &module, system);
@@ -577,7 +732,7 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
 
 test "rust.code convention calls, exports and thunks agree with Zig in both directions" {
     if (native.callable.len == 0) return error.SkipZigTest;
-    var random = std.Random.DefaultPrng.init(0x1221);
+    var random = Random.DefaultPrng.init(0x1221);
     const rng = random.random();
     var ran: usize = 0;
     inline for (signatures) |s| {
@@ -587,10 +742,14 @@ test "rust.code convention calls, exports and thunks agree with Zig in both dire
         var types = try setup(a);
         defer types.ts.global.deinit();
         const built = try build(&types, s, 1);
-        inline for (native.callable) |target| inline for (native.callable) |system| {
-            // Only x86-64 code can name the convention of another system.
-            if (target == system or @import("builtin").cpu.arch == .x86_64) ran += @intFromBool(try agree(target, system, s, a, &types, &built, rng));
-        };
+        inline for (native.callable) |target| {
+            inline for (native.callable) |system| {
+                // Only x86-64 code can name the convention of another system.
+                if (target == system or host.cpu.arch == .x86_64) {
+                    ran += @intFromBool(try agree(target, system, s, a, &types, &built, rng));
+                }
+            }
+        }
     }
     try t.expect(ran >= signatures.len);
 }

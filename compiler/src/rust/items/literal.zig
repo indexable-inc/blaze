@@ -58,7 +58,8 @@ pub fn check(q: anytype, d: Def) Error!void {
 
 fn validate(q: anytype, d: Def) Error!Constructor {
     const inherent = "#[blaze::literal] requires an inherent fn";
-    const signature = "#[blaze::literal] requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
+    const signature =
+        "#[blaze::literal] requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
     const local = "#[blaze::literal] requires a local type";
     const parent = q.parent(d) orelse return q.fail(d, inherent);
     if (q.kind(d) != .assoc_fn or q.kind(parent) != .impl or q.node(parent).item_impl.trait != .none)

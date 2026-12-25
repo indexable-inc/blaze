@@ -21,29 +21,25 @@ pub fn mapStatement(m: anytype, st: g.Statement) !g.Statement {
         .set_discriminant => |x| .{ .set_discriminant = .{ .place = try m.place(x.place), .variant = x.variant } },
         .storage_live => |l| .{ .storage_live = (try m.place(.of(l))).local },
         .storage_dead => |l| .{ .storage_dead = (try m.place(.of(l))).local },
-        .assume => |op| .{ .assume = try mapOperand(m, op) },
-        .copy_nonoverlapping => |x| .{ .copy_nonoverlapping = .{ .from = try mapOperand(m, x.from), .to = try mapOperand(m, x.to), .count = try mapOperand(m, x.count) } },
+        .assume => |op| .{ .assume = try op.at(m) },
+        .copy_nonoverlapping => |x| .{ .copy_nonoverlapping = .{
+            .from = try x.from.at(m),
+            .to = try x.to.at(m),
+            .count = try x.count.at(m),
+        } },
         .fake_read, .ascribe, .mention => error.BorrowStatementAfterLowering,
-    };
-}
-
-pub fn mapOperand(m: anytype, op: g.Operand) !g.Operand {
-    return switch (op) {
-        .copy => |p| .{ .copy = try m.place(p) },
-        .move => |p| .{ .move = try m.place(p) },
-        .constant => op,
     };
 }
 
 fn mapValue(m: anytype, v: g.Rvalue) !g.Rvalue {
     var out = v;
     switch (out) {
-        .use => |*x| x.* = try mapOperand(m, x.*),
-        inline .repeat, .cast, .unary => |*x| x.value = try mapOperand(m, x.value),
+        .use => |*x| x.* = try x.*.at(m),
+        inline .repeat, .cast, .unary => |*x| x.value = try x.value.at(m),
         inline .ref, .raw_ref => |*x| x.place = try m.place(x.place),
         inline .binary, .checked, .unchecked => |*x| {
-            x.lhs = try mapOperand(m, x.lhs);
-            x.rhs = try mapOperand(m, x.rhs);
+            x.lhs = try x.lhs.at(m);
+            x.rhs = try x.rhs.at(m);
         },
         .discriminant => |*x| x.* = try m.place(x.*),
         .aggregate => |*x| x.fields = try m.list(x.fields),
@@ -59,7 +55,7 @@ pub fn mapTerminator(m: anytype, t: g.Terminator) !g.Terminator {
     switch (out) {
         .goto => |*x| x.* = try m.to(x.*),
         .switch_int => |*x| {
-            x.value = try mapOperand(m, x.value);
+            x.value = try x.value.at(m);
             x.targets = try m.targets(x.targets);
             if (x.otherwise) |to| x.otherwise = try m.to(to);
         },
@@ -71,26 +67,26 @@ pub fn mapTerminator(m: anytype, t: g.Terminator) !g.Terminator {
             x.unwind = try m.unwind(x.unwind);
         },
         .call => |*x| {
-            x.callee = try mapOperand(m, x.callee);
+            x.callee = try x.callee.at(m);
             x.args = try m.list(x.args);
             x.dest = try m.place(x.dest);
             if (x.target) |to| x.target = try m.to(to);
             x.unwind = try m.unwind(x.unwind);
         },
         .assert => |*x| {
-            x.cond = try mapOperand(m, x.cond);
+            x.cond = try x.cond.at(m);
             x.target = try m.to(x.target);
             x.unwind = try m.unwind(x.unwind);
             switch (x.message) {
                 .bounds => |*s| {
-                    s.len = try mapOperand(m, s.len);
-                    s.index = try mapOperand(m, s.index);
+                    s.len = try s.len.at(m);
+                    s.index = try s.index.at(m);
                 },
                 .misaligned => |*s| {
-                    s.required = try mapOperand(m, s.required);
-                    s.found = try mapOperand(m, s.found);
+                    s.required = try s.required.at(m);
+                    s.found = try s.found.at(m);
                 },
-                .invalid_enum => |*op| op.* = try mapOperand(m, op.*),
+                .invalid_enum => |*op| op.* = try op.*.at(m),
                 .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
             }
         },
@@ -114,7 +110,7 @@ pub fn Change(comptime Of: type) type {
         pub fn list(m: *@This(), r: g.Range) !g.Range {
             const start = try index(m.h.operands.items.len);
             for (r.start..r.start + r.len) |i| {
-                const op = try mapOperand(m, m.h.operands.items[i]);
+                const op = try m.h.operands.items[i].at(m);
                 try m.h.operands.append(m.h.a, op);
             }
             return .{ .start = start, .len = r.len };
@@ -151,10 +147,13 @@ pub fn fits(b: *const g.Body) !bool {
     const Check = struct {
         b: *const g.Body,
         ok: *bool,
+
         pub fn at(s: @This(), p: g.Place, how: How) !void {
             if (p.local != receiver) return;
             const steps = s.b.projection(p);
-            if (steps.len < 2 or steps[0] != .deref or steps[1] != .field) s.ok.* = false else if (steps[1].field.index == 1) {
+            if (steps.len < 2 or steps[0] != .deref or steps[1] != .field) {
+                s.ok.* = false;
+            } else if (steps[1].field.index == 1) {
                 // One that never ran still has what it captured, and all of that ends at once.
                 if (if (steps.len == 2) how != .drop else steps[2] != .field) s.ok.* = false;
             }
@@ -164,7 +163,11 @@ pub fn fits(b: *const g.Body) !bool {
     const check: Check = .{ .b = b, .ok = &ok };
     for (b.blocks) |block| {
         for (b.statements[block.statements.start..][0..block.statements.len]) |st| try visit(b, st, check);
-        if (block.terminator == .tail_call or block.terminator == .drop and block.terminator.drop.shell and block.terminator.drop.place.local == receiver) return false;
+        if (block.terminator == .tail_call or
+            block.terminator == .drop and block.terminator.drop.shell and block.terminator.drop.place.local == receiver)
+        {
+            return false;
+        }
         try visit(b, block.terminator, check);
     }
     return ok;
@@ -249,8 +252,18 @@ pub const Host = struct {
         try h.locals.appendSlice(h.a, guest.locals[1..]);
         const base = try index(h.blocks.items.len);
         const steps = try index(h.projections.items.len);
-        var m: Guest(@TypeOf(ends)) = .{ .h = h, .b = guest, .into = into, .ends = ends, .first = first, .base = base, .steps = steps };
-        for (guest.projections) |step| try h.projections.append(h.a, if (step == .index) .{ .index = m.home(step.index) } else step);
+        var m: Guest(@TypeOf(ends)) = .{
+            .h = h,
+            .b = guest,
+            .into = into,
+            .ends = ends,
+            .first = first,
+            .base = base,
+            .steps = steps,
+        };
+        for (guest.projections) |step| {
+            try h.projections.append(h.a, if (step == .index) .{ .index = m.home(step.index) } else step);
+        }
         // The end of what a frame captured takes blocks of its own, behind these.
         _ = try h.blocks.addManyAsSlice(h.a, guest.blocks.len);
         for (guest.blocks, base..) |block, i| {
@@ -268,14 +281,24 @@ pub const Host = struct {
                 .terminator = made,
                 .origin = block.origin,
                 .cleanup = block.cleanup or into.cleanup,
-                .crate = if (crate == h.b.owner.crate) null else std.math.cast(u16, crate) orelse return error.TooManyDefinitions,
+                .crate = if (crate == h.b.owner.crate)
+                    null
+                else
+                    std.math.cast(u16, crate) orelse return error.TooManyDefinitions,
             };
         }
         return .{ .entry = @fromBackingInt(base), .args = @fromBackingInt(first) };
     }
 
     /// Ends each of `places` in turn and goes to `target`. If one panics, the others still end before `unwind`.
-    pub fn endAll(h: *Host, places: []const g.Local, at: g.BlockInfo, target: g.Block, unwind: g.Unwind, ends: anytype) !g.Block {
+    pub fn endAll(
+        h: *Host,
+        places: []const g.Local,
+        at: g.BlockInfo,
+        target: g.Block,
+        unwind: g.Unwind,
+        ends: anytype,
+    ) !g.Block {
         var next = target;
         var pad = unwind;
         var i = places.len;
@@ -333,7 +356,7 @@ fn Guest(comptime Ends: type) type {
         pub fn list(m: *@This(), r: g.Range) !g.Range {
             const start = try index(m.h.operands.items.len);
             for (m.b.operands[r.start..][0..r.len]) |op| {
-                const made = try mapOperand(m, op);
+                const made = try op.at(m);
                 try m.h.operands.append(m.h.a, made);
             }
             return .{ .start = start, .len = r.len };
@@ -345,13 +368,17 @@ fn Guest(comptime Ends: type) type {
 
         pub fn targets(m: *@This(), r: g.Range) !g.Range {
             const start = try index(m.h.targets.items.len);
-            for (m.b.targets[r.start..][0..r.len]) |x| try m.h.targets.append(m.h.a, .{ .value = x.value, .block = try m.to(x.block) });
+            for (m.b.targets[r.start..][0..r.len]) |x| {
+                try m.h.targets.append(m.h.a, .{ .value = x.value, .block = try m.to(x.block) });
+            }
             return .{ .start = start, .len = r.len };
         }
 
         pub fn unwind(m: *@This(), u: g.Unwind) !g.Unwind {
             if (u == .unreachable_) return u;
-            if (m.into.cleanup or m.block.cleanup) return if (m.into.unwind == .unreachable_) .unreachable_ else .terminate;
+            if (m.into.cleanup or m.block.cleanup) {
+                return if (m.into.unwind == .unreachable_) .unreachable_ else .terminate;
+            }
             return switch (u) {
                 .resume_ => m.into.unwind,
                 .cleanup => |b| .{ .cleanup = try m.to(b) },
@@ -368,13 +395,26 @@ fn Guest(comptime Ends: type) type {
                     .terminate => .unwind_terminate,
                     .unreachable_ => .unreachable_,
                 },
-                .drop => |x| if (m.into.frame) |frame| if (x.place.local == receiver and x.place.path.len == 2 and m.b.projection(x.place)[1].field.index == 1) {
-                    var at = m.block;
-                    at.cleanup = at.cleanup or m.into.cleanup;
-                    const crate = m.b.crateOf(at);
-                    at.crate = if (crate == m.h.b.owner.crate) null else std.math.cast(u16, crate) orelse return error.TooManyDefinitions;
-                    return .{ .goto = try m.h.endAll(frame.captured, at, try m.to(x.target), try m.unwind(x.unwind), m.ends) };
-                },
+                .drop => |x| if (m.into.frame) |frame|
+                    if (x.place.local == receiver and
+                        x.place.path.len == 2 and
+                        m.b.projection(x.place)[1].field.index == 1)
+                    {
+                        var at = m.block;
+                        at.cleanup = at.cleanup or m.into.cleanup;
+                        const crate = m.b.crateOf(at);
+                        at.crate = if (crate == m.h.b.owner.crate)
+                            null
+                        else
+                            std.math.cast(u16, crate) orelse return error.TooManyDefinitions;
+                        return .{ .goto = try m.h.endAll(
+                            frame.captured,
+                            at,
+                            try m.to(x.target),
+                            try m.unwind(x.unwind),
+                            m.ends,
+                        ) };
+                    },
                 else => {},
             }
             return mapTerminator(m, t);

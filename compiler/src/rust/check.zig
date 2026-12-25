@@ -20,6 +20,11 @@ const Meter = @import("../fast/meter.zig").Meter;
 const Crate = names.Crate;
 const A = std.mem.Allocator;
 const S = []const u8;
+const builtin = @import("names/builtin.zig");
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const mem = std.mem;
+const testing = std.testing;
 
 /// rustc gives this error no number: "lifetime may not live long enough".
 pub const lifetime = 1;
@@ -89,7 +94,7 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
     }
     const fixes = try a.alloc(Fix, 1);
     const name: S = for (edits) |edit| {
-        if (std.mem.eql(u8, edit.text, "type")) break "declare data with `type`";
+        if (mem.eql(u8, edit.text, "type")) break "declare data with `type`";
     } else "write records with parentheses";
     fixes[0] = .{ .name = name, .kind = if (typed) .choice else .sure, .edits = edits };
     return fixes;
@@ -152,7 +157,15 @@ pub const Report = struct {
 };
 
 /// `nodes` are counted when the graph is not kept.
-pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false, findings: []const @import("body/contracts.zig").Finding = &.{} };
+pub const Cost = struct {
+    body_ns: u64 = 0,
+    body_instructions: u64 = 0,
+    flow_ns: u64 = 0,
+    flow_instructions: u64 = 0,
+    nodes: usize = 0,
+    typed: bool = false,
+    findings: []const @import("body/contracts.zig").Finding = &.{},
+};
 pub const Outcome = union(enum) { ok, typed: []const bodies.stored.Checked.Fault, flow: flows.Fault };
 
 /// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
@@ -297,9 +310,9 @@ const Lane = struct {
     /// The large ones of `cache`.
     tables: std.heap.ArenaAllocator,
     depth: Depth,
-    faults: std.ArrayList(Fault) = .empty,
+    faults: ArrayList(Fault) = .empty,
     /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
-    refused: std.ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
+    refused: ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
     checked: usize = 0,
     watched: usize = 0,
     typed_ns: u64 = 0,
@@ -323,8 +336,18 @@ const Lane = struct {
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
         // drops this where the reason stands at the same place.
         if (err == error.Reported or err == error.Cycle)
-            return l.faults.append(l.keep, .{ .cause = .cut, .state = .gap, .reason = "uses a refused item", .at = at });
-        try l.faults.append(l.keep, .{ .cause = .{ .failed = err }, .state = .of(err), .reason = @errorName(err), .at = at });
+            return l.faults.append(l.keep, .{
+                .cause = .cut,
+                .state = .gap,
+                .reason = "uses a refused item",
+                .at = at,
+            });
+        try l.faults.append(l.keep, .{
+            .cause = .{ .failed = err },
+            .state = .of(err),
+            .reason = @errorName(err),
+            .at = at,
+        });
     }
 
     fn queries(l: *Lane) A.Error!void {
@@ -364,9 +387,11 @@ const Lane = struct {
         if (f.ret != .none) {
             const info = errors.argument(q, d) orelse return &.{};
             const named = q.path(d, info.path) orelse return &.{};
-            if (named.unresolved != 0 or named.res != .def or named.res.def != errors.result(q) orelse return &.{}) return &.{};
+            if (named.unresolved != 0 or named.res != .def or named.res.def != errors.result(q) orelse return &.{}) {
+                return &.{};
+            }
             pos = info.arg;
-            text = try std.fmt.allocPrint(l.keep, "{s} | ", .{failure});
+            text = try fmt.allocPrint(l.keep, "{s} | ", .{failure});
         }
         if (pos == .none) return &.{};
         const spot = try c.find(.{ .buffer = place.buffer, .node = pos }, null) orelse return &.{};
@@ -374,7 +399,11 @@ const Lane = struct {
         const edits = try l.keep.alloc(Edit, 1);
         edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset, .text = text };
         const fixes = try l.keep.alloc(Fix, 1);
-        fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "return {s} from this function", .{failure}), .kind = .choice, .edits = edits };
+        fixes[0] = .{
+            .name = try fmt.allocPrint(l.keep, "return {s} from this function", .{failure}),
+            .kind = .choice,
+            .edits = edits,
+        };
         return fixes;
     }
 
@@ -396,7 +425,7 @@ const Lane = struct {
         const at = origin orelse return "";
         const text = if (name == .empty) "temporary" else l.q.text(name);
         const spot = try c.find(at.place, @backingInt(at.token)) orelse return text;
-        return std.fmt.allocPrint(l.keep, "`{s}` on line {d}", .{ text, spot.line() });
+        return fmt.allocPrint(l.keep, "`{s}` on line {d}", .{ text, spot.line() });
     }
 
     fn fieldFix(l: *Lane, c: *const Crate, f: bodies.stored.Checked.Fault) ![]const Fix {
@@ -411,7 +440,11 @@ const Lane = struct {
         const edits = try l.keep.alloc(Edit, 1);
         edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = replacement };
         const fixes = try l.keep.alloc(Fix, 1);
-        fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "use field `{s}`", .{replacement}), .kind = .choice, .edits = edits };
+        fixes[0] = .{
+            .name = try fmt.allocPrint(l.keep, "use field `{s}`", .{replacement}),
+            .kind = .choice,
+            .edits = edits,
+        };
         return fixes;
     }
 
@@ -452,7 +485,11 @@ const Lane = struct {
         const last = try c.find(place, end) orelse return &.{};
         if (last.expanded) return &.{};
         const pos = last.offset + last.len;
-        const text = try std.fmt.allocPrint(l.keep, "\n\n#[test]\nfn {s}_contract_{d}() {{\n    {s}{s}{s};\n}}", .{ l.q.text(l.q.name(d)), index, if (law) "assert!(" else "let _ = ", call, if (law) ")" else "" });
+        const text = try fmt.allocPrint(l.keep, "\n\n#[test]\nfn {s}_contract_{d}() {{\n    {s}{s}{s};\n}}", .{
+            l.q.text(l.q.name(d)),               index,
+            if (law) "assert!(" else "let _ = ", call,
+            if (law) ")" else "",
+        });
         const edits = try l.keep.alloc(Edit, 1);
         edits[0] = .{ .file = last.file, .start = pos, .end = pos, .text = text };
         const fixes = try l.keep.alloc(Fix, 1);
@@ -473,9 +510,13 @@ const Lane = struct {
                 .cause = .{ .typed = code },
                 .state = code.state(),
                 .reason = if (f.call.len == 0)
-                    try std.fmt.allocPrint(l.keep, "could not evaluate trait law {s}", .{l.q.text(l.q.name(obligation.declaration))})
+                    try fmt.allocPrint(
+                        l.keep,
+                        "could not evaluate trait law {s}",
+                        .{l.q.text(l.q.name(obligation.declaration))},
+                    )
                 else
-                    try std.fmt.allocPrint(l.keep, "trait law fails for {s}", .{f.call}),
+                    try fmt.allocPrint(l.keep, "trait law fails for {s}", .{f.call}),
                 .at = .{ .crate = c, .place = c.column(d, .place) },
             });
         }
@@ -509,17 +550,40 @@ const Lane = struct {
                         .cause = .{ .typed = code },
                         .fixes = try l.regression(d, finding.call, finding.index, finding.law),
                         .state = code.state(),
-                        .reason = if (finding.call.len == 0) try std.fmt.allocPrint(l.keep, "not proved, {d} inputs tried, so the program checks it at every exit", .{finding.tried}) else try std.fmt.allocPrint(l.keep, "{s} fails for {s}", .{ if (finding.law) "law" else "postcondition", finding.call }),
-                        .at = .{ .crate = c, .place = finding.origin.place, .token = @backingInt(finding.origin.token) },
+                        .reason = if (finding.call.len == 0)
+                            try fmt.allocPrint(
+                                l.keep,
+                                "not proved, {d} inputs tried, so the program checks it at every exit",
+                                .{finding.tried},
+                            )
+                        else
+                            try fmt.allocPrint(l.keep, "{s} fails for {s}", .{
+                                if (finding.law) "law" else "postcondition",
+                                finding.call,
+                            }),
+                        .at = .{
+                            .crate = c,
+                            .place = finding.origin.place,
+                            .token = @backingInt(finding.origin.token),
+                        },
                     });
                 }
                 if (l.faults.items.len == before) l.checked += 1 else if (watched) l.watched += 1;
             },
             .typed => |fs| {
-                try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
+                try l.refused.append(l.keep, .{
+                    .crate = @backingInt(c.options.id),
+                    .place = c.column(d, .place),
+                    .reason = @tagName(fs[0].code),
+                });
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
-                    .fixes = if (f.code == .end_error) try l.endFix(d, f.left) else if (f.replacement != .empty) try l.fieldFix(c, f) else &.{},
+                    .fixes = if (f.code == .end_error)
+                        try l.endFix(d, f.left)
+                    else if (f.replacement != .empty)
+                        try l.fieldFix(c, f)
+                    else
+                        &.{},
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
@@ -534,7 +598,10 @@ const Lane = struct {
                     },
                     .left = f.left,
                     .record_hint = f.record_hint,
-                    .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
+                    .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member)
+                        l.q.text(f.name)
+                    else
+                        f.right,
                     .field = if (f.member) l.q.text(f.name) else "",
                     .wrapper = f.wrapper,
                     .copy = if (f.capture != null and c.options.edition == .blaze2027)
@@ -549,17 +616,41 @@ const Lane = struct {
                 .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
-                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else if (providerFault(f)) try l.provider(c, f.related, f.through) else "",
-                .right = if (f.lengths) |pair| try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right }) else if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else if (providerFault(f)) try l.provider(c, f.taken, f.moved_name) else "",
+                .left = if (f.code == .head_temporary)
+                    try headText(l.keep, c, f.origin)
+                else if (providerFault(f))
+                    try l.provider(c, f.related, f.through)
+                else
+                    "",
+                .right = if (f.lengths) |pair|
+                    try lengthGuard(l.keep, c, f.origin, .{ pair.left, pair.right })
+                else if (f.code == .index_may_be_outside)
+                    try indexGuard(l.keep, c, f.origin)
+                else if (providerFault(f))
+                    try l.provider(c, f.taken, f.moved_name)
+                else
+                    "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
-                .limit = if (f.code == .arithmetic_may_overflow or f.code == .divisor_may_be_zero or f.code == .index_may_be_outside) blk: {
-                    var text: std.ArrayList(u8) = .empty;
-                    try @import("items/effects.zig").describeLimit(&l.q, d, @import("effect.zig").bit(.panic), &text, l.keep);
+                .limit = if (f.code == .arithmetic_may_overflow or
+                    f.code == .divisor_may_be_zero or
+                    f.code == .index_may_be_outside)
+                blk: {
+                    var text: ArrayList(u8) = .empty;
+                    try @import("items/effects.zig").describeLimit(
+                        &l.q,
+                        d,
+                        @import("effect.zig").bit(.panic),
+                        &text,
+                        l.keep,
+                    );
                     break :blk text.items;
                 } else "",
-                .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
+                .related = if (f.related) |at|
+                    .{ .crate = c, .place = at.place, .token = @backingInt(at.token) }
+                else
+                    null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),
@@ -573,22 +664,32 @@ fn lengthGuard(a: A, c: *const Crate, o: defs.Origin, pair: [2]u32) !S {
     const tree = c.ast(o.place.buffer);
     const n = o.place.node;
     var sides: [2]S = .{ "left", "right" };
-    if (n != .none) for (pair, &sides) |pos, *name| {
-        var arg = switch (tree.get(n)) {
-            .expr_call => |x| if (pos < x.args.len) tree.list(x.args)[pos] else continue,
-            .expr_method => |x| if (pos == 0) x.receiver else if (pos <= x.args.len) tree.list(x.args)[pos - 1] else continue,
-            else => continue,
-        };
-        if (tree.tag(arg) == .expr_mode) arg = tree.as(.expr_mode, arg).value;
-        if (tree.tag(arg) == .expr_path) {
-            const token = @backingInt(tree.token(arg));
-            name.* = try @import("names/builtin.zig").stringify(a, c.view(o.place.buffer), token, token + 1);
-        } else {
-            const text = try headText(a, c, .{ .place = .{ .buffer = o.place.buffer, .node = arg }, .token = tree.token(arg) });
-            if (text.len != 0) name.* = text;
+    if (n != .none) {
+        for (pair, &sides) |pos, *name| {
+            var arg = switch (tree.get(n)) {
+                .expr_call => |x| if (pos < x.args.len) tree.list(x.args)[pos] else continue,
+                .expr_method => |x| if (pos == 0)
+                    x.receiver
+                else if (pos <= x.args.len)
+                    tree.list(x.args)[pos - 1]
+                else
+                    continue,
+                else => continue,
+            };
+            if (tree.tag(arg) == .expr_mode) arg = tree.as(.expr_mode, arg).value;
+            if (tree.tag(arg) == .expr_path) {
+                const token = @backingInt(tree.token(arg));
+                name.* = try builtin.stringify(a, c.view(o.place.buffer), token, token + 1);
+            } else {
+                const text = try headText(a, c, .{
+                    .place = .{ .buffer = o.place.buffer, .node = arg },
+                    .token = tree.token(arg),
+                });
+                if (text.len != 0) name.* = text;
+            }
         }
-    };
-    return std.fmt.allocPrint(a, "{s}.len() == {s}.len()", .{ sides[0], sides[1] });
+    }
+    return fmt.allocPrint(a, "{s}.len() == {s}.len()", .{ sides[0], sides[1] });
 }
 
 /// Only repeat simple names in a guard. Evaluating a call twice could change the index.
@@ -602,8 +703,11 @@ fn indexGuard(a: A, c: *const Crate, o: defs.Origin) !S {
     const base_token = @backingInt(tree.token(x.value));
     const at = @backingInt(tree.token(x.index));
     if (at != base_token + 2 or v.tokens.tags[at + 1] != .r_bracket) return "";
-    const stringify = @import("names/builtin.zig").stringify;
-    return std.fmt.allocPrint(a, "{s} < {s}.len()", .{ try stringify(a, v, at, at + 1), try stringify(a, v, base_token, base_token + 1) });
+    const stringify = builtin.stringify;
+    return fmt.allocPrint(a, "{s} < {s}.len()", .{
+        try stringify(a, v, at, at + 1),
+        try stringify(a, v, base_token, base_token + 1),
+    });
 }
 
 /// A call and every projection on it start at the same token. Stop at the
@@ -642,8 +746,10 @@ fn headText(a: A, c: *const Crate, o: defs.Origin) !S {
         if (t != .l_paren and t != .l_brace and t != .l_bracket) continue;
         const end = v.mate(i);
         if (end <= i) return "";
-        if (angles == 0 and (if (brace) t == .l_brace else if (tag == .expr_array) t == .l_bracket else t == .l_paren)) {
-            if (skip == 0) return @import("names/builtin.zig").stringify(a, v, first, end + 1);
+        if (angles == 0 and
+            (if (brace) t == .l_brace else if (tag == .expr_array) t == .l_bracket else t == .l_paren))
+        {
+            if (skip == 0) return builtin.stringify(a, v, first, end + 1);
             skip -= 1;
         }
         i = end;
@@ -651,8 +757,8 @@ fn headText(a: A, c: *const Crate, o: defs.Origin) !S {
     return "";
 }
 
-/// Called now and then while bodies are checked, with those checked since the last time, which are all that their crates
-/// have. No question runs then.
+/// Called now and then while bodies are checked, with those checked since the last time, which are all that their
+/// crates have. No question runs then.
 pub const Pause = struct {
     of: *anyopaque,
     call: *const fn (*anyopaque, []const Def) void,
@@ -697,42 +803,64 @@ const Shared = struct {
         }
         const from = if (record) |r| r.close() else reads.Ref.none;
         if (l.out_of_memory) return;
-        if (l.q.faults.items.len != before or l.faults.items.len != faults) return s.refused[d.crate].store(true, .monotonic);
+        if (l.q.faults.items.len != before or l.faults.items.len != faults) {
+            return s.refused[d.crate].store(true, .monotonic);
+        }
         if (record) |r| r.unit(d, ask, from);
     }
+
     fn answer(s: *Shared, lane: usize, i: usize) void {
         s.one(lane, i, .answer);
     }
+
     fn rule(s: *Shared, lane: usize, i: usize) void {
         s.one(lane, i, .rule);
     }
+
     fn typed(s: *Shared, lane: usize, i: usize) void {
         s.one(lane, i, .body);
     }
 };
 
-/// Every fault of `roots`, which are in build order. The library below them is not checked.
-/// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
-/// followed would only repeat it.
-/// `depth` is `.graph` when code is made next. With `past`, only what reads something that changed since the last check is asked again. The report is the same.
-pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, depth: Depth, pause: ?Pause) !Report {
+/// Every fault of `roots`, which are in build order. The library below them is not checked. A crate with a name that
+/// does not resolve is not checked further, nor is one that uses it: what followed would only repeat it. `depth` is `.graph`
+/// when code is made next. With `past`, only what reads something that changed since the last check is asked again. The
+/// report is the same.
+pub fn program(
+    a: A,
+    backing: A,
+    db: *Database,
+    roots: []const Root,
+    team: Team,
+    past: ?*reuse.Past,
+    depth: Depth,
+    pause: ?Pause,
+) !Report {
     return either(a, backing, db, roots, team, past, null, depth, pause);
 }
 
 /// The same report for a program that found nothing wrong before an edit of bodies.
-pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth) !Report {
+pub fn edited(
+    a: A,
+    backing: A,
+    db: *Database,
+    roots: []const Root,
+    team: Team,
+    edit: reuse.Edit,
+    depth: Depth,
+) !Report {
     return either(a, backing, db, roots, team, null, edit, depth, null);
 }
 
-/// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not compare
-/// or keep anything.
+/// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not
+/// compare or keep anything.
 pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, report: *const Report) !?reuse.Base {
     var out = try reuse.Base.of(a, backing, past) orelse return null;
     const lower = db.base.?.definitions.len;
     var asked: std.DynamicBitSetUnmanaged = try .initEmpty(backing, out.names.len * 4);
     defer asked.deinit(backing);
     out.asked(&asked);
-    var rest: std.ArrayList(u32) = .empty;
+    var rest: ArrayList(u32) = .empty;
     for (db.definitions[lower..], 0..) |d, i| {
         if (d == Def.none) continue;
         const has = hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].row(d).kind);
@@ -788,12 +916,25 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     return fixes;
 }
 
-fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
-    var out: std.ArrayList(Fault) = .empty;
-    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.offsets.len);
+fn either(
+    a: A,
+    backing: A,
+    db: *Database,
+    roots: []const Root,
+    team: Team,
+    past: ?*reuse.Past,
+    edit: ?reuse.Edit,
+    depth: Depth,
+    pause: ?Pause,
+) !Report {
+    var out: ArrayList(Fault) = .empty;
+    const states = try a.alloc(
+        struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false },
+        db.offsets.len,
+    );
     @memset(states, .{});
-    var targets: std.ArrayList(Def) = .empty;
-    var all: std.ArrayList(Def) = .empty;
+    var targets: ArrayList(Def) = .empty;
+    var all: ArrayList(Def) = .empty;
     var total: usize = 0;
     var known: usize = 0;
     // Of an edited program, its own bodies, and those in crates that are not open.
@@ -816,9 +957,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             state.open = state.open and below.open;
             state.lost = state.lost or below.lost;
         }
-        for (c.faults()) |f| if (f.code.state() == .gap) {
-            state.whole = false;
-        };
+        for (c.faults()) |f| {
+            if (f.code.state() == .gap) {
+                state.whole = false;
+            }
+        }
         for (c.faults()) |f| {
             state.open = false;
             // As rustc, which stops there: names are missing because their file is.
@@ -827,7 +970,9 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (!root.whole and f.code == .missing_env) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
-                .fixes = if (f.code == .syntax and (std.mem.startsWith(u8, f.text, "write record") or std.mem.startsWith(u8, f.text, "write `type "))) blk: {
+                .fixes = if (f.code == .syntax and
+                    (mem.startsWith(u8, f.text, "write record") or mem.startsWith(u8, f.text, "write `type ")))
+                blk: {
                     const src = &c.sources()[@backingInt(f.place.buffer)];
                     if (src.from != .file) break :blk &.{};
                     break :blk try recordFix(a, &src.tokens, src.from.file, false);
@@ -849,9 +994,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         if (state.open and c.resolved != c.total) return error.UnreportedPath;
         if (edit != null) {
             if (!state.whole) return error.GapInEditedProgram;
-            if (!state.open) for (db.definitions[db.offsets[@backingInt(c.options.id)]..][0..c.rows.len]) |d| {
-                closed += @intFromBool(d != Def.none and hasBody(c, d, c.column(d, .kind)));
-            };
+            if (!state.open) {
+                for (db.definitions[db.offsets[@backingInt(c.options.id)]..][0..c.rows.len]) |d| {
+                    closed += @intFromBool(d != Def.none and hasBody(c, d, c.column(d, .kind)));
+                }
+            }
             continue;
         }
         for (c.rows.items(.kind), 0..) |kind, i| {
@@ -875,10 +1022,16 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     if (edit) |e| {
         known = e.base.below;
         own = e.base.bodies;
-        for (e.added) |d| own += @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
-        for (e.gone) |d| own -= @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
+        for (e.added) |d| {
+            own += @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
+        }
+        for (e.gone) |d| {
+            own -= @intFromBool(hasBody(db.crates.unkept[d.crate], d, db.crates.unkept[d.crate].column(d, .kind)));
+        }
         total = known + own;
-    } else if (all.items.len == 0 and (past == null or past.?.also == null)) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean, .runs = clean };
+    } else if (all.items.len == 0 and (past == null or past.?.also == null)) {
+        return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean, .runs = clean };
+    }
     const refused = try a.alloc(std.atomic.Value(bool), db.offsets.len);
     @memset(refused, .init(false));
     // What is missing in a crate that is not open could be the reason for anything.
@@ -900,10 +1053,21 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
         const keep = try a.create(@import("../fast/arena.zig"));
         keep.* = .init(a);
-        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .tables = .init(backing), .depth = depth };
+        l.* = .{
+            .q = db.worker(keep.allocator(), @intCast(i)),
+            .keep = keep.allocator(),
+            .scratch = .init(backing),
+            .tables = .init(backing),
+            .depth = depth,
+        };
         l.q.query_scratch = backing;
         if (keeping) {
-            l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
+            l.reads = .{
+                .a = l.keep,
+                .offsets = db.offsets,
+                .below = if (db.base) |b| b.definitions.len else 0,
+                .width = reuse.width,
+            };
             l.q.reads = &l.reads;
         }
         try l.local.init(backing);
@@ -913,8 +1077,10 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     var shared: Shared = .{ .db = db, .lanes = lanes, .defs = all.items, .refused = refused };
     // One impl that nobody can place hides what is wrong everywhere. Those of a crate that is not open say nothing new,
     // and no crate that is asked stands above it.
-    var open: std.ArrayList(Def) = .empty;
-    for (db.definitions[if (db.base) |b| b.definitions.len else 0..]) |d| if (d != Def.none and states[d.crate].open) try open.append(a, d);
+    var open: ArrayList(Def) = .empty;
+    for (db.definitions[if (db.base) |b| b.definitions.len else 0..]) |d| {
+        if (d != Def.none and states[d.crate].open) try open.append(a, d);
+    }
     lanes[0].q.buildIndexOf(open.items) catch |err| {
         if (err == error.OutOfMemory) return err;
         try lanes[0].queries();
@@ -934,7 +1100,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         var k: reuse.Reuse = try .after(a, backing, db, e);
         var asked = try k.left(e, workers, team);
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
-            var some: std.ArrayList(Def) = .empty;
+            var some: ArrayList(Def) = .empty;
             for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
             for (e.added) |d| {
                 const c = db.crates.unkept[d.crate];
@@ -950,21 +1116,27 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         for (lanes) |*l| l.q.faults.clearRetainingCapacity();
     }
     var report: Report = .{ .bodies = total, .checked = known, .clean = clean };
-    inline for (.{ reads.Ask.answer, reads.Ask.rule, reads.Ask.body }, .{ Shared.answer, Shared.rule, Shared.typed }) |ask, func| {
+    inline for (.{
+        reads.Ask.answer,
+        reads.Ask.rule,
+        reads.Ask.body,
+    }, .{ Shared.answer, Shared.rule, Shared.typed }) |ask, func| {
         const every: []const Def = if (ask == .body) targets.items else all.items;
         shared.defs = if (left) |x| x[@backingInt(ask)] else if (kept) |*k| blk: {
-            var some: std.ArrayList(Def) = .empty;
+            var some: ArrayList(Def) = .empty;
             for (every) |d| if (!k.stands(d, ask)) try some.append(a, d);
             past.?.counts.asked[@backingInt(ask)] = some.items.len;
             break :blk some.items;
         } else every;
         if (ask == .body) report.checked += (if (edit != null) own - closed else every.len) - shared.defs.len;
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
-        if (ask == .body) for (lanes) |*l| {
-            const wide = shared.defs.len > 64 * lanes.len;
-            if (wide) l.cache.wide = try .create(l.tables.allocator());
-            if (keeping) l.cache.sources = try .create(l.tables.allocator(), if (wide) .wide else .small);
-        };
+        if (ask == .body) {
+            for (lanes) |*l| {
+                const wide = shared.defs.len > 64 * lanes.len;
+                if (wide) l.cache.wide = try .create(l.tables.allocator());
+                if (keeping) l.cache.sources = try .create(l.tables.allocator(), if (wide) .wide else .small);
+            }
+        }
         const whole = shared.defs;
         defer shared.defs = whole;
         var start: usize = 0;
@@ -978,24 +1150,26 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             start = end;
         }
     }
-    if (past) |p| if (p.also) |also| {
-        const heard = try a.alloc(usize, lanes.len);
-        for (heard, lanes) |*n, *l| n.* = l.q.faults.items.len;
-        if (kept == null) {
-            lanes[0].q.buildWholeIndex() catch |err| if (err == error.OutOfMemory) return err;
-            if (keeping) {
-                kept = try .start(a, backing, db, p, team);
-                // Each question of the check was asked again.
-                kept.?.old.units = &.{};
-                try kept.?.verify(workers, team);
-                p.facts = kept.?.facts;
-                p.world = kept.?.key;
+    if (past) |p| {
+        if (p.also) |also| {
+            const heard = try a.alloc(usize, lanes.len);
+            for (heard, lanes) |*n, *l| n.* = l.q.faults.items.len;
+            if (kept == null) {
+                lanes[0].q.buildWholeIndex() catch |err| if (err == error.OutOfMemory) return err;
+                if (keeping) {
+                    kept = try .start(a, backing, db, p, team);
+                    // Each question of the check was asked again.
+                    kept.?.old.units = &.{};
+                    try kept.?.verify(workers, team);
+                    p.facts = kept.?.facts;
+                    p.world = kept.?.key;
+                }
             }
+            try also.run(also.of, db, if (kept) |*k| .{ .reuse = k, .reads = &lanes[0].reads } else null);
+            // The check says nothing about what another one asked.
+            for (heard, lanes) |n, *l| l.q.faults.shrinkRetainingCapacity(n);
         }
-        try also.run(also.of, db, if (kept) |*k| .{ .reuse = k, .reads = &lanes[0].reads } else null);
-        // The check says nothing about what another one asked.
-        for (heard, lanes) |n, *l| l.q.faults.shrinkRetainingCapacity(n);
-    };
+    }
     if (kept) |*k| {
         const all_reads = try a.alloc(*const reads.Reads, lanes.len);
         for (all_reads, lanes) |*to, *l| {
@@ -1010,12 +1184,18 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
-    for (lanes) |*l| for (l.refused.items) |r| {
-        try told.put(a, try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }), {});
-    };
+    for (lanes) |*l| {
+        for (l.refused.items) |r| {
+            try told.put(
+                a,
+                try fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }),
+                {},
+            );
+        }
+    }
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
-    var cuts: std.ArrayList(Fault) = .empty;
+    var cuts: ArrayList(Fault) = .empty;
     const unsettled = try a.alloc(bool, db.offsets.len);
     @memset(unsettled, false);
     for (lanes) |*l| {
@@ -1027,16 +1207,33 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         for (l.faults.items) |f| {
             if (f.cause == .item) {
                 const at = f.at.?;
-                const key = try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ at.crate.options.id, at.place.buffer, at.place.node, f.reason });
+                const key = try fmt.allocPrint(a, "{d} {d} {d} {s}", .{
+                    at.crate.options.id,
+                    at.place.buffer,
+                    at.place.node,
+                    f.reason,
+                });
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
             const site = f.at.?;
-            if (f.watched) unsettled[@backingInt(site.crate.options.id)] = true else refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
+            if (f.watched) {
+                unsettled[@backingInt(site.crate.options.id)] = true;
+            } else {
+                refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
+            }
             if (f.cause == .cut) {
                 try cuts.append(a, f);
                 continue;
             }
-            try spots.put(a, .{ .crate = @backingInt(site.crate.options.id), .buffer = @backingInt(site.place.buffer), .node = @backingInt(site.place.node) }, {});
+            try spots.put(
+                a,
+                .{
+                    .crate = @backingInt(site.crate.options.id),
+                    .buffer = @backingInt(site.place.buffer),
+                    .node = @backingInt(site.place.node),
+                },
+                {},
+            );
             var fault = f;
             const from = states[@backingInt(f.at.?.crate.options.id)];
             fault.certain = f.state == .wrong and from.root and from.whole and switch (f.cause) {
@@ -1050,7 +1247,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     }
     for (cuts.items) |f| {
         const at = f.at.?;
-        if (!(try spots.getOrPut(a, .{ .crate = @backingInt(at.crate.options.id), .buffer = @backingInt(at.place.buffer), .node = @backingInt(at.place.node) })).found_existing) try out.append(a, f);
+        if (!(try spots.getOrPut(a, .{
+            .crate = @backingInt(at.crate.options.id),
+            .buffer = @backingInt(at.place.buffer),
+            .node = @backingInt(at.place.node),
+        })).found_existing) {
+            try out.append(a, f);
+        }
     }
     const running = try a.alloc(bool, roots.len);
     for (roots, clean, running) |root, *yes, *runs| {
@@ -1066,17 +1269,43 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
 /// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
 /// which types can follow.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
-    if (std.meta.stringToEnum(typed_tree.Code, std.mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
+    if (std.meta.stringToEnum(typed_tree.Code, mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
-    const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
+    const n = fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
 }
 
 fn nameCodes(code: defs.Code) []const u16 {
     return switch (code) {
-        .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .missing_env, .gap => &.{},
+        .syntax,
+        .unresolved_macro,
+        .no_rule_matched,
+        .recursion_limit,
+        .invalid_attribute,
+        .compile_error,
+        .missing_library,
+        .missing_env,
+        .gap,
+        => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
-        .unresolved_path, .unresolved_unstable => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .unresolved_path, .unresolved_unstable => &.{
+            261,
+            405,
+            408,
+            411,
+            412,
+            416,
+            423,
+            424,
+            425,
+            426,
+            433,
+            531,
+            532,
+            573,
+            574,
+            576,
+        },
         .outer_parameter => &.{401},
         .outer_label => &.{767},
         .outer_local => &.{434},
@@ -1122,7 +1351,7 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
 }
 
 test "rust.check a fault of an item has a number, also when it comes from a body" {
-    const t = std.testing;
+    const t = testing;
     for ([_]struct { S, []const u16 }{
         .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{308} },
         .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
@@ -1134,7 +1363,7 @@ test "rust.check a fault of an item has a number, also when it comes from a body
 }
 
 test "rust.check a check pauses only where a crate ends" {
-    const t = std.testing;
+    const t = testing;
     var defs_: [3 * Pause.bodies_between]Def = undefined;
     // The first ends early, the second goes past the place where a pause is due, and the last two are small.
     const ends = [_]usize{ 5, Pause.bodies_between + 9, Pause.bodies_between + 12, defs_.len };
@@ -1175,13 +1404,13 @@ fn checkUnderPressure(backing: A) !void {
     });
     var db = try session.queries(1);
     var q = db.worker(a, 0);
-    try std.testing.expect(q.failed(db.definitions[0], error.OutOfMemory) == error.OutOfMemory);
-    try std.testing.expectEqual(0, q.faults.items.len);
+    try testing.expect(q.failed(db.definitions[0], error.OutOfMemory) == error.OutOfMemory);
+    try testing.expectEqual(0, q.faults.items.len);
     const report = try program(a, backing, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
-    try std.testing.expectEqual(0, report.status());
-    try std.testing.expectEqual(1, report.checked);
+    try testing.expectEqual(0, report.status());
+    try testing.expectEqual(1, report.checked);
 }
 
 test "rust.check allocation failure through names, types, bodies and flow" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkUnderPressure, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, checkUnderPressure, .{});
 }

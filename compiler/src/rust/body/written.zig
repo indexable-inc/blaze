@@ -22,7 +22,8 @@ pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {
     return e.isBlaze();
 }
 
-/// Whether `+` and the like stop the program in every build where the result does not fit: the rule of the blaze edition.
+/// Whether `+` and the like stop the program in every build where the result does not fit: the rule of the blaze
+/// edition.
 pub fn stops(q: anytype, d: ids.Def) bool {
     return q.db.crates.inReuseKey()[d.crate].options.edition.isBlaze();
 }
@@ -30,5 +31,7 @@ pub fn stops(q: anytype, d: ids.Def) bool {
 /// Whether they do so in this build. A function of the library can take this from the program it is in.
 pub fn overflows(q: anytype, d: ids.Def) bool {
     if (comptime !known(@TypeOf(q))) return false;
-    return stops(q, d) or q.db.crates.inReuseKey()[d.crate].options.overflow or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
+    return stops(q, d) or
+        q.db.crates.inReuseKey()[d.crate].options.overflow or
+        @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
 }

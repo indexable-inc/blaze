@@ -5,8 +5,9 @@
 //! callee panics half way. A call whose destination is not new gets a place of its own, and its result is copied.
 //!
 //! An argument in memory belongs to the callee, which may write to it, borrow it and end it. So the caller hands over
-//! its own place only for a value that nobody can see again: it moves away, or this is the last time that somebody reads
-//! it. Any other argument is a copy, made for this call. No two places that a call hands over are the same: the callee is told so.
+//! its own place only for a value that nobody can see again: it moves away, or this is the last time that somebody
+//! reads it. Any other argument is a copy, made for this call. No two places that a call hands over are the same: the
+//! callee is told so.
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const Lives = @import("lives.zig").Lives;
@@ -53,10 +54,14 @@ pub fn plan(a: A, l: *const Lives) !Handover {
         const args = b.operands[call.args.start..][0..call.args.len];
         const after = l.row(l.after, i);
         try l.atEnd(i, facts);
-        if (call.dest.path.len == 0) if (l.name(call.dest.local)) |n| {
-            const f = facts[n.word()];
-            if (f.occupied(after[n.word()]) & n.bit() == 0 and !among(args, null, call.dest.local)) out.results.set(i);
-        };
+        if (call.dest.path.len == 0) {
+            if (l.name(call.dest.local)) |n| {
+                const f = facts[n.word()];
+                if (f.occupied(after[n.word()]) & n.bit() == 0 and !among(args, null, call.dest.local)) {
+                    out.results.set(i);
+                }
+            }
+        }
         for (args, 0..) |op, k| {
             const from = switch (op) {
                 .copy, .move => |p| p,

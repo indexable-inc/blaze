@@ -1,18 +1,23 @@
 const std = @import("std");
+const debug = std.debug;
 
 test "rust.types.solve trait aliases require every bound and associated equality" {
-    const t = @import("std").testing;
+    const t = std.testing;
     const check = @import("../solve.zig").check;
-    const defs = " #[lang=\"sized\"] trait S {} trait A {type X;} trait B {} trait Both=A<X=u8>+B; fn need<T:Both>(_:T){} struct V; impl A for V{type X=u8;}";
+    const defs =
+        " #[lang=\"sized\"] trait S {} trait A {type X;} trait B {} trait Both=A<X=u8>+B; fn need<T:Both>(_:T){} struct V; impl A for V{type X=u8;}";
     try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
     try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
-    try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .projection_mismatch);
+    try t.expect(try check("fn f(){need(W)}" ++
+        defs ++
+        " struct W; impl B for W{} impl A for W{type X=u16;}") == .projection_mismatch);
 }
 
 test "rust.types.solve a type around an associated type without a value decides" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
-    const defs = " #[lang=\"sized\"] trait S{} trait A{type X;} trait B{} impl B for &u8{} trait C{} impl<T> C for &T{} fn need<T:C>(_:T){} fn exact<T:B>(_:T){}";
+    const defs =
+        " #[lang=\"sized\"] trait S{} trait A{type X;} trait B{} impl B for &u8{} trait C{} impl<T> C for &T{} fn need<T:C>(_:T){} fn exact<T:B>(_:T){}";
     try t.expect(try check("fn f<T:A>(x:&T::X){need(x)}" ++ defs) == null);
     try t.expect(try check("fn f<T:A>(x:&T::X){exact(x)}" ++ defs) == .unsatisfied_bound);
     try t.expect(try check("fn f<T:A<X=u8>>(x:&T::X){exact(x)}" ++ defs) == null);
@@ -27,7 +32,8 @@ test "rust.types.solve const trait calls require a const implementation or condi
     try t.expect(try check("const fn f<T:[const] A>(v:&T)->u8{v.n()}" ++ defs) == null);
     try t.expect(try check("const fn f<T:A>(v:&T)->u8{v.n()}" ++ defs) == .not_const);
     // An inherent `const impl` makes its functions const, under the bounds of the block.
-    const block = defs ++ " struct P; struct W<T>(T); impl const A for V{fn n(&self)->u8{1}} impl A for P{fn n(&self)->u8{1}} const impl<T:[const] A> W<T>{fn m(v:&T)->u8{v.n()}} impl W<u8>{fn r()->u8{1}}";
+    const block = defs ++
+        " struct P; struct W<T>(T); impl const A for V{fn n(&self)->u8{1}} impl A for P{fn n(&self)->u8{1}} const impl<T:[const] A> W<T>{fn m(v:&T)->u8{v.n()}} impl W<u8>{fn r()->u8{1}}";
     try t.expectEqual(null, try check("const fn f(v:&V)->u8{W::<V>::m(v)}" ++ block));
     try t.expectEqual(.unsatisfied_bound, try check("const fn f(v:&P)->u8{W::<P>::m(v)}" ++ block));
     try t.expectEqual(null, try check("fn f(v:&P)->u8{W::<P>::m(v)}" ++ block));
@@ -39,7 +45,8 @@ test "rust.types.solve const trait calls require a const implementation or condi
 test "rust.types.solve the bodies of a const trait and its const impls run in constants" {
     const t = std.testing;
     const solve = @import("../solve.zig");
-    const defs = " #[lang=\"sized\"] trait S{} const trait A{fn n(&self)->u8;} struct V; struct W<T>(T); fn r()->u8{1} const fn c()->u8{1}" ++
+    const defs =
+        " #[lang=\"sized\"] trait S{} const trait A{fn n(&self)->u8;} struct V; struct W<T>(T); fn r()->u8{1} const fn c()->u8{1}" ++
         " #[lang=\"deref\"] const trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} struct D(V); struct E(V); impl V{const fn k(&self)->u8{1}}" ++
         " const impl Deref for D{type Target=V;fn deref(&self)->&V{&self.0}} impl Deref for E{type Target=V;fn deref(&self)->&V{&self.0}}" ++
         " const trait M{#[rustc_non_const_trait_method] fn n(&self)->u8{1} fn m(&self)->u8{1}} const impl M for V{} ";
@@ -49,13 +56,19 @@ test "rust.types.solve the bodies of a const trait and its const impls run in co
         .{ "impl A for V{fn n(&self)->u8{r()}}", null },
         .{ "const impl<T:[const] A> A for W<T>{fn n(&self)->u8{self.0.n()}}", null },
         .{ "const impl<T:A> A for W<T>{fn n(&self)->u8{self.0.n()}}", .not_const },
-        .{ "const impl B for V{fn m<T:[const] A>(&self,t:&T)->u8{t.n()}} const trait B{fn m<T:[const] A>(&self,t:&T)->u8;}", null },
+        .{
+            "const impl B for V{fn m<T:[const] A>(&self,t:&T)->u8{t.n()}} const trait B{fn m<T:[const] A>(&self,t:&T)->u8;}",
+            null,
+        },
         .{ "const trait B{fn n(&self)->u8{self.m()} fn m(&self)->u8;}", null },
         .{ "const trait B{fn n(&self)->u8{r()}}", .not_const },
         .{ "trait B{fn n(&self)->u8{r()}}", null },
         .{ "const trait B{#[rustc_non_const_trait_method] fn n(&self)->u8{r()}}", null },
         // The impl's own body is checked all the same.
-        .{ "const impl B for V{fn n(&self)->u8{r()}} const trait B{#[rustc_non_const_trait_method] fn n(&self)->u8;}", .not_const },
+        .{
+            "const impl B for V{fn n(&self)->u8{r()}} const trait B{#[rustc_non_const_trait_method] fn n(&self)->u8;}",
+            .not_const,
+        },
         .{ "const fn f(v:&V)->u8{M::m(v)}", null },
         .{ "const fn f(v:&V)->u8{M::n(v)}", .not_const },
         .{ "const fn f<T:[const] M>(v:&T)->u8{M::n(v)}", .not_const },
@@ -63,7 +76,7 @@ test "rust.types.solve the bodies of a const trait and its const impls run in co
         .{ "const fn f(d:&E)->u8{d.k()}", .not_const },
     };
     inline for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try solve.check(case[0] ++ defs));
     }
     const block = "#[lang=\"sized\"] trait S{} struct V; const impl V{";
@@ -75,7 +88,8 @@ test "rust.types.solve a const callable bound asks the signature of the function
     const t = std.testing;
     const check = @import("../solve.zig").check;
     const gate = "#![feature(const_closures)] ";
-    const defs = "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] const trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
+    const defs =
+        "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] const trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
         "const trait A{fn n(self)->u8;} struct V; struct N(u8); struct P; impl const A for V{fn n(self)->u8{1}} impl A for P{fn n(self)->u8{1}}" ++
         "const fn need<X:Tu,F:const O<X,Output=R>,R>(_:X,_:F){} const fn c(x:u8)->bool{true} fn r(x:u8)->bool{true} const fn cond<T:[const] A>(x:T)->u8{0} const fn may<X:Tu,F:[const] O<X,Output=R>,R>(_:X,_:F){} ";
     const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
@@ -98,19 +112,23 @@ test "rust.types.solve a const callable bound asks the signature of the function
         .{ "let g=const |x:u8| c(x); need((0u8,),g)", null },
     };
     inline for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check(gate ++ "fn f(){" ++ case[0] ++ "} " ++ defs));
     }
     // The closure is as const as the bounds it is written under.
     try t.expectEqual(null, try check(gate ++ "const fn f<T:[const] A>(v:T){may((v,),const |x| x.n())} " ++ defs));
-    try t.expectEqual(.unsatisfied_bound, try check(gate ++ "const fn f<T:[const] A>(v:T){need((v,),const |x| x.n())} " ++ defs));
+    try t.expectEqual(
+        .unsatisfied_bound,
+        try check(gate ++ "const fn f<T:[const] A>(v:T){need((v,),const |x| x.n())} " ++ defs),
+    );
     try t.expectEqual(.not_const, try check(gate ++ "const fn f<T:A>(v:T){may((v,),const |x| x.n())} " ++ defs));
 }
 
 test "rust.types.solve compare associated types on both sides of a bound" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
-    const defs = "fn f(){need(V)} #[lang=\"sized\"] trait S{} trait A{type X;} struct V; struct W; impl A for V{type X=u8;} fn need<T:A<X=<W as A>::X>>(_:T){}";
+    const defs =
+        "fn f(){need(V)} #[lang=\"sized\"] trait S{} trait A{type X;} struct V; struct W; impl A for V{type X=u8;} fn need<T:A<X=<W as A>::X>>(_:T){}";
     try t.expect(try check(defs ++ " impl A for W{type X=u8;}") == null);
     try t.expect(try check(defs ++ " impl A for W{type X=u16;}") == .projection_mismatch);
 }
@@ -118,7 +136,8 @@ test "rust.types.solve compare associated types on both sides of a bound" {
 test "rust.types.solve settle what only a where clause, a closure or a computed length decides" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
-    const defs = "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
+    const defs =
+        "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
         "trait It{type X; fn map<G:O<(Self::X,)>>(self,g:G);} struct C<I>(I); struct R<'a>(&'a u8); impl<'a> It for R<'a>{type X=&'a u8;} impl<'a,I:It<X=&'a T>,T:'a> It for C<I>{type X=T;} " ++
         "trait P<'a>{type Z; } trait Rev<'a>{} struct Zs<'a>(&'a u8); impl<'a> Rev<'a> for Zs<'a>{} impl<'a> P<'a> for u8{type Z=Zs<'a>;} impl<'a> P<'a> for u16{type Z=Zs<'static>;} fn rev<T>(_:T) where for<'a> T:P<'a,Z:Rev<'a>>{} " ++
         "trait Pat{} impl Pat for u8{} impl<F:O<(u8,),Output=bool>> Pat for F{} fn find<T:Pat>(_:T){} fn eat(_:u8)->bool{true} " ++
@@ -149,7 +168,7 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         .{ "same::<Of<{Sign::Down}>,Of<{Sign::Up}>>()", .unsatisfied_bound },
     };
     inline for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check("fn f(){" ++ case[0] ++ "} " ++ defs));
     }
 }
@@ -157,7 +176,8 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
 test "rust.types.solve match an impl header around the associated types in it" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
-    const defs = "#[lang=\"sized\"] trait S{} trait A{type X;} impl A for u8{type X=u16;} struct M<T>(T); struct H<T>(T); " ++
+    const defs =
+        "#[lang=\"sized\"] trait S{} trait A{type X;} impl A for u8{type X=u16;} struct M<T>(T); struct H<T>(T); " ++
         "trait D<'a,T>{} impl<T:A> D<'_,H<T>> for M<T::X>{} trait E<T>{} impl<T:A> E<H<T>> for M<T::X>{} " ++
         "fn any<T,V:for<'a> D<'a,H<T>>>(){} fn one<T,V:E<H<T>>>(){} ";
     const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
@@ -170,14 +190,15 @@ test "rust.types.solve match an impl header around the associated types in it" {
         .{ "fn f(){one::<u16,M<u16>>()}", .unsatisfied_bound },
     };
     inline for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check(case[0] ++ " " ++ defs));
     }
 }
 
 test "rust.types.solve each part of a goal waits for what the other parts decide" {
     const check = @import("../solve.zig").check;
-    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"copy\"] trait Cy{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} " ++
+    const defs =
+        " #[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"copy\"] trait Cy{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} " ++
         "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait M<A:Tu>:O<A>{} " ++
         "trait P{type X;type E;} struct Bi<I>(I); struct Cp<T>(T); impl<I> P for Bi<I>{type X=Cp<I>;type E=u8;} trait Of<T>{} impl<I> Of<<Bi<I> as P>::X> for Bi<I>{} fn of<A:Of<B>,B>(){} fn same<A:P,B:P<E=A::E>>(){} " ++
         "trait N{fn last(self)->u8 where Self:S;} impl<T> !N for [T]{} struct V<T>(T); impl<T> [T]{fn last(&self)->&T{loop{}}} impl<T> V<T>{fn new()->V<T>{loop{}} fn put(&self,t:T){} fn all(&self)->&[T]{loop{}}} " ++
@@ -208,14 +229,17 @@ test "rust.types.solve each part of a goal waits for what the other parts decide
         // sec1 names its sizes so, and elliptic-curve says there that arrays of them are Copy.
         .{ "trait Ms:Id<This=Self::C>{type C;} fn f<T:Tr<A:Ms>>(x:<T::A as Ms>::C){cp(x)}", null },
         .{ "trait Ms:Id{type C;} fn f<T:Tr<A:Ms>>(x:<T::A as Ms>::C){cp(x)}", .unsatisfied_bound },
-        .{ "trait Ar{type E;} trait Ms:Id<This=Self::C>{type C:Ar;} trait Cu{type F:Id<This:Ar<E:Cy>>;} fn f<T:Cu<F:Ms>>(x:<<T::F as Ms>::C as Ar>::E){cp(x)}", null },
+        .{
+            "trait Ar{type E;} trait Ms:Id<This=Self::C>{type C:Ar;} trait Cu{type F:Id<This:Ar<E:Cy>>;} fn f<T:Cu<F:Ms>>(x:<<T::F as Ms>::C as Ar>::E){cp(x)}",
+            null,
+        },
         .{ "trait Ub{type B;} fn f<T:Tr+Ub>(x:T::B) where T::A:Id<This=T::B>{cp(x)}", .unsatisfied_bound },
         .{ "fn f<T:?S>(){Ga::<T>::mk()}", null },
         .{ "fn f(x:&'static L<Z>)->&'static L<3>{x}", null },
         .{ "fn f(x:&'static L<Z>)->&'static L<4>{x}", .mismatched_types },
         .{ "fn f(){take(stat)}", null },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
+        errdefer debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
     }
 }

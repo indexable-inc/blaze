@@ -8,11 +8,15 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const fmt = std.fmt.allocPrint;
+const crypto = std.crypto;
+const fs = std.fs;
+const heap = std.heap;
+const mem = std.mem;
 
 pub fn registryName(key: S) !S {
     // The name has no dots. A prerelease may contain both dots and dashes.
-    const dot = std.mem.indexOfScalar(u8, key, '.') orelse return error.InvalidVersion;
-    const dash = std.mem.lastIndexOfScalar(u8, key[0..dot], '-') orelse return error.InvalidRegistryName;
+    const dot = mem.indexOfScalar(u8, key, '.') orelse return error.InvalidVersion;
+    const dash = mem.lastIndexOfScalar(u8, key[0..dot], '-') orelse return error.InvalidRegistryName;
     try fetch.validate(key[0..dash]);
     _ = try Version.parse(key[dash + 1 ..]);
     return key[0..dash];
@@ -28,14 +32,20 @@ const Job = struct {
         const name = try registryName(key);
         const version = key[name.len + 1 ..];
         for (try cache.records(name)) |record| {
-            if (std.mem.eql(u8, record.text, version)) return .{ .key = key, .name = name, .line = record.line };
+            if (mem.eql(u8, record.text, version)) return .{ .key = key, .name = name, .line = record.line };
         }
         return error.MissingRegistryVersion;
     }
 
     fn run(job: Job, a: A, io: Io, dir: Io.Dir, src: S, client: *fetch.Client) !void {
-        const row = try std.json.parseFromSliceLeaky(struct { name: S, vers: S, cksum: S }, a, job.line, .{ .ignore_unknown_fields = true });
-        if (!std.mem.eql(u8, job.name, row.name) or !std.mem.eql(u8, job.key[job.name.len + 1 ..], row.vers)) return error.IndexIdentityMismatch;
+        const row = try std.json.parseFromSliceLeaky(struct {
+            name: S,
+            vers: S,
+            cksum: S,
+        }, a, job.line, .{ .ignore_unknown_fields = true });
+        if (!mem.eql(u8, job.name, row.name) or !mem.eql(u8, job.key[job.name.len + 1 ..], row.vers)) {
+            return error.IndexIdentityMismatch;
+        }
         const path = try fmt(a, "{s}.crate", .{job.key});
         const saved = dir.readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -75,10 +85,10 @@ const Batch = struct {
     next: std.atomic.Value(usize) = .init(0),
 
     fn work(b: *Batch) Io.Cancelable!void {
-        var client = fetch.Client.init(std.heap.smp_allocator, b.io);
+        var client = fetch.Client.init(heap.smp_allocator, b.io);
         client.mirror = b.mirror;
         defer client.deinit();
-        var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var scratch = heap.ArenaAllocator.init(heap.smp_allocator);
         defer scratch.deinit();
         while (true) {
             const i = b.next.fetchAdd(1, .monotonic);
@@ -95,7 +105,7 @@ const Batch = struct {
 
 pub fn install(a: A, io: Io, base: S, src: S, cache: *Cache, keys: []const S, w: *Io.Writer) !void {
     if (keys.len == 0) return;
-    const path = try std.fs.path.join(a, &.{ base, "crates" });
+    const path = try fs.path.join(a, &.{ base, "crates" });
     defer a.free(path);
     const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
     defer dir.close(io);
@@ -109,7 +119,7 @@ pub fn install(a: A, io: Io, base: S, src: S, cache: *Cache, keys: []const S, w:
         };
     }
     var batch: Batch = .{ .jobs = jobs, .io = io, .src = src, .dir = dir };
-    var scratch = std.heap.ArenaAllocator.init(a);
+    var scratch = heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     if (cache.mirror) |mirror| {
         const arena = scratch.allocator();
@@ -117,7 +127,9 @@ pub fn install(a: A, io: Io, base: S, src: S, cache: *Cache, keys: []const S, w:
         defer client.deinit();
         client.mirror = mirror;
         const data = try client.get(arena, try fmt(arena, "{s}config.json", .{mirror.base}));
-        const config = try std.json.parseFromSliceLeaky(struct { dl: S }, arena, data, .{ .ignore_unknown_fields = true });
+        const config = try std.json.parseFromSliceLeaky(struct { dl: S }, arena, data, .{
+            .ignore_unknown_fields = true,
+        });
         batch.mirror = mirror;
         batch.mirror.?.dl = config.dl;
     }
@@ -126,11 +138,13 @@ pub fn install(a: A, io: Io, base: S, src: S, cache: *Cache, keys: []const S, w:
     for (0..@min(12, jobs.len)) |_| group.async(io, Batch.work, .{&batch});
     try group.await(io);
     var failed: usize = 0;
-    for (jobs) |job| if (job.failure) |err| {
-        if (err == error.RegistryUnauthorized or err == error.RegistryForbidden) return err;
-        failed += 1;
-        if (failed <= 20) try w.print("fetch {s} {s}\n", .{ job.key, @errorName(err) });
-    };
+    for (jobs) |job| {
+        if (job.failure) |err| {
+            if (err == error.RegistryUnauthorized or err == error.RegistryForbidden) return err;
+            failed += 1;
+            if (failed <= 20) try w.print("fetch {s} {s}\n", .{ job.key, @errorName(err) });
+        }
+    }
     try w.print("sources {d}/{d} installed\n", .{ jobs.len - failed, jobs.len });
     try w.flush();
     if (failed != 0) return error.CrateInstallFailed;
@@ -138,7 +152,7 @@ pub fn install(a: A, io: Io, base: S, src: S, cache: *Cache, keys: []const S, w:
 
 test "rust.package corpus pins full versions before using the filesystem" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var cache: Cache = .{ .until = null, .a = a, .io = t.io, .index_dir = "", .src_dir = "" };
@@ -160,22 +174,24 @@ const max_expanded = 512 * 1024 * 1024;
 fn verify(bytes: S, checksum: S) !void {
     if (bytes.len > 64 * 1024 * 1024) return error.CrateArchiveTooLarge;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), checksum)) return error.CrateChecksumMismatch;
+    crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    if (!mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), checksum)) return error.CrateChecksumMismatch;
 }
 
 fn component(part: S) !void {
-    if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or
-        std.mem.findAny(u8, part, "/\\:\x00") != null) return error.InvalidCratePath;
-    if (@import("builtin").os.tag == .windows and (part[part.len - 1] == '.' or part[part.len - 1] == ' ')) return error.InvalidCratePath;
+    if (part.len == 0 or mem.eql(u8, part, ".") or mem.eql(u8, part, "..") or
+        mem.findAny(u8, part, "/\\:\x00") != null) return error.InvalidCratePath;
+    if (@import("builtin").os.tag == .windows and (part[part.len - 1] == '.' or part[part.len - 1] == ' ')) {
+        return error.InvalidCratePath;
+    }
 }
 
 fn relative(key: S, entry: std.tar.Iterator.File) !S {
     if (entry.kind == .sym_link or entry.link_name.len != 0) return error.CrateLink;
     const name = entry.name;
-    const path = if (entry.kind == .directory and std.mem.endsWith(u8, name, "/")) name[0 .. name.len - 1] else name;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    if (!std.mem.eql(u8, parts.first(), key)) return error.InvalidCratePrefix;
+    const path = if (entry.kind == .directory and mem.endsWith(u8, name, "/")) name[0 .. name.len - 1] else name;
+    var parts = mem.splitScalar(u8, path, '/');
+    if (!mem.eql(u8, parts.first(), key)) return error.InvalidCratePrefix;
     if (path.len == key.len) {
         if (entry.kind != .directory) return error.InvalidCratePath;
         return "";
@@ -212,7 +228,7 @@ fn entries(a: A, key: S, bytes: S, to: anytype) !void {
             .sym_link => return error.CrateLink,
             .file => {
                 try to.file(path, &it, entry, &output);
-                if (std.mem.eql(u8, path, "Cargo.toml")) manifest = true;
+                if (mem.eql(u8, path, "Cargo.toml")) manifest = true;
             },
         }
     }
@@ -241,7 +257,10 @@ const Unpack = struct {
         const io = u.io;
         // As cargo does: a build script starts the package's own `configure`.
         const permissions: Io.File.Permissions = if (entry.mode & 0o111 != 0) .executable_file else .default_file;
-        const made = dir.createFile(io, path, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
+        const made = dir.createFile(io, path, .{
+            .exclusive = true,
+            .permissions = permissions,
+        }) catch |err| switch (err) {
             // On case-folding volumes tar extraction leaves the last spelling’s bytes.
             // The private staging tree contains only files and directories we created.
             error.PathAlreadyExists => blk: {
@@ -249,7 +268,7 @@ const Unpack = struct {
                 break :blk try dir.createFile(io, path, .{ .permissions = permissions });
             },
             error.FileNotFound => blk: {
-                try dir.createDirPath(io, std.fs.path.dirname(path) orelse return err);
+                try dir.createDirPath(io, fs.path.dirname(path) orelse return err);
                 break :blk try dir.createFile(io, path, .{ .exclusive = true, .permissions = permissions });
             },
             else => return err,
@@ -275,7 +294,7 @@ const Listed = struct {
     fn directory(_: *Listed, _: S) !void {}
 
     fn file(l: *Listed, path: S, it: *std.tar.Iterator, entry: std.tar.Iterator.File, output: []u8) !void {
-        var h: Io.Writer.Hashing(std.crypto.hash.Blake3) = .init(output);
+        var h: Io.Writer.Hashing(crypto.hash.Blake3) = .init(output);
         try it.streamRemaining(entry, &h.writer);
         try h.writer.flush();
         var digest: [32]u8 = undefined;
@@ -287,10 +306,10 @@ const Listed = struct {
 /// Whether `dir`, src/<name>-<version> of a corpus, holds the files of the archive with this checksum and nothing else.
 /// `why` names the file of a refusal.
 pub fn intact(a: A, io: Io, dir: S, checksum: [32]u8, why: *S) !void {
-    const key = std.fs.path.basename(dir);
-    const src = std.fs.path.dirname(dir) orelse return error.UnpublishedPackage;
-    const base = std.fs.path.dirname(src) orelse return error.UnpublishedPackage;
-    why.* = try std.mem.concat(a, u8, &.{ base, "/crates/", key, ".crate" });
+    const key = fs.path.basename(dir);
+    const src = fs.path.dirname(dir) orelse return error.UnpublishedPackage;
+    const base = fs.path.dirname(src) orelse return error.UnpublishedPackage;
+    why.* = try mem.concat(a, u8, &.{ base, "/crates/", key, ".crate" });
     const bytes = Io.Dir.cwd().readFileAlloc(io, why.*, a, .limited(64 << 20)) catch |err| return switch (err) {
         error.FileNotFound => error.MissingCrateArchive,
         else => err,
@@ -305,15 +324,15 @@ pub fn intact(a: A, io: Io, dir: S, checksum: [32]u8, why: *S) !void {
     var found: usize = 0;
     while (try walk.next(io)) |entry| {
         if (entry.kind == .directory) continue;
-        why.* = try std.fs.path.join(a, &.{ dir, entry.path });
+        why.* = try fs.path.join(a, &.{ dir, entry.path });
         if (entry.kind != .file) return error.UnlistedPackageFile;
         // An archive separates with `/` on every system.
         const name = try a.dupe(u8, entry.path);
-        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
+        if (fs.path.sep != '/') mem.replaceScalar(u8, name, fs.path.sep, '/');
         const want = listed.files.get(name) orelse return error.UnlistedPackageFile;
         var digest: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(try open.readFileAlloc(io, entry.path, a, .limited(max_expanded)), &digest, .{});
-        if (!std.mem.eql(u8, &digest, &want)) return error.ChangedPackageFile;
+        crypto.hash.Blake3.hash(try open.readFileAlloc(io, entry.path, a, .limited(max_expanded)), &digest, .{});
+        if (!mem.eql(u8, &digest, &want)) return error.ChangedPackageFile;
         found += 1;
     }
     why.* = dir;
@@ -351,7 +370,13 @@ test "rust.package archive verifies before decoding and publishes atomically" {
     defer t.allocator.free(src);
     const key = "sample-1.0.0";
     try t.expectError(error.CrateChecksumMismatch, publish(t.allocator, t.io, src, key, "garbage", ""));
-    for ([_]S{ "/absolute", "sample-1.0.0/../escape", "sample-1.0.0/hidden\\..", "sample-1.0.0//absolute", "sample-1.0.0/link", "sample-1.0.0/src/lib.rs" }, [_]?anyerror{ error.InvalidCratePrefix, error.InvalidCratePath, error.InvalidCratePath, error.InvalidCratePath, error.CrateLink, null }) |path, fault| {
+    for ([_]S{
+        "/absolute",         "sample-1.0.0/../escape",  "sample-1.0.0/hidden\\..", "sample-1.0.0//absolute",
+        "sample-1.0.0/link", "sample-1.0.0/src/lib.rs",
+    }, [_]?anyerror{
+        error.InvalidCratePrefix, error.InvalidCratePath, error.InvalidCratePath, error.InvalidCratePath,
+        error.CrateLink,          null,
+    }) |path, fault| {
         var encoded: [8192]u8 = undefined;
         var out: Io.Writer = .fixed(&encoded);
         var window: [flate.max_window_len]u8 = undefined;
@@ -359,12 +384,16 @@ test "rust.package archive verifies before decoding and publishes atomically" {
         var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
         try tar.writeFileBytes(key ++ "/Cargo.toml", "manifest", .{});
         try tar.writeFileBytes(key ++ "/configure", "script", .{ .mode = 0o755 });
-        if (fault != null and fault.? == error.CrateLink) try tar.writeLink(path, "../../escape", .{}) else try tar.writeFileBytes(path, "data", .{});
+        if (fault != null and fault.? == error.CrateLink) {
+            try tar.writeLink(path, "../../escape", .{});
+        } else {
+            try tar.writeFileBytes(path, "data", .{});
+        }
         try tar.finishPedantically();
         try gzip.finish();
         const bytes = out.buffered();
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const result = publish(t.allocator, t.io, src, key, bytes, &std.fmt.bytesToHex(digest, .lower));
         if (fault) |err| {
             try t.expectError(err, result);
@@ -389,22 +418,27 @@ pub fn sample(a: A, io: Io, base: S, key: S) ![32]u8 {
     const window = try a.alloc(u8, flate.max_window_len);
     var gzip = try flate.Compress.init(&out.writer, window, .gzip, .default);
     var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
-    for ([_][2]S{ .{ "Cargo.toml", "manifest" }, .{ "include/x.h", "data" } }) |file| try tar.writeFileBytes(try fmt(a, "{s}/{s}", .{ key, file[0] }), file[1], .{});
+    for ([_][2]S{ .{ "Cargo.toml", "manifest" }, .{ "include/x.h", "data" } }) |file| {
+        try tar.writeFileBytes(try fmt(a, "{s}/{s}", .{ key, file[0] }), file[1], .{});
+    }
     try tar.finishPedantically();
     try gzip.finish();
     var checksum: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(out.written(), &checksum, .{});
+    crypto.hash.sha2.Sha256.hash(out.written(), &checksum, .{});
     const src = try fmt(a, "{s}/src", .{base});
     const crates = try fmt(a, "{s}/crates", .{base});
     for ([_]S{ src, crates }) |dir| try Io.Dir.cwd().createDirPath(io, dir);
     try publish(a, io, src, key, out.written(), &std.fmt.bytesToHex(checksum, .lower));
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fmt(a, "{s}/{s}.crate", .{ crates, key }), .data = out.written() });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try fmt(a, "{s}/{s}.crate", .{ crates, key }),
+        .data = out.written(),
+    });
     return checksum;
 }
 
 test "rust.package a package is intact only with the files of its archive" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -412,13 +446,13 @@ test "rust.package a package is intact only with the files of its archive" {
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const key = "sample-1.0.0";
     const checksum = try sample(a, t.io, base, key);
-    const dir = try std.fs.path.join(a, &.{ base, "src", key });
+    const dir = try fs.path.join(a, &.{ base, "src", key });
     var why: S = "";
     try intact(a, t.io, dir, checksum, &why);
     try t.expectError(error.CrateChecksumMismatch, intact(a, t.io, dir, @splat(0), &why));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/" ++ key ++ "/secret", .data = "" });
     try t.expectError(error.UnlistedPackageFile, intact(a, t.io, dir, checksum, &why));
-    try t.expectEqualStrings("secret", std.fs.path.basename(why));
+    try t.expectEqualStrings("secret", fs.path.basename(why));
     try tmp.dir.deleteFile(t.io, "src/" ++ key ++ "/secret");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/" ++ key ++ "/include/x.h", .data = "date" });
     try t.expectError(error.ChangedPackageFile, intact(a, t.io, dir, checksum, &why));

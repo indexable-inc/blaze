@@ -15,7 +15,9 @@ const Arena = @import("../../fast/arena.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Dir = modules.Dir;
-const parking = std.Io.Threaded.global_single_threaded.io();
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const parking = Io.Threaded.global_single_threaded.io();
 
 /// `lost` when the file has no tree: an empty one stands for it, with the reason in its `errors`.
 pub const Parsed = struct { view: tt.View, src: Str, tree: tree.Tree, node: tree.Index, lost: bool = false };
@@ -27,30 +29,66 @@ pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: St
     defer timer.report("parse");
     const top = scratch.mark();
     defer scratch.rewind(top);
-    var tokens = try @import("../syntax/source.zig").lexInto(keep, scratch.allocator(), symbols, src, edition, .unspelled);
+    var tokens = try @import("../syntax/source.zig").lexInto(
+        keep,
+        scratch.allocator(),
+        symbols,
+        src,
+        edition,
+        .unspelled,
+    );
     var view = tt.index(texts, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
-        error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse return err),
+        error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(
+            keep,
+            &tokens,
+            symbols,
+            src,
+            tt.broken(&tokens, symbols) orelse return err,
+        ),
         else => return err,
     };
     const made = try @import("../syntax/parse.zig").parseFull(scratch.allocator(), &view.tokens);
-    if (made.tree.faults().len != 0) return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse made.tree.faults()[0]);
+    if (made.tree.faults().len != 0) {
+        return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse made.tree.faults()[0]);
+    }
     try spell(scratch.allocator(), &made.tree, &view.tokens, symbols, src, 0, 0);
     view.tokens = try view.tokens.keep(keep);
-    return .{ .view = view, .src = src, .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)), .node = made.node };
+    return .{
+        .view = view,
+        .src = src,
+        .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)),
+        .node = made.node,
+    };
 }
 
 fn lose(keep: A, tokens: *const Tokens, symbols: *tt.Symbols, src: Str, why: tree.Error) !Parsed {
     var t: tree.Tree = .{};
     const root = try t.add(keep, @fromBackingInt(0), .{ .root = .{ .attrs = .{}, .items = .{} } });
     try (try t.more(keep)).errors.append(keep, why);
-    return .{ .view = .{ .tokens = try tokens.keep(keep), .symbols = symbols, .buffer = @fromBackingInt(0), .mates = .{} }, .src = src, .tree = t, .node = root, .lost = true };
+    return .{
+        .view = .{ .tokens = try tokens.keep(keep), .symbols = symbols, .buffer = @fromBackingInt(0), .mates = .{} },
+        .src = src,
+        .tree = t,
+        .node = root,
+        .lost = true,
+    };
 }
 
 /// Gives doc comments that a macro reads their text. The others have a node, and `proc.zig` finds theirs in the file.
 /// Only of tokens and nodes that are not before the given ones.
-pub fn spell(scratch: A, t: *const tree.Tree, tokens: *Tokens, symbols: *tt.Symbols, src: Str, token: u32, first: usize) !void {
-    var left: std.ArrayList(u32) = .empty;
-    for (tokens.tags[token..], token..) |tag, i| if (tag == .doc_outer or tag == .doc_inner) try left.append(scratch, @intCast(i));
+pub fn spell(
+    scratch: A,
+    t: *const tree.Tree,
+    tokens: *Tokens,
+    symbols: *tt.Symbols,
+    src: Str,
+    token: u32,
+    first: usize,
+) !void {
+    var left: ArrayList(u32) = .empty;
+    for (tokens.tags[token..], token..) |tag, i| {
+        if (tag == .doc_outer or tag == .doc_inner) try left.append(scratch, @intCast(i));
+    }
     if (left.items.len == 0) return;
     var marked: std.DynamicBitSetUnmanaged = try .initEmpty(scratch, tokens.tags.len);
     for (first..t.len()) |n| {
@@ -73,7 +111,7 @@ const File = struct {
     claimed: std.atomic.Value(bool) = .init(false),
     /// The walk extends the tree it gets, so a second `mod` of the same file loads its own.
     taken: bool = false,
-    done: std.Io.Event = .unset,
+    done: Io.Event = .unset,
     result: anyerror!Loaded = undefined,
 
     pub fn run(f: *File, scratch: *Scratch) void {
@@ -85,8 +123,8 @@ const File = struct {
     }
 };
 
-/// The text of a crate's files and its indexes of delimiters. It ends with the crate's own work, but another thread may then still read a file that
-/// nobody wanted, so the last one to leave frees it.
+/// The text of a crate's files and its indexes of delimiters. It ends with the crate's own work, but another thread may
+/// then still read a file that nobody wanted, so the last one to leave frees it.
 pub const Texts = union(enum) {
     /// They stay as long as the crate.
     kept: A,
@@ -98,6 +136,7 @@ pub const Texts = union(enum) {
             .own => |*o| o.arena.allocator(),
         };
     }
+
     /// No, where the memory is gone.
     fn enter(t: *Texts) bool {
         if (t.* == .kept) return true;
@@ -106,6 +145,7 @@ pub const Texts = union(enum) {
         while (n != 0) n = users.cmpxchgWeak(n, n + 1, .acquire, .monotonic) orelse return true;
         return false;
     }
+
     pub fn leave(t: *Texts) void {
         if (t.* == .own and t.own.users.fetchSub(1, .acq_rel) == 1) t.own.arena.deinit();
     }
@@ -158,7 +198,7 @@ pub const Files = struct {
         if (p.tree.tag(p.node) != .root) return;
         const top = scratch.mark();
         defer scratch.rewind(top);
-        var found: std.ArrayList(*File) = .empty;
+        var found: ArrayList(*File) = .empty;
         try f.scan(scratch.allocator(), p, dir, p.tree.as(.root, p.node).items, &found, 0);
         if (found.items.len == 0) return;
         q.mutex.lockUncancelable(parking);
@@ -173,7 +213,15 @@ pub const Files = struct {
         }
     }
 
-    fn scan(f: *Files, a: A, p: *const Parsed, dir: Dir, items: tree.List, out: *std.ArrayList(*File), depth: u32) A.Error!void {
+    fn scan(
+        f: *Files,
+        a: A,
+        p: *const Parsed,
+        dir: Dir,
+        items: tree.List,
+        out: *ArrayList(*File),
+        depth: u32,
+    ) A.Error!void {
         if (depth == 64) return;
         const tr = &p.tree;
         next: for (tr.list(items)) |n| {
@@ -191,15 +239,21 @@ pub const Files = struct {
                 const end = @backingInt(attr.args.end);
                 const word = p.view.tokens.text.at(start);
                 if (word == known("cfg")) {
-                    var active: std.ArrayList(cfg.Range) = .empty;
+                    var active: ArrayList(cfg.Range) = .empty;
                     // Judged when the item is collected.
                     var needs: cfg.Needs = .{};
-                    if (!(cfg.appendActive(a, p.view, start, end, f.cfg, &active, &needs) catch continue :next)) continue :next;
+                    if (!(cfg.appendActive(a, p.view, start, end, f.cfg, &active, &needs) catch continue :next)) {
+                        continue :next;
+                    }
                 } else if (word == known("path")) {
                     const tags = p.view.tokens.tags;
                     if (end != args + 2 or tags[args] != .eq) continue :next;
                     if (tags[args + 1] != .str_lit and tags[args + 1] != .raw_str_lit) continue :next;
-                    path = @import("../syntax/lexer.zig").unescapeStringLit(f.texts.allocator(), p.view.word(args + 1), @fromBackingInt(@backingInt(tags[args + 1]))) catch |err| switch (err) {
+                    path = @import("../syntax/lexer.zig").unescapeStringLit(
+                        f.texts.allocator(),
+                        p.view.word(args + 1),
+                        @fromBackingInt(@backingInt(tags[args + 1])),
+                    ) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.InvalidLiteral => continue :next,
                     };
@@ -222,7 +276,10 @@ pub const Files = struct {
 
     /// Everything the search for a module depends on.
     fn key(a: A, dir: Dir, name: Str, path: ?Str) A.Error!Str {
-        return if (path) |p| std.mem.concat(a, u8, &.{ "=", dir.explicit, "/", p }) else std.mem.concat(a, u8, &.{ "+", dir.implicit, "/", name });
+        return if (path) |p|
+            std.mem.concat(a, u8, &.{ "=", dir.explicit, "/", p })
+        else
+            std.mem.concat(a, u8, &.{ "+", dir.implicit, "/", name });
     }
 };
 
@@ -230,11 +287,11 @@ pub const Files = struct {
 /// first: only crates make other crates possible.
 pub const Queue = struct {
     a: A,
-    mutex: std.Io.Mutex = .init,
-    wake: std.Io.Condition = .init,
-    crates: std.ArrayList(u32) = .empty,
+    mutex: Io.Mutex = .init,
+    wake: Io.Condition = .init,
+    crates: ArrayList(u32) = .empty,
     crate_at: usize = 0,
-    files: std.ArrayList(*File) = .empty,
+    files: ArrayList(*File) = .empty,
     file_at: usize = 0,
     /// Crates not built yet. Zero lets every thread go.
     left: usize,

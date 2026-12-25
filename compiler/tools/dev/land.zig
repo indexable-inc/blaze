@@ -6,6 +6,9 @@ const git = @import("git.zig");
 const Dev = r.Dev;
 const S = []const u8;
 
+const main_branch = "main";
+const head_ref = "HEAD";
+
 pub const usage =
     \\dev land TITLE BODY.md        land the branch on main: merge main in, `zig build quick`, push, pull request, squash merge
     \\  From a clean checkout. It runs no compiler test: CI runs them all on main afterwards, on every system. It stops
@@ -25,10 +28,11 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         return .usage;
     };
     if (title.len == 0 or std.mem.trim(u8, body, " \r\n").len == 0) return error.Usage;
-    const how = std.meta.stringToEnum(enum { squash, merge }, d.env.get("LAND") orelse "squash") orelse return error.Usage;
+    const how = std.meta.stringToEnum(enum { squash, merge }, d.env.get("LAND") orelse "squash") orelse
+        return error.Usage;
     try git.enter(d);
     const branch = try git.text(d, &.{ "branch", "--show-current" });
-    if (branch.len == 0 or r.eql(branch, "main")) {
+    if (branch.len == 0 or r.eql(branch, main_branch)) {
         try d.note("land: check out a branch first\n", .{});
         return .usage;
     }
@@ -38,7 +42,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         return .usage;
     }
     // A stalled transfer fails in 15 s instead of hanging.
-    for ([_][2]S{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_HTTP_LOW_SPEED_LIMIT", "1000" }, .{ "GIT_HTTP_LOW_SPEED_TIME", "15" } }) |pair| try d.env.put(pair[0], pair[1]);
+    for ([_][2]S{
+        .{ "GIT_TERMINAL_PROMPT", "0" },      .{ "GIT_HTTP_LOW_SPEED_LIMIT", "1000" },
+        .{ "GIT_HTTP_LOW_SPEED_TIME", "15" },
+    }) |pair| {
+        try d.env.put(pair[0], pair[1]);
+    }
 
     try mainState(d);
     // Git shell-quotes %P. The other three paths are Git's temporary files.
@@ -49,12 +58,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     defer if (turn) |file| file.close(d.io);
     // The first round has no turn yet: a cold check would keep everyone waiting. The rounds that merge have it.
     for (0..4) |_| {
-        try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
+        try twice(d, &.{ "git", "fetch", "-q", "origin", main_branch });
         // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
         try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
-        if (!r.eql(checked, try git.text(d, &.{ "rev-parse", "HEAD" }))) {
+        if (!r.eql(checked, try git.text(d, &.{ "rev-parse", head_ref }))) {
             try quick(d);
-            checked = try git.text(d, &.{ "rev-parse", "HEAD" });
+            checked = try git.text(d, &.{ "rev-parse", head_ref });
             try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
             url = try request(d, branch, title, body);
         }
@@ -63,12 +72,17 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
             continue;
         }
         if (!try canLand(d, url)) return .fail;
-        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--match-head-commit", checked, "--subject", title } };
+        const step: r.Step = .{ .argv = &.{
+            "gh",                  "pr",                       "merge",
+            url,                   try d.fmt("--{t}", .{how}), "--admin",
+            "--match-head-commit", checked,                    "--subject",
+            title,
+        } };
         merged = try d.runFor(step, &.{ 0, 1 }) == 0;
         if (merged) break;
-        try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
+        try twice(d, &.{ "git", "fetch", "-q", "origin", main_branch });
         // GitHub refused it for another reason than a newer main.
-        if (try git.is(d, &.{ "merge-base", "--is-ancestor", "origin/main", "HEAD" })) break;
+        if (try git.is(d, &.{ "merge-base", "--is-ancestor", "origin/main", head_ref })) break;
         try d.note("land: main moved, again\n", .{});
     }
     if (!merged) {
@@ -84,12 +98,19 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     return .ok;
 }
 
-/// GitHub merges onto whatever main is by then. Two branches that each compile can break each other, so no other landing
-/// may come between the last check and the merge. Held until this process ends, however it ends.
+/// GitHub merges onto whatever main is by then. Two branches that each compile can break each other, so no other
+/// landing may come between the last check and the merge. Held until this process ends, however it ends.
 fn takeTurn(d: *Dev) !std.Io.File {
-    const name = if (builtin.os.tag == .windows) try d.path(&.{ d.home, ".blaze-land.lock" }) else "/tmp/blaze-land.lock";
+    const name = if (builtin.os.tag == .windows)
+        try d.path(&.{ d.home, ".blaze-land.lock" })
+    else
+        "/tmp/blaze-land.lock";
     const cwd = std.Io.Dir.cwd();
-    return cwd.createFile(d.io, name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+    return cwd.createFile(d.io, name, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| {
         if (err != error.WouldBlock) return err;
         try d.note("land: waiting for another landing\n", .{});
         // The system keeps the queue. Whoever asks again and again instead can lose to every newcomer.
@@ -100,24 +121,35 @@ fn takeTurn(d: *Dev) !std.Io.File {
 /// What a change must pass before it is on main.
 fn quick(d: *Dev) !void {
     // The rules also cover the packages and every page.
-    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler" })) return d.run(.{ .argv = try d.self(&.{"rules"}) });
-    // Merged branches are often unformatted. That is not a reason to run the checks twice.
-    d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler" }), .log = if (builtin.os.tag == .windows) "NUL" else "/dev/null" }) catch |err| {
+    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", head_ref, "--", "compiler" })) {
+        return d.run(.{ .argv = try d.self(&.{"rules"}) });
+    }
+    // Merged branches are often untidy. That is not a reason to run the checks twice.
+    d.run(.{
+        .argv = try d.self(&.{"tidy"}),
+        .log = if (builtin.os.tag == .windows) "NUL" else "/dev/null",
+    }) catch |err| {
         if (err == error.StepFailed) try d.note("land: a file does not parse\n", .{});
         return err;
     };
-    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Format" });
+    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Tidy" });
     // What main brought may have changed these tools.
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "dev" }), .cwd = d.compiler });
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "quick" }), .cwd = d.compiler });
 }
 
-/// The address of the branch's pull request. `gh pr view BRANCH` also finds one that is merged, and then what was pushed
-/// since would count as landed.
+/// The address of the branch's pull request. `gh pr view BRANCH` also finds one that is merged, and then what was
+/// pushed since would count as landed.
 fn request(d: *Dev, branch: S, title: S, body: S) !S {
-    const open = try d.text(.{ .argv = &.{ "gh", "pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "url", "--jq", ".[].url" } });
+    const open = try d.text(.{ .argv = &.{
+        "gh",  "pr",   "list",    "--head", branch, "--base", main_branch, "--state", "open", "--json",
+        "url", "--jq", ".[].url",
+    } });
     if (open.len == 0) {
-        const made = try d.text(.{ .argv = &.{ "gh", "pr", "create", "--head", branch, "--base", "main", "--title", title, "--body", body } });
+        const made = try d.text(.{ .argv = &.{
+            "gh",     "pr", "create", "--head", branch, "--base", main_branch, "--title", title,
+            "--body", body,
+        } });
         try d.say("{s}\n", .{made});
         return made;
     }
@@ -160,7 +192,11 @@ fn canLand(d: *Dev, url: S) !bool {
     const query = "query($url:URI!){resource(url:$url){... on PullRequest{" ++
         "labels(first:100){nodes{name} pageInfo{hasNextPage}} " ++
         "closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{url labels(first:100){nodes{name} pageInfo{hasNextPage}}}}}}}";
-    const json = try d.text(.{ .argv = &.{ "gh", "api", "graphql", "-f", "query=" ++ query, "-f", try d.fmt("url={s}", .{url}) } });
+    const json = try d.text(.{ .argv = &.{
+        "gh",                         "api",             "graphql",
+        "-f",                         "query=" ++ query, "-f",
+        try d.fmt("url={s}", .{url}),
+    } });
     if (try hold(d.a, url, json)) |link| {
         try d.note("land: manual-review or incomplete label data on {s}. Leave it for a human maintainer.\n", .{link});
         return false;
@@ -174,7 +210,8 @@ test "land stops for manual review on the PR, a closing issue or an incomplete a
     defer arena.deinit();
     const a = arena.allocator();
     const before = "{\"data\":{\"resource\":{\"labels\":";
-    const between = ",\"closingIssuesReferences\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"url\":\"issue\",\"labels\":";
+    const between =
+        ",\"closingIssuesReferences\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"url\":\"issue\",\"labels\":";
     const after = "}]}}}}";
     const clear = "{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":false}}";
     const held = "{\"nodes\":[{\"name\":\"Manual-Review\"}],\"pageInfo\":{\"hasNextPage\":false}}";
@@ -189,10 +226,24 @@ test "land stops for manual review on the PR, a closing issue or an incomplete a
 /// Nobody waits for the tests on main, so each landing says when they fail. A run that a newer commit overtook in the
 /// queue counts as cancelled and says nothing.
 fn mainState(d: *Dev) !void {
-    const newest = "[.[] | select(.conclusion == \"success\" or .conclusion == \"failure\")][0] | select(.conclusion == \"failure\") | \"\\(.databaseId) at \\(.headSha[0:10])\"";
-    const red = try d.textFor(.{ .argv = &.{ "gh", "run", "list", "--workflow", "ci.yml", "--branch", "main", "--event", "push", "--status", "completed", "--limit", "20", "--json", "conclusion,databaseId,headSha", "--jq", newest } }, &.{ 0, 1 });
+    const newest =
+        "[.[] | select(.conclusion == \"success\" or .conclusion == \"failure\")][0] | select(.conclusion == \"failure\") | \"\\(.databaseId) at \\(.headSha[0:10])\"";
+    const red = try d.textFor(
+        .{ .argv = &.{
+            "gh",         "run",       "list",
+            "--workflow", "ci.yml",    "--branch",
+            main_branch,  "--event",   "push",
+            "--status",   "completed", "--limit",
+            "20",         "--json",    "conclusion,databaseId,headSha",
+            "--jq",       newest,
+        } },
+        &.{ 0, 1 },
+    );
     if (red[0] != 0 or red[1].len == 0) return;
-    try d.note("land: main fails its tests in run {s}; `dev ci {s}` says which\n", .{ red[1], red[1][0 .. std.mem.findScalar(u8, red[1], ' ') orelse red[1].len] });
+    try d.note("land: main fails its tests in run {s}; `dev ci {s}` says which\n", .{
+        red[1],
+        red[1][0 .. std.mem.findScalar(u8, red[1], ' ') orelse red[1].len],
+    });
 }
 
 /// For what fails when the network does.

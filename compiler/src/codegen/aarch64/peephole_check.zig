@@ -12,7 +12,8 @@ const check = @import("../regalloc_check.zig");
 const decode = @import("regalloc_decode.zig");
 const Allocator = std.mem.Allocator;
 const Step = check.Step;
-const NONE = std.math.maxInt(u32);
+const math = std.math;
+const NONE = math.maxInt(u32);
 const NOP = 0xD503201F;
 
 /// What a call reads and loses is a fact of its signature, not of its word.
@@ -28,7 +29,20 @@ pub const Input = struct {
     cuts: []const u32,
 };
 pub const Fault = struct {
-    kind: enum { none, undecodable, wrong_patch, bad_cut, endless, wrong_register, wrong_memory, wrong_loads, wrong_branch, wrong_call, wrong_end, wrong_landing } = .none,
+    kind: enum {
+        none,
+        undecodable,
+        wrong_patch,
+        bad_cut,
+        endless,
+        wrong_register,
+        wrong_memory,
+        wrong_loads,
+        wrong_branch,
+        wrong_call,
+        wrong_end,
+        wrong_landing,
+    } = .none,
     old: u32 = 0,
     new: u32 = 0,
     loc: u32 = NONE,
@@ -87,12 +101,18 @@ const Term = struct {
     fn words(t: Term) [3]u64 {
         return .{ @as(u64, @backingInt(t.tag)) << 32 | t.a, @as(u64, t.b) << 32 | t.c, t.k };
     }
+
     /// Every kind of term is hashed for each word of code, where a general byte hash took most of the check.
     fn hash(t: Term) usize {
         const w = t.words();
-        const r = std.math.mulWide(u64, w[0] ^ w[2] ^ 0x9e37_79b9_7f4a_7c15, w[1] ^ std.math.rotl(u64, w[2], 29) ^ 0xe703_7ed1_a0b4_28db);
+        const r = math.mulWide(
+            u64,
+            w[0] ^ w[2] ^ 0x9e37_79b9_7f4a_7c15,
+            w[1] ^ math.rotl(u64, w[2], 29) ^ 0xe703_7ed1_a0b4_28db,
+        );
         return @intCast(@as(u64, @truncate(r)) ^ @as(u64, @truncate(r >> 64)));
     }
+
     fn eql(t: Term, u: Term) bool {
         const x = t.words();
         const y = u.words();
@@ -122,6 +142,7 @@ const Path = struct {
         p.went |= @as(u64, @intFromBool(taken)) << @intCast(p.n_branches);
         p.n_branches += 1;
     }
+
     fn learn(c: *Check, p: *Path, when: Condition) Error!void {
         if (p.n_known == p.known.len) return c.fail(.endless);
         p.known[p.n_known] = when;
@@ -139,7 +160,12 @@ pub fn prove(a: Allocator, in: Input) Error!void {
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in);
     var fault: Fault = .{};
     run(a, in, &fault) catch |err| {
-        if (err == error.WrongPeephole) std.debug.print("peephole check: {t} at old word {d}, new word {d}, location {d}\n", .{ fault.kind, fault.old, fault.new, @as(i64, @as(i32, @bitCast(fault.loc))) });
+        if (err == error.WrongPeephole) {
+            std.debug.print("peephole check: {t} at old word {d}, new word {d}, location {d}\n", .{
+                fault.kind, fault.old,
+                fault.new,  @as(i64, @as(i32, @bitCast(fault.loc))),
+            });
+        }
         return err;
     };
 }
@@ -149,7 +175,15 @@ pub fn run(gpa: Allocator, in: Input, fault: *Fault) Error!void {
     defer arena.deinit();
     const a = arena.allocator();
     const n = in.old.words.len;
-    var c = Check{ .a = a, .in = in, .live = undefined, .cut = undefined, .call_at = undefined, .landing = undefined, .notes = undefined };
+    var c = Check{
+        .a = a,
+        .in = in,
+        .live = undefined,
+        .cut = undefined,
+        .call_at = undefined,
+        .landing = undefined,
+        .notes = undefined,
+    };
     errdefer fault.* = c.fault;
     if (in.cuts.len < n or n == 0 or in.cuts[0] != 0) return c.fail(.bad_cut);
     try c.terms.appendNTimes(a, .{ .tag = .symbol }, FRESH);
@@ -164,19 +198,23 @@ pub fn run(gpa: Allocator, in: Input, fault: *Fault) Error!void {
     @memset(c.landing, NONE);
     if (in.old.landings.len != in.new.landings.len) return c.fail(.wrong_landing);
     for (in.old.landings, 0..) |l, k| {
-        if (l.returns == 0 or l.returns >= n or l.pad >= n or c.call_at[l.returns - 1] == NONE) return c.fail(.wrong_landing);
+        if (l.returns == 0 or l.returns >= n or l.pad >= n or c.call_at[l.returns - 1] == NONE) {
+            return c.fail(.wrong_landing);
+        }
         c.landing[c.call_at[l.returns - 1]] = @intCast(k);
     }
     try c.shape();
     c.slots = try a.alloc(u32, 256);
-    for (0..n) |p| if (c.cut[p]) {
-        // No path from another cut names a term of this one, so the table stays small.
-        c.terms.shrinkRetainingCapacity(FRESH);
-        @memset(c.slots, 0);
-        var path = Path{ .side = .{ .r = undefined, .pos = @intCast(p) }, .from = @intCast(p) };
-        for (&path.side.r, 0..) |*x, r| x.* = @intCast(r);
-        try c.walk(&path);
-    };
+    for (0..n) |p| {
+        if (c.cut[p]) {
+            // No path from another cut names a term of this one, so the table stays small.
+            c.terms.shrinkRetainingCapacity(FRESH);
+            @memset(c.slots, 0);
+            var path = Path{ .side = .{ .r = undefined, .pos = @intCast(p) }, .from = @intCast(p) };
+            for (&path.side.r, 0..) |*x, r| x.* = @intCast(r);
+            try c.walk(&path);
+        }
+    }
 }
 
 const Check = struct {
@@ -215,6 +253,7 @@ const Check = struct {
         if ((id - FRESH) * 2 >= c.slots.len) try c.widen();
         return id;
     }
+
     fn widen(c: *Check) Error!void {
         const slots = try c.a.alloc(u32, c.slots.len * 4);
         @memset(slots, 0);
@@ -225,13 +264,16 @@ const Check = struct {
         }
         c.slots = slots;
     }
+
     fn constant(c: *Check, v: u64) Error!u32 {
         return c.term(.{ .tag = .constant, .k = v });
     }
+
     fn valueOf(c: *const Check, id: u32) ?u64 {
         const t = c.terms.items[id];
         return if (t.tag == .constant) t.k else null;
     }
+
     /// One form per sum: a base plus one constant.
     fn plus(c: *Check, x: u32, k: u64) Error!u32 {
         if (k == 0) return x;
@@ -240,27 +282,33 @@ const Check = struct {
         if (t.tag == .add and t.b == NONE) return c.plus(t.a, t.k +% k);
         return c.term(.{ .tag = .add, .a = x, .k = k });
     }
+
     fn based(c: *const Check, x: u32) struct { base: u32, k: u64 } {
         const t = c.terms.items[x];
         return if (t.tag == .add and t.b == NONE) .{ .base = t.a, .k = t.k } else .{ .base = x, .k = 0 };
     }
+
     fn sum(c: *Check, x: u32, y: u32) Error!u32 {
         if (c.valueOf(x)) |k| return c.plus(y, k);
         if (c.valueOf(y)) |k| return c.plus(x, k);
         return c.term(.{ .tag = .add, .a = @min(x, y), .b = @max(x, y) });
     }
+
     fn minus(c: *Check, x: u32, y: u32) Error!u32 {
         if (c.valueOf(y)) |k| return c.plus(x, 0 -% k);
         return c.term(.{ .tag = .sub, .a = x, .b = y });
     }
+
     fn product(c: *Check, x: u32, y: u32) Error!u32 {
         return c.term(.{ .tag = .mul, .a = @min(x, y), .b = @max(x, y) });
     }
+
     fn shifted(c: *Check, x: u32, k: u6) Error!u32 {
         if (k == 0) return x;
         if (c.valueOf(x)) |v| return c.constant(v << k);
         return c.term(.{ .tag = .shl, .a = x, .k = k });
     }
+
     fn isZero(c: *Check, x: u32, wide: bool) Error!Condition {
         if (wide) {
             const v = c.terms.items[x];
@@ -272,18 +320,27 @@ const Check = struct {
         const t = try c.term(.{ .tag = if (wide) .zero else .zero32, .a = x });
         return .{ .term = t, .is = true };
     }
+
     fn condition(c: *Check, flags: u32, code: u32) Error!Condition {
         const is = code & 1 == 0;
         if (code >> 1 == 7) return .{ .term = try c.constant(1), .is = true };
         const f = c.terms.items[flags];
         // The rewrite may ask for the carry of a sum where the old words compared the sum, and a sum of constants no
         // longer says of what it is made.
-        if (f.tag == .flags_add or f.tag == .flags_sub) if (c.valueOf(f.a)) |x| if (c.valueOf(f.b)) |y| {
-            return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
-        };
+        if (f.tag == .flags_add or f.tag == .flags_sub) {
+            if (c.valueOf(f.a)) |x| {
+                if (c.valueOf(f.b)) |y| {
+                    return .{ .term = try c.constant(1), .is = holds(f.tag == .flags_sub, x, y, code >> 1) == is };
+                }
+            }
+        }
         // A word less itself is a difference of constants too, and nothing carries out of a sum with 0.
-        if (f.tag == .flags_sub and f.a == f.b) return .{ .term = try c.constant(1), .is = holds(true, 0, 0, code >> 1) == is };
-        if (f.tag == .flags_add and code >> 1 == 1 and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
+        if (f.tag == .flags_sub and f.a == f.b) {
+            return .{ .term = try c.constant(1), .is = holds(true, 0, 0, code >> 1) == is };
+        }
+        if (f.tag == .flags_add and code >> 1 == 1 and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) {
+            return .{ .term = try c.constant(1), .is = !is };
+        }
         if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
             const z = try c.isZero(f.a, true);
             return .{ .term = z.term, .is = z.is == is };
@@ -291,8 +348,12 @@ const Check = struct {
         if (code >> 1 == 1) {
             // A sum with nothing never carries, and to take a value from itself, or nothing from it, never borrows. The
             // old words may compare such a sum with its one part, which is then the same value.
-            if (f.tag == .flags_add and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = !is };
-            if (f.tag == .flags_sub and (f.a == f.b or c.valueOf(f.b) == 0)) return .{ .term = try c.constant(1), .is = is };
+            if (f.tag == .flags_add and (c.valueOf(f.a) == 0 or c.valueOf(f.b) == 0)) {
+                return .{ .term = try c.constant(1), .is = !is };
+            }
+            if (f.tag == .flags_sub and (f.a == f.b or c.valueOf(f.b) == 0)) {
+                return .{ .term = try c.constant(1), .is = is };
+            }
             if (f.tag == .flags_add) {
                 const t = try c.term(.{ .tag = .carry_add, .a = f.a, .b = f.b });
                 return .{ .term = t, .is = is };
@@ -312,8 +373,8 @@ const Check = struct {
                     const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
                     return .{ .term = t, .is = !is };
                 }
-                // Any word is some word and `k`, and it is below `k` exactly where that sum carries. How the first word was
-                // made does not matter, so a sum of several constants needs no case of its own.
+                // Any word is some word and `k`, and it is below `k` exactly where that sum carries. How the first word
+                // was made does not matter, so a sum of several constants needs no case of its own.
                 if (c.valueOf(f.b)) |k| {
                     const rest = try c.plus(f.a, 0 -% k);
                     const t = try c.term(.{ .tag = .carry_add, .a = @min(rest, f.b), .b = @max(rest, f.b) });
@@ -323,6 +384,7 @@ const Check = struct {
         }
         return .{ .term = try c.term(.{ .tag = .holds, .a = flags, .k = code >> 1 }), .is = is };
     }
+
     /// The even condition of pair `pair`, after ADDS or SUBS of two words.
     fn holds(sub: bool, x: u64, y: u64, pair: u32) bool {
         const v = if (sub) x -% y else x +% y;
@@ -341,6 +403,7 @@ const Check = struct {
             else => unreachable,
         };
     }
+
     fn decided(c: *const Check, p: *const Path, w: Condition) ?bool {
         const t = c.terms.items[w.term];
         if (t.tag == .constant) return w.is;
@@ -360,7 +423,13 @@ const Check = struct {
                 const size: u32 = if (kind == 0) 1 else if (kind == thread_kind) 4 else 2;
                 if (p.pos + size > prog.words.len) return c.fail(.wrong_patch);
                 for (p.pos..p.pos + size) |i| if (prog.words[i] != NOP or out[i] != null) return c.fail(.wrong_patch);
-                @memset(out[p.pos..][0..size], if (kind == 0) .{ .call = p.value } else .{ .address = .{ .rd = p.rd, .kind = kind, .value = p.value } });
+                @memset(
+                    out[p.pos..][0..size],
+                    if (kind == 0)
+                        .{ .call = p.value }
+                    else
+                        .{ .address = .{ .rd = p.rd, .kind = kind, .value = p.value } },
+                );
             }
         }
         return out;
@@ -394,6 +463,7 @@ const Check = struct {
             else => s.r[r],
         };
     }
+
     fn set(s: *Side, r: u8, v: u32) void {
         switch (r) {
             check.ZERO, check.NO => {},
@@ -410,11 +480,13 @@ const Check = struct {
 
     fn step(c: *Check, comptime new: bool, p: *Path, s: *Side, used: *u32) Error!Outcome {
         const pos = s.pos;
-        if (new) if (try c.literal(pos)) |v| {
-            set(s, @intCast(c.in.new.words[pos] & 31), try c.constant(v));
-            s.pos = pos + 1;
-            return .next;
-        };
+        if (new) {
+            if (try c.literal(pos)) |v| {
+                set(s, @intCast(c.in.new.words[pos] & 31), try c.constant(v));
+                s.pos = pos + 1;
+                return .next;
+            }
+        }
         const x = try c.fetch(new, pos);
         const w = (if (new) c.in.new else c.in.old).words[pos];
         s.pos = pos + 1;
@@ -445,7 +517,14 @@ const Check = struct {
             .imm => set(s, x.rd, try c.constant(x.imm)),
             .insert => {
                 const from = try c.get(s, x.rd);
-                set(s, x.rd, if (c.valueOf(from)) |v| try c.constant(v & x.keep | x.imm) else try c.term(.{ .tag = .word, .a = from, .k = w }));
+                set(
+                    s,
+                    x.rd,
+                    if (c.valueOf(from)) |v|
+                        try c.constant(v & x.keep | x.imm)
+                    else
+                        try c.term(.{ .tag = .word, .a = from, .k = w }),
+                );
             },
             .move => {
                 const source = try c.get(s, x.a);
@@ -477,7 +556,10 @@ const Check = struct {
                     // TBZ asks what AND with the one bit leaves.
                     var z = if (w & 0x7E000000 == 0x36000000) z: {
                         const asked = w >> 31 << 5 | (w >> 19 & 31);
-                        break :z try c.isZero(try c.term(.{ .tag = .band, .a = tested, .k = 0x1000 | (64 - asked & 63) << 6 }), true);
+                        break :z try c.isZero(
+                            try c.term(.{ .tag = .band, .a = tested, .k = 0x1000 | (64 - asked & 63) << 6 }),
+                            true,
+                        );
                     } else try c.isZero(tested, wide);
                     z.is = z.is == (w >> 24 & 1 == 0);
                     break :blk z;
@@ -561,7 +643,7 @@ const Check = struct {
         // CSEL, CSINC, CSINV and CSNEG.
         if (w & 0xBFE00800 == 0x9A800000) {
             const when = try c.condition(s.r[FLAGS], w >> 12 & 15);
-            const turned = if (w >> 30 & 1 == 1) try c.minus(try c.constant(std.math.maxInt(u64)), r) else r;
+            const turned = if (w >> 30 & 1 == 1) try c.minus(try c.constant(math.maxInt(u64)), r) else r;
             const other = if (w >> 10 & 1 == 1) try c.plus(turned, 1) else turned;
             if (c.decided(c.path, when)) |yes| return set(s, x.rd, if (yes) l else other);
             const arms = if (when.is) [2]u32{ l, other } else [2]u32{ other, l };
@@ -581,7 +663,10 @@ const Check = struct {
 
     fn memory(c: *Check, s: *Side, x: Step, w: u32) Error!void {
         const base = try c.get(s, x.base);
-        const at = if (x.index == check.NO) try c.plus(base, @bitCast(x.disp)) else try c.term(.{ .tag = .index, .a = base, .b = try c.get(s, x.index), .k = w >> 12 & 15 });
+        const at = if (x.index == check.NO)
+            try c.plus(base, @bitCast(x.disp))
+        else
+            try c.term(.{ .tag = .index, .a = base, .b = try c.get(s, x.index), .k = w >> 12 & 15 });
         // Acquire, release and exclusive accesses are kept word for word.
         if (w & 0x3F000000 == 0x08000000) {
             var value: u32 = NONE;
@@ -596,7 +681,14 @@ const Check = struct {
         if (x.kind == .store) {
             const v = [2]u32{ try c.get(s, x.a), try c.get(s, x.b) };
             s.memory = try c.store(s.memory, at, try c.transferred(x.a, x.width, v[0], .from_double), x.width);
-            if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), try c.transferred(x.b, x.width, v[1], .from_double), x.width);
+            if (x.b != check.NO) {
+                s.memory = try c.store(
+                    s.memory,
+                    try c.plus(at, x.width),
+                    try c.transferred(x.b, x.width, v[1], .from_double),
+                    x.width,
+                );
+            }
             return;
         }
         const spill = x.base == check.SP and x.index == check.NO and x.width == 16;
@@ -606,21 +698,24 @@ const Check = struct {
         set(s, x.rd, try c.transferred(x.rd, x.width, first, .to_double));
         set(s, x.rd2, try c.transferred(x.rd2, x.width, second, .to_double));
     }
+
     /// Whether a store touches none of the `width` bytes at `at`: the same base, at a distance that the check knows.
     fn apart(c: *const Check, other: Term, at: u32, width: u8) bool {
         const x = c.place(other.b);
         const y = c.place(at);
         return x.base == y.base and y.offset -% x.offset >= other.k and x.offset -% y.offset >= width;
     }
+
     /// An address as a base and a constant, in the form that `plus` makes.
     fn place(c: *const Check, at: u32) struct { base: u32, offset: u64 } {
         const t = c.terms.items[at];
         if (t.tag == .constant) return .{ .base = NONE, .offset = t.k };
         return if (t.tag == .add and t.b == NONE) .{ .base = t.a, .offset = t.k } else .{ .base = at, .offset = 0 };
     }
-    /// Stores that are apart have one order, since the processor promises none for them: the first of all orders in which
-    /// they can be written, by address. So each new one goes before the first store with a higher address that it can
-    /// reach over stores that it is apart from.
+
+    /// Stores that are apart have one order, since the processor promises none for them: the first of all orders in
+    /// which they can be written, by address. So each new one goes before the first store with a higher address that it
+    /// can reach over stores that it is apart from.
     fn store(c: *Check, memory_in: u32, at: u32, v: u32, width: u8) Error!u32 {
         const offset: i64 = @bitCast(c.place(at).offset);
         var before = memory_in;
@@ -641,6 +736,7 @@ const Check = struct {
         }
         return id;
     }
+
     fn load(c: *Check, s: *Side, at: u32, width: u8, spill: bool) Error!u32 {
         // The store of this very word, over stores that are apart from it.
         var top = c.terms.items[s.memory];
@@ -650,8 +746,9 @@ const Check = struct {
         s.loads = try c.seen(s.loads, s.memory, v, spill);
         return v;
     }
-    /// Loads with nothing written between them have one order here, whatever that in the code is: the processor does not
-    /// keep it either. What needs one is an acquire load, and `memory` counts that as a write.
+
+    /// Loads with nothing written between them have one order here, whatever that in the code is: the processor does
+    /// not keep it either. What needs one is an acquire load, and `memory` counts that as a write.
     fn seen(c: *Check, loads: u32, memory_in: u32, v: u32, spill: bool) Error!u32 {
         const last = c.terms.items[loads];
         // Re-reading a stack vector is one observation. The term includes memory, address and width.
@@ -675,7 +772,12 @@ const Check = struct {
         const facts = c.in.calls[which];
         if (new and c.landing[which] != NONE) {
             const l = c.in.new.landings[c.landing[which]];
-            if (l.returns != pos + 1 or l.pad != c.in.cuts[c.in.old.landings[c.landing[which]].pad] or l.catches != c.in.old.landings[c.landing[which]].catches) return c.fail(.wrong_landing);
+            if (l.returns != pos + 1 or
+                l.pad != c.in.cuts[c.in.old.landings[c.landing[which]].pad] or
+                l.catches != c.in.old.landings[c.landing[which]].catches)
+            {
+                return c.fail(.wrong_landing);
+            }
         }
         var id = try c.term(.{ .tag = .argument, .a = callee, .b = s.memory, .c = s.r[SP] });
         id = try c.term(.{ .tag = .argument, .a = id, .b = s.loads });
@@ -763,7 +865,9 @@ const Check = struct {
             if (s.pos == goal and (steps != 0 or p.side.pos > p.from)) {
                 // A path ends right after its call, so its pad starts from the same registers.
                 var read = c.live[p.side.pos];
-                if (p.n_calls != 0 and c.landing[p.calls[0]] != NONE) read |= c.live[c.in.old.landings[c.landing[p.calls[0]]].pad];
+                if (p.n_calls != 0 and c.landing[p.calls[0]] != NONE) {
+                    read |= c.live[c.in.old.landings[c.landing[p.calls[0]]].pad];
+                }
                 if (c.differs(p, &s, read, used)) |kind| {
                     c.fault.kind = kind;
                 } else return;
@@ -788,10 +892,12 @@ const Check = struct {
         if (s.memory != p.side.memory) return .wrong_memory;
         if (s.loads != p.side.loads) return .wrong_loads;
         var m = read;
-        while (m != 0) : (m &= m - 1) if (s.r[@ctz(m)] != p.side.r[@ctz(m)]) {
-            c.fault.loc = @ctz(m);
-            return .wrong_register;
-        };
+        while (m != 0) : (m &= m - 1) {
+            if (s.r[@ctz(m)] != p.side.r[@ctz(m)]) {
+                c.fault.loc = @ctz(m);
+                return .wrong_register;
+            }
+        }
         return null;
     }
 
@@ -809,7 +915,9 @@ const Check = struct {
             const x = try c.fetch(false, pos);
             if (x.kind == .jump or x.kind == .cond) leader[try c.target(false, x)] = true;
             // Cutting after each call keeps a path short, however many calls a block has.
-            if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap or c.call_at[pos] != NONE) leader[pos + 1] = true;
+            if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap or c.call_at[pos] != NONE) {
+                leader[pos + 1] = true;
+            }
         }
         for (c.in.old.landings) |l| leader[l.pad] = true;
         c.cut = leader[0..n];
@@ -832,7 +940,9 @@ const Check = struct {
                     else => if (pos < n and !leader[pos]) continue else {
                         b.next[0] = pos;
                         const which = c.call_at[pos - 1];
-                        if (which != NONE and c.landing[which] != NONE) b.next[1] = c.in.old.landings[c.landing[which]].pad;
+                        if (which != NONE and c.landing[which] != NONE) {
+                            b.next[1] = c.in.old.landings[c.landing[which]].pad;
+                        }
                     },
                 }
                 break;
@@ -847,9 +957,11 @@ const Check = struct {
                 k -= 1;
                 const b = &blocks.items[k];
                 var out: Mask = 0;
-                for (b.next) |t| if (t < n) {
-                    out |= blocks.items[block_at[t]].in;
-                };
+                for (b.next) |t| {
+                    if (t < n) {
+                        out |= blocks.items[block_at[t]].in;
+                    }
+                }
                 const in = b.gen | (out & ~b.kill) | 1 << SP;
                 changed = changed or in != b.in;
                 b.in = in;
@@ -879,13 +991,16 @@ const Check = struct {
             reads |= facts.reads;
             writes |= @as(Mask, facts.lost) | 1 << FLAGS;
         }
-        if (c.notes[0][pos]) |n| if (n == .address) {
-            writes |= bit(n.address.rd);
-            if (n.address.kind == thread_kind) writes |= @as(Mask, thread_lost) | 1 << FLAGS;
-        };
+        if (c.notes[0][pos]) |n| {
+            if (n == .address) {
+                writes |= bit(n.address.rd);
+                if (n.address.kind == thread_kind) writes |= @as(Mask, thread_lost) | 1 << FLAGS;
+            }
+        }
         b.gen |= reads & ~b.kill;
         b.kill |= writes;
     }
+
     fn bit(r: u8) Mask {
         return switch (r) {
             check.SP => 1 << SP,
@@ -903,16 +1018,24 @@ fn gpr(n: u32) u8 {
 test "conditions after a sum and a difference are those of the numbers" {
     const t = std.testing;
     const less_of = 7;
-    const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) };
-    for (words) |x| for (words) |y| {
-        const a: i64 = @bitCast(x);
-        const b: i64 = @bitCast(y);
-        // What is said without the words of a word less itself, and of the carry of a sum with 0.
-        for (0..less_of) |pair| try t.expectEqual(Check.holds(true, 0, 0, @intCast(pair)), Check.holds(true, x, x, @intCast(pair)));
-        try t.expect(!Check.holds(false, x, 0, 1) and !Check.holds(false, 0, x, 1));
-        const less = [less_of]bool{ x == y, x >= y, x -% y >> 63 != 0, @subWithOverflow(a, b)[1] != 0, x > y, a >= b, a > b };
-        for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
-        try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
-        try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
-    };
+    const words = [_]u64{ 0, 1, 5, 13, 1 << 63, (1 << 63) - 1, math.maxInt(u64) };
+    for (words) |x| {
+        for (words) |y| {
+            const a: i64 = @bitCast(x);
+            const b: i64 = @bitCast(y);
+            // What is said without the words of a word less itself, and of the carry of a sum with 0.
+            for (0..less_of) |pair| {
+                try t.expectEqual(Check.holds(true, 0, 0, @intCast(pair)), Check.holds(true, x, x, @intCast(pair)));
+            }
+            try t.expect(!Check.holds(false, x, 0, 1) and !Check.holds(false, 0, x, 1));
+            const less = [less_of]bool{
+                x == y,                         x >= y, x -% y >> 63 != 0,
+                @subWithOverflow(a, b)[1] != 0, x > y,  a >= b,
+                a > b,
+            };
+            for (less, 0..) |want, pair| try t.expectEqual(want, Check.holds(true, x, y, @intCast(pair)));
+            try t.expectEqual(@addWithOverflow(x, y)[1] != 0, Check.holds(false, x, y, 1));
+            try t.expectEqual(@addWithOverflow(a, b)[1] != 0, Check.holds(false, x, y, 3));
+        }
+    }
 }

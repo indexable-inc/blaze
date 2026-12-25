@@ -5,9 +5,11 @@ const Module = ssa.Module;
 const Op = ssa.Op;
 const NONE = ssa.NONE;
 const BlockId = ssa.BlockId;
+const mem = std.mem;
+const testing = std.testing;
 
 test "dev batch folds arithmetic without inlining" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     for (0..2) |i| {
@@ -23,13 +25,13 @@ test "dev batch folds arithmetic without inlining" {
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev, .jobs = 2 });
     try ssa.validateModule(a, &m);
     const callee = m.functions.items[0].insts;
-    try std.testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, callee.items(.op));
-    try std.testing.expectEqual(42, callee.get(1).constVal());
-    try std.testing.expectEqualSlices(Op, &.{ .block, .call, .ret }, m.functions.items[1].insts.items(.op));
+    try testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, callee.items(.op));
+    try testing.expectEqual(42, callee.get(1).constVal());
+    try testing.expectEqualSlices(Op, &.{ .block, .call, .ret }, m.functions.items[1].insts.items(.op));
 }
 
 test "inlining two returns creates a continuation phi before the caller's add" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     var callee = try ssa.SsaBuilder.init(a, "choose", &.{.u64}, .u64);
@@ -50,19 +52,19 @@ test "inlining two returns creates a continuation phi before the caller's add" {
     const x = try caller.param(0);
     try caller.ret(try caller.add(try caller.call(id, .u64, &.{x}), x));
     _ = try m.addFunction(a, try caller.finish());
-    try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 260));
+    try testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 260));
     try ssa.validateModule(a, &m);
     const f = &m.functions.items[1];
     const ops = f.insts.items(.op);
-    try std.testing.expect(std.mem.findScalar(Op, ops, .call) == null);
-    const add = std.mem.findScalar(Op, ops, .add) orelse return error.MissingAdd;
+    try testing.expect(mem.findScalar(Op, ops, .call) == null);
+    const add = mem.findScalar(Op, ops, .add) orelse return error.MissingAdd;
     const phi = f.insts.items(.lhs)[add];
-    try std.testing.expectEqual(Op.phi, ops[phi]);
-    try std.testing.expectEqual(2, f.phiArgsOf(phi).len);
+    try testing.expectEqual(Op.phi, ops[phi]);
+    try testing.expectEqual(2, f.phiArgsOf(phi).len);
 }
 
 test "inlining relocates a loop phi and its backedge after a caller jump" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "countdown", &.{.u64}, .u64);
@@ -93,24 +95,24 @@ test "inlining relocates a loop phi and its backedge after a caller jump" {
     try caller.ret(try caller.call(id, .u64, &.{x}));
     _ = try m.addFunction(a, try caller.finish());
     try ssa.validateModule(a, &m);
-    try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 260));
+    try testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 260));
     try ssa.validateModule(a, &m);
     const f = &m.functions.items[1];
     const ops = f.insts.items(.op);
-    try std.testing.expect(std.mem.findScalar(Op, ops, .call) == null);
-    const phi = std.mem.findScalar(Op, ops, .phi) orelse return error.MissingPhi;
-    try std.testing.expectEqualSlices(BlockId, &.{ 1, 3 }, f.predsOf(2));
+    try testing.expect(mem.findScalar(Op, ops, .call) == null);
+    const phi = mem.findScalar(Op, ops, .phi) orelse return error.MissingPhi;
+    try testing.expectEqualSlices(BlockId, &.{ 1, 3 }, f.predsOf(2));
     for (f.phiArgsOf(phi)) |inc| {
         if (inc.block == 3) {
-            try std.testing.expectEqual(Op.sub, ops[inc.value]);
-            try std.testing.expectEqual(phi, f.insts.items(.lhs)[inc.value]);
+            try testing.expectEqual(Op.sub, ops[inc.value]);
+            try testing.expectEqual(phi, f.insts.items(.lhs)[inc.value]);
             break;
         }
     } else return error.MissingBackedge;
 }
 
 test "specialization folds bool and tag branches, reuses clones and bounds growth" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     // System calls keep these graphs out of the ordinary inliner.
@@ -140,35 +142,35 @@ test "specialization folds bool and tag branches, reuses clones and bounds growt
         _ = try m.addFunction(a, try c.finish());
     }
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
-    try std.testing.expectEqual(20, m.functions.items.len);
+    try testing.expectEqual(20, m.functions.items.len);
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .jobs = 18 });
     try ssa.validateModule(a, &m);
-    try std.testing.expectEqual(36, m.functions.items.len);
+    try testing.expectEqual(36, m.functions.items.len);
     for (0..10) |i| {
         const generic = &m.functions.items[2 * i];
-        try std.testing.expect(std.mem.findScalar(Op, generic.insts.items(.op), .branch) != null);
+        try testing.expect(mem.findScalar(Op, generic.insts.items(.op), .branch) != null);
         const caller = &m.functions.items[2 * i + 1];
         var calls: usize = 0;
         for (caller.insts.items(.op), caller.insts.items(.aux)) |op, target| {
             if (op != .call) continue;
             const expected = if (i >= 8 or calls >= 3) 2 * i else 20 + 2 * i + @as(usize, @intFromBool(calls == 2));
-            try std.testing.expectEqual(expected, target);
+            try testing.expectEqual(expected, target);
             calls += 1;
         }
-        try std.testing.expectEqual(@as(usize, if (i == 0) 4 else 5), calls);
+        try testing.expectEqual(@as(usize, if (i == 0) 4 else 5), calls);
     }
     for (m.functions.items[20..], 0..) |*clone, i| {
-        try std.testing.expect(clone.insts.len < m.functions.items[i / 2 * 2].insts.len);
+        try testing.expect(clone.insts.len < m.functions.items[i / 2 * 2].insts.len);
         const ops = clone.insts.items(.op);
-        try std.testing.expect(std.mem.findScalar(Op, ops, .branch) == null);
-        try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .syscall));
-        const call = std.mem.findScalar(Op, ops, .syscall).?;
-        try std.testing.expectEqual(@as(u32, if (i % 2 == 0) 20 else 24), clone.insts.items(.aux)[call]);
+        try testing.expect(mem.findScalar(Op, ops, .branch) == null);
+        try testing.expectEqual(1, mem.countScalar(Op, ops, .syscall));
+        const call = mem.findScalar(Op, ops, .syscall).?;
+        try testing.expectEqual(@as(u32, if (i % 2 == 0) 20 else 24), clone.insts.items(.aux)[call]);
     }
 }
 
 test "specialization binds multiple discriminants and preserves dynamic payload" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "dispatch", &.{ .i1, .u64, .u64 }, .u64);
@@ -195,19 +197,19 @@ test "specialization binds multiple discriminants and preserves dynamic payload"
     _ = try m.addFunction(a, try c.finish());
     _ = try opt.optimizeModule(a, &m);
     try ssa.validateModule(a, &m);
-    try std.testing.expectEqual(3, m.functions.items.len);
+    try testing.expectEqual(3, m.functions.items.len);
     const f = &m.functions.items[2];
     const ops = f.insts.items(.op);
-    try std.testing.expect(std.mem.findScalar(Op, ops, .branch) == null);
-    const call = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingCall;
-    try std.testing.expectEqual(20, f.insts.items(.aux)[call]);
+    try testing.expect(mem.findScalar(Op, ops, .branch) == null);
+    const call = mem.findScalar(Op, ops, .syscall) orelse return error.MissingCall;
+    try testing.expectEqual(20, f.insts.items(.aux)[call]);
     const input = f.insts.get(f.callArgsOf(call)[0]);
-    try std.testing.expectEqual(Op.param, input.op);
-    try std.testing.expectEqual(2, input.aux);
+    try testing.expectEqual(Op.param, input.op);
+    try testing.expectEqual(2, input.aux);
 }
 
 test "devirt resolves equal targets, guards a mixed select and leaves opaque parameters alone" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const Source = enum { known, mixed, unknown };
     for ([_]Source{ .known, .mixed, .unknown }) |source| {
         var m: Module = .{};
@@ -233,14 +235,14 @@ test "devirt resolves equal targets, guards a mixed select and leaves opaque par
         const caller = try m.addFunction(a, try b.finish());
         try ssa.validateModule(a, &m);
         const changed = try @import("devirt.zig").run(a, &m, caller);
-        try std.testing.expectEqual(source != .unknown, changed != 0);
+        try testing.expectEqual(source != .unknown, changed != 0);
         try ssa.validateModule(a, &m);
         const f = &m.functions.items[caller];
         const ops = f.insts.items(.op);
-        const direct = std.mem.findScalar(Op, ops, .call);
-        try std.testing.expectEqual(source != .unknown, direct != null);
-        if (direct) |index| try std.testing.expectEqual(id, f.insts.items(.aux)[index]);
-        try std.testing.expectEqual(source != .known, std.mem.findScalar(Op, ops, .call_indirect) != null);
+        const direct = mem.findScalar(Op, ops, .call);
+        try testing.expectEqual(source != .unknown, direct != null);
+        if (direct) |index| try testing.expectEqual(id, f.insts.items(.aux)[index]);
+        try testing.expectEqual(source != .known, mem.findScalar(Op, ops, .call_indirect) != null);
     }
 }
 
@@ -257,9 +259,9 @@ test "function edges preserve order across SIMD boundaries and scalar tails" {
             var edges = Edges{ .ops = ops[0..len] };
             for (ops[0..len], 0..) |op, i| {
                 if (op == .call or (pointers and op == .fn_ptr))
-                    try std.testing.expectEqual(@as(?usize, i), edges.next(pointers));
+                    try testing.expectEqual(@as(?usize, i), edges.next(pointers));
             }
-            try std.testing.expectEqual(@as(?usize, null), edges.next(pointers));
+            try testing.expectEqual(@as(?usize, null), edges.next(pointers));
         }
     }
 }
@@ -270,7 +272,7 @@ comptime {
 }
 
 test "specialization decides masked tags only when both arguments are known" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "mode", &.{ .u64, .u64 }, .u64);
@@ -300,18 +302,18 @@ test "specialization decides masked tags only when both arguments are known" {
 
     _ = try opt.optimizeModule(a, &m);
     try ssa.validateModule(a, &m);
-    try std.testing.expectEqual(4, m.functions.items.len);
+    try testing.expectEqual(4, m.functions.items.len);
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(a);
     const calls = m.functions.items[1].insts;
     for (calls.items(.op), calls.items(.aux)) |op, target| {
         if (op == .call) try targets.append(a, target);
     }
-    try std.testing.expectEqualSlices(u32, &.{ id, 2, 3, 2, id }, targets.items);
+    try testing.expectEqualSlices(u32, &.{ id, 2, 3, 2, id }, targets.items);
     for (m.functions.items[2..], [_]u32{ 20, 24 }) |*clone, expected| {
         const ops = clone.insts.items(.op);
-        try std.testing.expect(std.mem.findScalar(Op, ops, .branch) == null);
-        const call = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingCall;
-        try std.testing.expectEqual(expected, clone.insts.items(.aux)[call]);
+        try testing.expect(mem.findScalar(Op, ops, .branch) == null);
+        const call = mem.findScalar(Op, ops, .syscall) orelse return error.MissingCall;
+        try testing.expectEqual(expected, clone.insts.items(.aux)[call]);
     }
 }

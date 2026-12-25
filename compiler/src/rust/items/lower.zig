@@ -11,6 +11,11 @@ const query = @import("../types/query.zig");
 const Error = query.Error;
 const Def = ids.Def;
 const Index = tree.Index;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
+
+const mismatched_types = "E0308";
 
 pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
     var c: Context = .{};
@@ -69,7 +74,9 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
     };
     if (n == .none) {
         if (q.kind(d) == .const_) return @import("inline_const.zig").named(q, d);
-        if (q.kind(d) == .assoc_type) return q.types.make(.{ .alias = .{ .def = d, .args = try q.identity(d), .kind = .projection } });
+        if (q.kind(d) == .assoc_type) {
+            return q.types.make(.{ .alias = .{ .def = d, .args = try q.identity(d), .kind = .projection } });
+        }
         return q.fail(d, "missing declared type");
     }
     return lower(q, d, &c, n);
@@ -112,8 +119,8 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
         const src = q.source(d);
         const name = src.tokens.text.at(@backingInt(tok));
         const text = q.text(name);
-        if (std.mem.eql(u8, text, "'static")) return .re_static;
-        if (!std.mem.eql(u8, text, "'_")) {
+        if (mem.eql(u8, text, "'static")) return .re_static;
+        if (!mem.eql(u8, text, "'_")) {
             var at: ?*const Context = c;
             var depth: u32 = 0;
             while (at) |inner| : ({
@@ -132,7 +139,10 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
             while (true) {
                 for (g.own, 0..) |p, i| {
                     if (p.sort == .region and p.name == name)
-                        return q.types.make(.{ .re_param = .{ .index = g.start + @as(u32, @intCast(i)), .name = name } });
+                        return q.types.make(.{ .re_param = .{
+                            .index = g.start + @as(u32, @intCast(i)),
+                            .name = name,
+                        } });
                 }
                 g = g.parent orelse break;
             }
@@ -154,7 +164,10 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
     if (unseen and c.shown and (c.impl_region != null or c.input)) return q.fail(d, "E0726");
     if (c.impl_region) |next| {
         const i = next.*;
-        const g = try q.generics(if (q.kind(d) == .param_impl) q.parent(d) orelse return q.fail(d, "argument owner") else d);
+        const g = try q.generics(if (q.kind(d) == .param_impl)
+            q.parent(d) orelse return q.fail(d, "argument owner")
+        else
+            d);
         if (i >= g.own.len or !g.own[i].synthetic or g.own[i].sort != .region) return q.fail(d, "E0106");
         next.* = i + 1;
         return q.types.make(.{ .re_param = .{ .index = g.start + i, .name = .empty } });
@@ -174,11 +187,18 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
         };
     }
     const index = c.regions;
-    c.regions = std.math.add(u32, index, 1) catch return q.gap(d, "region count overflow");
+    c.regions = math.add(u32, index, 1) catch return q.gap(d, "region count overflow");
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
 }
 
-pub fn reference(q: anytype, d: Def, c: *Context, inner: Index, token: tree.OptToken, mutability: ty.Mutability) Error!ty.Ty {
+pub fn reference(
+    q: anytype,
+    d: Def,
+    c: *Context,
+    inner: Index,
+    token: tree.OptToken,
+    mutability: ty.Mutability,
+) Error!ty.Ty {
     const region = try lifetime(q, d, c, token);
     const saved = c.object;
     defer c.object = saved;
@@ -206,7 +226,7 @@ pub const Column = struct {
     index: usize,
 
     fn before(_: void, a: Column, b: Column) bool {
-        const order = std.mem.order(u8, a.name, b.name);
+        const order = mem.order(u8, a.name, b.name);
         return if (order == .eq) a.index < b.index else order == .lt;
     }
 };
@@ -214,7 +234,7 @@ pub const Column = struct {
 /// A leading comma distinguishes an empty record from the unit tuple.
 /// Field names are identifiers and therefore never contain commas.
 pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error!ty.Ty {
-    std.mem.sort(Column, columns, {}, Column.before);
+    mem.sort(Column, columns, {}, Column.before);
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(q.a);
     const values = try q.a.alloc(ty.Arg, columns.len);
@@ -222,8 +242,12 @@ pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error
     try names.append(q.a, ',');
     for (columns, values, 0..) |column, *arg, i| {
         if (i != 0) {
-            if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
-                const msg = try std.fmt.allocPrint(q.a, "E0124 {s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
+            if (mem.eql(u8, column.name, columns[i - 1].name)) {
+                const msg = try std.fmt.allocPrint(q.a, "E0124 {s}Record[{d}].name: duplicate field `{s}`", .{
+                    path,
+                    column.index,
+                    column.name,
+                });
                 defer q.a.free(msg);
                 return q.fail(d, msg);
             }
@@ -246,25 +270,35 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),
         .ty_ref => |x| return reference(q, d, c, x.ty, x.lifetime, if (x.mutability == .mut) .mut else .not),
-        .ty_ptr => |x| return q.types.make(.{ .ptr = .{ .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } }),
+        .ty_ptr => |x| return q.types.make(.{ .ptr = .{
+            .ty = try lower(q, d, c, x.ty),
+            .mutability = if (x.mutability == .mut) .mut else .not,
+        } }),
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
         .ty_array => |x| {
             const elem = try lower(q, d, c, x.elem);
-            if (tr.lengthPath(n)) |path| if (q.path(d, path)) |r| {
-                if (r.res == .local) return q.types.make(.{ .slice = .{ .elem = elem } });
-            };
+            if (tr.lengthPath(n)) |path| {
+                if (q.path(d, path)) |r| {
+                    if (r.res == .local) return q.types.make(.{ .slice = .{ .elem = elem } });
+                }
+            }
             return q.types.make(.{ .array = .{ .elem = elem, .len = try constant(q, d, c, x.len, .usize) } });
         },
         .ty_union => |x| return @import("unions.zig").lower(q, d, c, x.elems),
         .ty_fails => |x| {
             const ok: ty.Ty = if (x.ok == .none) .unit else try lower(q, d, c, x.ok);
             const err = try lower(q, d, c, x.err);
-            const def = @import("error_set.zig").result(q) orelse return q.failAt(d, n, "`T ! E` needs a library whose enum has the language items `Ok` and `Err`");
-            return q.types.make(.{ .adt = .{ .def = def, .args = try q.types.list(&.{ .of(.ty, ok), .of(.ty, err) }) } });
+            const def = @import("error_set.zig").result(q) orelse
+                return q.failAt(d, n, "`T ! E` needs a library whose enum has the language items `Ok` and `Err`");
+            return q.types.make(.{ .adt = .{
+                .def = def,
+                .args = try q.types.list(&.{ .of(.ty, ok), .of(.ty, err) }),
+            } });
         },
         .ty_maybe => |x| {
             const inner = try lower(q, d, c, x.ty);
-            const def = @import("error_set.zig").option(q) orelse return q.failAt(d, n, "`T?` needs a library whose enum has the language items `Some` and `None`");
+            const def = @import("error_set.zig").option(q) orelse
+                return q.failAt(d, n, "`T?` needs a library whose enum has the language items `Some` and `None`");
             return q.types.make(.{ .adt = .{ .def = def, .args = try q.types.list(&.{.of(.ty, inner)}) } });
         },
         .ty_record => |x| {
@@ -275,7 +309,9 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 const member = tr.as(.field, child);
                 const value = try lower(q, d, c, member.ty);
                 if (member.default != .none) {
-                    if (!c.input and q.kind(d) != .type_alias) return q.fail(d, "record defaults require a parameter or type alias");
+                    if (!c.input and q.kind(d) != .type_alias) {
+                        return q.fail(d, "record defaults require a parameter or type alias");
+                    }
                     try q.expectConst(d, member.default, value);
                 }
                 field.* = .{ .name = q.text(name), .value = value, .index = i };
@@ -298,10 +334,14 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 .param_impl => q.param(target),
                 .opaque_type => blk: {
                     if (q.kind(d) != .opaque_type) break :blk opaqueType(q, d, c, target);
-                    // One in a bound of another captures from the signature that has both, not from the binder of the bound.
+                    // One in a bound of another captures from the signature that has both, not from the binder of the
+                    // bound.
                     const owner = query.definer(q, target) orelse return q.fail(d, "opaque without parent");
                     var outer = c.*;
-                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.outline(owner)).regions else 0;
+                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn)
+                        (try q.outline(owner)).regions
+                    else
+                        0;
                     break :blk opaqueType(q, owner, &outer, target);
                 },
                 else => q.fail(d, "E0562"),
@@ -319,9 +359,12 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             const call = value.ct_unevaluated;
             const flags = q.types.flags(call.args);
             if (flags.has_param or flags.has_placeholder or flags.has_infer) {
-                const projection_trait = q.lang(.blaze_described) orelse return q.gap(d, "missing description projection");
+                const projection_trait = q.lang(.blaze_described) orelse
+                    return q.gap(d, "missing description projection");
                 const members = (try q.trait(projection_trait)).items;
-                if (members.len != 1 or q.kind(members[0]) != .assoc_type) return q.failAt(d, n, "expected one associated type for descriptions");
+                if (members.len != 1 or q.kind(members[0]) != .assoc_type) {
+                    return q.failAt(d, n, "expected one associated type for descriptions");
+                }
                 const inputs = try q.types.list(&.{ .of(.ty, try q.typeOf(desc)), .of(.const_, term) });
                 return q.types.make(.{ .alias = .{ .kind = .projection, .def = members[0], .args = inputs } });
             }
@@ -334,12 +377,19 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             // The inequality belongs to the binding. Its value travels as a count.
             if (tr.measure(n) != null) {
                 const first = q.source(d).tokens.text.at(@backingInt(tr.token(n)));
-                if (!std.mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
+                if (!mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
                 return .usize;
             }
             // A count, unless it starts below zero.
-            const below = x.ty == .none and tr.tag(x.pat) == .pat_range and q.source(d).tokens.tags[@backingInt(tr.token(x.pat))] == .minus;
-            const base: ty.Ty = if (below) ty.Term.prim(.i32) else if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
+            const below = x.ty == .none and
+                tr.tag(x.pat) == .pat_range and
+                q.source(d).tokens.tags[@backingInt(tr.token(x.pat))] == .minus;
+            const base: ty.Ty = if (below)
+                ty.Term.prim(.i32)
+            else if (x.ty == .none)
+                .usize
+            else
+                try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
                 // A parameter gets its pointer from the instance: layout checks it there.
                 switch (q.types.tag(base)) {
@@ -365,7 +415,11 @@ fn pattern(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Ty {
             var buf: [8]ty.Arg = undefined;
             const args = if (alts.len <= buf.len) buf[0..alts.len] else try q.a.alloc(ty.Arg, alts.len);
             for (alts, args) |alt, *arg| arg.* = .of(.ty, try pattern(q, d, c, alt, base));
-            return q.types.make(.{ .pattern = .{ .ty = base, .kind = .alternatives, .alternatives = try q.types.list(args) } });
+            return q.types.make(.{ .pattern = .{
+                .ty = base,
+                .kind = .alternatives,
+                .alternatives = try q.types.list(args),
+            } });
         },
         .pat_range => |p| {
             const k = q.types.get(base);
@@ -394,7 +448,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     const path = tr.as(.pat_path, n).path;
     const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");
     if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
-        if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
+        if (try q.typeOf(p.res.def) != base) return q.fail(d, mismatched_types);
         return constant(q, d, c, path, base);
     }
     if (p.unresolved != 1 or p.res != .prim or !q.db.indexed) return q.gap(d, "associated range pattern endpoint");
@@ -409,7 +463,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     }
     const target = found orelse return q.fail(d, "unresolved associated range pattern endpoint");
     if ((try q.generics(target)).count() != 0) return q.gap(d, "generic associated range pattern endpoint");
-    if (try q.typeOf(target) != base) return q.fail(d, "E0308");
+    if (try q.typeOf(target) != base) return q.fail(d, mismatched_types);
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = .no_args } });
 }
 
@@ -441,7 +495,10 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
                         const segments = tr.list(tr.as(.path, p).segments);
                         if (segments.len == 0) return q.fail(d, "empty const path");
                         const arguments = tr.as(.segment, segments[segments.len - 1]).args;
-                        return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = try paths.args(q, d, c, target, arguments, .no_args) } });
+                        return q.types.make(.{ .ct_unevaluated = .{
+                            .def = target,
+                            .args = try paths.args(q, d, c, target, arguments, .no_args),
+                        } });
                     },
                     else => {},
                 }
@@ -452,7 +509,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const target = q.find(d, outer) orelse q.find(d, n) orelse return q.fail(d, "unindexed constant expression");
     if (q.kind(target) != .anon_const) return q.fail(d, "constant expression definition");
     // The default of a parameter can name only the ones before it.
-    const args = if (c.generics) |g| try @import("generics.zig").parameters(q, g) else try q.identity(d);
+    const args = if (c.generics) |g| try params.parameters(q, g) else try q.identity(d);
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = args } });
 }
 
@@ -484,14 +541,15 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
         .int_lit => number(text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
             error.Overflow => "overflowing integer constant",
             error.InvalidCharacter => "invalid integer constant",
-            error.Mismatch => "E0308",
+            error.Mismatch => mismatched_types,
         }),
-        .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse return q.fail(d, "invalid character literal"),
+        .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse
+            return q.fail(d, "invalid character literal"),
         else => return q.gap(d, "non-scalar const literal"),
     };
-    if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, "E0308");
-    if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, "E0308");
-    if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, "E0308");
+    if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, mismatched_types);
+    if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, mismatched_types);
+    if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, mismatched_types);
     if (tag == .int_lit or scaled != null) {
         const kind = q.types.get(expected);
         if (kind != .prim) return q.fail(d, "unresolved integer constant type");
@@ -502,23 +560,31 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
             .u64, .i64 => 64,
             .u128, .i128 => 128,
             .usize, .isize => 0,
-            else => return q.fail(d, "E0308"),
+            else => return q.fail(d, mismatched_types),
         };
         const signed = @tagName(kind.prim)[0] == 'i';
         if (negative and !signed) return q.fail(d, "E0600");
         if (width != 0) {
-            const mask = @as(u128, std.math.maxInt(u128)) >> @as(u7, @intCast(128 - width));
+            const mask = @as(u128, math.maxInt(u128)) >> @as(u7, @intCast(128 - width));
             const max = if (signed) (mask >> 1) + @as(u128, @intFromBool(negative)) else mask;
             if (value > max) return q.fail(d, "overflowing integer constant");
         }
         if (negative) value = 0 -% value;
     } else if (negative) return q.fail(d, "E0600");
-    return q.types.make(.{ .ct_int = .{ .ty = expected, .w0 = @truncate(value), .w1 = @truncate(value >> 32), .w2 = @truncate(value >> 64), .w3 = @truncate(value >> 96) } });
+    return q.types.make(.{ .ct_int = .{
+        .ty = expected,
+        .w0 = @truncate(value),
+        .w1 = @truncate(value >> 32),
+        .w2 = @truncate(value >> 64),
+        .w3 = @truncate(value >> 96),
+    } });
 }
 
 fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter, Mismatch }!u128 {
-    const suffix = std.mem.findAny(u8, text, "ui") orelse text.len;
-    if (suffix != text.len and (expected != .prim or !std.mem.eql(u8, text[suffix..], @tagName(expected.prim)))) return error.Mismatch;
+    const suffix = mem.findAny(u8, text, "ui") orelse text.len;
+    if (suffix != text.len and (expected != .prim or !mem.eql(u8, text[suffix..], @tagName(expected.prim)))) {
+        return error.Mismatch;
+    }
     const digits = text[0..suffix];
     const base: u8 = if (digits.len > 1 and digits[0] == '0') switch (digits[1]) {
         'x' => 16,
@@ -531,7 +597,7 @@ fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter
     for (digits[if (base == 10) @as(usize, 0) else 2..]) |ch| {
         if (ch == '_') continue;
         const digit = try std.fmt.charToDigit(ch, base);
-        value = try std.math.add(u128, try std.math.mul(u128, value, base), digit);
+        value = try math.add(u128, try math.mul(u128, value, base), digit);
         seen = true;
     }
     if (!seen) return error.InvalidCharacter;
@@ -551,13 +617,39 @@ const Captures = struct {
             .lifetime => try self.add(q, src.tokens.text.at(@backingInt(tr.token(n)))),
             .bound_outlives => |x| try self.add(q, src.tokens.text.at(@backingInt(x.lifetime))),
             .ty_ref => |x| {
-                try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"));
+                try self.add(
+                    q,
+                    if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"),
+                );
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_fails, .ty_maybe, .ty_record, .field, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+            inline .bound_use,
+            .bound_trait,
+            .path,
+            .segment,
+            .angle_args,
+            .paren_args,
+            .assoc_eq,
+            .assoc_bound,
+            .ty_path,
+            .ty_ptr,
+            .ty_slice,
+            .ty_array,
+            .ty_union,
+            .ty_fails,
+            .ty_maybe,
+            .ty_record,
+            .field,
+            .ty_tuple,
+            .ty_paren,
+            .ty_impl,
+            .ty_dyn,
+            .ty_fn,
+            .param,
+            => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
-                if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));
+                if (tag == .path and params.omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));
                 if (tag == .paren_args or tag == .ty_fn) self.binds = true;
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
@@ -620,7 +712,9 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
         else => return q.gap(d, "opaque type source"),
     }
     const identity = try q.identity(d);
-    if (all and c.regions == 0) return q.types.make(.{ .alias = .{ .kind = .opaque_, .def = target, .args = identity } });
+    if (all and c.regions == 0) {
+        return q.types.make(.{ .alias = .{ .kind = .opaque_, .def = target, .args = identity } });
+    }
     const original = q.types.items(identity);
     var buf: [16]ty.Arg = undefined;
     const capacity = original.len + c.regions;
@@ -633,7 +727,9 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
         const header = if (q.parent(d)) |p| if (q.kind(p) == .trait) (try q.generics(d)).start else 0 else 0;
         for (args[header..original.len]) |*arg| {
             if (arg.sort != .region) continue;
-            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.field(arg.term(), .re_param, .name))) arg.* = .of(.region, .re_static);
+            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.field(arg.term(), .re_param, .name))) {
+                arg.* = .of(.region, .re_static);
+            }
         }
     }
     // Early parameters retain their indices. Late regions follow in binder order.
@@ -675,9 +771,16 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
 }
 
 test "rust.items constant radix separators suffix and overflow" {
-    const t = std.testing;
+    const t = testing;
     const expected: ty.Kind = .{ .prim = .usize };
-    for ([_]struct { []const u8, u128 }{ .{ "0xff_usize", 255 }, .{ "0b_1_0", 2 }, .{ "012", 12 }, .{ "0o11", 9 } }) |case| try t.expectEqual(case[1], try number(case[0], expected));
+    for ([_]struct { []const u8, u128 }{
+        .{ "0xff_usize", 255 },
+        .{ "0b_1_0", 2 },
+        .{ "012", 12 },
+        .{ "0o11", 9 },
+    }) |case| {
+        try t.expectEqual(case[1], try number(case[0], expected));
+    }
     try t.expectError(error.Mismatch, number("12u64", expected));
     try t.expectError(error.Overflow, number("340282366920938463463374607431768211456", expected));
 }
@@ -689,7 +792,7 @@ fn unparen(tr: *const tree.Tree, n: Index) Index {
 }
 
 test "rust.items range pattern endpoints and alternatives" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = @import("fixture.zig");
@@ -709,29 +812,40 @@ test "rust.items range pattern endpoints and alternatives" {
         \\struct G<T>(T is !null);
         \\type H = u8 is !null;
     );
-    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var db = try @import("mod.zig").Database(fixture.Crate).init(
+        a,
+        symbols,
+        global,
+        &.{&crate},
+        &.{crate.count()},
+        1,
+        null,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     const ts = q.types;
-    for ([_][]const u8{ "A", "B" }, [_][]const u8{ "LIMIT", "LAST" }, [_]ty.PatternKind{ .closed, .half_open }) |alias, bound, kind| {
+    for ([_][]const u8{ "A", "B" }, [_][]const u8{ "LIMIT", "LAST" }, [_]ty.PatternKind{
+        .closed,
+        .half_open,
+    }) |alias, bound, kind| {
         const p = ts.get(try q.typeOf(crate.named(alias))).pattern;
-        try std.testing.expectEqual(kind, p.kind);
-        try std.testing.expectEqual(crate.named(bound), ts.field(p.end, .ct_unevaluated, .def));
+        try testing.expectEqual(kind, p.kind);
+        try testing.expectEqual(crate.named(bound), ts.field(p.end, .ct_unevaluated, .def));
     }
     const union_ty = ts.get(try q.typeOf(crate.named("C"))).pattern;
-    try std.testing.expectEqual(.alternatives, union_ty.kind);
+    try testing.expectEqual(.alternatives, union_ty.kind);
     const ranges = ts.items(union_ty.alternatives);
-    try std.testing.expectEqual(2, ranges.len);
+    try testing.expectEqual(2, ranges.len);
     const left = ts.get(ranges[0].term()).pattern;
     const right = ts.get(ranges[1].term()).pattern;
-    try std.testing.expectEqual(ty.Term.no_args, left.start);
-    try std.testing.expectEqual(std.math.maxInt(u32), ts.field(left.end, .ct_int, .w3));
-    try std.testing.expectEqual(0, ts.field(right.start, .ct_int, .w0));
-    try std.testing.expectEqual(ty.Term.no_args, right.end);
+    try testing.expectEqual(ty.Term.no_args, left.start);
+    try testing.expectEqual(math.maxInt(u32), ts.field(left.end, .ct_int, .w3));
+    try testing.expectEqual(0, ts.field(right.start, .ct_int, .w0));
+    try testing.expectEqual(ty.Term.no_args, right.end);
     const chars = ts.get(try q.typeOf(crate.named("D"))).pattern;
-    try std.testing.expectEqual(0x10ffff, ts.field(chars.end, .ct_int, .w0));
-    try std.testing.expectError(error.Reported, q.typeOf(crate.named("E")));
-    try std.testing.expectEqual(.non_null, ts.field(try q.typeOf(crate.named("F")), .pattern, .kind));
-    try std.testing.expectEqual(.param, ts.tag(ts.field(try q.typeOf(crate.first(.field)), .pattern, .ty)));
-    try std.testing.expectError(error.Reported, q.typeOf(crate.named("H")));
+    try testing.expectEqual(0x10ffff, ts.field(chars.end, .ct_int, .w0));
+    try testing.expectError(error.Reported, q.typeOf(crate.named("E")));
+    try testing.expectEqual(.non_null, ts.field(try q.typeOf(crate.named("F")), .pattern, .kind));
+    try testing.expectEqual(.param, ts.tag(ts.field(try q.typeOf(crate.first(.field)), .pattern, .ty)));
+    try testing.expectError(error.Reported, q.typeOf(crate.named("H")));
 }

@@ -1,8 +1,8 @@
 const std = @import("std");
-const assembly = @import("../../names/builtin/asm.zig");
 const h = @import("../../body/hir.zig");
 const mod = @import("../../body/lower/mod.zig");
 const A = std.mem.Allocator;
+const crate = @import("../../names/crate.zig");
 
 fn fixture(a: A, comptime source: []const u8) !h.Body {
     return inspect(a, source, null);
@@ -17,7 +17,7 @@ fn inspect(a: A, comptime source: []const u8, comptime verify: anytype) !h.Body 
     const Symbols = @import("../../symbols.zig").Symbols;
     const symbols = try a.create(Symbols);
     try symbols.init(a);
-    const names = try @import("../../names/crate.zig").build(a, .{
+    const names = try crate.build(a, .{
         .symbols = symbols,
         .id = @fromBackingInt(0),
         .name = "sample",
@@ -43,21 +43,31 @@ fn tail(body: h.Body) h.Node {
     return body.exprs[@backingInt(block.tail.unwrap().?)];
 }
 
-fn typed(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
+fn typed(a: A, names: *const crate.Crate, body: *const h.Body) !void {
     _ = try checked(a, names, body);
 }
-fn borrowing(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
+
+fn borrowing(a: A, names: *const crate.Crate, body: *const h.Body) !void {
     const closures = (try checked(a, names, body)).closures;
     try std.testing.expectEqual(1, closures.len);
     try std.testing.expect(closures[0].captures[0].mode == .by_ref);
 }
-fn checked(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !@import("../../body/typed.zig").Typed {
+
+fn checked(a: A, names: *const crate.Crate, body: *const h.Body) !@import("../../body/typed.zig").Typed {
     const ty = @import("../../types/ty.zig");
     const rust = @import("../../mod.zig");
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    var db = try rust.items.Database(rust.names.Crate).init(a, names.symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
+    var db = try rust.items.Database(rust.names.Crate).init(
+        a,
+        names.symbols,
+        ts.global,
+        &.{names},
+        &.{names.rows.len},
+        1,
+        &rust.mono.above,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     const result = try @import("../../body/check/mod.zig").check(a, ts, &q, body);
@@ -105,7 +115,8 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
         \\    unsafe { emit!("{} {} {} {}", in(reg) y, inout(reg) x, const 7, const 2u32 + 3, options(nostack)); }
         \\}
     , typed);
-    const vectors = "#[lang=\"sized\"] trait Limit {} #[lang=\"copy\"] trait Same {} impl Same for u64 {} #[repr(simd)] struct V([i32; 4]); impl Same for V {} #[repr(simd)] struct U([u32; 4]); impl Same for U {} #[repr(simd)] struct F([f32; 4]); impl Same for F {} " ++
+    const vectors =
+        "#[lang=\"sized\"] trait Limit {} #[lang=\"copy\"] trait Same {} impl Same for u64 {} #[repr(simd)] struct V([i32; 4]); impl Same for V {} #[repr(simd)] struct U([u32; 4]); impl Same for U {} #[repr(simd)] struct F([f32; 4]); impl Same for F {} " ++
         "#[repr(simd)] struct Only([i32; 4]); #[repr(simd)] struct Odd([i32; 3]); impl Same for Odd {} #[lang=\"maybe_uninit\"] union Raw<X> { none: (), some: X } struct Pair(u64); ";
     inline for ([_]struct { []const u8, ?anyerror }{
         .{ "(x: V, y: U)", null },
@@ -125,8 +136,16 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
         .{ "(x: u128, y: u128)", error.AssemblyRegisterClass },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        const source = declaration ++ vectors ++ "fn example" ++ case[0] ++ " { let mut to = y; unsafe { emit!(\"{0}\", inout(vreg) x => to); } }";
-        if (case[1]) |err| try testing.expectError(err, inspect(a, source, typed)) else _ = try inspect(a, source, typed);
+        const source = declaration ++
+            vectors ++
+            "fn example" ++
+            case[0] ++
+            " { let mut to = y; unsafe { emit!(\"{0}\", inout(vreg) x => to); } }";
+        if (case[1]) |err| {
+            try testing.expectError(err, inspect(a, source, typed));
+        } else {
+            _ = try inspect(a, source, typed);
+        }
     }
     const branch = try fixture(a, declaration ++
         \\fn example() { emit!("{}",label {loop {}},options(noreturn)) }
@@ -176,7 +195,8 @@ test "rust.body formatting operands retain captures, counts and constructor iden
     try testing.expect(debug.options.debug_hex == .lower);
     try testing.expectEqual(0, debug.index);
     const width = result.args[display.options.width.arg];
-    try testing.expect(body.exprs[@backingInt(width)].local != body.exprs[@backingInt(result.args[display.index])].local);
+    try testing.expect(body.exprs[@backingInt(width)].local !=
+        body.exprs[@backingInt(result.args[display.index])].local);
     try testing.expect(body.exprs[@backingInt(result.args[debug.index])] == .binary);
     _ = try inspect(a, declaration ++ constructors ++
         \\#[lang="format_arguments"] struct Packet<'a>(&'a u8);
@@ -230,8 +250,10 @@ test "rust.body formatting folds literals and nested formats where rustc does" {
             \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
             \\fn example(v:usize) { render!(
         ++ case[0] ++ ") }", struct {
-            fn verify(_: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
-                if (case[3].len != 0) try testing.expectEqualStrings(case[3], names.text(tail(body.*).format.pieces[0].text));
+            fn verify(_: A, names: *const crate.Crate, body: *const h.Body) !void {
+                if (case[3].len != 0) {
+                    try testing.expectEqualStrings(case[3], names.text(tail(body.*).format.pieces[0].text));
+                }
             }
         }.verify);
         const f = tail(body).format;

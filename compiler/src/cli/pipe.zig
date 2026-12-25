@@ -13,6 +13,7 @@ const commands = @import("../project/commands.zig");
 const executable = @import("../codegen/executable.zig");
 const confined = @import("../project/confined.zig");
 const S = []const u8;
+const fmt = std.fmt;
 
 pub const Pipe = struct {
     // Only images produced by this connection can run with its grants.
@@ -20,7 +21,7 @@ pub const Pipe = struct {
     images: std.StringHashMapUnmanaged(Saved) = .empty,
     size_bytes: usize = 0,
     runtime: engine.Runtime = .{},
-    snapshot: []const u8 = "",
+    snapshot: S = "",
     publisher: ?events.Publisher = null,
 
     pub fn deinit(p: *Pipe) void {
@@ -33,9 +34,11 @@ pub const Pipe = struct {
         p.runtime.deinit();
         heap.free(p.snapshot);
     }
+
     pub fn nextCell(p: *const Pipe) u32 {
         return p.runtime.clock.cells +| 1;
     }
+
     pub fn submit(p: *Pipe, a: A, io: Io, base: engine.Cell, req: ev.Request) ![]const ev.Event {
         const clock = &p.runtime.clock;
         const start = Io.Clock.awake.now(io);
@@ -63,13 +66,19 @@ pub const Pipe = struct {
         const ns = start.durationTo(Io.Clock.awake.now(io)).nanoseconds;
         return batch.finish(clock, @intCast(@divTrunc(@max(0, ns), 1000)));
     }
+
     fn compile(p: *Pipe, io: Io, base: S, function: commands.FunctionRef, triple: S, b: *Batch) !void {
         const target = executable.Target.parse(triple) orelse return error.InvalidTarget;
         const dir = try @import("call.zig").entry(b.a, io, base, function);
         var rows: @import("../project/rows.zig").Rows = .{ .a = b.a };
         var log = Io.Writer.Allocating.init(b.a);
         var result: commands.Compiled = .{ .a = b.a, .function = function };
-        const status = try commands.buildRows(io, .{ .dir = dir, .stays = true, .target = target, .result = &result }, &log.writer, &rows);
+        const status = try commands.buildRows(
+            io,
+            .{ .dir = dir, .stays = true, .target = target, .result = &result },
+            &log.writer,
+            &rows,
+        );
         if (status != 0) {
             if (rows.items.items.len == 0) {
                 const reason = std.mem.trim(u8, log.written(), " \t\r\n");
@@ -106,7 +115,7 @@ pub const Pipe = struct {
         const dir = try std.fs.path.join(b.a, &.{ try commands.userHome(), ".blaze" });
         var id: [16]u8 = undefined;
         io.random(&id);
-        const path = try std.fs.path.join(b.a, &.{ dir, &std.fmt.bytesToHex(id, .lower) });
+        const path = try std.fs.path.join(b.a, &.{ dir, &fmt.bytesToHex(id, .lower) });
         try executable.publish(b.a, io, path, image.bytes);
         defer Io.Dir.cwd().deleteFile(io, path) catch |err| std.debug.print("program cleanup failed ({t})\n", .{err});
         const out = try engine.capture(b.a, io, dir);
@@ -121,7 +130,9 @@ pub const Pipe = struct {
         const status = try commands.runFile(b.a, io, options, null, true, path, &.{});
         try b.output(.Out, try engine.readOutput(b.a, io, out));
         try b.output(.Err, try engine.readOutput(b.a, io, errors));
-        if (status != 0) b.ending = .{ .Failed = .{ .ty = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "{d}", .{status}) } };
+        if (status != 0) {
+            b.ending = .{ .Failed = .{ .ty = "ProcessExit", .message = try fmt.allocPrint(b.a, "{d}", .{status}) } };
+        }
     }
 
     fn answer(p: *Pipe, a: A, io: Io, base: engine.Cell, req: ev.Request, b: *Batch) !void {
@@ -152,7 +163,7 @@ pub const Pipe = struct {
                 if (last == 0) return error.NoEarlierCell;
                 const latest = live.compiler.number(@intCast(last));
                 if (v.cell != latest) {
-                    try b.problem(try std.fmt.allocPrint(a, "Undo cell {d} first.", .{latest}));
+                    try b.problem(try fmt.allocPrint(a, "Undo cell {d} first.", .{latest}));
                     b.ending = .Refused;
                 } else if (!try live.undo()) return error.NoEarlierCell;
             },
@@ -209,13 +220,19 @@ test "session compiles one entry twice and exports the first image after the sec
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() {}" });
     var hash: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash("pub fn start() {}", &hash, .{});
-    const function: commands.FunctionRef = .{ .path = "example::start", .digest = &std.fmt.bytesToHex(hash, .lower) };
-    const base: engine.Cell = .{ .text = "", .options = .{ .build = .{ .dir = try tmp.dir.realPathFileAlloc(t.io, ".", a) } } };
+    const function: commands.FunctionRef = .{ .path = "example::start", .digest = &fmt.bytesToHex(hash, .lower) };
+    const base: engine.Cell = .{
+        .text = "",
+        .options = .{ .build = .{ .dir = try tmp.dir.realPathFileAlloc(t.io, ".", a) } },
+    };
     var p: Pipe = .{};
     defer p.deinit();
     var first: S = "";
     for ([_]executable.Target{ .aarch64_linux, .x86_64_linux }) |target| {
-        const answer = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = target.triple() } });
+        const answer = try p.submit(a, t.io, base, .{ .Compile = .{
+            .function = function,
+            .target = target.triple(),
+        } });
         errdefer explain(answer);
         try t.expect(answer[0].what == .Compiled);
         const info = answer[0].what.Compiled;
@@ -225,15 +242,24 @@ test "session compiles one entry twice and exports the first image after the sec
         if (first.len == 0) first = info.digest;
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() { let changed = 1; }" });
-    const stale = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    const stale = try p.submit(a, t.io, base, .{ .Compile = .{
+        .function = function,
+        .target = executable.Target.aarch64_linux.triple(),
+    } });
     errdefer explain(stale);
     try t.expect(stale[0].what == .Problem);
     try t.expect(std.mem.find(u8, stale[0].what.Problem.message, "function changed") != null);
     const exported = try p.submit(a, t.io, base, .{ .Export = .{ .digest = first } });
     try t.expectEqualStrings("\x7fELF", exported[0].what.Output.bytes[0..4]);
     // `project/wrappers.zig` offers `Some(..)` for the last expression of a block.
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() { let _ = pick(); } fn pick() -> Option<u32> { 1u32 }" });
-    const failed = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "src/lib.bl",
+        .data = lang ++ "pub fn start() { let _ = pick(); } fn pick() -> Option<u32> { 1u32 }",
+    });
+    const failed = try p.submit(a, t.io, base, .{ .Compile = .{
+        .function = function,
+        .target = executable.Target.aarch64_linux.triple(),
+    } });
     errdefer explain(failed);
     try t.expect(failed[0].what == .Problem);
     const problem = failed[0].what.Problem;

@@ -1,6 +1,7 @@
-//! The statics that attributes keep in a program or place in it: `#[used]` and `#[link_section]`.
-//! The statics of one section lie together, and symbols name where they start and end. What the system's loader runs
-//! before `main` the program's own entry calls, and what it runs at the end the entry registers, so a program works the same from a file and in memory.
+//! The statics that attributes keep in a program or place in it: `#[used]` and `#[link_section]`. The statics of one
+//! section lie together, and symbols name where they start and end. What the system's loader runs before `main` the
+//! program's own entry calls, and what it runs at the end the entry registers, so a program works the same from a file
+//! and in memory.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -13,6 +14,8 @@ const Coverage = @import("mod.zig").Coverage;
 const S = []const u8;
 const Def = ids.Def;
 const Kind = ssa.Section.Kind;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 const Os = enum {
     macos,
@@ -48,53 +51,87 @@ const unordered = 1 << 16;
 fn parse(os: Os, text: S) error{GapLinkSection}!Spec {
     switch (os) {
         .macos => {
-            var parts = std.mem.splitScalar(u8, text, ',');
+            var parts = mem.splitScalar(u8, text, ',');
             const segment = trim(parts.first());
             const name = trim(parts.next() orelse return error.GapLinkSection);
             const kind = trim(parts.next() orelse "");
             const flags = trim(parts.next() orelse "");
-            if (parts.next() != null or segment.len == 0 or segment.len > 16 or name.len == 0 or name.len > 16) return error.GapLinkSection;
-            if (flags.len != 0 and !std.mem.eql(u8, flags, "no_dead_strip")) return error.GapLinkSection;
-            if (std.mem.eql(u8, name, "__mod_init_func")) {
-                if (!std.mem.startsWith(u8, segment, "__DATA") or (kind.len != 0 and !std.mem.eql(u8, kind, "mod_init_funcs"))) return error.GapLinkSection;
+            if (parts.next() != null or segment.len == 0 or segment.len > 16 or name.len == 0 or name.len > 16) {
+                return error.GapLinkSection;
+            }
+            if (flags.len != 0 and !mem.eql(u8, flags, "no_dead_strip")) return error.GapLinkSection;
+            if (mem.eql(u8, name, "__mod_init_func")) {
+                if (!mem.startsWith(u8, segment, "__DATA") or
+                    (kind.len != 0 and !mem.eql(u8, kind, "mod_init_funcs")))
+                {
+                    return error.GapLinkSection;
+                }
                 return .{ .start = .{} };
             }
-            const text_segment = std.mem.eql(u8, segment, "__TEXT");
+            const text_segment = mem.eql(u8, segment, "__TEXT");
             // The other segments with such names are the system's.
-            if (!text_segment and !std.mem.eql(u8, segment, "__DATA") and std.mem.startsWith(u8, segment, "__")) return error.GapLinkSection;
+            if (!text_segment and !mem.eql(u8, segment, "__DATA") and mem.startsWith(u8, segment, "__")) {
+                return error.GapLinkSection;
+            }
             // Sections that the compiler or the loader fills, and code.
-            for ([_]S{ "__text", "__data", "__bss", "__got", "__thread_vars", "__thread_data", "__thread_bss", "__unwind_info", "__eh_frame" }) |own| if (std.mem.eql(u8, name, own)) return error.GapLinkSection;
+            for ([_]S{
+                "__text",       "__data",        "__bss",      "__got", "__thread_vars", "__thread_data",
+                "__thread_bss", "__unwind_info", "__eh_frame",
+            }) |own| {
+                if (mem.eql(u8, name, own)) return error.GapLinkSection;
+            }
             // The loader of macOS 27 calls none of these on arm64, also for rustc's programs: they are data.
-            const usual: Kind = if (std.mem.eql(u8, name, "__mod_term_func")) .mod_term_funcs else .regular;
-            return .{ .data = .{ .segment = segment, .name = name, .kind = if (kind.len == 0) usual else std.meta.stringToEnum(Kind, kind) orelse return error.GapLinkSection } };
+            const usual: Kind = if (mem.eql(u8, name, "__mod_term_func")) .mod_term_funcs else .regular;
+            return .{ .data = .{
+                .segment = segment,
+                .name = name,
+                .kind = if (kind.len == 0)
+                    usual
+                else
+                    std.meta.stringToEnum(Kind, kind) orelse return error.GapLinkSection,
+            } };
         },
         .linux => {
-            for ([_]S{ ".init_array", ".fini_array" }, 0..) |array, stop| if (std.mem.startsWith(u8, text, array) and (text.len == array.len or text[array.len] == '.')) {
-                const order: Spec.Order = .{ .number = if (text.len == array.len) unordered else std.fmt.parseUnsigned(u16, text[array.len + 1 ..], 10) catch return error.GapLinkSection };
-                return if (stop == 0) .{ .start = order } else .{ .stop = order };
-            };
-            // Run by the loader too, or code. GNU's linker moves .ctors into .init_array, and LLVM's leaves them where nothing calls them.
-            for ([_]S{ ".preinit_array", ".init", ".fini", ".ctors", ".dtors", ".text", ".tdata", ".tbss" }) |own| if (std.mem.startsWith(u8, text, own)) return error.GapLinkSection;
+            for ([_]S{ ".init_array", ".fini_array" }, 0..) |array, stop| {
+                if (mem.startsWith(u8, text, array) and (text.len == array.len or text[array.len] == '.')) {
+                    const order: Spec.Order = .{
+                        .number = if (text.len == array.len)
+                            unordered
+                        else
+                            std.fmt.parseUnsigned(u16, text[array.len + 1 ..], 10) catch return error.GapLinkSection,
+                    };
+                    return if (stop == 0) .{ .start = order } else .{ .stop = order };
+                }
+            }
+            // Run by the loader too, or code. GNU's linker moves .ctors into .init_array, and LLVM's leaves them where
+            // nothing calls them.
+            for ([_]S{ ".preinit_array", ".init", ".fini", ".ctors", ".dtors", ".text", ".tdata", ".tbss" }) |own| {
+                if (mem.startsWith(u8, text, own)) return error.GapLinkSection;
+            }
             return .{ .data = .{ .name = text } };
         },
         .windows => {
             // The linker sorts the pieces of a section by what follows the `$`, and drops it.
-            const at = std.mem.findScalar(u8, text, '$') orelse text.len;
+            const at = mem.findScalar(u8, text, '$') orelse text.len;
             const name = text[0..at];
             const order = text[@min(at + 1, text.len)..];
-            if (std.mem.eql(u8, name, ".CRT")) {
+            if (mem.eql(u8, name, ".CRT")) {
                 // The runtime's own marks are A and Z.
-                if (order.len < 3 or !std.mem.startsWith(u8, order, "XC") or order[2] == 'A' or order[2] == 'Z') return error.GapLinkSection;
+                if (order.len < 3 or !mem.startsWith(u8, order, "XC") or order[2] == 'A' or order[2] == 'Z') {
+                    return error.GapLinkSection;
+                }
                 return .{ .start = .{ .text = order } };
             }
-            for ([_]S{ ".text", ".tls", ".reloc", ".idata", ".pdata", ".xdata" }) |own| if (std.mem.eql(u8, name, own)) return error.GapLinkSection;
+            for ([_]S{ ".text", ".tls", ".reloc", ".idata", ".pdata", ".xdata" }) |own| {
+                if (mem.eql(u8, name, own)) return error.GapLinkSection;
+            }
             return .{ .data = .{ .name = name, .order = .{ .text = order } } };
         },
     }
 }
 
 fn trim(s: S) S {
-    return std.mem.trim(u8, s, " ");
+    return mem.trim(u8, s, " ");
 }
 
 /// Refuses a section that a static cannot be placed in.
@@ -105,8 +142,8 @@ pub fn check(crate: anytype, text: S) !void {
 /// Whether a function in this section runs like any other: only what lies among the rest of the code does.
 pub fn plainCode(crate: anytype, text: S) !bool {
     return switch (try Os.of(crate)) {
-        .macos => std.mem.startsWith(u8, text, "__TEXT,__text"),
-        .linux, .windows => std.mem.startsWith(u8, text, ".text"),
+        .macos => mem.startsWith(u8, text, "__TEXT,__text"),
+        .linux, .windows => mem.startsWith(u8, text, ".text"),
     };
 }
 
@@ -119,13 +156,13 @@ const Bound = struct {
     fn parse(os: Os, symbol: S) ?Bound {
         switch (os) {
             .macos => for ([_]S{ "\x01section$start$", "\x01section$end$" }, 0..) |prefix, end| {
-                if (!std.mem.startsWith(u8, symbol, prefix)) continue;
+                if (!mem.startsWith(u8, symbol, prefix)) continue;
                 const rest = symbol[prefix.len..];
-                const at = std.mem.findScalar(u8, rest, '$') orelse return null;
+                const at = mem.findScalar(u8, rest, '$') orelse return null;
                 return .{ .segment = rest[0..at], .name = rest[at + 1 ..], .end = end == 1 };
             },
             .linux => for ([_]S{ "__start_", "__stop_" }, 0..) |prefix, end| {
-                if (std.mem.startsWith(u8, symbol, prefix)) return .{ .name = symbol[prefix.len..], .end = end == 1 };
+                if (mem.startsWith(u8, symbol, prefix)) return .{ .name = symbol[prefix.len..], .end = end == 1 };
             },
             .windows => {},
         }
@@ -141,8 +178,9 @@ const Static = struct {
 
     fn less(_: void, x: Static, y: Static) bool {
         const p, const q = .{ order(x.spec), order(y.spec) };
-        return if (p.number != q.number) p.number < q.number else std.mem.lessThan(u8, p.text, q.text);
+        return if (p.number != q.number) p.number < q.number else mem.lessThan(u8, p.text, q.text);
     }
+
     fn order(spec: Spec) Spec.Order {
         return switch (spec) {
             .start, .stop => |o| o,
@@ -155,17 +193,23 @@ const Piece = struct { def: Def, block: *const assembly.Block, data: *const Data
 
 /// The section that `.pushsection` names. Its flags have to be those that the statics of a section get.
 fn pushed(os: Os, text: S) error{GapLinkSection}!Spec {
-    const end = if (os == .macos) text.len else std.mem.findScalar(u8, text, ',') orelse text.len;
+    const end = if (os == .macos) text.len else mem.findScalar(u8, text, ',') orelse text.len;
     const spec = try parse(os, trim(text[0..end]));
     if (spec != .data) return error.GapLinkSection;
     if (end == text.len) return spec;
-    var parts = std.mem.splitScalar(u8, text[end + 1 ..], ',');
+    var parts = mem.splitScalar(u8, text[end + 1 ..], ',');
     const flags = trim(parts.first());
-    if (flags.len < 2 or flags[0] != '"' or flags[flags.len - 1] != '"' or std.mem.findNone(u8, flags[1 .. flags.len - 1], "awR") != null) return error.GapLinkSection;
+    if (flags.len < 2 or
+        flags[0] != '"' or
+        flags[flags.len - 1] != '"' or
+        mem.findNone(u8, flags[1 .. flags.len - 1], "awR") != null)
+    {
+        return error.GapLinkSection;
+    }
     const kind = trim(parts.next() orelse return spec);
-    if (kind.len == 0 or !std.mem.eql(u8, kind[1..], "progbits")) return error.GapLinkSection;
+    if (kind.len == 0 or !mem.eql(u8, kind[1..], "progbits")) return error.GapLinkSection;
     // The linker joins what one file keeps apart.
-    if (!std.mem.eql(u8, trim(parts.next() orelse return spec), "unique")) return error.GapLinkSection;
+    if (!mem.eql(u8, trim(parts.next() orelse return spec), "unique")) return error.GapLinkSection;
     _ = parts.next();
     return if (parts.next() == null) spec else error.GapLinkSection;
 }
@@ -177,7 +221,7 @@ pub const Sections = struct {
     /// The statics that hold the functions to call before or after `main`, in their order.
     starts: []const Static = &.{},
     /// The same of the archives, as addresses in the globals. They come after those of the program, as for a linker.
-    natives: std.ArrayList(Native) = .empty,
+    natives: ArrayList(Native) = .empty,
     placed: bool = false,
     pub const Native = struct {
         at: u32,
@@ -185,6 +229,7 @@ pub const Sections = struct {
         priority: u32,
         /// Run at the exit, from the last to the first.
         stop: bool = false,
+
         pub fn less(_: void, x: Native, y: Native) bool {
             return x.priority < y.priority;
         }
@@ -196,9 +241,9 @@ pub const Sections = struct {
         if (self.placed) return error.DuplicateSections;
         self.placed = true;
         const a = queue.a;
-        var kept: std.ArrayList(Def) = .empty;
-        var texts: std.ArrayList(Piece) = .empty;
-        var starts: std.ArrayList(Static) = .empty;
+        var kept: ArrayList(Def) = .empty;
+        var texts: ArrayList(Piece) = .empty;
+        var starts: ArrayList(Static) = .empty;
         var groups: Groups = .empty;
         // A linker meets the program's own code first and what it needs after it.
         var n = queue.q.db.offsets.len;
@@ -207,14 +252,18 @@ pub const Sections = struct {
             const crate = queue.q.db.crates.unkept[n];
             if (!queue.holds(crate)) continue;
             // In an object file they stand before the statics.
-            for (queue.globals.blocks.items) |*x| if (x.def.crate == @backingInt(crate.options.id)) for (x.block.o.data.items) |*piece| {
-                const spec = (if (Os.of(crate)) |os| pushed(os, piece.section) else |err| err) catch |err| {
-                    try failed(queue, coverage, x.def, err);
-                    continue;
-                };
-                try member(a, &groups, .{ .def = x.def, .spec = spec, .piece = piece });
-                try texts.append(a, .{ .def = x.def, .block = &x.block, .data = piece });
-            };
+            for (queue.globals.blocks.items) |*x| {
+                if (x.def.crate == @backingInt(crate.options.id)) {
+                    for (x.block.o.data.items) |*piece| {
+                        const spec = (if (Os.of(crate)) |os| pushed(os, piece.section) else |err| err) catch |err| {
+                            try failed(queue, coverage, x.def, err);
+                            continue;
+                        };
+                        try member(a, &groups, .{ .def = x.def, .spec = spec, .piece = piece });
+                        try texts.append(a, .{ .def = x.def, .block = &x.block, .data = piece });
+                    }
+                }
+            }
             const from = kept.items.len;
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .static) continue;
@@ -226,7 +275,7 @@ pub const Sections = struct {
                 try kept.append(a, d);
             }
             // The rows of what a body holds come after those of its module.
-            std.mem.sort(Def, kept.items[from..], crate.rows.items(.place), earlier);
+            mem.sort(Def, kept.items[from..], crate.rows.items(.place), earlier);
             for (kept.items[from..]) |d| {
                 const text = queue.q.text(crate.metadata.items[d.index].link_section orelse continue);
                 // `bind` names the fault.
@@ -237,19 +286,23 @@ pub const Sections = struct {
                 }
             }
         }
-        std.mem.sort(Static, starts.items, {}, Static.less);
+        mem.sort(Static, starts.items, {}, Static.less);
         self.starts = starts.items;
         // A segment of the program's own has pages to itself, before all other data.
         var own = false;
-        for (groups.keys(), groups.values()) |segment, *names| if (isOwn(segment)) {
-            own = true;
-            try queue.out.module.startSegment(a);
-            for (names.values()) |group| try self.join(queue, group, coverage);
-        };
+        for (groups.keys(), groups.values()) |segment, *names| {
+            if (isOwn(segment)) {
+                own = true;
+                try queue.out.module.startSegment(a);
+                for (names.values()) |group| try self.join(queue, group, coverage);
+            }
+        }
         if (own) try queue.out.module.startSegment(a);
-        for (groups.keys(), groups.values()) |segment, *names| if (!isOwn(segment)) {
-            for (names.values()) |group| try self.join(queue, group, coverage);
-        };
+        for (groups.keys(), groups.values()) |segment, *names| {
+            if (!isOwn(segment)) {
+                for (names.values()) |group| try self.join(queue, group, coverage);
+            }
+        }
         for (texts.items) |x| {
             queue.out.at = x.def;
             self.fill(queue, x) catch |err| try failed(queue, coverage, x.def, err);
@@ -269,17 +322,19 @@ pub const Sections = struct {
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
     }
 
-    fn join(self: *Sections, queue: anytype, group: std.ArrayList(Static), coverage: ?*Coverage) !void {
-        std.mem.sort(Static, group.items, {}, Static.less);
+    fn join(self: *Sections, queue: anytype, group: ArrayList(Static), coverage: ?*Coverage) !void {
+        mem.sort(Static, group.items, {}, Static.less);
         self.reserve(queue, group.items, coverage) catch |err| try failed(queue, coverage, group.items[0].def, err);
     }
+
     fn isOwn(segment: S) bool {
-        return segment.len != 0 and !std.mem.eql(u8, segment, "__TEXT") and !std.mem.eql(u8, segment, "__DATA");
+        return segment.len != 0 and !mem.eql(u8, segment, "__TEXT") and !mem.eql(u8, segment, "__DATA");
     }
 
     /// By segment, then by name.
-    const Groups = std.StringArrayHashMapUnmanaged(std.StringArrayHashMapUnmanaged(std.ArrayList(Static)));
-    fn member(a: std.mem.Allocator, groups: *Groups, s: Static) !void {
+    const Groups = std.StringArrayHashMapUnmanaged(std.StringArrayHashMapUnmanaged(ArrayList(Static)));
+
+    fn member(a: mem.Allocator, groups: *Groups, s: Static) !void {
         const to = s.spec.data;
         const segment = try groups.getOrPutValue(a, to.segment, .empty);
         const slot = try segment.value_ptr.getOrPutValue(a, to.name, .empty);
@@ -299,7 +354,10 @@ pub const Sections = struct {
 
     fn earlier(places: []const Place, x: Def, y: Def) bool {
         const p, const q = .{ places[x.index], places[y.index] };
-        return if (p.buffer != q.buffer) @backingInt(p.buffer) < @backingInt(q.buffer) else @backingInt(p.node) < @backingInt(q.node);
+        return if (p.buffer != q.buffer)
+            @backingInt(p.buffer) < @backingInt(q.buffer)
+        else
+            @backingInt(p.node) < @backingInt(q.node);
     }
 
     fn failed(queue: anytype, coverage: ?*Coverage, d: Def, err: anyerror) !void {
@@ -315,25 +373,40 @@ pub const Sections = struct {
         for (group, offsets) |s, *offset| {
             if (s.spec.data.kind != to.kind) return error.GapLinkSection;
             queue.out.at = s.def;
-            const shape: @import("mod.zig").Shape = if (s.piece) |x| .{ .size = x.bytes.len, .alignment = x.alignment } else queue.staticLayout(s.def) catch |err| {
-                offset.* = null;
-                try failed(queue, coverage, s.def, err);
-                continue;
-            };
+            const shape: @import("mod.zig").Shape = if (s.piece) |x|
+                .{ .size = x.bytes.len, .alignment = x.alignment }
+            else
+                queue.staticLayout(s.def) catch |err| {
+                    offset.* = null;
+                    try failed(queue, coverage, s.def, err);
+                    continue;
+                };
             alignment = @max(alignment, shape.alignment);
-            size = std.mem.alignForward(u64, size, shape.alignment);
+            size = mem.alignForward(u64, size, shape.alignment);
             offset.* = std.math.cast(u32, size) orelse return error.GlobalsTooLarge;
             size += shape.size;
         }
         const len = std.math.cast(u32, size) orelse return error.GlobalsTooLarge;
         const module = &queue.out.module;
-        const global = !std.mem.eql(u8, to.segment, "__TEXT");
-        if (!ssa.Module.validGlobalAlignment(alignment) or (!global and alignment > 16)) return error.GapStaticAlignment;
-        const at = try module.reserveSection(queue.a, .{ .segment = to.segment, .name = to.name, .kind = to.kind, .global = global, .at = 0, .len = len, .alignment = alignment });
-        for (group, offsets) |s, offset| if (offset) |o| {
-            const home: constants.Image.Home = .{ .global = global, .offset = at + o };
-            if (s.piece) |x| try self.pieces.put(queue.a, x, home) else try self.reserved.put(queue.a, s.def, home);
-        };
+        const global = !mem.eql(u8, to.segment, "__TEXT");
+        if (!ssa.Module.validGlobalAlignment(alignment) or (!global and alignment > 16)) {
+            return error.GapStaticAlignment;
+        }
+        const at = try module.reserveSection(queue.a, .{
+            .segment = to.segment,
+            .name = to.name,
+            .kind = to.kind,
+            .global = global,
+            .at = 0,
+            .len = len,
+            .alignment = alignment,
+        });
+        for (group, offsets) |s, offset| {
+            if (offset) |o| {
+                const home: constants.Image.Home = .{ .global = global, .offset = at + o };
+                if (s.piece) |x| try self.pieces.put(queue.a, x, home) else try self.reserved.put(queue.a, s.def, home);
+            }
+        }
     }
 
     /// Whether `symbol` names an end of a section.
@@ -349,11 +422,23 @@ pub const Sections = struct {
         queue.outside = true;
         const module = &queue.out.module;
         for (module.sections.items) |s| {
-            if (std.mem.eql(u8, s.segment, b.segment) and std.mem.eql(u8, s.name, b.name)) return .{ .global = s.global, .offset = s.at + if (b.end) s.len else 0 };
+            if (mem.eql(u8, s.segment, b.segment) and mem.eql(u8, s.name, b.name)) {
+                return .{ .global = s.global, .offset = s.at + if (b.end) s.len else 0 };
+            }
         }
         // Apple's linker makes the section it does not find. GNU's leaves the symbol without a definition.
         if (os != .macos and queue.sections.placed) return error.GapLinkSection;
-        return .{ .global = true, .offset = try module.reserveSection(queue.a, .{ .segment = b.segment, .name = b.name, .global = true, .at = 0, .len = 0, .alignment = 16 }) };
+        return .{
+            .global = true,
+            .offset = try module.reserveSection(queue.a, .{
+                .segment = b.segment,
+                .name = b.name,
+                .global = true,
+                .at = 0,
+                .len = 0,
+                .alignment = 16,
+            }),
+        };
     }
 
     /// The function items in a static that the loader would call.
@@ -378,35 +463,69 @@ pub const Sections = struct {
         return self.starts.len != 0 or self.natives.items.len != 0;
     }
 
-    /// Calls what runs before `main`, with the arguments that the program's entry got. Has `exit` call what runs after it:
-    /// the loader's own part of `exit` comes last too, as it was the first to register.
-    pub fn enter(self: *const Sections, queue: anytype, b: *ssa.SsaBuilder, argc: ssa.ValueId, argv: ssa.ValueId) !void {
+    /// Calls what runs before `main`, with the arguments that the program's entry got. Has `exit` call what runs after
+    /// it: the loader's own part of `exit` comes last too, as it was the first to register.
+    pub fn enter(
+        self: *const Sections,
+        queue: anytype,
+        b: *ssa.SsaBuilder,
+        argc: ssa.ValueId,
+        argv: ssa.ValueId,
+    ) !void {
         if (!self.begins()) return;
         // The environment follows the arguments and their null.
         const environment = try b.add(argv, try b.shl(try b.add(argc, try b.constU64(1)), try b.constU64(3)));
         const all = [arguments]ssa.ValueId{ argc, argv, environment };
-        for (self.starts) |s| if (s.spec == .stop) for (try self.functions(queue, s.def)) |p| {
-            const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
-            if (instance.signature.items(queue.ts).len != 1) return error.GapLinkSection;
-            const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
-            const none = try b.constU64(0);
-            _ = try b.callIndirect(register, .u64, &.{ try b.fnPtr(try instance.pointer()), none, none });
-        };
-        for (self.natives.items) |s| if (s.stop) for (0..s.count) |i| {
-            const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
-            const none = try b.constU64(0);
-            _ = try b.callIndirect(register, .u64, &.{ try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), none, none });
-        };
-        for (self.starts) |s| if (s.spec == .start) for (try self.functions(queue, s.def)) |p| {
-            const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
-            const count = instance.signature.items(queue.ts).len - 1;
-            // Windows passes none.
-            if (count != 0 and try Os.of(queue.q.db.crates.inReuseKey()[s.def.crate]) == .windows) return error.GapLinkSection;
-            _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
-        };
-        for (self.natives.items) |s| if (!s.stop) for (0..s.count) |i| {
-            _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, if (queue.out.target == .win64) &.{} else &all);
-        };
+        for (self.starts) |s| {
+            if (s.spec == .stop) {
+                for (try self.functions(queue, s.def)) |p| {
+                    const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse
+                        return error.GapInstance;
+                    if (instance.signature.items(queue.ts).len != 1) return error.GapLinkSection;
+                    const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
+                    const none = try b.constU64(0);
+                    _ = try b.callIndirect(register, .u64, &.{ try b.fnPtr(try instance.pointer()), none, none });
+                }
+            }
+        }
+        for (self.natives.items) |s| {
+            if (s.stop) {
+                for (0..s.count) |i| {
+                    const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
+                    const none = try b.constU64(0);
+                    _ = try b.callIndirect(
+                        register,
+                        .u64,
+                        &.{ try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), none, none },
+                    );
+                }
+            }
+        }
+        for (self.starts) |s| {
+            if (s.spec == .start) {
+                for (try self.functions(queue, s.def)) |p| {
+                    const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse
+                        return error.GapInstance;
+                    const count = instance.signature.items(queue.ts).len - 1;
+                    // Windows passes none.
+                    if (count != 0 and try Os.of(queue.q.db.crates.inReuseKey()[s.def.crate]) == .windows) {
+                        return error.GapLinkSection;
+                    }
+                    _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
+                }
+            }
+        }
+        for (self.natives.items) |s| {
+            if (!s.stop) {
+                for (0..s.count) |i| {
+                    _ = try b.callIndirect(
+                        try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0),
+                        .void,
+                        if (queue.out.target == .win64) &.{} else &all,
+                    );
+                }
+            }
+        }
     }
 };
 

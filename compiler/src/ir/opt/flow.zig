@@ -43,7 +43,10 @@ pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     }
     try w.publish(a);
     // Copies are only made in a graph without dead edges.
-    const threaded = runs(.threading) and !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, last, scratch);
+    const threaded = runs(.threading) and
+        !w.edges and
+        w.ways.items.len != 0 and
+        try thread.run(a, f, &tree, w.ways.items, last, scratch);
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
     if (sunk or w.changed or w.edges or threaded) return true;
     // Nothing moved, so what the walk settled is about the function as it is.
@@ -175,7 +178,11 @@ const Walk = struct {
                 continue;
             }
             // What is left of the room was asked before the ways met, and here again of the phis.
-            if (x.op == .sub) if (s.difference(on(f, to, from, x.lhs), on(f, to, from, x.rhs))) |same| try s.equal(id, same, .operation);
+            if (x.op == .sub) {
+                if (s.difference(on(f, to, from, x.lhs), on(f, to, from, x.rhs))) |same| {
+                    try s.equal(id, same, .operation);
+                }
+            }
             try s.learn(id, s.transfer(id), .operation);
             left += @intFromBool(s.of(id).single() == null and !(x.op == .select and s.of(x.lhs).single() != null));
         }
@@ -264,11 +271,16 @@ const Walk = struct {
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
             .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
             .udiv => return w.divided(id),
-            .urem => if (w.s.of(x.lhs).umax < w.s.of(x.rhs).umin) .{ .op = .copy, .ty = x.ty, .lhs = x.lhs } else return w.divided(id),
+            .urem => if (w.s.of(x.lhs).umax < w.s.of(x.rhs).umin)
+                .{ .op = .copy, .ty = x.ty, .lhs = x.lhs }
+            else
+                return w.divided(id),
             .bit_and => for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                 if (pair[0] >= f.insts.len or f.insts.items(.ty)[pair[0]] != x.ty) continue;
                 // Every bit that the mask can clear is clear.
-                if (w.s.of(pair[0]).zeros | w.s.of(pair[1]).ones == full) break .{ .op = .copy, .ty = x.ty, .lhs = pair[0] };
+                if (w.s.of(pair[0]).zeros | w.s.of(pair[1]).ones == full) {
+                    break .{ .op = .copy, .ty = x.ty, .lhs = pair[0] };
+                }
             } else return,
             .cmp_eq, .cmp_ne => return w.asked(id, x),
             // Without a negative operand the sign says nothing.
@@ -301,8 +313,8 @@ const Walk = struct {
         return null;
     }
 
-    /// An arm counts only where its condition says so, and that may decide a `select` inside it: in `c ? 0 : f(c ? 9 : p)`
-    /// the second arm is `f(p)`. `f` is up to three operations with constants, which are written again without it.
+    /// An arm counts only where its condition says so, and that may decide a `select` inside it: in `c ? 0 : f(c ? 9 :
+    /// p)` the second arm is `f(p)`. `f` is up to three operations with constants, which are written again without it.
     fn nested(w: *Walk, id: Id, x: ssa.Inst) !bool {
         const f = w.f;
         const ops = f.insts.items(.op);
@@ -312,7 +324,14 @@ const Walk = struct {
             var v = if (truth) x.rhs else x.aux;
             while (v < ops.len and ops[v] != .select and count < steps.len) : (count += 1) {
                 const step = f.insts.get(v);
-                if (step.op.operands() != .pair or !step.op.isPureValue() or step.op == .v128 or step.rhs >= ops.len or ops[step.rhs] != .const_u64) break;
+                if (step.op.operands() != .pair or
+                    !step.op.isPureValue() or
+                    step.op == .v128 or
+                    step.rhs >= ops.len or
+                    ops[step.rhs] != .const_u64)
+                {
+                    break;
+                }
                 steps[count] = step;
                 v = step.lhs;
             }
@@ -352,7 +371,9 @@ const Walk = struct {
             const taken = w.s.arm(pair[0], .exact(c)) orelse continue;
             if (w.s.armOf(pair[0], taken).single() != c) continue;
             const same = taken == (x.op == .cmp_eq);
-            if (same and w.s.of(v.lhs).umax <= 1 and f.insts.items(.ty)[v.lhs] == x.ty) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
+            if (same and w.s.of(v.lhs).umax <= 1 and f.insts.items(.ty)[v.lhs] == x.ty) {
+                return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
+            }
             const zero = try w.plan.emit(ssa.Inst.makeConst(.u64, 0));
             _ = try w.plan.emit(.{ .op = if (same) .cmp_ne else .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
             try w.plan.stage(id, .replace);
@@ -365,8 +386,8 @@ const Walk = struct {
         if (try divide.rewrite(&w.plan, w.f, &w.s, id, w.last)) w.changed = true;
     }
 
-    /// What `x` shifts back down after a shift up by as much, if the bits that fell out were all what comes in again: the
-    /// sign for `asr`, and zero for `lsr`.
+    /// What `x` shifts back down after a shift up by as much, if the bits that fell out were all what comes in again:
+    /// the sign for `asr`, and zero for `lsr`.
     fn returned(w: *const Walk, x: ssa.Inst) ?Id {
         const f = w.f;
         const by = w.s.of(x.rhs).single() orelse return null;

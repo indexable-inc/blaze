@@ -35,7 +35,9 @@ pub fn allows(cache: anytype, t: ty.Ty, fill: Fill) anyerror!bool {
             if (def.kind == .union_ or tagged or l.class == .vector) return true;
             if (def.flags.owned_box and !try dereferences(cache, ts.items(x.args)[0].term())) return false;
             const variant = if (def.kind != .enum_) 0 else if (l.tag == .single) l.tag.single else return true;
-            for (def.variants[variant].fields) |f| if (!try allows(cache, try cache.fieldType(f, x.args), fill)) return false;
+            for (def.variants[variant].fields) |f| {
+                if (!try allows(cache, try cache.fieldType(f, x.args), fill)) return false;
+            }
             return true;
         },
         else => return error.GapInitialValue,

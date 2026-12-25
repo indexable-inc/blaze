@@ -6,6 +6,7 @@ const A = std.mem.Allocator;
 const Function = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const testing = std.testing;
 
 /// Whether a panic from call `i` leaves the function.
 fn escapes(f: *const Function, i: usize) bool {
@@ -21,8 +22,8 @@ pub fn growth(f: *const Function) usize {
 }
 
 /// A copy in which every call has a pad. Those that `f` left without one lead to the last block. It starts with the
-/// exception, and its `trap` stands for the jump into the pad of the caller. If the panic stops at that pad, the unwinder
-/// has to hear so at each call: it looks for the frame that catches before it enters any pad.
+/// exception, and its `trap` stands for the jump into the pad of the caller. If the panic stops at that pad, the
+/// unwinder has to hear so at each call: it looks for the frame that catches before it enters any pad.
 pub fn within(a: A, f: *const Function, landing: ssa.Op.Landing) !Function {
     const starts = try a.alloc(u32, f.blocks.items.len);
     const ends = try a.alloc(u32, starts.len);
@@ -74,7 +75,10 @@ pub fn within(a: A, f: *const Function, landing: ssa.Op.Landing) !Function {
     }
     out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .aux = last });
     // Where every call has a pad of its own, nothing comes here, and the caller's pad goes away with this block.
-    out.insts.appendAssumeCapacity(if (pads == 0) .makeConst(.ptr, 0) else .{ .op = .phi, .ty = .ptr, .lhs = incoming, .rhs = pads, .aux = last });
+    out.insts.appendAssumeCapacity(if (pads == 0)
+        .makeConst(.ptr, 0)
+    else
+        .{ .op = .phi, .ty = .ptr, .lhs = incoming, .rhs = pads, .aux = last });
     out.insts.appendAssumeCapacity(.{ .op = .trap, .ty = .void });
     try out.blocks.ensureTotalCapacity(a, last + 1);
     try inliner.rebuildBlocks(a, &out);
@@ -82,7 +86,7 @@ pub fn within(a: A, f: *const Function, landing: ssa.Op.Landing) !Function {
 }
 
 test "a body inside a call with a pad sends each of its panics there" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // Two calls in one block, one with a pad of its own, and one that never returns.
@@ -111,27 +115,27 @@ test "a body inside a call with a pad sends each of its panics there" {
     const f = try b.finish();
     for ([_]ssa.Op.Landing{ .cleanup, .catch_all }) |landing| {
         const g = try within(a, &f, landing);
-        try std.testing.expect(g.insts.len <= f.insts.len + growth(&f));
+        try testing.expect(g.insts.len <= f.insts.len + growth(&f));
         try ssa.validateFunc(a, &g, null);
         var calls: usize = 0;
         for (g.insts.items(.op), g.insts.items(.aux), 0..) |op, aux, i| switch (op) {
             .call => {
                 calls += 1;
-                try std.testing.expect(g.unwinds(i));
+                try testing.expect(g.unwinds(i));
             },
-            .caught => try std.testing.expectEqual(@backingInt(landing), aux),
+            .caught => try testing.expectEqual(@backingInt(landing), aux),
             else => {},
         };
-        try std.testing.expectEqual(5, calls);
+        try testing.expectEqual(5, calls);
         const last = g.blocks.items[g.blocks.items.len - 1];
-        try std.testing.expectEqual(.phi, g.insts.items(.op)[last.inst_start + 1]);
-        try std.testing.expectEqual(4, g.phiArgsOf(last.inst_start + 1).len);
-        try std.testing.expectEqual(.trap, g.insts.items(.op)[last.inst_end - 1]);
+        try testing.expectEqual(.phi, g.insts.items(.op)[last.inst_start + 1]);
+        try testing.expectEqual(4, g.phiArgsOf(last.inst_start + 1).len);
+        try testing.expectEqual(.trap, g.insts.items(.op)[last.inst_end - 1]);
     }
 }
 
 test "a call with a pad takes in a body from which no panic comes, or one, and the pad stays only for that one" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]bool{ false, true }) |out| {
         errdefer std.debug.print("a panic comes out: {}\n", .{out});
         var m: ssa.Module = .{};
@@ -175,7 +179,7 @@ test "a call with a pad takes in a body from which no panic comes, or one, and t
             try other.ret(try other.call(@intCast(m.functions.items.len), .u64, &.{v}));
             _ = try m.addFunction(a, try other.finish());
         }
-        try std.testing.expect(try inliner.inlineSmallFunctions(a, &m, 64) != 0);
+        try testing.expect(try inliner.inlineSmallFunctions(a, &m, 64) != 0);
         try ssa.validateModule(a, &m);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -184,7 +188,7 @@ test "a call with a pad takes in a body from which no panic comes, or one, and t
         try ssa.validateModule(a, &m);
         var onward: usize = 0;
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| onward += @intFromBool(op == .call and aux == 3);
-        try std.testing.expectEqual(@intFromBool(out), onward);
-        try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .caught));
+        try testing.expectEqual(@intFromBool(out), onward);
+        try testing.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .caught));
     }
 }

@@ -3,6 +3,8 @@ const std = @import("std");
 const program = @import("program.zig");
 const Converter = @import("convert.zig");
 const names = @import("names.zig");
+const Io = std.Io;
+const mem = std.mem;
 
 const usage =
     \\to_blaze count PATH [--top=N]              constructs used, most used first
@@ -18,7 +20,7 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     var buffer: [8192]u8 = undefined;
-    var file = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    var file = Io.File.stdout().writerStreaming(init.io, &buffer);
     const out = &file.interface;
     var top: usize = 40;
     var lib: []const u8 = "";
@@ -29,19 +31,19 @@ pub fn main(init: std.process.Init) !u8 {
     var places = false;
     var words: std.ArrayList([]const u8) = .empty;
     for (args[1..]) |arg| {
-        if (std.mem.startsWith(u8, arg, "--top=")) {
+        if (mem.startsWith(u8, arg, "--top=")) {
             top = try std.fmt.parseInt(usize, arg[6..], 10);
-        } else if (std.mem.startsWith(u8, arg, "--lib=")) {
+        } else if (mem.startsWith(u8, arg, "--lib=")) {
             lib = arg[6..];
-        } else if (std.mem.startsWith(u8, arg, "--zig=")) {
+        } else if (mem.startsWith(u8, arg, "--zig=")) {
             zig = arg[6..];
-        } else if (std.mem.startsWith(u8, arg, "--blaze=")) {
+        } else if (mem.startsWith(u8, arg, "--blaze=")) {
             blaze = arg[8..];
-        } else if (std.mem.startsWith(u8, arg, "--out=")) {
+        } else if (mem.startsWith(u8, arg, "--out=")) {
             dir = arg[6..];
-        } else if (std.mem.eql(u8, arg, "--released")) {
+        } else if (mem.eql(u8, arg, "--released")) {
             released = true;
-        } else if (std.mem.eql(u8, arg, "--places")) {
+        } else if (mem.eql(u8, arg, "--places")) {
             places = true;
         } else try words.append(a, arg);
     }
@@ -52,11 +54,11 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (lib.len == 0) lib = try libraryOf(a, init.io, zig);
     var p = try program.Program.open(a, init.io, words.items[1], lib);
-    if (std.mem.eql(u8, words.items[0], "count")) {
+    if (mem.eql(u8, words.items[0], "count")) {
         try @import("census.zig").run(a, &p, out, top);
-    } else if (std.mem.eql(u8, words.items[0], "convert")) {
+    } else if (mem.eql(u8, words.items[0], "convert")) {
         _ = try convert(a, &p, out, .{ .dir = dir, .released = released, .top = top, .places = places });
-    } else if (std.mem.eql(u8, words.items[0], "compare") and dir.len != 0) {
+    } else if (mem.eql(u8, words.items[0], "compare") and dir.len != 0) {
         const code = try @import("compare.zig").run(a, &p, out, dir, zig, blaze);
         try out.flush();
         return code;
@@ -79,7 +81,7 @@ pub const Convert = struct {
 };
 
 /// Returns the number of gaps.
-pub fn convert(a: std.mem.Allocator, p: *program.Program, out: *std.Io.Writer, options: Convert) !usize {
+pub fn convert(a: mem.Allocator, p: *program.Program, out: *Io.Writer, options: Convert) !usize {
     var types: @import("types.zig").Types = .{ .a = a, .program = p };
     var c: Converter.Converter = .{ .a = a, .types = &types, .options = .{ .released = options.released } };
     for (p.files.items) |file| try c.nameFile(try types.root(file));
@@ -118,7 +120,7 @@ pub fn convert(a: std.mem.Allocator, p: *program.Program, out: *std.Io.Writer, o
             if (children.get(path)) |list| for (list.keys()) |name| try whole.print(a, "pub mod {s};\n", .{name});
             if (options.hash) |h| h.update(whole.items);
             // `r#type` is the module, `type.rs` its file.
-            const file = try std.mem.replaceOwned(u8, a, if (path.len == 0) "lib" else path, "r#", "");
+            const file = try mem.replaceOwned(u8, a, if (path.len == 0) "lib" else path, "r#", "");
             try write(p.io, try std.fmt.allocPrint(a, "{s}/src/{s}.rs", .{ options.dir, file }), whole.items);
         }
     }
@@ -127,19 +129,19 @@ pub fn convert(a: std.mem.Allocator, p: *program.Program, out: *std.Io.Writer, o
     return gaps;
 }
 
-pub fn write(io: std.Io, path: []const u8, text: []const u8) !void {
-    const cwd = std.Io.Dir.cwd();
+pub fn write(io: Io, path: []const u8, text: []const u8) !void {
+    const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, std.fs.path.dirname(path).?);
     try cwd.writeFile(io, .{ .sub_path = path, .data = text });
 }
 
 /// The library directory of a Zig, as it says itself.
-fn libraryOf(a: std.mem.Allocator, io: std.Io, zig: []const u8) ![]const u8 {
+fn libraryOf(a: mem.Allocator, io: Io, zig: []const u8) ![]const u8 {
     const env = try std.process.run(a, io, .{ .argv = &.{ zig, "env" } });
     const key = ".lib_dir = \"";
-    const at = std.mem.find(u8, env.stdout, key) orelse return error.NoLibraryDirectory;
+    const at = mem.find(u8, env.stdout, key) orelse return error.NoLibraryDirectory;
     const rest = env.stdout[at + key.len ..];
-    return rest[0 .. std.mem.findScalar(u8, rest, '"') orelse return error.NoLibraryDirectory];
+    return rest[0 .. mem.findScalar(u8, rest, '"') orelse return error.NoLibraryDirectory];
 }
 
 test {

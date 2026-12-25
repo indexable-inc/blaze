@@ -7,6 +7,8 @@ const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
+const assert = std.debug.assert;
+const mem = std.mem;
 
 /// More bytes than this are the library's: its call costs less than the code.
 const most = 64;
@@ -43,7 +45,10 @@ fn onlyZero(f: *const ssa.Function, id: Id, depth: u32) bool {
         } else false;
         if (!reads) continue;
         const x = f.insts.get(user);
-        const c: ?u64 = if (x.op.operands() == .pair and f.insts.items(.op)[x.rhs] == .const_u64) f.constValueAt(x.rhs) else null;
+        const c: ?u64 = if (x.op.operands() == .pair and f.insts.items(.op)[x.rhs] == .const_u64)
+            f.constValueAt(x.rhs)
+        else
+            null;
         const fine = switch (x.op) {
             .cmp_eq, .cmp_ne => c == 0,
             .bit_and => c == 0xffff_ffff,
@@ -57,7 +62,9 @@ fn onlyZero(f: *const ssa.Function, id: Id, depth: u32) bool {
         if (!x.op.isCompare() and (depth == 0 or !onlyZero(f, @intCast(user), depth - 1))) return false;
     }
     // A phi before it reads what the turn before left.
-    for (0..id) |user| if (f.insts.items(.op)[user] == .phi) for (f.phiArgsOf(user)) |arg| if (arg.value == id) return false;
+    for (0..id) |user| {
+        if (f.insts.items(.op)[user] == .phi) for (f.phiArgsOf(user)) |arg| if (arg.value == id) return false;
+    }
     return true;
 }
 
@@ -84,7 +91,7 @@ pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
             const types = f.insts.items(.ty);
             const actual = [3]ssa.IrType{ types[args[0]], types[args[1]], types[size] };
             const rank = for (signatures, 0..) |sig, rank| {
-                if (std.mem.eql(ssa.IrType, &actual, &sig)) break rank;
+                if (mem.eql(ssa.IrType, &actual, &sig)) break rank;
             } else continue;
             if (rank > chosen or types[i] != .u64 or !onlyZero(f, @intCast(i), 3)) continue;
             if (rank < chosen) sites.clearRetainingCapacity();
@@ -95,7 +102,7 @@ pub fn comparisons(a: Allocator, m: *ssa.Module, changes: []bool) !void {
     if (sites.items.len == 0) return;
     try m.functions.ensureUnusedCapacity(a, 1);
     const helper = try m.addFunction(a, try compare(a, &signatures[chosen]));
-    std.debug.assert(helper < changes.len);
+    assert(helper < changes.len);
     changes[helper] = true;
     var cursor: usize = 0;
     while (cursor < sites.items.len) {
@@ -199,7 +206,7 @@ fn short(b: *ssa.SsaBuilder, x: Id, y: Id, n: Id, zero: Id, different: ssa.Block
 
 fn differences(b: *ssa.SsaBuilder, x: Id, y: Id, width: u64) !Id {
     if (width == 16) return b.v128(.vxor128, try b.load128(.u8x16, x, 0), try b.load128(.u8x16, y, 0));
-    std.debug.assert(width == group);
+    assert(width == group);
     var bits: Id = ssa.NONE;
     for (0..group / 32) |j| {
         const at: u32 = @intCast(32 * j);
@@ -217,6 +224,7 @@ fn differences(b: *ssa.SsaBuilder, x: Id, y: Id, width: u64) !Id {
 }
 
 const Part = struct { at: u32, load: ssa.Op, store: ssa.Op };
+
 /// The words of the range from the front, and then the smaller ones.
 fn parts(size: u32, buf: *[most / 8 + 3]Part) []const Part {
     var n: usize = 0;
@@ -244,7 +252,7 @@ fn parts(size: u32, buf: *[most / 8 + 3]Part) []const Part {
 /// How many calls of function `id` became loads and stores.
 pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
     const f = &m.functions.items[id];
-    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) == null) return 0;
+    if (mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) == null) return 0;
     var buf: [most / 8 + 3]Part = undefined;
     var count: u32 = 0;
     const map = try a.alloc(Id, f.insts.len);
@@ -288,14 +296,16 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
                     var all = first;
                     for (list) |p| {
                         const at: u32 = @intCast(out.insts.len);
-                        for ([_]Id{ dest, second }) |side| out.insts.appendAssumeCapacity(.{ .op = p.load, .ty = .u64, .lhs = side, .rhs = p.at });
+                        for ([_]Id{ dest, second }) |side| {
+                            out.insts.appendAssumeCapacity(.{ .op = p.load, .ty = .u64, .lhs = side, .rhs = p.at });
+                        }
                         out.insts.appendAssumeCapacity(.{ .op = .bit_xor, .ty = .u64, .lhs = at, .rhs = at + 1 });
                         out.insts.appendAssumeCapacity(.{ .op = .bit_or, .ty = .u64, .lhs = all, .rhs = at + 2 });
                         all = at + 3;
                     }
                     // The program may look at the low half alone, so this is 0 or 1 and not the bits that differ.
                     out.insts.appendAssumeCapacity(.{ .op = .cmp_ne, .ty = .i1, .lhs = all, .rhs = first });
-                    std.debug.assert(out.insts.len == map[i]);
+                    assert(out.insts.len == map[i]);
                     out.insts.appendAssumeCapacity(.{ .op = .copy, .ty = .u64, .lhs = map[i] - 1 });
                     continue;
                 }
@@ -311,15 +321,21 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
                 }
                 for (list, 0..) |p, k| {
                     const value = first + if (t.kind == .memset) 3 else @as(u32, @intCast(k));
-                    out.insts.appendAssumeCapacity(.{ .op = p.store, .ty = .void, .lhs = dest, .rhs = value, .aux = p.at });
+                    out.insts.appendAssumeCapacity(.{
+                        .op = p.store,
+                        .ty = .void,
+                        .lhs = dest,
+                        .rhs = value,
+                        .aux = p.at,
+                    });
                 }
-                std.debug.assert(out.insts.len == map[i]);
+                assert(out.insts.len == map[i]);
                 out.insts.appendAssumeCapacity(.{ .op = .copy, .ty = f.insts.items(.ty)[t.dest], .lhs = dest });
                 continue;
             }
             var inst = f.insts.get(i);
             try inliner.relocate(a, &out, f, i, &inst, map, .{});
-            std.debug.assert(out.insts.len == map[i]);
+            assert(out.insts.len == map[i]);
             out.insts.appendAssumeCapacity(inst);
         }
         try out.blocks.append(a, .{ .inst_start = start, .inst_end = @intCast(out.insts.len) });
@@ -333,75 +349,87 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
 test "transfers of a constant length are loads before stores, and others stay calls" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_][]const u8{ "memcpy", "memmove", "memset", "memchr" }) |name| for ([_]u64{ 0, 1, 7, 8, 15, 64, 65, 1 << 32 }) |size| {
-        var m: ssa.Module = .{};
-        defer m.deinit(a);
-        const sym = try m.internExternSym(a, name);
-        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const dest = try b.param(0);
-        const second = try b.param(1);
-        const given = try b.callIndirect(try b.externAddr(sym), .u64, &.{ dest, second, try b.constU64(size) });
-        try b.ret(try b.add(given, second));
-        const id = try m.addFunction(a, try b.finish());
-        const known = size <= most and !std.mem.eql(u8, name, "memchr");
-        try t.expectEqual(@intFromBool(known), try run(a, &m, id));
-        try ssa.validateModule(a, &m);
-        const f = &m.functions.items[id];
-        try t.expectEqual(!known, std.mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) != null);
-        if (!known) continue;
-        var stored: u64 = 0;
-        var loaded: u64 = 0;
-        for (f.insts.items(.op)) |op| switch (op) {
-            .load8, .load16, .load32, .load64 => {
-                try t.expectEqual(0, stored);
-                loaded += switch (op) {
-                    .load8 => 1,
-                    .load16 => 2,
-                    .load32 => 4,
-                    else => 8,
-                };
-            },
-            .store8 => stored += 1,
-            .store16 => stored += 2,
-            .store32 => stored += 4,
-            .store64 => stored += 8,
-            else => {},
-        };
-        try t.expectEqual(size, stored);
-        if (!std.mem.eql(u8, name, "memset")) try t.expectEqual(size, loaded);
-    };
+    for ([_][]const u8{ "memcpy", "memmove", "memset", "memchr" }) |name| {
+        for ([_]u64{ 0, 1, 7, 8, 15, 64, 65, 1 << 32 }) |size| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            const sym = try m.internExternSym(a, name);
+            var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const dest = try b.param(0);
+            const second = try b.param(1);
+            const given = try b.callIndirect(try b.externAddr(sym), .u64, &.{ dest, second, try b.constU64(size) });
+            try b.ret(try b.add(given, second));
+            const id = try m.addFunction(a, try b.finish());
+            const known = size <= most and !mem.eql(u8, name, "memchr");
+            try t.expectEqual(@intFromBool(known), try run(a, &m, id));
+            try ssa.validateModule(a, &m);
+            const f = &m.functions.items[id];
+            try t.expectEqual(!known, mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) != null);
+            if (!known) continue;
+            var stored: u64 = 0;
+            var loaded: u64 = 0;
+            for (f.insts.items(.op)) |op| switch (op) {
+                .load8, .load16, .load32, .load64 => {
+                    try t.expectEqual(0, stored);
+                    loaded += switch (op) {
+                        .load8 => 1,
+                        .load16 => 2,
+                        .load32 => 4,
+                        else => 8,
+                    };
+                },
+                .store8 => stored += 1,
+                .store16 => stored += 2,
+                .store32 => stored += 4,
+                .store64 => stored += 8,
+                else => {},
+            };
+            try t.expectEqual(size, stored);
+            if (!mem.eql(u8, name, "memset")) try t.expectEqual(size, loaded);
+        }
+    }
 }
 
 test "a short comparison that is only asked for a difference is loads" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ true, false }) |zero| for ([_]u64{ 0, 1, 3, 8, 15, 32, 33 }) |size| {
-        var m: ssa.Module = .{};
-        defer m.deinit(a);
-        const sym = try m.internExternSym(a, "memcmp");
-        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .ptr }, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const given = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.param(0), try b.param(1), try b.constU64(size) });
-        const low = try b.bitAnd(given, try b.constU64(0xffff_ffff));
-        try b.ret(if (zero) try b.cmp(.cmp_eq, low, try b.constU64(0)) else low);
-        const id = try m.addFunction(a, try b.finish());
-        const known = zero and size <= most_compared;
-        try t.expectEqual(@intFromBool(known), try run(a, &m, id));
-        try ssa.validateModule(a, &m);
-        if (!known) continue;
-        for (0..size + 1) |differ| {
-            var i = ssa.Interp.init(a, &m, .{});
-            const sides = [2]ssa.Interp.Value.Slot{ try i.allocate(40, 8), try i.allocate(40, 8) };
-            for (sides) |side| for (0..5) |w| try i.store(.{ .slot = side }, @intCast(w * 8), 8, .{ .word = 0x8081_8283_8485_8687 +% w });
-            // The last one is behind what is compared.
-            try i.store(.{ .slot = sides[1] }, @intCast(differ), 1, .{ .word = 0x11 });
-            const same = try i.call(id, &.{ .{ .slot = sides[0] }, .{ .slot = sides[1] } });
-            try t.expectEqual(@intFromBool(differ == size), try same.bits());
+    for ([_]bool{ true, false }) |zero| {
+        for ([_]u64{ 0, 1, 3, 8, 15, 32, 33 }) |size| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            const sym = try m.internExternSym(a, "memcmp");
+            var b = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .ptr }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const given = try b.callIndirect(
+                try b.externAddr(sym),
+                .u64,
+                &.{ try b.param(0), try b.param(1), try b.constU64(size) },
+            );
+            const low = try b.bitAnd(given, try b.constU64(0xffff_ffff));
+            try b.ret(if (zero) try b.cmp(.cmp_eq, low, try b.constU64(0)) else low);
+            const id = try m.addFunction(a, try b.finish());
+            const known = zero and size <= most_compared;
+            try t.expectEqual(@intFromBool(known), try run(a, &m, id));
+            try ssa.validateModule(a, &m);
+            if (!known) continue;
+            for (0..size + 1) |differ| {
+                var i = ssa.Interp.init(a, &m, .{});
+                const sides = [2]ssa.Interp.Value.Slot{ try i.allocate(40, 8), try i.allocate(40, 8) };
+                for (sides) |side| {
+                    for (0..5) |w| {
+                        try i.store(.{ .slot = side }, @intCast(w * 8), 8, .{ .word = 0x8081_8283_8485_8687 +% w });
+                    }
+                }
+                // The last one is behind what is compared.
+                try i.store(.{ .slot = sides[1] }, @intCast(differ), 1, .{ .word = 0x11 });
+                const same = try i.call(id, &.{ .{ .slot = sides[0] }, .{ .slot = sides[1] } });
+                try t.expectEqual(@intFromBool(differ == size), try same.bits());
+            }
         }
-    };
+    }
 }
 
 test "dynamic byte equality shares one vector loop without losing ordering" {
@@ -414,7 +442,11 @@ test "dynamic byte equality shares one vector loop without losing ordering" {
         var b = try ssa.SsaBuilder.init(a, @tagName(op), &.{ .ptr, .ptr, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        const result = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.param(0), try b.param(1), try b.param(2) });
+        const result = try b.callIndirect(
+            try b.externAddr(sym),
+            .u64,
+            &.{ try b.param(0), try b.param(1), try b.param(2) },
+        );
         try b.ret(try b.cmp(op, result, try b.constU64(0)));
         _ = try m.addFunction(a, try b.finish());
     }
@@ -426,14 +458,14 @@ test "dynamic byte equality shares one vector loop without losing ordering" {
     try ssa.validateModule(a, &m);
     try t.expectEqual(4, m.functions.items.len);
     for (traces[0].states.items) |state| {
-        if (std.mem.eql(u8, state.pass, "comparisons")) break;
+        if (mem.eql(u8, state.pass, "comparisons")) break;
     } else return error.MissingComparisonTrace;
     for (m.functions.items[0..3], 0..) |f, id| {
         const op: ssa.Op = if (id < 2) .call else .call_indirect;
-        try t.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), op) != null);
+        try t.expect(mem.findScalar(ssa.Op, f.insts.items(.op), op) != null);
     }
-    try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[3].insts.items(.op), .load128) != null);
-    try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[3].insts.items(.op), .call_indirect) == null);
+    try t.expect(mem.findScalar(ssa.Op, m.functions.items[3].insts.items(.op), .load128) != null);
+    try t.expect(mem.findScalar(ssa.Op, m.functions.items[3].insts.items(.op), .call_indirect) == null);
     // Both objects end at n, at different alignments. An extra load would trap.
     for (0..2 * group + 1) |len| {
         const n: u32 = @intCast(len);
@@ -485,7 +517,11 @@ test "byte equality keeps one exact signature and preserves shifted ordering" {
             var b = try ssa.SsaBuilder.init(a, "caller", &case.args, .u64);
             defer b.deinit();
             b.switchToBlock(try b.createBlock());
-            const result = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.param(0), try b.param(1), try b.param(2) });
+            const result = try b.callIndirect(
+                try b.externAddr(sym),
+                .u64,
+                &.{ try b.param(0), try b.param(1), try b.param(2) },
+            );
             const bits = if (case.shift) |by| try b.lsr(result, try b.constU64(by)) else result;
             try b.ret(try b.cmp(.cmp_ne, bits, try b.constU64(0)));
             _ = try m.addFunction(a, try b.finish());

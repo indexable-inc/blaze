@@ -9,6 +9,9 @@ const S = []const u8;
 const Value = std.json.Value;
 const Did = @import("behavior.zig").Did;
 const Sample = @import("../project/events.zig").Sample;
+const fmt = std.fmt;
+const json = std.json;
+const mem = std.mem;
 
 /// Newest first. 2025-03-26 is left out: it demands batches, which the next one removed.
 pub const revisions = [_]S{ "2025-11-25", "2025-06-18", "2024-11-05" };
@@ -65,7 +68,7 @@ pub const Machine = struct {
     pub fn feed(m: *Machine, bytes: S) !void {
         var rest = bytes;
         while (rest.len != 0) {
-            const end = std.mem.indexOfScalar(u8, rest, '\n');
+            const end = mem.indexOfScalar(u8, rest, '\n');
             const part = rest[0 .. end orelse rest.len];
             if (m.over) |*s| {
                 s.take(part);
@@ -77,7 +80,11 @@ pub const Machine = struct {
             } else try m.line.appendSlice(m.a, part);
             rest = rest[(end orelse break) + 1 ..];
             if (m.over) |*s| {
-                try m.fail(s.id(), .request, std.fmt.comptimePrint("the message is longer than {d} bytes and was not read", .{limit}));
+                try m.fail(
+                    s.id(),
+                    .request,
+                    fmt.comptimePrint("the message is longer than {d} bytes and was not read", .{limit}),
+                );
                 s.scanner.deinit();
                 m.over = null;
             } else {
@@ -104,34 +111,57 @@ pub const Machine = struct {
     }
 
     fn message(m: *Machine, line: S) !void {
-        const text = std.mem.trim(u8, line, " \t\r");
+        const text = mem.trim(u8, line, " \t\r");
         if (text.len == 0) return;
         var arena: std.heap.ArenaAllocator = .init(m.a);
         defer arena.deinit();
         const a = arena.allocator();
-        const value = std.json.parseFromSliceLeaky(Value, a, text, .{}) catch |err| return if (err == error.OutOfMemory) err else m.fail(null, .parse, "the line is not one JSON value");
-        if (value != .object) return m.fail(null, .request, if (value == .array) "batches are not part of this protocol revision: send one message a line" else "a message is a JSON object");
+        const value = json.parseFromSliceLeaky(Value, a, text, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else m.fail(null, .parse, "the line is not one JSON value");
+        if (value != .object) {
+            return m.fail(
+                null,
+                .request,
+                if (value == .array)
+                    "batches are not part of this protocol revision: send one message a line"
+                else
+                    "a message is a JSON object",
+            );
+        }
         const o = value.object;
-        const id: ?S = if (o.get("id")) |v| try encoded(a, v) orelse return m.fail(null, .request, "an id is a string or an integer") else null;
+        const id: ?S = if (o.get("id")) |v|
+            try encoded(a, v) orelse return m.fail(null, .request, "an id is a string or an integer")
+        else
+            null;
         const method = if (o.get("method")) |v| string(v) else null;
         const version = if (o.get("jsonrpc")) |v| string(v) else null;
         // This server asks nothing, so an answer is to nobody.
         if (method == null and (o.contains("result") or o.contains("error"))) return;
-        if (method == null or version == null or !std.mem.eql(u8, version.?, "2.0")) return m.fail(id, .request, "a message has \"jsonrpc\": \"2.0\" and a \"method\"");
-        const params: std.json.ObjectMap = if (o.get("params")) |v| (if (v == .object) v.object else return if (id) |i| m.fail(i, .params, "\"params\" is an object")) else .empty;
+        if (method == null or version == null or !mem.eql(u8, version.?, "2.0")) {
+            return m.fail(id, .request, "a message has \"jsonrpc\": \"2.0\" and a \"method\"");
+        }
+        const params: json.ObjectMap = if (o.get("params")) |v|
+            (if (v == .object) v.object else return if (id) |i| m.fail(i, .params, "\"params\" is an object"))
+        else
+            .empty;
         // A notification has no answer, also when nobody knows it.
-        return if (id) |i| m.request(a, i, method.?, params) else if (std.mem.eql(u8, method.?, "notifications/cancelled")) m.cancel(a, params);
+        return if (id) |i|
+            m.request(a, i, method.?, params)
+        else if (mem.eql(u8, method.?, "notifications/cancelled"))
+            m.cancel(a, params);
     }
 
-    fn request(m: *Machine, a: A, id: S, name: S, params: std.json.ObjectMap) !void {
-        const method = std.meta.stringToEnum(Method, name) orelse return m.fail(id, .method, try std.fmt.allocPrint(a, "there is no method {s}", .{name}));
+    fn request(m: *Machine, a: A, id: S, name: S, params: json.ObjectMap) !void {
+        const method = std.meta.stringToEnum(Method, name) orelse
+            return m.fail(id, .method, try fmt.allocPrint(a, "there is no method {s}", .{name}));
         switch (method) {
             .initialize => {
-                const asked = string(params.get("protocolVersion") orelse .null) orelse return m.fail(id, .params, "\"protocolVersion\" is a string");
+                const asked = string(params.get("protocolVersion") orelse .null) orelse
+                    return m.fail(id, .params, "\"protocolVersion\" is a string");
                 m.ready = true;
                 try m.reply(id, .{
                     .protocolVersion = for (revisions) |r| {
-                        if (std.mem.eql(u8, r, asked)) break r;
+                        if (mem.eql(u8, r, asked)) break r;
                     } else revisions[0],
                     .capabilities = .{ .tools = struct {}{} },
                     .serverInfo = .{ .name = "blaze", .version = m.about.version },
@@ -139,7 +169,15 @@ pub const Machine = struct {
             },
             .ping => try m.reply(id, struct {}{}),
             .@"tools/list", .@"tools/call" => {
-                if (!m.ready) return m.fail(id, .request, "send initialize first: this server speaks MCP " ++ revisions[0] ++ " and keeps one session for each connection");
+                if (!m.ready) {
+                    return m.fail(
+                        id,
+                        .request,
+                        "send initialize first: this server speaks MCP " ++
+                            revisions[0] ++
+                            " and keeps one session for each connection",
+                    );
+                }
                 if (method == .@"tools/call") return m.call(a, id, params);
                 try m.reply(id, .{ .tools = .{.{
                     .name = "blaze",
@@ -150,25 +188,53 @@ pub const Machine = struct {
                         .required = .{"code"},
                         .additionalProperties = false,
                     },
-                    .annotations = .{ .readOnlyHint = false, .destructiveHint = m.about.writes, .openWorldHint = m.about.net },
+                    .annotations = .{
+                        .readOnlyHint = false,
+                        .destructiveHint = m.about.writes,
+                        .openWorldHint = m.about.net,
+                    },
                 }} });
             },
         }
     }
 
-    fn call(m: *Machine, a: A, id: S, params: std.json.ObjectMap) !void {
-        const name = string(params.get("name") orelse .null) orelse return m.fail(id, .params, "\"name\" is the name of a tool");
-        if (!std.mem.eql(u8, name, "blaze")) return m.fail(id, .params, try std.fmt.allocPrint(a, "there is no tool {s}: the only one is blaze", .{name}));
-        const given: std.json.ObjectMap = switch (params.get("arguments") orelse .null) {
+    fn call(m: *Machine, a: A, id: S, params: json.ObjectMap) !void {
+        const name = string(params.get("name") orelse .null) orelse
+            return m.fail(id, .params, "\"name\" is the name of a tool");
+        if (!mem.eql(u8, name, "blaze")) {
+            return m.fail(id, .params, try fmt.allocPrint(a, "there is no tool {s}: the only one is blaze", .{name}));
+        }
+        const given: json.ObjectMap = switch (params.get("arguments") orelse .null) {
             .object => |o| o,
             .null, .bool, .integer, .float, .number_string, .string, .array => .empty,
         };
         // The model wrote these, so it is the one to be told.
-        const code = string(given.get("code") orelse .null) orelse return m.result(id, "the arguments are {\"code\": \"...\"}, where code is one cell", true, &.{}, null);
-        if (given.count() != 1) return m.result(id, "the only argument is code. Only the person who starts the server can give a cell more rights", true, &.{}, null);
-        if (m.running) |c| if (std.mem.eql(u8, c.id, id)) return m.fail(id, .request, "a call with this id is not answered yet");
-        for (m.waiting.items) |c| if (std.mem.eql(u8, c.id, id)) return m.fail(id, .request, "a call with this id is not answered yet");
-        if (m.waiting.items.len == queue) return m.result(id, std.fmt.comptimePrint("{d} cells wait already. Cells of one session run one after the other", .{queue}), true, &.{}, null);
+        const code = string(given.get("code") orelse .null) orelse
+            return m.result(id, "the arguments are {\"code\": \"...\"}, where code is one cell", true, &.{}, null);
+        if (given.count() != 1) {
+            return m.result(
+                id,
+                "the only argument is code. Only the person who starts the server can give a cell more rights",
+                true,
+                &.{},
+                null,
+            );
+        }
+        if (m.running) |c| {
+            if (mem.eql(u8, c.id, id)) return m.fail(id, .request, "a call with this id is not answered yet");
+        }
+        for (m.waiting.items) |c| {
+            if (mem.eql(u8, c.id, id)) return m.fail(id, .request, "a call with this id is not answered yet");
+        }
+        if (m.waiting.items.len == queue) {
+            return m.result(
+                id,
+                fmt.comptimePrint("{d} cells wait already. Cells of one session run one after the other", .{queue}),
+                true,
+                &.{},
+                null,
+            );
+        }
         const own = try m.a.dupe(u8, id);
         errdefer m.a.free(own);
         const cell = try m.a.dupe(u8, code);
@@ -177,26 +243,32 @@ pub const Machine = struct {
     }
 
     /// One that names nothing that runs or waits came too late.
-    fn cancel(m: *Machine, a: A, params: std.json.ObjectMap) !void {
+    fn cancel(m: *Machine, a: A, params: json.ObjectMap) !void {
         const id = try encoded(a, params.get("requestId") orelse return) orelse return;
-        if (m.running) |c| if (std.mem.eql(u8, c.id, id)) {
-            m.stopping = true;
-        };
-        for (m.waiting.items, 0..) |c, i| if (std.mem.eql(u8, c.id, id)) return m.drop(m.waiting.orderedRemove(i));
+        if (m.running) |c| {
+            if (mem.eql(u8, c.id, id)) {
+                m.stopping = true;
+            }
+        }
+        for (m.waiting.items, 0..) |c, i| if (mem.eql(u8, c.id, id)) return m.drop(m.waiting.orderedRemove(i));
     }
 
     fn result(m: *Machine, id: S, text: S, failed: bool, did: []const Did, sample: ?Sample) !void {
         const content = .{.{ .type = "text", .text = text }};
         const edits = @import("render.zig").Edits{ .items = did };
         if (sample) |value| {
-            try m.reply(id, .{ .content = content, .isError = failed, .structuredContent = .{ .did = edits, .sample = @import("render.zig").JsonSample{ .data = value } } });
+            try m.reply(id, .{
+                .content = content,
+                .isError = failed,
+                .structuredContent = .{ .did = edits, .sample = @import("render.zig").JsonSample{ .data = value } },
+            });
         } else {
             try m.reply(id, .{ .content = content, .isError = failed, .structuredContent = .{ .did = edits } });
         }
     }
 
     fn reply(m: *Machine, id: S, value: anytype) !void {
-        try m.out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{f}}}\n", .{ id, std.json.fmt(value, .{}) });
+        try m.out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{f}}}\n", .{ id, json.fmt(value, .{}) });
     }
 
     /// Without an id that could be read the answer has none: the schema knows no null.
@@ -204,7 +276,7 @@ pub const Machine = struct {
         const w = &m.out.writer;
         try w.writeAll("{\"jsonrpc\":\"2.0\",");
         if (id) |i| try w.print("\"id\":{s},", .{i});
-        try w.print("\"error\":{f}}}\n", .{std.json.fmt(.{ .code = @backingInt(code), .message = text }, .{})});
+        try w.print("\"error\":{f}}}\n", .{json.fmt(.{ .code = @backingInt(code), .message = text }, .{})});
     }
 };
 
@@ -218,15 +290,16 @@ fn string(v: Value) ?S {
 /// An id as JSON, which is how it is kept, compared and sent back. Null when it is none.
 fn encoded(a: A, v: Value) A.Error!?S {
     return switch (v) {
-        .integer => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-        .string => |s| try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(s, .{})}),
+        .integer => |n| try fmt.allocPrint(a, "{d}", .{n}),
+        .string => |s| try fmt.allocPrint(a, "{f}", .{json.fmt(s, .{})}),
         .null, .bool, .float, .number_string, .array, .object => null,
     };
 }
 
-/// Finds the id of a message that is too long to keep, so that the client learns which request failed. Many send it last.
+/// Finds the id of a message that is too long to keep, so that the client learns which request failed. Many send it
+/// last.
 const Seek = struct {
-    scanner: std.json.Scanner,
+    scanner: json.Scanner,
     over: bool = false,
     /// The next token of the outermost object is a key.
     key: bool = false,
@@ -248,12 +321,16 @@ const Seek = struct {
             if (s.scanner.stackHeight() != 1) continue;
             switch (token) {
                 .partial_string, .partial_number => |part| s.keep(part),
-                .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => s.long = true,
+                .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => s.long = true,
                 .object_begin => s.key = true,
                 .string, .number => |part| {
                     s.keep(part);
                     if (s.key) {
-                        s.named = !s.long and std.mem.eql(u8, s.text[0..s.len], "id");
+                        s.named = !s.long and mem.eql(u8, s.text[0..s.len], "id");
                     } else if (s.named) {
                         if (!s.long) s.found = if (token == .number) .number else .string;
                         s.over = true;
@@ -289,12 +366,12 @@ const Seek = struct {
     fn id(s: *Seek) ?S {
         switch (s.found orelse return null) {
             .number => {
-                _ = std.fmt.parseInt(i64, s.text[0..s.len], 10) catch return null;
+                _ = fmt.parseInt(i64, s.text[0..s.len], 10) catch return null;
                 return s.text[0..s.len];
             },
             .string => {
                 if (s.len + 2 > s.text.len) return null;
-                std.mem.copyBackwards(u8, s.text[1..][0..s.len], s.text[0..s.len]);
+                mem.copyBackwards(u8, s.text[1..][0..s.len], s.text[0..s.len]);
                 s.text[0] = '"';
                 s.text[s.len + 1] = '"';
                 return s.text[0 .. s.len + 2];
@@ -312,7 +389,9 @@ const Talk = struct {
         var talk: Talk = .{ .m = .init(t.allocator, .{ .version = "1", .description = "d" }) };
         if (ready) {
             errdefer talk.m.deinit();
-            try talk.m.feed("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+            try talk.m.feed(
+                "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            );
             talk.m.out.clearRetainingCapacity();
         }
         return talk;
@@ -331,14 +410,25 @@ const Talk = struct {
 };
 
 test "mcp agrees on a revision: the client's when it is known, else the newest" {
-    for ([_][2]S{ .{ "2025-06-18", "2025-06-18" }, .{ "2024-11-05", "2024-11-05" }, .{ "2026-07-28", "2025-11-25" }, .{ "2025-03-26", "2025-11-25" }, .{ "x", "2025-11-25" } }) |pair| {
+    for ([_][2]S{
+        .{ "2025-06-18", "2025-06-18" }, .{ "2024-11-05", "2024-11-05" }, .{ "2026-07-28", "2025-11-25" },
+        .{ "2025-03-26", "2025-11-25" }, .{ "x", "2025-11-25" },
+    }) |pair| {
         var talk = try Talk.init(false);
         defer talk.m.deinit();
         var buf: [512]u8 = undefined;
         var buf2: [512]u8 = undefined;
         try talk.says(
-            try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"blaze\",\"version\":\"1\"}}}}}}\n", .{pair[1]}),
-            try std.fmt.bufPrint(&buf2, "{{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}}}}}}", .{pair[0]}),
+            try fmt.bufPrint(
+                &buf,
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"blaze\",\"version\":\"1\"}}}}}}\n",
+                .{pair[1]},
+            ),
+            try fmt.bufPrint(
+                &buf2,
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}}}}}}",
+                .{pair[0]},
+            ),
         );
     }
 }
@@ -346,9 +436,14 @@ test "mcp agrees on a revision: the client's when it is known, else the newest" 
 test "mcp sends a client of both kinds back to initialize" {
     var talk = try Talk.init(false);
     defer talk.m.deinit();
-    try talk.says("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"there is no method server/discover\"}}\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}");
-    try talk.m.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"blaze\",\"arguments\":{\"code\":\"1\"}}}\n");
-    try t.expect(std.mem.find(u8, talk.m.out.written(), "\"code\":-32600,\"message\":\"send initialize first") != null);
+    try talk.says(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"there is no method server/discover\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}",
+    );
+    try talk.m.feed(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"blaze\",\"arguments\":{\"code\":\"1\"}}}\n",
+    );
+    try t.expect(mem.find(u8, talk.m.out.written(), "\"code\":-32600,\"message\":\"send initialize first") != null);
     try t.expectEqual(null, talk.m.next());
 }
 
@@ -370,17 +465,20 @@ test "mcp answers what is wrong with a message by its code" {
     }) |case| {
         try talk.m.feed(case[0]);
         try talk.m.feed("\r\n");
-        const got = try std.json.parseFromSlice(Value, t.allocator, talk.m.out.written(), .{});
+        const got = try json.parseFromSlice(Value, t.allocator, talk.m.out.written(), .{});
         defer got.deinit();
         try t.expectEqual(case[2], got.value.object.get("error").?.object.get("code").?.integer);
         if (case[1]) |id| {
             var buf: [64]u8 = undefined;
-            try t.expect(std.mem.find(u8, talk.m.out.written(), try std.fmt.bufPrint(&buf, "\"id\":{s},", .{id})) != null);
+            try t.expect(mem.find(u8, talk.m.out.written(), try fmt.bufPrint(&buf, "\"id\":{s},", .{id})) != null);
         } else try t.expectEqual(null, got.value.object.get("id"));
         talk.m.out.clearRetainingCapacity();
     }
     // None of these has an answer.
-    try talk.says("", "\n  \n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/other\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}");
+    try talk.says(
+        "",
+        "\n  \n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/other\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}",
+    );
 }
 
 test "mcp runs calls in order and one at a time, wherever the bytes are cut" {
@@ -399,10 +497,14 @@ test "mcp runs calls in order and one at a time, wherever the bytes are cut" {
         try t.expectEqualStrings("let é = 1", talk.m.next().?.code);
         try t.expectEqual(null, talk.m.next());
         try talk.m.finish("a\n\"b\"", false, &.{.{ .name = "question", .edit = "add ?" }}, null);
-        try talk.said("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a\\n\\\"b\\\"\"}],\"isError\":false,\"structuredContent\":{\"did\":[{\"name\":\"question\",\"edit\":\"add ?\"}]}}}\n");
+        try talk.said(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a\\n\\\"b\\\"\"}],\"isError\":false,\"structuredContent\":{\"did\":[{\"name\":\"question\",\"edit\":\"add ?\"}]}}}\n",
+        );
         try t.expectEqualStrings("é", talk.m.next().?.code);
         try talk.m.finish("no", true, &.{}, null);
-        try talk.said("{\"jsonrpc\":\"2.0\",\"id\":\"three\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"no\"}],\"isError\":true,\"structuredContent\":{\"did\":[]}}}\n");
+        try talk.said(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"three\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"no\"}],\"isError\":true,\"structuredContent\":{\"did\":[]}}}\n",
+        );
     }
 }
 
@@ -411,19 +513,24 @@ test "mcp tells the model of wrong arguments and the client of a second use of a
     defer talk.m.deinit();
     for ([_]S{ "{}", "{\"code\":1}", "{\"code\":\"1\",\"grant\":\"net\"}", "[]" }) |args| {
         var buf: [256]u8 = undefined;
-        try talk.m.feed(try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"blaze\",\"arguments\":{s}}}}}\n", .{args}));
-        try t.expect(std.mem.find(u8, talk.m.out.written(), "\"isError\":true") != null);
+        try talk.m.feed(try fmt.bufPrint(
+            &buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"blaze\",\"arguments\":{s}}}}}\n",
+            .{args},
+        ));
+        try t.expect(mem.find(u8, talk.m.out.written(), "\"isError\":true") != null);
         talk.m.out.clearRetainingCapacity();
         try t.expectEqual(null, talk.m.next());
     }
-    const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"blaze\",\"arguments\":{\"code\":\"1\"}}}\n";
+    const call =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"blaze\",\"arguments\":{\"code\":\"1\"}}}\n";
     try talk.m.feed(call);
     try talk.m.feed(call);
-    try t.expect(std.mem.find(u8, talk.m.out.written(), "-32600") != null);
+    try t.expect(mem.find(u8, talk.m.out.written(), "-32600") != null);
     _ = talk.m.next();
     talk.m.out.clearRetainingCapacity();
     try talk.m.feed(call);
-    try t.expect(std.mem.find(u8, talk.m.out.written(), "-32600") != null);
+    try t.expect(mem.find(u8, talk.m.out.written(), "-32600") != null);
 }
 
 test "mcp a call that is taken back gets no answer, whether it runs or waits" {
@@ -431,12 +538,20 @@ test "mcp a call that is taken back gets no answer, whether it runs or waits" {
     defer talk.m.deinit();
     for ([_]S{ "1", "2", "3" }) |id| {
         var buf: [256]u8 = undefined;
-        try talk.m.feed(try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"tools/call\",\"params\":{{\"name\":\"blaze\",\"arguments\":{{\"code\":\"{s}\"}}}}}}\n", .{ id, id }));
+        try talk.m.feed(try fmt.bufPrint(
+            &buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"tools/call\",\"params\":{{\"name\":\"blaze\",\"arguments\":{{\"code\":\"{s}\"}}}}}}\n",
+            .{ id, id },
+        ));
     }
     try t.expectEqualStrings("1", talk.m.next().?.code);
     for ([_]S{ "\"1\"", "9", "2" }) |id| {
         var buf: [256]u8 = undefined;
-        try talk.m.feed(try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{s}}}}}\n", .{id}));
+        try talk.m.feed(try fmt.bufPrint(
+            &buf,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{s}}}}}\n",
+            .{id},
+        ));
         try t.expect(!talk.m.stopping);
     }
     try talk.m.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
@@ -467,8 +582,18 @@ test "mcp a message over the limit is refused by its id and the next one is read
             for (case[1]) |byte| try talk.m.feed(&.{byte});
             try t.expect(talk.m.line.capacity == 0);
             var buf: [256]u8 = undefined;
-            try talk.says(try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",{s}\"error\":{{\"code\":-32600,\"message\":\"the message is longer than 4194304 bytes and was not read\"}}}}\n", .{case[2]}), "");
-            try talk.says("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+            try talk.says(
+                try fmt.bufPrint(
+                    &buf,
+                    "{{\"jsonrpc\":\"2.0\",{s}\"error\":{{\"code\":-32600,\"message\":\"the message is longer than 4194304 bytes and was not read\"}}}}\n",
+                    .{case[2]},
+                ),
+                "",
+            );
+            try talk.says(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+            );
         }
     }
 }

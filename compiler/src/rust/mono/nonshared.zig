@@ -1,7 +1,8 @@
 //! What C programs find in the part of GNU's C library that a linker copies into each of them, `libc_nonshared.a`, and
 //! not in the shared library: a program that imports one of these does not start. Each passes its arguments on to a
-//! function that the shared library has, with the module that asks as the last one. A program itself is the module zero,
-//! which GNU's own start files say too. Since 2.33 the shared library has `stat` and the others that were here before.
+//! function that the shared library has, with the module that asks as the last one. A program itself is the module
+//! zero, which GNU's own start files say too. Since 2.33 the shared library has `stat` and the others that were here
+//! before.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const ty = @import("../types/ty.zig");
@@ -42,7 +43,10 @@ pub fn define(queue: anytype) !void {
             const signature: ty.FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
             const key = try assembly.registerMade(queue, .{ .nonshared = entry }, signature, 1);
             const id = queue.ids.get(key).?.id;
-            try module.definitions.append(queue.a, .{ .sym = @intCast(sym), .at = .{ .code = .{ .function = id, .offset = 0 } } });
+            try module.definitions.append(queue.a, .{
+                .sym = @intCast(sym),
+                .at = .{ .code = .{ .function = id, .offset = 0 } },
+            });
             _ = try module.internExternSym(queue.a, entry.shared);
         }
     }

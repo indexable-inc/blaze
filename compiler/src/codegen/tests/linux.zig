@@ -12,6 +12,8 @@ const exits = @import("../../fast/exits.zig");
 const Probe = @import("thread_probe.zig");
 const Module = ssa.Module;
 const A = std.mem.Allocator;
+const enums = std.enums;
+const mem = std.mem;
 
 pub const here: ?elf64.Machine = if (builtin.os.tag != .linux) null else switch (builtin.cpu.arch) {
     .x86_64 => .x86_64,
@@ -34,13 +36,14 @@ pub const Reader = struct {
         var r = std.Io.Reader.fixed(bytes);
         return .{ .bytes = bytes, .header = try elf.Header.read(&r) };
     }
+
     fn section(r: Reader, wanted: []const u8) !?elf.Elf64.Shdr {
         var it = r.header.iterateSectionHeadersBuffer(r.bytes);
         it.index = r.header.shstrndx;
         const names = (try it.next()).?;
         it.index = 1;
         while (try it.next()) |s| {
-            if (std.mem.eql(u8, wanted, std.mem.sliceTo(r.bytes[names.sh_offset + s.sh_name ..], 0))) return .{
+            if (mem.eql(u8, wanted, mem.sliceTo(r.bytes[names.sh_offset + s.sh_name ..], 0))) return .{
                 .name = s.sh_name,
                 .type = @fromBackingInt(s.sh_type),
                 .flags = @bitCast(s.sh_flags),
@@ -55,15 +58,19 @@ pub const Reader = struct {
         }
         return null;
     }
+
     fn data(r: Reader, address: u64) ![]const u8 {
         var it = r.header.iterateProgramHeadersBuffer(r.bytes);
         while (try it.next()) |p| {
-            if (p.type == .LOAD and address >= p.vaddr and address < p.vaddr + p.filesz) return r.bytes[p.offset + (address - p.vaddr) .. p.offset + p.filesz];
+            if (p.type == .LOAD and address >= p.vaddr and address < p.vaddr + p.filesz) {
+                return r.bytes[p.offset + (address - p.vaddr) .. p.offset + p.filesz];
+            }
         }
         return error.NotInFile;
     }
+
     fn word(r: Reader, address: u64) !u64 {
-        return std.mem.readInt(u64, (try r.data(address))[0..8], .little);
+        return mem.readInt(u64, (try r.data(address))[0..8], .little);
     }
 
     /// What the kernel and the loader rely on, and tools that read sections.
@@ -82,7 +89,9 @@ pub const Reader = struct {
         var stack = false;
         var it = r.header.iterateProgramHeadersBuffer(r.bytes);
         while (try it.next()) |p| {
-            try testing.expect(p.memsz >= p.filesz and p.offset + p.filesz <= r.bytes.len and p.vaddr % p.@"align" == p.offset % p.@"align");
+            try testing.expect(p.memsz >= p.filesz and
+                p.offset + p.filesz <= r.bytes.len and
+                p.vaddr % p.@"align" == p.offset % p.@"align");
             try testing.expect(!(p.flags.W and p.flags.X));
             if (p.type == elf.PT.GNU_STACK) stack = !p.flags.X;
             if (p.type != .LOAD) continue;
@@ -104,7 +113,13 @@ pub const Reader = struct {
                 if (p.type != .LOAD or s.sh_addr < p.vaddr) continue;
                 const inside = s.sh_addr - p.vaddr;
                 const size = if (s.sh_type == elf.SHT_NOBITS) p.memsz else p.filesz;
-                if (inside + (if (s.sh_flags & elf.SHF_TLS != 0 and s.sh_type == elf.SHT_NOBITS) 0 else s.sh_size) > size) continue;
+                if (inside + (if (s.sh_flags & elf.SHF_TLS != 0 and s.sh_type == elf.SHT_NOBITS)
+                    0
+                else
+                    s.sh_size) > size)
+                {
+                    continue;
+                }
                 mapped = p.flags.W == (s.sh_flags & elf.SHF_WRITE != 0) and p.offset + inside == s.sh_offset;
             }
             try testing.expect(mapped);
@@ -117,16 +132,24 @@ pub const Exit = struct { code: u8, stdout: []const u8 = "", arguments: []const 
 /// Links a program for each processor, and runs it where this machine can.
 pub fn expectRun(a: A, m: *Module, main: ssa.FnId, exit: Exit) !void {
     try ssa.validateModule(testing.allocator, m);
-    for (std.enums.values(elf64.Machine)) |machine| {
+    for (enums.values(elf64.Machine)) |machine| {
         const bytes = try link(a, machine, m, main);
         try testing.expectEqualSlices(u8, bytes, try link(a, machine, m, main));
         try (try Reader.init(bytes)).check(machine);
         if (here != machine) continue;
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "program", .data = bytes, .flags = .{ .permissions = .executable_file } });
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "program",
+            .data = bytes,
+            .flags = .{ .permissions = .executable_file },
+        });
         const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", a), "program" });
-        const got = try std.process.run(a, testing.io, .{ .argv = try std.mem.concat(a, []const u8, &.{ &.{path}, exit.arguments }) });
+        const got = try std.process.run(a, testing.io, .{ .argv = try mem.concat(
+            a,
+            []const u8,
+            &.{ &.{path}, exit.arguments },
+        ) });
         try exits.expect(a, path, exit.arguments, got.term, exit.code);
         try testing.expectEqualStrings("", got.stderr);
         try testing.expectEqualStrings(exit.stdout, got.stdout);
@@ -141,9 +164,11 @@ const Program = struct {
         p.m.deinit(testing.allocator);
         p.arena.deinit();
     }
+
     fn import(p: *Program, b: *ssa.SsaBuilder, name: []const u8) !ssa.ValueId {
         return b.externAddr(try p.m.internExternSym(testing.allocator, name));
     }
+
     fn finish(p: *Program, b: *ssa.SsaBuilder, exit: Exit) !void {
         try expectRun(p.arena.allocator(), &p.m, try p.m.addFunction(testing.allocator, try b.finish()), exit);
     }
@@ -171,7 +196,11 @@ test "Linux images give main its arguments and end with its result" {
             _ = try b.callIndirect(try p.import(&b, "puts"), .u32, &.{text});
         }
         try b.ret(sum);
-        try p.finish(&b, .{ .code = if (libc) 38 else 33, .stdout = if (libc) "Linux\n" else "", .arguments = &.{ "x", "d" } });
+        try p.finish(&b, .{
+            .code = if (libc) 38 else 33,
+            .stdout = if (libc) "Linux\n" else "",
+            .arguments = &.{ "x", "d" },
+        });
     }
 }
 
@@ -206,7 +235,7 @@ test "Linux images hold addresses in data and leave zeros out of the file" {
     try b.ret(try b.sub(sum, try b.constU64(4088)));
     const main = try p.m.addFunction(a, try b.finish());
     try expectRun(p.arena.allocator(), &p.m, main, .{ .code = 20 + 4 + 24 + 3 });
-    for (std.enums.values(elf64.Machine)) |machine| {
+    for (enums.values(elf64.Machine)) |machine| {
         const bytes = try link(p.arena.allocator(), machine, &p.m, main);
         try testing.expect(bytes.len < 16 << 10);
         const r = try Reader.init(bytes);
@@ -227,7 +256,10 @@ test "Linux images hold addresses of imports in data, at a distance or missing" 
     const at = try p.m.addGlobal(a, &@as([32]u8, @splat(0)), 8);
     const distances = [_]i32{ 0, 0, 0, -300 };
     for ([_][]const u8{ "abs", "strlen?", "blaze_no_such_symbol?", "abs" }, distances, 0..) |name, distance, i| {
-        try p.m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = .{ .sym = try p.m.internExternSym(a, name), .distance = distance } } });
+        try p.m.addDataPointer(a, .{
+            .at = at + @as(u32, @intCast(i)) * 8,
+            .target = .{ .external = .{ .sym = try p.m.internExternSym(a, name), .distance = distance } },
+        });
     }
     const text = try p.m.addAlignedRodata(a, "four\x00", 1);
     var b = try fixture.builder("main", &.{});
@@ -239,7 +271,7 @@ test "Linux images hold addresses of imports in data, at a distance or missing" 
     try b.ret(try b.add(sum, try b.load64(slots, 16)));
     const main = try p.m.addFunction(a, try b.finish());
     try expectRun(p.arena.allocator(), &p.m, main, .{ .code = (37 + 300) % 256 });
-    for (std.enums.values(elf64.Machine)) |machine| {
+    for (enums.values(elf64.Machine)) |machine| {
         const r = try Reader.init(try link(p.arena.allocator(), machine, &p.m, main));
         const data = (try r.section(".data")).?.addr + at;
         const relocations = (try r.section(".rela.dyn")).?;
@@ -251,7 +283,10 @@ test "Linux images hold addresses of imports in data, at a distance or missing" 
             const info = try r.word(row + 8);
             try testing.expectEqual(@as(u64, if (machine == .x86_64) 1 else 257), info & 0xffffffff);
             try testing.expectEqual(@as(u64, @bitCast(@as(i64, distance))), try r.word(row + 16));
-            try testing.expectEqual(@as(u8, if (i % 3 == 0) 0x10 else 0x20), (try r.data(names.addr + 24 * (info >> 32) + 4))[0]);
+            try testing.expectEqual(
+                @as(u8, if (i % 3 == 0) 0x10 else 0x20),
+                (try r.data(names.addr + 24 * (info >> 32) + 4))[0],
+            );
         }
         try testing.expectEqual(24 * 8, relocations.size);
     }
@@ -259,23 +294,29 @@ test "Linux images hold addresses of imports in data, at a distance or missing" 
 
 test "Linux images start thread locals from their image in each thread" {
     const a = testing.allocator;
-    for ([_]u32{ 8, 64, 4096 }) |alignment| for ([_]bool{ false, true }) |other| {
-        var p: Program = .{};
-        defer p.deinit();
-        const main = try Probe.addMain(&p.m, alignment, other);
-        try expectRun(p.arena.allocator(), &p.m, main, .{ .code = 42 });
-        for (std.enums.values(elf64.Machine)) |machine| {
-            const r = try Reader.init(try link(p.arena.allocator(), machine, &p.m, main));
-            var it = r.header.iterateProgramHeadersBuffer(r.bytes);
-            const tls = while (try it.next()) |s| {
-                if (s.type == .TLS) break s;
-            } else return error.NoThreadLocals;
-            try testing.expectEqual(alignment, tls.@"align");
-            try testing.expectEqual(p.m.threads.size, tls.memsz);
-            try testing.expect(tls.vaddr % alignment == 0 and tls.filesz < 64);
-            try testing.expectEqualSlices(u8, p.m.globals.items[p.m.threads.at..][0..8], (try r.data(tls.vaddr))[0..8]);
+    for ([_]u32{ 8, 64, 4096 }) |alignment| {
+        for ([_]bool{ false, true }) |other| {
+            var p: Program = .{};
+            defer p.deinit();
+            const main = try Probe.addMain(&p.m, alignment, other);
+            try expectRun(p.arena.allocator(), &p.m, main, .{ .code = 42 });
+            for (enums.values(elf64.Machine)) |machine| {
+                const r = try Reader.init(try link(p.arena.allocator(), machine, &p.m, main));
+                var it = r.header.iterateProgramHeadersBuffer(r.bytes);
+                const tls = while (try it.next()) |s| {
+                    if (s.type == .TLS) break s;
+                } else return error.NoThreadLocals;
+                try testing.expectEqual(alignment, tls.@"align");
+                try testing.expectEqual(p.m.threads.size, tls.memsz);
+                try testing.expect(tls.vaddr % alignment == 0 and tls.filesz < 64);
+                try testing.expectEqualSlices(
+                    u8,
+                    p.m.globals.items[p.m.threads.at..][0..8],
+                    (try r.data(tls.vaddr))[0..8],
+                );
+            }
         }
-    };
+    }
     // Out of reach of the two additions that arm64 has for it.
     var p: Program = .{};
     defer p.deinit();
@@ -293,9 +334,12 @@ test "Linux images start thread locals from their image in each thread" {
 
 test "Linux images say which version of a function they mean" {
     const a = testing.allocator;
-    for (std.enums.values(elf64.Machine)) |machine| {
+    for (enums.values(elf64.Machine)) |machine| {
         const code: [16]u8 = @splat(0);
-        const bytes = try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{ "pow", "exit", "realpath", "memcpy" } });
+        const bytes = try elf64.emitLinkedElf(a, machine, .{
+            .code = &code,
+            .extern_syms = &.{ "pow", "exit", "realpath", "memcpy" },
+        });
         defer a.free(bytes);
         const r = try Reader.init(bytes);
         try r.check(machine);
@@ -303,9 +347,15 @@ test "Linux images say which version of a function they mean" {
         const of = (try r.section(".gnu.version")).?;
         const need = (try r.section(".gnu.version_r")).?;
         try testing.expectEqual(2 * 6, of.size);
-        const numbers = std.mem.bytesAsSlice(u16, (try r.data(of.addr))[0..12]);
+        const numbers = mem.bytesAsSlice(u16, (try r.data(of.addr))[0..12]);
         // arm64 has had one realpath and one memcpy.
-        const wanted = [_]?[]const u8{ "GLIBC_2.29", null, if (machine == .x86_64) "GLIBC_2.3" else null, if (machine == .x86_64) "GLIBC_2.14" else null, null };
+        const wanted = [_]?[]const u8{
+            "GLIBC_2.29",
+            null,
+            if (machine == .x86_64) "GLIBC_2.3" else null,
+            if (machine == .x86_64) "GLIBC_2.14" else null,
+            null,
+        };
         try testing.expectEqual(@as(u32, if (machine == .x86_64) 3 else 1), need.info);
         for (wanted, numbers[1..]) |name, number| {
             const expected = name orelse {
@@ -315,10 +365,13 @@ test "Linux images say which version of a function they mean" {
             var at = need.addr;
             while (true) {
                 const file = try r.data(at);
-                const version = file[std.mem.readInt(u32, file[8..12], .little)..];
-                const next = std.mem.readInt(u32, file[12..16], .little);
-                if (std.mem.readInt(u16, version[6..8], .little) == number) {
-                    try testing.expectEqualStrings(expected, std.mem.sliceTo(try r.data(strings + std.mem.readInt(u32, version[8..12], .little)), 0));
+                const version = file[mem.readInt(u32, file[8..12], .little)..];
+                const next = mem.readInt(u32, file[12..16], .little);
+                if (mem.readInt(u16, version[6..8], .little) == number) {
+                    try testing.expectEqualStrings(
+                        expected,
+                        mem.sliceTo(try r.data(strings + mem.readInt(u32, version[8..12], .little)), 0),
+                    );
                     break;
                 }
                 if (next == 0) return error.NoSuchVersion;
@@ -330,13 +383,17 @@ test "Linux images say which version of a function they mean" {
 
 test "Linux images name the libraries and symbols that the loader binds" {
     const a = testing.allocator;
-    for (std.enums.values(elf64.Machine), [_]u32{ 6, 1025 }) |machine, kind| {
+    for (enums.values(elf64.Machine), [_]u32{ 6, 1025 }) |machine, kind| {
         const site: [16]u8 = "\x48\x8b\x05".* ++ @as([13]u8, @splat(0));
         const at: u32 = switch (machine) {
             .x86_64 => 3,
             .aarch64 => 0,
         };
-        const input: elf64.LinkInput = .{ .code = &site, .extern_syms = &.{ "sin", "exit", "pthread_self" }, .extern_patches = &.{.{ .offset = at, .target = 1 }} };
+        const input: elf64.LinkInput = .{
+            .code = &site,
+            .extern_syms = &.{ "sin", "exit", "pthread_self" },
+            .extern_patches = &.{.{ .offset = at, .target = 1 }},
+        };
         const bytes = try elf64.emitLinkedElf(a, machine, input);
         defer a.free(bytes);
         const r = try Reader.init(bytes);
@@ -348,7 +405,10 @@ test "Linux images name the libraries and symbols that the loader binds" {
         const dynamic = (try r.section(".dynamic")).?;
         for ([_][]const u8{ "libc.so.6", "libpthread.so.0", "libm.so.6" }, 0..) |name, i| {
             try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
-            try testing.expectEqualStrings(name, std.mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0));
+            try testing.expectEqualStrings(
+                name,
+                mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0),
+            );
         }
         try testing.expectEqual(elf.DT_HASH, try r.word(dynamic.addr + 48));
         try testing.expectEqual(elf.DT_NULL, try r.word(dynamic.addr + dynamic.size - 16));
@@ -358,17 +418,20 @@ test "Linux images name the libraries and symbols that the loader binds" {
             try testing.expectEqual(got.addr + 8 * i, try r.word(rela.addr + 24 * i));
             try testing.expectEqual((@as(u64, i + 1) << 32) | kind, try r.word(rela.addr + 24 * i + 8));
             const symbol: u32 = @truncate(try r.word(symbols + 24 * (i + 1)));
-            try testing.expectEqualStrings(name, std.mem.sliceTo(try r.data(strings + symbol), 0));
+            try testing.expectEqualStrings(name, mem.sliceTo(try r.data(strings + symbol), 0));
         }
         const text = (try r.section(".text")).?.addr;
         const slot = (try r.data(text))[0..16];
-        const first = std.mem.readInt(u32, slot[0..4], .little);
-        const second = std.mem.readInt(u32, slot[4..8], .little);
-        const distance = std.mem.readInt(u32, slot[3..7], .little);
+        const first = mem.readInt(u32, slot[0..4], .little);
+        const second = mem.readInt(u32, slot[4..8], .little);
+        const distance = mem.readInt(u32, slot[3..7], .little);
         try testing.expectEqual(got.addr + 8, switch (machine) {
             .x86_64 => text + 7 + distance,
             // adrp x0; ldr x0, [x0, offset]
-            .aarch64 => (text & ~@as(u64, 4095)) + (@as(u64, (first >> 5) & 0x7ffff) << 14) + (@as(u64, (first >> 29) & 3) << 12) + 8 * ((second >> 10) & 0xfff),
+            .aarch64 => (text & ~@as(u64, 4095)) + (@as(
+                u64,
+                (first >> 5) & 0x7ffff,
+            ) << 14) + (@as(u64, (first >> 29) & 3) << 12) + 8 * ((second >> 10) & 0xfff),
         });
 
         var wrong = input;
@@ -377,7 +440,11 @@ test "Linux images name the libraries and symbols that the loader binds" {
         // A library that a script or `#[link]` names comes first, once, by its soname.
         var shared = input;
         shared.extern_syms = &.{ "z!crc32", "onig_new", "exit" };
-        shared.needed = &.{ .{ .name = "z", .soname = "libz.so.1" }, .{ .name = "onig", .soname = "libonig.so.5" }, .{ .name = "z", .soname = "libz.so.1" } };
+        shared.needed = &.{
+            .{ .name = "z", .soname = "libz.so.1" },
+            .{ .name = "onig", .soname = "libonig.so.5" },
+            .{ .name = "z", .soname = "libz.so.1" },
+        };
         const linked = try elf64.emitLinkedElf(a, machine, shared);
         defer a.free(linked);
         const s = try Reader.init(linked);
@@ -385,13 +452,17 @@ test "Linux images name the libraries and symbols that the loader binds" {
         const dynstr = (try s.section(".dynstr")).?.addr;
         for ([_][]const u8{ "libz.so.1", "libonig.so.5", "libc.so.6" }, 0..) |name, i| {
             try testing.expectEqual(elf.DT_NEEDED, try s.word(table + 16 * i));
-            try testing.expectEqualStrings(name, std.mem.sliceTo(try s.data(dynstr + try s.word(table + 16 * i + 8)), 0));
+            try testing.expectEqualStrings(name, mem.sliceTo(try s.data(dynstr + try s.word(table + 16 * i + 8)), 0));
         }
         try testing.expect(try s.word(table + 48) != elf.DT_NEEDED);
         wrong = input;
         wrong.entry_offset = site.len;
         try testing.expectError(error.InvalidEntryFn, elf64.emitLinkedElf(a, machine, wrong));
-        for ([_]elf64.Patch{ .{ .offset = at, .target = 3 }, .{ .offset = 13, .target = 0 }, .{ .offset = at + 1, .target = 0 } }) |patch| {
+        for ([_]elf64.Patch{
+            .{ .offset = at, .target = 3 },
+            .{ .offset = 13, .target = 0 },
+            .{ .offset = at + 1, .target = 0 },
+        }) |patch| {
             wrong = input;
             wrong.extern_patches = &.{patch};
             try testing.expectError(error.InvalidPatch, elf64.emitLinkedElf(a, machine, wrong));
@@ -413,35 +484,65 @@ test "Linux images name a library of the system only when they use it, and the v
     const a = testing.allocator;
     const code: [16]u8 = @splat(0);
     const asked = [_][]const u8{ "libGL.so.1", "libX11.so.6", "libXi.so.6", "libasound.so.2" };
-    for (std.enums.values(elf64.Machine)) |machine| for ([_]struct { []const []const u8, []const []const u8, []const []const u8, []const ?[2][]const u8 }{
-        // `glob` is not of OpenGL.
-        .{ &.{"glob"}, &asked, &.{"libc.so.6"}, &.{.{ "libc.so.6", "GLIBC_2.27" }} },
-        .{ &.{ "snd_pcm_open", "snd_pcm_hw_params_set_rate_near", "XInternAtom", "sin" }, &asked, &.{ "libc.so.6", "libm.so.6", "libasound.so.2", "libX11.so.6" }, &.{ null, .{ "libasound.so.2", "ALSA_0.9.0rc4" }, null, null } },
-        .{ &.{"XIQueryVersion"}, &asked, &.{ "libc.so.6", "libXi.so.6" }, &.{null} },
-        // An import can say it, and then nobody has to ask.
-        .{ &.{ "libasound.so.2!snd_pcm_hw_params_get_rate", "libasound.so.2!snd_pcm_sw_params_get_avail_min" }, &.{}, &.{ "libc.so.6", "libasound.so.2" }, &.{ .{ "libasound.so.2", "ALSA_0.9.0rc4" }, .{ "libasound.so.2", "ALSA_0.9.0rc4" } } },
-        .{ &.{"snd_pcm_hw_params_get_rate"}, &.{}, &.{"libc.so.6"}, &.{null} },
-    }) |case| {
-        const bytes = try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = case[0], .libraries = case[1] });
-        defer a.free(bytes);
-        const r = try Reader.init(bytes);
-        try r.check(machine);
-        const strings = (try r.section(".dynstr")).?.addr;
-        const dynamic = (try r.section(".dynamic")).?;
-        for (case[2], 0..) |name, i| {
-            try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
-            try testing.expectEqualStrings(name, std.mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0));
+    for (enums.values(elf64.Machine)) |machine| {
+        for ([_]struct { []const []const u8, []const []const u8, []const []const u8, []const ?[2][]const u8 }{
+            // `glob` is not of OpenGL.
+            .{ &.{"glob"}, &asked, &.{"libc.so.6"}, &.{.{ "libc.so.6", "GLIBC_2.27" }} },
+            .{
+                &.{ "snd_pcm_open", "snd_pcm_hw_params_set_rate_near", "XInternAtom", "sin" },
+                &asked,
+                &.{ "libc.so.6", "libm.so.6", "libasound.so.2", "libX11.so.6" },
+                &.{ null, .{ "libasound.so.2", "ALSA_0.9.0rc4" }, null, null },
+            },
+            .{ &.{"XIQueryVersion"}, &asked, &.{ "libc.so.6", "libXi.so.6" }, &.{null} },
+            // An import can say it, and then nobody has to ask.
+            .{
+                &.{ "libasound.so.2!snd_pcm_hw_params_get_rate", "libasound.so.2!snd_pcm_sw_params_get_avail_min" },
+                &.{},
+                &.{ "libc.so.6", "libasound.so.2" },
+                &.{ .{ "libasound.so.2", "ALSA_0.9.0rc4" }, .{ "libasound.so.2", "ALSA_0.9.0rc4" } },
+            },
+            .{ &.{"snd_pcm_hw_params_get_rate"}, &.{}, &.{"libc.so.6"}, &.{null} },
+        }) |case| {
+            const bytes = try elf64.emitLinkedElf(a, machine, .{
+                .code = &code,
+                .extern_syms = case[0],
+                .libraries = case[1],
+            });
+            defer a.free(bytes);
+            const r = try Reader.init(bytes);
+            try r.check(machine);
+            const strings = (try r.section(".dynstr")).?.addr;
+            const dynamic = (try r.section(".dynamic")).?;
+            for (case[2], 0..) |name, i| {
+                try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
+                try testing.expectEqualStrings(
+                    name,
+                    mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0),
+                );
+            }
+            try testing.expect(elf.DT_NEEDED != try r.word(dynamic.addr + 16 * case[2].len));
+            for (case[3], 1..) |wanted, i| {
+                const version = wanted orelse {
+                    if (try r.section(".gnu.version")) |of| {
+                        try testing.expectEqual(1, mem.readInt(u16, (try r.data(of.addr + 2 * i))[0..2], .little));
+                    }
+                    continue;
+                };
+                const number = mem.readInt(
+                    u16,
+                    (try r.data((try r.section(".gnu.version")).?.addr + 2 * i))[0..2],
+                    .little,
+                );
+                const need = (try r.data((try r.section(".gnu.version_r")).?.addr + 32 * (number - 2)))[0..32];
+                try testing.expectEqual(number, mem.readInt(u16, need[22..24], .little));
+                for (version, [_]usize{ 4, 24 }) |text, at| {
+                    try testing.expectEqualStrings(
+                        text,
+                        mem.sliceTo(try r.data(strings + mem.readInt(u32, need[at..][0..4], .little)), 0),
+                    );
+                }
+            }
         }
-        try testing.expect(elf.DT_NEEDED != try r.word(dynamic.addr + 16 * case[2].len));
-        for (case[3], 1..) |wanted, i| {
-            const version = wanted orelse {
-                if (try r.section(".gnu.version")) |of| try testing.expectEqual(1, std.mem.readInt(u16, (try r.data(of.addr + 2 * i))[0..2], .little));
-                continue;
-            };
-            const number = std.mem.readInt(u16, (try r.data((try r.section(".gnu.version")).?.addr + 2 * i))[0..2], .little);
-            const need = (try r.data((try r.section(".gnu.version_r")).?.addr + 32 * (number - 2)))[0..32];
-            try testing.expectEqual(number, std.mem.readInt(u16, need[22..24], .little));
-            for (version, [_]usize{ 4, 24 }) |text, at| try testing.expectEqualStrings(text, std.mem.sliceTo(try r.data(strings + std.mem.readInt(u32, need[at..][0..4], .little)), 0));
-        }
-    };
+    }
 }

@@ -3,6 +3,7 @@ const std = @import("std");
 const opt = @import("../../ir/opt.zig");
 const compile = @import("../compile.zig");
 const mono = @import("../mono/mod.zig");
+const testing = std.testing;
 
 const library = mono.fixture_items ++
     \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} #[lang="tuple_trait"] trait Tuple {}
@@ -35,7 +36,7 @@ const library = mono.fixture_items ++
 
 /// How many vectors the last function of `source` has in the code for a processor with them.
 fn vectors(source: []const u8) !usize {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
@@ -64,10 +65,15 @@ test "rust.loops a search and a count in the plain form read many bytes at a tim
     };
     for (sources) |s| {
         errdefer std.debug.print("{s}\n", .{s});
-        try std.testing.expect(try vectors(s) != 0);
+        try testing.expect(try vectors(s) != 0);
     }
     // Not all bytes that pass can be told from the bytes alone.
-    try std.testing.expectEqual(0, try vectors("#[inline(never)] fn kept(b:&[u8],at:usize)->usize{ let mut n=at; let mut i=0usize; while i<b.len() && (b[i] as usize) < n { n = b[i] as usize + 1; i+=1; } i }"));
+    try testing.expectEqual(
+        0,
+        try vectors(
+            "#[inline(never)] fn kept(b:&[u8],at:usize)->usize{ let mut n=at; let mut i=0usize; while i<b.len() && (b[i] as usize) < n { n = b[i] as usize + 1; i+=1; } i }",
+        ),
+    );
 }
 
 test "rust.loops a walk by addresses gives what it did for every length" {
@@ -91,7 +97,7 @@ test "rust.loops a walk by addresses gives what it did for every length" {
         \\    0
         \\}
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
@@ -100,5 +106,5 @@ test "rust.loops a walk by addresses gives what it did for every length" {
     try @import("../../codegen/tests/calling.zig").optimize(a, &product.module);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
-    try std.testing.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
+    try testing.expectEqual(0, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
 }

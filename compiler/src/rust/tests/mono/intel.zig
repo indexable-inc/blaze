@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 const mono = @import("../../mono/mod.zig");
 const native = @import("../../../codegen/tests/calling.zig");
 const Value = @import("../../names/cfg.zig").Value;
+const fmt = std.fmt;
+const heap = std.heap;
+const testing = std.testing;
 
 const intel = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
 const sysv: std.lang.CallingConvention = .{ .x86_64_sysv = .{} };
@@ -13,7 +16,7 @@ const n = 128;
 fn need(comptime feature: std.Target.x86.Feature) !void {
     if (!intel) return error.SkipZigTest;
     // Zig checks XCR0 as well as CPUID before any generated code can use a YMM register.
-    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_model = .native, .os_tag = builtin.os.tag });
+    const host = try std.zig.system.resolveTargetQuery(testing.io, .{ .cpu_model = .native, .os_tag = builtin.os.tag });
     if (host.cpu.has(.x86, feature)) return;
     std.debug.print("skipped: host lacks {t} (under Rosetta, set ROSETTA_ADVERTISE_AVX=1)\n", .{feature});
     return error.SkipZigTest;
@@ -22,9 +25,11 @@ fn need(comptime feature: std.Target.x86.Feature) !void {
 /// The routines that a program links, with the f16 in a vector register as SysV has it. The Mac's own take an integer.
 const halves = struct {
     const Half = native.Passed(f16);
+
     fn extend(x: Half) callconv(sysv) f32 {
         return native.as(f16, x);
     }
+
     fn truncate(x: f32) callconv(sysv) Half {
         return native.pass(@as(f16, @floatCast(x)));
     }
@@ -46,13 +51,22 @@ const prelude =
 fn compile(a: std.mem.Allocator, source: []const u8, product: *mono.Product) !void {
     product.* = .{ .target = .sysv, .cfg = &.{.{ .key = "target_arch", .value = "x86_64" }} };
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
-    const whole = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, prelude, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" });
+    const whole = try std.mem.concat(
+        a,
+        u8,
+        &.{
+            @import("../programs.zig").items,
+            prelude,
+            source,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}",
+        },
+    );
     try @import("../../compile.zig").single(a, whole, null, product);
 }
 
 fn expect(source: []const u8, expected: i32) !void {
     if (!intel) unreachable;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = undefined;
@@ -63,7 +77,7 @@ fn expect(source: []const u8, expected: i32) !void {
     }
     var code = try native.publishAbi(a, &product.module, .sysv);
     defer code.deinit();
-    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(sysv) i32, 0))());
+    try testing.expectEqual(expected, (try code.getFn(*const fn () callconv(sysv) i32, 0))());
 }
 
 /// The bits of `values`, as the elements of an array.
@@ -75,7 +89,7 @@ fn bits(a: std.mem.Allocator, comptime Word: type, values: anytype) ![]const u8 
 
 test "rust.code x86-64 fused sums of doubles round once, as Zig's do" {
     try need(.fma);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(64);
@@ -83,23 +97,25 @@ test "rust.code x86-64 fused sums of doubles round once, as Zig's do" {
     var in: [3][n]f64 = undefined;
     var out: [n]f64 = undefined;
     var twice: usize = 0;
-    for (0..n) |i| while (true) {
-        for (&in) |*v| v[i] = @bitCast(rng.int(u64));
-        // Every second sum nearly cancels, so the bits that a rounded product loses are the answer.
-        if (i & 1 != 0) {
-            in[0][i] = 1 + rng.float(f64);
-            in[1][i] = 1 + rng.float(f64);
-            in[2][i] = -(in[0][i] * in[1][i]);
+    for (0..n) |i| {
+        while (true) {
+            for (&in) |*v| v[i] = @bitCast(rng.int(u64));
+            // Every second sum nearly cancels, so the bits that a rounded product loses are the answer.
+            if (i & 1 != 0) {
+                in[0][i] = 1 + rng.float(f64);
+                in[1][i] = 1 + rng.float(f64);
+                in[2][i] = -(in[0][i] * in[1][i]);
+            }
+            out[i] = @mulAdd(f64, in[0][i], in[1][i], in[2][i]);
+            // NaNs keep no one payload.
+            if (out[i] != out[i]) continue;
+            twice += @intFromBool(in[0][i] * in[1][i] + in[2][i] != out[i]);
+            break;
         }
-        out[i] = @mulAdd(f64, in[0][i], in[1][i], in[2][i]);
-        // NaNs keep no one payload.
-        if (out[i] != out[i]) continue;
-        twice += @intFromBool(in[0][i] * in[1][i] + in[2][i] != out[i]);
-        break;
-    };
+    }
     // Rounding twice must not pass.
-    try std.testing.expect(twice > n / 4);
-    try expect(try std.fmt.allocPrint(a,
+    try testing.expect(twice > n / 4);
+    try expect(try fmt.allocPrint(a,
         \\#[repr(simd)] struct S([f64;{0d}]); impl Duplicable for S {{}}
         \\#[target_feature(enable="fma")] unsafe fn g(x:S,y:S,z:S)->S{{unsafe{{simd_fma(x,y,z)}}}}
         \\fn f()->i32{{unsafe{{let x=transmute::<[u64;{0d}],S>([{1s}]); let y=transmute::<[u64;{0d}],S>([{2s}]); let z=transmute::<[u64;{0d}],S>([{3s}]); let w:[u64;{0d}]=[{4s}];
@@ -109,7 +125,7 @@ test "rust.code x86-64 fused sums of doubles round once, as Zig's do" {
 
 test "rust.code x86-64 roots of halves are Zig's" {
     if (!intel) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(16);
@@ -121,7 +137,7 @@ test "rust.code x86-64 roots of halves are Zig's" {
         x.* = @bitCast(if (i < edges.len) edges[i] else prng.random().uintLessThan(u16, 0x7c00));
         y.* = @sqrt(x.*);
     }
-    try expect(try std.fmt.allocPrint(a,
+    try expect(try fmt.allocPrint(a,
         \\#[repr(simd)] struct S([f16;{0d}]); impl Duplicable for S {{}}
         \\fn f()->i32{{unsafe{{let x=transmute::<[u16;{0d}],S>([{1s}]); let w:[u16;{0d}]=[{2s}];
         \\  let v=transmute::<S,[u16;{0d}]>(simd_fsqrt(x)); let mut k=0; let mut i=0; while i<{0d} {{if v[i]==w[i] {{k+=1}} i+=1;}} k}}}}
@@ -130,7 +146,7 @@ test "rust.code x86-64 roots of halves are Zig's" {
 
 test "rust.code x86-64 assembly gets and gives all of a ymm register" {
     try need(.avx2);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const V = @Vector(8, u32);
@@ -141,7 +157,7 @@ test "rust.code x86-64 assembly gets and gives all of a ymm register" {
     inline for (.{
         "asm!(\"vperm2i128 {t}, {y}, {y}, 1\", \"vpaddd {x}, {x}, {t}\", x=inout(ymm_reg) v, y=in(ymm_reg) y, t=out(ymm_reg) _);",
         "asm!(\"vperm2i128 ymm9, ymm4, ymm4, 1\", \"vpaddd ymm3, ymm3, ymm9\", inout(\"ymm3\") v, in(\"ymm4\") y, out(\"ymm9\") _);",
-    }) |text| try expect(try std.fmt.allocPrint(a,
+    }) |text| try expect(try fmt.allocPrint(a,
         \\#[repr(simd)] struct S([u32;8]); impl Duplicable for S {{}}
         \\#[target_feature(enable="avx2")] unsafe fn g(x:S,y:S)->S{{let mut v=x; unsafe{{{s}}} v}}
         \\fn f()->i32{{unsafe{{let w:[u32;8]=[{s}]; let v=transmute::<S,[u32;8]>(g(S([{s}]),S([{s}]))); let mut k=0; let mut i=0; while i<8 {{if v[i]==w[i] {{k+=1}} i+=1;}} k}}}}
@@ -161,7 +177,7 @@ fn byteBlocks(a: std.mem.Allocator, comptime width: usize) ![]const u8 {
         sums[i / 8] += v.*;
     }
     const feature = if (width == 16) "sse2" else "avx2";
-    return std.fmt.allocPrint(a,
+    return fmt.allocPrint(a,
         \\#[rustc_intrinsic] const unsafe fn simd_eq<T,U>(x:T,y:T)->U;
         \\#[rustc_intrinsic] const unsafe fn simd_bitmask<T,U>(x:T)->U;
         \\#[repr(simd)] struct B([u8;{0d}]); impl Duplicable for B {{}}
@@ -184,18 +200,18 @@ fn byteBlocks(a: std.mem.Allocator, comptime width: usize) ![]const u8 {
 
 test "rust.code x86-64 search mask and checksum lanes compile for both widths on every host" {
     inline for (.{ 16, 32 }) |width| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var product: mono.Product = undefined;
         try compile(a, try byteBlocks(a, width), &product);
         const image = try @import("../../../codegen/x86_64.zig").compileModule(a, &product.module, .native);
-        try std.testing.expect(image.bytes.items.len != 0);
+        try testing.expect(image.bytes.items.len != 0);
     }
 }
 
 fn checkBlock(comptime width: usize) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try expect(try byteBlocks(arena.allocator(), width), 37);
 }

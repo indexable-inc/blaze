@@ -13,7 +13,8 @@ const propagate = @import("coherence.zig").propagate;
 
 /// The function that the root of the crate calls `main`. It can be private.
 pub fn find(q: anytype, root: *const names.Crate) !?Def {
-    const found = root.table.resolve(root.table.root, .values, &.{try root.symbols.intern("main")}, .scope) orelse return null;
+    const found = root.table.resolve(root.table.root, .values, &.{try root.symbols.intern("main")}, .scope) orelse
+        return null;
     if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return null;
     return found.res.def;
 }
@@ -77,14 +78,18 @@ pub fn handler(q: anytype, d: Def) anyerror!void {
     const a = q.types.get(try fold.erase(q.types, own.sig)).sig;
     const b = q.types.get(try fold.erase(q.types, wanted.sig)).sig;
     // An `unsafe` one is allowed. A lifetime less asks more of the caller than the declaration says.
-    if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic or own.regions != wanted.regions) return q.fail(d, "E0308");
+    if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic or own.regions != wanted.regions) {
+        return q.fail(d, "E0308");
+    }
 }
 
 /// Only its provider defines the language item, so the index of those has no foreign declaration.
 fn hook(q: anytype) ?Def {
-    for (q.db.crates.inReuseKey()) |c| for (c.langItems()) |entry| {
-        const owner = q.parent(entry.def) orelse continue;
-        if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(entry.name), "panic_impl")) return entry.def;
-    };
+    for (q.db.crates.inReuseKey()) |c| {
+        for (c.langItems()) |entry| {
+            const owner = q.parent(entry.def) orelse continue;
+            if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(entry.name), "panic_impl")) return entry.def;
+        }
+    }
     return null;
 }

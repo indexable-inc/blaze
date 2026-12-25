@@ -37,9 +37,8 @@ pub fn run() i64 {
     total += parse("") catch 50;
     if (parse("99999")) |n| {
         total += n;
-    } else |e| {
-        if (e == error.TooBig) total += 7;
-    }
+    } else |e| if (e == error.TooBig) total += 7;
+
     check("13") catch {
         total += 40000;
     };

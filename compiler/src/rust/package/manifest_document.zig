@@ -6,6 +6,11 @@ const Manifest = model.Manifest;
 const Dependency = model.Dependency;
 const TomlCursor = @import("manifest_toml.zig").TomlCursor;
 const ParseError = @import("manifest_toml.zig").ParseError;
+const StaticStringMap = std.StaticStringMap;
+const mem = std.mem;
+
+const path_key = "path";
+const blanks = " \t";
 
 const List = std.ArrayListUnmanaged(Dependency);
 // An entry pointer lives only until the next header. Its list cannot grow
@@ -27,7 +32,14 @@ const Section = union(enum) {
 
 fn beginSection(gpa: Allocator, m: *Manifest, header: []const u8, array: bool) Allocator.Error!Section {
     if (array) {
-        const list = if (std.mem.eql(u8, header, "bin")) &m.bins else if (std.mem.eql(u8, header, "example")) &m.examples else if (std.mem.eql(u8, header, "test")) &m.tests else return .other;
+        const list = if (mem.eql(u8, header, "bin"))
+            &m.bins
+        else if (mem.eql(u8, header, "example"))
+            &m.examples
+        else if (mem.eql(u8, header, "test"))
+            &m.tests
+        else
+            return .other;
         const entry = try list.addOne(gpa);
         entry.* = .{};
         return .{ .target = entry };
@@ -38,9 +50,11 @@ fn beginSection(gpa: Allocator, m: *Manifest, header: []const u8, array: bool) A
         patch.* = .{ .name = name };
         return .{ .patch_subtable = patch };
     }
-    if (std.mem.eql(u8, header, "package.metadata.blaze")) return .call_metadata;
+    if (mem.eql(u8, header, "package.metadata.blaze")) return .call_metadata;
     if (table_headers.get(header)) |table| {
-        if (table == .workspace or table == .workspace_package or table == .workspace_dependencies) m.has_workspace = true;
+        if (table == .workspace or table == .workspace_package or table == .workspace_dependencies) {
+            m.has_workspace = true;
+        }
         return switch (table) {
             .workspace => .workspace,
             .workspace_package => .workspace_package,
@@ -50,12 +64,12 @@ fn beginSection(gpa: Allocator, m: *Manifest, header: []const u8, array: bool) A
             .lib => .lib,
         };
     }
-    if (std.mem.startsWith(u8, header, "workspace.dependencies.")) {
+    if (mem.startsWith(u8, header, "workspace.dependencies.")) {
         m.has_workspace = true;
         return beginDependency(gpa, &m.workspace_dependencies, header["workspace.dependencies.".len..], null);
     }
     var target: ?[]const u8 = null;
-    const dep_header = if (std.mem.startsWith(u8, header, "target.")) blk: {
+    const dep_header = if (mem.startsWith(u8, header, "target.")) blk: {
         const parts = splitDottedKey(header["target.".len..]) orelse return .other;
         target = trimQuotes(parts.head);
         break :blk parts.tail;
@@ -75,15 +89,22 @@ fn beginDependency(gpa: Allocator, list: *List, name: []const u8, target: ?[]con
 
 fn patchHeader(header: []const u8) ?[]const u8 {
     const patch = splitDottedKey(header) orelse return null;
-    if (!std.mem.eql(u8, patch.head, "patch")) return null;
+    if (!mem.eql(u8, patch.head, "patch")) return null;
     const sub = splitDottedKey(patch.tail);
     const registry = trimQuotes(if (sub) |pair| pair.head else patch.tail);
-    if (!std.mem.eql(u8, registry, "crates-io") and
-        !std.mem.eql(u8, registry, "https://github.com/rust-lang/crates.io-index")) return null;
+    if (!mem.eql(u8, registry, "crates-io") and
+        !mem.eql(u8, registry, "https://github.com/rust-lang/crates.io-index")) return null;
     return if (sub) |pair| trimQuotes(pair.tail) else "";
 }
 
-const table_headers = std.StaticStringMap(enum { package, features, lib, workspace, workspace_dependencies, workspace_package }).initComptime(.{
+const table_headers = StaticStringMap(enum {
+    package,
+    features,
+    lib,
+    workspace,
+    workspace_dependencies,
+    workspace_package,
+}).initComptime(.{
     .{ "package", .package },
     .{ "features", .features },
     .{ "lib", .lib },
@@ -92,7 +113,7 @@ const table_headers = std.StaticStringMap(enum { package, features, lib, workspa
     .{ "workspace.package", .workspace_package },
 });
 
-const package_text = std.StaticStringMap(model.PackageInfo.Inherited).initComptime(.{
+const package_text = StaticStringMap(model.PackageInfo.Inherited).initComptime(.{
     .{ "version", .version },
     .{ "edition", .edition },
     .{ "rust-version", .rust_version },
@@ -104,7 +125,13 @@ const package_text = std.StaticStringMap(model.PackageInfo.Inherited).initCompti
     .{ "license-file", .license_file },
 });
 
-fn readPackageText(cur: *TomlCursor, gpa: Allocator, m: *Manifest, package: *model.PackageInfo, field: model.PackageInfo.Inherited) ParseError!void {
+fn readPackageText(
+    cur: *TomlCursor,
+    gpa: Allocator,
+    m: *Manifest,
+    package: *model.PackageInfo,
+    field: model.PackageInfo.Inherited,
+) ParseError!void {
     // `field = { workspace = true }`
     if (cur.peek() == '{') {
         var table = Dependency{ .name = "" };
@@ -119,17 +146,25 @@ fn readPackageText(cur: *TomlCursor, gpa: Allocator, m: *Manifest, package: *mod
         try cur.readStringArray(gpa, &authors);
         var arena = m.decoded.promote(gpa);
         defer m.decoded = arena.state;
-        break :blk try std.mem.join(arena.allocator(), ":", authors.items);
+        break :blk try mem.join(arena.allocator(), ":", authors.items);
     } else try cur.readStringValue(gpa);
     switch (field) {
         inline else => |f| @field(package, @tagName(f)) = value,
     }
 }
 
-const dependency_keys = std.StaticStringMap(enum { features, version, path, package, optional, workspace, default_features }).initComptime(.{
+const dependency_keys = StaticStringMap(enum {
+    features,
+    version,
+    path,
+    package,
+    optional,
+    workspace,
+    default_features,
+}).initComptime(.{
     .{ "features", .features },
     .{ "version", .version },
-    .{ "path", .path },
+    .{ path_key, .path },
     .{ "package", .package },
     .{ "optional", .optional },
     .{ "workspace", .workspace },
@@ -153,7 +188,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
         if (cur.peek() == '[') {
             const close: []const u8 = if (cur.peekAt(1) == '[') "]]" else "]";
             cur.pos += close.len;
-            const header = std.mem.trim(u8, cur.readUntil(close), " \t\r\n");
+            const header = mem.trim(u8, cur.readUntil(close), " \t\r\n");
             if (cur.startsWith(close)) cur.pos += close.len;
             section = try beginSection(gpa, &m, header, close.len == 2);
             continue;
@@ -173,13 +208,13 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
         cur.pos += 1; // '='
         cur.skipHorizWs();
 
-        const key = std.mem.trim(u8, key_raw, " \t");
+        const key = mem.trim(u8, key_raw, blanks);
 
         switch (section) {
             .call_metadata => {
-                if (std.mem.eql(u8, key, "call-grant")) {
+                if (mem.eql(u8, key, "call-grant")) {
                     m.call_grant = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "call-context")) {
+                } else if (mem.eql(u8, key, "call-context")) {
                     m.call_context = try cur.readStringValue(gpa);
                 } else cur.skipValue();
             },
@@ -192,9 +227,9 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
                 } else cur.skipValue();
             },
             .patch_subtable => |patch| {
-                if (std.mem.eql(u8, key, "package")) {
+                if (mem.eql(u8, key, "package")) {
                     patch.package = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "path")) {
+                } else if (mem.eql(u8, key, path_key)) {
                     patch.path = try cur.readStringValue(gpa);
                 } else cur.skipValue();
             },
@@ -203,20 +238,22 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
                 try m.feature_names.append(gpa, name);
                 const values = try m.feature_values.addOne(gpa);
                 values.* = .empty;
-                try cur.readStringArray(gpa, if (std.mem.eql(u8, name, "default")) &m.default_features else values);
+                try cur.readStringArray(gpa, if (mem.eql(u8, name, "default")) &m.default_features else values);
             },
             .package => {
                 const inherited = ".workspace";
-                if (std.mem.endsWith(u8, key, inherited)) {
+                if (mem.endsWith(u8, key, inherited)) {
                     const on = cur.readBoolValue();
-                    if (package_text.get(key[0 .. key.len - inherited.len])) |field| if (on) m.package.inherits.insert(field);
+                    if (package_text.get(key[0 .. key.len - inherited.len])) |field| {
+                        if (on) m.package.inherits.insert(field);
+                    }
                 } else if (package_text.get(key)) |field| {
                     try readPackageText(&cur, gpa, &m, &m.package, field);
-                } else if (std.mem.eql(u8, key, "name")) {
+                } else if (mem.eql(u8, key, "name")) {
                     m.package.name = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "autoexamples")) {
+                } else if (mem.eql(u8, key, "autoexamples")) {
                     m.package.autoexamples = cur.readBoolValue();
-                } else if (std.mem.eql(u8, key, "build")) {
+                } else if (mem.eql(u8, key, "build")) {
                     if (cur.peek() == '"' or cur.peek() == '\'') {
                         m.package.build = try cur.readStringValue(gpa);
                     } else if (!cur.readBoolValue()) m.package.build = "";
@@ -225,33 +262,37 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
                 }
             },
             .lib => {
-                if (std.mem.eql(u8, key, "name")) {
+                if (mem.eql(u8, key, "name")) {
                     m.lib_name = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "path")) {
+                } else if (mem.eql(u8, key, path_key)) {
                     m.lib_path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
                 }
             },
             .workspace => {
-                if (std.mem.eql(u8, key, "members")) {
+                if (mem.eql(u8, key, "members")) {
                     try cur.readStringArray(gpa, &m.workspace_members);
-                } else if (std.mem.eql(u8, key, "default-members")) {
+                } else if (mem.eql(u8, key, "default-members")) {
                     if (m.workspace_defaults == null) m.workspace_defaults = .empty;
                     try cur.readStringArray(gpa, &m.workspace_defaults.?);
-                } else if (std.mem.eql(u8, key, "exclude")) {
+                } else if (mem.eql(u8, key, "exclude")) {
                     try cur.readStringArray(gpa, &m.workspace_exclude);
                 } else {
                     cur.skipValue();
                 }
             },
             .workspace_package => {
-                if (package_text.get(key)) |field| try readPackageText(&cur, gpa, &m, &m.workspace_package, field) else cur.skipValue();
+                if (package_text.get(key)) |field| {
+                    try readPackageText(&cur, gpa, &m, &m.workspace_package, field);
+                } else {
+                    cur.skipValue();
+                }
             },
             .target => |entry| {
-                if (std.mem.eql(u8, key, "name")) {
+                if (mem.eql(u8, key, "name")) {
                     entry.name = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "path")) {
+                } else if (mem.eql(u8, key, path_key)) {
                     entry.path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
@@ -260,7 +301,10 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
             .dependencies => |deps| {
                 const list = deps.bucket.list(&m);
                 if (splitDottedKey(key)) |parts| {
-                    const dep_ptr = try indexes[@backingInt(deps.bucket)].findOrCreate(gpa, list, .{ .name = trimQuotes(parts.head), .target = deps.target });
+                    const dep_ptr = try indexes[@backingInt(deps.bucket)].findOrCreate(gpa, list, .{
+                        .name = trimQuotes(parts.head),
+                        .target = deps.target,
+                    });
                     try applyDepField(gpa, dep_ptr, parts.tail, &cur);
                 } else {
                     var dep = Dependency{
@@ -303,8 +347,10 @@ fn applyDepField(gpa: Allocator, dep: *Dependency, key: []const u8, cur: *TomlCu
 }
 
 fn trimQuotes(s: []const u8) []const u8 {
-    var out = std.mem.trim(u8, s, " \t");
-    if (out.len >= 2 and ((out[0] == '"' and out[out.len - 1] == '"') or (out[0] == '\'' and out[out.len - 1] == '\''))) {
+    var out = mem.trim(u8, s, blanks);
+    if (out.len >= 2 and
+        ((out[0] == '"' and out[out.len - 1] == '"') or (out[0] == '\'' and out[out.len - 1] == '\'')))
+    {
         out = out[1 .. out.len - 1];
     }
     return out;
@@ -322,8 +368,8 @@ fn splitDottedKey(key: []const u8) ?struct { head: []const u8, tail: []const u8 
             continue;
         }
         if (c == '.') {
-            const head = std.mem.trim(u8, key[0..i], " \t");
-            const tail = std.mem.trim(u8, key[i + 1 ..], " \t");
+            const head = mem.trim(u8, key[0..i], blanks);
+            const tail = mem.trim(u8, key[i + 1 ..], blanks);
             if (head.len > 0 and tail.len > 0) return .{ .head = head, .tail = tail };
         }
     }
@@ -335,6 +381,7 @@ const Bucket = enum {
     dev,
     build,
     workspace,
+
     fn list(self: Bucket, m: *Manifest) *List {
         return switch (self) {
             .normal => &m.dependencies,
@@ -345,7 +392,7 @@ const Bucket = enum {
     }
 };
 
-const buckets = std.StaticStringMap(Bucket).initComptime(.{
+const buckets = StaticStringMap(Bucket).initComptime(.{
     .{ "dependencies", .normal },
     .{ "dev-dependencies", .dev },
     .{ "build-dependencies", .build },
@@ -360,9 +407,10 @@ const DepIndex = struct {
             const seed = if (key.target) |t| std.hash.Wyhash.hash(0, t) else 0;
             return std.hash.Wyhash.hash(seed, key.name);
         }
+
         pub fn eql(_: Context, a: Key, b: Key) bool {
-            if (!std.mem.eql(u8, a.name, b.name)) return false;
-            if (a.target) |t| return std.mem.eql(u8, t, b.target orelse return false);
+            if (!mem.eql(u8, a.name, b.name)) return false;
+            if (a.target) |t| return mem.eql(u8, t, b.target orelse return false);
             return b.target == null;
         }
     };
@@ -399,7 +447,7 @@ fn parseInlineDepTable(self: *TomlCursor, gpa: Allocator, dep: *Dependency) Pars
             continue;
         }
         const before = self.pos;
-        const k = std.mem.trim(u8, self.readInlineKey(), " \t");
+        const k = mem.trim(u8, self.readInlineKey(), blanks);
         self.skipHorizWs();
         if (self.peek() == '=') {
             self.pos += 1;

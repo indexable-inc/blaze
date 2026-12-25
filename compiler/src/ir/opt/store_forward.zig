@@ -133,9 +133,11 @@ pub const EscapeScan = struct {
 
     /// Marks the stack slots whose address goes nowhere but into loads and stores.
     pub fn direct(f: *Function, slots: Bitset) void {
-        for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc) {
-            slots.set(i);
-        };
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .stack_alloc) {
+                slots.set(i);
+            }
+        }
         among(f, slots);
     }
 

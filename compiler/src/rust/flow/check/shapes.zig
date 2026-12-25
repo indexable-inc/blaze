@@ -53,7 +53,10 @@ pub const Shapes = struct {
             .deref => switch (s.ts.get(t)) {
                 inline .ref, .ptr => |v| v.ty,
                 // An owned box: its contents belong to the place.
-                .adt => |v| if (s.ts.items(v.args).len != 0 and s.ts.items(v.args)[0].sort == .ty) s.ts.items(v.args)[0].term() else error.Undecided,
+                .adt => |v| if (s.ts.items(v.args).len != 0 and s.ts.items(v.args)[0].sort == .ty)
+                    s.ts.items(v.args)[0].term()
+                else
+                    error.Undecided,
                 else => error.Undecided,
             },
         };

@@ -2,7 +2,8 @@
 //! branch before it, one block asks both, and one branch reads the answer. This is for a target that compares under a
 //! condition, so that both questions are one sequence without a truth value in a register (`Sequence`).
 //!
-//! It runs on a function that is about to be emitted. Everything before it learns from the branches as they were written.
+//! It runs on a function that is about to be emitted. Everything before it learns from the branches as they were
+//! written.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
@@ -13,6 +14,8 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const heap = std.heap;
+const mem = std.mem;
 
 /// Whether a tree of "and" and "or" over integer comparisons can be one compare and then conditional compares, each of
 /// which asks only if all before it said yes. "Any of these" is the opposite of "all of the opposites", and nothing can
@@ -76,7 +79,7 @@ fn describeTo(f: *const F, v: Id, inside: anytype, depth: u8) ?Sequence {
 pub fn lower(scratch: A, original: *const F, lowered: *?F) !void {
     if (!@import("../passes.zig").runs(.joined_branches)) return;
     const seen: *const F = if (lowered.*) |*f| f else original;
-    var arena = std.heap.ArenaAllocator.init(scratch);
+    var arena = heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     var work = try Work.init(arena.allocator(), seen);
     if (!try work.join()) return;
@@ -141,7 +144,7 @@ const Work = struct {
 
         fn flip(k: *const Known, v: Id) void {
             k.ops[v] = opposed(k.ops[v]);
-            if (swaps(k.ops[v])) std.mem.swap(Id, &k.lhs[v], &k.rhs[v]);
+            if (swaps(k.ops[v])) mem.swap(Id, &k.lhs[v], &k.rhs[v]);
         }
     };
 
@@ -153,7 +156,13 @@ const Work = struct {
             while (inputs.next()) |input| uses[input.value] += 1;
         }
         const n = f.blocks.items.len;
-        const w: Work = .{ .a = a, .f = f, .uses = uses, .chains = try a.alloc(?Chain, n), .next = try a.alloc(Block, n) };
+        const w: Work = .{
+            .a = a,
+            .f = f,
+            .uses = uses,
+            .chains = try a.alloc(?Chain, n),
+            .next = try a.alloc(Block, n),
+        };
         @memset(w.next, NONE);
         for (w.chains, 0..) |*c, b| c.* = alone(f, uses, @intCast(b));
         return w;
@@ -165,10 +174,12 @@ const Work = struct {
         // Every step takes a block away.
         while (again) {
             again = false;
-            for (0..w.chains.len) |b| while (try w.step(@intCast(b))) {
-                again = true;
-                any = true;
-            };
+            for (0..w.chains.len) |b| {
+                while (try w.step(@intCast(b))) {
+                    again = true;
+                    any = true;
+                }
+            }
         }
         return any;
     }
@@ -184,7 +195,7 @@ const Work = struct {
             // What goes to `other` has to be the same answer of both.
             const turn = (s.yes == other) == (op == .bit_and);
             var sequence = s.sequence;
-            if (turn) std.mem.swap(Sequence.Place, &sequence.place[0], &sequence.place[1]);
+            if (turn) mem.swap(Sequence.Place, &sequence.place[0], &sequence.place[1]);
             const all = Sequence.both(c.sequence, sequence, op) orelse continue;
             if (!sameInputs(w.f, other, c.last, s.last)) continue;
             const mate = w.partner(c.asks, op);
@@ -228,7 +239,8 @@ const Work = struct {
 
     /// How many instructions for constants the second question needs no more, if a rule makes one of the two: a number
     /// that is too large for a comparison under a condition is none for a sum or a plain comparison. `turn`: the second
-    /// one is asked for its opposite. `from`: where its block starts; only what stands in it was counted. Null: they stay two.
+    /// one is asked for its opposite. `from`: where its block starts; only what stands in it was counted. Null: they
+    /// stay two.
     fn saved(w: *Work, op: ssa.Op, l: Id, r: Id, turn: bool, from: Id) !?u32 {
         const f = w.f;
         if (l >= f.insts.len or r >= f.insts.len) return null;
@@ -242,7 +254,9 @@ const Work = struct {
         for ([_]rules.Replacement.Operand{ found.op.l, found.op.r }) |side| if (!short(known, side)) return null;
         var constants: u32 = 0;
         for ([_]Id{ known.lhs[r], known.rhs[r] }) |v| {
-            if (known.is_const.get(v) and known.values[v] > 31 and w.uses[v] == 1 and v > from and v < r) constants += 1;
+            if (known.is_const.get(v) and known.values[v] > 31 and w.uses[v] == 1 and v > from and v < r) {
+                constants += 1;
+            }
         }
         return constants;
     }
@@ -269,7 +283,7 @@ const Work = struct {
         for (w.turned.items) |v| {
             var x = f.insts.get(v);
             x.op = opposed(x.op);
-            if (swaps(x.op)) std.mem.swap(Id, &x.lhs, &x.rhs);
+            if (swaps(x.op)) mem.swap(Id, &x.lhs, &x.rhs);
             f.insts.set(v, x);
         }
         var p: Plan = .{ .a = w.a, .base = f.insts.len };
@@ -342,14 +356,43 @@ fn word(p: *Plan, operand: rules.Replacement.Operand) !Id {
     return switch (operand) {
         .value => |id| id,
         .constant => |c| p.emit(ssa.Inst.makeConst(.u64, c)),
-        .inner => |to| p.emit(.{ .op = to.op, .ty = if (to.op.isCompare()) .i1 else .u64, .lhs = try word(p, .of(to.l)), .rhs = try word(p, .of(to.r)) }),
+        .inner => |to| p.emit(.{
+            .op = to.op,
+            .ty = if (to.op.isCompare()) .i1 else .u64,
+            .lhs = try word(p, .of(to.l)),
+            .rhs = try word(p, .of(to.r)),
+        }),
     };
 }
 
 /// Whether it only computes: no trap, no memory, and no harm where nobody asked for it.
 fn runsAnyway(op: ssa.Op) bool {
     return switch (op) {
-        .const_u64, .copy, .select, .nop, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .reinterpret => true,
+        .const_u64,
+        .copy,
+        .select,
+        .nop,
+        .add,
+        .sub,
+        .mul,
+        .umulh,
+        .smulh,
+        .adds_c,
+        .subs_b,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .lsr,
+        .asr,
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_lt,
+        .cmp_le,
+        .cmp_ult,
+        .cmp_ule,
+        .reinterpret,
+        => true,
         else => false,
     };
 }
@@ -369,7 +412,11 @@ fn alone(f: *const F, uses: []const u32, b: Block) ?Chain {
     const info = f.blocks.items[b];
     const t = f.terminator(b);
     if (t.op != .branch or t.rhs == t.aux) return null;
-    const sequence = describe(f, t.lhs, Private{ .uses = uses, .from = info.inst_start, .to = info.inst_end - 1 }) orelse return null;
+    const sequence = describe(f, t.lhs, Private{
+        .uses = uses,
+        .from = info.inst_start,
+        .to = info.inst_end - 1,
+    }) orelse return null;
     var extra: ?u32 = 0;
     for (info.inst_start + 1..info.inst_end - 1) |i| {
         const op = f.insts.items(.op)[i];
@@ -436,7 +483,7 @@ fn example(a: A, ops: [2]ssa.Op, through: bool, common: bool, second: Second) !F
 }
 
 fn branches(f: *const F) usize {
-    return std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch);
+    return mem.countScalar(ssa.Op, f.insts.items(.op), .branch);
 }
 
 test "two questions with one way out are one branch, whichever answers lead there" {
@@ -444,35 +491,49 @@ test "two questions with one way out are one branch, whichever answers lead ther
     const compares = [_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
     const max = std.math.maxInt(u64);
     const sides = [_][2]u64{ .{ 7, 7 }, .{ 7, 8 }, .{ 8, 7 }, .{ max, 0 }, .{ 0, max }, .{ 1 << 63, 1 } };
-    for (compares) |one| for (compares) |two| for (0..4) |way| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const before = try example(a, .{ one, two }, way & 1 != 0, way & 2 != 0, .comparison);
-        var after = try before.clone(a);
-        try t.expect(try run(a, &after, a));
-        try ssa.validateFunc(a, &after, null);
-        try t.expectEqual(1, branches(&after));
-        const m: ssa.Module = .{};
-        for (sides) |l| for (sides) |r| {
-            const args = [_]ssa.Interp.Value{ .{ .word = l[0] }, .{ .word = l[1] }, .{ .word = r[0] }, .{ .word = r[1] }, .unknown };
-            var i = ssa.Interp.init(a, &m, .{});
-            var j = ssa.Interp.init(a, &m, .{});
-            try t.expectEqual(try (try i.run(&before, &args)).bits(), try (try j.run(&after, &args)).bits());
-        };
-    };
+    for (compares) |one| {
+        for (compares) |two| {
+            for (0..4) |way| {
+                var arena = heap.ArenaAllocator.init(t.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const before = try example(a, .{ one, two }, way & 1 != 0, way & 2 != 0, .comparison);
+                var after = try before.clone(a);
+                try t.expect(try run(a, &after, a));
+                try ssa.validateFunc(a, &after, null);
+                try t.expectEqual(1, branches(&after));
+                const m: ssa.Module = .{};
+                for (sides) |l| {
+                    for (sides) |r| {
+                        const args = [_]ssa.Interp.Value{
+                            .{ .word = l[0] }, .{ .word = l[1] }, .{ .word = r[0] }, .{ .word = r[1] },
+                            .unknown,
+                        };
+                        var i = ssa.Interp.init(a, &m, .{});
+                        var j = ssa.Interp.init(a, &m, .{});
+                        try t.expectEqual(
+                            try (try i.run(&before, &args)).bits(),
+                            try (try j.run(&after, &args)).bits(),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "the second question stays behind its branch if it does more than compare" {
     const t = std.testing;
-    for (std.enums.values(Second)) |second| for (0..4) |way| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var f = try example(a, .{ .cmp_ult, .cmp_lt }, way & 1 != 0, way & 2 != 0, second);
-        try t.expectEqual(second == .comparison, try run(a, &f, a));
-        try t.expectEqual(if (second == .comparison) @as(usize, 1) else 2, branches(&f));
-    };
+    for (std.enums.values(Second)) |second| {
+        for (0..4) |way| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var f = try example(a, .{ .cmp_ult, .cmp_lt }, way & 1 != 0, way & 2 != 0, second);
+            try t.expectEqual(second == .comparison, try run(a, &f, a));
+            try t.expectEqual(if (second == .comparison) @as(usize, 1) else 2, branches(&f));
+        }
+    }
 }
 
 test "a sequence has at most one part that can only be first, and four comparisons" {
@@ -491,7 +552,7 @@ test "two questions about one word are one about its distance from the first end
     const t = std.testing;
     // The questions in both orders, and each with the answer that goes on.
     for (0..8) |way| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "range", &.{.u64}, .u64);
@@ -500,7 +561,10 @@ test "two questions about one word are one about its distance from the first end
         const asks = try b.createBlock();
         const inside = try b.createBlock();
         const outside = try b.createBlock();
-        for ([_]bool{ way & 1 == 0, way & 1 != 0 }, [_]Block{ asks, inside }, [_]bool{ way & 2 != 0, way & 4 != 0 }) |low, next, turned| {
+        for ([_]bool{
+            way & 1 == 0,
+            way & 1 != 0,
+        }, [_]Block{ asks, inside }, [_]bool{ way & 2 != 0, way & 4 != 0 }) |low, next, turned| {
             const end = try b.constU64(if (low) 40 else 90);
             // `turned` asks whether it is outside.
             const l, const r = if (low != turned) .{ end, x } else .{ x, end };
@@ -521,7 +585,10 @@ test "two questions about one word are one about its distance from the first end
         const m: ssa.Module = .{};
         for ([_]u64{ 0, 39, 40, 41, 89, 90, 91, 130, 1 << 63, std.math.maxInt(u64) }) |word_| {
             var i = ssa.Interp.init(a, &m, .{});
-            try t.expectEqual(@intFromBool(word_ >= 40 and word_ <= 90), try (try i.run(&after, &.{.{ .word = word_ }})).bits());
+            try t.expectEqual(
+                @intFromBool(word_ >= 40 and word_ <= 90),
+                try (try i.run(&after, &.{.{ .word = word_ }})).bits(),
+            );
         }
     }
 }

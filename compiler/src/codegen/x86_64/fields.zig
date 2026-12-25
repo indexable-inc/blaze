@@ -29,7 +29,12 @@ pub const Layout = struct {
             const offset: i128 = switch (f.target) {
                 .code, .global => |v| v,
                 .absolute => |v| v,
-                .symbol => |id| if (l.slots.len == 0) @as(u64, id) * 8 else if (id < l.slots.len) l.slots[id] else return error.InvalidPatch,
+                .symbol => |id| if (l.slots.len == 0)
+                    @as(u64, id) * 8
+                else if (id < l.slots.len)
+                    l.slots[id]
+                else
+                    return error.InvalidPatch,
                 .thread => |v| @as(u64, try l.threads.offset(v.number)) + v.offset,
                 .tls_index => (l.tls_index orelse return error.InvalidPatch) - l.data,
             };
@@ -65,5 +70,10 @@ pub const Layout = struct {
 };
 
 fn write(comptime T: type, out: []u8, value: i128) !void {
-    std.mem.writeInt(T, out[0..@sizeOf(T)], std.math.cast(T, value) orelse return error.ObjectRelocationOverflow, .little);
+    std.mem.writeInt(
+        T,
+        out[0..@sizeOf(T)],
+        std.math.cast(T, value) orelse return error.ObjectRelocationOverflow,
+        .little,
+    );
 }

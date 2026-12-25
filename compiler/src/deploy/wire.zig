@@ -4,6 +4,7 @@ const domainHash = @import("../store/bundle.zig").keyedDomainHash;
 const read = std.mem.readInt;
 const write = std.mem.writeInt;
 const Bytes = []const u8;
+const mem = std.mem;
 const Key = [32]u8;
 const Tag = [16]u8;
 
@@ -29,7 +30,7 @@ fn tag(domain: Bytes, key: *const Key, prefix: Bytes, payload: Bytes) Tag {
 }
 
 pub fn encode(buf: *[mtu]u8, key: Key, f: Frame) !Bytes {
-    if (std.mem.allEqual(u8, &key, 0)) return error.InvalidKey;
+    if (mem.allEqual(u8, &key, 0)) return error.InvalidKey;
     if (f.payload.len > chunk) return error.InvalidLength;
     const n: u16 = @intCast(inner + f.payload.len);
     const sc = buf[outer..][0..n];
@@ -56,17 +57,20 @@ pub fn encode(buf: *[mtu]u8, key: Key, f: Frame) !Bytes {
 
 /// The returned payload borrows the datagram. Session ordering belongs to the caller.
 pub fn decode(bytes: Bytes, key: Key) !Frame {
-    if (std.mem.allEqual(u8, &key, 0)) return error.InvalidKey;
+    if (mem.allEqual(u8, &key, 0)) return error.InvalidKey;
     if (bytes.len < outer + inner or bytes.len > mtu) return error.InvalidLength;
     const sc = bytes[outer..];
     if (read(u16, bytes[10..12], .little) != sc.len or
         read(u32, bytes[32..36], .little) != sc.len or
         read(u32, sc[40..44], .little) != sc.len - inner) return error.InvalidLength;
     if (!std.crypto.timing_safe.eql(Tag, bytes[36..52].*, tag("IXTP01-DGRAM-v1", &key, bytes[0..36], sc)) or
-        !std.crypto.timing_safe.eql(Tag, sc[48..64].*, tag("SC01-FRAME-v1", &key, sc[0..48], sc[inner..]))) return error.InvalidMac;
+        !std.crypto.timing_safe.eql(Tag, sc[48..64].*, tag("SC01-FRAME-v1", &key, sc[0..48], sc[inner..])))
+    {
+        return error.InvalidMac;
+    }
     const seq = read(u64, bytes[20..28], .little);
-    if (!std.mem.eql(u8, bytes[0..10], shard) or read(u32, bytes[28..32], .little) != 0 or
-        !std.mem.eql(u8, sc[0..5], magic) or !std.mem.eql(u8, sc[8..24], destination) or
+    if (!mem.eql(u8, bytes[0..10], shard) or read(u32, bytes[28..32], .little) != 0 or
+        !mem.eql(u8, sc[0..5], magic) or !mem.eql(u8, sc[8..24], destination) or
         read(u64, sc[24..32], .little) != 0 or read(u64, sc[32..40], .little) != seq or
         read(u32, sc[44..48], .little) != 0) return error.InvalidFrame;
     return .{

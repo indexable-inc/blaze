@@ -30,6 +30,7 @@ fn Walk(comptime Q: type) type {
                 if (try w.part(try w.q.typeOf(f))) return true;
             return false;
         }
+
         fn part(w: *Self, t: Term) anyerror!bool {
             if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
@@ -64,6 +65,7 @@ fn Walk(comptime Q: type) type {
             for ((try w.q.adt(d)).variants) |variant| for (variant.fields) |f| try w.mark(out, try w.q.typeOf(f));
             return out;
         }
+
         fn mark(w: *Self, out: []bool, t: Term) anyerror!void {
             if (!w.q.types.flags(t).has_param) return;
             if (w.depth == ty.nesting_limit) return error.FoldOverflow;

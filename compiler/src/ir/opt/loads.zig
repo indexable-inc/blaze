@@ -18,6 +18,8 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const heap = std.heap;
+const mem = std.mem;
 
 /// Which memory there is: the last write, or the block where different ones meet.
 const Version = u32;
@@ -32,15 +34,16 @@ const Memory = struct {
     before: []Version,
     out: []Version,
     owner: []Block,
-    /// Exclusive inputs whose address nobody keeps: only loads and stores of this function use it, and calls that borrow
-    /// it. No other call can reach their bytes, and no access to an address that was not made from them.
+    /// Exclusive inputs whose address nobody keeps: only loads and stores of this function use it, and calls that
+    /// borrow it. No other call can reach their bytes, and no access to an address that was not made from them.
     unshared: u32 = 0,
     /// The blocks that one search went through.
     seen: []u32,
     epoch: u32 = 0,
     queue: []Block,
     fuel: usize,
-    /// Stack slots that only direct loads and stores reach. Nothing else sees them, so they are not part of this memory.
+    /// Stack slots that only direct loads and stores reach. Nothing else sees them, so they are not part of this
+    /// memory.
     own: Bitset,
     /// At the start of each block.
     in: []Version,
@@ -71,9 +74,11 @@ const Memory = struct {
         @memset(m.out, NONE);
         for (order) |b| {
             const info = f.blocks.items[b];
-            for (info.inst_start + 1..info.inst_end) |i| if (m.writes(i)) {
-                last_write[b] = @intCast(i);
-            };
+            for (info.inst_start + 1..info.inst_end) |i| {
+                if (m.writes(i)) {
+                    last_write[b] = @intCast(i);
+                }
+            }
         }
         m.in[0] = m.met(0);
         // Each round either changes nothing or finds one more meeting.
@@ -99,10 +104,12 @@ const Memory = struct {
         for (order) |b| {
             var version = m.in[b];
             const info = f.blocks.items[b];
-            for (info.inst_start + 1..info.inst_end) |i| if (m.writes(i)) {
-                m.before[i] = version;
-                version = @intCast(i);
-            };
+            for (info.inst_start + 1..info.inst_end) |i| {
+                if (m.writes(i)) {
+                    m.before[i] = version;
+                    version = @intCast(i);
+                }
+            }
             m.out[b] = version;
         }
         m.unshared = m.unsharedInputs();
@@ -124,7 +131,11 @@ const Memory = struct {
                     // The address of an access, and an address made from it, which has the same origin.
                     .load8, .load16, .load32, .load64, .load128 => continue,
                     .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
-                    .copy, .reinterpret, .add, .gep => if (Place.of(f, @intCast(i), true).from == Place.of(f, use.value, true).from) continue,
+                    .copy, .reinterpret, .add, .gep => if (Place.of(
+                        f,
+                        @intCast(i),
+                        true,
+                    ).from == Place.of(f, use.value, true).from) continue,
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
                     .call => if (m.borrows(i, use.value)) continue,
                     else => {},
@@ -137,14 +148,20 @@ const Memory = struct {
 
     /// Whether the callee of call `i` forgets the address `v` when it is done, wherever the call passes it.
     fn borrows(m: *const Memory, i: usize, v: Id) bool {
-        for (m.f.callArgsOf(i), 0..) |arg, k| if (arg == v and !ssa.Attributes.takes(m.callees, .lent, m.f, i, k)) return false;
+        for (m.f.callArgsOf(i), 0..) |arg, k| {
+            if (arg == v and !ssa.Attributes.takes(m.callees, .lent, m.f, i, k)) return false;
+        }
         return true;
     }
 
     /// Whether the callee of call `i` may write by way of an address that was made from what `load` reads.
     fn passes(m: *const Memory, i: Id, load: Access) bool {
         for (m.f.callArgsOf(i), 0..) |arg, k| {
-            if (Place.of(m.f, arg, true).from == load.origin.from and !ssa.Attributes.takes(m.callees, .unwritten, m.f, i, k)) return true;
+            if (Place.of(m.f, arg, true).from == load.origin.from and
+                !ssa.Attributes.takes(m.callees, .unwritten, m.f, i, k))
+            {
+                return true;
+            }
         }
         return false;
     }
@@ -152,7 +169,9 @@ const Memory = struct {
     /// Whether the address is made from an input that nobody outside this function has while no call borrows it.
     fn alone(m: *const Memory, access: Access) bool {
         const from = m.f.insts.get(access.origin.from);
-        return from.op == .param and from.aux < ssa.MAX_PARAMS and m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0;
+        return from.op == .param and
+            from.aux < ssa.MAX_PARAMS and
+            m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0;
     }
 
     /// Whether write `i` may change what `load` reads. Both belong to one activation, and the address of the load
@@ -184,7 +203,8 @@ const Memory = struct {
                 if (m.touches(version, load)) return version;
                 version = m.before[version];
             } else version = m.above(@intCast(version - m.f.insts.len), load, made) orelse {
-                // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it promised.
+                // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it
+                // promised.
                 const offset = std.math.cast(u32, load.origin.at) orelse return version;
                 // The address of an element is what its parts are, and they may be older than their sum.
                 if (Address.of(m.f, load.ptr)) |parts| {
@@ -282,8 +302,18 @@ const Key = struct {
 
     fn of(f: *const F, op: ssa.Op, ty: ssa.IrType, access: Access, version: Version) Key {
         if (Address.of(f, access.ptr)) |sum|
-            return .{ .op = op, .ty = ty, .from = sum.parts[0], .at = sum.at +% access.offset, .other = sum.parts[1], .by = sum.scale, .version = version };
-        if (access.origin.known) return .{ .op = op, .ty = ty, .from = access.origin.from, .at = access.origin.at, .version = version };
+            return .{
+                .op = op,
+                .ty = ty,
+                .from = sum.parts[0],
+                .at = sum.at +% access.offset,
+                .other = sum.parts[1],
+                .by = sum.scale,
+                .version = version,
+            };
+        if (access.origin.known) {
+            return .{ .op = op, .ty = ty, .from = access.origin.from, .at = access.origin.at, .version = version };
+        }
         return .{ .op = op, .ty = ty, .from = access.ptr, .at = access.offset, .version = version };
     }
 };
@@ -339,22 +369,27 @@ fn forwardJoin(a: A, f: *F, m: *const Memory, plan: *Plan, b: Block, i: Id) !voi
     try f.phi_incomings.appendSlice(a, values[0..preds.len]);
     const word = try plan.emit(.{ .op = .phi, .ty = .u64, .lhs = at, .rhs = phi.rhs, .aux = b });
     try plan.stage(f.blocks.items[b].inst_start + 1, .insert);
-    const result = if (width == 8) word else try plan.immediate(.bit_and, word, @as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * width));
+    const result = if (width == 8)
+        word
+    else
+        try plan.immediate(.bit_and, word, @as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * width));
     try plan.replace(i, result);
 }
 
 /// Leaves a copy, constant or incoming value where the load was.
 pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
-    var arena = std.heap.ArenaAllocator.init(scratch);
+    var arena = heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const a = arena.allocator();
     var loads: usize = 0;
     var first: usize = 0;
-    for (f.insts.items(.op), 0..) |op, i| if (op.isLoad()) {
-        loads += 1;
-        if (loads == 2) break;
-        first = i;
-    };
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op.isLoad()) {
+            loads += 1;
+            if (loads == 2) break;
+            first = i;
+        }
+    }
     if (loads == 0) return false;
     var changed = if (module) |all| try constants(gpa, f, all, a) else false;
     if (loads == 1) {
@@ -382,7 +417,15 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
                 if (x.op != .store64 and x.op != .store128) continue;
                 const ty = f.insts.items(.ty)[x.rhs];
                 const op: ssa.Op = if (x.op == .store128) .load128 else .load64;
-                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .of(f, op, ty, .init(f, x.lhs, x.aux, op.accessWidth()), version), .{ .value = x.rhs, .block = b });
+                if (x.op == .store128 or ty == .u64 or ty == .ptr) {
+                    try held.put(a, .of(
+                        f,
+                        op,
+                        ty,
+                        .init(f, x.lhs, x.aux, op.accessWidth()),
+                        version,
+                    ), .{ .value = x.rhs, .block = b });
+                }
                 continue;
             }
             if (!x.op.isLoad()) continue;
@@ -427,7 +470,10 @@ fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
         const address = for (data.pointers) |p| {
             if (p.at + module.word > at and p.at < at + width) break p;
         } else {
-            _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[@intCast(offset)..][0..width], .little)));
+            _ = try plan.emit(ssa.Inst.makeConst(
+                x.ty,
+                mem.readVarInt(u64, data.bytes[@intCast(offset)..][0..width], .little),
+            ));
             try plan.stage(@intCast(i), .replace);
             continue;
         };
@@ -460,7 +506,7 @@ fn place(p: ssa.DataPointer) ?ssa.Inst {
 
 test "a load of a constant is the constant, but not where the linker writes" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -492,7 +538,7 @@ test "a load of a constant is the constant, but not where the linker writes" {
         try t.expect(x.op != .load8 and (x.op != .load64 or x.rhs == 16));
         if (x.op == .load32) seen += 1;
         if (x.op == .const_u64) switch (x.constVal()) {
-            1, 2, 'a', ';', std.mem.readInt(u64, "headword", .little) => {},
+            1, 2, 'a', ';', mem.readInt(u64, "headword", .little) => {},
             else => return error.WrongConstant,
         };
     }
@@ -501,10 +547,25 @@ test "a load of a constant is the constant, but not where the linker writes" {
 
 test "a load indexed by a phi reads the low bytes of the last store on every incoming edge" {
     const t = std.testing;
-    const Case = enum { byte, constant, half, int, word, both, other_index, other_offset, scaled, ancestor, clobber, join_write, fence, short };
+    const Case = enum {
+        byte,
+        constant,
+        half,
+        int,
+        word,
+        both,
+        other_index,
+        other_offset,
+        scaled,
+        ancestor,
+        clobber,
+        join_write,
+        fence,
+        short,
+    };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "edge", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
@@ -556,7 +617,7 @@ test "a load indexed by a phi reads the low bytes of the last store on every inc
         });
         var f = try b.finish();
         // Incoming values are keyed by block, not by predecessor order.
-        std.mem.reverse(ssa.PhiIncoming, f.phi_incomings.items);
+        mem.reverse(ssa.PhiIncoming, f.phi_incomings.items);
         const mask: u64 = switch (case) {
             .byte, .constant => 0xff,
             .half => 0xffff,
@@ -570,7 +631,7 @@ test "a load indexed by a phi reads the low bytes of the last store on every inc
             try ssa.validateFunc(a, &f, null);
             if (mask == 0) continue;
             if (after) for (f.insts.items(.op)) |op| try t.expect(!op.isLoad());
-            if (after and case == .both) try t.expectEqual(3, std.mem.countScalar(ssa.Op, f.insts.items(.op), .phi));
+            if (after and case == .both) try t.expectEqual(3, mem.countScalar(ssa.Op, f.insts.items(.op), .phi));
             for (0..2) |edge| {
                 const words = [_]u64{ edge, 1, 9, 0xff00aa55_123456ab, 0xdeadbeef_4567dd82 };
                 var args: [words.len]ssa.Interp.Value = undefined;
@@ -588,7 +649,7 @@ test "a load is reused below it, and not where one way in writes" {
     const t = std.testing;
     for ([_]enum { nothing, beside, there }{ .nothing, .beside, .there }) |way| {
         const written = way == .there;
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "again", &.{ .ptr, .u64 }, .u64);
@@ -613,15 +674,21 @@ test "a load is reused below it, and not where one way in writes" {
         var f = try b.finish();
         try t.expectEqual(!written, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(@as(usize, if (written) 2 else 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        try t.expectEqual(@as(usize, if (written) 2 else 1), mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
 
 test "a load is reused under another name of its address, and not at another address" {
     const t = std.testing;
     // `while i < v.len() { v[i] }`: each use of the vector borrows it anew, and each borrow names a field anew.
-    for ([_]enum { borrowed, field, element, beside, unknown }{ .borrowed, .field, .element, .beside, .unknown }, [_]usize{ 1, 1, 1, 2, 2 }) |kind, left| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+    for ([_]enum { borrowed, field, element, beside, unknown }{
+        .borrowed,
+        .field,
+        .element,
+        .beside,
+        .unknown,
+    }, [_]usize{ 1, 1, 1, 2, 2 }) |kind, left| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "names", &.{ .u64, .u64 }, .u64);
@@ -640,66 +707,74 @@ test "a load is reused under another name of its address, and not at another add
         var f = try b.finish();
         try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        try t.expectEqual(left, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
 
 test "a load of an element is reused under another name of the slice or the index, and not at another index or after a write" {
     const t = std.testing;
     const Case = enum { same, swapped, scaled, moved, next, wider, stored };
-    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |turns| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var b = try ssa.SsaBuilder.init(a, "element", &.{ .u64, .u64 }, .u64);
-        const entry = try b.createBlock();
-        const top = try b.createBlock();
-        const below = try b.createBlock();
-        const out = try b.createBlock();
-        b.switchToBlock(entry);
-        const p = try b.param(0);
-        try b.writeVar(0, entry, try b.param(1));
-        try b.jump(top);
-        b.switchToBlock(top);
-        const i = try b.readVar(0, top);
-        const one = try b.constU64(1);
-        const first = try b.load64(try b.add(try b.know(p, .{ .nonzero = true }), i), 8);
-        // In a loop the index is another one each turn, and so is the word.
-        try b.writeVar(0, top, try b.add(i, one));
-        try b.branch(first, below, out);
-        b.switchToBlock(below);
-        const name = try b.know(p, .{ .nonzero = true });
-        const again = switch (case) {
-            .same => try b.load64(try b.know(try b.add(name, i), .{ .nonzero = true }), 8),
-            .swapped => try b.load64(try b.add(try b.add(i, one), name), 7),
-            .scaled => try b.load64(try b.reinterpret(try b.gep(try b.reinterpret(name, .ptr), i, 1), .u64), 8),
-            .moved => try b.load64(try b.add(try b.add(name, one), i), 7),
-            .next => try b.load64(try b.add(name, try b.add(i, one)), 8),
-            .wider => try b.load64(try b.gep(try b.reinterpret(name, .ptr), i, 8), 8),
-            .stored => word: {
-                try b.store64(try b.add(name, first), i, 0);
-                break :word try b.load64(try b.add(name, i), 8);
-            },
-        };
-        if (turns) try b.branch(again, top, out) else try b.jump(out);
-        b.switchToBlock(out);
-        try b.ret(first);
-        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
-        var f = try b.finish();
-        const once = switch (case) {
-            .same, .swapped, .scaled, .moved => true,
-            .next, .wider, .stored => false,
-        };
-        try t.expectEqual(once, try run(a, &f, &.{}, null, a));
-        try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(@as(usize, if (once) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
-    };
+    for (std.enums.values(Case)) |case| {
+        for ([_]bool{ false, true }) |turns| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var b = try ssa.SsaBuilder.init(a, "element", &.{ .u64, .u64 }, .u64);
+            const entry = try b.createBlock();
+            const top = try b.createBlock();
+            const below = try b.createBlock();
+            const out = try b.createBlock();
+            b.switchToBlock(entry);
+            const p = try b.param(0);
+            try b.writeVar(0, entry, try b.param(1));
+            try b.jump(top);
+            b.switchToBlock(top);
+            const i = try b.readVar(0, top);
+            const one = try b.constU64(1);
+            const first = try b.load64(try b.add(try b.know(p, .{ .nonzero = true }), i), 8);
+            // In a loop the index is another one each turn, and so is the word.
+            try b.writeVar(0, top, try b.add(i, one));
+            try b.branch(first, below, out);
+            b.switchToBlock(below);
+            const name = try b.know(p, .{ .nonzero = true });
+            const again = switch (case) {
+                .same => try b.load64(try b.know(try b.add(name, i), .{ .nonzero = true }), 8),
+                .swapped => try b.load64(try b.add(try b.add(i, one), name), 7),
+                .scaled => try b.load64(try b.reinterpret(try b.gep(try b.reinterpret(name, .ptr), i, 1), .u64), 8),
+                .moved => try b.load64(try b.add(try b.add(name, one), i), 7),
+                .next => try b.load64(try b.add(name, try b.add(i, one)), 8),
+                .wider => try b.load64(try b.gep(try b.reinterpret(name, .ptr), i, 8), 8),
+                .stored => word: {
+                    try b.store64(try b.add(name, first), i, 0);
+                    break :word try b.load64(try b.add(name, i), 8);
+                },
+            };
+            if (turns) try b.branch(again, top, out) else try b.jump(out);
+            b.switchToBlock(out);
+            try b.ret(first);
+            for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+            var f = try b.finish();
+            const once = switch (case) {
+                .same, .swapped, .scaled, .moved => true,
+                .next, .wider, .stored => false,
+            };
+            try t.expectEqual(once, try run(a, &f, &.{}, null, a));
+            try ssa.validateFunc(a, &f, null);
+            try t.expectEqual(@as(usize, if (once) 1 else 2), mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        }
+    }
 }
 
 test "what a shared argument covers is the same after a write elsewhere" {
     const t = std.testing;
-    for ([_]enum { shared, exclusive, past, slice, inlined }{ .shared, .exclusive, .past, .slice, .inlined }, [_]usize{ 1, 2, 2, 2, 2 }) |kind, left| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+    for ([_]enum { shared, exclusive, past, slice, inlined }{
+        .shared,
+        .exclusive,
+        .past,
+        .slice,
+        .inlined,
+    }, [_]usize{ 1, 2, 2, 2, 2 }) |kind, left| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "shared", &.{ .u64, .u64 }, .u64);
@@ -711,19 +786,26 @@ test "what a shared argument covers is the same after a write elsewhere" {
         try b.store64(out, first, 0);
         try b.ret(try b.mul(first, try b.load64(name, 16)));
         var f = try b.finish();
-        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), if (kind == .inlined) .copy else .param).?;
-        f.insts.items(.rhs)[at] = @bitCast(ssa.Borrow{ .input = 0, .frozen = kind != .exclusive, .exclusive = kind == .exclusive, .alignment = 8, .bytes = if (kind == .past) 23 else 24, .counted = kind == .slice });
+        const at = mem.findScalar(ssa.Op, f.insts.items(.op), if (kind == .inlined) .copy else .param).?;
+        f.insts.items(.rhs)[at] = @bitCast(ssa.Borrow{
+            .input = 0,
+            .frozen = kind != .exclusive,
+            .exclusive = kind == .exclusive,
+            .alignment = 8,
+            .bytes = if (kind == .past) 23 else 24,
+            .counted = kind == .slice,
+        });
         if (kind == .inlined) f.insts.items(.aux)[at] = 1;
         try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(left, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        try t.expectEqual(left, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
 }
 
 test "what orders memory ends what is known of it, and is never reused itself" {
     const t = std.testing;
     for (0..3) |kind| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "ordered", &.{ .ptr, .ptr }, .u64);
@@ -738,20 +820,38 @@ test "what orders memory ends what is known of it, and is never reused itself" {
         try b.ret(try b.add(try b.add(first, again), try b.load64(p, 0)));
         var f = try b.finish();
         try t.expect(!try run(a, &f, &.{}, null, a));
-        try t.expectEqual(2, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        try t.expectEqual(2, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
         try t.expectEqual(@as(usize, switch (kind) {
             0 => 1,
             1 => 0,
             else => 2,
-        }), std.mem.countScalar(ssa.Op, f.insts.items(.op), .atomic_load));
+        }), mem.countScalar(ssa.Op, f.insts.items(.op), .atomic_load));
     }
 }
 
 test "a write elsewhere does not end what is known of a load, and one to the same bytes does" {
     const t = std.testing;
-    const Case = enum { field, overlap, unique, shared, promised, behind, slice, call_elsewhere, call_here, call_anywhere, apart, taken, found, found_taken, lent, lent_written, marked };
+    const Case = enum {
+        field,
+        overlap,
+        unique,
+        shared,
+        promised,
+        behind,
+        slice,
+        call_elsewhere,
+        call_here,
+        call_anywhere,
+        apart,
+        taken,
+        found,
+        found_taken,
+        lent,
+        lent_written,
+        marked,
+    };
     for (std.enums.values(Case)) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "elsewhere", &.{ .ptr, .ptr, .u64 }, .u64);
@@ -765,7 +865,13 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
         const n = try b.param(2);
         // What is promised ends where the value ends, and of a slice it is not known where that is.
         if (case == .promised or case == .behind or case == .slice)
-            b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = if (case == .behind) 15 else 16, .counted = case == .slice });
+            b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{
+                .input = 0,
+                .frozen = true,
+                .alignment = 8,
+                .bytes = if (case == .behind) 15 else 16,
+                .counted = case == .slice,
+            });
         // The same place under two names.
         const field = try b.add(p, try b.constU64(8));
         const first = try b.load64(p, 8);
@@ -803,22 +909,39 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
             else => {},
         }
         const at: u8 = if (case == .call_here) 12 else 16;
-        const callees = [_]ssa.Attributes{ .{ .writes_only_arg0 = true, .written_first = at, .written_end = at + 4 }, .{}, .{ .lent = 2, .unwritten = 2 }, .{ .lent = 2 } };
+        const callees = [_]ssa.Attributes{
+            .{ .writes_only_arg0 = true, .written_first = at, .written_end = at + 4 },
+            .{},
+            .{ .lent = 2, .unwritten = 2 },
+            .{ .lent = 2 },
+        };
         const kept = switch (case) {
             .field, .unique, .promised, .call_elsewhere, .apart, .found, .lent, .marked => true,
-            .overlap, .shared, .behind, .slice, .call_here, .call_anywhere, .taken, .found_taken, .lent_written => false,
+            .overlap,
+            .shared,
+            .behind,
+            .slice,
+            .call_here,
+            .call_anywhere,
+            .taken,
+            .found_taken,
+            .lent_written,
+            => false,
         };
         errdefer std.debug.print("{s}\n", .{@tagName(case)});
         try t.expectEqual(kept, try run(a, &f, &callees, null, a));
         try ssa.validateFunc(a, &f, null);
         const pointers: usize = @intFromBool(case == .found or case == .found_taken or case == .marked);
-        try t.expectEqual(pointers + @as(usize, if (kept) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+        try t.expectEqual(
+            pointers + @as(usize, if (kept) 1 else 2),
+            mem.countScalar(ssa.Op, f.insts.items(.op), .load64),
+        );
     }
 }
 
 test "an address made in a loop is another one in each turn" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // for i in 0..n { sum += p[i]; p[i + 1] = sum; } The store is beside the load of its turn, and is the next one's.

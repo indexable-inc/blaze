@@ -9,11 +9,13 @@ pub fn add(h: *Hash, bytes: []const u8) void {
     h.update(&n);
     h.update(bytes);
 }
+
 pub fn finish(h: *Hash) Digest {
     var digest: Digest = undefined;
     h.final(&digest);
     return digest;
 }
+
 pub fn of(io: std.Io, dir: std.Io.Dir, path: []const u8) !Digest {
     const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
     defer file.close(io);

@@ -6,11 +6,15 @@ test "rust.flow a drop that ends nothing takes its flag with it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const made = try @import("../flow.zig").single(a, "fn f<T>(c:bool,x:T,y:T){if c {eat(x);} eat(y);} fn eat<T>(_:T){loop{}}" ++
-        " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} #[lang=\"drop\"] trait D{fn drop(&mut self);}");
+    const made = try @import("../flow.zig").single(
+        a,
+        "fn f<T>(c:bool,x:T,y:T){if c {eat(x);} eat(y);} fn eat<T>(_:T){loop{}}" ++
+            " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} #[lang=\"drop\"] trait D{fn drop(&mut self);}",
+    );
     const body = (try made.out).body;
     const Answer = struct {
         yes: bool,
+
         pub fn owes(s: @This(), _: anytype) !bool {
             return s.yes;
         }

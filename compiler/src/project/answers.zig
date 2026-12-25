@@ -4,6 +4,9 @@ const std = @import("std");
 const Io = std.Io;
 const S = []const u8;
 const Hash = std.crypto.hash.sha2.Sha256;
+const c = std.c;
+const fmt = std.fmt;
+const mem = std.mem;
 const Digest = [64]u8;
 pub const Programs = std.StringHashMapUnmanaged(Digest);
 const below = @import("../rust/paths.zig").below;
@@ -11,7 +14,7 @@ const below = @import("../rust/paths.zig").below;
 pub const Question = struct { kind: u8, given: S, absolute: S, missing: bool, digest: Digest };
 
 pub const Replay = struct {
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     io: Io,
     root: ?S = null,
     files: std.StringHashMapUnmanaged(Digest) = .empty,
@@ -22,28 +25,28 @@ pub const Replay = struct {
         const path = q.absolute;
         if (q.kind == 'p') {
             const digest = self.programs.get(path) orelse return false;
-            return !q.missing and std.mem.eql(u8, q.given, path) and std.mem.eql(u8, &digest, &q.digest);
+            return !q.missing and mem.eql(u8, q.given, path) and mem.eql(u8, &digest, &q.digest);
         }
-        if (q.given.len == 0 or path.len >= Io.Dir.max_path_bytes or std.mem.findScalar(u8, path, 0) != null) return false;
+        if (q.given.len == 0 or path.len >= Io.Dir.max_path_bytes or mem.findScalar(u8, path, 0) != null) return false;
         if (std.fs.path.isAbsolute(q.given)) {
-            if (!std.mem.eql(u8, path, q.given)) return false;
-        } else if (!std.mem.eql(u8, below(root, path) orelse return false, q.given)) return false;
+            if (!mem.eql(u8, path, q.given)) return false;
+        } else if (!mem.eql(u8, below(root, path) orelse return false, q.given)) return false;
         if (!self.contains(path)) return false;
         const digest = self.answer(q.kind, path) catch |err| return err == error.Absent and q.missing;
-        return !q.missing and std.mem.eql(u8, &digest, &q.digest);
+        return !q.missing and mem.eql(u8, &digest, &q.digest);
     }
 
     fn contains(self: *Replay, path: S) bool {
         const root = self.root orelse return false;
-        return std.mem.eql(u8, root, path) or below(root, path) != null;
+        return mem.eql(u8, root, path) or below(root, path) != null;
     }
 
     fn answer(self: *Replay, kind: u8, path: S) !Digest {
         const cwd = Io.Dir.cwd();
         var hash = Hash.init(.{});
         if (kind == 'w') {
-            if (!std.mem.eql(u8, path, self.root.?)) return error.InvalidPath;
-            return std.fmt.bytesToHex(hash.finalResult(), .lower);
+            if (!mem.eql(u8, path, self.root.?)) return error.InvalidPath;
+            return fmt.bytesToHex(hash.finalResult(), .lower);
         }
         const follow = switch (kind) {
             'l', 'r', 'N', 'V', 'T' => false,
@@ -54,7 +57,7 @@ pub const Replay = struct {
         // absent to us but forbidden to the sandbox.
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         var parent = std.fs.path.dirname(path) orelse return error.InvalidPath;
-        if (!std.mem.eql(u8, path, self.root.?)) {
+        if (!mem.eql(u8, path, self.root.?)) {
             while (true) {
                 _ = cwd.statFile(self.io, parent, .{ .follow_symlinks = false }) catch |err| {
                     if (err != error.FileNotFound) return err;
@@ -80,16 +83,23 @@ pub const Replay = struct {
             't', 'T' => {
                 const info = if (follow and stat.kind == .sym_link) try cwd.statFile(self.io, path, .{}) else stat;
                 var bytes: [16]u8 = undefined;
-                std.mem.writeInt(i128, &bytes, info.mtime.nanoseconds, .little);
+                mem.writeInt(i128, &bytes, info.mtime.nanoseconds, .little);
                 hash.update(&bytes);
             },
             'n', 'N', 'v', 'V' => {
                 if (comptime @import("builtin").os.tag != .macos) return error.UnknownQuestion;
-                var s: std.c.Stat = undefined;
-                if (std.c.fstatat(std.c.AT.FDCWD, try self.a.dupeSentinel(u8, path, 0), &s, if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.UnknownFile;
+                var s: c.Stat = undefined;
+                if (c.fstatat(
+                    c.AT.FDCWD,
+                    try self.a.dupeSentinel(u8, path, 0),
+                    &s,
+                    if (follow) 0 else c.AT.SYMLINK_NOFOLLOW,
+                ) != 0) {
+                    return error.UnknownFile;
+                }
                 switch (std.ascii.toLower(kind)) {
-                    'n' => hash.update(std.mem.asBytes(&@as(u64, s.ino))),
-                    'v' => hash.update(std.mem.asBytes(&@as(u64, @bitCast(@as(i64, s.dev))))),
+                    'n' => hash.update(mem.asBytes(&@as(u64, s.ino))),
+                    'v' => hash.update(mem.asBytes(&@as(u64, @bitCast(@as(i64, s.dev))))),
                     else => unreachable,
                 }
             },
@@ -97,8 +107,8 @@ pub const Replay = struct {
             'm', 'l' => {
                 const info = if (follow and stat.kind == .sym_link) try cwd.statFile(self.io, path, .{}) else stat;
                 var bytes: [12]u8 = undefined;
-                std.mem.writeInt(u32, bytes[0..4], @backingInt(info.permissions), .little);
-                std.mem.writeInt(u64, bytes[4..], info.size, .little);
+                mem.writeInt(u32, bytes[0..4], @backingInt(info.permissions), .little);
+                mem.writeInt(u64, bytes[4..], info.size, .little);
                 hash.update(&bytes);
             },
             'r' => {
@@ -109,7 +119,7 @@ pub const Replay = struct {
             'd' => try self.listing(path, &hash),
             else => return error.UnknownQuestion,
         }
-        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+        return fmt.bytesToHex(hash.finalResult(), .lower);
     }
 
     /// Only paths supplied by the build. A harness cannot authorize a read.
@@ -121,8 +131,8 @@ pub const Replay = struct {
         if (info.kind != .file) return error.NotRegularFile;
         var hash = Hash.init(.{});
         hash.update(&digest);
-        hash.update(std.mem.asBytes(&@backingInt(info.permissions)));
-        try self.programs.put(self.a, path, std.fmt.bytesToHex(hash.finalResult(), .lower));
+        hash.update(mem.asBytes(&@backingInt(info.permissions)));
+        try self.programs.put(self.a, path, fmt.bytesToHex(hash.finalResult(), .lower));
     }
 
     fn contents(self: *Replay, path: S, limit: u64) !Digest {
@@ -133,7 +143,9 @@ pub const Replay = struct {
         defer file.close(self.io);
         var buf: [32768]u8 = undefined;
         const stat = try file.stat(self.io);
-        if (stat.kind != .file or stat.size > limit or !self.contains(buf[0..try file.realPath(self.io, &buf)])) return error.NotPackageFile;
+        if (stat.kind != .file or stat.size > limit or !self.contains(buf[0..try file.realPath(self.io, &buf)])) {
+            return error.NotPackageFile;
+        }
         var hash = Hash.init(.{});
         var offset: u64 = 0;
         while (offset < stat.size) {
@@ -144,7 +156,7 @@ pub const Replay = struct {
         }
         if (try file.readPositionalAll(self.io, buf[0..1], offset) != 0) return error.FileChanged;
         if ((try file.stat(self.io)).size != stat.size) return error.FileChanged;
-        const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        const digest = fmt.bytesToHex(hash.finalResult(), .lower);
         try self.files.put(self.a, try self.a.dupe(u8, path), digest);
         return digest;
     }
@@ -160,7 +172,7 @@ pub const Replay = struct {
         var names: std.ArrayList(S) = .empty;
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| try names.append(a, try a.dupe(u8, entry.name));
-        std.mem.sort(S, names.items, {}, less);
+        mem.sort(S, names.items, {}, less);
         for (names.items) |name| {
             hash.update(name);
             hash.update("\x00");
@@ -168,6 +180,6 @@ pub const Replay = struct {
     }
 
     fn less(_: void, x: S, y: S) bool {
-        return std.mem.lessThan(u8, x, y);
+        return mem.lessThan(u8, x, y);
     }
 };

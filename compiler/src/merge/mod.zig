@@ -1,5 +1,7 @@
 const std = @import("std");
 const Text = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 pub const Piece = struct {
     text: Text,
     kind: Text = "",
@@ -27,25 +29,31 @@ const Error = A.Error;
 const lines = @import("lines.zig");
 const Index = std.StringHashMapUnmanaged(usize);
 const absent = std.math.maxInt(usize);
+
 fn eq(x: Text, y: Text) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
+
 fn identity(a: A, p: Piece) Error!Text {
-    return std.mem.concat(a, u8, &.{ p.kind, "\x00", p.key });
+    return mem.concat(a, u8, &.{ p.kind, "\x00", p.key });
 }
+
 fn offset(p: Piece) ?usize {
     if (p.name.len == 0) return null;
     const pos = @intFromPtr(p.name.ptr) -% @intFromPtr(p.text.ptr);
     if (pos > p.text.len or p.name.len > p.text.len - pos) return null;
     return pos;
 }
+
 fn renamed(a: A, p: Piece, name: Text) Error!Text {
     const i = offset(p) orelse return p.text;
-    return std.mem.concat(a, u8, &.{ p.text[0..i], name, p.text[i + p.name.len ..] });
+    return mem.concat(a, u8, &.{ p.text[0..i], name, p.text[i + p.name.len ..] });
 }
+
 fn shape(a: A, p: Piece) Error!Text {
-    return std.mem.concat(a, u8, &.{ p.kind, "\x00", try renamed(a, p, "\x00") });
+    return mem.concat(a, u8, &.{ p.kind, "\x00", try renamed(a, p, "\x00") });
 }
+
 fn index(a: A, items: []const Piece) Error!?Index {
     var map: Index = .empty;
     for (items, 0..) |p, i| {
@@ -55,13 +63,16 @@ fn index(a: A, items: []const Piece) Error!?Index {
     }
     return map;
 }
+
 fn path(a: A, parent: Text, p: Piece) Error!Text {
     if (p.key.len == 0) return parent;
-    return if (parent.len == 0) p.key else std.mem.concat(a, u8, &.{ parent, ".", p.key });
+    return if (parent.len == 0) p.key else mem.concat(a, u8, &.{ parent, ".", p.key });
 }
+
 fn tail(p: Piece) Text {
     return p.text[p.end orelse p.text.len ..];
 }
+
 fn container(p: Piece) bool {
     return p.children.len != 0 or p.end != null;
 }
@@ -112,10 +123,12 @@ const Alignment = struct {
         }
         return .{ .side = side, .by_base = b, .by_side = s, .moved = moved };
     }
+
     fn at(self: Alignment, i: usize) ?Piece {
         const j = self.by_base[i];
         return if (j == absent) null else self.side[j];
     }
+
     // Anchor each insertion to the next surviving sibling, including EOF.
     fn additions(self: Alignment, i: usize) []const Piece {
         const end = if (i == self.by_base.len) self.side.len else self.by_base[i];
@@ -124,6 +137,7 @@ const Alignment = struct {
         while (start > 0 and self.by_side[start - 1] == absent) start -= 1;
         return self.side[start..end];
     }
+
     fn order(self: Alignment, a: A) Error![]usize {
         const ids = try a.alloc(usize, self.by_base.len + 1);
         var n: usize = 0;
@@ -143,7 +157,8 @@ const Alignment = struct {
 };
 pub const Change = enum { added, removed, renamed, moved, signature, body, docs };
 pub const Row = struct { item: Text, change: Change, before: Text, after: Text, callers: ?[]const Text = null };
-fn compare(a: A, rows: *std.ArrayList(Row), item: Text, b: Piece, o: Piece, depth: usize) Error!void {
+
+fn compare(a: A, rows: *ArrayList(Row), item: Text, b: Piece, o: Piece, depth: usize) Error!void {
     if (eq(b.text, o.text)) return;
     const start = rows.items.len;
     if (depth < 128 and container(b) and container(o) and (try index(a, b.children)) != null) {
@@ -155,22 +170,40 @@ fn compare(a: A, rows: *std.ArrayList(Row), item: Text, b: Piece, o: Piece, dept
                 if (m.at(i)) |q| {
                     const j = m.by_base[i];
                     if (!eq(p.key, q.key) or j < next) {
-                        try rows.append(a, .{ .item = name, .before = p.text, .after = q.text, .change = if (eq(p.key, q.key)) .moved else .renamed });
+                        try rows.append(a, .{
+                            .item = name,
+                            .before = p.text,
+                            .after = q.text,
+                            .change = if (eq(p.key, q.key)) .moved else .renamed,
+                        });
                     } else try compare(a, rows, name, p, q, depth + 1);
                     next = @max(next, j);
                 } else try rows.append(a, .{ .item = name, .before = p.text, .after = "", .change = .removed });
             }
             for (o.children, m.by_side) |p, i| {
-                if (i == absent) try rows.append(a, .{ .item = try path(a, item, p), .before = "", .after = p.text, .change = .added });
+                if (i == absent) {
+                    try rows.append(a, .{
+                        .item = try path(a, item, p),
+                        .before = "",
+                        .after = p.text,
+                        .change = .added,
+                    });
+                }
             }
             if (rows.items.len != start and eq(b.text[0..b.begin], o.text[0..o.begin]) and eq(tail(b), tail(o))) return;
         }
     }
-    const change: Change = if (!eq(b.signature, o.signature)) .signature else if (!eq(b.docs, o.docs) and eq(b.text[b.docs.len..], o.text[o.docs.len..])) .docs else .body;
+    const change: Change = if (!eq(b.signature, o.signature))
+        .signature
+    else if (!eq(b.docs, o.docs) and eq(b.text[b.docs.len..], o.text[o.docs.len..]))
+        .docs
+    else
+        .body;
     try rows.append(a, .{ .item = item, .before = b.text, .after = o.text, .change = change });
 }
+
 pub fn diff(a: A, base: Piece, other: Piece) Error![]const Row {
-    var rows: std.ArrayList(Row) = .empty;
+    var rows: ArrayList(Row) = .empty;
     try compare(a, &rows, base.key, base, other, 0);
     return rows.items;
 }
@@ -179,14 +212,17 @@ pub const Conflict = struct { item: Text, base: Text, ours: Text, theirs: Text, 
 pub const Result = struct { text: Text, conflicts: []const Conflict = &.{}, used_lines: bool = false };
 const Context = struct {
     a: A,
-    out: std.ArrayList(u8) = .empty,
-    problems: std.ArrayList(Conflict) = .empty,
+    out: ArrayList(u8) = .empty,
+    problems: ArrayList(Conflict) = .empty,
+
     pub fn write(c: *Context, text: Text) Error!void {
         try c.out.appendSlice(c.a, text);
     }
+
     fn newline(c: *Context) Error!void {
         if (c.out.items.len != 0 and c.out.items[c.out.items.len - 1] != '\n') try c.write("\n");
     }
+
     pub fn conflict(c: *Context, item: Text, b: Text, o: Text, t: Text, why: Text) Error!void {
         try c.problems.append(c.a, .{ .item = item, .base = b, .ours = o, .theirs = t, .why = why });
         try c.newline();
@@ -201,19 +237,27 @@ const Context = struct {
         try c.newline();
         try c.marker(">>>>>>> theirs", item);
     }
+
     fn marker(c: *Context, label: Text, item: Text) Error!void {
         try c.write(label);
         if (item.len != 0) {
             try c.write(" ");
-            try c.write(item[0 .. std.mem.findAny(u8, item, "\r\n") orelse item.len]);
+            try c.write(item[0 .. mem.findAny(u8, item, "\r\n") orelse item.len]);
         }
         try c.write("\n");
     }
+
     fn leaf(c: *Context, item: Text, b: Piece, o: Piece, t: Piece) Error!void {
         const start = c.out.items.len;
         const count = c.problems.items.len;
         if (b.statements.len != 0 and o.statements.len != 0 and t.statements.len != 0) {
-            try lines.mergeSpans(c, item, .{ .text = b.text, .offsets = b.statements }, .{ .text = o.text, .offsets = o.statements }, .{ .text = t.text, .offsets = t.statements });
+            try lines.mergeSpans(
+                c,
+                item,
+                .{ .text = b.text, .offsets = b.statements },
+                .{ .text = o.text, .offsets = o.statements },
+                .{ .text = t.text, .offsets = t.statements },
+            );
             if (count == c.problems.items.len) return;
             c.out.shrinkRetainingCapacity(start);
             c.problems.shrinkRetainingCapacity(count);
@@ -224,17 +268,21 @@ const Context = struct {
         c.problems.shrinkRetainingCapacity(count);
         try c.conflict(item, b.text, o.text, t.text, "overlapping edits");
     }
+
     fn raw(c: *Context, item: Text, b: Text, o: Text, t: Text) Error!void {
         if (simple(b, o, t)) |x| return c.write(x);
         return lines.merge(c, item, b, o, t);
     }
+
     fn node(c: *Context, item: Text, b: Piece, o: Piece, t: Piece, depth: usize) Error!void {
         if (simple(b.text, o.text, t.text)) |x| return c.write(x);
         const left = !eq(b.key, o.key);
         const right = !eq(b.key, t.key);
         if (left or right) {
             const edit = if (left) t else o;
-            if ((left and right) or offset(edit) == null) return c.conflict(item, b.text, o.text, t.text, "incompatible rename");
+            if ((left and right) or offset(edit) == null) {
+                return c.conflict(item, b.text, o.text, t.text, "incompatible rename");
+            }
             return c.write(try renamed(c.a, edit, if (left) o.name else t.name));
         }
         if (depth >= 128 or !container(b) or !container(o) or !container(t)) return c.leaf(item, b, o, t);
@@ -245,8 +293,10 @@ const Context = struct {
         const l = try Alignment.init(c.a, b.children, o.children, ours.?);
         const r = try Alignment.init(c.a, b.children, t.children, theirs.?);
         const order = try (if (l.moved) l else r).order(c.a);
-        if (l.moved and r.moved and !std.mem.eql(usize, order, try r.order(c.a))) return c.conflict(item, b.text, o.text, t.text, "concurrent reorder");
-        var events: std.ArrayList(Event) = .empty;
+        if (l.moved and r.moved and !mem.eql(usize, order, try r.order(c.a))) {
+            return c.conflict(item, b.text, o.text, t.text, "concurrent reorder");
+        }
+        var events: ArrayList(Event) = .empty;
         const ordered = b.ordered or o.ordered or t.ordered;
         for (order, 0..) |id, pos| {
             const k = if (l.moved or r.moved) id else pos;
@@ -261,14 +311,18 @@ const Context = struct {
                 for (xs) |x| {
                     const other = theirs.?.get(try identity(c.a, x));
                     if (other) |n| {
-                        if (r.by_side[n] != absent or ordered) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        if (r.by_side[n] != absent or ordered) {
+                            return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        }
                     }
                     try events.append(c.a, .{ .o = x, .t = if (other) |n| t.children[n] else null });
                 }
                 for (ys) |y| {
                     const other = ours.?.get(try identity(c.a, y));
                     if (other) |n| {
-                        if (l.by_side[n] != absent or ordered) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        if (l.by_side[n] != absent or ordered) {
+                            return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        }
                     } else try events.append(c.a, .{ .t = y });
                 }
             }
@@ -281,7 +335,7 @@ const Context = struct {
             if (y == null and eq(p.text, x.?.text)) continue;
             try events.append(c.a, .{ .b = p, .o = x, .t = y });
         }
-        if (b.sorted and o.sorted and t.sorted) std.mem.sort(Event, events.items, {}, Event.less);
+        if (b.sorted and o.sorted and t.sorted) mem.sort(Event, events.items, {}, Event.less);
         try c.raw(item, b.text[0..b.begin], o.text[0..o.begin], t.text[0..t.begin]);
         var prev: ?Piece = null;
         for (events.items) |e| {
@@ -289,7 +343,11 @@ const Context = struct {
             if (prev) |q| {
                 if (p.text.len != 0 and q.text.len != 0) {
                     const sep = if (q.terminator.len != 0) q.terminator else b.separator;
-                    if (eq(sep, "\n")) try c.newline() else if (sep.len != 0 and !std.mem.endsWith(u8, std.mem.trimEnd(u8, c.out.items, " \t\r\n"), sep)) try c.write(sep);
+                    if (eq(sep, "\n")) {
+                        try c.newline();
+                    } else if (sep.len != 0 and !mem.endsWith(u8, mem.trimEnd(u8, c.out.items, " \t\r\n"), sep)) {
+                        try c.write(sep);
+                    }
                 }
             }
             try e.emit(c, try path(c.a, item, p), depth + 1);
@@ -304,39 +362,54 @@ fn simple(b: Text, o: Text, t: Text) ?Text {
     if (eq(b, o)) return t;
     return null;
 }
+
 fn join(a: A, items: []const Piece) Error!Text {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     for (items) |p| try out.appendSlice(a, p.text);
     return out.items;
 }
+
 const Event = struct {
     b: ?Piece = null,
     o: ?Piece = null,
     t: ?Piece = null,
     reason: Text = "same key added differently",
+
     fn source(e: Event) Piece {
         if (e.b) |b| {
             if (e.o) |o| if (eq(o.text, b.text)) return e.t orelse o;
         }
         return e.o orelse e.t.?;
     }
+
     fn less(_: void, x: Event, y: Event) bool {
-        return std.mem.lessThan(u8, x.source().key, y.source().key);
+        return mem.lessThan(u8, x.source().key, y.source().key);
     }
+
     fn emit(e: Event, c: *Context, item: Text, depth: usize) Error!void {
         if (e.b) |b| {
             if (e.o != null and e.t != null) return c.node(item, b, e.o.?, e.t.?, depth);
-            return c.conflict(item, b.text, if (e.o) |p| p.text else "", if (e.t) |p| p.text else "", "deletion against edit");
+            return c.conflict(
+                item,
+                b.text,
+                if (e.o) |p| p.text else "",
+                if (e.t) |p| p.text else "",
+                "deletion against edit",
+            );
         }
-        if (e.o != null and e.t != null and !eq(e.o.?.text, e.t.?.text)) return c.conflict(item, "", e.o.?.text, e.t.?.text, e.reason);
+        if (e.o != null and e.t != null and !eq(e.o.?.text, e.t.?.text)) {
+            return c.conflict(item, "", e.o.?.text, e.t.?.text, e.reason);
+        }
         try c.write(e.source().text);
     }
 };
+
 pub fn mergeLines(a: A, b: Text, o: Text, t: Text) Error!Result {
     var c: Context = .{ .a = a };
     try c.raw("", b, o, t);
     return .{ .text = c.out.items, .conflicts = c.problems.items, .used_lines = true };
 }
+
 pub fn merge(a: A, b: Piece, o: Piece, t: Piece) Error!Result {
     var c: Context = .{ .a = a };
     try c.node(b.key, b, o, t, 0);
@@ -344,7 +417,7 @@ pub fn merge(a: A, b: Piece, o: Piece, t: Piece) Error!Result {
 }
 
 fn preserved(expected: Piece, actual: Piece) bool {
-    if (!std.mem.startsWith(u8, actual.text, expected.text)) return false;
+    if (!mem.startsWith(u8, actual.text, expected.text)) return false;
     const extra = actual.text[expected.text.len..];
     return extra.len == 0 or eq(extra, expected.terminator);
 }

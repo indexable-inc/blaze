@@ -3,8 +3,12 @@ const t = std.testing;
 const items = @import("mod.zig");
 const fixture = @import("fixture.zig");
 const ty = @import("../types/ty.zig");
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
 const DB = items.Database(fixture.Crate);
-fn database(a: std.mem.Allocator, source: []const u8) !DB {
+
+fn database(a: mem.Allocator, source: []const u8) !DB {
     const symbols = try a.create(@import("../symbols.zig").Symbols);
     try symbols.init(a);
     const global = try a.create(ty.Global);
@@ -15,7 +19,7 @@ fn database(a: std.mem.Allocator, source: []const u8) !DB {
 }
 
 test "rust.items signatures and definitions through parser tables" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -29,7 +33,8 @@ test "rust.items signatures and definitions through parser tables" {
     );
     var q = db.worker(a, 0);
     const c = db.crates.unkept[0];
-    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
+    errdefer for (q.faults.items) |f|
+        debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     try q.buildIndex();
     try t.expect((try q.adt(c.named("B"))).repr.c);
@@ -50,7 +55,7 @@ test "rust.items signatures and definitions through parser tables" {
 }
 
 test "rust.items defaults, constants, objects, bounds and opacities" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -68,7 +73,8 @@ test "rust.items defaults, constants, objects, bounds and opacities" {
     );
     var q = db.worker(a, 0);
     const c = db.crates.unkept[0];
-    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
+    errdefer for (q.faults.items) |f|
+        debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     for ([_]u32{ 4, 3 }, [_][]const u8{ "Four", "Three" }) |expected, name| {
         const args = q.types.field(try q.typeOf(c.named(name)), .adt, .args);
@@ -86,7 +92,7 @@ test "rust.items defaults, constants, objects, bounds and opacities" {
 }
 
 test "rust.items errors are cached with paths and distinct pass codes" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -106,11 +112,13 @@ test "rust.items errors are cached with paths and distinct pass codes" {
     const defs = db.definitions;
     try t.expectError(error.Reported, items.check.coherence(&q, defs[defs.len - 2]));
     try t.expectError(error.Reported, items.check.orphan(&q, defs[defs.len - 1]));
-    for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, q.text(f.reason));
+    for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| {
+        try t.expectEqualStrings(code, q.text(f.reason));
+    }
 }
 
 test "rust.items incomplete headers preserve unrelated impl buckets" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -134,7 +142,7 @@ test "rust.items incomplete headers preserve unrelated impl buckets" {
 }
 
 test "rust.items concurrent query views export as one relocatable record" {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -145,12 +153,13 @@ test "rust.items concurrent query views export as one relocatable record" {
     );
     // Global interning must use a thread-safe allocator even across shards.
     const global = try a.create(ty.Global);
-    try global.init(std.heap.smp_allocator);
+    try global.init(heap.smp_allocator);
     defer global.deinit();
     db.types.global = global;
     const Lane = struct {
-        arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+        arena: heap.ArenaAllocator = .init(heap.smp_allocator),
         result: ?*const @import("../types/query.zig").Generics = null,
+
         fn run(self: *@This(), shared: *DB, lane: u32) void {
             var q = shared.worker(self.arena.allocator(), lane);
             for (shared.definitions) |d| q.answer(d) catch return;
@@ -166,7 +175,7 @@ test "rust.items concurrent query views export as one relocatable record" {
 }
 
 test "rust.items impl elision binds independent early regions across self and trait" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -196,7 +205,8 @@ test "rust.items impl elision binds independent early regions across self and tr
     try t.expectEqual(3, q.types.field(inner[1].term(), .param, .index));
     for (db.definitions) |other| {
         switch (q.kind(other)) {
-            .impl => if (other != d and q.types.tag((try q.impl(other)).self) == .prim) try t.expectEqual(0, (try q.generics(other)).count()),
+            .impl => if (other != d and q.types.tag((try q.impl(other)).self) == .prim)
+                try t.expectEqual(0, (try q.generics(other)).count()),
             .assoc_const => try t.expectEqual(ty.Term.re_static, q.types.field(try q.typeOf(other), .ref, .region)),
             .assoc_fn => {
                 const terms = q.types.items(q.types.field((try q.signature(other)).sig, .sig, .tys));
@@ -219,7 +229,7 @@ test "rust.items impl elision binds independent early regions across self and tr
 test "rust.items inline constants keep their syntactic expectation after expansion" {
     const front = @import("../names/crate.zig");
     const Input = struct {
-        fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
+        fn read(_: mem.Allocator, _: []const u8) ![]const u8 {
             return
             \\macro_rules! check { () => { 1 }; (a) => { if false {} }; (b) => { { true } } }
             \\struct Wrapper<const N:usize>([u8; N]);
@@ -244,38 +254,56 @@ test "rust.items inline constants keep their syntactic expectation after expansi
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(front.Symbols);
     try symbols.init(a);
     const global = try a.create(ty.Global);
     try global.init(a);
-    const cr = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .file = "lib.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
+    const cr = try front.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .file = "lib.rs",
+        .name = "input",
+        .read = Input.read,
+        .edition = .rust2021,
+    });
     try t.expectEqual(0, cr.faults().len);
     var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1, null);
     var q = db.worker(a, 0);
     const expected = [_]?ty.Term{ .unit, .unit, .bool, .unit, .usize, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;
     for (db.definitions) |d| {
-        if (q.kind(d) != .anon_const or q.kind(q.column(d, .parent)) != .fn_ or q.name(q.column(d, .parent)) != try q.symbol("f")) continue;
+        if (q.kind(d) != .anon_const or
+            q.kind(q.column(d, .parent)) != .fn_ or
+            q.name(q.column(d, .parent)) != try q.symbol("f"))
+        {
+            continue;
+        }
         if (count >= expected.len) {
             const result = q.types.get(try q.typeOf(d)).adt;
             const n = q.types.items(result.args)[0].term();
             try t.expectEqual(3, q.types.field(n, .ct_int, .w0));
-        } else if (expected[count]) |term| try t.expectEqual(term, try q.typeOf(d)) else try t.expectError(error.Reported, q.typeOf(d));
+        } else if (expected[count]) |term| {
+            try t.expectEqual(term, try q.typeOf(d));
+        } else {
+            try t.expectError(error.Reported, q.typeOf(d));
+        }
         count += 1;
     }
     try t.expectEqual(expected.len + 3, count);
-    for (db.definitions) |d| if (q.kind(d) == .type_alias) {
-        const len = q.types.field(try q.typeOf(d), .array, .len);
-        try t.expectEqual(.anon_const, q.kind(q.types.field(len, .ct_unevaluated, .def)));
-    };
+    for (db.definitions) |d| {
+        if (q.kind(d) == .type_alias) {
+            const len = q.types.field(try q.typeOf(d), .array, .len);
+            try t.expectEqual(.anon_const, q.kind(q.types.field(len, .ct_unevaluated, .def)));
+        }
+    }
 }
 
 // rustc says the same of each.
 test "rust.items a lifetime that no header fixes is in no associated type" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]struct { []const u8, bool }{
@@ -293,13 +321,13 @@ test "rust.items a lifetime that no header fixes is in no associated type" {
         .{ "impl<'a> R for () {fn g(&self)->u8{0}}", true },
         .{ "impl<'a> (u8,) {async fn f(self){}}", true },
     }) |row| {
-        var db = try database(a, try std.mem.concat(a, u8, &.{
+        var db = try database(a, try mem.concat(a, u8, &.{
             "#[lang=\"sized\"] trait S {} #[lang=\"future_trait\"] trait F{#[lang=\"future_output\"] type Output;} trait A {type X;} trait G {type Y<'b>;} trait P {async fn f(self);} trait Q {fn g(&self)->impl S;} trait R {fn g(&self)->u8;} ",
             row[0],
         }));
         var q = db.worker(a, 0);
-        errdefer std.debug.print("{s}\n", .{row[0]});
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+        errdefer debug.print("{s}\n", .{row[0]});
+        errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         const d = db.crates.unkept[0].first(.impl);
         _ = try q.impl(d);
@@ -313,7 +341,7 @@ test "rust.items a lifetime that no header fixes is in no associated type" {
 
 // rustc says the same of each.
 test "rust.items a type uses its parameters and an alias keeps them" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const recursive = "parameter that only the type itself uses";
@@ -344,8 +372,8 @@ test "rust.items a type uses its parameters and an alias keeps them" {
         .{ "struct D<T:A>(T::X);", "" },
         .{ "struct D<I:A<X=T>,T>(I);", "" },
         .{ "struct D<I:A<X=T>,T>(T);", "E0392" },
-        .{ try std.mem.concat(a, u8, &.{ many.items, ",*const P33);" }), "" },
-        .{ try std.mem.concat(a, u8, &.{ many.items, ");" }), "E0392" },
+        .{ try mem.concat(a, u8, &.{ many.items, ",*const P33);" }), "" },
+        .{ try mem.concat(a, u8, &.{ many.items, ");" }), "E0392" },
         .{ "type D<T>=u8;", "E0091" },
         .{ "type D<T,U>=(U,);", "E0091" },
         .{ "type D<T>=E<T>; type E<T>=u8;", "E0091" },
@@ -353,12 +381,22 @@ test "rust.items a type uses its parameters and an alias keeps them" {
         .{ "type D<T>=<T as A>::X;", "" },
         .{ "type D<'a,const N:usize>=u8;", "" },
     }) |row| {
-        var db = try database(a, try std.mem.concat(a, u8, &.{ row[0], " #[lang=\"sized\"] trait S {} #[lang=\"phantom_data\"] struct Owns<T>; trait A {type X;}" }));
+        var db = try database(
+            a,
+            try mem.concat(
+                a,
+                u8,
+                &.{
+                    row[0],
+                    " #[lang=\"sized\"] trait S {} #[lang=\"phantom_data\"] struct Owns<T>; trait A {type X;}",
+                },
+            ),
+        );
         var q = db.worker(a, 0);
-        errdefer std.debug.print("{s}\n", .{row[0]});
+        errdefer debug.print("{s}\n", .{row[0]});
         try q.buildIndex();
         const d = for (db.definitions) |d| {
-            if (std.mem.eql(u8, q.text(q.name(d)), "D")) break d;
+            if (mem.eql(u8, q.text(q.name(d)), "D")) break d;
         } else unreachable;
         items.check.wellFormed(&q, d) catch {};
         var got: std.ArrayList(u8) = .empty;
@@ -368,19 +406,19 @@ test "rust.items a type uses its parameters and an alias keeps them" {
 }
 
 test "rust.items associated type equalities constrain impl parameters in dependency order" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{
         "impl<P,T,U> B for P where T:A<X=U>, P:A<X=(T,)> {}",
         "impl<P,T,U> B for P where T:A<X=U>, U:A<X=T> {}",
     }, 0..) |source, i| {
-        var db = try database(a, try std.mem.concat(a, u8, &.{
+        var db = try database(a, try mem.concat(a, u8, &.{
             "#[lang=\"sized\"] trait S {} trait A { type X; } trait B {} ",
             source,
         }));
         var q = db.worker(a, 0);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+        errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         const result = items.check.wellFormed(&q, db.crates.unkept[0].first(.impl));
         if (i == 0) {
@@ -393,7 +431,7 @@ test "rust.items associated type equalities constrain impl parameters in depende
 }
 
 test "rust.items disjoint impl heads need no array length evaluation" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -404,7 +442,7 @@ test "rust.items disjoint impl heads need no array length evaluation" {
         \\impl A<u32> for [u8; 1 + 2] {}
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var count: usize = 0;
     for (db.definitions) |d| {
@@ -416,18 +454,18 @@ test "rust.items disjoint impl heads need no array length evaluation" {
 }
 
 test "rust.items match closed constant arguments by resolved expression" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{ "2", "4" }, 0..) |arg, i| {
-        var db = try database(a, try std.mem.concat(a, u8, &.{
+        var db = try database(a, try mem.concat(a, u8, &.{
             "#[lang=\"sized\"] trait S {} const fn f<T>(n:usize)->usize { n } trait A<T> { fn g(t:T); } ",
             "impl A<[u8; {f::<u8>(2) / 2}]> for u32 { fn g(t:[u8; {f::<u8>(",
             arg,
             ") / 2}]) {} }",
         }));
         var q = db.worker(a, 0);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+        errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         const result = items.check.wellFormed(&q, db.crates.unkept[0].first(.impl));
         if (i == 0) try result else try t.expectError(error.Reported, result);
@@ -435,7 +473,7 @@ test "rust.items match closed constant arguments by resolved expression" {
 }
 
 test "rust.items normalize method signatures under impl projection bounds" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -445,13 +483,13 @@ test "rust.items normalize method signatures under impl projection bounds" {
         \\impl<T:A<X=u8>> B for T { fn f()->T::X { loop {} } }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     try items.check.wellFormed(&q, db.crates.unkept[0].first(.impl));
 }
 
 test "rust.items conditional const impl bounds permit ordinary overlap" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -495,18 +533,20 @@ test "rust.items compare impl headers around the associated types in them" {
         .{ "impl<I:Tr> P<I::X> for W<I> {} impl P<u16> for W<u8> {}", null },
         .{ "impl<I:Tr> P<I::X> for W<I> {} impl P<u8> for W<u8> {}", "E0119" },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var db = try database(a, try std.mem.concat(a, u8, &.{ prefix, case[0] }));
+        var db = try database(a, try mem.concat(a, u8, &.{ prefix, case[0] }));
         var q = db.worker(a, 0);
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+        errdefer debug.print("{s}\n", .{case[0]});
+        errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         var last = db.definitions[0];
-        for (db.definitions) |d| if (q.kind(d) == .impl) {
-            last = d;
-        };
+        for (db.definitions) |d| {
+            if (q.kind(d) == .impl) {
+                last = d;
+            }
+        }
         const result = items.check.coherence(&q, last);
         if (case[1]) |reason| {
             try t.expectError(error.Reported, result);
@@ -516,7 +556,7 @@ test "rust.items compare impl headers around the associated types in them" {
 }
 
 test "rust.items strict specialization inherits methods and forbids final overrides" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -527,7 +567,7 @@ test "rust.items strict specialization inherits methods and forbids final overri
         \\impl A for u16 { fn g() {} }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var count: usize = 0;
     for (db.definitions) |d| {
@@ -543,7 +583,7 @@ test "rust.items strict specialization inherits methods and forbids final overri
 }
 
 test "rust.items compare abstract projections through a supertrait impl" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -555,7 +595,7 @@ test "rust.items compare abstract projections through a supertrait impl" {
         \\impl<T:A> B for W<T> { fn f(&self) -> T::X { loop {} } }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     for (db.definitions) |d| {
         if (q.kind(d) == .impl) try items.check.wellFormed(&q, d);
@@ -563,11 +603,11 @@ test "rust.items compare abstract projections through a supertrait impl" {
 }
 
 test "rust.items predicate specialization requires strict implication" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{ "B", "A" }, 0..) |bound, i| {
-        var db = try database(a, try std.mem.concat(a, u8, &.{
+        var db = try database(a, try mem.concat(a, u8, &.{
             "#[lang=\"sized\"] trait S {} trait A {} trait B:A {} trait C { fn f(); fn g(); } ",
             "struct W<T>(T); impl<T:A> C for W<T> { default fn f() {} fn g() {} } ",
             "impl<U:",
@@ -575,7 +615,7 @@ test "rust.items predicate specialization requires strict implication" {
             "> C for W<U> { fn f() {} }",
         }));
         var q = db.worker(a, 0);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+        errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         var child = db.crates.unkept[0].first(.impl);
         for (db.definitions) |d| {
@@ -589,7 +629,7 @@ test "rust.items predicate specialization requires strict implication" {
 }
 
 test "rust.items compiler attributes permit empty primitive impls only" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
@@ -600,7 +640,7 @@ test "rust.items compiler attributes permit empty primitive impls only" {
         \\impl i8 { fn denied() {} }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     var count: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .impl) continue;
@@ -614,10 +654,11 @@ test "rust.items compiler attributes permit empty primitive impls only" {
 }
 
 test "rust.items outlives bounds of impls and fields hold or are refused" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Over: Long {} trait Far: Over {} trait Knot<'a>: Tied<'a> {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T); trait Lend { type X<'w>: 'w where Self: 'w; } trait Give<'a> { type Y<'w, U: 'w>: 'w; } trait Both { type Z<U: 'static>: 'static; }";
+    const decl =
+        " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Over: Long {} trait Far: Over {} trait Knot<'a>: Tied<'a> {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T); trait Lend { type X<'w>: 'w where Self: 'w; } trait Give<'a> { type Y<'w, U: 'w>: 'w; } trait Both { type Z<U: 'static>: 'static; }";
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "impl Long for u8 {}", null },
         .{ "impl<T> Long for Own<T> {}", "E0310" },
@@ -680,13 +721,18 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         .{ "fn f(x: &u8) -> &dyn Get<Y = u8> { loop {} }", null },
         .{ "fn f<'a>(x: u8) -> &'a fn(&u8) { loop {} }", null },
     }) |case| {
-        errdefer std.debug.print("source: {s}\n", .{case[0]});
-        var db = try database(a, try std.mem.concat(a, u8, &.{ case[0], decl }));
+        errdefer debug.print("source: {s}\n", .{case[0]});
+        var db = try database(a, try mem.concat(a, u8, &.{ case[0], decl }));
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const d = db.crates.unkept[0].first(if (case[0][0] == 'i') .impl else if (case[0][0] == 's') .struct_ else .fn_);
+        const d = db.crates.unkept[0].first(if (case[0][0] == 'i')
+            .impl
+        else if (case[0][0] == 's')
+            .struct_
+        else
+            .fn_);
         const result = items.check.wellFormed(&q, d);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+        errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
         if (case[1]) |code| {
             try t.expectError(error.Reported, result);
             try t.expectEqualStrings(code, q.text(q.faults.items[0].reason));

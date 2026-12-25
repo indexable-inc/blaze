@@ -6,7 +6,6 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const convention = ssa.convention;
 const records = @import("records.zig");
 const values = @import("values.zig");
-const lower = @import("lower.zig");
 const floats = @import("floats.zig");
 const abi = @import("abi.zig");
 const V = ssa.ValueId;
@@ -35,7 +34,9 @@ const Shape = struct {
             s.skewed = true;
             return;
         }
-        for (at / 8..(at + size - 1) / 8 + 1) |i| s.words[i] = if (float == null) .int else if (s.words[i] == .none) .float else s.words[i];
+        for (at / 8..(at + size - 1) / 8 + 1) |i| {
+            s.words[i] = if (float == null) .int else if (s.words[i] == .none) .float else s.words[i];
+        }
         const known = s.float orelse return;
         if (float == null or (known != .void and known != float.?)) {
             s.float = null;
@@ -44,6 +45,7 @@ const Shape = struct {
         s.float = float;
         s.lanes |= @as(u32, 1) << @intCast(at / size);
     }
+
     fn walk(s: *Shape, whole: ty.Ty, at: u64) anyerror!void {
         const t = s.ts.bare(whole);
         const info = try values.layoutOf(s.ts, s.table, t);
@@ -65,7 +67,9 @@ const Shape = struct {
                     // Every variant counts at once, as the members of a union do.
                     const e = rec.enumeration.?;
                     if (e.tagBytes()) |tag| s.leaf(at + tag.offset, tag.size, tag.size, null);
-                    for (e.variants, e.info.variants) |fields, variant| for (fields, variant.offsets) |field, offset| try s.walk(field, at + offset);
+                    for (e.variants, e.info.variants) |fields, variant| {
+                        for (fields, variant.offsets) |field, offset| try s.walk(field, at + offset);
+                    }
                 }
             },
             .prim => |p| {
@@ -89,10 +93,14 @@ pub fn registers(row: *const convention.Convention, ts: ty.Types, table: Table, 
     switch (row.records) {
         .integer => return if (std.math.isPowerOfTwo(info.size) and info.size <= 8) .one(.u64) else none,
         .homogeneous => {
-            if (s.float) |float| if (float != .void and !s.skewed) {
-                const n = info.size / float.byteWidth();
-                if (n <= 4 and s.lanes == (@as(u32, 1) << @intCast(n)) - 1) return .{ .len = @intCast(n), .types = @splat(float), .natural = s.natural };
-            };
+            if (s.float) |float| {
+                if (float != .void and !s.skewed) {
+                    const n = info.size / float.byteWidth();
+                    if (n <= 4 and s.lanes == (@as(u32, 1) << @intCast(n)) - 1) {
+                        return .{ .len = @intCast(n), .types = @splat(float), .natural = s.natural };
+                    }
+                }
+            }
             return if (words <= 2) .{ .len = words, .natural = s.natural } else none;
         },
         .eightbytes => {
@@ -113,6 +121,7 @@ pub fn registers(row: *const convention.Convention, ts: ty.Types, table: Table, 
 }
 
 const Piece = struct { size: u8, at: u32 };
+
 /// The loads and stores that touch `left` bytes at `at` and none after them.
 fn pieces(at: u32, left: u64, buf: *[3]Piece) []const Piece {
     if (left >= 8) {
@@ -121,11 +130,13 @@ fn pieces(at: u32, left: u64, buf: *[3]Piece) []const Piece {
     }
     var n: usize = 0;
     var from = at;
-    for ([_]u8{ 4, 2, 1 }) |size| if (left & size != 0) {
-        buf[n] = .{ .size = size, .at = from };
-        from += size;
-        n += 1;
-    };
+    for ([_]u8{ 4, 2, 1 }) |size| {
+        if (left & size != 0) {
+            buf[n] = .{ .size = size, .at = from };
+            from += size;
+            n += 1;
+        }
+    }
     return buf[0..n];
 }
 
@@ -140,12 +151,17 @@ pub fn load(b: *ssa.SsaBuilder, r: abi.Registers, i: u32, size: u64, base: V) !V
     }
     return out;
 }
+
 pub fn store(b: *ssa.SsaBuilder, r: abi.Registers, i: u32, size: u64, base: V, value: V) !void {
     const step = r.step();
     const bits = try floats.bits(b, value, .u64);
     var buf: [3]Piece = undefined;
     for (pieces(i * step, @min(step, size - i * step), &buf)) |p| {
         const shift = (p.at - i * step) * 8;
-        try (abi.Stack{ .offset = p.at, .size = p.size }).store(b, base, if (shift == 0) bits else try b.lsr(bits, try b.constU64(shift)));
+        try (abi.Stack{ .offset = p.at, .size = p.size }).store(
+            b,
+            base,
+            if (shift == 0) bits else try b.lsr(bits, try b.constU64(shift)),
+        );
     }
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const enc = @import("enc.zig");
 const types = @import("types.zig");
+const math = std.math;
 pub const Rounding = enum { strict, contract };
 pub const Patches = struct {
     /// Producer PCs with a sole use in the next instruction, proved by SSA.
@@ -19,25 +20,31 @@ pub const Patches = struct {
     /// How many of the returned words are literals behind the code.
     literals: ?*u32 = null,
 };
+
 fn rd(w: u32) u5 {
     return @truncate(w);
 }
+
 fn rn(w: u32) u5 {
     return @truncate(w >> 5);
 }
+
 fn rm(w: u32) u5 {
     return @truncate(w >> 16);
 }
+
 const Branch = enum {
     direct,
     conditional,
     bit,
+
     fn decode(w: u32) ?Branch {
         if (w & 0x7c000000 == 0x14000000) return .direct;
         if (w >> 24 == 0x54 or w & 0x7e000000 == 0x34000000) return .conditional;
         if (w & 0x7e000000 == 0x36000000) return .bit;
         return null;
     }
+
     fn target(self: Branch, w: u32, i: usize) i64 {
         const s: i32 = @bitCast(w);
         const d = switch (self) {
@@ -47,6 +54,7 @@ const Branch = enum {
         };
         return @as(i64, @intCast(i)) + d;
     }
+
     fn relocate(self: Branch, w: u32, d: i64) u32 {
         // Monotone compaction cannot increase branch distance.
         const bits: u32 = @bitCast(@as(i32, @intCast(d)));
@@ -69,22 +77,29 @@ const Constant = struct {
     fn init(w: []const u32, entries: anytype) ?Constant {
         if (w[0] & 0xff800000 != 0xd2800000) return null;
         var c: Constant = .{ .words = 1, .value = part(w[0]) };
-        while (c.words < w.len and w[c.words] & 0xff80001f == 0xf2800000 | @as(u32, rd(w[0])) and entries[c.words].incoming == 0) : (c.words += 1) {
+        while (c.words < w.len and
+            w[c.words] & 0xff80001f == 0xf2800000 | @as(u32, rd(w[0])) and
+            entries[c.words].incoming == 0) : (c.words += 1)
+        {
             const shift: u6 = @intCast((w[c.words] >> 21 & 3) * 16);
             c.value = c.value & ~(@as(u64, 0xffff) << shift) | part(w[c.words]);
         }
         return if (c.words < least) null else c;
     }
+
     fn part(w: u32) u64 {
         return @as(u64, w >> 5 & 0xffff) << @intCast((w >> 21 & 3) * 16);
     }
 };
+
 fn move(w: u32) bool {
     return w & 0xffe0ffe0 == 0xaa0003e0;
 }
+
 fn identity(w: u32) bool {
     return (move(w) and rd(w) == rm(w)) or (w & 0xffbffc00 == 0x91000000 and rd(w) == rn(w));
 }
+
 // Bounded straight-line proof. Unknown words including pending calls
 // are barriers. A pair returns in x0 and x1, with x18 reserved.
 fn dead(words: []const u32, t: u5, fp: bool) bool {
@@ -108,7 +123,10 @@ fn dead(words: []const u32, t: u5, fp: bool) bool {
         if (w & 0xffe0cc00 == enc.fmulD(0, 0, 0) or w & 0xfffffc00 == enc.fsqrtD(0, 0)) continue;
         if (move(w)) {
             if (rm(w) == t) return false;
-        } else if (w & 0xff800000 == 0xd2800000 or w & 0xff800000 == 0x92800000 or w & 0xfffffc00 == enc.fmovDToGpr(0, 0)) {
+        } else if (w & 0xff800000 == 0xd2800000 or
+            w & 0xff800000 == 0x92800000 or
+            w & 0xfffffc00 == enc.fmovDToGpr(0, 0))
+        {
             // MOVZ, MOVN and a move from a double read no integer register.
         } else if (w & 0xff000000 == 0x8b000000 or w & 0xff000000 == 0xcb000000) {
             if (rn(w) == t or rm(w) == t) return false;
@@ -121,6 +139,7 @@ fn dead(words: []const u32, t: u5, fp: bool) bool {
     }
     return false;
 }
+
 /// LDR D and STR D move the same eight bytes as a transfer through X. A store
 /// must still use the original address, even if the temporary dies right after it.
 fn floatMemory(a: u32, b: u32, tail: []const u32) ?u32 {
@@ -134,6 +153,7 @@ fn floatMemory(a: u32, b: u32, tail: []const u32) ?u32 {
     }
     return null;
 }
+
 fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Rounding) ?u32 {
     const t = rd(a);
     const d = rd(b);
@@ -146,20 +166,28 @@ fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Round
     const c = if (rm(b) == t) rn(b) else if (!sub and rn(b) == t) rm(b) else return null;
     if (c == t or (d != t and !last_use and !dead(tail, t, fp))) return null;
     if (fp) return if (sub) enc.fmsubD(d, rn(a), rm(a), c) else enc.fmaddD(d, rn(a), rm(a), c);
-    if (a & 0xffe0fc00 == 0x9b007c00) return if (sub) enc.msubReg(d, rn(a), rm(a), c) else enc.maddReg(d, rn(a), rm(a), c);
+    if (a & 0xffe0fc00 == 0x9b007c00) {
+        return if (sub) enc.msubReg(d, rn(a), rm(a), c) else enc.maddReg(d, rn(a), rm(a), c);
+    }
     if (a & 0xffc00000 == 0xd3400000) {
         const k: u6 = 0 -% @as(u6, @truncate(a >> 16));
-        if (a == enc.lslImm(t, rn(a), k)) return if (sub) enc.subRegShift(d, c, rn(a), .lsl, k) else enc.addRegShift(d, c, rn(a), .lsl, k);
+        if (a == enc.lslImm(t, rn(a), k)) {
+            return if (sub) enc.subRegShift(d, c, rn(a), .lsl, k) else enc.addRegShift(d, c, rn(a), .lsl, k);
+        }
     }
     return null;
 }
+
 /// Of a word, a half word or a whole vector at a fixed distance from a register.
 const Access = struct {
     load: bool,
     offset: i32,
     width: u8,
+
     fn decode(w: u32) ?Access {
-        if (w & 0xff800000 == 0x3d800000) return .{ .load = w & 0x400000 != 0, .offset = @intCast((w >> 10 & 4095) * 16), .width = 16 };
+        if (w & 0xff800000 == 0x3d800000) {
+            return .{ .load = w & 0x400000 != 0, .offset = @intCast((w >> 10 & 4095) * 16), .width = 16 };
+        }
         const width: u8 = if (w >> 30 & 1 == 1) 8 else 4;
         const offset: i32 = if (w & 0xbf800000 == 0xb9000000)
             @intCast((w >> 10 & 4095) * width)
@@ -170,8 +198,9 @@ const Access = struct {
         return .{ .load = w & 0x400000 != 0, .offset = offset, .width = width };
     }
 };
-/// Two neighbours in memory at once, whichever comes first in the code: the processor promises no order for the two of a
-/// pair, and nothing that needs one is a plain access.
+
+/// Two neighbours in memory at once, whichever comes first in the code: the processor promises no order for the two of
+/// a pair, and nothing that needs one is a plain access.
 fn pair(a: u32, b: u32) ?u32 {
     if (rn(a) != rn(b)) return null;
     const x = Access.decode(a) orelse return null;
@@ -186,32 +215,37 @@ fn pair(a: u32, b: u32) ?u32 {
     else
         return null;
     if (@mod(start, x.width) != 0) return null;
-    const off = std.math.cast(i7, @divExact(start, x.width)) orelse return null;
+    const off = math.cast(i7, @divExact(start, x.width)) orelse return null;
     return switch (x.width) {
         4 => if (x.load) enc.ldp32(low, high, rn(a), off) else enc.stp32(low, high, rn(a), off),
         8 => if (x.load) enc.ldp64(low, high, rn(a), off) else enc.stp64(low, high, rn(a), off),
         else => if (x.load) enc.ldpQ(low, high, rn(a), off) else enc.stpQ(low, high, rn(a), off),
     };
 }
+
 /// What an instruction reads and writes, a bit for each integer register and above them one for each vector. 31 stands
 /// for zero and for the stack pointer, and a field that is no register may be counted as one: too much is safe.
 const Registers = struct {
     reads: u64,
     writes: u64,
+
     fn integer(r: u5) u64 {
         return @as(u64, 1) << r;
     }
+
     /// The one that an access moves.
     fn moved(w: u32, x: Access) u64 {
         return integer(rd(w)) << if (x.width == 16) 32 else 0;
     }
+
     /// For arithmetic. Null for everything else, also for the place of a word that is still to come.
     fn of(w: u32) ?Registers {
         const d = integer(rd(w));
         const n = integer(rn(w));
         const m = integer(rm(w));
         if (w & 0x0e000000 == 0x0e000000) {
-            // A table of several vectors names the first one only, and a lane of another vector takes a bit of its name.
+            // A table of several vectors names the first one only, and a lane of another vector takes a bit of its
+            // name.
             if (w & 0xbfe08c00 == 0x0e000000 and w & 0x6000 != 0 or w & 0x9f000400 == 0x0f000000) return null;
             const third = if (w & 0x1f000000 == 0x1f000000 or w >> 24 == 0xce) integer(@truncate(w >> 10)) else 0;
             // Some take a number from an integer register or leave one there.
@@ -231,6 +265,7 @@ const Registers = struct {
             else => null,
         };
     }
+
     /// For a plain load of one register, integer or vector, at a fixed distance from another.
     fn loaded(w: u32) ?Registers {
         const vector = w & 0x04000000 != 0;
@@ -262,9 +297,10 @@ fn lastReload(w: []const u32, entries: anytype) usize {
     }
     return last;
 }
+
 /// The place of a neighbour in memory that can come next to the access `w[0]`: a load goes up to the first one, over
-/// arithmetic and other loads, and for a store the first one goes down to it, over arithmetic. Null too if it is next to
-/// it already.
+/// arithmetic and other loads, and for a store the first one goes down to it, over arithmetic. Null too if it is next
+/// to it already.
 fn neighbour(w: []const u32, entries: anytype) ?usize {
     const a = w[0];
     const x = Access.decode(a) orelse return null;
@@ -287,6 +323,7 @@ fn neighbour(w: []const u32, entries: anytype) ?usize {
     }
     return null;
 }
+
 // Hoist the second access over one scratch-register copy. Stores can
 // consume the original source directly. Loads cannot change the copy.
 fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
@@ -298,6 +335,7 @@ fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
     const forwarded = if (rd(b) == dst) (b & ~@as(u32, 31)) | rm(copy) else b;
     return pair(a, forwarded);
 }
+
 fn narrow32(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
     // `and xD, xT, #0xffffffff` (N=1, immr=0, imms=31 => 0x9240_7C00).
     if (b & 0xffff_fc00 != 0x9240_7c00) return null;
@@ -311,17 +349,23 @@ fn narrow32(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
     if (d != t and !last_use and !dead(tail, t, false)) return null;
     return (a & 0x7FFF_FFE0) | d;
 }
+
 /// `ldrb wT; sxtb xD, wT`, and the same with 2 and 4 bytes: the load that brings the sign with it.
 fn signedLoad(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
     const size = a >> 30;
     // LDR with an unsigned offset, with a small signed one, and with a register.
-    if (size == 3 or (a & 0x3FC0_0000 != 0x3940_0000 and a & 0x3FE0_0C00 != 0x3840_0000 and a & 0x3FE0_0C00 != 0x3860_0800)) return null;
+    if (size == 3 or
+        (a & 0x3FC0_0000 != 0x3940_0000 and a & 0x3FE0_0C00 != 0x3840_0000 and a & 0x3FE0_0C00 != 0x3860_0800))
+    {
+        return null;
+    }
     const last = (@as(u32, 8) << @intCast(size)) - 1;
     const t = rd(a);
     if (b & 0xFFFF_FC00 != 0x9340_0000 | last << 10 or rn(b) != t or t == 31 or rd(b) == 31) return null;
     if (rd(b) != t and !last_use and !dead(tail, t, false)) return null;
     return (a & ~@as(u32, 0x00C0_001F)) | 0x0080_0000 | rd(b);
 }
+
 fn subCompare(a: u32, b: u32) ?u32 {
     const r = rd(a);
     if (r == 31) return null;
@@ -331,6 +375,7 @@ fn subCompare(a: u32, b: u32) ?u32 {
         return a | 0x2000_0000;
     return null;
 }
+
 fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
     const r = rd(a);
     if (r == 31) return null;
@@ -357,6 +402,7 @@ fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
     if (c & 0xBFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
     return null;
 }
+
 /// A conditional that skips one jump can branch straight to the jump's
 /// destination. AL and NV are both unconditional on AArch64.
 fn branchOverJump(test_word: u32, jump: u32) ?u32 {
@@ -364,8 +410,8 @@ fn branchOverJump(test_word: u32, jump: u32) ?u32 {
     if (kind == .direct or kind.target(test_word, 0) != 2) return null;
     const distance = Branch.direct.target(jump, 0);
     if (kind == .bit) {
-        if (std.math.cast(i14, distance) == null) return null;
-    } else if (std.math.cast(i19, distance) == null) return null;
+        if (math.cast(i14, distance) == null) return null;
+    } else if (math.cast(i19, distance) == null) return null;
     const flags = test_word >> 24 == 0x54;
     if (flags and test_word & 14 == 14) return null;
     return kind.relocate(test_word ^ (if (flags) @as(u32, 1) else 1 << 24), distance);
@@ -378,24 +424,37 @@ fn carryBranch(a: u32, b: u32) ?u32 {
     // Without a carry (3), or with one (2).
     return 0x5400_0003 - (b >> 24 & 1) | (b & 0x00FF_FFE0);
 }
+
 /// `and xT, xN, #1 << k; cbz/cbnz xT`: the branch that asks one bit, for a target `distance` words from the second.
 fn bitBranch(a: u32, b: u32, distance: i64) ?u32 {
     const t = rd(a);
     // One bit alone, turned to its place.
-    if (a & 0xFFC0_FC00 != 0x9240_0000 or t == 31 or rn(a) == 31 or b & 0xFE00_001F != 0xB400_0000 | @as(u32, t)) return null;
+    if (a & 0xFFC0_FC00 != 0x9240_0000 or t == 31 or rn(a) == 31 or b & 0xFE00_001F != 0xB400_0000 | @as(u32, t)) {
+        return null;
+    }
     // Words go and none come, so the target only gets nearer.
     if (distance < -(1 << 13) or distance >= 1 << 13) return null;
     const k = 64 - (a >> 16 & 63) & 63;
     return 0x3600_0000 | (k >> 5) << 31 | (b & 0x0100_0000) | (k & 31) << 19 | Branch.bit.relocate(0, distance) | rn(a);
 }
+
 fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 32)]) |w| {
         if (w == enc.RET or w & 0xFFE0_001F == 0xD420_0000 or
             w & 0xBF80_0000 == 0xB100_0000 or w & 0xBF20_0000 == 0xAB00_0000) return true;
-        if (move(w) or w >> 24 == 0x58 or w & 0xff800000 == 0xf2800000 or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
-            w & 0xBF80_0000 == 0x9100_0000 or w & 0xBF00_0000 == 0x8B00_0000 or w & 0xFF00_0000 == 0x9B00_0000 or
-            w & 0xFF00_0000 == 0xAA00_0000 or w & 0xFF80_0000 == 0xB200_0000 or w & 0xFF80_0000 == 0x9200_0000 or
-            w & 0xFFC0_0000 == 0xD340_0000 or w & 0xFFC0_0000 == 0x9340_0000) continue;
+        if (move(w) or
+            w >> 24 == 0x58 or
+            w & 0xff800000 == 0xf2800000 or
+            w & 0xff800000 == 0xd2800000 or
+            Access.decode(w) != null or
+            w & 0xBF80_0000 == 0x9100_0000 or
+            w & 0xBF00_0000 == 0x8B00_0000 or
+            w & 0xFF00_0000 == 0x9B00_0000 or
+            w & 0xFF00_0000 == 0xAA00_0000 or
+            w & 0xFF80_0000 == 0xB200_0000 or
+            w & 0xFF80_0000 == 0x9200_0000 or
+            w & 0xFFC0_0000 == 0xD340_0000 or
+            w & 0xFFC0_0000 == 0x9340_0000) continue;
         return false;
     }
     return false;
@@ -420,6 +479,7 @@ const CsetSelect = struct {
     out_len: usize,
     words: [6]u32,
 };
+
 fn csetSelect(w: []const u32, entries: anytype, i: usize) ?CsetSelect {
     // cset xR, cond == csinc xR, xzr, xzr, invert(cond): 0x9A9F_07E0 | (inv << 12) | rd
     const a = w[0];
@@ -467,6 +527,7 @@ fn csetSelect(w: []const u32, entries: anytype, i: usize) ?CsetSelect {
     res.consumed = k;
     return res;
 }
+
 fn diamond(w: []const u32) ?u32 {
     if (w[0] & 0xfffffff0 != 0x54000060 or w[2] != enc.b(2) or rd(w[1]) != rd(w[3])) return null;
     const bits: u4 = @truncate(w[0]);
@@ -517,7 +578,12 @@ fn shiftedDiamond(w: []const u32) ?[6]u32 {
     };
 }
 
-pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, patches: Patches) types.CodegenError!usize {
+pub fn optimize(
+    allocator: std.mem.Allocator,
+    words: []u32,
+    rounding: Rounding,
+    patches: Patches,
+) types.CodegenError!usize {
     for (patches.cuts, 0..) |*to, i| to.* = @intCast(i);
     if (words.len < 2) return words.len;
     const Entry = packed struct { incoming: u2 = 0, last_use: bool = false, inside: bool = false };
@@ -560,7 +626,10 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
             continue;
         }
         if (neighbour(w, entries[i..])) |k| {
-            const moved, const by: usize = if (w[0] & 0x400000 != 0) .{ .{ i + 1, i + k + 1 }, k - 1 } else .{ .{ i, i + k }, 1 };
+            const moved, const by: usize = if (w[0] & 0x400000 != 0)
+                .{ .{ i + 1, i + k + 1 }, k - 1 }
+            else
+                .{ .{ i, i + k }, 1 };
             std.mem.rotate(u32, words[moved[0]..moved[1]], by);
             // Who comes in at the first of them still finds all of them.
             var ends: [reach + 1]bool = undefined;
@@ -576,7 +645,13 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         // the retained word for relocation, but cannot be entered separately.
         // Two consecutive jumps are the full-range edges of a long branch.
         // Only shorten a diamond with a real fallthrough.
-        if (a >> 26 == 5 and w.len >= 2 and w[1] >> 26 != 5 and entries[i].incoming == 0 and out != 0 and map[i - 1] == out - 1) {
+        if (a >> 26 == 5 and
+            w.len >= 2 and
+            w[1] >> 26 != 5 and
+            entries[i].incoming == 0 and
+            out != 0 and
+            map[i - 1] == out - 1)
+        {
             if (branchOverJump(words[out - 1], a)) |reversed| {
                 words[out - 1] = reversed;
                 map[i] = out - 1;
@@ -629,7 +704,11 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                 continue;
             }
         }
-        if (w.len >= 4 and entries[i + 1].incoming == 0 and entries[i + 2].incoming == 0 and entries[i + 3].incoming == 1) {
+        if (w.len >= 4 and
+            entries[i + 1].incoming == 0 and
+            entries[i + 2].incoming == 0 and
+            entries[i + 3].incoming == 1)
+        {
             if (diamond(w)) |sel| {
                 @memset(map[i..][0..4], out);
                 for (entries[i + 1 ..][0..3]) |*e| e.inside = true;
@@ -641,13 +720,15 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         }
         if (w.len >= 2 and entries[i + 1].incoming == 0) {
             const b = w[1];
-            if (entries[i].last_use) if (carryBranch(a, b) orelse bitBranch(a, b, Branch.conditional.target(b, 0))) |fused| {
-                map[i + 1] = out;
-                words[out] = fused;
-                out += 1;
-                i += 2;
-                continue;
-            };
+            if (entries[i].last_use) {
+                if (carryBranch(a, b) orelse bitBranch(a, b, Branch.conditional.target(b, 0))) |fused| {
+                    map[i + 1] = out;
+                    words[out] = fused;
+                    out += 1;
+                    i += 2;
+                    continue;
+                }
+            }
             if (w.len >= 3 and entries[i + 2].incoming == 0) {
                 if (addOverflow(a, b, w[2])) |seq| {
                     const is_branch = w[2] >> 24 == 0x54;
@@ -669,7 +750,12 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                     }
                 }
             }
-            if (pair(a, b) orelse subCompare(a, b) orelse floatMemory(a, b, w[2..]) orelse narrow32(a, b, w[2..], entries[i].last_use) orelse signedLoad(a, b, w[2..], entries[i].last_use)) |fused| {
+            if (pair(a, b) orelse
+                subCompare(a, b) orelse
+                floatMemory(a, b, w[2..]) orelse
+                narrow32(a, b, w[2..], entries[i].last_use) orelse
+                signedLoad(a, b, w[2..], entries[i].last_use)) |fused|
+            {
                 map[i + 1] = out;
                 words[out] = fused;
                 out += 1;
@@ -709,19 +795,26 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                 }
             }
             if (rn(a) == 31 and rn(b) == 31) {
-                if (Access.decode(a)) |store| if (Access.decode(b)) |load| {
-                    if (store.width == 8 and load.width == 8 and !store.load and load.load and store.offset == load.offset) {
-                        words[out] = a;
-                        out += 1;
-                        map[i + 1] = out;
-                        if (rd(a) != rd(b)) {
-                            words[out] = enc.movReg(rd(b), rd(a));
+                if (Access.decode(a)) |store| {
+                    if (Access.decode(b)) |load| {
+                        if (store.width == 8 and
+                            load.width == 8 and
+                            !store.load and
+                            load.load and
+                            store.offset == load.offset)
+                        {
+                            words[out] = a;
                             out += 1;
+                            map[i + 1] = out;
+                            if (rd(a) != rd(b)) {
+                                words[out] = enc.movReg(rd(b), rd(a));
+                                out += 1;
+                            }
+                            i += 2;
+                            continue;
                         }
-                        i += 2;
-                        continue;
                     }
-                };
+                }
             }
             // CMP immediate reads SP for Rn=31 whereas CBZ tests XZR.
             if (a == enc.cmpImm(rn(a), 0) and rn(a) != 31 and b & 0xff00001e == 0x54000000) {
@@ -741,7 +834,9 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         i += 1;
     }
     map[words.len] = out;
-    for (patches.cuts, map[0..patches.cuts.len], entries[0..patches.cuts.len]) |*to, pc, e| to.* = if (e.inside) std.math.maxInt(u32) else pc;
+    for (patches.cuts, map[0..patches.cuts.len], entries[0..patches.cuts.len]) |*to, pc, e| {
+        to.* = if (e.inside) math.maxInt(u32) else pc;
+    }
     if (out == words.len) return out;
     // A consumed run maps to a single PC. The last input index owns the
     // retained word (including the branch in a CMP+B.cond rewrite).
@@ -759,7 +854,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     }
     for (patches.landings) |*l| l.* = .{ .returns = map[l.returns - 1] + 1, .pad = map[l.pad], .catches = l.catches };
     for (loads.items) |l| {
-        const distance = std.math.cast(i19, out + 2 * l.literal - l.at) orelse return error.BranchOutOfRange;
+        const distance = math.cast(i19, out + 2 * l.literal - l.at) orelse return error.BranchOutOfRange;
         words[l.at] |= @as(u32, @intCast(distance)) << 5;
     }
     // Each took the place of three words or more, so there is room for all.

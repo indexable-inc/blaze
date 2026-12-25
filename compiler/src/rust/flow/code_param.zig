@@ -24,7 +24,14 @@ fn pure(ts: ty.Types, q: anytype, b: *const g.Body, op: g.Operand) !bool {
     return try @import("../items/effects.zig").declared(q, d, false) == 0;
 }
 
-pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, closures: []const @import("../body/typed.zig").Closure, b: *const g.Body) !?Fault {
+pub fn check(
+    a: std.mem.Allocator,
+    ts: ty.Types,
+    q: anytype,
+    h: *const hir.Body,
+    closures: []const @import("../body/typed.zig").Closure,
+    b: *const g.Body,
+) !?Fault {
     if (comptime !@import("../body/written.zig").known(@TypeOf(q))) return null;
     if (h.params.len == 0) return null;
     var params: Map(hir.Local, u32) = .empty;
@@ -38,10 +45,12 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body,
     if (params.count() == 0) return null;
     // A named generic may implement Fn or Copy. An alias or capture could
     // call it again outside this graph, even after a valid direct call.
-    for (closures) |cl| for (cl.captures) |capture| {
-        if (params.contains(capture.local))
-            return .{ .code = .code_once, .origin = h.locals[@backingInt(capture.local)].origin };
-    };
+    for (closures) |cl| {
+        for (cl.captures) |capture| {
+            if (params.contains(capture.local))
+                return .{ .code = .code_once, .origin = h.locals[@backingInt(capture.local)].origin };
+        }
+    }
     // Use the resolved binding. A shadow with the same spelling cannot pay
     // for a call, and a nested closure has its own graph.
     var calls: Map(hir.Origin, u32) = .empty;
@@ -51,10 +60,12 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body,
     for (h.exprs, h.expr_origins) |e, at| {
         if (e != .call) continue;
         const target = h.exprs[@backingInt(e.call.callee)];
-        if (target == .local) if (params.get(target.local)) |index| {
-            try direct.put(a, e.call.callee, {});
-            try calls.put(a, at, index);
-        };
+        if (target == .local) {
+            if (params.get(target.local)) |index| {
+                try direct.put(a, e.call.callee, {});
+                try calls.put(a, at, index);
+            }
+        }
     }
     for (h.exprs, h.expr_origins, 0..) |e, at, i| {
         if (e == .local and params.contains(e.local) and !direct.contains(@fromBackingInt(@as(u32, @intCast(i)))))

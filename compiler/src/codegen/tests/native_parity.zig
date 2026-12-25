@@ -30,7 +30,10 @@ test "native parity across direct emission and cold and warm ARM64 builds" {
         const expected = &direct.aarch64_macos;
         for ([_]bool{ false, true }) |warm| {
             var hits: usize = 0;
-            var cached = try native.build(a, t.io, home, .aarch64_macos, &m, &hits, .{ .name = "parity", .goal = goal });
+            var cached = try native.build(a, t.io, home, .aarch64_macos, &m, &hits, .{
+                .name = "parity",
+                .goal = goal,
+            });
             defer cached.deinit(a);
             const actual = &cached.aarch64_macos;
             try t.expectEqual(warm, hits != 0);

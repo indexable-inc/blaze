@@ -1,8 +1,8 @@
 //! `s = x + y` wraps if `s < x`, and just as well if `s < y`.
 //!
 //! Where `x` is a sum that a loop goes on with, and `s` its next value, the first question needs both at once: two
-//! registers, and a copy from one to the other in every turn. The second one lets `x` end where `s` begins. Programs ask
-//! the first one, because that is how a checked sum is written.
+//! registers, and a copy from one to the other in every turn. The second one lets `x` end where `s` begins. Programs
+//! ask the first one, because that is how a checked sum is written.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
@@ -67,7 +67,11 @@ test "whether a running sum wraps is asked of what was added" {
         const k = try b.readVar(1, head);
         const y = try b.bitXor(step, k);
         const sum = if (case.swapped) try b.add(y, total) else try b.add(total, y);
-        if (case.ule) try b.branch(try b.cmp(.cmp_ule, total, sum), body, wrapped) else try b.branch(try b.cmp(.cmp_ult, sum, total), wrapped, body);
+        if (case.ule) {
+            try b.branch(try b.cmp(.cmp_ule, total, sum), body, wrapped);
+        } else {
+            try b.branch(try b.cmp(.cmp_ult, sum, total), wrapped, body);
+        }
         b.switchToBlock(body);
         try b.writeVar(0, body, if (case.next) sum else y);
         const more = try b.add(k, try b.constU64(1));
@@ -85,13 +89,15 @@ test "whether a running sum wraps is asked of what was added" {
         try t.expectEqual(case.done, changed != null);
         _ = try m.addFunction(a, changed orelse continue);
         try ssa.validateModule(a, &m);
-        for ([_]u64{ 0, 1, 1 << 63, std.math.maxInt(u64) }) |v| for ([_]u64{ 1, 2, 9 }) |n| {
-            var got: [2]u64 = undefined;
-            for (&got, 0..) |*g, f| {
-                var vm = ssa.Interp.init(a, &m, .{});
-                g.* = try (try vm.call(@intCast(f), &.{ .{ .word = v }, .{ .word = n } })).bits();
+        for ([_]u64{ 0, 1, 1 << 63, std.math.maxInt(u64) }) |v| {
+            for ([_]u64{ 1, 2, 9 }) |n| {
+                var got: [2]u64 = undefined;
+                for (&got, 0..) |*g, f| {
+                    var vm = ssa.Interp.init(a, &m, .{});
+                    g.* = try (try vm.call(@intCast(f), &.{ .{ .word = v }, .{ .word = n } })).bits();
+                }
+                try t.expectEqual(got[0], got[1]);
             }
-            try t.expectEqual(got[0], got[1]);
-        };
+        }
     }
 }

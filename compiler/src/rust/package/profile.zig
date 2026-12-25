@@ -1,11 +1,12 @@
-//! Which runtime checks a package is compiled with: `[profile.dev]` of the workspace's root manifest, and what it
-//! says for one package. Programs of build scripts and of macros do not take it. Their outputs are shared by all projects.
+//! Which runtime checks a package is compiled with: `[profile.dev]` of the workspace's root manifest, and what it says
+//! for one package. Programs of build scripts and of macros do not take it. Their outputs are shared by all projects.
 const std = @import("std");
 const m = @import("model.zig");
 const toml = @import("toml.zig");
 const semver = @import("semver.zig");
 const S = m.S;
 const A = std.mem.Allocator;
+const mem = std.mem;
 
 /// The cfgs that follow one key of a profile.
 const Key = enum {
@@ -38,7 +39,7 @@ pub const Rule = struct {
 };
 
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
 
 pub fn read(a: A, tables: []const toml.Table) ![]const Rule {
@@ -51,7 +52,11 @@ pub fn read(a: A, tables: []const toml.Table) ![]const Rule {
             const f = t.field(@tagName(key)) orelse continue;
             const on = !f.quoted and f.array == null and eq(f.value, "true");
             if (!on and (f.quoted or f.array != null or !eq(f.value, "false"))) return error.ManifestProfile;
-            try out.append(a, .{ .of = if (!one) .all else if (eq(t.path[3], "*")) .others else try package(a, t.path[3]), .key = key, .on = on });
+            try out.append(a, .{
+                .of = if (!one) .all else if (eq(t.path[3], "*")) .others else try package(a, t.path[3]),
+                .key = key,
+                .on = on,
+            });
         }
     }
     return out.items;
@@ -59,26 +64,28 @@ pub fn read(a: A, tables: []const toml.Table) ![]const Rule {
 
 /// `name`, `name@1.2` or `name:1.2`. A package named by its source's address is refused.
 fn package(a: A, spec: S) !@FieldType(Rule, "of") {
-    if (std.mem.findAny(u8, spec, "/#") != null) return error.UnsupportedProfilePackage;
-    const at = std.mem.findAny(u8, spec, "@:") orelse return .{ .one = .{ .name = spec, .version = null } };
+    if (mem.findAny(u8, spec, "/#") != null) return error.UnsupportedProfilePackage;
+    const at = mem.findAny(u8, spec, "@:") orelse return .{ .one = .{ .name = spec, .version = null } };
     const version = spec[at + 1 ..];
-    const full = std.mem.countScalar(u8, version, '.') == 2;
-    const req = try std.mem.concat(a, u8, &.{ if (full) "=" else "", version, if (full) "" else ".*" });
+    const full = mem.countScalar(u8, version, '.') == 2;
+    const req = try mem.concat(a, u8, &.{ if (full) "=" else "", version, if (full) "" else ".*" });
     return .{ .one = .{ .name = spec[0..at], .version = try .parse(req) } };
 }
 
 /// `*` is every package that is not a member of the workspace. The rule that names the package wins, then `*`.
 pub fn of(rules: []const Rule, p: m.Package, member: bool) !Checks {
     var out: Checks = .{};
-    for (std.enums.values(std.meta.Tag(@FieldType(Rule, "of")))) |rank| for (rules) |r| {
-        if (r.of != rank) continue;
-        const holds = switch (r.of) {
-            .all => true,
-            .others => !member,
-            .one => |x| eq(x.name, p.name) and (x.version == null or x.version.?.matches(try .parse(p.version))),
-        };
-        if (holds) out.on.set(r.key, r.on);
-    };
+    for (std.enums.values(std.meta.Tag(@FieldType(Rule, "of")))) |rank| {
+        for (rules) |r| {
+            if (r.of != rank) continue;
+            const holds = switch (r.of) {
+                .all => true,
+                .others => !member,
+                .one => |x| eq(x.name, p.name) and (x.version == null or x.version.?.matches(try .parse(p.version))),
+            };
+            if (holds) out.on.set(r.key, r.on);
+        }
+    }
     return out;
 }
 
@@ -109,7 +116,10 @@ test "rust.package a manifest's profile chooses the checks of each package" {
         .{ .name = "old", .version = "1.3.0", .overflow = true, .debug = false },
     }) |c| {
         const got = try of(rules, .{ .name = c.name, .version = c.version }, c.member);
-        try t.expectEqual([4]bool{ c.overflow, c.debug, c.debug, true }, .{ got.has("overflow_checks"), got.has("debug_assertions"), got.has("ub_checks"), got.has("unix") });
+        try t.expectEqual([4]bool{ c.overflow, c.debug, c.debug, true }, .{
+            got.has("overflow_checks"), got.has("debug_assertions"), got.has("ub_checks"),
+            got.has("unix"),
+        });
     }
     for ([_]struct { S, anyerror }{
         .{ "[profile.dev]\noverflow-checks = \"true\"", error.ManifestProfile },

@@ -7,6 +7,8 @@ const rules = @import("linux_rules.zig");
 const worker = @import("linux_worker.zig");
 const mode_at = @import("linux_answers.zig").mode_at;
 const S = []const u8;
+const debug = std.debug;
+const mem = std.mem;
 const Z = [*:0]const u8;
 
 /// The files of one try. An act runs after a fork, so it is only system calls.
@@ -31,45 +33,56 @@ const Place = struct {
 fn ok(result: usize) bool {
     return linux.errno(result) == .SUCCESS;
 }
+
 fn opened(path: Z, flags: linux.O) usize {
     return linux.open(path, flags, 0o644);
 }
+
 fn reads(path: Z) usize {
     const fd = opened(path, .{});
     if (!ok(fd)) return fd;
     var byte: [1]u8 = undefined;
     return linux.read(@intCast(fd), &byte, 1);
 }
+
 fn writes(path: Z) usize {
     const fd = opened(path, .{ .ACCMODE = .WRONLY, .CREAT = true });
     if (!ok(fd)) return fd;
     return linux.write(@intCast(fd), "x", 1);
 }
+
 const cwd: usize = @bitCast(@as(isize, linux.AT.FDCWD));
+
 fn at(comptime call: linux.SYS, path: Z, x: usize, y: usize) usize {
     return linux.syscall4(call, cwd, @intFromPtr(path), x, y);
 }
+
 fn stat(path: Z) usize {
     var words: [256]u8 align(8) = undefined;
     return at(.newfstatat, path, @intFromPtr(&words), 0);
 }
+
 /// The mode, so that the guest sees that the supervisor wrote into its memory.
 fn modeOf(path: Z) usize {
     var words: [256]u8 align(8) = @splat(0);
     const got = at(.newfstatat, path, @intFromPtr(&words), 0);
     if (!ok(got)) return got;
-    return std.mem.readInt(u32, words[mode_at..][0..4], .native);
+    return mem.readInt(u32, words[mode_at..][0..4], .native);
 }
+
 /// The time of now, for an open file.
 fn touch(fd: usize) usize {
     return linux.syscall4(.utimensat, fd, 0, 0, 0);
 }
+
 fn mark(fd: usize, name: Z) usize {
     return linux.syscall5(.fsetxattr, fd, @intFromPtr(name), @intFromPtr("x"), 1, 0);
 }
+
 fn socket(family: usize, kind: usize) usize {
     return linux.syscall3(.socket, family, kind, 0);
 }
+
 /// Its status as an error, when a program does not end well.
 fn waited(pid: usize) usize {
     if (!ok(pid)) return pid;
@@ -77,9 +90,11 @@ fn waited(pid: usize) usize {
     _ = linux.waitpid(@intCast(pid), &status, 0);
     return if (status == 0) 0 else refusal(@backingInt(linux.E.PERM));
 }
+
 fn refusal(e: usize) usize {
     return 0 -% e;
 }
+
 fn starts(path: Z) usize {
     const pid = linux.fork();
     if (pid != 0) return waited(pid);
@@ -122,7 +137,12 @@ const acts = [_]Act{
     }.f },
     .{ .name = "write below OUT_DIR, move, link and remove there", .want = .works, .do = struct {
         fn f(p: *const Place) usize {
-            for ([_]usize{ writes(p.made), linux.rename(p.made, p.moved), linux.symlink(p.input, p.link), reads(p.link), linux.unlink(p.link), linux.unlink(p.moved) }) |r| if (!ok(r)) return r;
+            for ([_]usize{
+                writes(p.made), linux.rename(p.made, p.moved), linux.symlink(p.input, p.link),
+                reads(p.link),  linux.unlink(p.link),          linux.unlink(p.moved),
+            }) |r| {
+                if (!ok(r)) return r;
+            }
             return 0;
         }
     }.f },
@@ -161,9 +181,11 @@ const acts = [_]Act{
     .{ .name = "signal an own child", .want = .works, .do = struct {
         fn f(_: *const Place) usize {
             const pid = linux.fork();
-            if (pid == 0) while (true) {
-                _ = linux.syscall2(.kill, @intCast(linux.getpid()), 9);
-            };
+            if (pid == 0) {
+                while (true) {
+                    _ = linux.syscall2(.kill, @intCast(linux.getpid()), 9);
+                }
+            }
             var status: i32 = 0;
             _ = linux.waitpid(@intCast(pid), &status, 0);
             return if (status & 0x7f == 9) 0 else refusal(1);
@@ -284,17 +306,28 @@ const acts = [_]Act{
             return at(.utimensat, p.input, 0, 0);
         }
     }.f },
-    .{ .name = "change the mode, times, owner and attributes of an own file that is open for reading", .want = .works, .do = struct {
-        fn f(p: *const Place) usize {
-            const made = writes(p.made);
-            if (!ok(made)) return made;
-            defer _ = linux.unlink(p.made);
-            const fd = opened(p.made, .{});
-            if (!ok(fd)) return fd;
-            for ([_]usize{ linux.fchmod(@intCast(fd), 0o600), touch(fd), linux.syscall3(.fchown, fd, linux.geteuid(), linux.getegid()), mark(fd, "user.blaze") }) |r| if (!ok(r)) return r;
-            return if (modeOf(p.made) == 0o100600) 0 else refusal(1);
-        }
-    }.f },
+    .{
+        .name = "change the mode, times, owner and attributes of an own file that is open for reading",
+        .want = .works,
+        .do = struct {
+            fn f(p: *const Place) usize {
+                const made = writes(p.made);
+                if (!ok(made)) return made;
+                defer _ = linux.unlink(p.made);
+                const fd = opened(p.made, .{});
+                if (!ok(fd)) return fd;
+                for ([_]usize{
+                    linux.fchmod(@intCast(fd), 0o600),
+                    touch(fd),
+                    linux.syscall3(.fchown, fd, linux.geteuid(), linux.getegid()),
+                    mark(fd, "user.blaze"),
+                }) |r| {
+                    if (!ok(r)) return r;
+                }
+                return if (modeOf(p.made) == 0o100600) 0 else refusal(1);
+            }
+        }.f,
+    },
     .{ .name = "change the mode of an own file that has no name any more", .want = .works, .do = struct {
         fn f(p: *const Place) usize {
             const fd = opened(p.made, .{ .ACCMODE = .WRONLY, .CREAT = true });
@@ -346,10 +379,12 @@ const acts = [_]Act{
                 // Another process that shares its files turns the number over all the time.
                 const flags = linux.CLONE.FILES | @as(usize, @backingInt(linux.SIG.CHLD));
                 const other = linux.syscall5(.clone, flags, 0, 0, 0, 0);
-                if (other == 0) while (true) {
-                    _ = linux.dup3(@intCast(kept), @intCast(number), 0);
-                    _ = linux.dup3(@intCast(mine), @intCast(number), 0);
-                };
+                if (other == 0) {
+                    while (true) {
+                        _ = linux.dup3(@intCast(kept), @intCast(number), 0);
+                        _ = linux.dup3(@intCast(mine), @intCast(number), 0);
+                    }
+                }
                 if (!ok(other)) return 0;
                 defer {
                     var status: i32 = 0;
@@ -482,7 +517,12 @@ const Try = struct {
 };
 
 /// In a process of its own, because a worker ends every child that it has. Without a job the act runs free.
-fn attempt(a: std.mem.Allocator, p: *const Place, act: *const fn (*const Place) usize, job: ?worker.Job) !struct { status: worker.Status, result: ?usize } {
+fn attempt(
+    a: mem.Allocator,
+    p: *const Place,
+    act: *const fn (*const Place) usize,
+    job: ?worker.Job,
+) !struct { status: worker.Status, result: ?usize } {
     const say = try worker.pipe();
     defer _ = linux.close(say[0]);
     const x: Try = .{ .place = p, .act = act, .say = say[1] };
@@ -497,7 +537,7 @@ fn attempt(a: std.mem.Allocator, p: *const Place, act: *const fn (*const Place) 
         j.copied = worker.resident() catch linux.exit_group(@backingInt(worker.Status.supervisor));
         j.start = .{ .call = .{ .context = &x, .run = Try.run } };
         const status = worker.run(a, j) catch |err| {
-            std.debug.print("worker: {t}\n", .{err});
+            debug.print("worker: {t}\n", .{err});
             linux.exit_group(@backingInt(worker.Status.supervisor));
         };
         linux.exit_group(@backingInt(status));
@@ -525,7 +565,7 @@ const endings = [_]Ends{
         fn f(_: *const Place) usize {
             const words = std.heap.page_allocator.alloc(u8, 256 << 20) catch return refusal(1);
             @memset(words, 1);
-            std.mem.doNotOptimizeAway(words.ptr);
+            mem.doNotOptimizeAway(words.ptr);
             pause();
         }
     }.f },
@@ -556,6 +596,7 @@ const endings = [_]Ends{
         }
     }.f },
 };
+
 fn pause() noreturn {
     while (true) _ = linux.nanosleep(&.{ .sec = 1000, .nsec = 0 }, null);
 }
@@ -565,7 +606,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     const t = std.testing;
     var system: linux.utsname = undefined;
     _ = linux.uname(&system);
-    std.debug.print("kernel {s}, Landlock {d}\n", .{ std.mem.sliceTo(&system.release, 0), rules.version() });
+    debug.print("kernel {s}, Landlock {d}\n", .{ mem.sliceTo(&system.release, 0), rules.version() });
     // A system without it runs no script. That is a refusal by name, and nothing to test here.
     if (!rules.supported()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -575,11 +616,15 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     defer temp.cleanup();
     for ([_]S{ "work", "work/source", "work/out", "other" }) |dir| try temp.dir.createDir(t.io, dir, .fromMode(0o755));
     for ([_]S{ "work/source/input", "other/secret", "other/loose" }) |file| {
-        try temp.dir.writeFile(t.io, .{ .sub_path = file, .data = "secret", .flags = .{ .permissions = .fromMode(0o644) } });
+        try temp.dir.writeFile(t.io, .{
+            .sub_path = file,
+            .data = "secret",
+            .flags = .{ .permissions = .fromMode(0o644) },
+        });
     }
     const top = try temp.dir.realPathFileAlloc(t.io, ".", a);
     const Path = struct {
-        fn of(b: std.mem.Allocator, root: S, name: S) !Z {
+        fn of(b: mem.Allocator, root: S, name: S) !Z {
             return (try std.fmt.allocPrintSentinel(b, "{s}/{s}", .{ root, name }, 0)).ptr;
         }
     };
@@ -623,10 +668,16 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .{ .path = "/etc/ld.so.cache", .rights = .{ .read_file = true } },
     };
     var job: worker.Job = .{
-        .limits = .{ .cpu = 2, .file = 4 << 20, .wall = 3 * std.time.ns_per_s, .all = 60 * std.time.ns_per_s, .memory = 64 << 20 },
+        .limits = .{
+            .cpu = 2,
+            .file = 4 << 20,
+            .wall = 3 * std.time.ns_per_s,
+            .all = 60 * std.time.ns_per_s,
+            .memory = 64 << 20,
+        },
         .grants = &grants,
-        .known = &.{ std.mem.span(p.source), std.mem.span(p.out) },
-        .cwd = std.mem.span(p.source),
+        .known = &.{ mem.span(p.source), mem.span(p.out) },
+        .cwd = mem.span(p.source),
         .forks = true,
         .start = undefined,
     };
@@ -635,12 +686,12 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         const free = try attempt(a, &p, act.do, null);
         const bound = try attempt(a, &p, act.do, job);
         const before = free.result orelse {
-            std.debug.print("WRONG {s}: gave no result when free, and ended with {t}\n", .{ act.name, free.status });
+            debug.print("WRONG {s}: gave no result when free, and ended with {t}\n", .{ act.name, free.status });
             failures += 1;
             continue;
         };
         const after = bound.result orelse {
-            std.debug.print("WRONG {s}: the run ended with {t}, and shall end with done\n", .{ act.name, bound.status });
+            debug.print("WRONG {s}: the run ended with {t}, and shall end with done\n", .{ act.name, bound.status });
             failures += 1;
             continue;
         };
@@ -650,16 +701,26 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             .refused => ok(before) and refuses(e),
             .never => refuses(e),
         };
-        if (act.want == .never) std.debug.print("{s}: {t} free\n", .{ act.name, linux.errno(before) });
+        if (act.want == .never) debug.print("{s}: {t} free\n", .{ act.name, linux.errno(before) });
         if (good) continue;
         failures += 1;
-        std.debug.print("WRONG {s}: shall be {t}, is {t} free and {t} confined, and the run ended with {t}\n", .{ act.name, act.want, linux.errno(before), e, bound.status });
+        debug.print("WRONG {s}: shall be {t}, is {t} free and {t} confined, and the run ended with {t}\n", .{
+            act.name,
+            act.want,
+            linux.errno(before),
+            e,
+            bound.status,
+        });
     }
     for (endings) |end| {
         const got = try attempt(a, &p, end.do, job);
         if (got.status == end.status) continue;
         failures += 1;
-        std.debug.print("WRONG {s}: the run ended with {t}, and shall end with {t}\n", .{ end.name, got.status, end.status });
+        debug.print("WRONG {s}: the run ended with {t}, and shall end with {t}\n", .{
+            end.name,
+            got.status,
+            end.status,
+        });
     }
     job.grants = &(grants ++ worker.random);
     const devices = try attempt(a, &p, struct {
@@ -674,7 +735,10 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     }.f, job);
     if (devices.result != 0) {
         failures += 1;
-        std.debug.print("WRONG read the random devices with tools, and never write them: gave {?d}, and the run ended with {t}\n", .{ devices.result, devices.status });
+        debug.print(
+            "WRONG read the random devices with tools, and never write them: gave {?d}, and the run ended with {t}\n",
+            .{ devices.result, devices.status },
+        );
     }
     // Only a guest with tools starts others.
     job.grants = &grants;
@@ -689,7 +753,10 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     const e: ?linux.E = if (alone.result) |result| linux.errno(result) else null;
     if (e != .PERM) {
         failures += 1;
-        std.debug.print("WRONG start a process without tools: shall be PERM, is {?t}, and the run ended with {t}\n", .{ e, alone.status });
+        debug.print("WRONG start a process without tools: shall be PERM, is {?t}, and the run ended with {t}\n", .{
+            e,
+            alone.status,
+        });
     }
     if (failures != 0) return error.ActsWentWrong;
 }

@@ -12,7 +12,22 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const V = ssa.ValueId;
 
 pub const Order = enum { relaxed, acquire, release, acq_rel, seq_cst };
-pub const Kind = enum { load, store, fence, compiler_fence, add, sub, exchange, bit_and, bit_or, bit_xor, nand, min, max, compare_exchange };
+pub const Kind = enum {
+    load,
+    store,
+    fence,
+    compiler_fence,
+    add,
+    sub,
+    exchange,
+    bit_and,
+    bit_or,
+    bit_xor,
+    nand,
+    min,
+    max,
+    compare_exchange,
+};
 pub const Spec = struct {
     kind: Kind,
     order: Order,
@@ -38,11 +53,19 @@ pub const Spec = struct {
         return s.kind == .fence or s.kind == .compiler_fence;
     }
 
-    fn integer(s: Spec, ts: ty.Types, table: ?*const places.records_api.Table, elem: ty.Ty, dest: ty.Ty) !lower.Integer {
+    fn integer(
+        s: Spec,
+        ts: ty.Types,
+        table: ?*const places.records_api.Table,
+        elem: ty.Ty,
+        dest: ty.Ty,
+    ) !lower.Integer {
         if (s.kind == .compare_exchange) {
             if (ts.tag(dest) != .tuple) return error.CallResultType;
             const fields = ts.items(ts.get(dest).tuple.elems);
-            if (fields.len != 2 or fields[0].term() != elem or fields[1].term() != ty.Ty.bool) return error.CallResultType;
+            if (fields.len != 2 or fields[0].term() != elem or fields[1].term() != ty.Ty.bool) {
+                return error.CallResultType;
+            }
         } else if (s.kind != .store and elem != dest) return error.CallResultType;
         if (elem == ty.Ty.bool or elem == ty.Ty.prim(.char)) return error.GapAtomicType;
         if (places.pointer(ts, elem)) {
@@ -58,7 +81,10 @@ pub const Spec = struct {
     /// Arithmetic on a pointer takes its other operand as an address.
     fn operand(s: Spec, ts: ty.Types, elem: ty.Ty) ty.Ty {
         return switch (s.kind) {
-            .add, .sub, .bit_and, .bit_or, .bit_xor, .nand => if (places.pointer(ts, elem)) ty.Ty.prim(.usize) else elem,
+            .add, .sub, .bit_and, .bit_or, .bit_xor, .nand => if (places.pointer(ts, elem))
+                ty.Ty.prim(.usize)
+            else
+                elem,
             .load, .store, .fence, .compiler_fence, .exchange, .min, .max, .compare_exchange => elem,
         };
     }
@@ -133,7 +159,11 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
         .nand, .min, .max => try retry(b, s.kind, t, ptr, x),
         .compare_exchange => {
             if (dest.derefs != 0 or dest.offset != null or dest.index != null) return error.GapNestedPair;
-            const old = try widen(b, size, try b.atomicCas(size, ptr, x, try floats.bits(b, try c.operand(args[2]), .u64)));
+            const old = try widen(
+                b,
+                size,
+                try b.atomicCas(size, ptr, x, try floats.bits(b, try c.operand(args[2]), .u64)),
+            );
             return dest.writePair(c, .{ .lo = old, .hi = try b.cmp(.cmp_eq, old, x) });
         },
     };
@@ -171,7 +201,10 @@ fn emitWide(c: *lower.Context, s: Spec, signed: bool, elem: ty.Ty, dest: places.
         .bit_xor => .{ .lo = try b.bitXor(old.lo, x.lo), .hi = try b.bitXor(old.hi, x.hi) },
         .nand => blk: {
             const ones = try b.constU64(std.math.maxInt(u64));
-            break :blk .{ .lo = try b.bitXor(try b.bitAnd(old.lo, x.lo), ones), .hi = try b.bitXor(try b.bitAnd(old.hi, x.hi), ones) };
+            break :blk .{
+                .lo = try b.bitXor(try b.bitAnd(old.lo, x.lo), ones),
+                .hi = try b.bitXor(try b.bitAnd(old.hi, x.hi), ones),
+            };
         },
         .min, .max => try wide.choose(b, try wide.compare(b, if (s.kind == .min) .lt else .gt, old, x, signed), old, x),
     };
@@ -223,7 +256,14 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
         .max => @max(old ^ sign, x ^ sign) ^ sign,
         .compare_exchange => if (old == x) values[1] else null,
     };
-    if (new) |value| try f.mem.write(address, bytes, bytes, value & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, t.bits))));
+    if (new) |value| {
+        try f.mem.write(
+            address,
+            bytes,
+            bytes,
+            value & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, t.bits))),
+        );
+    }
     if (s.kind != .compare_exchange) return f.write(dest, old);
     const shape = try f.shape(dest.t);
     try f.write(try dest.part(f.mem, elem, @intCast(shape.offsets[0])), old);

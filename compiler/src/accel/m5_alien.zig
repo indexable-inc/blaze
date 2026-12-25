@@ -2,6 +2,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cpu_features = @import("../cpu_features.zig");
+const Io = std.Io;
+const Random = std.Random;
+const debug = std.debug;
+const mem = std.mem;
 const arm = builtin.cpu.arch == .aarch64;
 const apple = arm and builtin.os.tag == .macos;
 const V = @Vector(16, u8);
@@ -19,18 +23,25 @@ const Features = packed struct(u8) {
     ready: bool = true,
 };
 var cached = std.atomic.Value(u8).init(0);
+
 fn darwin(comptime name: []const u8) bool {
     var value: u32 = 0;
     var len: usize = 4;
     return std.c.sysctlbyname("hw.optional.arm.FEAT_" ++ name, &value, &len, null, 0) == 0 and value == 1;
 }
+
 fn features() Features {
     if (!arm) return .{};
     const bits = cached.load(.monotonic);
     if (bits != 0) return @bitCast(bits);
     _ = cpu_features.native();
     const result: Features = switch (builtin.os.tag) {
-        .macos => .{ .pmull = darwin("PMULL"), .aes = darwin("AES"), .generic = darwin("PACIMP"), .address = darwin("PAuth") },
+        .macos => .{
+            .pmull = darwin("PMULL"),
+            .aes = darwin("AES"),
+            .generic = darwin("PACIMP"),
+            .address = darwin("PAuth"),
+        },
         .linux => blk: {
             const aux = if (builtin.link_libc) std.c.getauxval else std.os.linux.getauxval;
             const hw = aux(std.elf.AT.HWCAP);
@@ -41,11 +52,13 @@ fn features() Features {
     cached.store(@bitCast(result), .monotonic);
     return result;
 }
+
 fn scalarPrefix(mask: u64) u64 {
     var p = mask;
     inline for (.{ 1, 2, 4, 8, 16, 32 }) |shift| p ^= p << shift;
     return p;
 }
+
 /// Coefficient i of mask * (1 + x + ... + x^63) over GF(2)
 /// is the XOR of input bits 0 through i in the low half.
 pub fn pmullPrefixXor64(mask: u64) u64 {
@@ -67,6 +80,7 @@ inline fn round(state: V, key: V, hardware: bool) V {
     const zero: [16]u8 = @splat(0);
     return Block.fromBytes(&input).encrypt(Block.fromBytes(&zero)).toBytes();
 }
+
 /// One round diffuses a byte into one column. This is not a MAC.
 pub fn aeseMix128(value: u128, key: u128) u128 {
     return @bitCast(round(@bitCast(value), @bitCast(key), features().aes));
@@ -77,12 +91,18 @@ pub const AesPrng = struct {
     lanes: [4]V,
     key: V,
     hardware: bool,
+
     pub fn init(seed: u64) AesPrng {
-        var sm = std.Random.SplitMix64.init(seed);
-        var self: AesPrng = .{ .lanes = undefined, .key = @bitCast([2]u64{ sm.next(), sm.next() }), .hardware = features().aes };
+        var sm = Random.SplitMix64.init(seed);
+        var self: AesPrng = .{
+            .lanes = undefined,
+            .key = @bitCast([2]u64{ sm.next(), sm.next() }),
+            .hardware = features().aes,
+        };
         for (&self.lanes) |*lane| lane.* = @bitCast([2]u64{ sm.next(), sm.next() });
         return self;
     }
+
     pub inline fn next(self: *AesPrng) [4]V {
         inline for (&self.lanes) |*lane| lane.* = round(lane.*, self.key, self.hardware);
         return self.lanes;
@@ -96,10 +116,12 @@ inline fn pacga(value: u64, modifier: u64) u64 {
           [modifier] "r" (modifier),
     );
 }
+
 fn sip(value: u64, seed: u64) u64 {
     const key: [16]u8 = @bitCast([2]u64{ seed, ~seed });
-    return Sip.toInt(std.mem.asBytes(&value), &key);
+    return Sip.toInt(mem.asBytes(&value), &key);
 }
+
 /// PACGA uses the OS generic key and a caller-supplied modifier.
 /// Concatenate two 32-bit tags. Use SipHash directly where a specified
 /// keyed hash security contract is required.
@@ -107,7 +129,9 @@ pub fn pacgaHash64(value: u64, seed: u64) u64 {
     if (apple and features().generic) return pacga(value, seed) | (pacga(value, ~seed) >> 32);
     return sip(value, seed);
 }
+
 pub const SignedCodePtr = enum(usize) { _ };
+
 /// General-register IA zero-modifier forms. PACIAZ/AUTIAZ target LR.
 pub fn signCodePtr(address: usize) error{Unsupported}!SignedCodePtr {
     if (apple and features().address) return @fromBackingInt(@intCast(asm ("paciza %[out]"
@@ -116,6 +140,7 @@ pub fn signCodePtr(address: usize) error{Unsupported}!SignedCodePtr {
     )));
     return error.Unsupported;
 }
+
 /// On FPAC hardware authentication failure can fault synchronously.
 pub fn authCodePtr(signed: SignedCodePtr) error{Unsupported}!usize {
     if (apple and features().address) return asm ("autiza %[out]"
@@ -124,13 +149,15 @@ pub fn authCodePtr(signed: SignedCodePtr) error{Unsupported}!usize {
     );
     return error.Unsupported;
 }
+
 test "fast.m5_alien prefix parity" {
-    var rng = std.Random.SplitMix64.init(42);
+    var rng = Random.SplitMix64.init(42);
     for (0..10000) |_| {
         const mask = rng.next();
         try t.expectEqual(scalarPrefix(mask), pmullPrefixXor64(mask));
     }
 }
+
 test "fast.m5_alien pointer authentication and hash distribution" {
     const ptr = @intFromPtr(&scalarPrefix);
     if (features().address) {
@@ -141,11 +168,46 @@ test "fast.m5_alien pointer authentication and hash distribution" {
     try seen.ensureTotalCapacity(t.allocator, 100000);
     for (0..100000) |i| try t.expect(!seen.getOrPutAssumeCapacity(pacgaHash64(i, 123)).found_existing);
 }
+
 test "fast.m5_alien AES parity" {
     // FIPS 197 AES-128, first MixColumns output (bytes in memory order).
-    const input = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+    const input = [_]u8{
+        0x00,
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        0x55,
+        0x66,
+        0x77,
+        0x88,
+        0x99,
+        0xaa,
+        0xbb,
+        0xcc,
+        0xdd,
+        0xee,
+        0xff,
+    };
     const key = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-    const expected = [_]u8{ 0x5f, 0x72, 0x64, 0x15, 0x57, 0xf5, 0xbc, 0x92, 0xf7, 0xbe, 0x3b, 0x29, 0x1d, 0xb9, 0xf9, 0x1a };
+    const expected = [_]u8{
+        0x5f,
+        0x72,
+        0x64,
+        0x15,
+        0x57,
+        0xf5,
+        0xbc,
+        0x92,
+        0xf7,
+        0xbe,
+        0x3b,
+        0x29,
+        0x1d,
+        0xb9,
+        0xf9,
+        0x1a,
+    };
     try t.expectEqual(expected, @as([16]u8, @bitCast(aeseMix128(@bitCast(input), @bitCast(key)))));
     var rng = AesPrng.init(87);
     var reference = rng;
@@ -154,7 +216,7 @@ test "fast.m5_alien AES parity" {
 }
 
 test "fast.m5_alien avalanche by round" {
-    var rng = std.Random.SplitMix64.init(1);
+    var rng = Random.SplitMix64.init(1);
     var flips: [3]usize = @splat(0);
     var counts: [128]usize = @splat(0);
     const samples = 4096;
@@ -170,25 +232,28 @@ test "fast.m5_alien avalanche by round" {
         for (&counts, 0..) |*count, bit| count.* += @as(u1, @truncate((a ^ b) >> @intCast(bit)));
     }
     for (counts) |count| try t.expect(count > samples * 45 / 100 and count < samples * 55 / 100);
-    std.debug.print("[M5] mean changed bits after 1/2/3 rounds = {d:.2}/{d:.2}/{d:.2} of 128\n", .{
+    debug.print("[M5] mean changed bits after 1/2/3 rounds = {d:.2}/{d:.2}/{d:.2} of 128\n", .{
         @as(f64, @floatFromInt(flips[0])) / samples,
         @as(f64, @floatFromInt(flips[1])) / samples,
         @as(f64, @floatFromInt(flips[2])) / samples,
     });
 }
 
-fn elapsed(start: std.Io.Timestamp) f64 {
-    return @floatFromInt(start.durationTo(std.Io.Clock.awake.now(t.io)).nanoseconds);
+fn elapsed(start: Io.Timestamp) f64 {
+    return @floatFromInt(start.durationTo(Io.Clock.awake.now(t.io)).nanoseconds);
 }
 
 test "fast.m5_alien single-thread throughput" {
     const f = features();
-    std.debug.print("[M5 {s}] PMULL={} AES={} PACGA={} IA={}\n", .{ @tagName(builtin.mode), f.pmull, f.aes, f.generic, f.address });
+    debug.print("[M5 {s}] PMULL={} AES={} PACGA={} IA={}\n", .{
+        @tagName(builtin.mode), f.pmull, f.aes, f.generic,
+        f.address,
+    });
     const n = if (builtin.mode == .debug) 8192 else 262144;
     inline for (.{ true, false }) |consume| {
         var rng = AesPrng.init(42);
         var sum: V = @splat(0);
-        const begin = std.Io.Clock.awake.now(t.io);
+        const begin = Io.Clock.awake.now(t.io);
         for (0..n) |_| {
             const batch = rng.next();
             if (consume) {
@@ -198,28 +263,31 @@ test "fast.m5_alien single-thread throughput" {
         if (!consume) {
             inline for (rng.lanes) |v| sum ^= v;
         }
-        std.mem.doNotOptimizeAway(sum);
-        std.debug.print("[M5] AES {s} {d:.2} GB/s/core\n", .{ if (consume) "checksum" else "rounds only", n * 64 / elapsed(begin) });
+        mem.doNotOptimizeAway(sum);
+        debug.print("[M5] AES {s} {d:.2} GB/s/core\n", .{
+            if (consume) "checksum" else "rounds only",
+            n * 64 / elapsed(begin),
+        });
     }
     const Method = enum { SplitMix64, Wyhash, SipHash24, PACGA32, pacgaHash64 };
     inline for (std.meta.tags(Method)) |method| {
         if (method != .PACGA32 or (apple and f.generic)) {
-            var sm = std.Random.SplitMix64.init(42);
+            var sm = Random.SplitMix64.init(42);
             var checksum: u64 = 0;
-            const start = std.Io.Clock.awake.now(t.io);
+            const start = Io.Clock.awake.now(t.io);
             for (0..n * 8) |i| {
                 const value: u64 = i;
                 checksum ^= switch (method) {
                     .SplitMix64 => sm.next(),
-                    .Wyhash => std.hash.Wyhash.hash(42, std.mem.asBytes(&value)),
+                    .Wyhash => std.hash.Wyhash.hash(42, mem.asBytes(&value)),
                     .SipHash24 => sip(value, 42),
                     .PACGA32 => if (apple) pacga(value, 42) else unreachable,
                     .pacgaHash64 => pacgaHash64(value, 42),
                 };
             }
-            std.mem.doNotOptimizeAway(checksum);
+            mem.doNotOptimizeAway(checksum);
             const ns = elapsed(start) / (n * 8);
-            std.debug.print("[M5] {s} {d:.3} ns/value {d:.2} GB/s/core\n", .{ @tagName(method), ns, 8 / ns });
+            debug.print("[M5] {s} {d:.3} ns/value {d:.2} GB/s/core\n", .{ @tagName(method), ns, 8 / ns });
         }
     }
 }

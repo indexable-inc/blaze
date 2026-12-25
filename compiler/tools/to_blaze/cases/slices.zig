@@ -1,5 +1,6 @@
 //! Slices, arrays, byte order, loops with several inputs.
 const std = @import("std");
+const mem = std.mem;
 
 fn find(hay: []const u8, needle: u8) ?usize {
     for (hay, 0..) |c, i| if (c == needle) return i;
@@ -43,12 +44,12 @@ pub fn run() i64 {
     var bytes: [16]u8 = undefined;
     @memset(&bytes, 7);
     @memcpy(bytes[2..6], "wxyz");
-    std.mem.writeInt(u32, bytes[8..12], 0x01020304, .big);
-    total += std.mem.readInt(u16, bytes[1..3], .little);
-    total += std.mem.readInt(u32, bytes[8..][0..4], .big);
+    mem.writeInt(u32, bytes[8..12], 0x01020304, .big);
+    total += mem.readInt(u16, bytes[1..3], .little);
+    total += mem.readInt(u32, bytes[8..][0..4], .big);
     var out: [8]u8 = undefined;
     const back = reverse(&out, "live");
-    if (std.mem.eql(u8, back, "evil") and std.mem.startsWith(u8, back, "ev")) total += 17;
+    if (mem.eql(u8, back, "evil") and mem.startsWith(u8, back, "ev")) total += 17;
     for (0..3) |k| total += k * bytes[k];
     return @intCast(total);
 }

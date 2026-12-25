@@ -81,7 +81,15 @@ fn convention(kind: Convention) check.Abi {
 
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects.
-pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted, trace: ?*@import("../../ir/explain.zig").Trace) check.Error!void {
+pub fn verify(
+    a: std.mem.Allocator,
+    f: *const ssa.Function,
+    kind: Convention,
+    locs: []const common.Loc,
+    refs: anytype,
+    e: Emitted,
+    trace: ?*@import("../../ir/explain.zig").Trace,
+) check.Error!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const in = try input(arena.allocator(), f, kind, locs, refs, e);
@@ -91,7 +99,14 @@ pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, lo
     if (trace) |t| try @import("../explain.zig").save(t, in, isa, e.code, &.{}, in.patches);
 }
 
-pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted) error{OutOfMemory}!check.Input {
+pub fn input(
+    a: std.mem.Allocator,
+    f: *const ssa.Function,
+    kind: Convention,
+    locs: []const common.Loc,
+    refs: anytype,
+    e: Emitted,
+) error{OutOfMemory}!check.Input {
     const named = [_]check.Abi{ convention(kind), convention(.sysv), convention(.win64) };
     const abi = named[@backingInt(f.convention)];
     const starts = try a.alloc(u32, e.starts.len);
@@ -105,7 +120,8 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
     var globals: List = .empty;
     var externs: List = .empty;
     var threads: List = .empty;
-    // The reference names the displacement, after `e8`, `48 8d 05` or, for an import's slot, `48 8b 05`, except a thread-local's.
+    // The reference names the displacement, after `e8`, `48 8d 05` or, for an import's slot, `48 8b 05`, except a
+    // thread-local's.
     for (refs) |ref| switch (ref) {
         .call => |p| try calls.append(a, .{ .pos = p.word_idx - 1, .value = p.callee }),
         .function => |p| try functions.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.target_fn }),
@@ -128,7 +144,14 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .starts = starts,
         .jumps = jumps.items,
         .landings = e.landings,
-        .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items, .thread_addr = threads.items },
+        .patches = .{
+            .call = calls.items,
+            .fn_ptr = functions.items,
+            .str_ptr = data.items,
+            .global_addr = globals.items,
+            .extern_addr = externs.items,
+            .thread_addr = threads.items,
+        },
         .abi = abi,
         .named = try a.dupe(check.Abi, &named),
         .entry_sp = top + link,
@@ -172,6 +195,7 @@ const Reader = struct {
         defer r.at += 1;
         return r.code[r.at];
     }
+
     fn int(r: *Reader, comptime T: type) T {
         const n = @sizeOf(T);
         if (r.code.len - r.at < n) {
@@ -181,9 +205,11 @@ const Reader = struct {
         defer r.at += n;
         return std.mem.readInt(T, r.code[r.at..][0..n], .little);
     }
+
     fn bit(r: *const Reader, k: u2) u8 {
         return ((r.rex orelse 0) >> k & 1) << 3;
     }
+
     fn branch(r: *Reader, comptime T: type) i64 {
         const delta: i64 = r.int(T);
         return @as(i64, r.at) + delta;
@@ -203,6 +229,7 @@ const Operands = struct {
         if (m.rm != NO or m.rip) return null;
         return .{ .kind = .load, .rd = rd, .base = m.base, .index = m.index, .disp = m.disp, .width = width };
     }
+
     fn store(m: Operands, a: u8, width: u8) ?Step {
         if (m.rm != NO or m.rip) return null;
         return .{ .kind = .store, .a = a, .base = m.base, .index = m.index, .disp = m.disp, .width = width };
@@ -212,6 +239,7 @@ const Operands = struct {
 fn gpr(n: u8) u8 {
     return if (n == 4) SP else n;
 }
+
 fn vec(n: u8) u8 {
     return FP + n;
 }
@@ -287,7 +315,30 @@ fn instruction(r: *Reader) ?Step {
             if (m.rm == NO) return null;
             return .{ .kind = .op, .rd = vec(m.reg), .a = vec(m.reg), .b = vec(~y >> 3 & 15), .c = vec(m.rm) };
         },
-        0x01, 0x29, 0x21, 0x09, 0x31, 0x39, 0x85, 0x20, 0x08, 0x38, 0x89, 0x88, 0x8b, 0x8a, 0x8d, 0x81, 0x83, 0xc1, 0xd3, 0xf7, 0xff, 0x86, 0x87 => {},
+        0x01,
+        0x29,
+        0x21,
+        0x09,
+        0x31,
+        0x39,
+        0x85,
+        0x20,
+        0x08,
+        0x38,
+        0x89,
+        0x88,
+        0x8b,
+        0x8a,
+        0x8d,
+        0x81,
+        0x83,
+        0xc1,
+        0xd3,
+        0xf7,
+        0xff,
+        0x86,
+        0x87,
+        => {},
         else => return null,
     }
     const m = modrm(r) orelse return null;
@@ -301,7 +352,10 @@ fn instruction(r: *Reader) ?Step {
             return if (rm == SP) .{ .kind = .sp_set, .a = reg } else .{ .kind = .move, .rd = rm, .a = reg };
         },
         0x88 => return m.store(reg, 1),
-        0x8b => return if (m.rip) (if (width == 8) .{ .kind = .op, .rd = reg } else null) else m.load(reg, if (width == 2) return null else width),
+        0x8b => return if (m.rip)
+            (if (width == 8) .{ .kind = .op, .rd = reg } else null)
+        else
+            m.load(reg, if (width == 2) return null else width),
         0x8a => {
             // Only the low byte changes, so the old register is an input.
             var s = m.load(reg, 1) orelse return null;
@@ -374,7 +428,16 @@ fn instruction(r: *Reader) ?Step {
             return switch (m.reg & 7) {
                 3 => .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
                 4, 5 => .{ .kind = .op, .rd = RAX, .rd2 = RDX, .a = RAX, .b = rm, .flags_out = true },
-                6, 7 => .{ .kind = .op, .rd = RAX, .rd2 = RDX, .a = RAX, .b = rm, .c = RDX, .order = .arith, .flags_out = true },
+                6, 7 => .{
+                    .kind = .op,
+                    .rd = RAX,
+                    .rd2 = RDX,
+                    .a = RAX,
+                    .b = rm,
+                    .c = RDX,
+                    .order = .arith,
+                    .flags_out = true,
+                },
                 else => null,
             };
         },
@@ -440,17 +503,28 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     }
     const m = modrm(r) orelse return null;
     if (prefix == .none or op == 0xb6 or op == 0xb7) switch (op) {
-        0x40...0x4f => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_in = true },
+        0x40...0x4f => return if (m.rm == NO)
+            null
+        else
+            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_in = true },
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
             return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
         },
-        0xaf => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_out = true },
+        0xaf => return if (m.rm == NO)
+            null
+        else
+            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_out = true },
         0xb6, 0xb7 => {
             const byte = op == 0xb6;
             if (m.rm == NO) return m.load(gpr(m.reg), if (byte) 1 else 2);
-            return .{ .kind = .mask, .rd = gpr(m.reg), .a = if (byte) low8(r, m.rm) else gpr(m.rm), .keep = if (byte) 0xff else 0xffff };
+            return .{
+                .kind = .mask,
+                .rd = gpr(m.reg),
+                .a = if (byte) low8(r, m.rm) else gpr(m.rm),
+                .keep = if (byte) 0xff else 0xffff,
+            };
         },
         0xbf => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm) },
         0xba => {
@@ -459,7 +533,10 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             return .{ .kind = .op, .rd = gpr(m.rm), .a = gpr(m.rm), .flags_out = true };
         },
         // BSF and BSR.
-        0xbc, 0xbd => return if (m.rm == NO) null else .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
+        0xbc, 0xbd => return if (m.rm == NO)
+            null
+        else
+            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
         0x10 => return m.load(vec(m.reg), 16),
         0x11 => return m.store(vec(m.reg), 16),
         0x2e => return comparison(m),

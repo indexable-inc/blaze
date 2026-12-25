@@ -83,7 +83,15 @@ pub fn Recipes(comptime M: type) type {
                 .fused => |f| return l.fused(f == .exact, from, x, y, in[2]),
                 .funnel => |f| return l.funnel(f == .left, from, x, y, in[2]),
                 .sqrt => return error.GapVectorSqrt,
-                .shuffle, .splat, .extract, .insert, .select_bits, .bitmask, .memory, .fold => return error.InvalidVector,
+                .shuffle,
+                .splat,
+                .extract,
+                .insert,
+                .select_bits,
+                .bitmask,
+                .memory,
+                .fold,
+                => return error.InvalidVector,
             }
         }
 
@@ -96,7 +104,10 @@ pub fn Recipes(comptime M: type) type {
                 .bit_or => l.m.bin(t.t, .bit_or, x, y),
                 .bit_xor => l.m.bin(t.t, .bit_xor, x, y),
                 // The library's float minimum ignores one NaN, which a comparison does not.
-                .min, .max => if (t.kind == .float) error.GapVectorReduction else l.choose(t, try l.m.bin(T.bool, .lt, x, y), if (op == .min) x else y, if (op == .min) y else x),
+                .min, .max => if (t.kind == .float)
+                    error.GapVectorReduction
+                else
+                    l.choose(t, try l.m.bin(T.bool, .lt, x, y), if (op == .min) x else y, if (op == .min) y else x),
                 .all => l.m.bin(T.bool, .bit_and, x, y),
                 .any => l.m.bin(T.bool, .bit_or, x, y),
             };
@@ -113,16 +124,36 @@ pub fn Recipes(comptime M: type) type {
             const all = try m.mask(word, cond);
             const a = if (t.t == word) x else try m.same(word, x);
             const b = if (t.t == word) y else try m.same(word, y);
-            const picked = try m.bin(word, .bit_xor, b, try m.bin(word, .bit_and, all, try m.bin(word, .bit_xor, a, b)));
+            const picked = try m.bin(
+                word,
+                .bit_xor,
+                b,
+                try m.bin(word, .bit_and, all, try m.bin(word, .bit_xor, a, b)),
+            );
             return if (t.t == word) picked else m.same(t.t, picked);
         }
 
         fn float(s: Lane) !struct { word: T, count: T, digits: u7, one: u128 } {
             if (s.kind != .float) return error.InvalidVector;
             return switch (s.width) {
-                2 => .{ .word = .prim(.u16), .count = .prim(.i16), .digits = 10, .one = @as(u16, @bitCast(@as(f16, 1))) },
-                4 => .{ .word = .prim(.u32), .count = .prim(.i32), .digits = 23, .one = @as(u32, @bitCast(@as(f32, 1))) },
-                8 => .{ .word = .prim(.u64), .count = .prim(.i64), .digits = 52, .one = @as(u64, @bitCast(@as(f64, 1))) },
+                2 => .{
+                    .word = .prim(.u16),
+                    .count = .prim(.i16),
+                    .digits = 10,
+                    .one = @as(u16, @bitCast(@as(f16, 1))),
+                },
+                4 => .{
+                    .word = .prim(.u32),
+                    .count = .prim(.i32),
+                    .digits = 23,
+                    .one = @as(u32, @bitCast(@as(f32, 1))),
+                },
+                8 => .{
+                    .word = .prim(.u64),
+                    .count = .prim(.i64),
+                    .digits = 52,
+                    .one = @as(u64, @bitCast(@as(f64, 1))),
+                },
                 else => error.GapVectorRounding,
             };
         }
@@ -141,13 +172,28 @@ pub fn Recipes(comptime M: type) type {
             const whole = try m.cast(f.count, t, try m.cast(t, f.count, size));
             const up: ?V = switch (op) {
                 .trunc, .even => null,
-                .away => try m.bin(T.bool, .le, try m.same(t, try m.lit(f.word, f.one - (@as(u128, 1) << f.digits))), try m.bin(t, .sub, size, whole)),
-                .floor, .ceil => try m.bin(T.bool, .bit_and, try m.bin(T.bool, .lt, whole, size), try m.bin(T.bool, if (op == .floor) .ne else .eq, sign, try m.lit(f.word, 0))),
+                .away => try m.bin(
+                    T.bool,
+                    .le,
+                    try m.same(t, try m.lit(f.word, f.one - (@as(u128, 1) << f.digits))),
+                    try m.bin(t, .sub, size, whole),
+                ),
+                .floor, .ceil => try m.bin(
+                    T.bool,
+                    .bit_and,
+                    try m.bin(T.bool, .lt, whole, size),
+                    try m.bin(T.bool, if (op == .floor) .ne else .eq, sign, try m.lit(f.word, 0)),
+                ),
             };
             const near = if (op == .even)
                 try m.bin(t, .sub, try m.bin(t, .add, size, limit), limit)
             else if (up) |c|
-                try m.bin(t, .add, whole, try m.same(t, try m.bin(f.word, .bit_and, try m.mask(f.word, c), try m.lit(f.word, f.one))))
+                try m.bin(
+                    t,
+                    .add,
+                    whole,
+                    try m.same(t, try m.bin(f.word, .bit_and, try m.mask(f.word, c), try m.lit(f.word, f.one))),
+                )
             else
                 whole;
             const kept = try l.choose(s, try m.bin(T.bool, .lt, size, limit), near, size);
@@ -169,13 +215,23 @@ pub fn Recipes(comptime M: type) type {
             const sum = try m.bin(d, .add, p, q);
             // What the sum lost, exactly. It is a NaN, and neither above nor below zero, for an infinite sum.
             const b = try m.bin(d, .sub, sum, p);
-            const lost = try m.bin(d, .add, try m.bin(d, .sub, p, try m.bin(d, .sub, sum, b)), try m.bin(d, .sub, q, b));
+            const lost = try m.bin(
+                d,
+                .add,
+                try m.bin(d, .sub, p, try m.bin(d, .sub, sum, b)),
+                try m.bin(d, .sub, q, b),
+            );
             const above = try m.bin(T.bool, .lt, zero, lost);
             const inexact = try m.bin(T.bool, .bit_or, above, try m.bin(T.bool, .lt, lost, zero));
             const word = try m.same(w, sum);
             const even = try m.bin(T.bool, .eq, try m.bin(w, .bit_and, word, try m.lit(w, 1)), try m.lit(w, 0));
             const outward = try m.bin(T.bool, .eq, above, try m.bin(T.bool, .lt, zero, sum));
-            const step = try l.choose(.{ .t = w, .kind = .unsigned, .width = 2 * s.width }, outward, try m.lit(w, 1), try m.lit(w, if (s.width == 4) std.math.maxInt(u64) else std.math.maxInt(u32)));
+            const step = try l.choose(
+                .{ .t = w, .kind = .unsigned, .width = 2 * s.width },
+                outward,
+                try m.lit(w, 1),
+                try m.lit(w, if (s.width == 4) std.math.maxInt(u64) else std.math.maxInt(u32)),
+            );
             const change = try m.bin(w, .bit_and, step, try m.mask(w, try m.bin(T.bool, .bit_and, inexact, even)));
             return m.cast(d, s.t, try m.same(d, try m.bin(w, .add, word, change)));
         }

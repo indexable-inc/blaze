@@ -4,17 +4,18 @@ const std = @import("std");
 const extents = @import("extents.zig");
 const journal = @import("journal.zig");
 const ValId = @import("../cas.zig").ContentId;
+const macho = std.macho;
 
 pub const Key = struct {
-    crate_name: []const u8,
-    ver: []const u8,
+    crate_name: Bytes,
+    ver: Bytes,
     content_blake3: ValId,
     features_hash: ValId,
 
     pub fn valId(self: Key) ValId {
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("blaze.dep-shard.v1");
-        for ([_][]const u8{ self.crate_name, self.ver }) |field| {
+        for ([_]Bytes{ self.crate_name, self.ver }) |field| {
             var len: [8]u8 = undefined;
             std.mem.writeInt(u64, &len, field.len, .little);
             h.update(&len);
@@ -31,7 +32,7 @@ pub const Key = struct {
 pub const Hit = struct {
     extent: extents.Extent,
     /// Borrowed until deinit. Raw shards point directly into the mapping.
-    bytes: []const u8,
+    bytes: Bytes,
 
     pub fn deinit(self: *Hit) void {
         self.extent.deinit();
@@ -42,11 +43,11 @@ pub const Hit = struct {
 /// Borrow the directory so callers can share a store across sessions.
 pub const ArtifactCache = struct {
     a: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
+    io: Io,
+    dir: Io.Dir,
 
     /// Pass the user's home directory. Caller closes the returned handle.
-    pub fn openDir(io: std.Io, home: std.Io.Dir) !std.Io.Dir {
+    pub fn openDir(io: Io, home: Io.Dir) !Io.Dir {
         return home.createDirPathOpen(io, ".blaze/store/extents", .{});
     }
 
@@ -74,9 +75,10 @@ pub const ArtifactCache = struct {
 
     /// A crash before manifest publication can leave an unreferenced
     /// extent. Verify and reuse it (also deduplicates across crate keys).
-    pub fn put(self: ArtifactCache, key: Key, bytes: []const u8, compress: bool) !void {
+    pub fn put(self: ArtifactCache, key: Key, bytes: Bytes, compress: bool) !void {
         try journal.insert(self.a, self.io, self.dir, .{ .key = key.valId(), .id = try self.stage(bytes, compress) });
     }
+
     fn stage(self: ArtifactCache, bytes: Bytes, compress: bool) !ValId {
         const shard = (extents.Entry{ .bytes = bytes, .compress = compress }).identify();
         if (try self.reusable(shard.id)) |existing| {
@@ -113,11 +115,16 @@ pub fn compilerId(io: Io) !ValId {
 // Bind to the loaded image even if a concurrent installation replaced its path.
 fn readCompilerId(io: Io) !ValId {
     if (builtin.os.tag == .macos) {
-        const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&readCompilerId)) orelse return error.MissingCompilerImage;
-        const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(base));
-        const commands: [*]const u8 = @as([*]const u8, @ptrCast(header)) + @sizeOf(std.macho.mach_header_64);
-        var it = try std.macho.LoadCommandIterator.init(header, commands[0..header.sizeofcmds]);
-        while (try it.next()) |lc| if (lc.hdr.cmd == .UUID) return extents.hash(&(lc.cast(std.macho.uuid_command) orelse return error.InvalidMachO).uuid);
+        const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&readCompilerId)) orelse
+            return error.MissingCompilerImage;
+        const header: *const macho.mach_header_64 = @ptrCast(@alignCast(base));
+        const commands: [*]const u8 = @as([*]const u8, @ptrCast(header)) + @sizeOf(macho.mach_header_64);
+        var it = try macho.LoadCommandIterator.init(header, commands[0..header.sizeofcmds]);
+        while (try it.next()) |lc| {
+            if (lc.hdr.cmd == .UUID) {
+                return extents.hash(&(lc.cast(macho.uuid_command) orelse return error.InvalidMachO).uuid);
+            }
+        }
         return error.MissingCompilerId;
     }
     const file = try std.process.openExecutable(io, .{});

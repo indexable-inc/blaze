@@ -13,6 +13,7 @@ const hasBody = @import("../check.zig").hasBody;
 const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const S = []const u8;
+const debug = std.debug;
 
 const library =
     \\#![feature(no_core,lang_items)] #![no_core]
@@ -60,12 +61,20 @@ pub const Program = struct {
         const p = try a.create(Program);
         p.front = try .init(a, &.{});
         var none: mono.Product = .{};
-        errdefer for (p.front.crates.items) |c| for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        errdefer for (p.front.crates.items) |c| for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
         const below = try compile.add(&p.front, library, &none, .rust2024, &.{});
         const entry: names.Dependency = .{ .name = "entry", .crate = below };
-        if (before) |source| _ = try compile.add(&p.front, source, &none, .rust2024, try a.dupe(names.Dependency, &.{entry}));
+        if (before) |source| {
+            _ = try compile.add(&p.front, source, &none, .rust2024, try a.dupe(names.Dependency, &.{entry}));
+        }
         p.middle = try compile.add(&p.front, middle, &none, .rust2024, try a.dupe(names.Dependency, &.{entry}));
-        _ = try compile.add(&p.front, own, &none, .rust2024, try a.dupe(names.Dependency, &.{ entry, .{ .name = "middle", .crate = p.middle } }));
+        _ = try compile.add(
+            &p.front,
+            own,
+            &none,
+            .rust2024,
+            try a.dupe(names.Dependency, &.{ entry, .{ .name = "middle", .crate = p.middle } }),
+        );
         p.db = try p.front.queries(1);
         p.keys = try a.alloc(portable.Key, p.front.crates.items.len);
         for (p.keys, 0..) |*key, i| key.* = @splat(@intCast(100 + i));
@@ -91,7 +100,8 @@ pub const Program = struct {
         var q = p.db.worker(a, 0);
         q.query_scratch = t.allocator;
         defer bodies.release(&q);
-        errdefer for (q.faults.items) |f| std.debug.print("{t} {s} at {d}\n", .{ f.state, p.front.symbols.get(f.reason), f.def.index });
+        errdefer for (q.faults.items) |f|
+            debug.print("{t} {s} at {d}\n", .{ f.state, p.front.symbols.get(f.reason), f.def.index });
         try q.buildIndex();
         var w: portable.Writer = .{ .a = a, .ts = p.db.types, .text = p.front.symbols };
         var n: usize = 0;
@@ -102,7 +112,7 @@ pub const Program = struct {
             switch ((try bodies.checked(&q, d)).*) {
                 .body => |*b| try b.write(&w, a, @intCast(i)),
                 .faults => |fs| {
-                    for (fs) |f| std.debug.print("{t} {s} {s}\n", .{ f.code, f.left, f.right });
+                    for (fs) |f| debug.print("{t} {s} {s}\n", .{ f.code, f.left, f.right });
                     return error.Fault;
                 },
                 .refused => |r| return r.err,
@@ -113,7 +123,7 @@ pub const Program = struct {
                 .refused => |r| return r.err,
             };
         }
-        errdefer std.debug.print("{d} bodies\n", .{n});
+        errdefer debug.print("{d} bodies\n", .{n});
         try t.expect(n > 11);
         return w.finish(@splat(3), p.keys);
     }
@@ -125,14 +135,17 @@ pub const Program = struct {
     }
 };
 
-pub const plain = "#![no_core] use entry::*; use middle::*; pub fn f(n: i32) -> i32 { let s = Square { side: n, held: n }; s.twice() }";
-pub const filler = "#![no_core] use entry::*; pub struct Other<T>(T); pub trait Far { fn far(&self) -> i32; } impl<T> Far for Other<T> { fn far(&self) -> i32 { 1 } } pub unsafe auto trait Early {} pub fn g(x: Other<(i32, usize)>) -> i32 { let c = |y: usize| x.far(); c(2) }";
-const linear = "#![no_core] use entry::*; use middle::*; #[blaze::linear] struct Token(i32); fn end(t: Token) -> i32 { let Token(n) = t; n } pub fn f() -> i32 { end(Token(1)) }";
+pub const plain =
+    "#![no_core] use entry::*; use middle::*; pub fn f(n: i32) -> i32 { let s = Square { side: n, held: n }; s.twice() }";
+pub const filler =
+    "#![no_core] use entry::*; pub struct Other<T>(T); pub trait Far { fn far(&self) -> i32; } impl<T> Far for Other<T> { fn far(&self) -> i32 { 1 } } pub unsafe auto trait Early {} pub fn g(x: Other<(i32, usize)>) -> i32 { let c = |y: usize| x.far(); c(2) }";
+const linear =
+    "#![no_core] use entry::*; use middle::*; #[blaze::linear] struct Token(i32); fn end(t: Token) -> i32 { let Token(n) = t; n } pub fn f() -> i32 { end(Token(1)) }";
 
 fn same(a: A, x: []align(8) const u8, y: []align(8) const u8) !void {
     _ = a;
     if (std.mem.eql(u8, x, y)) return;
-    std.debug.print("{d} and {d} bytes, from {d} on\n", .{ x.len, y.len, std.mem.findDiff(u8, x, y).? });
+    debug.print("{d} and {d} bytes, from {d} on\n", .{ x.len, y.len, std.mem.findDiff(u8, x, y).? });
     return error.OtherBytes;
 }
 

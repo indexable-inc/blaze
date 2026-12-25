@@ -4,6 +4,10 @@ const r = @import("run.zig");
 const mains = @import("mains.zig");
 const Dev = r.Dev;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+
+const build_word = "build";
 
 pub const usage =
     \\dev join-check LEDGER [OUT]   what a join of branches must pass before it is pushed, about 15 minutes
@@ -24,8 +28,8 @@ const Report = struct {
     out: S,
     ladder: S,
     judge: bool,
-    passed: std.ArrayList(S) = .empty,
-    failed: std.ArrayList(S) = .empty,
+    passed: ArrayList(S) = .empty,
+    failed: ArrayList(S) = .empty,
     lost: usize = 0,
 
     fn part(p: *Report, ok: bool, text: S) !void {
@@ -35,7 +39,12 @@ const Report = struct {
 
     fn end(p: *Report) !r.Exit {
         const failed = p.failed.items.len;
-        try p.d.say("\njoin-check: {d} failed, {d} ok, {d} functions lost; details: {s}\n", .{ failed, p.passed.items.len, p.lost, p.out });
+        try p.d.say("\njoin-check: {d} failed, {d} ok, {d} functions lost; details: {s}\n", .{
+            failed,
+            p.passed.items.len,
+            p.lost,
+            p.out,
+        });
         for (p.passed.items) |text| try p.d.say("ok   {s}\n", .{text});
         for (p.failed.items) |text| try p.d.say("FAIL {s}\n", .{text});
         // The last line, for whoever reads only that, or loses the exit code in a pipe.
@@ -49,12 +58,17 @@ const Report = struct {
 
     /// Runs them all at once. Their failures are one part.
     fn stage(p: *Report, name: S, steps: []const r.Step) !void {
-        try p.part(std.mem.findScalar(bool, try p.d.each(steps), false) == null, name);
+        try p.part(mem.findScalar(bool, try p.d.each(steps), false) == null, name);
     }
 
     /// False when it failed, and then that is a part.
     fn build(p: *Report, failure: S, step: S, prefix: S) !bool {
-        p.d.run(.{ .argv = try p.d.self(&.{ "zig", "build", step, "--prefix", try p.file(prefix) }), .cwd = p.d.compiler, .log = try p.file(try p.d.fmt("{s}.log", .{prefix})), .tail = 20 }) catch |err| {
+        p.d.run(.{
+            .argv = try p.d.self(&.{ "zig", build_word, step, "--prefix", try p.file(prefix) }),
+            .cwd = p.d.compiler,
+            .log = try p.file(try p.d.fmt("{s}.log", .{prefix})),
+            .tail = 20,
+        }) catch |err| {
             if (err != error.StepFailed) return err;
             try p.part(false, failure);
             return false;
@@ -68,19 +82,38 @@ const Report = struct {
         if (!p.judge) {
             try mains.wait(d);
             const jobs = try d.number("JOBS") orelse 4;
-            const argv = try std.mem.concat(d.a, S, &.{ &.{p.ladder}, args, &.{ "--score", "--without-outputs", try d.fmt("--rung={s}", .{rung}), try d.fmt("--ledger={s}", .{ledger}), try d.fmt("--jobs={d}", .{jobs}) } });
+            const argv = try mem.concat(
+                d.a,
+                S,
+                &.{
+                    &.{p.ladder},
+                    args,
+                    &.{
+                        "--score",                        "--without-outputs",
+                        try d.fmt("--rung={s}", .{rung}), try d.fmt("--ledger={s}", .{ledger}),
+                        try d.fmt("--jobs={d}", .{jobs}),
+                    },
+                },
+            );
             // What it refuses is a result and exits 0.
             d.run(.{ .argv = argv, .cwd = d.compiler, .log = try p.file(name), .tail = 5 }) catch |err| switch (err) {
-                error.StepFailed => return p.part(false, try d.fmt("{s}: the score ended with exit {d}", .{ name, d.code })),
+                error.StepFailed => return p.part(
+                    false,
+                    try d.fmt("{s}: the score ended with exit {d}", .{ name, d.code }),
+                ),
                 else => return err,
             };
         }
         if (!try d.exists(ledger)) return p.part(false, try d.fmt("{s}: no ledger", .{name}));
         const worse = try p.file(try d.fmt("{s}.worse", .{name}));
-        const same = try d.runFor(.{ .argv = &.{ p.ladder, "--compare-part", p.base, ledger }, .cwd = d.compiler, .log = worse, .tail = 5 }, &.{ 0, 1 }) == 0;
+        const same = try d.runFor(
+            .{ .argv = &.{ p.ladder, "--compare-part", p.base, ledger }, .cwd = d.compiler, .log = worse, .tail = 5 },
+            &.{ 0, 1 },
+        ) == 0;
         const text = try d.read(worse);
         if (!same) try shown(d, text);
-        const sum = summary(text) orelse return p.part(false, try d.fmt("{s}: the comparison did not end: {s}", .{ name, r.tail(text, 1) }));
+        const sum = summary(text) orelse
+            return p.part(false, try d.fmt("{s}: the comparison did not end: {s}", .{ name, r.tail(text, 1) }));
         p.lost += sum.lost;
         try p.part(same and sum.lost == 0, try d.fmt("{s}: {s}", .{ name, sum.line }));
     }
@@ -98,8 +131,8 @@ const Report = struct {
 fn summary(text: S) ?struct { line: S, lost: usize } {
     var lines = r.lines(text);
     while (lines.next()) |line| {
-        const rest = std.mem.cutPrefix(u8, line, "compare: ") orelse continue;
-        const count, _ = std.mem.cut(u8, rest, " lost,") orelse continue;
+        const rest = mem.cutPrefix(u8, line, "compare: ") orelse continue;
+        const count, _ = mem.cut(u8, rest, " lost,") orelse continue;
         return .{ .line = line, .lost = std.fmt.parseInt(usize, count, 10) catch continue };
     }
     return null;
@@ -133,7 +166,13 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     if (judge and !try d.exists(place)) return error.Usage;
     if (!judge) try d.remove(place);
     const out = try d.makeDir(place);
-    var p: Report = .{ .d = d, .base = base, .out = out, .judge = judge, .ladder = try d.path(&.{ out, "build", "bin", "blaze-ladder" }) };
+    var p: Report = .{
+        .d = d,
+        .base = base,
+        .out = out,
+        .judge = judge,
+        .ladder = try d.path(&.{ out, build_word, "bin", "blaze-ladder" }),
+    };
     try d.env.put("ZIG_SLOT", "1");
     if (judge) return p.scores();
     try standard(d);
@@ -144,7 +183,13 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
 
     const targets = [_]S{ "native", "x86_64-linux", "aarch64-linux", "x86_64-windows" };
     var checks: [targets.len]r.Step = undefined;
-    for (&checks, targets) |*step, target| step.* = .{ .argv = try d.self(&.{ "zig", "build", "check", try d.fmt("-Dtarget={s}", .{target}) }), .cwd = d.compiler, .log = try p.file(try d.fmt("check-{s}", .{target})) };
+    for (&checks, targets) |*step, target| {
+        step.* = .{
+            .argv = try d.self(&.{ "zig", build_word, "check", try d.fmt("-Dtarget={s}", .{target}) }),
+            .cwd = d.compiler,
+            .log = try p.file(try d.fmt("check-{s}", .{target})),
+        };
+    }
     try p.stage("check on four systems", &checks);
     if (p.failed.items.len > 0) {
         try first(d, &checks, "error:", false);
@@ -152,9 +197,14 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     }
 
     // `dev fast` translates its tests, so what needs the sandbox or the Mac's own code runs in a native build.
-    var native: std.ArrayList(S) = .empty;
-    try native.appendSlice(d.a, try d.self(&.{ "zig", "build", "test" }));
-    for ([_]S{ "codegen", "rust.ext_comptime", "rust.mono", "rust.code", "rust.host", "project.", "fast.", "ir.", "link" }) |filter| try native.append(d.a, try d.fmt("-Dfilter={s}", .{filter}));
+    var native: ArrayList(S) = .empty;
+    try native.appendSlice(d.a, try d.self(&.{ "zig", build_word, "test" }));
+    for ([_]S{
+        "codegen",  "rust.ext_comptime", "rust.mono", "rust.code", "rust.host",
+        "project.", "fast.",             "ir.",       "link",
+    }) |filter| {
+        try native.append(d.a, try d.fmt("-Dfilter={s}", .{filter}));
+    }
     const tests = [_]r.Step{
         .{ .argv = try d.self(&.{ "fast", "test", "gate" }), .log = try p.file("fast") },
         .{ .argv = native.items, .cwd = d.compiler, .log = try p.file("native") },
@@ -162,19 +212,28 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     try p.stage("tests", &tests);
     try first(d, &tests, "FAIL", true);
 
-    if (!try p.build("the ladder does not build", "ladder-score", "build")) return p.end();
+    if (!try p.build("the ladder does not build", "ladder-score", build_word)) return p.end();
     if (!try p.build("the unoptimised ladder does not build", "ladder-dev", "dev")) return p.end();
     try mains.wait(d);
-    try p.stage("two builds read each other's store", &.{.{ .argv = try d.self(&.{ "two-modes", try d.path(&.{ out, "dev", "bin", "blaze-ladder-dev" }), p.ladder }), .log = try p.file("modes"), .tail = 5 }});
+    try p.stage(
+        "two builds read each other's store",
+        &.{.{
+            .argv = try d.self(&.{ "two-modes", try d.path(&.{ out, "dev", "bin", "blaze-ladder-dev" }), p.ladder }),
+            .log = try p.file("modes"),
+            .tail = 5,
+        }},
+    );
     return p.scores();
 }
 
 /// The first 20 different lines of the logs with these words.
 fn first(d: *Dev, steps: []const r.Step, words: S, at_start: bool) !void {
-    var found: std.ArrayList(S) = .empty;
+    var found: ArrayList(S) = .empty;
     for (steps) |step| {
         var lines = r.lines(try d.read(step.log.?));
-        while (lines.next()) |line| if (if (at_start) r.starts(line, words) else r.has(line, words)) try found.append(d.a, line);
+        while (lines.next()) |line| {
+            if (if (at_start) r.starts(line, words) else r.has(line, words)) try found.append(d.a, line);
+        }
     }
     const all = r.sorted(found.items);
     for (all[0..@min(all.len, 20)]) |line| try d.say("{s}\n", .{line});
@@ -198,13 +257,18 @@ fn conflict(d: *Dev) !?S {
     while (try walk.next(d.io)) |entry| {
         if (entry.kind != .file) continue;
         var lines = r.lines(try dir.readFileAlloc(d.io, entry.path, d.a, .unlimited));
-        while (lines.next()) |line| for ([_]S{ "<<<<<<<", ">>>>>>>" }) |mark| if (r.starts(line, mark)) return try d.a.dupe(u8, entry.path);
+        while (lines.next()) |line| {
+            for ([_]S{ "<<<<<<<", ">>>>>>>" }) |mark| if (r.starts(line, mark)) return try d.a.dupe(u8, entry.path);
+        }
     }
     return null;
 }
 
 test "a comparison without its last line is no pass" {
-    try std.testing.expectEqual(3, summary("LOST flow x\ncompare: 3 lost, 0 gap->wrong\ncompare: 1 crates were not scored").?.lost);
+    try std.testing.expectEqual(
+        3,
+        summary("LOST flow x\ncompare: 3 lost, 0 gap->wrong\ncompare: 1 crates were not scored").?.lost,
+    );
     try std.testing.expectEqual(null, summary("LOST flow x\nthread 1 panic: compare: 3 lost,"));
     try std.testing.expectEqual(null, summary(""));
 }

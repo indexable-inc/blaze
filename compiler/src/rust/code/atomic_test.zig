@@ -7,6 +7,7 @@ const calling = @import("../../codegen/tests/calling.zig");
 const lower = @import("lower.zig");
 const intrin = @import("intrinsics.zig");
 const Atomic = intrin.atomic.Spec;
+const testing = std.testing;
 const Kind = @FieldType(Atomic, "kind");
 const Order = @FieldType(Atomic, "order");
 const A = std.mem.Allocator;
@@ -28,7 +29,15 @@ fn graph(a: A, ts: ty.Types, word: ty.Ty, item: ty.Ty, kind: Kind) !g.Body {
     const unit = kind == .store or barrier(kind);
     const setup = "3 u64 u64 u64 u64 u64 u64 u64 u64 u64; 4 cast 1; 5 cast 2; 6 copy 4; goto 1";
     const cas = kind == .compare_exchange;
-    var body = try native.parse(a, if (cas) "3 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 4 cast 1; 5 cast 2; 6 copy 4; 9 cast 3; goto 1; 8 cast 7; 0 cast 4; 8 mul 8 3; 0 add 0 8; 8 cast 7; 0 add 0 8; ret" else if (unit) setup ++ "; 0 cast 4; ret" else setup ++ "; 8 cast 7; 0 cast 4; 8 mul 8 3; 0 add 0 8; ret");
+    var body = try native.parse(
+        a,
+        if (cas)
+            "3 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 4 cast 1; 5 cast 2; 6 copy 4; 9 cast 3; goto 1; 8 cast 7; 0 cast 4; 8 mul 8 3; 0 add 0 8; 8 cast 7; 0 add 0 8; ret"
+        else if (unit)
+            setup ++ "; 0 cast 4; ret"
+        else
+            setup ++ "; 8 cast 7; 0 cast 4; 8 mul 8 3; 0 add 0 8; ret",
+    );
     const locals = try a.dupe(g.LocalInfo, body.locals);
     body.locals = locals;
     locals[4].ty = word;
@@ -44,11 +53,17 @@ fn graph(a: A, ts: ty.Types, word: ty.Ty, item: ty.Ty, kind: Kind) !g.Body {
         locals[7].ty = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } });
         locals[9].ty = word;
         stmts[3].assign.value.cast.ty = word;
-        body.projections = try a.dupe(g.Projection, &.{ .{ .field = .{ .index = 0, .ty = word } }, .{ .field = .{ .index = 1, .ty = .bool } } });
+        body.projections = try a.dupe(
+            g.Projection,
+            &.{ .{ .field = .{ .index = 0, .ty = word } }, .{ .field = .{ .index = 1, .ty = .bool } } },
+        );
         stmts[4].assign.value.cast.value.copy.path.len = 1;
         stmts[8].assign.value.cast.value.copy.path = .{ .start = 1, .len = 1 };
     }
-    const args = [_]g.Operand{ .{ .copy = .of(@fromBackingInt(6)) }, .{ .copy = .of(@fromBackingInt(5)) }, .{ .copy = .of(@fromBackingInt(9)) } };
+    const args = [_]g.Operand{
+        .{ .copy = .of(@fromBackingInt(6)) }, .{ .copy = .of(@fromBackingInt(5)) },
+        .{ .copy = .of(@fromBackingInt(9)) },
+    };
     const count: usize = if (barrier(kind)) 0 else if (kind == .load) 1 else if (cas) 3 else 2;
     body.operands = try a.dupe(g.Operand, args[0..count]);
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
@@ -84,43 +99,69 @@ fn reference(kind: Kind, int: lower.Integer, x: u64, y: u64, factor: u64) u64 {
     };
     const final = ((updated & mask) ^ high) -% high;
     if (kind == .store or barrier(kind)) return @truncate(final);
-    return @truncate(final +% @as(u128, @intFromBool(kind == .compare_exchange and old == arg)) +% ((old ^ high) -% high) *% factor);
+    return @truncate(final +% @as(
+        u128,
+        @intFromBool(kind == .compare_exchange and old == arg),
+    ) +% ((old ^ high) -% high) *% factor);
 }
 
 const Case = struct { atom: Atomic, id: ssa.FnId, body: g.Body };
 
 /// Every order and width of one operation returns the old bits and updates an addressable local.
 fn ordered(kind: Kind) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const global = try arena.allocator().create(ty.Global);
     try global.init(arena.allocator());
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     var random = std.Random.DefaultPrng.init(19268);
     const rng = random.random();
     for ([_]ty.Prim{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 }) |prim| {
-        var batch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var batch = std.heap.ArenaAllocator.init(testing.allocator);
         defer batch.deinit();
         const a = batch.allocator();
         const word = ty.Ty.prim(prim);
-        const int: lower.Integer = if (lower.wide(ts, word)) .{ .bits = 128, .signed = prim == .i128 } else try lower.Integer.of(ts, word);
+        const int: lower.Integer = if (lower.wide(ts, word))
+            .{ .bits = 128, .signed = prim == .i128 }
+        else
+            try lower.Integer.of(ts, word);
         var module: ssa.Module = .{};
         var cases: std.ArrayList(Case) = .empty;
         var table: intrin.Table = .{};
         var records: lower.calls.records_api.Table = .{};
-        if (lower.wide(ts, word)) try records.put(a, try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } }), .{ .fields = &.{ word, .bool }, .info = &.{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
+        if (lower.wide(ts, word)) {
+            try records.put(
+                a,
+                try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } }),
+                .{
+                    .fields = &.{ word, .bool },
+                    .info = &.{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } },
+                    .c = false,
+                },
+            );
+        }
         if (barrier(kind) and prim != .u8) continue;
         for (std.enums.values(Order)) |order| {
             if (!legal(kind, order)) continue;
             errdefer std.debug.print("lower {s} {s} {s}\n", .{ @tagName(prim), @tagName(kind), @tagName(order) });
-            const atom: Atomic = .{ .kind = kind, .order = order, .failure = if (kind == .compare_exchange) .relaxed else null };
-            const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(cases.items.len + 1)), .args = .no_args } });
+            const atom: Atomic = .{
+                .kind = kind,
+                .order = order,
+                .failure = if (kind == .compare_exchange) .relaxed else null,
+            };
+            const item = try ts.make(.{ .fn_def = .{
+                .def = .fromRaw(@intCast(cases.items.len + 1)),
+                .args = .no_args,
+            } });
             try table.putAtomic(a, item, atom);
             const body = try graph(a, ts, word, item, kind);
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table, .records = &records }));
+            const id = try module.addFunction(
+                a,
+                try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table, .records = &records }),
+            );
             try ssa.validateFunc(a, &module.functions.items[id], &module);
             try cases.append(a, .{ .atom = atom, .id = id, .body = body });
         }
@@ -133,11 +174,22 @@ fn ordered(kind: Kind) !void {
                 const x = rng.int(u64);
                 const y = if (case.atom.kind == .compare_exchange and rng.boolean()) x else rng.int(u64);
                 const factor = rng.int(u64);
-                errdefer std.debug.print("{s} {s} {s} x={x} y={x} factor={x}\n", .{ @tagName(prim), @tagName(case.atom.kind), @tagName(case.atom.order), x, y, factor });
+                errdefer std.debug.print("{s} {s} {s} x={x} y={x} factor={x}\n", .{
+                    @tagName(prim), @tagName(case.atom.kind), @tagName(case.atom.order),
+                    x,              y,                        factor,
+                });
                 const expected = reference(case.atom.kind, int, x, y, factor);
-                const result = try lower.evaluator.program(scratch.allocator(), ts, &case.body, &.{ x, y, factor }, &.{}, 512, .{ .intrinsics = &table, .table = &records });
-                try std.testing.expectEqual(@as(u128, expected), result);
-                try std.testing.expectEqual(expected, run(x, y, factor));
+                const result = try lower.evaluator.program(
+                    scratch.allocator(),
+                    ts,
+                    &case.body,
+                    &.{ x, y, factor },
+                    &.{},
+                    512,
+                    .{ .intrinsics = &table, .table = &records },
+                );
+                try testing.expectEqual(@as(u128, expected), result);
+                try testing.expectEqual(expected, run(x, y, factor));
             }
         }
     }
@@ -147,45 +199,59 @@ fn ordered(kind: Kind) !void {
 comptime {
     std.debug.assert(std.enums.values(Kind).len == 14);
 }
+
 test "rust.code atomic load graphs" {
     try ordered(.load);
 }
+
 test "rust.code atomic store graphs" {
     try ordered(.store);
 }
+
 test "rust.code atomic fence graphs" {
     try ordered(.fence);
 }
+
 test "rust.code atomic compiler_fence graphs" {
     try ordered(.compiler_fence);
 }
+
 test "rust.code atomic add graphs" {
     try ordered(.add);
 }
+
 test "rust.code atomic sub graphs" {
     try ordered(.sub);
 }
+
 test "rust.code atomic exchange graphs" {
     try ordered(.exchange);
 }
+
 test "rust.code atomic bit_and graphs" {
     try ordered(.bit_and);
 }
+
 test "rust.code atomic bit_or graphs" {
     try ordered(.bit_or);
 }
+
 test "rust.code atomic bit_xor graphs" {
     try ordered(.bit_xor);
 }
+
 test "rust.code atomic nand graphs" {
     try ordered(.nand);
 }
+
 test "rust.code atomic min graphs" {
     try ordered(.min);
 }
+
 test "rust.code atomic max graphs" {
     try ordered(.max);
 }
+
 test "rust.code atomic compare_exchange graphs" {
     try ordered(.compare_exchange);
 }

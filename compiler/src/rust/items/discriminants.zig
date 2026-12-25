@@ -50,7 +50,10 @@ pub fn check(q: anytype, d: Def, adt: *const query.Adt) Error!void {
         if (v.discriminant == .explicit) {
             var c: Context = .{ .regions = 0 };
             const term = try lower.constant(q, v.def, &c, q.node(v.def).variant.discriminant, .prim(int));
-            const value = if (q.types.tag(term) == .ct_unevaluated) constants.value(q, term, q.types) catch |err| return propagate(q, v.def, err) else term;
+            const value = if (q.types.tag(term) == .ct_unevaluated)
+                constants.value(q, term, q.types) catch |err| return propagate(q, v.def, err)
+            else
+                term;
             // Without the parts that evaluate, or where the value waits for an argument that no variant may name.
             const known = value orelse return;
             if (q.types.tag(known) != .ct_int) return q.gap(v.def, "value of a variant");

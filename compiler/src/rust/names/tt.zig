@@ -8,6 +8,7 @@ const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
 
 pub const Symbols = @import("../symbols.zig").Symbols;
+const math = std.math;
 
 pub const View = struct {
     tokens: Tokens,
@@ -33,8 +34,9 @@ pub const View = struct {
         }
 
         const Far = struct { at: u32, mate: u32 };
-        fn order(i: u32, x: Far) std.math.Order {
-            return std.math.order(i, x.at);
+
+        fn order(i: u32, x: Far) math.Order {
+            return math.order(i, x.at);
         }
 
         /// `pairs` holds each delimiter with its mate, in the order of the file.
@@ -42,8 +44,8 @@ pub const View = struct {
             var far: std.ArrayList(Far) = .empty;
             for (pairs) |x| {
                 const distance = if (x[1] > x[0]) x[1] - x[0] else x[0] - x[1];
-                near.put(x[0], std.math.cast(u16, distance) orelse 0);
-                if (distance > std.math.maxInt(u16)) try far.append(a, .{ .at = x[0], .mate = x[1] });
+                near.put(x[0], math.cast(u16, distance) orelse 0);
+                if (distance > math.maxInt(u16)) try far.append(a, .{ .at = x[0], .mate = x[1] });
             }
             var out: Mates = .{ .near = near.finish() };
             if (far.items.len != 0) {
@@ -58,7 +60,9 @@ pub const View = struct {
     /// The other end of a delimiter; any other token itself.
     pub inline fn mate(self: View, i: u32) u32 {
         const distance = self.mates.near.get(i) orelse return if (self.mates.near.groups == 0) self.walk(i) else i;
-        if (distance == 0) return self.mates.far.*[std.sort.binarySearch(Mates.Far, self.mates.far.*, i, Mates.order).?].mate;
+        if (distance == 0) {
+            return self.mates.far.*[std.sort.binarySearch(Mates.Far, self.mates.far.*, i, Mates.order).?].mate;
+        }
         return if (isClose(self.tokens.tags[i])) i - distance else i + distance;
     }
 
@@ -116,16 +120,32 @@ pub const View = struct {
 pub fn lex(a: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
     return lexInto(a, a, symbols, src, edition, .spelled);
 }
+
 /// For a source file: what stays lives in `keep`, the rest in `scratch`.
-pub fn lexInto(keep: A, scratch: A, symbols: *Symbols, src: []const u8, edition: ids.Edition, docs: @import("../syntax/source.zig").Docs) !View {
-    return index(keep, symbols, try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs), @fromBackingInt(0));
+pub fn lexInto(
+    keep: A,
+    scratch: A,
+    symbols: *Symbols,
+    src: []const u8,
+    edition: ids.Edition,
+    docs: @import("../syntax/source.zig").Docs,
+) !View {
+    return index(
+        keep,
+        symbols,
+        try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs),
+        @fromBackingInt(0),
+    );
 }
+
 pub fn ident(tag: Tag) bool {
-    return @backingInt(tag) <= @backingInt(Tag.kw_gen) and @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isAnyKeywordOrIdent();
+    return @backingInt(tag) <= @backingInt(Tag.kw_gen) and
+        @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isAnyKeywordOrIdent();
 }
+
 pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View {
     const n = tokens.tags.len;
-    if (n == 0 or tokens.tags[n - 1] != .eof or n > std.math.maxInt(u32) or tokens.text.len() != n)
+    if (n == 0 or tokens.tags[n - 1] != .eof or n > math.maxInt(u32) or tokens.text.len() != n)
         return error.InvalidTokenBuffer;
     if (tokens.origin.len()) |o| if (o != n) return error.InvalidTokenBuffer;
     if (tokens.starts) |s| if (s.len() != n) return error.InvalidTokenBuffer;
@@ -136,8 +156,9 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
     // Last, so that an arena takes it back.
     const at = try a.alloc([2]u32, count);
     defer a.free(at);
-    const empty = std.math.maxInt(u32);
-    // The number of the innermost open delimiter among the delimiters. Its second place holds that of the one around it.
+    const empty = math.maxInt(u32);
+    // The number of the innermost open delimiter among the delimiters. Its second place holds that of the one around
+    // it.
     var top: u32 = empty;
     var next: u32 = 0;
     for (tokens.tags, 0..) |tag, pos| {
@@ -169,9 +190,20 @@ pub fn broken(tokens: *const Tokens, symbols: *const Symbols) ?@import("../synta
     for (tags, 0..) |tag, pos| {
         const i: u32 = @intCast(pos);
         const text = if (tokens.text.at(i) == .empty) "" else symbols.get(tokens.text.at(i));
-        if (tag == .invalid) return .{ .token = @fromBackingInt(i), .message = if (std.mem.startsWith(u8, text, "/*")) "this comment has no end" else "no token starts with this" };
+        if (tag == .invalid) {
+            return .{
+                .token = @fromBackingInt(i),
+                .message = if (std.mem.startsWith(u8, text, "/*"))
+                    "this comment has no end"
+                else
+                    "no token starts with this",
+            };
+        }
         // It reaches to the end of the file, so any bracket behind it is in it.
-        if (i + 2 == tags.len and text.len != 0 and (text[0] == '"' or tag == .str_lit or tag == .byte_str_lit) and (text.len < 2 or text[text.len - 1] != '"'))
+        if (i + 2 == tags.len and
+            text.len != 0 and
+            (text[0] == '"' or tag == .str_lit or tag == .byte_str_lit) and
+            (text.len < 2 or text[text.len - 1] != '"'))
             return .{ .token = @fromBackingInt(i), .message = "this string has no end" };
     }
     for (tags, 0..) |tag, pos| {
@@ -186,7 +218,11 @@ pub fn broken(tokens: *const Tokens, symbols: *const Symbols) ?@import("../synta
                 continue;
             }
             // Where a bracket further out waits for this one, the last one that was opened has no partner.
-            for (open[0..n]) |at| if (closer(tags[at]) == tag) return .{ .token = @fromBackingInt(open[n - 1]), .message = "this bracket is never closed" };
+            for (open[0..n]) |at| {
+                if (closer(tags[at]) == tag) {
+                    return .{ .token = @fromBackingInt(open[n - 1]), .message = "this bracket is never closed" };
+                }
+            }
             return .{ .token = @fromBackingInt(i), .message = "this bracket closes nothing" };
         }
     }
@@ -281,7 +317,9 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
     defer syms.deinit();
     var v = try lex(a, syms, "fn r#fn([a::b], {})", .rust2021);
     v.buffer = @fromBackingInt(42);
-    for ([_]u32{ 0, 1, 11, 7, 4, 5, 6, 3, 8, 10, 9, 2, 12 }, 0..) |mate, i| try t.expectEqual(mate, v.mate(@intCast(i)));
+    for ([_]u32{ 0, 1, 11, 7, 4, 5, 6, 3, 8, 10, 9, 2, 12 }, 0..) |mate, i| {
+        try t.expectEqual(mate, v.mate(@intCast(i)));
+    }
     var bare = v;
     bare.mates = .{};
     for (0..v.tokens.tags.len) |i| try t.expectEqual(v.mate(@intCast(i)), bare.mate(@intCast(i)));
@@ -296,7 +334,9 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
         text[0..2].* = "[(".*;
         text[commas + 2 ..][0..2].* = ")]".*;
         const far = try lex(a, syms, text, .rust2021);
-        for ([_][2]u32{ .{ 0, commas + 3 }, .{ 1, commas + 2 }, .{ 2, 2 } }) |x| for (0..2) |i| try t.expectEqual(x[1 - i], far.mate(x[i]));
+        for ([_][2]u32{ .{ 0, commas + 3 }, .{ 1, commas + 2 }, .{ 2, 2 } }) |x| {
+            for (0..2) |i| try t.expectEqual(x[1 - i], far.mate(x[i]));
+        }
     }
     try t.expectError(error.MismatchedDelimiter, lex(a, syms, "([)]", .rust2021));
     try t.expectError(error.UnclosedDelimiter, lex(a, syms, "{[]", .rust2021));
@@ -352,7 +392,7 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
     const inner = std.mem.countScalar(Tag, tags, .doc_inner);
     if (outer + inner == 0) return .{ .view = v, .start = first, .end = last };
     const count = @as(u64, tags.len) + 5 * @as(u64, outer) + 6 * @as(u64, inner);
-    if (count >= std.math.maxInt(u32)) return error.InvalidTokenBuffer;
+    if (count >= math.maxInt(u32)) return error.InvalidTokenBuffer;
     var rows: std.MultiArrayList(struct { tag: Tag, text: ids.Symbol, origin: Tokens.Origin }) = .empty;
     try rows.ensureTotalCapacity(a, @intCast(count + 1));
     const doc = try v.symbols.intern("doc");
@@ -379,6 +419,16 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
         }
     }
     rows.appendAssumeCapacity(.{ .tag = .eof, .text = .empty, .origin = v.origin(last) });
-    const result = try index(a, v.symbols, .{ .tags = rows.items(.tag), .text = .{ .all = rows.items(.text) }, .origin = .{ .loose = rows.items(.origin) }, .edition = v.tokens.edition }, v.buffer);
+    const result = try index(
+        a,
+        v.symbols,
+        .{
+            .tags = rows.items(.tag),
+            .text = .{ .all = rows.items(.text) },
+            .origin = .{ .loose = rows.items(.origin) },
+            .edition = v.tokens.edition,
+        },
+        v.buffer,
+    );
     return .{ .view = result, .start = 0, .end = @intCast(count) };
 }

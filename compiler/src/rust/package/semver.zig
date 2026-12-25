@@ -3,6 +3,7 @@ const std = @import("std");
 const mem = std.mem;
 const Order = std.math.Order;
 const Text = []const u8;
+const math = std.math;
 const Error = error{ InvalidVersion, InvalidRequirement, TooManyComparators };
 
 pub const Version = struct {
@@ -29,11 +30,11 @@ pub const Version = struct {
     }
 
     fn numeric(a: Version, b: Version, fields: u2) Order {
-        if (a.major != b.major) return std.math.order(a.major, b.major);
+        if (a.major != b.major) return math.order(a.major, b.major);
         if (fields < 2) return .eq;
-        if (a.minor != b.minor) return std.math.order(a.minor, b.minor);
+        if (a.minor != b.minor) return math.order(a.minor, b.minor);
         if (fields < 3) return .eq;
-        return std.math.order(a.patch, b.patch);
+        return math.order(a.patch, b.patch);
     }
 
     pub fn order(a: Version, b: Version) Order {
@@ -55,7 +56,7 @@ fn number(input: *Text) Error!u64 {
     for (input.*) |c| {
         if (!std.ascii.isDigit(c)) break;
         const d = c - '0';
-        if (n > (std.math.maxInt(u64) - @as(u64, d)) / 10) return error.InvalidVersion;
+        if (n > (math.maxInt(u64) - @as(u64, d)) / 10) return error.InvalidVersion;
         n = n * 10 + d;
         len += 1;
     }
@@ -102,7 +103,7 @@ fn preOrder(a: Text, b: Text) Order {
         // Numeric identifiers need not fit any machine integer.
         const dx = digits(x);
         if (dx != digits(y)) return if (dx) .lt else .gt;
-        if (dx and x.len != y.len) return std.math.order(x.len, y.len);
+        if (dx and x.len != y.len) return math.order(x.len, y.len);
         return mem.order(u8, x, y);
     }
     return if (right.next() == null) .eq else .lt;

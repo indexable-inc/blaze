@@ -6,12 +6,17 @@ const Tokens = @import("../rust/syntax/tokens.zig").Tokens;
 const Piece = @import("../merge/mod.zig").Piece;
 const A = std.mem.Allocator;
 const S = []const u8;
+const mem = std.mem;
+const testing = std.testing;
 
 pub fn read(a: A, path: S, text: S) !?Piece {
     const symbols = try a.create(@import("../rust/symbols.zig").Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const edition: @import("../rust/edition.zig").Edition = if (std.mem.endsWith(u8, path, ".bl")) .blaze2027 else .rust2024;
+    const edition: @import("../rust/edition.zig").Edition = if (mem.endsWith(u8, path, ".bl"))
+        .blaze2027
+    else
+        .rust2024;
     const tokens = @import("../rust/syntax/source.zig").lex(a, symbols, text, edition) catch |err| switch (err) {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
@@ -42,6 +47,7 @@ const Between = enum {
             .pipe => .pipe,
         };
     }
+
     fn text(b: Between) S {
         return switch (b) {
             .comma => ",",
@@ -90,9 +96,11 @@ const Reader = struct {
     // Split after a trailing line comment, before any leading comment.
     fn boundary(r: Reader, i: usize) usize {
         if (i == 0) {
-            const mark: usize = if (std.mem.startsWith(u8, r.text, "\xef\xbb\xbf")) 3 else 0;
+            const mark: usize = if (mem.startsWith(u8, r.text, "\xef\xbb\xbf")) 3 else 0;
             const prefix = r.text[mark..r.start(i)];
-            if (std.mem.startsWith(u8, prefix, "#!")) return mark + (if (std.mem.findScalar(u8, prefix, '\n')) |nl| nl + 1 else prefix.len);
+            if (mem.startsWith(u8, prefix, "#!")) {
+                return mark + (if (mem.findScalar(u8, prefix, '\n')) |nl| nl + 1 else prefix.len);
+            }
             return mark;
         }
         // A string or doc token can itself contain comment delimiters.
@@ -103,22 +111,30 @@ const Reader = struct {
             prev += @import("../rust/syntax/source.zig").comment(r.text, prev).len;
         } else {
             for (0..r.word(i - 1).len) |_| {
-                if (std.mem.startsWith(u8, r.text[prev..], "\r\n")) prev += 1;
+                if (mem.startsWith(u8, r.text[prev..], "\r\n")) prev += 1;
                 prev += 1;
             }
         }
         const gap = r.text[prev..r.start(i)];
-        if (std.mem.findScalar(u8, gap, '\n')) |nl| {
-            if (std.mem.findScalar(u8, gap[0..nl], '/')) |slash| {
+        if (mem.findScalar(u8, gap, '\n')) |nl| {
+            if (mem.findScalar(u8, gap[0..nl], '/')) |slash| {
                 if (gap[slash + 1] == '*') return prev + slash;
             }
             return prev + nl + 1;
         }
-        if (std.mem.find(u8, gap, "/*")) |block| return prev + block;
+        if (mem.find(u8, gap, "/*")) |block| return prev + block;
         return r.start(i);
     }
 
-    fn fill(r: Reader, p: *Piece, offset: usize, list: []const t.Index, stop: usize, ordered: bool, between: ?Between) A.Error!void {
+    fn fill(
+        r: Reader,
+        p: *Piece,
+        offset: usize,
+        list: []const t.Index,
+        stop: usize,
+        ordered: bool,
+        between: ?Between,
+    ) A.Error!void {
         const children = try r.a.alloc(Piece, list.len);
         var lo = r.boundary(if (list.len == 0) stop else r.first(list[0]));
         p.begin = lo - offset;
@@ -131,10 +147,14 @@ const Reader = struct {
             children[i] = try r.child(n, lo, hi, end);
             // A trailing comment hides an existing separator from a byte suffix
             // check. Only the final child can need one on a later append.
-            if (between) |b| if (next == stop and !separated) {
-                children[i].terminator = b.text();
-            };
-            if (r.tokens.tags[next] == .eof and std.mem.find(u8, r.text[r.start(next - 1)..hi], "//") != null) children[i].terminator = "\n";
+            if (between) |b| {
+                if (next == stop and !separated) {
+                    children[i].terminator = b.text();
+                }
+            }
+            if (r.tokens.tags[next] == .eof and mem.find(u8, r.text[r.start(next - 1)..hi], "//") != null) {
+                children[i].terminator = "\n";
+            }
             lo = hi;
         }
         p.end = lo - offset;
@@ -156,26 +176,53 @@ const Reader = struct {
         if (tag == .field) {
             if (r.tree.as(.field, n).name.unwrap()) |name| p.name = r.word(@backingInt(name));
         }
-        p.key = if (p.name.len != 0) p.name else std.mem.trimEnd(u8, r.text[from..r.start(end)], " \r\t\n");
+        p.key = if (p.name.len != 0) p.name else mem.trimEnd(u8, r.text[from..r.start(end)], " \r\t\n");
         if (tag == .item_struct or tag == .item_union or tag == .variant) {
-            const data = if (tag == .item_struct) r.tree.as(.item_struct, n).data else if (tag == .item_union) r.tree.as(.item_union, n).data else r.tree.as(.variant, n).data;
+            const data = if (tag == .item_struct)
+                r.tree.as(.item_struct, n).data
+            else if (tag == .item_union)
+                r.tree.as(.item_union, n).data
+            else
+                r.tree.as(.variant, n).data;
             if (r.tree.tag(data) == .data_record) {
                 const open = r.token(data);
                 const close = r.closing(open, end);
-                if (close < end) try r.fill(&p, lo, r.tree.list(r.tree.as(.data_record, data).fields), close, r.layout(r.first(n), at), .comma);
+                if (close < end) {
+                    try r.fill(
+                        &p,
+                        lo,
+                        r.tree.list(r.tree.as(.data_record, data).fields),
+                        close,
+                        r.layout(r.first(n), at),
+                        .comma,
+                    );
+                }
             }
         } else if (tag == .item_enum) {
             const variants = r.tree.list(r.tree.as(.item_enum, n).variants);
             var ordered = false;
-            for (variants) |v| if (r.tree.as(.variant, v).discriminant == .none) {
-                ordered = true;
-                break;
-            };
+            for (variants) |v| {
+                if (r.tree.as(.variant, v).discriminant == .none) {
+                    ordered = true;
+                    break;
+                }
+            }
             // `enum E { A, B }`, or `type E { A | B }`.
             const older = r.tokens.tags[@backingInt(r.tree.as(.item_enum, n).name) - 1] == .kw_enum;
             try r.fill(&p, lo, variants, end - 1, ordered, if (older) .comma else .pipe);
-        } else if (tag == .item_impl or tag == .item_trait or tag == .item_foreign_mod or (tag == .item_mod and r.tree.as(.item_mod, n).inline_ == .inline_)) {
-            const members = if (tag == .item_trait) r.tree.as(.item_trait, n).items else if (tag == .item_mod) r.tree.as(.item_mod, n).items else if (tag == .item_impl) r.tree.as(.item_impl, n).items else r.tree.as(.item_foreign_mod, n).items;
+        } else if (tag == .item_impl or
+            tag == .item_trait or
+            tag == .item_foreign_mod or
+            (tag == .item_mod and r.tree.as(.item_mod, n).inline_ == .inline_))
+        {
+            const members = if (tag == .item_trait)
+                r.tree.as(.item_trait, n).items
+            else if (tag == .item_mod)
+                r.tree.as(.item_mod, n).items
+            else if (tag == .item_impl)
+                r.tree.as(.item_impl, n).items
+            else
+                r.tree.as(.item_foreign_mod, n).items;
             const open = r.opening(at, end - 1);
             p.signature = r.text[from..r.start(open)];
             if (tag == .item_impl) {
@@ -183,7 +230,7 @@ const Reader = struct {
                 const target = if (impl.trait != .none) impl.trait else impl.self;
                 var limit = r.token(impl.self);
                 while (limit < open and r.tokens.tags[limit] != .kw_where) limit += 1;
-                p.key = std.mem.trimEnd(u8, r.text[r.start(r.token(target))..r.start(limit)], " \t\r\n");
+                p.key = mem.trimEnd(u8, r.text[r.start(r.token(target))..r.start(limit)], " \t\r\n");
             } else if (tag == .item_foreign_mod) p.key = p.signature;
             try r.fill(&p, lo, r.tree.list(members), end - 1, false, null);
         } else if (tag == .item_use or tag == .use_tree) {
@@ -191,7 +238,7 @@ const Reader = struct {
             const use_end = if (tag == .item_use) end - 1 else end;
             const u = r.tree.as(.use_tree, use);
             const limit = if (u.kind == .nested) r.opening(r.token(use), use_end - 1) else use_end;
-            p.key = std.mem.trimEnd(u8, r.text[r.start(r.token(use))..r.start(limit)], " \t\r\n");
+            p.key = mem.trimEnd(u8, r.text[r.start(r.token(use))..r.start(limit)], " \t\r\n");
             if (u.kind == .nested) try r.fill(&p, lo, r.tree.list(u.children), use_end - 1, false, .comma);
         } else if (tag == .item_fn) {
             const body = r.tree.as(.item_fn, n).body;
@@ -211,7 +258,7 @@ const Reader = struct {
             const arm = r.tree.as(.arm, n);
             var arrow = r.token(arm.pat);
             while (arrow < end and r.tokens.tags[arrow] != .fat_arrow) arrow += 1;
-            p.key = std.mem.trimEnd(u8, r.text[r.start(r.token(arm.pat))..r.start(arrow)], " \t\r\n");
+            p.key = mem.trimEnd(u8, r.text[r.start(r.token(arm.pat))..r.start(arrow)], " \t\r\n");
             try r.matchGroups(&p, lo, arrow, end);
         }
         return p;
@@ -219,7 +266,7 @@ const Reader = struct {
 
     fn layout(r: Reader, first_token: usize, stop: usize) bool {
         for (first_token..stop) |i| {
-            if (r.tokens.tags[i] == .ident and std.mem.eql(u8, r.word(i), "repr")) return true;
+            if (r.tokens.tags[i] == .ident and mem.eql(u8, r.word(i), "repr")) return true;
         }
         return false;
     }
@@ -235,6 +282,7 @@ const Reader = struct {
         }
         return i;
     }
+
     /// The end of the group that `open` starts, a brace or the parenthesis of `type S(x: T)`.
     fn closing(r: Reader, open: usize, limit: usize) usize {
         std.debug.assert(r.tokens.tags[open] == .l_brace or r.tokens.tags[open] == .l_paren);
@@ -270,13 +318,24 @@ const Reader = struct {
             const begin = if (groups.items.len == 0) r.start(i) else lo + p.end.?;
             const finish = r.start(close) + 1;
             if (groups.items.len == 0) p.begin = begin - lo;
-            var group: Piece = .{ .kind = "match", .key = r.text[r.start(i)..r.start(open)], .text = r.text[begin..finish] };
+            var group: Piece = .{
+                .kind = "match",
+                .key = r.text[r.start(i)..r.start(open)],
+                .text = r.text[begin..finish],
+            };
             // Only distinct canonical integer patterns are visibly disjoint.
             var ordered = false;
             for (arms) |arm| {
                 const pat = r.token(r.tree.as(.arm, arm).pat);
                 const word_text = r.word(pat);
-                if (r.tokens.tags[pat] != .int_lit or r.tokens.tags[pat + 1] != .fat_arrow or word_text.len == 0 or (word_text.len > 1 and word_text[0] == '0') or std.mem.findNone(u8, word_text, "0123456789") != null) ordered = true;
+                if (r.tokens.tags[pat] != .int_lit or
+                    r.tokens.tags[pat + 1] != .fat_arrow or
+                    word_text.len == 0 or
+                    (word_text.len > 1 and word_text[0] == '0') or
+                    mem.findNone(u8, word_text, "0123456789") != null)
+                {
+                    ordered = true;
+                }
             }
             try r.fill(&group, begin, arms, close, ordered, .comma);
             try groups.append(r.a, group);
@@ -288,15 +347,15 @@ const Reader = struct {
 };
 
 fn check(path: S, base: S, ours: S, theirs: S, expected: ?S) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const result = try @import("merge.zig").merge(a, path, base, ours, theirs);
     if (expected) |clean| {
-        try std.testing.expectEqualStrings(clean, result.text);
-        try std.testing.expect(result.conflicts.len == 0);
+        try testing.expectEqualStrings(clean, result.text);
+        try testing.expect(result.conflicts.len == 0);
     } else {
-        try std.testing.expect(result.conflicts.len != 0);
+        try testing.expect(result.conflicts.len != 0);
     }
 }
 
@@ -318,7 +377,13 @@ test "merge Rust and Blaze pieces with comments, attributes and imports" {
         try check(path, b, "", c, null);
         try check(path, b, a ++ c, d, null);
         try check(path, "fn f(){\n}\n", "fn f(){\nx();\n}\n", "fn f(){\ny();\n}\n", null);
-        try check(path, "fn f(){\na();\nb();\nc();\n}\n", "fn f(){\nx();\nb();\nc();\n}\n", "fn f(){\na();\nb();\ny();\n}\n", "fn f(){\nx();\nb();\ny();\n}\n");
+        try check(
+            path,
+            "fn f(){\na();\nb();\nc();\n}\n",
+            "fn f(){\nx();\nb();\nc();\n}\n",
+            "fn f(){\na();\nb();\ny();\n}\n",
+            "fn f(){\nx();\nb();\ny();\n}\n",
+        );
     }
 }
 
@@ -334,43 +399,84 @@ test "merge Rust and Blaze fields, variants, methods and arms according to order
         try check(path, repr ++ base, repr ++ ours, repr ++ theirs, null);
         try check(path, "enum E{A,}", "enum E{A,B,}", "enum E{A,C,}", null);
         try check(path, "enum E{A=0,}", "enum E{A=0,B=1,}", "enum E{A=0,C=2,}", "enum E{A=0,B=1,C=2,}");
-        try check(path, "impl T for X{}", "impl T for X{fn f(){}}", "impl T for X{fn g(){}}", "impl T for X{fn f(){}fn g(){}}");
+        try check(
+            path,
+            "impl T for X{}",
+            "impl T for X{fn f(){}}",
+            "impl T for X{fn g(){}}",
+            "impl T for X{fn f(){}fn g(){}}",
+        );
         const m = "fn f(){match x {0=>0,";
-        try check(path, "fn f(){match x {}}", "fn f(){match x {1=>1,}}", "fn f(){match x {2=>2,}}", "fn f(){match x {1=>1,2=>2,}}");
+        try check(
+            path,
+            "fn f(){match x {}}",
+            "fn f(){match x {1=>1,}}",
+            "fn f(){match x {2=>2,}}",
+            "fn f(){match x {1=>1,2=>2,}}",
+        );
         try check(path, m ++ "}}", m ++ "1=>1,}}", m ++ "2=>2,}}", m ++ "1=>1,2=>2,}}");
         try check(path, m ++ "}}", m ++ "_=>1,}}", m ++ "2=>2,}}", null);
     }
     const base = "type S(x:u8,)";
     try check("m.bl", base, "type S(x:u8,y:u8,)", "type S(x:u8,z:u8,)", "type S(x:u8,y:u8,z:u8,)");
-    try check("m.bl", "type S(x:(u8,[u8;2]))", "type S(x:(u8,[u8;2]),y:u8)", "type S(x:(u8,[u8;2]),z:u8)", "type S(x:(u8,[u8;2]),y:u8,z:u8)");
+    try check(
+        "m.bl",
+        "type S(x:(u8,[u8;2]))",
+        "type S(x:(u8,[u8;2]),y:u8)",
+        "type S(x:(u8,[u8;2]),z:u8)",
+        "type S(x:(u8,[u8;2]),y:u8,z:u8)",
+    );
     try check("m.bl", "type E{A(u8)}", "type E{A(u8)|B}", "type E{A(u8)|C}", null);
     try check("m.bl", "type E{A=0}", "type E{A=0|B=1}", "type E{A=0|C=2}", "type E{A=0|B=1|C=2}");
-    try check("m.bl", "type E{A(x:u8)|B}", "type E{A(x:u8,y:u8)|B}", "type E{A(x:u8)|B(u8)}", "type E{A(x:u8,y:u8)|B(u8)}");
+    try check(
+        "m.bl",
+        "type E{A(x:u8)|B}",
+        "type E{A(x:u8,y:u8)|B}",
+        "type E{A(x:u8)|B(u8)}",
+        "type E{A(x:u8,y:u8)|B(u8)}",
+    );
     // One side has moved to `type`, the other still has an older declaration beside its new function.
-    try check("m.bl", "struct S{x:u8}\nfn f(){}\n", "type S(x:u8)\nfn f(){}\n", "struct S{x:u8}\nfn f(){}\nfn g(){}\n", "type S(x:u8)\nfn f(){}\nfn g(){}\n");
+    try check(
+        "m.bl",
+        "struct S{x:u8}\nfn f(){}\n",
+        "type S(x:u8)\nfn f(){}\n",
+        "struct S{x:u8}\nfn f(){}\nfn g(){}\n",
+        "type S(x:u8)\nfn f(){}\nfn g(){}\n",
+    );
 }
 
 test "Rust and Blaze keep a conflict local and decline invalid syntax" {
     for ([_]S{ "m.rs", "m.bl" }) |path| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        try std.testing.expect(try read(a, path, "fn f(") == null);
-        const result = try @import("merge.zig").merge(a, path, "fn f() {}\n", "fn f() { a(); }\nfn g() {}\n", "fn f() { b(); }\nfn h() {}\n");
-        try std.testing.expect(result.conflicts.len == 1);
-        try std.testing.expectStringEndsWith(result.text, "fn g() {}\nfn h() {}\n");
+        try testing.expect(try read(a, path, "fn f(") == null);
+        const result = try @import("merge.zig").merge(
+            a,
+            path,
+            "fn f() {}\n",
+            "fn f() { a(); }\nfn g() {}\n",
+            "fn f() { b(); }\nfn h() {}\n",
+        );
+        try testing.expect(result.conflicts.len == 1);
+        try testing.expectStringEndsWith(result.text, "fn g() {}\nfn h() {}\n");
     }
 }
 
 test "Rust comparison distinguishes signature, docs and a rename from a body edit" {
     const core = @import("../merge/mod.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const before = (try read(a, "m.rs", "fn f() {}\n")) orelse return error.InvalidSource;
-    for ([_]S{ "fn f(a:u8) {}\n", "/// Doc\nfn f() {}\n", "fn renamed() {}\n", "fn f() { a(); }\n" }, [_]core.Change{ .signature, .docs, .renamed, .body }) |text, change| {
+    for ([_]S{
+        "fn f(a:u8) {}\n",
+        "/// Doc\nfn f() {}\n",
+        "fn renamed() {}\n",
+        "fn f() { a(); }\n",
+    }, [_]core.Change{ .signature, .docs, .renamed, .body }) |text, change| {
         const after = (try read(a, "m.rs", text)) orelse return error.InvalidSource;
         const rows = try core.diff(a, before, after);
-        try std.testing.expect(rows.len == 1 and rows[0].change == change);
+        try testing.expect(rows.len == 1 and rows[0].change == change);
     }
 }

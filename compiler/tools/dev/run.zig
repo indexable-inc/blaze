@@ -4,6 +4,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const S = []const u8;
+const Io = std.Io;
+const fs = std.fs;
+const mem = std.mem;
+const process = std.process;
+const testing = std.testing;
 
 /// How a command ended when it has said why itself. `fail`: the answer to what was asked is no. A step that broke is an
 /// error; `error.Usage` prints the usage and `error.Refused` is for what has been said already, and both exit 2.
@@ -44,14 +49,14 @@ pub const Said = union(enum) {
 };
 
 pub const Running = struct {
-    child: std.process.Child,
+    child: process.Child,
     step: Step,
 };
 
 pub const Dev = struct {
-    a: std.mem.Allocator,
-    io: std.Io,
-    env: *std.process.Environ.Map,
+    a: mem.Allocator,
+    io: Io,
+    env: *process.Environ.Map,
     /// The checkout, absolute.
     root: S,
     /// Its compiler/.
@@ -62,15 +67,27 @@ pub const Dev = struct {
     /// Of the last step that failed.
     code: u8 = 0,
 
-    pub fn init(from: std.process.Init, given: ?S) !Dev {
+    pub fn init(from: process.Init, given: ?S) !Dev {
         const a = from.arena.allocator();
-        const cwd = std.Io.Dir.cwd();
+        const cwd = Io.Dir.cwd();
         // It stands in ROOT/compiler/tools/bin.
-        const root = try cwd.realPathFileAlloc(from.io, given orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(from.io, a), "..", "..", ".." }), a);
+        const root = try cwd.realPathFileAlloc(
+            from.io,
+            given orelse try fs.path.join(a, &.{ try process.executableDirPathAlloc(from.io, a), "..", "..", ".." }),
+            a,
+        );
         const home = from.environ_map.get("HOME") orelse from.environ_map.get("USERPROFILE") orelse return error.NoHome;
-        const compiler = try std.fs.path.join(a, &.{ root, "compiler" });
-        cwd.access(from.io, try std.fs.path.join(a, &.{ compiler, "build.zig" }), .{}) catch return error.NotInACheckout;
-        const programs = try std.mem.join(a, &.{std.fs.path.delimiter}, &.{ try std.fs.path.join(a, &.{ compiler, "tools", "bin" }), try std.fs.path.join(a, &.{ home, ".local", "zig" }), from.environ_map.get("PATH") orelse "" });
+        const compiler = try fs.path.join(a, &.{ root, "compiler" });
+        cwd.access(from.io, try fs.path.join(a, &.{ compiler, "build.zig" }), .{}) catch return error.NotInACheckout;
+        const programs = try mem.join(
+            a,
+            &.{fs.path.delimiter},
+            &.{
+                try fs.path.join(a, &.{ compiler, "tools", "bin" }),
+                try fs.path.join(a, &.{ home, ".local", "zig" }),
+                from.environ_map.get("PATH") orelse "",
+            },
+        );
         try from.environ_map.put("PATH", programs);
         return .{ .a = a, .io = from.io, .env = from.environ_map, .root = root, .compiler = compiler, .home = home };
     }
@@ -89,28 +106,30 @@ pub const Dev = struct {
             try d.note("dev {s}: FAIL: it left {d} processes without waiting for them\n", .{ name, d.running });
             return 1;
         }
-        if (result) |_| {} else |err| if (err != error.Usage and !std.mem.eql(u8, name, "zig")) try d.note("dev {s}: FAIL, exit {d}\n", .{ name, code });
+        if (result) |_| {} else |err| if (err != error.Usage and !mem.eql(u8, name, "zig")) {
+            try d.note("dev {s}: FAIL, exit {d}\n", .{ name, code });
+        }
         return code;
     }
 
     /// The program itself, to run another command as a process.
     pub fn self(d: *Dev, args: []const S) ![]const S {
         const program = if (builtin.os.tag == .windows) "dev.exe" else "dev";
-        return std.mem.concat(d.a, S, &.{ &.{try d.path(&.{ d.compiler, "tools", "bin", program })}, args });
+        return mem.concat(d.a, S, &.{ &.{try d.path(&.{ d.compiler, "tools", "bin", program })}, args });
     }
 
     pub fn start(d: *Dev, step: Step) !Running {
         var env = try d.env.clone(d.a);
         for (step.env) |pair| try env.put(pair[0], pair[1]);
-        var file: ?std.Io.File = null;
+        var file: ?Io.File = null;
         defer if (file) |f| f.close(d.io);
-        if (step.log) |log| file = try std.Io.Dir.cwd().createFile(d.io, log, .{});
-        const answer = if (step.answer) |name| try std.Io.Dir.cwd().createFile(d.io, name, .{}) else null;
+        if (step.log) |log| file = try Io.Dir.cwd().createFile(d.io, log, .{});
+        const answer = if (step.answer) |name| try Io.Dir.cwd().createFile(d.io, name, .{}) else null;
         defer if (answer) |f| f.close(d.io);
-        const in: ?std.Io.File = if (step.reads) |name| try std.Io.Dir.cwd().openFile(d.io, name, .{}) else null;
+        const in: ?Io.File = if (step.reads) |name| try Io.Dir.cwd().openFile(d.io, name, .{}) else null;
         defer if (in) |f| f.close(d.io);
-        const out: std.process.SpawnOptions.StdIo = if (file) |f| .{ .file = f } else .inherit;
-        const child = std.process.spawn(d.io, .{
+        const out: process.SpawnOptions.StdIo = if (file) |f| .{ .file = f } else .inherit;
+        const child = process.spawn(d.io, .{
             .argv = step.argv,
             .cwd = if (step.cwd) |c| .{ .path = c } else .inherit,
             .environ_map = &env,
@@ -140,7 +159,9 @@ pub const Dev = struct {
     pub fn each(d: *Dev, steps: []const Step) ![]const bool {
         const running = try d.a.alloc(?Running, steps.len);
         const passed = try d.a.alloc(bool, steps.len);
-        for (running, steps) |*one, step| one.* = d.start(step) catch |err| if (err == error.StepFailed) null else return err;
+        for (running, steps) |*one, step| {
+            one.* = d.start(step) catch |err| if (err == error.StepFailed) null else return err;
+        }
         for (running, passed) |*one, *ok| {
             ok.* = one.* != null;
             if (one.*) |*started| d.finish(started) catch |err| if (err == error.StepFailed) {
@@ -154,7 +175,7 @@ pub const Dev = struct {
     pub fn runFor(d: *Dev, step: Step, comptime codes: []const u8) !u8 {
         var running = try d.start(step);
         const code = try d.waited(&running);
-        if (std.mem.findScalar(u8, codes, code) == null) return d.failed(step, code);
+        if (mem.findScalar(u8, codes, code) == null) return d.failed(step, code);
         return code;
     }
 
@@ -167,7 +188,7 @@ pub const Dev = struct {
     pub fn textFor(d: *Dev, step: Step, comptime codes: []const u8) !struct { u8, S } {
         var env = try d.env.clone(d.a);
         for (step.env) |pair| try env.put(pair[0], pair[1]);
-        const got = std.process.run(d.a, d.io, .{
+        const got = process.run(d.a, d.io, .{
             .argv = step.argv,
             .cwd = if (step.cwd) |c| .{ .path = c } else .inherit,
             .environ_map = &env,
@@ -177,17 +198,17 @@ pub const Dev = struct {
             return error.StepFailed;
         };
         const code = exitCode(got.term);
-        if (std.mem.findScalar(u8, codes, code) == null) {
+        if (mem.findScalar(u8, codes, code) == null) {
             try d.note("{s}", .{got.stderr});
             return d.failed(step, code);
         }
-        return .{ code, std.mem.trimEnd(u8, got.stdout, "\r\n") };
+        return .{ code, mem.trimEnd(u8, got.stdout, "\r\n") };
     }
 
     /// For a program whose refusal is an answer: whoever asks gets that or the output, never one for the other.
     /// Threads may call it.
     pub fn ask(d: *Dev, step: Step) !Said {
-        const got = try std.process.run(d.a, d.io, .{
+        const got = try process.run(d.a, d.io, .{
             .argv = step.argv,
             .cwd = if (step.cwd) |c| .{ .path = c } else .inherit,
             .environ_map = d.env,
@@ -200,14 +221,14 @@ pub const Dev = struct {
 
     /// Ends `dev` with the exit code of this program, which takes its place where the system can do that.
     pub fn become(d: *Dev, argv: []const S) !Exit {
-        if (std.process.can_replace) return std.process.replace(d.io, .{ .argv = argv, .environ_map = d.env });
+        if (process.can_replace) return process.replace(d.io, .{ .argv = argv, .environ_map = d.env });
         return d.passOn(.{ .argv = argv, .input = true });
     }
 
     /// Runs it and ends `dev` with its exit code. No message: the program has printed its own.
     pub fn passOn(d: *Dev, step: Step) !Exit {
         var running = try d.start(step);
-        std.process.exit(try d.waited(&running));
+        process.exit(try d.waited(&running));
     }
 
     fn waited(d: *Dev, running: *Running) !u8 {
@@ -219,12 +240,17 @@ pub const Dev = struct {
     fn failed(d: *Dev, step: Step, code: u8) error{ StepFailed, OutOfMemory, WriteFailed } {
         d.code = if (code == 0) 1 else code;
         if (step.quiet) return error.StepFailed;
-        if (step.log) |log| if (step.tail > 0) {
-            const printed = d.read(log) catch "";
-            d.note("{s}\n", .{tail(printed, step.tail)}) catch |err| return err;
-        };
-        const command = try std.mem.join(d.a, " ", step.argv[0..@min(step.argv.len, 6)]);
-        d.note("dev: exit {d}: {s}{s}{s}\n", .{ code, command, if (step.log == null) "" else "; log: ", step.log orelse "" }) catch |err| return err;
+        if (step.log) |log| {
+            if (step.tail > 0) {
+                const printed = d.read(log) catch "";
+                d.note("{s}\n", .{tail(printed, step.tail)}) catch |err| return err;
+            }
+        }
+        const command = try mem.join(d.a, " ", step.argv[0..@min(step.argv.len, 6)]);
+        d.note("dev: exit {d}: {s}{s}{s}\n", .{
+            code,                                    command,
+            if (step.log == null) "" else "; log: ", step.log orelse "",
+        }) catch |err| return err;
         return error.StepFailed;
     }
 
@@ -236,7 +262,7 @@ pub const Dev = struct {
         return d.print(.stderr(), format, args);
     }
 
-    fn print(d: *Dev, to: std.Io.File, comptime format: S, args: anytype) error{WriteFailed}!void {
+    fn print(d: *Dev, to: Io.File, comptime format: S, args: anytype) error{WriteFailed}!void {
         var buffer: [4096]u8 = undefined;
         var w = to.writerStreaming(d.io, &buffer);
         try w.interface.print(format, args);
@@ -248,7 +274,7 @@ pub const Dev = struct {
     }
 
     pub fn path(d: *Dev, parts: []const S) !S {
-        return std.fs.path.join(d.a, parts);
+        return fs.path.join(d.a, parts);
     }
 
     /// The digest that names the patched Rust library which this compiler builds.
@@ -261,15 +287,15 @@ pub const Dev = struct {
     }
 
     pub fn read(d: *Dev, name: S) !S {
-        return std.Io.Dir.cwd().readFileAlloc(d.io, name, d.a, .unlimited);
+        return Io.Dir.cwd().readFileAlloc(d.io, name, d.a, .unlimited);
     }
 
     pub fn write(d: *Dev, name: S, data: S) !void {
-        return std.Io.Dir.cwd().writeFile(d.io, .{ .sub_path = name, .data = data });
+        return Io.Dir.cwd().writeFile(d.io, .{ .sub_path = name, .data = data });
     }
 
     pub fn exists(d: *Dev, name: S) !bool {
-        std.Io.Dir.cwd().access(d.io, name, .{}) catch |err| switch (err) {
+        Io.Dir.cwd().access(d.io, name, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -278,23 +304,23 @@ pub const Dev = struct {
 
     /// Absolute, of something that exists.
     pub fn real(d: *Dev, name: S) !S {
-        return std.Io.Dir.cwd().realPathFileAlloc(d.io, name, d.a);
+        return Io.Dir.cwd().realPathFileAlloc(d.io, name, d.a);
     }
 
     /// Makes the directory and its parents. Absolute.
     pub fn makeDir(d: *Dev, name: S) !S {
-        try std.Io.Dir.cwd().createDirPath(d.io, name);
+        try Io.Dir.cwd().createDirPath(d.io, name);
         return d.real(name);
     }
 
     /// Deletes it with all that it holds, if it is there.
     pub fn remove(d: *Dev, name: S) !void {
-        return std.Io.Dir.cwd().deleteTree(d.io, name);
+        return Io.Dir.cwd().deleteTree(d.io, name);
     }
 
     /// With its permissions.
     pub fn copy(d: *Dev, from: S, to: S) !void {
-        const cwd = std.Io.Dir.cwd();
+        const cwd = Io.Dir.cwd();
         return cwd.copyFile(from, cwd, to, d.io, .{});
     }
 
@@ -325,56 +351,52 @@ pub const Dev = struct {
         return value.len > 0;
     }
 
-    pub fn now(d: *Dev) std.Io.Timestamp {
+    pub fn now(d: *Dev) Io.Timestamp {
         return .now(d.io, .real);
     }
 
     pub fn sleep(d: *Dev, seconds: i64) !void {
-        return std.Io.sleep(d.io, .fromSeconds(seconds), .awake);
+        return Io.sleep(d.io, .fromSeconds(seconds), .awake);
     }
 };
 
 /// As a shell gives it: a signal is 128 and its number.
-fn exitCode(term: std.process.Child.Term) u8 {
+fn exitCode(term: process.Child.Term) u8 {
     return switch (term) {
         .exited => |code| code,
-        .signal, .stopped => |signal| if (@typeInfo(@TypeOf(signal)) == .@"enum") @truncate(128 +% @as(u32, @intCast(@backingInt(signal)))) else 255,
+        .signal, .stopped => |signal| if (@typeInfo(@TypeOf(signal)) == .@"enum")
+            @truncate(128 +% @as(u32, @intCast(@backingInt(signal))))
+        else
+            255,
         .unknown => 255,
     };
 }
 
 pub fn tail(text: S, count: usize) S {
-    const end = std.mem.trimEnd(u8, text, "\r\n");
+    const end = mem.trimEnd(u8, text, "\r\n");
     var from = end.len;
-    for (0..count) |_| from = std.mem.findScalarLast(u8, end[0..from], '\n') orelse return end;
+    for (0..count) |_| from = mem.findScalarLast(u8, end[0..from], '\n') orelse return end;
     return end[from + 1 ..];
 }
 
-pub fn lines(text: S) std.mem.SplitIterator(u8, .scalar) {
-    return std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\r\n"), '\n');
-}
-
-/// What stands between the first `before` and the next `after`.
-pub fn between(text: S, before: S, after: S) ?S {
-    const from = (std.mem.find(u8, text, before) orelse return null) + before.len;
-    const to = std.mem.findPos(u8, text, from, after) orelse return null;
-    return text[from..to];
-}
+const sample_report = @import("sample_report");
+pub const lines = sample_report.rowsOf;
+pub const between = sample_report.between;
 
 pub fn eql(a: S, b: S) bool {
-    return std.mem.eql(u8, a, b);
+    return mem.eql(u8, a, b);
 }
 
 pub fn starts(text: S, prefix: S) bool {
-    return std.mem.startsWith(u8, text, prefix);
+    return mem.startsWith(u8, text, prefix);
 }
 
 pub fn has(text: S, part: S) bool {
-    return std.mem.find(u8, text, part) != null;
+    return mem.find(u8, text, part) != null;
 }
 
 /// Those of `all` that are not in `known`.
-pub fn without(a: std.mem.Allocator, all: []const S, known: []const S) ![]S {
+pub fn without(a: mem.Allocator, all: []const S, known: []const S) ![]S {
     var left: std.ArrayList(S) = .empty;
     for (all) |item| {
         for (known) |same| {
@@ -386,24 +408,26 @@ pub fn without(a: std.mem.Allocator, all: []const S, known: []const S) ![]S {
 
 /// Sorted, each once.
 pub fn sorted(items: []S) []S {
-    std.mem.sort(S, items, {}, struct {
+    mem.sort(S, items, {}, struct {
         fn less(_: void, x: S, y: S) bool {
-            return std.mem.lessThan(u8, x, y);
+            return mem.lessThan(u8, x, y);
         }
     }.less);
     var n: usize = 0;
-    for (items) |item| if (n == 0 or !eql(items[n - 1], item)) {
-        items[n] = item;
-        n += 1;
-    };
+    for (items) |item| {
+        if (n == 0 or !eql(items[n - 1], item)) {
+            items[n] = item;
+            n += 1;
+        }
+    }
     return items[0..n];
 }
 
 test "the last lines of a text" {
-    try std.testing.expectEqualStrings("b\nc", tail("a\nb\nc\n", 2));
-    try std.testing.expectEqualStrings("a\nb", tail("a\nb\n", 9));
-    try std.testing.expectEqualStrings("a", tail("a", 1));
-    try std.testing.expectEqualStrings("", tail("", 3));
+    try testing.expectEqualStrings("b\nc", tail("a\nb\nc\n", 2));
+    try testing.expectEqualStrings("a\nb", tail("a\nb\n", 9));
+    try testing.expectEqualStrings("a", tail("a", 1));
+    try testing.expectEqualStrings("", tail("", 3));
 }
 
 pub fn testSummary(log: S) !S {
@@ -413,19 +437,19 @@ pub fn testSummary(log: S) !S {
 }
 
 test "test reports require a completed test run" {
-    try std.testing.expectEqualStrings("8 passed, 0 failed", try testSummary("noise\n8 passed, 0 failed\n"));
-    try std.testing.expectError(error.NoTestsRan, testSummary("compiling"));
+    try testing.expectEqualStrings("8 passed, 0 failed", try testSummary("noise\n8 passed, 0 failed\n"));
+    try testing.expectError(error.NoTestsRan, testSummary("compiling"));
 }
 
 test "a separate answer keeps all bytes, diagnostics and exit status" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var env: std.process.Environ.Map = .init(a);
+    var env: process.Environ.Map = .init(a);
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var d: Dev = .{ .a = a, .io = io, .env = &env, .root = root, .compiler = "", .home = "" };
     const answer = try d.path(&.{ root, "answer" });
@@ -433,16 +457,22 @@ test "a separate answer keeps all bytes, diagnostics and exit status" {
     const input = try d.path(&.{ root, "in" });
     const bytes = "x\x00y\n\n";
     try d.write(input, bytes);
-    var step: Step = .{ .cwd = root, .argv = &.{ "/bin/cat", "in", "missing" }, .answer = answer, .log = log, .quiet = true };
-    try std.testing.expectEqual(1, try d.runFor(step, &.{ 0, 1 }));
-    try std.testing.expectEqualStrings(bytes, try d.read(answer));
-    try std.testing.expect(has(try d.read(log), "missing"));
+    var step: Step = .{
+        .cwd = root,
+        .argv = &.{ "/bin/cat", "in", "missing" },
+        .answer = answer,
+        .log = log,
+        .quiet = true,
+    };
+    try testing.expectEqual(1, try d.runFor(step, &.{ 0, 1 }));
+    try testing.expectEqualStrings(bytes, try d.read(answer));
+    try testing.expect(has(try d.read(log), "missing"));
     try d.write(input, "z");
-    try std.testing.expectError(error.StepFailed, d.run(step));
-    try std.testing.expectEqual(1, d.code);
-    try std.testing.expectEqualStrings("z", try d.read(answer));
+    try testing.expectError(error.StepFailed, d.run(step));
+    try testing.expectEqual(1, d.code);
+    try testing.expectEqualStrings("z", try d.read(answer));
     step.answer = null;
-    try std.testing.expectEqual(1, try d.runFor(step, &.{ 0, 1 }));
+    try testing.expectEqual(1, try d.runFor(step, &.{ 0, 1 }));
     const merged = try d.read(log);
-    try std.testing.expect(starts(merged, "z") and has(merged, "missing"));
+    try testing.expect(starts(merged, "z") and has(merged, "missing"));
 }

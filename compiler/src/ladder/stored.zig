@@ -19,6 +19,7 @@ const Meter = @import("../fast/meter.zig").Meter;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
 
 pub const Store = struct {
     io: Io,
@@ -43,7 +44,10 @@ pub const Store = struct {
     }
 
     pub fn end(s: *Store) !u8 {
-        try s.w.print("stored: {d} crates have the same code, {d} differ, {d} ended with nothing to compare; {d:.1} G instructions from nothing, {d:.1} with the files of other crates, {d:.1} with all\n", .{ s.same, s.differs, s.empty, giga(s.sums[0]), giga(s.sums[1]), giga(s.sums[2]) });
+        try s.w.print(
+            "stored: {d} crates have the same code, {d} differ, {d} ended with nothing to compare; {d:.1} G instructions from nothing, {d:.1} with the files of other crates, {d:.1} with all\n",
+            .{ s.same, s.differs, s.empty, giga(s.sums[0]), giga(s.sums[1]), giga(s.sums[2]) },
+        );
         try s.w.flush();
         return @intFromBool(s.differs != 0 or s.empty != 0);
     }
@@ -65,10 +69,31 @@ pub const Kept = struct {
 
     /// With no write budget, only the seed can supply a body. Do not evict it or populate it during replay.
     pub fn init(a: A, backing: A, io: Io, dir: S, library: []const *const rust.names.Crate, limit: ?u64) !Kept {
-        if (limit == null) return .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = 0, .limit = 0, .size = .init(0), .full = .init(true) };
+        if (limit == null) {
+            return .{
+                .io = io,
+                .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a),
+                .base = nameOf(library),
+                .since = 0,
+                .limit = 0,
+                .size = .init(0),
+                .full = .init(true),
+            };
+        }
         try Io.Dir.cwd().createDirPath(io, dir);
-        var out: Kept = .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = Io.Clock.real.now(io).nanoseconds, .limit = limit.?, .size = .init(0) };
-        const store = try (try Io.Dir.cwd().openDir(io, out.dir, .{})).createDirPathOpen(io, ".blaze/store/bodies-1", .{});
+        var out: Kept = .{
+            .io = io,
+            .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a),
+            .base = nameOf(library),
+            .since = Io.Clock.real.now(io).nanoseconds,
+            .limit = limit.?,
+            .size = .init(0),
+        };
+        const store = try (try Io.Dir.cwd().openDir(io, out.dir, .{})).createDirPathOpen(
+            io,
+            ".blaze/store/bodies-1",
+            .{},
+        );
         defer store.close(io);
         try out.prune(backing, store);
         return out;
@@ -76,18 +101,46 @@ pub const Kept = struct {
 
     fn prune(k: *Kept, backing: A, store: Io.Dir) !void {
         const now = Io.Clock.real.now(k.io).nanoseconds;
-        const size = try Bodies.prune(k.io, store, backing, now, k.since, try @import("../store/gc.zig").volume(k.io, store), k.limit);
+        const size = try Bodies.prune(
+            k.io,
+            store,
+            backing,
+            now,
+            k.since,
+            try @import("../store/gc.zig").volume(k.io, store),
+            k.limit,
+        );
         k.size.store(size, .monotonic);
         k.full.store(size >= k.limit, .monotonic);
     }
 
-    pub fn open(k: *const Kept, a: A, backing: A, p: *Package, db: *session.Database, first: usize, team: Team) !Bodies {
-        return .open(a, backing, k.io, k.dir, db, first, k.base, try keysOf(a, p, .{ .home = k.dir, .base = k.base }, first, team), team, &p.front);
+    pub fn open(
+        k: *const Kept,
+        a: A,
+        backing: A,
+        p: *Package,
+        db: *session.Database,
+        first: usize,
+        team: Team,
+    ) !Bodies {
+        return .open(
+            a,
+            backing,
+            k.io,
+            k.dir,
+            db,
+            first,
+            k.base,
+            try keysOf(a, p, .{ .home = k.dir, .base = k.base }, first, team),
+            team,
+            &p.front,
+        );
     }
 
     pub fn keep(k: *Kept, backing: A, bodies: *const Bodies, team: Team) !void {
         if (k.full.load(.monotonic)) return;
-        const written = bodies.keep(backing, team) catch |err| return if (err == error.NoSpaceLeft) k.full.store(true, .monotonic) else err;
+        const written = bodies.keep(backing, team) catch |err|
+            return if (err == error.NoSpaceLeft) k.full.store(true, .monotonic) else err;
         if (k.size.fetchAdd(written.bytes, .monotonic) + written.bytes < k.limit) return;
         try k.lock.lock(k.io);
         defer k.lock.unlock(k.io);
@@ -108,9 +161,11 @@ fn keysOf(a: A, p: *Package, at: verdicts.At, first: usize, team: Team) ![]const
     const all = try verdicts.keys(a, &p.plan, p.keys, at, team);
     const own = try a.alloc(?verdicts.Key, p.front.crates.items.len - first);
     @memset(own, null);
-    for (p.plan.built, all) |built, key| if (built) |c| {
-        own[@backingInt(c.options.id) - first] = key;
-    };
+    for (p.plan.built, all) |built, key| {
+        if (built) |c| {
+            own[@backingInt(c.options.id) - first] = key;
+        }
+    }
     return own;
 }
 
@@ -130,26 +185,60 @@ const Run = struct {
     bodies: u32 = 0,
 
     fn same(x: *const Run, y: *const Run) bool {
-        return x.done == y.done and x.failed == y.failed and x.err == y.err and x.digests.data == y.digests.data and std.mem.eql(u64, x.digests.code.items, y.digests.code.items);
+        return x.done == y.done and
+            x.failed == y.failed and
+            x.err == y.err and
+            x.digests.data == y.digests.data and
+            std.mem.eql(u64, x.digests.code.items, y.digests.code.items);
     }
 };
 
 /// The machine code of one function, with what the linker puts into it, or why it has none.
 fn machineCode(a: A, f: *const ssa.Function) A.Error!u64 {
-    var words: std.ArrayList(u32) = .empty;
-    var calls: std.ArrayList(arm.CallPatch) = .empty;
-    var addresses: std.ArrayList(arm.FnAddrPatch) = .empty;
-    var rodata: std.ArrayList(arm.RodataPatch) = .empty;
-    var globals: std.ArrayList(arm.GlobalPatch) = .empty;
-    var externs: std.ArrayList(arm.ExternPatch) = .empty;
+    var words: ArrayList(u32) = .empty;
+    var calls: ArrayList(arm.CallPatch) = .empty;
+    var addresses: ArrayList(arm.FnAddrPatch) = .empty;
+    var rodata: ArrayList(arm.RodataPatch) = .empty;
+    var globals: ArrayList(arm.GlobalPatch) = .empty;
+    var externs: ArrayList(arm.ExternPatch) = .empty;
     var unwind: arm.Unwind = .{};
-    const frame = compileFunction(a, a, a, f, .native, .native(), null, &words, &calls, &addresses, &rodata, &globals, &externs, &unwind, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
+    const frame = compileFunction(
+        a,
+        a,
+        a,
+        f,
+        .native,
+        .native(),
+        null,
+        &words,
+        &calls,
+        &addresses,
+        &rodata,
+        &globals,
+        &externs,
+        &unwind,
+        null,
+    ) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
     // The rest of `saved` is not set.
-    const kept: ?struct { u8, u32, []const @TypeOf(unwind.frame.?).Saved } = if (unwind.frame) |*x| .{ x.base, x.size, x.saved[0..x.len] } else null;
+    const kept: ?struct { u8, u32, []const @TypeOf(unwind.frame.?).Saved } = if (unwind.frame) |*x|
+        .{ x.base, x.size, x.saved[0..x.len] }
+    else
+        null;
     return digest.of(&.{ frame, words, calls, addresses, rodata, globals, externs, unwind.landings, kept });
 }
 
-pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, root: *const rust.names.Crate, target: S, team: Team) !void {
+pub fn compare(
+    s: *Store,
+    a: A,
+    backing: A,
+    p: *Package,
+    name: S,
+    first: usize,
+    root: *const rust.names.Crate,
+    target: S,
+    team: Team,
+) !void {
     // The records of other programs would stand for the bodies. The run between the two gets a layer of its own, so a
     // program on one writes files and one without reads them.
     const shared = p.front.common;
@@ -168,22 +257,47 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         const held = s.budget.used();
         p.front.common = if (i == 1) if (layer) |l| .{ .of = l, .own = shared.?.own } else null else null;
         var db = try p.front.queries(team.size());
-        var bodies: ?Bodies = if (i == 0) null else try .open(a, backing, s.io, s.dir, &db, first, s.base, own, team, &p.front);
+        var bodies: ?Bodies = if (i == 0)
+            null
+        else
+            try .open(a, backing, s.io, s.dir, &db, first, s.base, own, team, &p.front);
         defer if (bodies) |*b| b.close();
-        if (bodies) |b| for (b.refused) |err| if (err) |e| {
-            refused = e;
-        };
+        if (bodies) |b| {
+            for (b.refused) |err| {
+                if (err) |e| {
+                    refused = e;
+                }
+            }
+        }
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         var coverage: mono.Coverage = .{ .root = root.options.id, .digests = &run.digests };
         var out: mono.Product = .{ .bytes = root.bytes, .target = try @import("code.zig").convention(target) };
-        // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on demand.
+        // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on
+        // demand.
         if (i == 1) {
             var relief: Bodies.Relief = try .init(&bodies.?, arena.allocator(), backing, team);
-            checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, null, team, .graph, relief.pause(), null)).status();
+            checked = (try verdicts.judge(
+                arena.allocator(),
+                backing,
+                s.io,
+                &db,
+                try p.crates(a),
+                &p.plan,
+                p.keys,
+                null,
+                null,
+                team,
+                .graph,
+                relief.pause(),
+                null,
+            )).status();
             _ = try bodies.?.settle(backing, team);
         }
-        mono.fromDatabase(arena.allocator(), &db, root, team.pool, &out, .{ .backing = backing, .coverage = &coverage }) catch |err| {
+        mono.fromDatabase(arena.allocator(), &db, root, team.pool, &out, .{
+            .backing = backing,
+            .coverage = &coverage,
+        }) catch |err| {
             if (err == error.OutOfMemory) return err;
             run.err = err;
         };
@@ -208,17 +322,35 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     const empty = faulty or (same and runs[0].err != null and runs[0].done == 0);
     if (empty) s.empty += 1 else if (same) s.same += 1 else s.differs += 1;
     for (&s.sums, runs) |*sum, run| sum.* += run.instructions;
-    try s.w.print("stored: {s} {s} {d} instances", .{ name, if (faulty) "DOES NOT CHECK" else if (empty) "NOTHING MADE" else if (same) "same" else "DIFFERS", runs[0].done });
+    try s.w.print("stored: {s} {s} {d} instances", .{
+        name,
+        if (faulty) "DOES NOT CHECK" else if (empty) "NOTHING MADE" else if (same) "same" else "DIFFERS",
+        runs[0].done,
+    });
     // Two compilers whose lines agree here made the same machine code and data.
-    try s.w.print(", code {x:0>16}", .{std.hash.Wyhash.hash(runs[0].digests.data, std.mem.sliceAsBytes(runs[0].digests.code.items))});
-    for (runs) |run| try s.w.print(", {d:.2} G {d} bodies {d} MiB", .{ giga(run.instructions), run.bodies, run.peak >> 20 });
+    try s.w.print(", code {x:0>16}", .{std.hash.Wyhash.hash(
+        runs[0].digests.data,
+        std.mem.sliceAsBytes(runs[0].digests.code.items),
+    )});
+    for (runs) |run| {
+        try s.w.print(", {d:.2} G {d} bodies {d} MiB", .{ giga(run.instructions), run.bodies, run.peak >> 20 });
+    }
     try s.w.print(", wrote {d} files {d} kB", .{ files, bytes / 1000 });
     if (refused) |err| try s.w.print(", {t}", .{err});
     if (runs[0].err) |err| try s.w.print(", ends with {t}", .{err});
-    if (!same) for (runs[1..], 1..) |*run, i| {
-        const at = std.mem.findDiff(u64, runs[0].digests.code.items, run.digests.code.items);
-        if (!runs[0].same(run)) try s.w.print("; run {d}: done {d} failed {d}/{d} err {?t} first {?d} of {d} data {}", .{ i, run.done, run.failed, runs[0].failed, run.err, at, run.digests.code.items.len, run.digests.data == runs[0].digests.data });
-    };
+    if (!same) {
+        for (runs[1..], 1..) |*run, i| {
+            const at = std.mem.findDiff(u64, runs[0].digests.code.items, run.digests.code.items);
+            if (!runs[0].same(run)) {
+                try s.w.print("; run {d}: done {d} failed {d}/{d} err {?t} first {?d} of {d} data {}", .{
+                    i,                          run.done,
+                    run.failed,                 runs[0].failed,
+                    run.err,                    at,
+                    run.digests.code.items.len, run.digests.data == runs[0].digests.data,
+                });
+            }
+        }
+    }
     try s.w.writeAll("\n");
     try s.w.flush();
 }

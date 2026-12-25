@@ -17,9 +17,24 @@ test "rust.flow tuple bindings retain both locals and select the declared fields
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    const names = try rust.names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "flow.rs",
+        .read = Input.read,
+        .edition = .rust2024,
+    });
     try t.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+    var db = try rust.items.Database(rust.names.Crate).init(
+        a,
+        symbols,
+        ts.global,
+        &.{&names},
+        &.{names.rows.len},
+        1,
+        &rust.mono.above,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
@@ -71,9 +86,24 @@ test "rust.flow for head and question mark branch through language items" {
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    const names = try rust.names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "flow.rs",
+        .read = Input.read,
+        .edition = .rust2024,
+    });
     try t.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+    var db = try rust.items.Database(rust.names.Crate).init(
+        a,
+        symbols,
+        ts.global,
+        &.{&names},
+        &.{names.rows.len},
+        1,
+        &rust.mono.above,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     for (names.children(names.table.root)[0..2], [_]usize{ 2, 3 }) |owner, expected| {
@@ -83,7 +113,17 @@ test "rust.flow for head and question mark branch through language items" {
         const sig = try q.signature(owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         var cache: rust.flow.Cache = .{};
-        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &checked, terms[terms.len - 1].term(), .rust2024, true);
+        const result = try rust.flow.runWithItems(
+            a,
+            ts,
+            &q,
+            &cache,
+            &h,
+            &checked,
+            terms[terms.len - 1].term(),
+            .rust2024,
+            true,
+        );
         try t.expect(result == .body);
         var calls: usize = 0;
         for (result.body.blocks) |block| {
@@ -139,13 +179,29 @@ test "rust.flow a head borrowing a guard names the guard, a vector of integers c
         defer arena.deinit();
         const a = arena.allocator();
         var session = try rust.session.Session.init(a, &.{});
-        const dep = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "alloc", .file = "lib.rs", .read = Alloc.read, .edition = .rust2024 });
+        const dep = try session.add(.{
+            .symbols = session.symbols,
+            .id = @fromBackingInt(0),
+            .name = "alloc",
+            .file = "lib.rs",
+            .read = Alloc.read,
+            .edition = .rust2024,
+        });
         const src = try std.mem.concat(a, u8, &.{ "#![no_main] use dep::*; fn f()->i32 { ", case.body, " }" });
         var product: rust.mono.Product = .{};
         errdefer std.debug.print("{s}\n", .{src});
         const c = try rust.compile.add(&session, src, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
         var db = try session.queries(1);
-        const report = try rust.check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+        const report = try rust.check.program(
+            a,
+            std.testing.allocator,
+            &db,
+            &.{.{ .crate = c }},
+            .{},
+            null,
+            .flow,
+            null,
+        );
         errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
         try std.testing.expect(report.bodies != 0);
         try std.testing.expectEqual(@as(u8, @intFromBool(case.rejected)), report.status());
@@ -154,11 +210,17 @@ test "rust.flow a head borrowing a guard names the guard, a vector of integers c
         for (report.faults) |fault| {
             if (fault.cause == .cut) continue;
             try std.testing.expect(fault.codes.len != 0);
-            try std.testing.expectEqual(@backingInt(@import("../../flow/fault.zig").Code.head_temporary), fault.codes[0]);
+            try std.testing.expectEqual(
+                @backingInt(@import("../../flow/fault.zig").Code.head_temporary),
+                fault.codes[0],
+            );
             try std.testing.expectEqualStrings("lock()", fault.left);
             const at = fault.at orelse return error.MissingLocation;
             const tokens = at.crate.view(at.place.buffer).tokens;
-            try std.testing.expectEqualStrings("lock", at.crate.text(tokens.text.at(at.token orelse return error.MissingToken)));
+            try std.testing.expectEqualStrings(
+                "lock",
+                at.crate.text(tokens.text.at(at.token orelse return error.MissingToken)),
+            );
             found = true;
         }
         try std.testing.expect(found);

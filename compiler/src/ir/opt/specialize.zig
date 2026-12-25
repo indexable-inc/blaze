@@ -45,7 +45,14 @@ pub const Variants = struct {
     keys: [max_clones]Key = undefined,
     count: usize = 0,
 
-    pub fn redirect(self: *Variants, a: std.mem.Allocator, module: *ssa.Module, id: usize, i: usize, target: u32) !void {
+    pub fn redirect(
+        self: *Variants,
+        a: std.mem.Allocator,
+        module: *ssa.Module,
+        id: usize,
+        i: usize,
+        target: u32,
+    ) !void {
         const f = &module.functions.items[target];
         if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return;
         const caller = &module.functions.items[id];
@@ -122,7 +129,11 @@ test "native samples reserve specialization slots for hot callers and callees" {
         }
         const program: @import("profile.zig").Program = .{ .module = &m, .target = "arm", .symbols = &names };
         const header = std.mem.sliceTo(try program.template(a), '\n');
-        const counts = try std.mem.concat(a, u8, &.{ header, "\n9\tcommon\n0\trare\n", if (competing) "1" else "0", "\tcleanup\n8\tloop\n" });
+        const counts = try std.mem.concat(
+            a,
+            u8,
+            &.{ header, "\n9\tcommon\n0\trare\n", if (competing) "1" else "0", "\tcleanup\n8\tloop\n" },
+        );
         var view = try program.apply(a, counts);
         _ = try @import("driver.zig").optimizeModule(a, &view);
         try ssa.validateModule(a, &view);

@@ -60,11 +60,13 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     if (depth >= nesting.limit) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
-    if (node == .path) if (node.path.value.unwrap()) |e| {
-        if (try isConstant(c, e, node.path.path)) return constant(c, p, input, e);
-        c.expr_ty[@backingInt(e)] = .unit;
-        c.resolution[@backingInt(e)] = .builtin;
-    };
+    if (node == .path) {
+        if (node.path.value.unwrap()) |e| {
+            if (try isConstant(c, e, node.path.path)) return constant(c, p, input, e);
+            c.expr_ty[@backingInt(e)] = .unit;
+            c.resolution[@backingInt(e)] = .builtin;
+        }
+    }
     // Only these say nothing about the type that they match.
     const open = node == .wild or node == .bind or node == .rest or node == .or_ or node == .guard;
     var t = if (open) c.table.shallow(input) else try calls.known(c, input);
@@ -101,7 +103,12 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         .bind => |x| {
             if (x.mode.by_ref and x.mode.is_mut) return error.MutableReferenceBinding;
             if (strict and mode == .ref and (x.mode.by_ref or x.mode.is_mut)) return report(c, p, .other, t, .err);
-            const binding: Mode = if (x.mode.by_ref) .{ .ref = if (x.mode.ref_mut) .mut else .not } else if (x.mode.is_mut) .move else mode;
+            const binding: Mode = if (x.mode.by_ref)
+                .{ .ref = if (x.mode.ref_mut) .mut else .not }
+            else if (x.mode.is_mut)
+                .move
+            else
+                mode;
             if (x.mode.by_ref and x.mode.ref_mut) c.ref_mut = true;
             const bound = if (binding == .ref) try reference(c, t, binding.ref) else t;
             const local = &c.local_ty[@backingInt(x.local)];
@@ -163,13 +170,17 @@ fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth:
     if (c.ts.tag(t) == .tuple and c.ts.get(t).tuple.names != labels) {
         const names = c.ts.get(t).tuple.names;
         if (comptime @hasField(@TypeOf(c.*), "choices")) {
-            if (names != .empty) if (c.choices) |choices| {
-                const place = c.b.pat_origins[@backingInt(p)].place;
-                if (choices.rest_fields.getPtr(place)) |fields| if (fields.* == .empty) {
-                    fields.* = names;
-                    return error.RelowerBody;
-                };
-            };
+            if (names != .empty) {
+                if (c.choices) |choices| {
+                    const place = c.b.pat_origins[@backingInt(p)].place;
+                    if (choices.rest_fields.getPtr(place)) |fields| {
+                        if (fields.* == .empty) {
+                            fields.* = names;
+                            return error.RelowerBody;
+                        }
+                    }
+                }
+            }
         }
         return report(c, p, .mismatched_types, t, .err);
     }
@@ -189,7 +200,9 @@ fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth:
         break :blk args;
     };
     const required = children.len - @intFromBool(rest != null);
-    if (elems.len < required or (rest == null and elems.len != required)) return report(c, p, .mismatched_types, t, .err);
+    if (elems.len < required or (rest == null and elems.len != required)) {
+        return report(c, p, .mismatched_types, t, .err);
+    }
     var next: usize = 0;
     for (children, 0..) |child, i| {
         if (rest == i) {
@@ -222,8 +235,8 @@ fn named(c: anytype, pat: h.Pat) !?*const h.Path {
     return error.PatternDepth;
 }
 
-/// Whether a path without fields names a constant. A variant hides an associated constant.
-/// `Self::Column::Id`: an associated type names the enum. A constructor or a constant right below the base is found without one.
+/// Whether a path without fields names a constant. A variant hides an associated constant. `Self::Column::Id`: an
+/// associated type names the enum. A constructor or a constant right below the base is found without one.
 fn throughType(path: *const h.Path) bool {
     return path.rest.len > 1 and path.base != .lang and path.base != .expected;
 }
@@ -239,7 +252,9 @@ fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
                 .enum_, .struct_, .union_ => d,
                 .type_alias => blk: {
                     var t = try c.q.typeOf(d);
-                    if (c.ts.tag(t) == .alias) t = try calls.normalized(c, try fold.subst(c.ts, t, try calls.freshArgs(c, d)));
+                    if (c.ts.tag(t) == .alias) {
+                        t = try calls.normalized(c, try fold.subst(c.ts, t, try calls.freshArgs(c, d)));
+                    }
                     break :blk if (c.ts.tag(t) == .adt) c.ts.field(t, .adt, .def) else return true;
                 },
                 else => return false,
@@ -287,7 +302,9 @@ fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
 
 fn variantIndex(c: anytype, owner: Def, name: @import("../../ids.zig").Symbol) !?u32 {
     if (!(try c.indexed.getOrPut(c.a, owner)).found_existing) {
-        for ((try c.q.adt(owner)).variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = owner, .name = c.q.name(v.def) }, @intCast(j));
+        for ((try c.q.adt(owner)).variants, 0..) |v, j| {
+            try c.field_index.put(c.a, .{ .owner = owner, .name = c.q.name(v.def) }, @intCast(j));
+        }
     }
     return c.field_index.get(.{ .owner = owner, .name = name });
 }
@@ -296,7 +313,9 @@ fn variantIndex(c: anytype, owner: Def, name: @import("../../ids.zig").Symbol) !
 const Target = struct { variant: Def, owner: Def, fixed: ?T, raw: ?T, projected: bool = false };
 
 fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
-    if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) {
+        return error.ConstructorFacts;
+    }
     const q = c.q;
     var fixed: ?T = null;
     var raw: ?T = null;
@@ -324,10 +343,15 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
                 const args = try calls.freshArgs(c, item);
-                if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) return report(c, p, .other, t, .err);
+                if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) {
+                    return report(c, p, .other, t, .err);
+                }
                 const said = if (path.args.len != 0) try associated.explicit(c, p, item, args, &path.args[0]) else args;
                 raw = try fold.subst(c.ts, try q.typeOf(item), said);
-                const aliased = try calls.normalized(c, try c.table.resolve(try fold.substErase(c.ts, try q.typeOf(item), args)));
+                const aliased = try calls.normalized(
+                    c,
+                    try c.table.resolve(try fold.substErase(c.ts, try q.typeOf(item), args)),
+                );
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.field(aliased, .adt, .def);
@@ -351,7 +375,9 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         .ty => |node| blk: {
             var root = c.b.owner;
             while (c.q.parent(root)) |up| root = up;
-            if (c.b.pats[@backingInt(p)] != .path and !try c.q.enables(root, "more_qualified_paths")) return report(c, p, .other, t, .err);
+            if (c.b.pats[@backingInt(p)] != .path and !try c.q.enables(root, "more_qualified_paths")) {
+                return report(c, p, .other, t, .err);
+            }
             const self = try calls.known(c, try c.written(node, .{ .pat = p }));
             if (c.ts.tag(self) != .adt) return error.PatternKind;
             fixed = self;
@@ -379,7 +405,14 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const adt = try q.adt(owner);
     const args = if (fixed) |v| c.ts.field(v, .adt, .args) else try calls.freshArgs(c, owner);
     const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });
-    const raw = to.raw orelse if (path.args.len != 0) try c.ts.make(.{ .adt = .{ .def = owner, .args = try associated.explicit(c, p, owner, args, &path.args[0]) } }) else null;
+    const raw = to.raw orelse
+        if (path.args.len != 0)
+            try c.ts.make(.{ .adt = .{
+                .def = owner,
+                .args = try associated.explicit(c, p, owner, args, &path.args[0]),
+            } })
+        else
+            null;
     if (raw) |said| try c.annotate(said, .{ .constructor = p });
     // Whatever made a value of a known type owes that the type is well formed. No flow graph names
     // the types that a pattern only passes through, so nobody could pay it here.
@@ -390,7 +423,12 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     try calls.bounds(c, c.b.value, owner, args);
     if (made) forgive(c, owed, goals);
     const i: u32 = if (adt.kind == .enum_) blk: {
-        const name = if (path.rest.len != 0 and variant == owner) path.rest[path.rest.len - 1] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
+        const name = if (path.rest.len != 0 and variant == owner)
+            path.rest[path.rest.len - 1]
+        else if (path.rest.len == 0 and variant != owner)
+            q.name(variant)
+        else
+            return error.EnumPatternPath;
         break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;
     } else if (path.rest.len == 0 or to.projected) 0 else return error.AssociatedPattern;
     const v = adt.variants[i];
@@ -409,9 +447,11 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
             }
             const required = children.len - @intFromBool(rest != null);
             if (required > v.fields.len or (rest == null and required != v.fields.len)) return error.TuplePatternArity;
-            if (adt.kind == .struct_) for (v.fields) |f| {
-                if (!try visible(q, f, c.b.owner)) return report(c, p, .private_constructor, t, .err);
-            };
+            if (adt.kind == .struct_) {
+                for (v.fields) |f| {
+                    if (!try visible(q, f, c.b.owner)) return report(c, p, .private_constructor, t, .err);
+                }
+            }
             var next: usize = 0;
             for (children, 0..) |child, j| {
                 if (rest == j) {
@@ -430,7 +470,8 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
             var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
             for (c.b.list(x.fields), c.b.field_inits.len + x.fields.start..) |field, label| {
-                const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
+                const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse
+                    return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
                 if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private_member, t, .err);
@@ -450,6 +491,7 @@ fn part(c: anytype, field: Def, args: T, made: bool) !T {
     defer if (made) forgive(c, owed, goals);
     return fieldType(c, field, args);
 }
+
 fn forgive(c: anytype, owed: usize, goals: usize) void {
     c.table.owed.shrinkRetainingCapacity(owed);
     for (c.pending.items[goals..]) |*g| g.owes = false;
@@ -473,12 +515,18 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
         .array => |arr| blk: {
             var length = try c.table.resolve(arr.len);
             if (c.ts.tag(length) == .ct_infer) {
-                try @import("calls.zig").solve(c, false);
+                try calls.solve(c, false);
                 length = try c.table.resolve(length);
             }
             // `let [a, b] = x.next_chunk()?`: the pattern says how many there are.
             if (c.ts.tag(length) == .ct_infer and rest == null) {
-                const count = try c.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(required), .w1 = 0, .w2 = 0, .w3 = 0 } });
+                const count = try c.ts.make(.{ .ct_int = .{
+                    .ty = .usize,
+                    .w0 = @intCast(required),
+                    .w1 = 0,
+                    .w2 = 0,
+                    .w3 = 0,
+                } });
                 if (!try eq(&c.table, length, count)) return error.ArrayPatternLength;
                 length = count;
             }
@@ -499,7 +547,13 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
         // `let [a, b] = x.try_into()?`: a pattern that must match every value can only be an array's.
         .infer => blk: {
             if (!c.irrefutable or rest != null) return error.UnknownSlicePattern;
-            const count = try c.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(required), .w1 = 0, .w2 = 0, .w3 = 0 } });
+            const count = try c.ts.make(.{ .ct_int = .{
+                .ty = .usize,
+                .w0 = @intCast(required),
+                .w1 = 0,
+                .w2 = 0,
+                .w3 = 0,
+            } });
             const each = try c.fresh(.general);
             try expect(c, p, t, try c.ts.make(.{ .array = .{ .len = count, .elem = each } }));
             break :blk each;

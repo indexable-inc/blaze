@@ -7,6 +7,7 @@ const aarch64 = @import("../aarch64.zig");
 const jit = @import("../jit.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
+const mem = std.mem;
 
 test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
     const a = testing.allocator;
@@ -37,8 +38,8 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
         _ = try opt.optimizeFunc(a, f);
         const ops = f.insts.items(.op);
         for ([_]ssa.Op{ .stack_alloc, .store8, .load8, .select }) |op|
-            try testing.expect(std.mem.findScalar(ssa.Op, ops, op) == null);
-        try testing.expect(std.mem.findScalar(ssa.Op, ops, .sub) != null);
+            try testing.expect(mem.findScalar(ssa.Op, ops, op) == null);
+        try testing.expect(mem.findScalar(ssa.Op, ops, .sub) != null);
     }
     {
         var b = try SsaBuilder.init(a, "shrn4", &.{ .u64, .u64 }, .u64);
@@ -64,13 +65,13 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
         _ = try opt.optimizeFunc(a, f);
         const ops = f.insts.items(.op);
         for ([_]ssa.Op{ .stack_alloc, .store8, .load8, .select }) |op|
-            try testing.expect(std.mem.findScalar(ssa.Op, ops, op) == null);
-        try testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .shl));
+            try testing.expect(mem.findScalar(ssa.Op, ops, op) == null);
+        try testing.expectEqual(1, mem.countScalar(ssa.Op, ops, .shl));
     }
     try ssa.validateModule(a, &mod);
     var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
-    try @import("fixture.zig").requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     const edges = [_]u8{ 0, 1, 0x7f, 0x80, 0xfe, 0xff };
@@ -79,10 +80,16 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
         for (&input, 0..) |*byte, i| byte.* = edges[(rotation + i) % edges.len];
         var expected: [8]u8 = undefined;
         for (&expected, 0..) |*byte, i| byte.* = (input[2 * i] >> 4) | (input[2 * i + 1] << 4);
-        try testing.expectEqual(@as(u64, @bitCast(expected)), try arena.call2(1, @bitCast(input[0..8].*), @bitCast(input[8..16].*)));
+        try testing.expectEqual(
+            @as(u64, @bitCast(expected)),
+            try arena.call2(1, @bitCast(input[0..8].*), @bitCast(input[8..16].*)),
+        );
         for (edges) |target| {
             for (&expected, 0..) |*byte, i| byte.* = if (input[i] == target) 255 else 0;
-            try testing.expectEqual(@as(u64, @bitCast(expected)), try arena.call2(0, @bitCast(input[0..8].*), @as(u64, target) * 0x0101010101010101));
+            try testing.expectEqual(
+                @as(u64, @bitCast(expected)),
+                try arena.call2(0, @bitCast(input[0..8].*), @as(u64, target) * 0x0101010101010101),
+            );
         }
     }
 }
@@ -124,12 +131,17 @@ test "MAP_JIT native signed and unsigned compare branches and CBZ fall through o
             branches += 1;
         }
         try testing.expectEqual(@as(usize, 1), branches);
-        try @import("fixture.zig").requireArmJit();
+        try fixture.requireArmJit();
         var arena = try jit.JitArena.load(a, &compiled);
         defer arena.deinit();
         for (fusionEdges) |l| {
             for (fusionEdges) |r| {
-                const take = if (op == .cmp_lt) @as(i64, @bitCast(l)) < @as(i64, @bitCast(r)) else if (op == .cmp_ult) l < r else l != 0;
+                const take = if (op == .cmp_lt)
+                    @as(i64, @bitCast(l)) < @as(i64, @bitCast(r))
+                else if (op == .cmp_ult)
+                    l < r
+                else
+                    l != 0;
                 try testing.expectEqual(@as(u64, if (take) 17 else 29), try arena.call2(id, l, r));
             }
         }
@@ -163,7 +175,7 @@ test "MAP_JIT native CMP feeds CSEL and CSETM directly and STR uses XZR" {
         if (w & 0xffff_ffe0 == enc.csetm(0, .cc)) seen |= 4;
     }
     try testing.expectEqual(@as(u3, 7), seen);
-    try @import("fixture.zig").requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     for (fusionEdges) |l| {
@@ -203,9 +215,11 @@ test "MAP_JIT native scaled register addresses a field of a stack table" {
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
-    for (0..2) |r| for (0..2) |w| {
-        try testing.expectEqual(@as(u64, if (r == w) 71 else 41 + r), try arena.call2(id, r, w));
-    };
+    for (0..2) |r| {
+        for (0..2) |w| {
+            try testing.expectEqual(@as(u64, if (r == w) 71 else 41 + r), try arena.call2(id, r, w));
+        }
+    }
 }
 
 test "MAP_JIT native scaled register and unaligned immediate addressing exchange words" {
@@ -233,7 +247,7 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
         if (w & 0xffff_fc00 == enc.stur(0, 0, 3)) seen |= 8;
     }
     try testing.expectEqual(@as(u4, 15), seen);
-    try @import("fixture.zig").requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     for (2..6) |i| {
@@ -243,7 +257,10 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
         const offset = i * 8;
         @memcpy(expected[3..11], bytes[offset..][0..8]);
         @memcpy(expected[offset..][0..8], bytes[3..11]);
-        try testing.expectEqual(std.mem.readInt(u64, bytes[offset..][0..8], .little), try arena.call2(id, @intFromPtr(&bytes), i));
+        try testing.expectEqual(
+            mem.readInt(u64, bytes[offset..][0..8], .little),
+            try arena.call2(id, @intFromPtr(&bytes), i),
+        );
         try testing.expectEqualSlices(u8, &expected, &bytes);
     }
 }
@@ -263,7 +280,7 @@ test "MAP_JIT native a word far inside an object is read and written" {
     const id = try mod.addFunction(a, try b.finish());
     var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
-    try @import("fixture.zig").requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     const words = try std.heap.page_allocator.alloc(u64, far / 8 + 1);
@@ -319,7 +336,7 @@ test "MAP_JIT native a sum is the address of the one access that reads it, scale
         // Sums of two registers, one of them perhaps shifted. The one of the value stays.
         for (compiled.words.items) |w| sums += @intFromBool(w & 0xff20_0000 == enc.addReg(0, 0, 0));
         try testing.expectEqual(@as(usize, if (case.folds) 1 else 3), sums);
-        try @import("fixture.zig").requireArmJit();
+        try fixture.requireArmJit();
         var arena = try jit.JitArena.load(a, &compiled);
         defer arena.deinit();
         for (0..4) |k| {
@@ -327,8 +344,8 @@ test "MAP_JIT native a sum is the address of the one access that reads it, scale
             for (&bytes, 0..) |*v, j| v.* = @intCast(0xf0 - j);
             var expected = bytes;
             const place = expected[(k << case.shift) + case.offset ..][0..case.width];
-            const before = std.mem.readVarInt(u64, place, .little);
-            const after = std.mem.toBytes(before +% k);
+            const before = mem.readVarInt(u64, place, .little);
+            const after = mem.toBytes(before +% k);
             @memcpy(place, after[0..case.width]);
             try testing.expectEqual(before, try arena.call2(id, @intFromPtr(&bytes), k));
             try testing.expectEqualSlices(u8, &expected, &bytes);
@@ -340,7 +357,21 @@ test "backend NEON byte intrinsics match scalar lanes, wrapping reductions and n
     const a = testing.allocator;
     var mod: Module = .{};
     defer mod.deinit(a);
-    const operations = [_]ssa.Neon{ .rev16, .pmax, .load, .splat, .eq, .and_, .or_, .xor, .tbl, .max, .min, .sum, .shrn };
+    const operations = [_]ssa.Neon{
+        .rev16,
+        .pmax,
+        .load,
+        .splat,
+        .eq,
+        .and_,
+        .or_,
+        .xor,
+        .tbl,
+        .max,
+        .min,
+        .sum,
+        .shrn,
+    };
     inline for (operations) |op| {
         var b = try fixture.builder(@tagName(op), &.{ .ptr, .ptr, .ptr, .u64 });
         defer b.deinit();
@@ -375,8 +406,8 @@ test "backend NEON byte intrinsics match scalar lanes, wrapping reductions and n
             var out: [16]u8 = undefined;
             const actual = run(x, &y, &out, seed | 0x100);
             switch (op) {
-                .max => try testing.expectEqual(@as(u64, std.mem.max(u8, x)), actual),
-                .min => try testing.expectEqual(@as(u64, std.mem.min(u8, x)), actual),
+                .max => try testing.expectEqual(@as(u64, mem.max(u8, x)), actual),
+                .min => try testing.expectEqual(@as(u64, mem.min(u8, x)), actual),
                 .sum => {
                     var sum: u8 = 0;
                     for (x) |v| sum +%= v;
@@ -385,7 +416,7 @@ test "backend NEON byte intrinsics match scalar lanes, wrapping reductions and n
                 .shrn => {
                     var expected: [8]u8 = undefined;
                     for (&expected, 0..) |*lane, i| lane.* = (x[i * 2] >> 4) | (x[i * 2 + 1] << 4);
-                    try testing.expectEqual(std.mem.readInt(u64, &expected, .little), actual);
+                    try testing.expectEqual(mem.readInt(u64, &expected, .little), actual);
                 },
                 else => for (x, y, out, 0..) |l, r, got, lane| {
                     const want: u8 = switch (op) {

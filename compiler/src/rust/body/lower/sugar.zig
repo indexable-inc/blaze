@@ -16,52 +16,74 @@ const reserve = mod.reserve;
 const Error = mod.Error;
 const lower = mod.lower;
 const Lang = @import("../../types/query.zig").LangItem;
+const math = std.math;
 
 fn lang(b: anytype, item: Lang) Error!*const h.Path {
     return b.pathStore(.{ .base = .{ .lang = item }, .args = &.{}, .rest = &.{} });
 }
+
 fn call(b: anytype, i: I, item: Lang, v: E) Error!E {
     const start = try reserve(u32, b.a, &b.words, 1);
     b.words.items[start] = @backingInt(v);
-    return b.push(i, .{ .call = .{ .callee = try b.push(i, .{ .path = try lang(b, item) }), .args = .{ .start = start, .len = 1 } } });
+    return b.push(i, .{ .call = .{
+        .callee = try b.push(i, .{ .path = try lang(b, item) }),
+        .args = .{ .start = start, .len = 1 },
+    } });
 }
+
 fn variant(b: anytype, i: I, item: Lang, v: P) Error!P {
     const start = try reserve(u32, b.a, &b.words, 1);
     b.words.items[start] = @backingInt(v);
     return b.pushPat(i, .{ .tuple_struct = .{ .path = try lang(b, item), .elems = .{ .start = start, .len = 1 } } });
 }
+
 fn twoArms(b: anytype, yes: P, a: E, no: P, c: E) Error!h.Range(h.Arm) {
     const start = try reserve(h.Arm, b.a, &b.arms, 2);
     b.arms.items[start] = .{ .pat = yes, .guard = .none, .body = a };
     b.arms.items[start + 1] = .{ .pat = no, .guard = .none, .body = c };
     return .{ .start = start, .len = 2 };
 }
+
 const Temp = struct { pat_id: P, value: E };
+
 fn temp(b: anytype, i: I, mutable: bool) Error!Temp {
     const l = try b.addLocal(i, .empty, .temp);
-    return .{ .pat_id = try b.pushPat(i, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } }), .value = try b.push(i, .{ .local = l }) };
+    return .{
+        .pat_id = try b.pushPat(i, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } }),
+        .value = try b.push(i, .{ .local = l }),
+    };
 }
+
 pub fn isPattern(b: anytype, i: I, value: E, pat: P, look: h.Look) Error!h.Node {
     const yes = try b.push(i, .{ .lit = .{ .bool = true } });
     const no = try b.push(i, .{ .lit = .{ .bool = false } });
-    return .{ .match = .{ .value = value, .look = look, .arms = try twoArms(b, pat, yes, try b.pushPat(i, .wild), no), .source = .match } };
+    return .{ .match = .{
+        .value = value,
+        .look = look,
+        .arms = try twoArms(b, pat, yes, try b.pushPat(i, .wild), no),
+        .source = .match,
+    } };
 }
+
 pub fn question(b: anytype, i: I, value: I, other: I) Error!h.Node {
     return branch(b, i, try b.expr(value), other);
 }
+
 /// What an exit of a function that returns `T ! E` gives: the value `v`, or `()` where nothing is written.
 ///
-/// It is the variant itself and not `Try::from_output`: the type is that enum by its definition, and a variant also works in a
-/// `const fn` and for a type parameter.
+/// It is the variant itself and not `Try::from_output`: the type is that enum by its definition, and a variant also
+/// works in a `const fn` and for a type parameter.
 pub fn succeed(b: anytype, i: I, v: ?E) Error!E {
     return call(b, i, .Ok, v orelse try b.push(i, .{ .tuple = .{} }));
 }
+
 /// `fail e`. The set of the function takes the error as it takes that of `return Err(e)`.
 pub fn fail(b: anytype, i: I, value: I) Error!h.Node {
     return .{ .return_ = .of(try call(b, i, .Err, try b.expr(value))) };
 }
-/// `value else { Missing => 0 }?` is `match value { Ok(v) => v, Err(e) => match e { Missing => 0, rest => Err(rest)? } }`.
-/// Without the `?` there is no last arm, so the others have to take every error.
+
+/// `value else { Missing => 0 }?` is `match value { Ok(v) => v, Err(e) => match e { Missing => 0, rest => Err(rest)? }
+/// }`. Without the `?` there is no last arm, so the others have to take every error.
 pub fn handle(b: anytype, i: I, x: @FieldType(t.Node, "expr_handle")) Error!h.Node {
     const value = try b.expr(x.value);
     const success = try temp(b, i, false);
@@ -71,7 +93,11 @@ pub fn handle(b: anytype, i: I, x: @FieldType(t.Node, "expr_handle")) Error!h.No
     const start = try reserve(h.Arm, b.a, &b.arms, count);
     for (enabled, start..) |n, j| {
         const arm = b.tree().as(.arm, n);
-        const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{ .look = .moves }), .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)), .body = try b.expr(arm.body) };
+        const v: h.Arm = .{
+            .pat = try b.pat(arm.pat, .{ .look = .moves }),
+            .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)),
+            .body = try b.expr(arm.body),
+        };
         b.arms.items[j] = v;
     }
     if (x.rest == .yes) {
@@ -79,10 +105,21 @@ pub fn handle(b: anytype, i: I, x: @FieldType(t.Node, "expr_handle")) Error!h.No
         const body = try b.push(i, try branch(b, i, try call(b, i, .Err, rest.value), .none));
         b.arms.items[start + count - 1] = .{ .pat = rest.pat_id, .guard = .none, .body = body };
     }
-    const failed = try b.push(i, .{ .match = .{ .value = failure.value, .arms = .{ .start = start, .len = count }, .source = .match } });
-    const arms = try twoArms(b, try variant(b, i, .Ok, success.pat_id), success.value, try variant(b, i, .Err, failure.pat_id), failed);
+    const failed = try b.push(i, .{ .match = .{
+        .value = failure.value,
+        .arms = .{ .start = start, .len = count },
+        .source = .match,
+    } });
+    const arms = try twoArms(
+        b,
+        try variant(b, i, .Ok, success.pat_id),
+        success.value,
+        try variant(b, i, .Err, failure.pat_id),
+        failed,
+    );
     return .{ .match = .{ .value = value, .arms = arms, .source = .match } };
 }
+
 /// `before(e)`: `e` runs when the function starts, in its own scope, and the condition reads what it gave.
 pub fn before(b: anytype, i: I, value: I) Error!h.Node {
     const saved = b.enter(b.root);
@@ -92,19 +129,35 @@ pub fn before(b: anytype, i: I, value: I) Error!h.Node {
     try b.befores.append(b.a, .{ .value = v, .local = local, .clause = b.clause });
     return .{ .local = local };
 }
+
 /// `start <= x && x < end`. An open end asks nothing.
 pub fn within(b: anytype, i: I, binding: I, pat: I) Error!h.Node {
     const x = b.tree().as(.pat_range, pat);
-    const local = if (binding == .none) b.answer.? else b.bindings.get(b.placeOf(binding)) orelse return error.PatternSyntax;
+    const local = if (binding == .none)
+        b.answer.?
+    else
+        b.bindings.get(b.placeOf(binding)) orelse return error.PatternSyntax;
     const low = try b.endpoint(x.start);
     const high = try b.endpoint(x.end);
-    const above: ?h.Node = if (low.unwrap()) |start| .{ .binary = .{ .op = .ge, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = start } } else null;
-    const below: ?h.Node = if (high.unwrap()) |end| .{ .binary = .{ .op = if (x.kind == .half_open) .lt else .le, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = end } } else null;
+    const above: ?h.Node = if (low.unwrap()) |start|
+        .{ .binary = .{ .op = .ge, .lhs = try b.push(i, try b.localUse(i, local)), .rhs = start } }
+    else
+        null;
+    const below: ?h.Node = if (high.unwrap()) |end|
+        .{ .binary = .{
+            .op = if (x.kind == .half_open) .lt else .le,
+            .lhs = try b.push(i, try b.localUse(i, local)),
+            .rhs = end,
+        } }
+    else
+        null;
     const first = above orelse return below orelse .{ .lit = .{ .bool = true } };
     const second = below orelse return first;
     return .{ .binary = .{ .op = .and_, .lhs = try b.push(i, first), .rhs = try b.push(i, second) } };
 }
-/// The condition of an `ensures` where the function returns `T ! E`: `match *out { Ok(result) => condition, _ => true }`.
+
+/// The condition of an `ensures` where the function returns `T ! E`: `match *out { Ok(result) => condition, _ => true
+/// }`.
 fn aboutValue(b: anytype, i: I, out: h.Local, result: h.Local, condition: I) Error!E {
     const place = try b.push(i, .{ .unary = .{ .op = .deref, .value = try b.push(i, .{ .local = out }) } });
     const name = try b.pushPat(i, .{ .bind = .{ .local = result, .mode = .{ .by_ref = true }, .sub = .none } });
@@ -121,6 +174,7 @@ pub fn widenReturn(b: anytype, i: I, value: E) Error!E {
     const output = try b.push(i, try branch(b, i, value, .none));
     return call(b, i, .from_output, output);
 }
+
 fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
     const input = try call(b, i, .branch, value);
     const success = try temp(b, i, false);
@@ -129,10 +183,22 @@ fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
     else blk: {
         const residual = try temp(b, i, false);
         const converted = try traced(b, i, try call(b, i, .from_residual, residual.value));
-        const ret = try b.push(i, if (b.scope.residual) |target| .{ .break_ = .{ .label = target, .value = .of(converted) } } else .{ .return_ = .of(converted) });
+        const ret = try b.push(
+            i,
+            if (b.scope.residual) |target|
+                .{ .break_ = .{ .label = target, .value = .of(converted) } }
+            else
+                .{ .return_ = .of(converted) },
+        );
         break :blk .{ .pat = residual.pat_id, .body = ret };
     };
-    const arms = try twoArms(b, try variant(b, i, .Continue, success.pat_id), success.value, try variant(b, i, .Break, failure.pat), failure.body);
+    const arms = try twoArms(
+        b,
+        try variant(b, i, .Continue, success.pat_id),
+        success.value,
+        try variant(b, i, .Break, failure.pat),
+        failure.body,
+    );
     return .{ .match = .{ .value = input, .arms = arms, .source = .question } };
 }
 
@@ -160,6 +226,7 @@ fn traced(b: anytype, i: I, value: E) Error!E {
     b.words.items[start + 1] = @backingInt(name);
     return b.push(i, .{ .call = .{ .callee = callee, .args = .{ .start = start, .len = 2 } } });
 }
+
 pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
     const outer = b.scope.residual;
     defer b.scope.residual = outer;
@@ -167,7 +234,12 @@ pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
     b.scope.residual = target;
     const inner = try b.statements(i, x);
     const value = try call(b, i, .from_output, inner);
-    b.exprs.items[@backingInt(target)] = .{ .block = .{ .stmts = .{}, .tail = .of(value), .is_unsafe = false, .labelled = true } };
+    b.exprs.items[@backingInt(target)] = .{ .block = .{
+        .stmts = .{},
+        .tail = .of(value),
+        .is_unsafe = false,
+        .labelled = true,
+    } };
     return target;
 }
 
@@ -180,7 +252,12 @@ pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node
     const old = b.scope.target;
     b.scope.target = id;
     defer b.scope.target = old;
-    const next = try call(b, i, .next, try b.push(i, .{ .borrow = .{ .value = iter.value, .raw = false, .mutability = .mut } }));
+    const next = try call(
+        b,
+        i,
+        .next,
+        try b.push(i, .{ .borrow = .{ .value = iter.value, .raw = false, .mutability = .mut } }),
+    );
     const yes = try variant(b, i, .Some, try b.pat(x.pat, .{}));
     const no = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .None), .value = .none } });
     const exit = try b.push(i, .{ .break_ = .{ .label = id, .value = .none } });
@@ -191,6 +268,7 @@ pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node
     b.arms.items[start] = .{ .pat = iter.pat_id, .guard = .none, .body = id };
     return .{ .match = .{ .value = input, .arms = .{ .start = start, .len = 1 }, .source = .for_ } };
 }
+
 pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
     const left = x.start != .none;
     const right = x.end != .none;
@@ -201,9 +279,19 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
         const hi = try b.expr(x.end);
         b.words.items[args] = @backingInt(lo);
         b.words.items[args + 1] = @backingInt(hi);
-        return .{ .call = .{ .callee = try b.push(x.start, .{ .path = try lang(b, .range_inclusive_new) }), .args = .{ .start = args, .len = 2 } } };
+        return .{ .call = .{
+            .callee = try b.push(x.start, .{ .path = try lang(b, .range_inclusive_new) }),
+            .args = .{ .start = args, .len = 2 },
+        } };
     }
-    const which: Lang = if (left) (if (right) .Range else .RangeFrom) else if (!right) .RangeFull else if (x.kind == .closed) .RangeToInclusive else .RangeTo;
+    const which: Lang = if (left)
+        (if (right) .Range else .RangeFrom)
+    else if (!right)
+        .RangeFull
+    else if (x.kind == .closed)
+        .RangeToInclusive
+    else
+        .RangeTo;
     const len = @as(u32, @intFromBool(left)) + @intFromBool(right);
     const start = try reserve(h.FieldInit, b.a, &b.fields, len);
     if (left) {
@@ -218,6 +306,7 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
     }
     return .{ .struct_ = .{ .path = try lang(b, which), .fields = .{ .start = start, .len = len }, .base = .none } };
 }
+
 pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.Node {
     if (x.binder.len != 0) return error.ClosureBinder;
     if (x.flags.is_static or x.flags.is_gen) return error.ClosureFlags;
@@ -230,8 +319,18 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
         const row = try b.addLocal(i, .empty, .param);
         b.scope.row = row;
         const params = try b.a.alloc(h.Param, 1);
-        params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = row, .mode = .{}, .sub = .none } }), .ty = .none };
-        return store(b, .{ .def = def, .params = params, .ret = .none, .body = try b.expr(x.body), .by_move = false, .kind = .closure });
+        params[0] = .{
+            .pat = try b.pushPat(i, .{ .bind = .{ .local = row, .mode = .{}, .sub = .none } }),
+            .ty = .none,
+        };
+        return store(b, .{
+            .def = def,
+            .params = params,
+            .ret = .none,
+            .body = try b.expr(x.body),
+            .by_move = false,
+            .kind = .closure,
+        });
     }
     if (x.flags.result) return ensured(b, i, def, x.body);
     const nodes = try b.active(x.params);
@@ -248,8 +347,18 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     b.scope.fails = b.tree().fails(x.ret) != null;
     const whole = try parameterBody(b, x.body, deferred);
     const body = if (b.scope.fails) try succeed(b, x.body, whole) else whole;
-    return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
+    return store(b, .{
+        .def = def,
+        .moved = moved,
+        .params = params,
+        .ret = ret,
+        .body = body,
+        .by_move = x.flags.is_move,
+        .is_const = x.flags.is_const,
+        .kind = if (x.flags.is_async) .async_closure else .closure,
+    });
 }
+
 /// The closure of `ensures e`: `|result| e`, where the name stands for the value that the reference leads to.
 fn ensured(b: anytype, i: I, def: ids.Def, condition: I) Error!h.Node {
     const name = @import("../../symbols.zig").known("result");
@@ -263,6 +372,7 @@ fn ensured(b: anytype, i: I, def: ids.Def, condition: I) Error!h.Node {
     const body = if (b.success) try aboutValue(b, i, out, result, condition) else try b.expr(condition);
     return store(b, .{ .def = def, .params = params, .ret = .none, .body = body, .by_move = false, .kind = .closure });
 }
+
 pub fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);
     const c = &b.closures[0];
@@ -326,7 +436,17 @@ pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
     const saved = b.enter(def);
     defer b.scope = saved;
     const body = try b.statements(i, x);
-    return b.push(i, try store(b, .{ .def = def, .params = &.{}, .ret = .none, .body = body, .by_move = x.kind == .async_move or x.kind == .gen_move or x.kind == .async_gen_move, .kind = kind }));
+    return b.push(
+        i,
+        try store(b, .{
+            .def = def,
+            .params = &.{},
+            .ret = .none,
+            .body = body,
+            .by_move = x.kind == .async_move or x.kind == .gen_move or x.kind == .async_gen_move,
+            .kind = kind,
+        }),
+    );
 }
 
 pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) Error!h.Lit {
@@ -336,8 +456,10 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
     const raw = symbols.get(sym);
     switch (tag) {
         .kw_true, .kw_false => return .{ .bool = tag == .kw_true },
-        .byte_lit => return .{ .byte = std.math.cast(u8, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
-        .char_lit => return .{ .char = std.math.cast(u21, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
+        .byte_lit => return .{ .byte = math.cast(u8, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse
+            return error.InvalidLiteral },
+        .char_lit => return .{ .char = math.cast(u21, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse
+            return error.InvalidLiteral },
         .int_lit, .float_lit => {
             if (try @import("../../syntax/scale.zig").parse(raw)) |value|
                 return .{ .int = .{ .value = value, .suffix = null } };
@@ -347,14 +469,18 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
             const suffix = number.primitive;
             if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) {
                 // The text keeps no `_`, so equal numbers share one symbol and a number parser can read it.
-                if (end == raw.len and std.mem.findScalar(u8, raw, '_') == null) return .{ .float = .{ .text = sym, .suffix = suffix } };
+                if (end == raw.len and std.mem.findScalar(u8, raw, '_') == null) {
+                    return .{ .float = .{ .text = sym, .suffix = suffix } };
+                }
                 const text = try a.alloc(u8, end);
                 defer a.free(text);
                 var n: usize = 0;
-                for (raw[0..end]) |ch| if (ch != '_') {
-                    text[n] = ch;
-                    n += 1;
-                };
+                for (raw[0..end]) |ch| {
+                    if (ch != '_') {
+                        text[n] = ch;
+                        n += 1;
+                    }
+                }
                 return .{ .float = .{ .text = try symbols.intern(text[0..n]), .suffix = suffix } };
             }
             const width = number.width;
@@ -363,8 +489,8 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
             for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
                 if (ch == '_') continue;
                 const d = std.fmt.charToDigit(ch, base) catch return error.InvalidLiteral;
-                value = std.math.mul(u128, value, base) catch return error.InvalidLiteral;
-                value = std.math.add(u128, value, d) catch return error.InvalidLiteral;
+                value = math.mul(u128, value, base) catch return error.InvalidLiteral;
+                value = math.add(u128, value, d) catch return error.InvalidLiteral;
                 any = true;
             }
             if (!any) return error.InvalidLiteral;
@@ -388,9 +514,11 @@ pub const Fixture = struct {
     root: I,
     nested: []const I = &.{},
     const all = [_]ids.Def{ ids.Def.fromRaw(1), ids.Def.fromRaw(2) };
+
     pub fn sources(self: *const @This()) []const defs.Source {
         return @as(*const [1]defs.Source, @ptrCast(&self.src));
     }
+
     pub fn row(self: *const @This(), d: ids.Def) defs.Row {
         const index = d.raw();
         return .{
@@ -405,19 +533,28 @@ pub const Fixture = struct {
             .vis = .public,
         };
     }
-    pub fn column(self: *const @This(), d: ids.Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+
+    pub fn column(
+        self: *const @This(),
+        d: ids.Def,
+        comptime field: std.meta.FieldEnum(defs.Row),
+    ) @FieldType(defs.Row, @tagName(field)) {
         return @field(self.row(d), @tagName(field));
     }
+
     pub fn children(self: *const @This(), d: ids.Def) []const ids.Def {
         return if (d.raw() >= self.nested.len) &.{} else all[d.raw()..][0..1];
     }
+
     pub fn path(_: *const @This(), _: Place) ?defs.Partial {
         return null;
     }
+
     pub fn expansion(_: *const @This(), _: Place) ?ids.Buffer {
         return null;
     }
 };
+
 test "rust.body loop and question sugar preserve origins and nested ranges" {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -425,11 +562,19 @@ test "rust.body loop and question sugar preserve origins and nested ranges" {
     const a = arena.allocator();
     const symbols = try a.create(Symbols);
     try symbols.init(a);
-    const tokens = try @import("../../syntax/source.zig").lex(a, symbols, "fn f() { for _ in 0..3 { while true { break; } } (1?, 0xff_u8, true.g::<_, (bool, u8)>()) }", .rust2024);
+    const tokens = try @import("../../syntax/source.zig").lex(
+        a,
+        symbols,
+        "fn f() { for _ in 0..3 { while true { break; } } (1?, 0xff_u8, true.g::<_, (bool, u8)>()) }",
+        .rust2024,
+    );
     const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
     const tr = &parsed.tree;
     try testing.expectEqual(0, tr.faults().len);
-    const names = Fixture{ .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } }, .root = tr.list(tr.as(.root, .none).items)[0] };
+    const names = Fixture{
+        .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } },
+        .root = tr.list(tr.as(.root, .none).items)[0],
+    };
     const body = try lower(a, &names, ids.Def.fromRaw(0), symbols);
     try testing.expectEqual(body.exprs.len, body.expr_origins.len);
     try testing.expectEqual(body.pats.len, body.pat_origins.len);
@@ -512,7 +657,10 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
     const args = try reserve(u32, b.a, &b.words, 2);
     b.words.items[args] = @backingInt(pin);
     b.words.items[args + 1] = @backingInt(context);
-    const poll = try b.push(i, .{ .call = .{ .callee = try b.push(i, .{ .path = try lang(b, .poll) }), .args = .{ .start = args, .len = 2 } } });
+    const poll = try b.push(i, .{ .call = .{
+        .callee = try b.push(i, .{ .path = try lang(b, .poll) }),
+        .args = .{ .start = args, .len = 2 },
+    } });
     const output = try temp(b, i, false);
     const ready = try variant(b, i, .Ready, output.pat_id);
     const pending = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .Pending), .value = .none } });
@@ -522,7 +670,12 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
     // What `poll` returned is gone before the coroutine suspends.
     const stmt = try reserve(h.Stmt, b.a, &b.stmts, 1);
     b.stmts.items[stmt] = .{ .expr = .{ .value = match, .semi = true } };
-    const body = try b.push(i, .{ .block = .{ .stmts = .{ .start = stmt, .len = 1 }, .tail = .of(try b.push(i, .suspend_)), .is_unsafe = false, .labelled = false } });
+    const body = try b.push(i, .{ .block = .{
+        .stmts = .{ .start = stmt, .len = 1 },
+        .tail = .of(try b.push(i, .suspend_)),
+        .is_unsafe = false,
+        .labelled = false,
+    } });
     b.exprs.items[@backingInt(loop)] = .{ .loop = .{ .body = body, .source = .loop } };
     const start = try reserve(h.Arm, b.a, &b.arms, 1);
     b.arms.items[start] = .{ .pat = slot.pat_id, .guard = .none, .body = loop };
@@ -536,7 +689,8 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     while (b.tree().tag(lhs) == .expr_paren) lhs = b.tree().as(.expr_paren, lhs).value;
     switch (b.tree().tag(lhs)) {
         .expr_tuple, .expr_array, .expr_infer, .expr_struct, .expr_call => {},
-        .expr_path => if (!try constructor(b, b.tree().as(.expr_path, lhs).path)) return .{ .assign = .{ .lhs = try b.expr(lhs), .rhs = try b.expr(x.rhs) } },
+        .expr_path => if (!try constructor(b, b.tree().as(.expr_path, lhs).path))
+            return .{ .assign = .{ .lhs = try b.expr(lhs), .rhs = try b.expr(x.rhs) } },
         else => return .{ .assign = .{ .lhs = try b.expr(lhs), .rhs = try b.expr(x.rhs) } },
     }
     const rhs = try b.expr(x.rhs);
@@ -544,12 +698,24 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     defer b.pending_stmts.shrinkRetainingCapacity(mark);
     _ = try b.pending_stmts.addOne(b.a);
     const p = try assignee(b, lhs);
-    b.pending_stmts.items[mark] = .{ .let = .{ .pat = p, .ty = .none, .init = .of(rhs), .else_ = .none, .assigned = true } };
+    b.pending_stmts.items[mark] = .{ .let = .{
+        .pat = p,
+        .ty = .none,
+        .init = .of(rhs),
+        .else_ = .none,
+        .assigned = true,
+    } };
     const list = b.pending_stmts.items[mark..];
     const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
     @memcpy(b.stmts.items[start..], list);
-    return .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = .none, .is_unsafe = false, .labelled = false } };
+    return .{ .block = .{
+        .stmts = .{ .start = start, .len = @intCast(list.len) },
+        .tail = .none,
+        .is_unsafe = false,
+        .labelled = false,
+    } };
 }
+
 /// `None = x` asks whether `x` is `None`, as a pattern does.
 fn constructor(b: anytype, path: I) Error!bool {
     if (b.omitted(path)) return false;
@@ -560,6 +726,7 @@ fn constructor(b: anytype, path: I) Error!bool {
         else => false,
     };
 }
+
 fn assignee(b: anytype, i: I) Error!P {
     if (b.depth >= nesting.limit) return error.BodyDepth;
     b.depth += 1;
@@ -579,7 +746,11 @@ fn assignee(b: anytype, i: I) Error!P {
                 const child = try assignee(b, f.value);
                 b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = child };
             }
-            return b.pushPat(i, .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(fields.len) }, .rest = x.rest == .yes } });
+            return b.pushPat(i, .{ .struct_ = .{
+                .path = try b.path(x.path, try b.lookup(x.path)),
+                .fields = .{ .start = start, .len = @intCast(fields.len) },
+                .rest = x.rest == .yes,
+            } });
         },
         inline .expr_tuple, .expr_array, .expr_call => |x, tag| {
             const nodes = try b.active(if (tag == .expr_call) x.args else x.elems);
@@ -592,7 +763,10 @@ fn assignee(b: anytype, i: I) Error!P {
             if (tag == .expr_call) {
                 if (tr.tag(x.callee) != .expr_path) return error.AssignmentPattern;
                 const path = tr.as(.expr_path, x.callee).path;
-                return b.pushPat(i, .{ .tuple_struct = .{ .path = try b.path(path, try b.lookup(path)), .elems = elems } });
+                return b.pushPat(i, .{ .tuple_struct = .{
+                    .path = try b.path(path, try b.lookup(path)),
+                    .elems = elems,
+                } });
             }
             return b.pushPat(i, if (tag == .expr_tuple) .{ .tuple = elems } else .{ .slice = elems });
         },

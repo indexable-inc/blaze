@@ -42,7 +42,10 @@ pub fn emit(b: anytype, queue: anytype, key: ty.Ty) !void {
         const repr = ty.Ty.prim(adt.repr.int orelse .isize);
         const lhs = try tag(b, left, repr);
         const rhs = try tag(b, right, repr);
-        try b.statements.append(b.a, .{ .assign = .{ .place = out, .value = .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = rhs } } } });
+        try b.statements.append(b.a, .{ .assign = .{
+            .place = out,
+            .value = .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = rhs } },
+        } });
         try requireEqual(b, out);
         break :blk try b.dispatch(left, adt);
     } else null;
@@ -52,7 +55,10 @@ pub fn emit(b: anytype, queue: anytype, key: ty.Ty) !void {
         const arm: ?u32 = if (targets != null) @intCast(v) else null;
         if (variant.fields.len == 0) {
             const yes = try ts.make(.{ .ct_int = .{ .ty = .bool, .w0 = 1, .w1 = 0, .w2 = 0, .w3 = 0 } });
-            try b.statements.append(b.a, .{ .assign = .{ .place = out, .value = .{ .use = .{ .constant = .{ .ty = .bool, .value = .{ .term = yes } } } } } });
+            try b.statements.append(b.a, .{ .assign = .{
+                .place = out,
+                .value = .{ .use = .{ .constant = .{ .ty = .bool, .value = .{ .term = yes } } } },
+            } });
         }
         for (variant.fields, 0..) |id, i| {
             if (i != 0) try requireEqual(b, out);

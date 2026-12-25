@@ -1,9 +1,10 @@
-//! What a generic function does by itself, whatever its caller gives it. A written row limits only this. What a value of a
-//! type parameter does is in the row of the instance, so it reaches the caller, where it counts for whoever chose the value.
+//! What a generic function does by itself, whatever its caller gives it. A written row limits only this. What a value
+//! of a type parameter does is in the row of the instance, so it reaches the caller, where it counts for whoever chose
+//! the value.
 //!
-//! Asked of the definition, with its parameters open: an instance cannot tell `f()` from a call of the function that `f` is.
-//! A function whose type names no parameter has one row in the program, which `Program` finds. So only what is generic on
-//! the way is read again, and only for a definition that some instance goes beyond.
+//! Asked of the definition, with its parameters open: an instance cannot tell `f()` from a call of the function that `f`
+//! is. A function whose type names no parameter has one row in the program, which `Program` finds. So only what is
+//! generic on the way is read again, and only for a definition that some instance goes beyond.
 const std = @import("std");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
@@ -14,6 +15,7 @@ const Def = @import("../../ids.zig").Def;
 const T = @import("../../types/ty.zig").Term;
 const Map = @import("../../map.zig").Map;
 const by_constant = @import("chosen.zig");
+const ArrayList = std.ArrayList;
 
 pub const Definitions = struct {
     queue: *Queue,
@@ -28,9 +30,19 @@ pub const Definitions = struct {
     whole: View = .{},
 
     /// What each function does by itself and in all, by number in `effects`.
-    const View = struct { starts: []const usize = &.{}, edges: []const u32 = &.{}, local: []row.Row = &.{}, rows: []const row.Row = &.{} };
+    const View = struct {
+        starts: []const usize = &.{},
+        edges: []const u32 = &.{},
+        local: []row.Row = &.{},
+        rows: []const row.Row = &.{},
+    };
 
-    pub fn init(queue: *Queue, starts: []const usize, edges: []const u32, by_value: *const by_constant.Graph) Definitions {
+    pub fn init(
+        queue: *Queue,
+        starts: []const usize,
+        edges: []const u32,
+        by_value: *const by_constant.Graph,
+    ) Definitions {
         return .{ .queue = queue, .starts = starts, .edges = edges, .by_value = by_value, .effects = .{
             .a = queue.scratch,
             .q = queue.q,
@@ -59,20 +71,22 @@ pub const Definitions = struct {
     }
 
     const Given = struct {
-        /// The functions of the program that an instance calls only because its caller gave them. Null where not all are known.
+        /// The functions of the program that an instance calls only because its caller gave them. Null where not all
+        /// are known.
         vertices: ?[]const u32,
         /// What else runs, by number in `effects`.
         rest: []const u32,
     };
+
     pub fn givenTo(s: *Definitions, job: u32) !Given {
         const e = &s.effects;
         const d, const args = s.function(job);
         try s.add(d);
         const seen = try e.a.alloc(bool, e.owns.items.len);
         @memset(seen, false);
-        var left: std.ArrayList(u32) = .empty;
-        var out: std.ArrayList(u32) = .empty;
-        var rest: std.ArrayList(u32) = .empty;
+        var left: ArrayList(u32) = .empty;
+        var out: ArrayList(u32) = .empty;
+        var rest: ArrayList(u32) = .empty;
         var known = true;
         const root = @backingInt(s.roots.get(d).?);
         const absent = try s.absentIn(job);
@@ -111,7 +125,7 @@ pub const Definitions = struct {
         var out: Map(Def, void) = .empty;
         const seen = try a.alloc(bool, s.starts.len - 1);
         @memset(seen, false);
-        var left: std.ArrayList(u32) = .empty;
+        var left: ArrayList(u32) = .empty;
         seen[job] = true;
         try left.append(a, job);
         while (left.pop()) |v| {
@@ -125,20 +139,22 @@ pub const Definitions = struct {
         return out;
     }
 
-    /// The edges to impls that do not run in an instance: it leads to none of that definition, or the program has another
-    /// one there.
+    /// The edges to impls that do not run in an instance: it leads to none of that definition, or the program has
+    /// another one there.
     fn absentIn(s: *Definitions, job: u32) !Map(u32, void) {
         const e = &s.effects;
         var out: Map(u32, void) = .empty;
         if (e.choices.items.len == 0) return out;
         const d, const args = s.function(job);
         const runs = try s.reached(job);
-        for (e.choices.items) |choice| for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| {
-            if (!runs.contains(e.ts.get(e.keys.items[to].?.term).fn_def.def)) try out.put(e.a, @intCast(at), {});
-        };
+        for (e.choices.items) |choice| {
+            for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| {
+                if (!runs.contains(e.ts.get(e.keys.items[to].?.term).fn_def.def)) try out.put(e.a, @intCast(at), {});
+            }
+        }
         const seen = try e.a.alloc(bool, e.owns.items.len);
         @memset(seen, false);
-        var left: std.ArrayList(u32) = .empty;
+        var left: ArrayList(u32) = .empty;
         const root = @backingInt(s.roots.get(d).?);
         seen[root] = true;
         try left.append(e.a, root);
@@ -147,13 +163,15 @@ pub const Definitions = struct {
             const end = e.starts.items[i + 1];
             for (e.choices.items) |choice| {
                 if (choice.first < start or choice.end > end) continue;
-                var nothing: std.ArrayList(u32) = .empty;
+                var nothing: ArrayList(u32) = .empty;
                 var found = false;
-                for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| switch (try s.placed(e.keys.items[to].?.term, args)) {
-                    .nothing => try nothing.append(e.a, @intCast(at)),
-                    .unknown => {},
-                    .vertex => found = true,
-                };
+                for (e.edges.items[choice.first..choice.end], choice.first..) |to, at| {
+                    switch (try s.placed(e.keys.items[to].?.term, args)) {
+                        .nothing => try nothing.append(e.a, @intCast(at)),
+                        .unknown => {},
+                        .vertex => found = true,
+                    }
+                }
                 if (found) for (nothing.items) |at| try out.put(e.a, at, {});
             }
             for (e.edges.items[start..end], start..) |to, at| {
@@ -186,23 +204,30 @@ pub const Definitions = struct {
             const left = rows[i] & ~sum;
             if (left == 0) continue;
             queue.out.at = f.def;
-            queue.out.fault = try std.fmt.allocPrint(queue.a, "Nobody answers for {s} in {s}", .{ row.word(@fromBackingInt(@intCast(@ctz(left)))), queue.q.text(queue.q.name(f.def)) });
+            queue.out.fault = try std.fmt.allocPrint(queue.a, "Nobody answers for {s} in {s}", .{
+                row.word(@fromBackingInt(@intCast(@ctz(left)))),
+                queue.q.text(queue.q.name(f.def)),
+            });
             return error.EffectViolation;
         }
     }
 
     const Placed = union(enum) { nothing, unknown, vertex: u32 };
+
     fn placed(s: *Definitions, open_term: T, args: T) !Placed {
         const queue = s.queue;
-        const key = queue.represent(open_term, args) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+        const key = queue.represent(open_term, args) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
         if (queue.ts.tag(key) != .fn_def) return .unknown;
         const f = queue.ts.get(key).fn_def;
         if (queue.q.langOf(f.def) == .drop_glue) {
             const parts = queue.ts.items(f.args);
-            const end = queue.ending(parts[0].term(), if (parts.len == 2) .shell else .whole) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+            const end = queue.ending(parts[0].term(), if (parts.len == 2) .shell else .whole) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
             if (end == .trivial) return .nothing;
         }
-        const vertex = numbered(queue, key) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+        const vertex = numbered(queue, key) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
         if (vertex) |v| return .{ .vertex = v };
         const parts = queue.ts.items(f.args);
         if (parts.len != 0 and parts[0].sort == .ty) {
@@ -241,6 +266,7 @@ pub const Definitions = struct {
     pub fn settle(s: *Definitions, rows: []const row.Row) !void {
         s.whole = try s.view(rows, s.effects.starts.items, s.effects.edges.items);
     }
+
     fn view(s: *Definitions, rows: []const row.Row, starts: []const usize, edges: []const u32) !View {
         const e = &s.effects;
         const trusted = try e.a.alloc(row.Row, e.owns.items.len);
@@ -249,15 +275,21 @@ pub const Definitions = struct {
             to.* = if (own.vertex) |v| rows[v] else own.whole();
             mask.* = own.trusted;
         }
-        return .{ .starts = starts, .edges = edges, .local = local, .rows = try graph.settleMasked(row.Row, e.a, starts, edges, local, row.cycle, trusted) };
+        return .{
+            .starts = starts,
+            .edges = edges,
+            .local = local,
+            .rows = try graph.settleMasked(row.Row, e.a, starts, edges, local, row.cycle, trusted),
+        };
     }
+
     /// The same for one instance, without the impls that others have.
     pub fn instance(s: *Definitions, job: u32, rows: []const row.Row) !View {
         const e = &s.effects;
         const absent = try s.absentIn(job);
         if (absent.count() == 0) return s.whole;
         const starts = try e.a.alloc(usize, e.starts.items.len);
-        var edges: std.ArrayList(u32) = .empty;
+        var edges: ArrayList(u32) = .empty;
         for (starts[0 .. starts.len - 1], 0..) |*start, i| {
             start.* = edges.items.len;
             for (e.edges.items[e.starts.items[i]..e.starts.items[i + 1]], e.starts.items[i]..) |to, at| {
@@ -274,7 +306,14 @@ pub const Definitions = struct {
 
     /// Search through the boundary in one pass. The first concrete callee
     /// reached can itself have a longer path than another callee.
-    pub fn witness(s: *const Definitions, seen: View, d: Def, mask: row.Row, calls: anytype, rows: []const row.Row) !struct { defs: []const Def, vertices: []const u32 } {
+    pub fn witness(
+        s: *const Definitions,
+        seen: View,
+        d: Def,
+        mask: row.Row,
+        calls: anytype,
+        rows: []const row.Row,
+    ) !struct { defs: []const Def, vertices: []const u32 } {
         const e = &s.effects;
         const offset: u32 = @intCast(seen.rows.len);
         const starts = try e.a.alloc(usize, seen.rows.len + calls.starts.len);
@@ -292,7 +331,7 @@ pub const Definitions = struct {
         } else path.len;
         const vertices = try e.a.alloc(u32, path.len - boundary);
         for (vertices, path[boundary..]) |*to, v| to.* = v - offset;
-        var defs: std.ArrayList(Def) = .empty;
+        var defs: ArrayList(Def) = .empty;
         const q = s.queue.q;
         for (path[0..boundary]) |i| {
             const next: ?Def = if (e.keys.items[i]) |key| switch (e.ts.tag(key.term) == .fn_def) {
@@ -311,7 +350,12 @@ pub const Definitions = struct {
         if (vertices.len != 0 and defs.items.len > 1) {
             const last = defs.items[defs.items.len - 1];
             const parent = q.parent(last);
-            if (parent != null and q.kind(parent.?) == .trait and std.mem.eql(u8, q.text(q.name(last)), calls.names[vertices[0]])) _ = defs.pop();
+            if (parent != null and
+                q.kind(parent.?) == .trait and
+                std.mem.eql(u8, q.text(q.name(last)), calls.names[vertices[0]]))
+            {
+                _ = defs.pop();
+            }
         }
         return .{ .defs = defs.items, .vertices = vertices };
     }

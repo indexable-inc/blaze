@@ -5,83 +5,79 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const verify_packet = @import("../verify_packet.zig");
 pub const IXTV1_MAGIC = verify_packet.MAGIC;
 pub const IXTV1_VERSION = verify_packet.VERSION;
+const mem = std.mem;
 pub const ISA_X86_64: u8 = 2;
 pub const FLAGS_STRICT_SFI = verify_packet.FLAGS_STRICT_SFI;
 pub const Ixtv1Summary = verify_packet.PacketSummary;
 
 const Packet = struct {
     const regs = [_]u16{ 7, 6, 2, 1, 8, 9 };
-    const Reader = struct {
-        rest: []const u8,
-        fn take(r: *Reader, n: usize) ![]const u8 {
-            if (n > r.rest.len) return error.Truncated;
-            const bytes = r.rest[0..n];
-            r.rest = r.rest[n..];
-            return bytes;
-        }
-        fn get(r: *Reader, comptime T: type) !T {
-            const n = @sizeOf(T);
-            return std.mem.readInt(T, (try r.take(n))[0..n], .little);
-        }
-        fn args(r: *Reader) !void {
-            _ = try r.take(2 * @as(usize, try r.get(u8)));
-        }
-        fn graph(r: *Reader) !u16 {
-            const count = try r.get(u16);
-            if (count == 0) return error.MissingEntry;
-            for (0..count) |b| {
-                const header = try r.take(5);
-                if (std.mem.readInt(u16, header[0..2], .little) != b) return error.BadBlock;
-                if (header[2] > 1) return error.BadLoopMarker;
-                const n = try r.get(u16);
-                for (0..n) |_| {
-                    const inst = try r.take(16);
-                    if (inst[0] > 16) return error.BadOpcode;
-                    if (inst[0] == 9 and (inst[7] & 14) > 10) return error.BadComparison;
-                }
-                switch (try r.get(u8)) {
-                    0 => _ = try r.take(2),
-                    1 => {
-                        if (try r.get(u16) >= count) return error.BadTarget;
-                        try r.args();
-                    },
-                    2 => {
-                        _ = try r.take(2);
-                        if (try r.get(u16) >= count or try r.get(u16) >= count) return error.BadTarget;
-                        try r.args();
-                        try r.args();
-                    },
-                    3 => {
-                        _ = try r.take(4);
-                        _ = try r.take(10 * @as(usize, try r.get(u16)));
-                    },
-                    else => return error.BadTerminator,
-                }
+    const Reader = verify_packet.Reader;
+
+    fn graph(r: *Reader) !u16 {
+        const count = try r.get(u16);
+        if (count == 0) return error.MissingEntry;
+        for (0..count) |b| {
+            const header = try r.take(5);
+            if (mem.readInt(u16, header[0..2], .little) != b) return error.BadBlock;
+            if (header[2] > 1) return error.BadLoopMarker;
+            const n = try r.get(u16);
+            for (0..n) |_| {
+                const inst = try r.take(16);
+                if (inst[0] > 16) return error.BadOpcode;
+                if (inst[0] == 9 and (inst[7] & 14) > 10) return error.BadComparison;
             }
-            return count;
+            switch (try r.get(u8)) {
+                0 => _ = try r.take(2),
+                1 => {
+                    if (try r.get(u16) >= count) return error.BadTarget;
+                    try r.args();
+                },
+                2 => {
+                    _ = try r.take(2);
+                    if (try r.get(u16) >= count or try r.get(u16) >= count) return error.BadTarget;
+                    try r.args();
+                    try r.args();
+                },
+                3 => {
+                    _ = try r.take(4);
+                    _ = try r.take(10 * @as(usize, try r.get(u16)));
+                },
+                else => return error.BadTerminator,
+            }
         }
-    };
+        return count;
+    }
 
     const Interval = struct {
         id: u16,
         start: u16,
         end: u16,
         slot: ?u16 = null,
+
         fn before(_: void, a: Interval, b: Interval) bool {
             return if (a.start == b.start) a.id < b.id else a.start < b.start;
         }
     };
+
     fn put(list: *std.ArrayListUnmanaged(u8), gpa: Allocator, value: u16) !void {
         var buf: [2]u8 = undefined;
-        std.mem.writeInt(u16, &buf, value, .little);
+        mem.writeInt(u16, &buf, value, .little);
         try list.appendSlice(gpa, &buf);
     }
+
     fn field(bytes: []const u8, offset: usize) u16 {
-        return std.mem.readInt(u16, bytes[offset..][0..2], .little);
+        return mem.readInt(u16, bytes[offset..][0..2], .little);
     }
 };
 
-pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_bytes: []const u8, frame_size: u32) ![]u8 {
+pub fn emitIxtv1Packet(
+    gpa: Allocator,
+    pre_fn: *const ssa.Function,
+    post_fn: *const ssa.Function,
+    code_bytes: []const u8,
+    frame_size: u32,
+) ![]u8 {
     if (frame_size > 65520 or frame_size % 16 != 0) return error.BadFrame;
     const len = std.math.cast(u32, code_bytes.len) orelse return error.PacketOverflow;
     // Reuse the canonical graph lowering and loop-expanded live intervals.
@@ -90,8 +86,8 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
     const template = try verify_packet.emitFromSsa(gpa, pre_fn, post_fn, &.{}, frame_size);
     defer gpa.free(template);
     var r = Packet.Reader{ .rest = template[12..] };
-    _ = try r.graph();
-    _ = try r.graph();
+    _ = try Packet.graph(&r);
+    _ = try Packet.graph(&r);
     const n = try r.get(u16);
     const table = template.len - r.rest.len;
     const live = try gpa.alloc(Packet.Interval, n);
@@ -112,11 +108,12 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
         fn less(values: []Packet.Interval, i: u16, j: u16) bool {
             return Packet.Interval.before({}, values[i], values[j]);
         }
+
         fn byWireId(_: void, a: [9]u8, b: [9]u8) bool {
             return Packet.field(&a, 0) < Packet.field(&b, 0);
         }
     };
-    std.mem.sort(u16, order, live, Compare.less);
+    mem.sort(u16, order, live, Compare.less);
     var free: [Packet.regs.len]u32 = @splat(0);
     var spills: u16 = 0;
     template[6] = ISA_X86_64;
@@ -134,11 +131,11 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
             break :blk v.slot.?;
         };
         template[at + 2] = @intFromBool(v.slot != null);
-        std.mem.writeInt(u16, template[at + 3 ..][0..2], location, .little);
+        mem.writeInt(u16, template[at + 3 ..][0..2], location, .little);
     }
     // Block arguments can reorder wire IDs. Keep spill slots in allocation order.
-    const records = std.mem.bytesAsSlice([9]u8, template[table..prefix]);
-    std.mem.sort([9]u8, records, {}, Compare.byWireId);
+    const records = mem.bytesAsSlice([9]u8, template[table..prefix]);
+    mem.sort([9]u8, records, {}, Compare.byWireId);
     for (records, 0..) |*record, i| {
         if (i > 0 and Packet.field(&records[i - 1], 0) == Packet.field(record, 0)) return error.BadValue;
     }
@@ -146,7 +143,7 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, template[0..prefix]);
     try out.append(gpa, 0);
-    try Packet.put(&out, gpa, @max(@as(u16, @intCast(frame_size)), std.mem.alignForward(u16, spills * 8, 16)));
+    try Packet.put(&out, gpa, @max(@as(u16, @intCast(frame_size)), mem.alignForward(u16, spills * 8, 16)));
     try Packet.put(&out, gpa, spills);
     for (order) |i| {
         const v = live[i];
@@ -159,7 +156,7 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
     }
     try out.appendSlice(gpa, perms);
     var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, len, .little);
+    mem.writeInt(u32, &buf, len, .little);
     try out.appendSlice(gpa, &buf);
     try out.appendSlice(gpa, code_bytes);
     return out.toOwnedSlice(gpa);
@@ -167,7 +164,7 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
 
 pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
     var r = Packet.Reader{ .rest = bytes };
-    if (!std.mem.eql(u8, try r.take(IXTV1_MAGIC.len), IXTV1_MAGIC)) return error.BadMagic;
+    if (!mem.eql(u8, try r.take(IXTV1_MAGIC.len), IXTV1_MAGIC)) return error.BadMagic;
     if (try r.get(u8) != IXTV1_VERSION) return error.BadVersion;
     if (try r.get(u8) != ISA_X86_64) return error.BadIsa;
     if (try r.get(u8) != FLAGS_STRICT_SFI) return error.BadFlags;
@@ -177,8 +174,8 @@ pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
         .flags = FLAGS_STRICT_SFI,
         .pre_entry = try r.get(u16),
         .post_entry = try r.get(u16),
-        .pre_blocks = try r.graph(),
-        .post_blocks = try r.graph(),
+        .pre_blocks = try Packet.graph(&r),
+        .post_blocks = try Packet.graph(&r),
         .alloc_count = try r.get(u16),
         .saved_count = 0,
         .frame_size = 0,
@@ -194,7 +191,7 @@ pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
         if (i > 0 and Packet.field(allocs, (i - 1) * 9) >= Packet.field(v, 0)) return error.BadValue;
         if (Packet.field(v, 5) > Packet.field(v, 7)) return error.BadInterval;
         switch (v[2]) {
-            0 => if (std.mem.indexOfScalar(u16, &Packet.regs, Packet.field(v, 3)) == null) return error.BadRegister,
+            0 => if (mem.indexOfScalar(u16, &Packet.regs, Packet.field(v, 3)) == null) return error.BadRegister,
             1 => spilled += 1,
             else => return error.BadLocation,
         }
@@ -217,7 +214,9 @@ pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
         }
         if (lo == s.alloc_count) return error.BadSpill;
         const v = allocs[lo * 9 ..];
-        if (Packet.field(v, 0) != id or v[2] != 1 or Packet.field(v, 3) != slot or !std.mem.eql(u8, v[5..9], record[4..])) return error.BadSpill;
+        if (Packet.field(v, 0) != id or v[2] != 1 or Packet.field(v, 3) != slot or !mem.eql(u8, v[5..9], record[4..])) {
+            return error.BadSpill;
+        }
     }
     s.perm_count = try r.get(u16);
     if (s.perm_count > @min(s.pre_blocks, s.post_blocks)) return error.BadPermutation;
@@ -226,7 +225,9 @@ pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
     for (0..s.perm_count) |_| {
         const pre = try r.get(u16);
         const post = try r.get(u16);
-        if (pre >= s.pre_blocks or post >= s.post_blocks or seen_pre.isSet(pre) or seen_post.isSet(post)) return error.BadPermutation;
+        if (pre >= s.pre_blocks or post >= s.post_blocks or seen_pre.isSet(pre) or seen_post.isSet(post)) {
+            return error.BadPermutation;
+        }
         seen_pre.set(pre);
         seen_post.set(post);
     }

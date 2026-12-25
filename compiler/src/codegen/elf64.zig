@@ -13,12 +13,15 @@ const system_libraries = @import("../fast/system_libraries.zig");
 
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
-/// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of
-/// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of the instructions that leave an address in `rd`: two, and four for a thread-local.
-/// `target` is an offset in the globals, the number of an import or the number of a thread-local.
-/// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
-/// Another `part` than a site names one instruction of compiled C on arm64.
-/// `more`: bytes after the start of a thread-local.
+const ArrayList = std.ArrayList;
+const enums = std.enums;
+const math = std.math;
+const mem = std.mem;
+/// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of an import
+/// reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of the instructions that leave an address in `rd`:
+/// two, and four for a thread-local. `target` is an offset in the globals, the number of an import or the number of a
+/// thread-local. For a thread-local on x86-64 `offset` names the first of `thread_site` bytes. Another `part` than a
+/// site names one instruction of compiled C on arm64. `more`: bytes after the start of a thread-local.
 pub const Patch = struct { offset: u32, target: u32, more: u32 = 0, rd: u5 = 0, part: ssa.Machine.Ref.Part = .site };
 /// Internal references are resolved. The literals follow the code at once.
 pub const LinkInput = struct {
@@ -52,7 +55,7 @@ pub const Function = struct { name: []const u8, at: u32, len: u32 };
 
 const base: u64 = 0x400000;
 /// Bounds every distance, so that each fits a signed 32-bit displacement.
-const limit = std.math.maxInt(i32) - (1 << 20);
+const limit = math.maxInt(i32) - (1 << 20);
 
 pub const Machine = enum {
     x86_64,
@@ -68,10 +71,23 @@ pub const Machine = enum {
         /// The relocation that writes an address and its addend.
         address: u32,
     };
+
     fn facts(m: Machine) Facts {
         return switch (m) {
-            .x86_64 => .{ .number = .X86_64, .page = 4096, .loader = "/lib64/ld-linux-x86-64.so.2\x00", .glob_dat = 6, .address = 1 },
-            .aarch64 => .{ .number = .AARCH64, .page = 65536, .loader = "/lib/ld-linux-aarch64.so.1\x00", .glob_dat = 1025, .address = 257 },
+            .x86_64 => .{
+                .number = .X86_64,
+                .page = 4096,
+                .loader = "/lib64/ld-linux-x86-64.so.2\x00",
+                .glob_dat = 6,
+                .address = 1,
+            },
+            .aarch64 => .{
+                .number = .AARCH64,
+                .page = 65536,
+                .loader = "/lib/ld-linux-aarch64.so.1\x00",
+                .glob_dat = 1025,
+                .address = 257,
+            },
         };
     }
 };
@@ -102,7 +118,8 @@ const Site = enum {
             .x86_64 => switch (s) {
                 .data, .slot => put(i32, out, 0, @intCast(target - @as(i64, @intCast(at + 4)))),
                 .thread => {
-                    @memcpy(out[0..12], "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80"); // mov rax, fs:0; lea rax, [rax + target]
+                    // mov rax, fs:0; lea rax, [rax + target]
+                    @memcpy(out[0..12], "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80");
                     put(i32, out, 12, @intCast(target));
                     @memcpy(out[16..], "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x90"); // nop
                 },
@@ -115,7 +132,7 @@ const Site = enum {
                     // R_AARCH64_TLSLE_ADD_TPREL_HI12 and _LO12_NC reach 16 MiB.
                     .thread => &.{
                         mrs_tpidr | @as(u32, rd),
-                        enc.addImm(rd, rd, std.math.cast(u12, target >> 12) orelse return error.ThreadLocalsTooLarge, true),
+                        enc.addImm(rd, rd, math.cast(u12, target >> 12) orelse return error.ThreadLocalsTooLarge, true),
                         enc.addImm(rd, rd, low, false),
                         enc.NOP,
                     },
@@ -125,6 +142,7 @@ const Site = enum {
         }
     }
 };
+
 /// Null: the instruction has no room for it.
 fn distance(word: u32, part: ssa.Machine.Ref.Part, value: u64) ?u32 {
     const from: u6, const width: u5, const at: u5 = switch (part) {
@@ -138,15 +156,18 @@ fn distance(word: u32, part: ssa.Machine.Ref.Part, value: u64) ?u32 {
     if (part != .lower and bits > mask) return null;
     return word & ~(mask << at) | (@as(u32, @truncate(bits)) & mask) << at;
 }
+
 const mrs_tpidr = 0xD53B_D040;
 const msr_tpidr = 0xD51B_D040;
+
 fn page(rd: u5, at: u64, target: u64) u32 {
     return enc.adrp(rd, @intCast(@as(i64, @intCast(target >> 12)) - @as(i64, @intCast(at >> 12))));
 }
 
 fn put(comptime T: type, bytes: []u8, at: usize, value: T) void {
-    std.mem.writeInt(T, bytes[at..][0..@sizeOf(T)], value, .little);
+    mem.writeInt(T, bytes[at..][0..@sizeOf(T)], value, .little);
 }
+
 /// The fields of a record one after the other, each of its own size.
 fn record(bytes: []u8, start: usize, fields: anytype) void {
     var at = start;
@@ -166,7 +187,7 @@ const Tls = struct {
     /// the pointer on x86-64, and starts after the pointer's own two words on arm64.
     fn fromPointer(t: Tls, m: Machine) i64 {
         return switch (m) {
-            .x86_64 => -@as(i64, std.mem.alignForward(u32, t.size, t.alignment)),
+            .x86_64 => -@as(i64, mem.alignForward(u32, t.size, t.alignment)),
             .aarch64 => @max(16, t.alignment),
         };
     }
@@ -191,30 +212,37 @@ const Start = struct {
         fn here(c: *const Code) u64 {
             return c.at + c.len;
         }
+
         fn add(c: *Code, v: []const u8) void {
             @memcpy(c.bytes[c.len..][0..v.len], v);
             c.len += v.len;
         }
+
         /// An opcode with an immediate.
         fn imm(c: *Code, op: []const u8, value: u32) void {
             c.add(op);
             put(u32, &c.bytes, c.len, value);
             c.len += 4;
         }
+
         /// An opcode with a displacement to `target`.
         fn rel(c: *Code, op: []const u8, target: u64) void {
             const end: i64 = @intCast(c.here() + op.len + 4);
             c.imm(op, @bitCast(@as(i32, @intCast(@as(i64, @intCast(target)) - end))));
         }
+
         fn words(c: *Code, list: []const u32) void {
             for (list) |w| c.imm("", w);
         }
+
         fn number(c: *Code, rd: u5, value: u32) void {
             c.words(&.{ enc.movz(rd, @truncate(value), 0), enc.movk(rd, @intCast(value >> 16), 1) });
         }
+
         fn address(c: *Code, rd: u5, target: u64) void {
             c.words(&.{ page(rd, c.here(), target), enc.addImm(rd, rd, @truncate(target), false) });
         }
+
         /// In instructions.
         fn distance(c: *const Code, target: u64) i64 {
             return @divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(c.here())), 4);
@@ -225,7 +253,7 @@ const Start = struct {
     fn code(s: Start, m: Machine) Code {
         var c: Code = .{ .at = s.at };
         const own = s.libc == null and s.tls != null;
-        if (own) c.add(message ++ @as([std.mem.alignForward(usize, message.len, 16) - message.len]u8, @splat(0)));
+        if (own) c.add(message ++ @as([mem.alignForward(usize, message.len, 16) - message.len]u8, @splat(0)));
         switch (m) {
             .x86_64 => s.intel(&c, own),
             .aarch64 => s.arm(&c, own),
@@ -344,7 +372,11 @@ const Start = struct {
             });
             c.words(&.{enc.cbnz(9, @intCast(c.distance(failed)))});
             // A page is aligned enough for the pointer.
-            c.words(&.{ msr_tpidr | 0, enc.addImm(0, 0, @intCast(above >> 12), true), enc.addImm(0, 0, @truncate(above), false) });
+            c.words(&.{
+                msr_tpidr | 0,
+                enc.addImm(0, 0, @intCast(above >> 12), true),
+                enc.addImm(0, 0, @truncate(above), false),
+            });
             if (t.template != 0) {
                 c.address(1, s.template);
                 c.number(2, t.template / 8);
@@ -375,11 +407,11 @@ const Library = struct {
     names: []const u8 = "",
 
     fn has(l: Library, symbol: []const u8) bool {
-        for (l.prefixes) |p| if (std.mem.startsWith(u8, symbol, p)) return true;
-        var it = std.mem.tokenizeScalar(u8, l.names, ' ');
+        for (l.prefixes) |p| if (mem.startsWith(u8, symbol, p)) return true;
+        var it = mem.tokenizeScalar(u8, l.names, ' ');
         while (it.next()) |name| {
-            const rest = std.mem.cutPrefix(u8, symbol, name) orelse continue;
-            if (rest.len == 0 or std.mem.eql(u8, rest, "f") or std.mem.eql(u8, rest, "l")) return true;
+            const rest = mem.cutPrefix(u8, symbol, name) orelse continue;
+            if (rest.len == 0 or mem.eql(u8, rest, "f") or mem.eql(u8, rest, "l")) return true;
         }
         return false;
     }
@@ -387,7 +419,10 @@ const Library = struct {
 const libraries = [_]Library{
     .{ .file = "libc.so.6", .prefixes = &.{""} },
     .{ .file = "libpthread.so.0", .prefixes = &.{ "pthread_", "sem_" } },
-    .{ .file = "libm.so.6", .names = "sin cos tan asin acos atan atan2 sinh cosh tanh acosh asinh atanh exp exp2 expm1 log log2 log10 log1p pow sqrt cbrt hypot fabs ceil floor round trunc fdim fmod remainder fma copysign frexp ldexp modf scalbn erf erfc tgamma lgamma rint nearbyint lround llround fmin fmax nextafter sincos" },
+    .{
+        .file = "libm.so.6",
+        .names = "sin cos tan asin acos atan atan2 sinh cosh tanh acosh asinh atanh exp exp2 expm1 log log2 log10 log1p pow sqrt cbrt hypot fabs ceil floor round trunc fdim fmod remainder fma copysign frexp ldexp modf scalbn erf erfc tgamma lgamma rint nearbyint lround llround fmin fmax nextafter sincos",
+    },
     .{ .file = "libgcc_s.so.1", .prefixes = &.{"_Unwind_"} },
 };
 
@@ -415,7 +450,14 @@ const Section = enum {
     symtab,
     shstrtab,
 
-    const Row = struct { name: []const u8, kind: u32 = elf.SHT_PROGBITS, flags: u64 = elf.SHF_ALLOC, entry: u64 = 0, link: ?Section = null };
+    const Row = struct {
+        name: []const u8,
+        kind: u32 = elf.SHT_PROGBITS,
+        flags: u64 = elf.SHF_ALLOC,
+        entry: u64 = 0,
+        link: ?Section = null,
+    };
+
     fn row(s: Section) Row {
         const write = elf.SHF_ALLOC | elf.SHF_WRITE;
         return switch (s) {
@@ -445,7 +487,7 @@ const Section = enum {
 };
 const section_names = blk: {
     var out: []const u8 = "\x00";
-    for (std.enums.values(Section)) |s| out = out ++ s.row().name ++ "\x00";
+    for (enums.values(Section)) |s| out = out ++ s.row().name ++ "\x00";
     break :blk out;
 };
 
@@ -457,14 +499,16 @@ const Layout = struct {
     end: usize,
 
     fn add(l: *Layout, s: Section, len: usize, alignment: usize) error{ImageTooLarge}!void {
-        l.end = std.mem.alignForward(usize, l.end, alignment);
+        l.end = mem.alignForward(usize, l.end, alignment);
         l.places.set(s, .{ .at = l.end, .len = len, .alignment = alignment });
         if (s.row().kind != elf.SHT_NOBITS) l.end += len;
         if (l.end > limit) return error.ImageTooLarge;
     }
+
     fn at(l: *const Layout, s: Section) usize {
         return l.places.get(s).at;
     }
+
     /// The writable part maps the file one page further, so its first page can start with the end of the code.
     fn address(l: *const Layout, s: Section) u64 {
         const flags = s.row().flags;
@@ -484,12 +528,18 @@ fn frameIndex(out: []u8, tables: *const Tables, at: u64, image: u64) void {
             return @intCast(@as(i64, @intCast(target)) - @as(i64, @intCast(base_)));
         }
     }.from;
-    record(out, 0, .{ @as(u8, 1), @as(u8, pcrel_sdata4), @as(u8, udata4), @as(u8, datarel_sdata4), from(at + 4, frames), @as(u32, @intCast((out.len - 12) / 8)) });
+    record(out, 0, .{
+        @as(u8, 1),           @as(u8, pcrel_sdata4),
+        @as(u8, udata4),      @as(u8, datarel_sdata4),
+        from(at + 4, frames), @as(u32, @intCast((out.len - 12) / 8)),
+    });
     var row: usize = 12;
-    for (tables.entries) |e| if (e.at) |entry| {
-        record(out, row, .{ from(at, image + e.function), from(at, frames + entry) });
-        row += 8;
-    };
+    for (tables.entries) |e| {
+        if (e.at) |entry| {
+            record(out, row, .{ from(at, image + e.function), from(at, frames + entry) });
+            row += 8;
+        }
+    }
     std.debug.assert(row == out.len);
 }
 
@@ -497,7 +547,12 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const facts = machine.facts();
     const linked = input.extern_syms.len != 0;
     if (input.entry_offset >= input.code.len) return error.InvalidEntryFn;
-    for ([_]usize{ input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, input.threads.size }) |n| if (n > limit) return error.ImageTooLarge;
+    for ([_]usize{
+        input.code.len,     input.rodata.len, input.globals.len, input.extern_syms.len,
+        input.threads.size,
+    }) |n| {
+        if (n > limit) return error.ImageTooLarge;
+    }
     if (!ssa.Module.validGlobalAlignment(input.globals_alignment)) return error.InvalidGlobalAlignment;
     const tls: ?Tls = if (input.threads.offsets.len == 0) null else .{
         .template = try input.threads.template(input.globals.len),
@@ -507,12 +562,14 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     // Thread-locals do not lie among the globals, only the bytes that they start from.
     const globals = input.globals[0..if (tls != null) input.threads.at else input.globals.len];
     // The kernel clears what follows the filled bytes.
-    var filled = std.mem.trimEnd(u8, globals, "\x00").len;
-    for (input.fields) |f| if (f.data) {
-        const end = @as(usize, f.at) + f.width();
-        if (end > globals.len) return error.InvalidPatch;
-        filled = @max(filled, end);
-    };
+    var filled = mem.trimEnd(u8, globals, "\x00").len;
+    for (input.fields) |f| {
+        if (f.data) {
+            const end = @as(usize, f.at) + f.width();
+            if (end > globals.len) return error.InvalidPatch;
+            filled = @max(filled, end);
+        }
+    }
     var bound: usize = 0;
     for (input.data_pointers) |p| {
         const end = @as(usize, p.at) + 8;
@@ -525,7 +582,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
 
     // The header of .data covers what follows the named sections, and before them no header is needed.
-    var names: std.ArrayList(u8) = .empty;
+    var names: ArrayList(u8) = .empty;
     defer names.deinit(a);
     try names.appendSlice(a, section_names);
     var named: u16 = 0;
@@ -536,29 +593,29 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         if (!s.global or s.at < data_skip or end > globals.len) return error.InvalidSection;
         data_skip = end;
         filled = @max(filled, end);
-        named = std.math.add(u16, named, 1) catch return error.InvalidSection;
+        named = math.add(u16, named, 1) catch return error.InvalidSection;
         try names.print(a, "{s}\x00", .{s.name});
     }
 
     // The start code has the last import.
     const imports = if (linked) input.extern_syms.len + 1 else 0;
-    var strings: std.ArrayList(u8) = .empty;
+    var strings: ArrayList(u8) = .empty;
     defer strings.deinit(a);
     const Symbol = struct { name: u32, weak: bool, version: ?usize };
     const symbols = try a.alloc(Symbol, imports);
     defer a.free(symbols);
-    var tags: std.ArrayList([2]u64) = .empty;
+    var tags: ArrayList([2]u64) = .empty;
     defer tags.deinit(a);
     // The versions that the imports mean, each once, and where the two names of each are.
     const Meant = struct { version: glibc.Version, file: u32 };
-    var versions: std.ArrayList(Meant) = .empty;
+    var versions: ArrayList(Meant) = .empty;
     defer versions.deinit(a);
     if (linked) {
         try strings.append(a, 0);
         // The loader binds a name to the first library in this order that has it: the symbols carry no library.
         for (input.needed, 0..) |n, i| {
             for (input.needed[0..i]) |old| {
-                if (std.mem.eql(u8, old.soname, n.soname)) break;
+                if (mem.eql(u8, old.soname, n.soname)) break;
             } else {
                 try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
                 try strings.print(a, "{s}\x00", .{n.soname});
@@ -567,7 +624,11 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         for (libraries) |library| {
             for (input.extern_syms) |s| {
                 const import = try ssa.Import.parse(s);
-                if (!library.has(import.name) or import.library != null and library.prefixes.len != 0 and library.prefixes[0].len != 0) continue;
+                if (!library.has(import.name) or
+                    import.library != null and library.prefixes.len != 0 and library.prefixes[0].len != 0)
+                {
+                    continue;
+                }
                 try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
                 try strings.print(a, "{s}\x00", .{library.file});
                 break;
@@ -575,16 +636,25 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         }
         var used: [system_libraries.table.len]bool = @splat(false);
         for (symbols, 0..) |*slot, i| {
-            const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
-            const from: ?*const system_libraries.Library = if (import.library) |wanted| system_libraries.ofFile(wanted) orelse blk: {
-                // A library of this machine that a script or `#[link]` named, which has no row: `needed` has its file.
-                for (input.needed) |n| if (std.mem.eql(u8, n.name, wanted)) break :blk null;
-                return error.UnsupportedLibrary;
-            } else system_libraries.owner(input.libraries, import.name);
+            const import = try ssa.Import.parse(if (i < input.extern_syms.len)
+                input.extern_syms[i]
+            else
+                "__libc_start_main");
+            const from: ?*const system_libraries.Library = if (import.library) |wanted|
+                system_libraries.ofFile(wanted) orelse blk: {
+                    // A library of this machine that a script or `#[link]` named, which has no row: `needed` has its
+                    // file.
+                    for (input.needed) |n| if (mem.eql(u8, n.name, wanted)) break :blk null;
+                    return error.UnsupportedLibrary;
+                }
+            else
+                system_libraries.owner(input.libraries, import.name);
             const version: ?glibc.Version = if (from) |l| blk: {
-                for (&system_libraries.table, &used) |*library, *is| if (library == l) {
-                    is.* = true;
-                };
+                for (&system_libraries.table, &used) |*library, *is| {
+                    if (library == l) {
+                        is.* = true;
+                    }
+                }
                 break :blk if (l.meant(import.name)) |name| .{ .file = l.file, .name = name } else null;
             } else if (glibc.row(machine == .aarch64, import.name)) |row| glibc.rows[row].version else null;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
@@ -592,26 +662,32 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             try strings.print(a, "{s}\x00", .{import.name});
             const wanted = version orelse continue;
             slot.version = for (versions.items, 0..) |old, at| {
-                if (std.mem.eql(u8, old.version.file, wanted.file) and std.mem.eql(u8, old.version.name, wanted.name)) break at;
+                if (mem.eql(u8, old.version.file, wanted.file) and mem.eql(u8, old.version.name, wanted.name)) break at;
             } else blk: {
                 try versions.append(a, .{ .version = wanted, .file = @intCast(strings.items.len) });
                 try strings.print(a, "{s}\x00{s}\x00", .{ wanted.file, wanted.name });
                 break :blk versions.items.len - 1;
             };
         }
-        for (system_libraries.table, used) |library, is| if (is) {
-            try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
-            try strings.print(a, "{s}\x00", .{library.file});
-        };
+        for (system_libraries.table, used) |library, is| {
+            if (is) {
+                try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
+                try strings.print(a, "{s}\x00", .{library.file});
+            }
+        }
     }
 
     const writable = linked or tls != null or globals.len != 0;
-    const frames = std.math.sub(usize, input.unwind.frames, input.code.len) catch if (input.unwind.len != 0) return error.InvalidPatch else 0;
+    const frames = math.sub(usize, input.unwind.frames, input.code.len) catch
+        if (input.unwind.len != 0) return error.InvalidPatch else 0;
     const literals = if (input.unwind.len == 0) input.rodata.len else frames;
     if (literals + input.unwind.len > input.rodata.len) return error.InvalidPatch;
     var framed: usize = 0;
     for (input.unwind.entries) |e| framed += @intFromBool(e.at != null);
-    const segments: usize = 2 + @as(usize, @intFromBool(input.unwind.len != 0)) + 2 * @as(usize, @intFromBool(linked)) + @intFromBool(writable) + @intFromBool(tls != null);
+    const segments: usize = 2 + @as(
+        usize,
+        @intFromBool(input.unwind.len != 0),
+    ) + 2 * @as(usize, @intFromBool(linked)) + @intFromBool(writable) + @intFromBool(tls != null);
     var l: Layout = .{ .page = facts.page, .end = 64 + 56 * segments };
     if (linked) {
         try l.add(.interp, facts.loader.len, 1);
@@ -640,7 +716,11 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
     if (linked) {
         const fixed = 9;
-        const versioned = [_][2]u64{ .{ elf.DT_VERSYM, l.address(.versym) }, .{ elf.DT_VERNEED, l.address(.verneed) }, .{ elf.DT_VERNEEDNUM, versions.items.len } };
+        const versioned = [_][2]u64{
+            .{ elf.DT_VERSYM, l.address(.versym) },
+            .{ elf.DT_VERNEED, l.address(.verneed) },
+            .{ elf.DT_VERNEEDNUM, versions.items.len },
+        };
         if (versions.items.len != 0) try tags.appendSlice(a, &versioned);
         try l.add(.got, 8 * imports, 8);
         try l.add(.dynamic, 16 * (tags.items.len + fixed), 8);
@@ -672,13 +752,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     try l.add(.shstrtab, names.items.len, 1);
     var count: u16 = 1;
     var numbers: std.EnumArray(Section, u16) = .initFill(0);
-    for (std.enums.values(Section)) |s| if (l.places.get(s).len != 0) {
-        // The table of the names is the last.
-        if (s == .shstrtab) count += named;
-        numbers.set(s, count);
-        count += 1;
-    };
-    const table = std.mem.alignForward(usize, l.end, 8);
+    for (enums.values(Section)) |s| {
+        if (l.places.get(s).len != 0) {
+            // The table of the names is the last.
+            if (s == .shstrtab) count += named;
+            numbers.set(s, count);
+            count += 1;
+        }
+    }
+    const table = mem.alignForward(usize, l.end, 8);
 
     const b = try a.alloc(u8, table + 64 * @as(usize, count));
     errdefer a.free(b);
@@ -699,11 +781,27 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         count - 1,
     });
     var segment: usize = 64;
-    const Segment = struct { kind: elf.PT, flags: u32, at: usize = 0, address: u64 = 0, file: usize = 0, memory: usize = 0, alignment: u64 };
+    const Segment = struct {
+        kind: elf.PT,
+        flags: u32,
+        at: usize = 0,
+        address: u64 = 0,
+        file: usize = 0,
+        memory: usize = 0,
+        alignment: u64,
+    };
     const place = struct {
         fn of(layout: *const Layout, s: Section) Segment {
             const p = layout.places.get(s);
-            return .{ .kind = .NULL, .flags = 4, .at = p.at, .address = layout.address(s), .file = p.len, .memory = p.len, .alignment = p.alignment };
+            return .{
+                .kind = .NULL,
+                .flags = 4,
+                .at = p.at,
+                .address = layout.address(s),
+                .file = p.len,
+                .memory = p.len,
+                .alignment = p.alignment,
+            };
         }
     }.of;
     var list: [7]?Segment = @splat(null);
@@ -714,8 +812,25 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         list[4].?.kind = .DYNAMIC;
         list[4].?.flags = 6;
     }
-    list[1] = .{ .kind = .LOAD, .flags = 5, .address = base, .file = readable, .memory = readable, .alignment = facts.page };
-    if (writable) list[2] = .{ .kind = .LOAD, .flags = 6, .at = readable, .address = base + readable + facts.page, .file = loaded - readable, .memory = loaded - readable + globals.len - filled, .alignment = facts.page };
+    list[1] = .{
+        .kind = .LOAD,
+        .flags = 5,
+        .address = base,
+        .file = readable,
+        .memory = readable,
+        .alignment = facts.page,
+    };
+    if (writable) {
+        list[2] = .{
+            .kind = .LOAD,
+            .flags = 6,
+            .at = readable,
+            .address = base + readable + facts.page,
+            .file = loaded - readable,
+            .memory = loaded - readable + globals.len - filled,
+            .alignment = facts.page,
+        };
+    }
     if (tls) |t| {
         list[3] = place(&l, .tdata);
         list[3].?.kind = .TLS;
@@ -726,15 +841,26 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     if (input.unwind.len != 0) {
         list[6] = place(&l, .eh_frame_hdr);
         list[6].?.kind = .GNU_EH_FRAME;
-        frameIndex(b[l.at(.eh_frame_hdr)..][0..l.places.get(.eh_frame_hdr).len], &input.unwind, l.address(.eh_frame_hdr), l.address(.text));
+        frameIndex(
+            b[l.at(.eh_frame_hdr)..][0..l.places.get(.eh_frame_hdr).len],
+            &input.unwind,
+            l.address(.eh_frame_hdr),
+            l.address(.text),
+        );
     }
-    for (list) |entry| if (entry) |s| {
-        record(b, segment, .{ @as(u32, @backingInt(s.kind)), s.flags, @as(u64, s.at), s.address, s.address, @as(u64, s.file), @as(u64, s.memory), s.alignment });
-        segment += 56;
-    };
+    for (list) |entry| {
+        if (entry) |s| {
+            record(b, segment, .{
+                @as(u32, @backingInt(s.kind)), s.flags,     @as(u64, s.at),
+                s.address,                     s.address,   @as(u64, s.file),
+                @as(u64, s.memory),            s.alignment,
+            });
+            segment += 56;
+        }
+    }
     std.debug.assert(segment == 64 + 56 * segments);
     var name: u32 = 1;
-    for (std.enums.values(Section)) |s| {
+    for (enums.values(Section)) |s| {
         const row = s.row();
         defer name += @intCast(row.name.len + 1);
         const p = l.places.get(s);
@@ -756,15 +882,19 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         });
     }
     var number: usize = count - 1 - named;
-    for (input.sections) |s| if (s.len != 0) {
-        record(b, table + 64 * number, .{
-            name,                         @as(u32, elf.SHT_PROGBITS), @as(u64, elf.SHF_ALLOC | elf.SHF_WRITE), l.address(.data) + s.at,
-            @as(u64, l.at(.data) + s.at), @as(u64, s.len),            @as(u64, 0),                             @as(u64, s.alignment),
-            @as(u64, 0),
-        });
-        name += @intCast(s.name.len + 1);
-        number += 1;
-    };
+    for (input.sections) |s| {
+        if (s.len != 0) {
+            record(b, table + 64 * number, .{
+                name,                                    @as(u32, elf.SHT_PROGBITS),
+                @as(u64, elf.SHF_ALLOC | elf.SHF_WRITE), l.address(.data) + s.at,
+                @as(u64, l.at(.data) + s.at),            @as(u64, s.len),
+                @as(u64, 0),                             @as(u64, s.alignment),
+                @as(u64, 0),
+            });
+            name += @intCast(s.name.len + 1);
+            number += 1;
+        }
+    }
 
     @memcpy(b[l.at(.start)..][0..code.len], code.bytes[0..code.len]);
     const text = b[l.at(.text)..][0 .. input.code.len + input.rodata.len];
@@ -775,7 +905,10 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     var text_at: usize = 1;
     for (input.functions, 1..) |f, i| {
         const STT_FUNC = 2;
-        record(b, l.at(.symtab) + 24 * i, .{ @as(u32, @intCast(text_at)), @as(u8, STT_FUNC), @as(u8, 0), numbers.get(.text), l.address(.text) + f.at, @as(u64, f.len) });
+        record(b, l.at(.symtab) + 24 * i, .{
+            @as(u32, @intCast(text_at)), @as(u8, STT_FUNC),       @as(u8, 0),
+            numbers.get(.text),          l.address(.text) + f.at, @as(u64, f.len),
+        });
         @memcpy(b[l.at(.strtab) + text_at ..][0..f.name.len], f.name);
         text_at += f.name.len + 1;
     }
@@ -786,38 +919,57 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         // One empty bucket: the image exports nothing, and the loader looks here for every symbol of every library.
         record(b, l.at(.hash), .{ @as(u32, 1), @as(u32, @intCast(imports + 1)) });
         for (symbols, 0..) |symbol, i| {
-            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) }); // no type
+            // no type
+            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) });
             record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
         }
         if (versions.items.len != 0) {
             // 0 and 1 are taken: a symbol of this image, and one without a version.
             const first = 2;
-            for (symbols, 1..) |symbol, i| put(u16, b, l.at(.versym) + 2 * i, if (symbol.version) |at| @intCast(first + at) else 1);
+            for (symbols, 1..) |symbol, i| {
+                put(u16, b, l.at(.versym) + 2 * i, if (symbol.version) |at| @intCast(first + at) else 1);
+            }
             for (versions.items, 0..) |m, i| record(b, l.at(.verneed) + 32 * i, .{
                 // One file with one version, and where the next is.
-                @as(u16, 1),      @as(u16, 1), m.file,                        @as(u32, 16),                                        @as(u32, if (i + 1 == versions.items.len) 0 else 32),
-                m.version.hash(), @as(u16, 0), @as(u16, @intCast(first + i)), @as(u32, @intCast(m.file + m.version.file.len + 1)), @as(u32, 0),
+                @as(u16, 1),
+                @as(u16, 1),
+                m.file,
+                @as(u32, 16),
+                @as(u32, if (i + 1 == versions.items.len) 0 else 32),
+                m.version.hash(),
+                @as(u16, 0),
+                @as(u16, @intCast(first + i)),
+                @as(u32, @intCast(m.file + m.version.file.len + 1)),
+                @as(u32, 0),
             });
         }
         for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
     }
 
-    for (std.enums.values(Site)) |site| {
+    for (enums.values(Site)) |site| {
         for (switch (site) {
             .data => input.global_patches,
             .slot => input.extern_patches,
             .thread => input.thread_patches,
         }) |p| {
             const len = if (p.part == .site) site.len(machine) else 4;
-            if (@as(usize, p.offset) + len > input.code.len or (machine == .aarch64 and p.offset % 4 != 0)) return error.InvalidPatch;
+            if (@as(usize, p.offset) + len > input.code.len or (machine == .aarch64 and p.offset % 4 != 0)) {
+                return error.InvalidPatch;
+            }
             // Any other instruction would take the slot for the function.
             if (site == .slot and machine == .x86_64) {
                 const before = input.code[0..p.offset];
                 if (!x86_64.readsSlot(before)) return error.InvalidPatch;
             }
             const target: i64 = switch (site) {
-                .data => if (p.target <= globals.len) @intCast(l.address(.data) + p.target) else return error.InvalidPatch,
-                .slot => if (p.target < input.extern_syms.len) @intCast(l.address(.got) + 8 * @as(u64, p.target)) else return error.InvalidPatch,
+                .data => if (p.target <= globals.len)
+                    @intCast(l.address(.data) + p.target)
+                else
+                    return error.InvalidPatch,
+                .slot => if (p.target < input.extern_syms.len)
+                    @intCast(l.address(.got) + 8 * @as(u64, p.target))
+                else
+                    return error.InvalidPatch,
                 .thread => blk: {
                     const offset = try input.threads.offset(p.target);
                     break :blk tls.?.fromPointer(machine) + offset + p.more;
@@ -826,12 +978,16 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             if (p.part != .site) {
                 if (machine != .aarch64 or (site == .thread and p.part == .page)) return error.InvalidPatch;
                 const bytes = text[p.offset..][0..4];
-                const word = std.mem.readInt(u32, bytes, .little);
+                const word = mem.readInt(u32, bytes, .little);
                 const value: u64 = @intCast(target);
                 put(u32, bytes, 0, switch (p.part) {
                     .site => unreachable,
-                    .page, .low => enc.half(word, p.part == .low, l.address(.text) + p.offset, value) orelse return error.InvalidPatch,
-                    .high, .upper, .lower => if (site == .thread) distance(word, p.part, value) orelse return error.ThreadLocalsTooLarge else return error.InvalidPatch,
+                    .page, .low => enc.half(word, p.part == .low, l.address(.text) + p.offset, value) orelse
+                        return error.InvalidPatch,
+                    .high, .upper, .lower => if (site == .thread)
+                        distance(word, p.part, value) orelse return error.ThreadLocalsTooLarge
+                    else
+                        return error.InvalidPatch,
                 });
                 continue;
             }
@@ -889,26 +1045,43 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 .aarch64 => @as(usize, c.code_words) * unit,
             };
             if (entry_fn >= c.fn_byte_offsets.items.len) return error.InvalidEntryFn;
-            var globals: std.ArrayList(Patch) = .empty;
-            var threads: std.ArrayList(Patch) = .empty;
+            var globals: ArrayList(Patch) = .empty;
+            var threads: ArrayList(Patch) = .empty;
             for (c.global_patches.items) |p| {
                 const list, const target = switch (p.target) {
                     .global => |offset| .{ &globals, offset },
                     .thread => |number| .{ &threads, number },
                 };
-                try list.append(scratch, .{ .more = p.offset, .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd, .part = p.part });
+                try list.append(scratch, .{
+                    .more = p.offset,
+                    .offset = try math.mul(u32, p.word_idx, unit),
+                    .target = target,
+                    .rd = p.rd,
+                    .part = p.part,
+                });
             }
             const externs = try scratch.alloc(Patch, c.extern_patches.items.len);
-            for (externs, c.extern_patches.items) |*to, p| to.* = .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = p.sym_id, .rd = p.rd, .part = p.part };
+            for (externs, c.extern_patches.items) |*to, p| {
+                to.* = .{
+                    .offset = try math.mul(u32, p.word_idx, unit),
+                    .target = p.sym_id,
+                    .rd = p.rd,
+                    .part = p.part,
+                };
+            }
             const bytes = c.asBytes();
             const starts = c.fn_byte_offsets.items;
             if (c.names.len != 0 and c.names.len != starts.len) return error.InvalidSymbol;
-            var functions: std.ArrayList(Function) = try .initCapacity(scratch, c.names.len);
+            var functions: ArrayList(Function) = try .initCapacity(scratch, c.names.len);
             for (c.names, 0..) |name, i| {
                 const end = if (i + 1 < starts.len) starts[i + 1] else code_len;
                 // A function that nothing calls keeps its number, but not its code.
                 if (end <= starts[i]) continue;
-                functions.appendAssumeCapacity(.{ .name = name, .at = starts[i], .len = std.math.cast(u32, end - starts[i]) orelse return error.ImageTooLarge });
+                functions.appendAssumeCapacity(.{
+                    .name = name,
+                    .at = starts[i],
+                    .len = math.cast(u32, end - starts[i]) orelse return error.ImageTooLarge,
+                });
             }
             return emitLinkedElf(a, machine, .{
                 .functions = functions.items,

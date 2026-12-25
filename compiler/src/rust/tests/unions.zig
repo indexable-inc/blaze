@@ -1,4 +1,7 @@
 const std = @import("std");
+const debug = std.debug;
+const mem = std.mem;
+const testing = std.testing;
 
 test "rust.ext_types a residual visits each propagation site and success visits none" {
     const run = @import("programs.zig").expectSourceIn;
@@ -16,9 +19,11 @@ test "rust.ext_types a residual visits each propagation site and success visits 
 
 test "rust.ext_types canonical sets and injection paths" {
     const check = @import("solve.zig").check;
-    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} struct A; struct B; struct C; enum M{P,Q(u8)} enum R<T,E>{V(T),W(E)}";
+    const defs =
+        " #[lang=\"sized\"] trait S{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} struct A; struct B; struct C; enum M{P,Q(u8)} enum R<T,E>{V(T),W(E)}";
     const bound = " fn need<X: Fits<Y>,Y>(_:X,_:Y){}";
-    const route = " enum Route { #[lang=\"Continue\"] Value(u8), #[lang=\"Break\"] Stop(A) } #[lang=\"branch\"] fn split(x:u8)->Route {loop{}} #[lang=\"from_residual\"] fn residual<X: Fits<A>>(x:A)->X {loop{}}";
+    const route =
+        " enum Route { #[lang=\"Continue\"] Value(u8), #[lang=\"Break\"] Stop(A) } #[lang=\"branch\"] fn split(x:u8)->Route {loop{}} #[lang=\"from_residual\"] fn residual<X: Fits<A>>(x:A)->X {loop{}}";
     const Case = struct { []const u8, ?@import("../body/typed.zig").Code };
     for ([_]Case{
         .{ "fn f(x:u8,y:A|B)->B|A{let _=x?;y}" ++ defs ++ route, null },
@@ -47,12 +52,13 @@ test "rust.ext_types canonical sets and injection paths" {
         .{ "fn f(x:A|B)->B{match x{a @ A=>{let _:A=a;loop{}},b=>b}}" ++ defs, null },
         .{ "fn f(x:u8 | u16){need(x)}" ++ defs ++ "fn need<X: Fits<u16,P=((),)>>(_:X){}", null },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        try std.testing.expectEqual(case[1], try check(case[0]));
+        errdefer debug.print("{s}\n", .{case[0]});
+        try testing.expectEqual(case[1], try check(case[0]));
     }
 }
 
-const lib = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} #[lang=\"error_union_widen\"] fn widen<X,Y:Fits<X>>(x:X)->Y{loop{}}" ++
+const lib =
+    " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} #[lang=\"error_union_widen\"] fn widen<X,Y:Fits<X>>(x:X)->Y{loop{}}" ++
     " enum Result<T,E>{#[lang=\"Ok\"] Ok(T),#[lang=\"Err\"] Err(E)} use Result::*; trait From<T>{fn from(t:T)->Self;} impl<T> From<T> for T{fn from(t:T)->T{t}}" ++
     " enum Option<T>{Some(T),None} use Option::*; enum Flow<B,C>{#[lang=\"Continue\"] Go(C),#[lang=\"Break\"] Stop(B)} #[lang=\"Try\"] trait Try{type Output; type Residual; #[lang=\"from_output\"] fn from_output(x:Self::Output)->Self{loop{}} #[lang=\"branch\"] fn branch(self)->Flow<Self::Residual,Self::Output>;} trait FromResidual<R>{#[lang=\"from_residual\"] fn from_residual(r:R)->Self;}" ++
     " impl<T,E> Try for Result<T,E>{type Output=T; type Residual=Result<!,E>; fn branch(self)->Flow<Result<!,E>,T>{loop{}}} impl<T,E,F:From<E>> FromResidual<Result<!,E>> for Result<T,F>{fn from_residual(r:Result<!,E>)->Result<T,F>{loop{}}}" ++
@@ -60,10 +66,11 @@ const lib = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} #[lang=\
     " #[lang=\"fn_once\"] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] trait FnMut<A>:FnOnce<A>{} #[lang=\"fn\"] trait Fn<A>:FnMut<A>{}" ++
     " struct A; struct B; struct C; struct W<T>(T);";
 /// In the library an impl of its own makes a member one of the union, which overlaps here.
-const wide = lib ++ " impl<X,Y:Fits<X>> From<X> for Y{fn from(x:X)->Y{widen(x)}} fn a()->Result<u8,A>{Err(A)} fn b()->Result<u16,B>{Err(B)} fn some()->Option<u8>{None} fn yes()->bool{loop{}}";
+const wide = lib ++
+    " impl<X,Y:Fits<X>> From<X> for Y{fn from(x:X)->Y{widen(x)}} fn a()->Result<u8,A>{Err(A)} fn b()->Result<u16,B>{Err(B)} fn some()->Option<u8>{None} fn yes()->bool{loop{}}";
 
 test "rust.ext_types a body says the errors of its function" {
-    var gpa = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var gpa = std.heap.ArenaAllocator.init(testing.allocator);
     defer gpa.deinit();
     const checkIn = @import("solve.zig").checkIn;
     // The errors, and the function `f` that has them. No type but the same one is accepted where the set is asked for.
@@ -94,13 +101,19 @@ test "rust.ext_types a body says the errors of its function" {
         .{ "i32", "fn f()->Result<u8,_>{Err(1)}" },
         .{ "&'static str", "fn f()->Result<u8,_>{Err(\"no\")}" },
     }) |case| {
-        errdefer std.debug.print("{s} = {s}\n", .{ case[1], case[0] });
-        const caller = try std.fmt.allocPrint(gpa.allocator(), "fn t(){{let _:Result<u8,{s}>=f();}} {s}", .{ case[0], case[1] });
-        try std.testing.expectEqual(null, try checkIn(.blaze, try std.mem.concat(gpa.allocator(), u8, &.{ caller, wide })));
+        errdefer debug.print("{s} = {s}\n", .{ case[1], case[0] });
+        const caller = try std.fmt.allocPrint(gpa.allocator(), "fn t(){{let _:Result<u8,{s}>=f();}} {s}", .{
+            case[0],
+            case[1],
+        });
+        try testing.expectEqual(null, try checkIn(.blaze, try mem.concat(gpa.allocator(), u8, &.{ caller, wide })));
         // The body meets the set that it said.
-        try std.testing.expectEqual(null, try checkIn(.blaze, try std.mem.concat(gpa.allocator(), u8, &.{ case[1], wide })));
-        const other = try std.fmt.allocPrint(gpa.allocator(), "fn t(){{let _:Result<u8,C>=f();}} {s}{s}", .{ case[1], wide });
-        try std.testing.expectEqual(.mismatched_types, try checkIn(.blaze, other));
+        try testing.expectEqual(null, try checkIn(.blaze, try mem.concat(gpa.allocator(), u8, &.{ case[1], wide })));
+        const other = try std.fmt.allocPrint(gpa.allocator(), "fn t(){{let _:Result<u8,C>=f();}} {s}{s}", .{
+            case[1],
+            wide,
+        });
+        try testing.expectEqual(.mismatched_types, try checkIn(.blaze, other));
     }
     for ([_][]const u8{
         // An error behind a parameter is that parameter.
@@ -108,8 +121,8 @@ test "rust.ext_types a body says the errors of its function" {
         "fn t(){let _:Result<u8,A>=f(a());} fn f<T,E>(r:Result<T,E>)->Result<T,_>{let x=r?; Ok(x)}",
         "fn t(w:W<u8>){let _:Result<u8,A|B>=w.f();} impl<T> W<T>{fn f(self)->Result<T,_>{b()?; if yes(){return Err(A)} Ok(self.0)}}",
     }) |source| {
-        errdefer std.debug.print("{s}\n", .{source});
-        try std.testing.expectEqual(null, try checkIn(.blaze, try std.mem.concat(gpa.allocator(), u8, &.{ source, wide })));
+        errdefer debug.print("{s}\n", .{source});
+        try testing.expectEqual(null, try checkIn(.blaze, try mem.concat(gpa.allocator(), u8, &.{ source, wide })));
     }
 }
 
@@ -124,17 +137,21 @@ test "rust.ext_types a body is checked against the errors that it said" {
         .{ "fn f()->Result<u8,_>{let x=a()?; Ok(yes())}", .mismatched_types },
         .{ "fn f()->Result<u8,_>{Err(any())} fn any<T:Copy>()->T{loop{}}", .type_annotations_needed },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], wide });
-        defer std.testing.allocator.free(source);
+        errdefer debug.print("{s}\n", .{case[0]});
+        const source = try mem.concat(testing.allocator, u8, &.{ case[0], wide });
+        defer testing.allocator.free(source);
         // A caller cannot tell a body with a fault from one without an answer.
         const got: anyerror!?@import("../body/typed.zig").Code = checkIn(.blaze, source);
-        if (case[1] == .type_annotations_needed or std.mem.find(u8, case[0], "Ok(yes())") != null) try std.testing.expectError(error.Reported, got) else try std.testing.expectEqual(case[1], try got);
+        if (case[1] == .type_annotations_needed or mem.find(u8, case[0], "Ok(yes())") != null) {
+            try testing.expectError(error.Reported, got);
+        } else {
+            try testing.expectEqual(case[1], try got);
+        }
     }
 }
 
 test "rust.ext_types what cannot say its errors is refused" {
-    var gpa = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var gpa = std.heap.ArenaAllocator.init(testing.allocator);
     defer gpa.deinit();
     const itemsIn = @import("solve.zig").itemsIn;
     const only = "E0121 `_` can stand only for the errors of a function that returns `Result<T, _>`: write the type";
@@ -155,24 +172,50 @@ test "rust.ext_types what cannot say its errors is refused" {
         .{ "trait T{fn f()->Result<u8,_>;}", bodiless },
         .{ "trait T{fn f()->Result<u8,_>{Err(A)}}", method },
         .{ "trait T{fn f()->Result<u8,A>;} impl T for u8{fn f()->Result<u8,_>{Err(A)}}", method },
-        .{ "fn f()->Result<u8,_>{f()?; Err(A)}", "E0391 the errors of `f` depend on themselves: write them in place of `_`" },
-        .{ "fn f()->Result<u8,_>{g()} fn g()->Result<u8,_>{h()} fn h()->Result<u8,_>{f()}", "E0391 the errors of `f` depend on themselves through `g` and `h`: write them in place of `_`" },
-        .{ "fn f()->Result<u8,_>{Err(||1)}", "E0121 an error of this function has a type without a name, which no caller can write: give it a type with one" },
+        .{
+            "fn f()->Result<u8,_>{f()?; Err(A)}",
+            "E0391 the errors of `f` depend on themselves: write them in place of `_`",
+        },
+        .{
+            "fn f()->Result<u8,_>{g()} fn g()->Result<u8,_>{h()} fn h()->Result<u8,_>{f()}",
+            "E0391 the errors of `f` depend on themselves through `g` and `h`: write them in place of `_`",
+        },
+        .{
+            "fn f()->Result<u8,_>{Err(||1)}",
+            "E0121 an error of this function has a type without a name, which no caller can write: give it a type with one",
+        },
         .{ "fn f<E>(e:E)->Result<u8,_>{a()?; Err(e)}", "non-ground error union member" },
         .{ "fn f()->Result<u8,_>{a()?; Err(\"no\")}", "non-ground error union member" },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        const got = try itemsIn(.blaze, try std.mem.concat(gpa.allocator(), u8, &.{ case[0], lib, " fn a()->Result<u8,A>{Err(A)}" }));
-        try std.testing.expectEqualStrings(case[1], got orelse "accepted");
+        errdefer debug.print("{s}\n", .{case[0]});
+        const got = try itemsIn(
+            .blaze,
+            try mem.concat(gpa.allocator(), u8, &.{ case[0], lib, " fn a()->Result<u8,A>{Err(A)}" }),
+        );
+        try testing.expectEqualStrings(case[1], got orelse "accepted");
     }
     // In Rust it is no type of a signature.
-    try std.testing.expectEqualStrings("E0121", (try itemsIn(.rust2024, "fn f()->Result<u8,_>{Err(A)}" ++ lib)).?);
+    try testing.expectEqualStrings("E0121", (try itemsIn(.rust2024, "fn f()->Result<u8,_>{Err(A)}" ++ lib)).?);
 }
 
 test "rust.ext_types a function of another crate says its errors" {
     const solve = @import("solve.zig");
-    try std.testing.expectEqual(null, try solve.acrossIn(.blaze, comptime "pub fn f()->Result<u8,_>{b()?; Err(A)}" ++ public(wide), "fn t(){let _:dep::Result<u8,dep::A|dep::B>=dep::f();}"));
-    try std.testing.expectEqual(.mismatched_types, try solve.acrossIn(.blaze, comptime "pub fn f()->Result<u8,_>{b()?; Err(A)}" ++ public(wide), "fn t(){let _:dep::Result<u8,dep::A>=dep::f();}"));
+    try testing.expectEqual(
+        null,
+        try solve.acrossIn(
+            .blaze,
+            comptime "pub fn f()->Result<u8,_>{b()?; Err(A)}" ++ public(wide),
+            "fn t(){let _:dep::Result<u8,dep::A|dep::B>=dep::f();}",
+        ),
+    );
+    try testing.expectEqual(
+        .mismatched_types,
+        try solve.acrossIn(
+            .blaze,
+            comptime "pub fn f()->Result<u8,_>{b()?; Err(A)}" ++ public(wide),
+            "fn t(){let _:dep::Result<u8,dep::A>=dep::f();}",
+        ),
+    );
 }
 
 fn public(comptime source: []const u8) []const u8 {
@@ -182,7 +225,7 @@ fn public(comptime source: []const u8) []const u8 {
     inline for (.{ "struct ", "enum ", "trait " }) |kind| {
         var out: []const u8 = "";
         var rest = library;
-        while (std.mem.find(u8, rest, kind)) |at| {
+        while (mem.find(u8, rest, kind)) |at| {
             out = out ++ rest[0..at] ++ "pub " ++ kind;
             rest = rest[at + kind.len ..];
         }
@@ -195,10 +238,10 @@ test "rust.ext_types omitted exits still require unit success after error infere
     const solve = @import("solve.zig");
     const library = comptime public(wide);
     const defs = " use std::Result;";
-    try std.testing.expectEqual(null, try solve.withStd(library, "fn f()->Result<(),_>{}" ++ defs));
-    try std.testing.expectEqual(null, try solve.withStd(library, "fn f()->Result<(),_>{return;}" ++ defs));
-    try std.testing.expectEqual(.mismatched_types, try solve.withStd(library, "fn f()->Result<u8,_>{}" ++ defs));
-    try std.testing.expectEqual(.missing_return_value, try solve.withStd(library, "fn f()->Result<u8,_>{return;}" ++ defs));
+    try testing.expectEqual(null, try solve.withStd(library, "fn f()->Result<(),_>{}" ++ defs));
+    try testing.expectEqual(null, try solve.withStd(library, "fn f()->Result<(),_>{return;}" ++ defs));
+    try testing.expectEqual(.mismatched_types, try solve.withStd(library, "fn f()->Result<u8,_>{}" ++ defs));
+    try testing.expectEqual(.missing_return_value, try solve.withStd(library, "fn f()->Result<u8,_>{return;}" ++ defs));
 }
 
 test "rust.ext_types only a returned subset widens in blaze-2027" {
@@ -215,8 +258,8 @@ test "rust.ext_types only a returned subset widens in blaze-2027" {
         "fn f()->Result<u8,A|B>{'outer: loop{loop{break 'outer a()}}}",
         "fn f()->Result<u8,A|B|C>{g()} fn g()->Result<u8,B|A>{loop{}}",
     }) |src| {
-        errdefer std.debug.print("{s}\n", .{src});
-        try std.testing.expectEqual(null, try solve.withStd(library, src ++ defs));
+        errdefer debug.print("{s}\n", .{src});
+        try testing.expectEqual(null, try solve.withStd(library, src ++ defs));
     }
     inline for (.{
         "fn f()->Result<u8,B|C>{a()}",
@@ -224,7 +267,7 @@ test "rust.ext_types only a returned subset widens in blaze-2027" {
         "fn f()->Result<u8,A|B>{let r:Result<u8,A|B> = a(); r}",
         "fn f()->Result<u8,A|B>{let r:Result<u8,A|B> = loop{break a()}; r}",
     }) |src| {
-        errdefer std.debug.print("{s}\n", .{src});
-        try std.testing.expectEqual(.mismatched_types, try solve.withStd(library, src ++ defs));
+        errdefer debug.print("{s}\n", .{src});
+        try testing.expectEqual(.mismatched_types, try solve.withStd(library, src ++ defs));
     }
 }

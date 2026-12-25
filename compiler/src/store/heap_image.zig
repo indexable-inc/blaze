@@ -23,18 +23,28 @@ const publication = @import("publication.zig");
 const Growing = @import("growing_file.zig").Growing;
 const Io = std.Io;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 pub const Key = [32]u8;
 /// What decides the layout of types beside their own sources. Checked builds give some types of the standard library
 /// more fields.
-pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.cpu.arch.endian(), builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
+pub const layout_rules = fmt.comptimePrint("{s} {t} {t} {t} {} {}", .{
+    builtin.zig_version_string, builtin.cpu.arch, builtin.cpu.arch.endian(), builtin.os.tag,
+    std.debug.runtime_safety,   builtin.is_test,
+});
+
 /// Far from where a system puts programs, stacks and heaps.
 fn baseOf(layer: comptime_int) usize {
     return 0x2000_0000_0000 + layer * 0x100_0000_0000;
 }
+
 const magic: u64 = 0x31676d49_7a616c42;
 /// The largest of the Mac's processors, so that a program for one of them reads what a program for the other wrote.
-const page = @max(std.heap.page_size_max, 16 << 10);
+const page = @max(heap.page_size_max, 16 << 10);
 
 const Header = extern struct {
     /// Of all that follows.
@@ -54,6 +64,7 @@ const Header = extern struct {
 };
 
 const ErrorNumber = @TypeOf(@intFromError(@as(anyerror, error.OutOfMemory)));
+
 fn numbers(comptime Errors: type) []const ErrorNumber {
     return comptime blk: {
         const names = @typeInfo(Errors).error_set.error_names.?;
@@ -83,7 +94,11 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             type: u32,
 
             fn of(comptime T: type, items: []const T) Error!Origin {
-                return .{ .address = @intFromPtr(items.ptr), .len = std.math.cast(u32, items.len) orelse return error.FileTooBig, .type = identity(T) };
+                return .{
+                    .address = @intFromPtr(items.ptr),
+                    .len = std.math.cast(u32, items.len) orelse return error.FileTooBig,
+                    .type = identity(T),
+                };
             }
         };
         const Task = struct { fix: *const fn (*W, usize) Error!void, at: usize, count: usize, stride: usize };
@@ -97,10 +112,10 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         /// The mapped images of layers below whose values this one can point to.
         below: []const []const u8 = &.{},
         file: Growing,
-        seen: std.AutoHashMapUnmanaged(Origin, usize) = .empty,
-        tasks: std.ArrayList(Task) = .empty,
-        allocators: std.ArrayList(u64) = .empty,
-        errors: std.ArrayList(u64) = .empty,
+        seen: AutoHashMapUnmanaged(Origin, usize) = .empty,
+        tasks: ArrayList(Task) = .empty,
+        allocators: ArrayList(u64) = .empty,
+        errors: ArrayList(u64) = .empty,
         strange: ?anyerror = null,
 
         pub fn deinit(w: *W) void {
@@ -151,7 +166,9 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
 
         /// Copies `items` once, unless the layer below has them, and returns where they are.
         pub fn place(w: *W, comptime T: type, items: []const T) Error!usize {
-            if (comptime !container(T, "changes")) if (w.isBelow(@intFromPtr(items.ptr))) return @intFromPtr(items.ptr) -% baseOf(layer);
+            if (comptime !container(T, "changes")) {
+                if (w.isBelow(@intFromPtr(items.ptr))) return @intFromPtr(items.ptr) -% baseOf(layer);
+            }
             return w.again(T, items);
         }
 
@@ -168,12 +185,20 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             const at = try w.room(n, @alignOf(T));
             if (slot) |s| s.* = at;
             @memcpy(w.file.bytes()[at..], @as([*]const u8, @ptrCast(items.ptr))[0..n]);
-            if (comptime container(T, "pointed")) for (items, 0..) |*x, i| inline for (T.pointed) |name| {
-                const F = @FieldType(T, name);
-                const inner = try w.seen.getOrPut(w.a, .{ .address = @intFromPtr(&@field(x, name)), .len = 1, .type = identity(F) });
-                if (inner.found_existing) return error.ImageOrder;
-                inner.value_ptr.* = at + i * @sizeOf(T) + @offsetOf(T, name);
-            };
+            if (comptime container(T, "pointed")) {
+                for (items, 0..) |*x, i| {
+                    inline for (T.pointed) |name| {
+                        const F = @FieldType(T, name);
+                        const inner = try w.seen.getOrPut(w.a, .{
+                            .address = @intFromPtr(&@field(x, name)),
+                            .len = 1,
+                            .type = identity(F),
+                        });
+                        if (inner.found_existing) return error.ImageOrder;
+                        inner.value_ptr.* = at + i * @sizeOf(T) + @offsetOf(T, name);
+                    }
+                }
+            }
             try w.later(T, at, items.len);
             return at;
         }
@@ -195,13 +220,13 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             if (T == A) return w.allocator(at);
             if (@typeInfo(T) == .error_set) {
                 const err: anyerror = w.view(T, at).*;
-                if (std.mem.findScalar(ErrorNumber, numbers(Errors), @intFromError(err)) == null) {
+                if (mem.findScalar(ErrorNumber, numbers(Errors), @intFromError(err)) == null) {
                     w.strange = err;
                     return error.ImageError;
                 }
                 return w.errors.append(w.a, at);
             }
-            if (T == std.heap.ArenaAllocator) {
+            if (T == heap.ArenaAllocator) {
                 w.view([@sizeOf(T)]u8, at).* = @splat(0);
                 w.view(T, at).* = .init(undefined);
                 return w.allocator(at + @offsetOf(T, "child_allocator"));
@@ -238,7 +263,13 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
                     if (comptime unsaved(T, name)) {
                         w.view([@sizeOf(F)]u8, at + @offsetOf(T, name)).* = @splat(0);
                         if (comptime attrs.defaultValue(F)) |x| {
-                            if (comptime !alone(x)) @compileError("the default of " ++ @typeName(T) ++ "." ++ name ++ " points to something");
+                            if (comptime !alone(x)) {
+                                @compileError("the default of " ++
+                                    @typeName(T) ++
+                                    "." ++
+                                    name ++
+                                    " points to something");
+                            }
                             w.view(F, at + @offsetOf(T, name)).* = x;
                         }
                     } else {
@@ -250,7 +281,8 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
                     if (u.tag_type == null) @compileError("an image cannot tell what " ++ @typeName(T) ++ " holds");
                     const held = w.view(T, at);
                     switch (held.*) {
-                        inline else => |*x| if (comptime !plain(@TypeOf(x.*))) try w.fix(@TypeOf(x.*), at + (@intFromPtr(x) - @intFromPtr(held))),
+                        inline else => |*x| if (comptime !plain(@TypeOf(x.*)))
+                            try w.fix(@TypeOf(x.*), at + (@intFromPtr(x) - @intFromPtr(held))),
                     }
                 },
                 else => @compileError("an image cannot hold " ++ @typeName(T)),
@@ -272,7 +304,9 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         fn map(w: *W, comptime T: type, at: usize) Error!void {
             const K = @FieldType(T.KV, "key");
             const V = @FieldType(T.KV, "value");
-            if (@typeInfo(K) == .pointer and @typeInfo(K).pointer.size == .one) @compileError("the addresses that " ++ @typeName(T) ++ " hashes change");
+            if (@typeInfo(K) == .pointer and @typeInfo(K).pointer.size == .one) {
+                @compileError("the addresses that " ++ @typeName(T) ++ " hashes change");
+            }
             const old = w.view(T, at).*;
             if (old.count() == 0) {
                 w.view(T, at).* = .empty;
@@ -288,9 +322,9 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             // The one block that `std.hash_map` would allocate: a map that grows frees all of it, which a
             // checked build fills with a pattern.
             const alignment = comptime @max(@alignOf(Head), @alignOf(K), @alignOf(V));
-            const to_keys = std.mem.alignForward(usize, @sizeOf(Head) + n, @alignOf(K));
-            const to_values = std.mem.alignForward(usize, to_keys + n * @sizeOf(K), @alignOf(V));
-            const start = try w.room(std.mem.alignForward(usize, to_values + n * @sizeOf(V), alignment), alignment);
+            const to_keys = mem.alignForward(usize, @sizeOf(Head) + n, @alignOf(K));
+            const to_values = mem.alignForward(usize, to_keys + n * @sizeOf(K), @alignOf(V));
+            const start = try w.room(mem.alignForward(usize, to_values + n * @sizeOf(V), alignment), alignment);
             const metadata = start + @sizeOf(Head);
             @memcpy(w.file.bytes()[metadata..][0..n], @as([*]const u8, @ptrCast(from))[0..n]);
             try w.column(K, start + to_keys, head.keys[0..n], from);
@@ -304,11 +338,13 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         /// The used ones among `items`. The others are undefined and become zeros.
         fn column(w: *W, comptime T: type, at: usize, items: []const T, used: anytype) Error!void {
             if (@sizeOf(T) == 0) return;
-            for (items, used, 0..) |*x, meta, i| if (meta.isUsed()) {
-                const here = at + i * @sizeOf(T);
-                w.view(T, here).* = x.*;
-                try w.later(T, here, 1);
-            };
+            for (items, used, 0..) |*x, meta, i| {
+                if (meta.isUsed()) {
+                    const here = at + i * @sizeOf(T);
+                    w.view(T, here).* = x.*;
+                    try w.later(T, here, 1);
+                }
+            }
         }
 
         fn columns(w: *W, comptime T: type, at: usize) Error!void {
@@ -326,7 +362,7 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
                 const F = @TypeOf(old[0]);
                 if (@sizeOf(F) == 0) continue;
                 const here = start + (@intFromPtr(layout.slice().items(field).ptr) - page);
-                @memcpy(w.file.bytes()[here..][0 .. n * @sizeOf(F)], std.mem.sliceAsBytes(old));
+                @memcpy(w.file.bytes()[here..][0 .. n * @sizeOf(F)], mem.sliceAsBytes(old));
                 try w.later(F, here, n);
             }
             w.view(T, at).* = layout;
@@ -347,7 +383,16 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             @memcpy(w.file.bytes()[own..], dense.bytes(numbers(Errors)));
             // Whole pages, so that reading past the last object cannot leave the file.
             _ = try w.room(0, page);
-            w.view(Header, 0).* = .{ .key = key, .len = w.file.len, .root = at, .allocators = list, .allocators_len = w.allocators.items.len, .errors = errors, .errors_len = w.errors.items.len, .numbers = own };
+            w.view(Header, 0).* = .{
+                .key = key,
+                .len = w.file.len,
+                .root = at,
+                .allocators = list,
+                .allocators_len = w.allocators.items.len,
+                .errors = errors,
+                .errors_len = w.errors.items.len,
+                .numbers = own,
+            };
             const right = sum(w.file.bytes());
             w.view(Header, 0).sum = right;
             return right;
@@ -359,6 +404,7 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
 pub fn Grown(comptime T: type) type {
     return struct {
         it: *T,
+
         pub fn imaged(self: *const @This(), w: anytype, at: usize) @TypeOf(w.*).Error!void {
             w.point(at, try w.again(T, self.it[0..1]));
         }
@@ -370,8 +416,8 @@ fn sum(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes[@sizeOf(u64)..]);
 }
 
-/// Adding up the whole file takes longer than a small build. So the file `NAME.seal` holds the sum of the image that was
-/// found right, with the size, the inode and the times of its file. No program can change a file and keep its `ctime`.
+/// Adding up the whole file takes longer than a small build. So the file `NAME.seal` holds the sum of the image that
+/// was found right, with the size, the inode and the times of its file. No program can change a file and keep its `ctime`.
 const Seal = extern struct {
     sum: u64,
     size: u64,
@@ -381,13 +427,20 @@ const Seal = extern struct {
 
     fn of(io: Io, file: Io.File, right: u64) !Seal {
         const stat = try file.stat(io);
-        return .{ .sum = right, .size = stat.size, .inode = @intCast(stat.inode), .mtime = @truncate(stat.mtime.nanoseconds), .ctime = @truncate(stat.ctime.nanoseconds) };
+        return .{
+            .sum = right,
+            .size = stat.size,
+            .inode = @intCast(stat.inode),
+            .mtime = @truncate(stat.mtime.nanoseconds),
+            .ctime = @truncate(stat.ctime.nanoseconds),
+        };
     }
 };
 
 const SealName = struct { bytes: [256]u8 = undefined };
+
 fn sealName(buf: *SealName, name: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(&buf.bytes, "{s}.seal", .{name}) catch error.NameTooLong;
+    return fmt.bufPrint(&buf.bytes, "{s}.seal", .{name}) catch error.NameTooLong;
 }
 
 fn seal(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !void {
@@ -404,7 +457,7 @@ fn sealed(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !boo
         else => return err,
     };
     const it: Seal = try .of(io, file, right);
-    return std.mem.eql(u8, found, dense.one(&it));
+    return mem.eql(u8, found, dense.one(&it));
 }
 
 fn container(comptime T: type, comptime name: []const u8) bool {
@@ -416,7 +469,7 @@ fn container(comptime T: type, comptime name: []const u8) bool {
 
 fn unsaved(comptime T: type, comptime name: []const u8) bool {
     if (!container(T, "unsaved")) return false;
-    for (T.unsaved) |x| if (std.mem.eql(u8, x, name)) return true;
+    for (T.unsaved) |x| if (mem.eql(u8, x, name)) return true;
     return false;
 }
 
@@ -472,19 +525,19 @@ fn plain(comptime T: type) bool {
 
 /// Gives the errors of an image that another program wrote the numbers of this one. Almost no image needs it, and one
 /// that does costs a page for each place.
-fn renumber(memory: []align(std.heap.page_size_min) u8, head: *const Header, own: []const ErrorNumber) !void {
+fn renumber(memory: []align(heap.page_size_min) u8, head: *const Header, own: []const ErrorNumber) !void {
     const theirs = @as([*]const ErrorNumber, @ptrCast(@alignCast(memory.ptr + head.numbers)))[0..own.len];
-    if (std.mem.eql(ErrorNumber, theirs, own)) return;
+    if (mem.eql(ErrorNumber, theirs, own)) return;
     const places = @as([*]const u64, @ptrCast(@alignCast(memory.ptr + head.errors)))[0..head.errors_len];
     for (places) |at| {
         const n: *ErrorNumber = @ptrCast(@alignCast(memory.ptr + at));
-        n.* = own[std.mem.findScalar(ErrorNumber, theirs, n.*) orelse return error.TornImage];
+        n.* = own[mem.findScalar(ErrorNumber, theirs, n.*) orelse return error.TornImage];
     }
 }
 
 pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_int) type {
     return struct {
-        memory: []align(std.heap.page_size_min) u8,
+        memory: []align(heap.page_size_min) u8,
         root: *T,
         /// Has a shared lock while the image is open, so that nobody removes it.
         file: Io.File,
@@ -494,7 +547,10 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
         /// `a` stands where the saved values held an allocator.
         pub fn open(io: Io, dir: Io.Dir, name: []const u8, key: Key, a: A) !?@This() {
             if (builtin.os.tag == .windows) return error.GapImageMapping;
-            const file = dir.openFile(io, name, .{ .lock = .shared, .lock_nonblocking = true }) catch |err| switch (err) {
+            const file = dir.openFile(io, name, .{
+                .lock = .shared,
+                .lock_nonblocking = true,
+            }) catch |err| switch (err) {
                 // Somebody who has it alone is removing it.
                 error.FileNotFound, error.WouldBlock => return null,
                 else => return err,
@@ -503,11 +559,18 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
             const size = std.math.cast(usize, try file.length(io)) orelse return error.TornImage;
             if (size < page or size % page != 0) return error.TornImage;
             // A hint: the system never replaces a mapping that is there.
-            const memory = try std.posix.mmap(@ptrFromInt(baseOf(layer)), size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+            const memory = try std.posix.mmap(
+                @ptrFromInt(baseOf(layer)),
+                size,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE },
+                file.handle,
+                0,
+            );
             errdefer std.posix.munmap(memory);
             const head: *const Header = @ptrCast(memory.ptr);
             if (head.magic != magic or head.len != size) return error.TornImage;
-            if (!std.mem.eql(u8, &head.key, &key)) return error.OtherImage;
+            if (!mem.eql(u8, &head.key, &key)) return error.OtherImage;
             if (@intFromPtr(memory.ptr) != baseOf(layer)) return error.ImageAddressTaken;
             if (!try sealed(io, dir, name, file, head.sum)) {
                 if (head.sum != sum(memory)) return error.TornImage;
@@ -527,15 +590,22 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
         /// How many words differ from `file`, which this was mapped from, but for those that `open` sets and those that `free.changes`.
         pub fn changed(self: @This(), a: A, file: []const u8, free: anytype) !usize {
             const head: *const Header = @ptrCast(self.memory.ptr);
-            var set: std.AutoHashMapUnmanaged(usize, void) = .empty;
+            var set: AutoHashMapUnmanaged(usize, void) = .empty;
             defer set.deinit(a);
-            for (@as([*]const u64, @ptrCast(@alignCast(self.memory.ptr + head.allocators)))[0..head.allocators_len]) |at| for (0..@sizeOf(A) / 8) |i| try set.put(a, at / 8 + i, {});
-            for (@as([*]const u64, @ptrCast(@alignCast(self.memory.ptr + head.errors)))[0..head.errors_len]) |at| try set.put(a, at / 8, {});
+            for (@as(
+                [*]const u64,
+                @ptrCast(@alignCast(self.memory.ptr + head.allocators)),
+            )[0..head.allocators_len]) |at| {
+                for (0..@sizeOf(A) / 8) |i| try set.put(a, at / 8 + i, {});
+            }
+            for (@as([*]const u64, @ptrCast(@alignCast(self.memory.ptr + head.errors)))[0..head.errors_len]) |at| {
+                try set.put(a, at / 8, {});
+            }
             if (file.len != self.memory.len) return error.OtherImage;
             var n: usize = 0;
             var at: usize = 0;
             while (at < file.len) : (at += 8) {
-                if (std.mem.eql(u8, file[at..][0..8], self.memory[at..][0..8]) or set.contains(at / 8)) continue;
+                if (mem.eql(u8, file[at..][0..8], self.memory[at..][0..8]) or set.contains(at / 8)) continue;
                 n += @intFromBool(!free.changes(@intFromPtr(self.memory.ptr) + at));
             }
             return n;
@@ -550,8 +620,24 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
 
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.
         /// `expected` is the size, if known.
-        pub fn save(above: anytype, strange: *?anyerror, below: []const []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
-            var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = a, .above = above, .below = below, .file = try .init(io, dir, name, expected) };
+        pub fn save(
+            above: anytype,
+            strange: *?anyerror,
+            below: []const []const u8,
+            a: A,
+            io: Io,
+            dir: Io.Dir,
+            name: []const u8,
+            key: Key,
+            root: *const T,
+            expected: usize,
+        ) !usize {
+            var w: Writer(@TypeOf(above), Errors, layer) = .{
+                .a = a,
+                .above = above,
+                .below = below,
+                .file = try .init(io, dir, name, expected),
+            };
             defer w.deinit();
             const own = w.image(key, T, root) catch |err| {
                 strange.* = w.strange;
@@ -563,7 +649,9 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
             defer file.close(io);
             // Another build may have replaced it since. That image is checked by whoever opens it.
             var head: Header = undefined;
-            if (try file.readPositionalAll(io, std.mem.asBytes(&head), 0) == @sizeOf(Header) and head.sum == own) try seal(io, dir, name, file, own);
+            if (try file.readPositionalAll(io, mem.asBytes(&head), 0) == @sizeOf(Header) and head.sum == own) {
+                try seal(io, dir, name, file, own);
+            }
             return w.file.len;
         }
     };
@@ -572,37 +660,41 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
 test "store.heap_image a mapped copy equals the original and can grow" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    const Node = struct { next: ?*@This() = null, name: []const u8, by: std.AutoHashMapUnmanaged(u32, []const u8) = .empty };
+    const Node = struct {
+        next: ?*@This() = null,
+        name: []const u8,
+        by: AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    };
     const Value = union(enum) { none, node: *Node, list: []const []const u8, pair: struct { u32, ?[:0]const u8 } };
     const Row = struct { id: u8, value: Value };
     const Root = struct {
         pub const unsaved = .{"read"};
         pub const pointed = .{"open"};
         a: A,
-        inner: ?*std.ArrayList(u64) = null,
+        inner: ?*ArrayList(u64) = null,
         read: *const fn () void,
         rows: std.MultiArrayList(Row) = .empty,
         same: []const Value,
-        open: std.ArrayList(u64) = .empty,
+        open: ArrayList(u64) = .empty,
         nothing: []const Node = &.{},
-        tight: std.AutoHashMapUnmanaged(u8, u8) = .empty,
+        tight: AutoHashMapUnmanaged(u8, u8) = .empty,
         after: []const u8 = "after",
         fn call() void {}
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var x: Node = .{ .name = "x" };
     var y: Node = .{ .name = "y", .next = &x };
     x.next = &y;
-    for (0..100) |i| try x.by.put(a, @intCast(i), try std.fmt.allocPrint(a, "{d}", .{i}));
+    for (0..100) |i| try x.by.put(a, @intCast(i), try fmt.allocPrint(a, "{d}", .{i}));
     const values = [_]Value{ .none, .{ .node = &x }, .{ .list = &.{ "a", "", "bc" } }, .{ .pair = .{ 7, "z" } } };
     var root: Root = .{ .a = a, .read = Root.call, .same = &values };
     for (values, 0..) |v, i| try root.rows.append(a, .{ .id = @intCast(i), .value = v });
     try root.open.append(a, 5);
     root.inner = &root.open;
     // A copy has no more room than it needs, so its block ends in padding.
-    var one: std.AutoHashMapUnmanaged(u8, u8) = .empty;
+    var one: AutoHashMapUnmanaged(u8, u8) = .empty;
     try one.put(a, 1, 1);
     root.tight = try one.clone(a);
 
@@ -618,7 +710,13 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         const image = (try It.open(t.io, tmp.dir, "i", key, a)).?;
         defer image.close();
         const r = image.root;
-        for (0..100) |i| if (r.same[1].node.by.get(@intCast(i))) |s| try t.expectEqual(i, try std.fmt.parseInt(usize, s, 10)) else return error.Missing;
+        for (0..100) |i| {
+            if (r.same[1].node.by.get(@intCast(i))) |s| {
+                try t.expectEqual(i, try fmt.parseInt(usize, s, 10));
+            } else {
+                return error.Missing;
+            }
+        }
         try t.expectEqual(r.same[1].node, r.rows.get(1).value.node);
         try t.expectEqual(r.same[1].node, r.same[1].node.next.?.next.?);
         try t.expectEqualStrings("bc", r.rows.get(2).value.list[2]);
@@ -644,7 +742,11 @@ test "store.heap_image a mapped copy equals the original and can grow" {
     try t.expectError(error.OtherImage, It.open(t.io, tmp.dir, "i", @splat(2), a));
     // Without the seal, or with a wrong one, the image itself is checked.
     for ([_]?[]const u8{ null, "", &@as([41]u8, @splat('x')) }) |bad| {
-        if (bad) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = "i.seal", .data = data }) else try tmp.dir.deleteFile(t.io, "i.seal");
+        if (bad) |data| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "i.seal", .data = data });
+        } else {
+            try tmp.dir.deleteFile(t.io, "i.seal");
+        }
         (try It.open(t.io, tmp.dir, "i", key, a)).?.close();
         try t.expectEqual(@sizeOf(Seal), (try tmp.dir.statFile(t.io, "i.seal", .{})).size);
     }
@@ -696,11 +798,19 @@ const Ending = struct {
         const first = for (it.file_write_streaming.data) |part| {
             if (part.len != 0) break part;
         } else it.file_write_streaming.header;
-        const torn = try under.vtable.operate(data, .{ .file_write_streaming = .{ .file = it.file_write_streaming.file, .data = &.{first[0 .. first.len / 2]} } });
+        const torn = try under.vtable.operate(data, .{ .file_write_streaming = .{
+            .file = it.file_write_streaming.file,
+            .data = &.{first[0 .. first.len / 2]},
+        } });
         return .{ .file_write_streaming = if (torn.file_write_streaming) |_| error.NoSpaceLeft else |err| err };
     }
 
-    fn create(data: ?*anyopaque, dir: Io.Dir, path: []const u8, o: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+    fn create(
+        data: ?*anyopaque,
+        dir: Io.Dir,
+        path: []const u8,
+        o: Io.Dir.CreateFileAtomicOptions,
+    ) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
         return if (over()) error.NoSpaceLeft else under.vtable.dirCreateFileAtomic(data, dir, path, o);
     }
 
@@ -726,7 +836,7 @@ test "store.heap_image a process that ends while it writes leaves the old image 
     const key: Key = @splat(1);
     // The file grows while it is written.
     const words: [100_000]u32 = @splat(3);
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]bool{ false, true }) |replaces| {
@@ -740,7 +850,18 @@ test "store.heap_image a process that ends while it writes leaves the old image 
             var ended = false;
             {
                 const root: Root = .{ .n = 2, .part = &words };
-                _ = It.save({}, &strange, &.{}, t.allocator, Ending.io(t.io, steps), tmp.dir, "i", key, &root, 0) catch |err| {
+                _ = It.save(
+                    {},
+                    &strange,
+                    &.{},
+                    t.allocator,
+                    Ending.io(t.io, steps),
+                    tmp.dir,
+                    "i",
+                    key,
+                    &root,
+                    0,
+                ) catch |err| {
                     try t.expect(err == error.NoSpaceLeft or err == error.InputOutput);
                     ended = true;
                 };
@@ -771,7 +892,11 @@ test "store.heap_image a process that ends while it writes leaves the old image 
 test "store.heap_image errors keep their names in a program that numbers them differently" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    const Root = struct { first: ?anyerror, list: []const union(enum) { err: anyerror, n: u32 }, none: ?anyerror = null };
+    const Root = struct {
+        first: ?anyerror,
+        list: []const union(enum) { err: anyerror, n: u32 },
+        none: ?anyerror = null,
+    };
     const Errors = error{ One, Two };
     const It = Image(Root, Errors, 0);
     var tmp = t.tmpDir(.{});
@@ -782,11 +907,18 @@ test "store.heap_image errors keep their names in a program that numbers them di
     const size = try It.save({}, &strange, &.{}, t.allocator, t.io, tmp.dir, "i", key, &root, 0);
 
     // As a program would have written it that has the numbers of both the other way round.
-    const bytes = try tmp.dir.readFileAllocOptions(t.io, "i", t.allocator, .limited(size + 1), .fromByteUnits(page), null);
+    const bytes = try tmp.dir.readFileAllocOptions(
+        t.io,
+        "i",
+        t.allocator,
+        .limited(size + 1),
+        .fromByteUnits(page),
+        null,
+    );
     defer t.allocator.free(bytes);
     const head: *Header = @ptrCast(bytes.ptr);
     const theirs: *[2]ErrorNumber = @ptrCast(@alignCast(bytes.ptr + head.numbers));
-    std.mem.swap(ErrorNumber, &theirs[0], &theirs[1]);
+    mem.swap(ErrorNumber, &theirs[0], &theirs[1]);
     head.sum = sum(bytes);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "i", .data = bytes });
     const image = (try It.open(t.io, tmp.dir, "i", key, t.allocator)).?;
@@ -797,7 +929,10 @@ test "store.heap_image errors keep their names in a program that numbers them di
     try t.expectEqual(null, image.root.none);
 
     const other: Root = .{ .first = error.Three, .list = &.{} };
-    try t.expectError(error.ImageError, It.save({}, &strange, &.{}, t.allocator, t.io, tmp.dir, "other", key, &other, 0));
+    try t.expectError(
+        error.ImageError,
+        It.save({}, &strange, &.{}, t.allocator, t.io, tmp.dir, "other", key, &other, 0),
+    );
     try t.expectEqual(error.Three, strange.?);
 }
 
@@ -820,7 +955,18 @@ test "store.heap_image a layer holds only what the one below does not have, and 
         const l = (try L.open(t.io, tmp.dir, "l", key, t.allocator)).?;
         defer l.close();
         l.root.count.n = 2;
-        const size = try U.save({}, &strange, &.{l.memory}, t.allocator, t.io, tmp.dir, "u", key, &.{ .count = .{ .it = l.root.count }, .same = l.root.count, .words = &.{ l.root.text[4..], "new" } }, 0);
+        const size = try U.save(
+            {},
+            &strange,
+            &.{l.memory},
+            t.allocator,
+            t.io,
+            tmp.dir,
+            "u",
+            key,
+            &.{ .count = .{ .it = l.root.count }, .same = l.root.count, .words = &.{ l.root.text[4..], "new" } },
+            0,
+        );
         try t.expect(size < long.len);
     }
     const l = (try L.open(t.io, tmp.dir, "l", key, t.allocator)).?;

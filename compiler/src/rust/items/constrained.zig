@@ -62,7 +62,8 @@ fn Named(comptime Q: type) type {
                 .alias => |a| switch (a.kind) {
                     // Its value says what it names.
                     .free => return w.visit(try fold.subst(ts, try w.q.typeOf(a.def), a.args)),
-                    .opaque_ => if (w.skip != .none or (w.own != Def.none and query.definer(w.q, a.def) == w.own)) return t,
+                    .opaque_ => if (w.skip != .none or (w.own != Def.none and query.definer(w.q, a.def) == w.own))
+                        return t,
                     .projection, .inherent => if (w.skip == .aliases) return t,
                 },
                 .ct_unevaluated => if (w.skip == .aliases) return t,

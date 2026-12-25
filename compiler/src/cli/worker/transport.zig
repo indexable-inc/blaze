@@ -2,6 +2,7 @@
 const std = @import("std");
 const c = std.c;
 const builtin = @import("builtin");
+const mem = std.mem;
 const darwin = builtin.os.tag == .macos;
 const supported = builtin.cpu.arch == .aarch64 and (darwin or builtin.os.tag == .linux);
 const now = @import("../../accel/platform.zig").now;
@@ -12,8 +13,8 @@ const marker = "__BLAZE_JIT_WORKER_FD";
 
 // Before CLI parsing, including in the Zig test runner. No process.Init yet.
 fn startup() callconv(.c) void {
-    const first = std.mem.span(c.environ[0] orelse return);
-    if (!std.mem.startsWith(u8, first, marker ++ "=")) return;
+    const first = mem.span(c.environ[0] orelse return);
+    if (!mem.startsWith(u8, first, marker ++ "=")) return;
     control = std.fmt.parseInt(c_int, first[marker.len + 1 ..], 10) catch return;
     if (control < 0) return;
     var kind: c_int = undefined;
@@ -21,8 +22,8 @@ fn startup() callconv(.c) void {
     if (c.getsockopt(control, c.SOL.SOCKET, c.SO.TYPE, &kind, &len) != 0 or kind != c.SOCK.STREAM) return;
     if (!closeOnExec(control)) c._exit(126);
     // Drop the private entry before a test can inspect or inherit it.
-    const env = std.mem.span(c.environ);
-    std.mem.copyForwards(?[*:0]u8, env, c.environ[1 .. env.len + 1]);
+    const env = mem.span(c.environ);
+    mem.copyForwards(?[*:0]u8, env, c.environ[1 .. env.len + 1]);
     @import("server.zig").serve() catch c._exit(125);
     c._exit(0);
 }
@@ -52,7 +53,7 @@ pub const Process = struct {
             break :blk @ptrCast(&path_buf);
         } else "/proc/self/exe";
         const argv = [_]?[*:0]const u8{ path, null };
-        const parent = std.mem.span(c.environ);
+        const parent = mem.span(c.environ);
         const a = std.heap.page_allocator;
         const env = try a.alloc(?[*:0]const u8, parent.len + 2);
         defer a.free(env);
@@ -87,7 +88,9 @@ pub const Process = struct {
                 if (fd == pair[0] or fd == pair[1] or c.fcntl(fd, c.F.GETFD) < 0) continue;
                 if (c.posix_spawn_file_actions_addinherit_np(&actions, fd) != 0) return error.WorkerActionsFailed;
             }
-            if (os.posix_spawn(&pid, path, @ptrCast(&actions), @ptrCast(&attr), &argv, env.ptr) != 0) return error.WorkerSpawnFailed;
+            if (os.posix_spawn(&pid, path, @ptrCast(&actions), @ptrCast(&attr), &argv, env.ptr) != 0) {
+                return error.WorkerSpawnFailed;
+            }
         } else {
             if (c.fcntl(pair[1], c.F.SETFD, @as(c_int, 0)) != 0) return error.WorkerSocketFailed;
             if (os.posix_spawn(&pid, path, null, null, &argv, env.ptr) != 0) return error.WorkerSpawnFailed;

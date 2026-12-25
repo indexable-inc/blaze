@@ -1,6 +1,6 @@
-//! The loops of a function as text, for `lab --loops`: what the form reads, and in which other way the turns could run. A line that
-//! starts with `L` is a loop, by the number of its head, and one with `B` a block with its place in the code. What follows a `|`
-//! is for people.
+//! The loops of a function as text, for `lab --loops`: what the form reads, and in which other way the turns could run.
+//! A line that starts with `L` is a loop, by the number of its head, and one with `B` a block with its place in the
+//! code. What follows a `|` is for people.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const loop_form = @import("loop_form.zig");
@@ -39,16 +39,20 @@ pub fn write(w: *W, a: A, f: *const ssa.Function, callees: ssa.CalleeFacts, star
             plan.new,
         });
         var any = false;
-        inline for (comptime std.meta.fieldNames(loop_plan.Needs)) |name| if (@field(plan.needs, name)) {
-            if (any) try w.writeByte(',');
-            any = true;
-            try w.writeAll(name);
-        };
+        inline for (comptime std.meta.fieldNames(loop_plan.Needs)) |name| {
+            if (@field(plan.needs, name)) {
+                if (any) try w.writeByte(',');
+                any = true;
+                try w.writeAll(name);
+            }
+        }
         if (!any) try w.writeByte('-');
         try w.print("\t{d}\t{d}\n", .{ form.blocks.len, form.insts });
         const t: Text = .{ .w = w, .f = f, .form = &form };
         try t.all(plan);
-        if (form.refused == null) if (try @import("loop_lanes.zig").refusal(a, r, &form)) |why| try w.print("| no lanes: {t}\n", .{why});
+        if (form.refused == null) {
+            if (try @import("loop_lanes.zig").refusal(a, r, &form)) |why| try w.print("| no lanes: {t}\n", .{why});
+        }
     }
 }
 
@@ -62,7 +66,9 @@ const Text = struct {
         const form = t.form;
         try w.writeAll("| blocks");
         for (form.blocks) |b| try w.print(" b{d}", .{b});
-        if (form.forks + form.steady != 0) try w.print(", {d} forks and {d} that never change", .{ form.forks, form.steady });
+        if (form.forks + form.steady != 0) {
+            try w.print(", {d} forks and {d} that never change", .{ form.forks, form.steady });
+        }
         try w.writeByte('\n');
         if (form.refused) |no| {
             try w.print("| refused: {t}", .{no.why});
@@ -76,7 +82,15 @@ const Text = struct {
             try t.step(c.step);
             try w.writeByte('\n');
         }
-        for (form.carried) |c| try w.print("| carries %{d}: {t}{s}{s}{s}\n", .{ c.phi, c.kind, if (c.sometimes) " in some turns" else "", if (c.running) ", read in each turn" else "", if (c.checked) ", checked" else "" });
+        for (form.carried) |c| {
+            try w.print("| carries %{d}: {t}{s}{s}{s}\n", .{
+                c.phi,
+                c.kind,
+                if (c.sometimes) " in some turns" else "",
+                if (c.running) ", read in each turn" else "",
+                if (c.checked) ", checked" else "",
+            });
+        }
         for (form.accesses, 0..) |x, k| {
             try w.print("| {s} {d}: {d} bytes, {t}", .{ if (x.write) "write" else "read", k, x.width, x.how });
             if (x.reach) |n| try w.print(" within {d}", .{n});
@@ -87,15 +101,22 @@ const Text = struct {
             try t.sum(x.place);
             try w.writeByte('\n');
         }
-        for (form.pairs) |p| if (p.how != .apart or p.within) {
-            try w.print("| write {d} and {d}: {t}", .{ p.write, p.other, p.how });
-            if (p.how == .later) try w.print(" by {d} turns", .{p.turns});
-            if (p.within) try w.writeAll(", and in the turn itself");
-            try w.writeByte('\n');
-        };
+        for (form.pairs) |p| {
+            if (p.how != .apart or p.within) {
+                try w.print("| write {d} and {d}: {t}", .{ p.write, p.other, p.how });
+                if (p.how == .later) try w.print(" by {d} turns", .{p.turns});
+                if (p.within) try w.writeAll(", and in the turn itself");
+                try w.writeByte('\n');
+            }
+        }
         for (form.exits) |e| {
-            try w.print("| leaves b{d} to b{d}{s}{s}, asks", .{ e.from, e.to, if (e.panics) " and stops" else "", if (e.always) "" else " in some turns" });
-            inline for (comptime std.meta.fieldNames(loop_form.Exit.Asks)) |name| if (@field(e.asks, name)) try w.print(" {s}", .{name});
+            try w.print("| leaves b{d} to b{d}{s}{s}, asks", .{
+                e.from,                             e.to,
+                if (e.panics) " and stops" else "", if (e.always) "" else " in some turns",
+            });
+            inline for (comptime std.meta.fieldNames(loop_form.Exit.Asks)) |name| {
+                if (@field(e.asks, name)) try w.print(" {s}", .{name});
+            }
             try t.value(e.cond);
             try w.writeByte('\n');
         }
@@ -136,7 +157,9 @@ const Text = struct {
         if (s.none()) return;
         try t.w.writeAll(" + turn * (");
         if (s.at != 0 or s.by == null) try t.w.print("{d}", .{@as(i64, @bitCast(s.at))});
-        if (s.by) |p| try t.w.print("{s}%{d} * {d}", .{ if (s.at != 0) " + " else "", p.value, @as(i64, @bitCast(p.times)) });
+        if (s.by) |p| {
+            try t.w.print("{s}%{d} * {d}", .{ if (s.at != 0) " + " else "", p.value, @as(i64, @bitCast(p.times)) });
+        }
         try t.w.writeByte(')');
     }
 };

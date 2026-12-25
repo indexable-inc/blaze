@@ -7,6 +7,8 @@ const Symbols = @import("symbols.zig").Symbols;
 const Symbol = @import("ids.zig").Symbol;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 const limit = 64 << 20;
 
 pub const edition = @import("edition.zig").cell;
@@ -34,12 +36,18 @@ pub fn expectParsed(a: A, in: @import("ids.zig").Edition, path: S, text: S) !voi
 }
 
 pub const Start = struct {
-    const live = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n";
+    const live =
+        "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n";
     const raw = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n";
 
     pub fn eval(comptime capacity: ?usize) S {
-        const storage = if (capacity) |n| std.fmt.comptimePrint("let mut __blaze_answer_storage = [0u8; {d}]; ", .{n}) else "";
-        return "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { " ++ storage ++ "Show::show({\n";
+        const storage = if (capacity) |n|
+            std.fmt.comptimePrint("let mut __blaze_answer_storage = [0u8; {d}]; ", .{n})
+        else
+            "";
+        return "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { " ++
+            storage ++
+            "Show::show({\n";
     }
 
     pub const call =
@@ -109,7 +117,15 @@ const Key = struct {
 };
 const Item = struct { key: Key, text: S, cell: usize };
 
-fn declaration(a: A, symbols: *Symbols, tree: *const tree_api.Tree, tokens: *const Tokens, n: tree_api.Index, text: S, index: usize) !?Item {
+fn declaration(
+    a: A,
+    symbols: *Symbols,
+    tree: *const tree_api.Tree,
+    tokens: *const Tokens,
+    n: tree_api.Index,
+    text: S,
+    index: usize,
+) !?Item {
     inline for ([_]tree_api.Tag{ .item_fn, .item_const, .item_struct, .item_enum, .item_union, .item_impl }) |tag| {
         if (tree.tag(n) == tag) {
             const node = tree.as(tag, n);
@@ -134,13 +150,20 @@ fn declaration(a: A, symbols: *Symbols, tree: *const tree_api.Tree, tokens: *con
 // A second impl for the same type would overlap even inside a nested block.
 // For a local nominal type, put a fresh definition and its impls in that
 // block together. The old type remains in scope in the older statements.
-fn implementation(a: A, symbols: *Symbols, tree: *const tree_api.Tree, tokens: *const Tokens, n: tree_api.Index, end: u32) !?Key {
+fn implementation(
+    a: A,
+    symbols: *Symbols,
+    tree: *const tree_api.Tree,
+    tokens: *const Tokens,
+    n: tree_api.Index,
+    end: u32,
+) !?Key {
     const f = tree.as(.item_impl, n);
     if (tree.tag(f.self) != .ty_path) return null;
     const path = tree.as(.path, tree.as(.ty_path, f.self).path);
     if (path.global == .yes or path.qself != .none or path.segments.len != 1) return null;
     const name = tokens.text.at(@backingInt(tree.token(tree.list(path.segments)[0])));
-    var key: std.ArrayList(u8) = .empty;
+    var key: ArrayList(u8) = .empty;
     // Read backwards past the body so a const argument can have braces.
     var depth: usize = 0;
     var open = end;
@@ -155,32 +178,43 @@ fn implementation(a: A, symbols: *Symbols, tree: *const tree_api.Tree, tokens: *
     }
     const start = @backingInt(tree.token(n));
     if (open <= start) return error.InvalidCellSyntax;
-    for (start..open) |i| try key.print(a, "{d}/{d} ", .{ @backingInt(tokens.tags[i]), @backingInt(tokens.text.at(i)) });
+    for (start..open) |i| {
+        try key.print(a, "{d}/{d} ", .{ @backingInt(tokens.tags[i]), @backingInt(tokens.text.at(i)) });
+    }
     // Separate inherent blocks can add different methods.
-    if (f.trait == .none) for (tree.list(f.items)) |m| {
-        if (tree.tag(m) == .item_fn) try key.print(a, "fn{d} ", .{@backingInt(tokens.text.at(@backingInt(tree.as(.item_fn, m).name)))});
-    };
+    if (f.trait == .none) {
+        for (tree.list(f.items)) |m| {
+            if (tree.tag(m) == .item_fn) {
+                try key.print(a, "fn{d} ", .{@backingInt(tokens.text.at(@backingInt(tree.as(.item_fn, m).name)))});
+            }
+        }
+    }
     return .{ .name = name, .kind = .implementation, .header = try symbols.intern(key.items) };
 }
+
 const Cell = struct {
     scope: bool = false,
     semi: bool = false,
     tail: ?u32 = null,
-    items: std.ArrayList(Item) = .empty,
+    items: ArrayList(Item) = .empty,
 
     fn read(a: A, symbols: *Symbols, text: S, index: usize) !Cell {
-        if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
+        if (mem.startsWith(u8, text, "#!") or mem.startsWith(u8, text, "\xef\xbb\xbf")) {
+            return error.UnsupportedCellHeader;
+        }
         var tokens = try lex(a, symbols, text, edition);
         for (tokens.tags, 0..) |tag, i| {
             if (tag != .ident and tag != .raw_ident) continue;
             const name = symbols.get(tokens.text.at(i));
-            if (std.mem.startsWith(u8, name, "__blaze_") or std.mem.eql(u8, name, "__BlazeReport")) return error.ReservedCellName;
+            if (mem.startsWith(u8, name, "__blaze_") or mem.eql(u8, name, "__BlazeReport")) {
+                return error.ReservedCellName;
+            }
         }
         var cell: Cell = .{};
         var parsed = try parse(a, &tokens, .stmts, 0);
         if (parsed.node == .none or parsed.tree.faults().len != 0) {
             // Accept a final let without a semicolon. The newline ends any line comment.
-            tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), edition);
+            tokens = try lex(a, symbols, try mem.concat(a, u8, &.{ text, "\n;" }), edition);
             parsed = try parse(a, &tokens, .stmts, 0);
             cell.semi = true;
         }
@@ -197,7 +231,7 @@ const Cell = struct {
             (tree.tag(last) == .stmt_macro and tree.as(.stmt_macro, last).semi == .no))
             cell.tail = starts.at(@backingInt(tree.token(last)));
         for (statements) |n| {
-            if (!std.mem.startsWith(u8, @tagName(tree.tag(n)), "item_")) continue;
+            if (!mem.startsWith(u8, @tagName(tree.tag(n)), "item_")) continue;
             cell.scope = true;
             if (try declaration(a, symbols, tree, &tokens, n, text, index)) |item| try cell.items.append(a, item);
         }
@@ -226,7 +260,15 @@ pub fn generateCli(a: A, cells: []const S, prelude: S, transient: []const bool) 
     return body(a, cells, prelude, transient, true, &.{}, null);
 }
 
-pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool, numbers: []const u32, probe: ?u32) !Source {
+pub fn body(
+    a: A,
+    cells: []const S,
+    prelude: S,
+    transient: []const bool,
+    cli: bool,
+    numbers: []const u32,
+    probe: ?u32,
+) !Source {
     if (cells.len == 0 or (transient.len != 0 and transient.len != cells.len)) return error.InvalidCellSyntax;
     if (cells.len > limit / @sizeOf(Source.Range) or prelude.len > limit) return error.SessionTooLarge;
     const symbols = try a.create(Symbols);
@@ -234,10 +276,10 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
     defer symbols.deinit();
     const starts = try a.alloc(u32, cells.len);
     const ranges = try a.alloc(Source.Range, cells.len);
-    var copies: std.ArrayList(Source.Copy) = .empty;
-    var active: std.ArrayList(Item) = .empty;
+    var copies: ArrayList(Source.Copy) = .empty;
+    var active: ArrayList(Item) = .empty;
     var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
     try out.appendSlice(a, if (cli) Start.live else Start.raw);
     var depth: usize = 1;
@@ -264,18 +306,23 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
                 try active.append(a, f);
             }
         }
-        if (replaced) for (active.items) |f| {
-            if (f.cell == i) continue;
-            if (f.key.kind != .value and !fresh.contains(f.key.name)) continue;
-            if (out.items.len >= limit or f.text.len >= limit - out.items.len) return error.SessionTooLarge;
-            try copies.append(a, .{
-                .start = @intCast(out.items.len),
-                .len = @intCast(f.text.len),
-                .original = .{ .cell = @intCast(f.cell + 1), .offset = @intCast(@intFromPtr(f.text.ptr) - @intFromPtr(cells[f.cell].ptr)) },
-            });
-            try out.appendSlice(a, f.text);
-            try out.append(a, '\n');
-        };
+        if (replaced) {
+            for (active.items) |f| {
+                if (f.cell == i) continue;
+                if (f.key.kind != .value and !fresh.contains(f.key.name)) continue;
+                if (out.items.len >= limit or f.text.len >= limit - out.items.len) return error.SessionTooLarge;
+                try copies.append(a, .{
+                    .start = @intCast(out.items.len),
+                    .len = @intCast(f.text.len),
+                    .original = .{
+                        .cell = @intCast(f.cell + 1),
+                        .offset = @intCast(@intFromPtr(f.text.ptr) - @intFromPtr(cells[f.cell].ptr)),
+                    },
+                });
+                try out.appendSlice(a, f.text);
+                try out.append(a, '\n');
+            }
+        }
         if (out.items.len > limit or text.len > limit - out.items.len) return error.SessionTooLarge;
         const newest = i + 1 == cells.len;
         if (newest) try out.appendSlice(a, "__blaze_begin();\n");
@@ -287,12 +334,20 @@ pub fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bo
             const name = try std.fmt.allocPrint(a, "r{d}", .{if (numbers.len == 0) i + 1 else numbers[i]});
             if (newest) result = name;
             const temporary = transient.len != 0 and transient[i];
-            // An ordinary let can extend the lifetime of a temporary in &expr.
-            // Naming an answer implicitly must not keep that temporary alive, or move a binding that the cell only names.
-            if (temporary) try out.appendSlice(a, "__blaze_show(__blaze_report, &(") else try out.print(a, "let {s} = ::std::convert::identity(", .{name});
+            // An ordinary let can extend the lifetime of a temporary in &expr. Naming an answer implicitly must not
+            // keep that temporary alive, or move a binding that the cell only names.
+            if (temporary) {
+                try out.appendSlice(a, "__blaze_show(__blaze_report, &(");
+            } else {
+                try out.print(a, "let {s} = ::std::convert::identity(", .{name});
+            }
             ranges[i].inserted = @intCast(out.items.len - starts[i] - split);
             try out.appendSlice(a, text[split..]);
-            if (temporary) try out.appendSlice(a, "\n))") else try out.print(a, "\n); __blaze_show(__blaze_report, &{s})", .{name});
+            if (temporary) {
+                try out.appendSlice(a, "\n))");
+            } else {
+                try out.print(a, "\n); __blaze_show(__blaze_report, &{s})", .{name});
+            }
             try out.append(a, ';');
             ranges[i].show_end = @intCast(out.items.len);
         }
@@ -319,11 +374,11 @@ test "rust.live source maps a tail after a statement and keeps the old callers" 
         last,
     }, "");
     try t.expectEqualStrings("r5", source.result.?);
-    try t.expectEqual(@as(usize, 2), std.mem.count(u8, source.text, caller));
-    try t.expectEqual(@as(usize, 1), std.mem.count(u8, source.text, "__blaze_begin();"));
-    const copy = std.mem.lastIndexOf(u8, source.text, caller).?;
+    try t.expectEqual(@as(usize, 2), mem.count(u8, source.text, caller));
+    try t.expectEqual(@as(usize, 1), mem.count(u8, source.text, "__blaze_begin();"));
+    const copy = mem.lastIndexOf(u8, source.text, caller).?;
     try t.expectEqualDeep(Source.Point{ .cell = 2, .offset = 3 }, source.origin(@intCast(copy + 3)).?);
-    const byte = std.mem.find(u8, source.text, "x + 1").?;
+    const byte = mem.find(u8, source.text, "x + 1").?;
     try t.expectEqual(@as(?u32, "let x = g(); ".len), source.offset(4, @intCast(byte)));
     try t.expect(source.offset(4, @intCast(byte - 1)) == null);
 }
@@ -336,7 +391,7 @@ test "rust.live source confines input to one cell" {
     try t.expectError(error.InvalidCellSyntax, generate(a, &.{"} fn escaped() {"}, ""));
     try t.expectError(error.ReservedCellName, generate(a, &.{"r#__blaze_end()"}, ""));
     const source = try generateWithTransient(a, &.{"vec![1].first()"}, "", &.{true});
-    try t.expect(std.mem.find(u8, source.text, "&(vec![1].first()") != null);
+    try t.expect(mem.find(u8, source.text, "&(vec![1].first()") != null);
 }
 
 test "rust.live result names survive gaps and undo" {
@@ -345,5 +400,5 @@ test "rust.live result names survive gaps and undo" {
     defer arena.deinit();
     const src = try body(arena.allocator(), &.{ "41", "r2 + 1" }, "", &.{}, true, &.{ 2, 5 }, null);
     try t.expectEqualStrings("r5", src.result.?);
-    try t.expect(std.mem.find(u8, src.text, "let r2 = ") != null);
+    try t.expect(mem.find(u8, src.text, "let r2 = ") != null);
 }

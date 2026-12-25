@@ -8,6 +8,7 @@ const Inst = ssa.Inst;
 const Function = ssa.Function;
 const NONE = ssa.NONE;
 const Id = ssa.ValueId;
+const mem = std.mem;
 
 pub fn runSroa(a: Allocator, f: *Function) !bool {
     return runSroaWithScratch(a, f, a);
@@ -32,7 +33,13 @@ fn seedArguments(f: *Function, tracked: Bits) void {
             if (ops[ptr] == .stack_alloc and @as(u64, aux[i]) + op.accessWidth() <= lhs[ptr]) continue;
             if (ops[ptr] != .param or aux[ptr] >= bases.len) return;
             written |= @as(u32, 1) << @intCast(aux[ptr]);
-        } else if (op.isSideEffecting() and op != .block and op != .jump and op != .branch and op != .ret and op != .trap) {
+        } else if (op.isSideEffecting() and
+            op != .block and
+            op != .jump and
+            op != .branch and
+            op != .ret and
+            op != .trap)
+        {
             // Includes volatile accesses (lowered as atomics), calls and unwind.
             return;
         }
@@ -92,6 +99,7 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 }
 
 const Trace = @import("../explain.zig").Trace;
+
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     const settled = runs(.aligned_slots) and try @import("aligned_slots.zig").run(f, scratch);
     var forwarded = try forwardSlots(a, f, scratch, trace) or settled;
@@ -106,7 +114,7 @@ pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace
 }
 
 fn wordsOf(a: Allocator, f: *Function, scratch: Allocator) !bool {
-    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    if (mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
     return @import("slot_words.zig").run(a, f, tracked, scratch);
@@ -124,7 +132,11 @@ fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
 
     var any_wide = false;
     for (ops, lhss) |op, ptr| {
-        if ((op == .load64 or op == .load32 or op == .load16) and ptr < n and tracked.get(ptr) and ops[ptr] == .stack_alloc) {
+        if ((op == .load64 or op == .load32 or op == .load16) and
+            ptr < n and
+            tracked.get(ptr) and
+            ops[ptr] == .stack_alloc)
+        {
             any_wide = true;
             break;
         }
@@ -168,7 +180,7 @@ fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
 }
 
 pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
-    if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    if (f.param_noalias_mask == 0 and mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
     const widened = runs(.halves) and try halves.widen(a, f, tracked, scratch);
@@ -230,7 +242,7 @@ pub fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Tra
 /// The eight bytes at `offset`, as their writers left them, or null when they are not one word of a value.
 fn writtenWord(f: *const Function, plan: *Plan, offset: u32, latest: []const Id) !?Id {
     const w = latest[0];
-    if (!std.mem.allEqual(Id, latest[0..8], w) or w == NONE) return null;
+    if (!mem.allEqual(Id, latest[0..8], w) or w == NONE) return null;
     if (w == Memory.UNWRITTEN) return try plan.emit(Inst.makeConst(.u64, 0));
     const store = f.insts.get(w);
     switch (store.op) {
@@ -247,7 +259,7 @@ fn forwardVector(f: *Function, plan: *Plan, i: Id, latest: [16]Id) !bool {
     const inst = f.insts.get(i);
     const w = latest[0];
     if (w != NONE and w != Memory.UNWRITTEN and f.insts.items(.op)[w] == .store128 and
-        std.mem.allEqual(Id, &latest, w))
+        mem.allEqual(Id, &latest, w))
     {
         _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = f.insts.items(.rhs)[w] });
         return true;
@@ -267,7 +279,11 @@ fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id,
     const off = inst.rhs;
     if (inst.ty != .u64) return false;
     const single = latest[0];
-    if (single != NONE and single != Memory.UNWRITTEN and ops[single] == .store128 and std.mem.allEqual(Id, latest[0..width], single)) {
+    if (single != NONE and
+        single != Memory.UNWRITTEN and
+        ops[single] == .store128 and
+        mem.allEqual(Id, latest[0..width], single))
+    {
         const within = off - f.insts.items(.aux)[single];
         if (within / 8 != (within + width - 1) / 8) return false;
         const half = try halves.unary(plan, if (within < 8) .vword0 else .vword1, f.insts.items(.rhs)[single]);
@@ -297,7 +313,7 @@ fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id,
                 packed_value = if (lane == 0) part else try plan.binary(.bit_or, packed_value, part);
             }
         }
-    } else if (std.mem.allEqual(Id, latest[0..width], latest[0])) {
+    } else if (mem.allEqual(Id, latest[0..width], latest[0])) {
         const store = f.insts.get(latest[0]);
         const shift = (off - store.aux) * 8;
         if (width == 1 and store.op == .store64) {
@@ -395,7 +411,7 @@ fn packLanes(f: *Function, root: Id) ?[8]Id {
 
 fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const ops = f.insts.items(.op);
-    if (std.mem.findScalar(ssa.Op, ops, .shl) == null or std.mem.findScalar(ssa.Op, ops, .bit_or) == null) return false;
+    if (mem.findScalar(ssa.Op, ops, .shl) == null or mem.findScalar(ssa.Op, ops, .bit_or) == null) return false;
     var plan: Plan = .{ .a = scratch, .base = ops.len };
     defer plan.deinit();
     for (ops, 0..) |op, i| {
@@ -467,7 +483,9 @@ const Bit = struct {
     fn earlier(b: Bit, f: *Function, src: []const ByteSource, depth: u32) ?Bit {
         const v = uncopy(f, b.of);
         if (v != b.of) return .{ .of = v, .at = b.at };
-        if (src.len != 0 and src[v].word != NONE) return if (b.at < 8) .{ .of = src[v].word, .at = 8 * @as(u32, src[v].lane) + b.at } else zero;
+        if (src.len != 0 and src[v].word != NONE) {
+            return if (b.at < 8) .{ .of = src[v].word, .at = 8 * @as(u32, src[v].lane) + b.at } else zero;
+        }
         const x = f.insts.get(v);
         if (x.op == .const_u64) return if (x.constVal() >> @intCast(b.at) & 1 == 0) zero else null;
         if (x.ty != .u64) return null;
@@ -484,7 +502,9 @@ const Bit = struct {
                 return if (m >> @intCast(b.at) & 1 == 0) zero else .{ .of = other, .at = b.at };
             },
             .bit_or => for ([_]Id{ x.lhs, x.rhs }, [_]Id{ x.rhs, x.lhs }) |side, other| {
-                if (depth != 0 and (Bit{ .of = side, .at = b.at }).is(zero, f, src, depth - 1)) return .{ .of = other, .at = b.at };
+                if (depth != 0 and (Bit{ .of = side, .at = b.at }).is(zero, f, src, depth - 1)) {
+                    return .{ .of = other, .at = b.at };
+                }
             },
             else => {},
         }
@@ -508,18 +528,26 @@ const Bit = struct {
 
 /// Whether the byte `vals[k]` is bits 4 to 11 of halfword `k` of `word`.
 fn middles(f: *Function, src: []const ByteSource, vals: []const Id, word: Id) bool {
-    for (vals, 0..) |val, k| for (0..8) |i| {
-        const at: u32 = @intCast(i);
-        if (!(Bit{ .of = val, .at = at }).is(.{ .of = word, .at = @intCast(16 * k + 4 + i) }, f, src, Bit.nested)) return false;
-    };
+    for (vals, 0..) |val, k| {
+        for (0..8) |i| {
+            const at: u32 = @intCast(i);
+            if (!(Bit{ .of = val, .at = at }).is(.{ .of = word, .at = @intCast(16 * k + 4 + i) }, f, src, Bit.nested)) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
 fn tryPackShrn4(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan) !bool {
     // Without store8, higher bits would spill into the next lanes.
-    if (src.len == 0) for (vals, 0..) |val, k| for (8..@max(8, 64 - 8 * k)) |at| {
-        if (!(Bit{ .of = val, .at = @intCast(at) }).is(.zero, f, src, Bit.nested)) return false;
-    };
+    if (src.len == 0) {
+        for (vals, 0..) |val, k| {
+            for (8..@max(8, 64 - 8 * k)) |at| {
+                if (!(Bit{ .of = val, .at = @intCast(at) }).is(.zero, f, src, Bit.nested)) return false;
+            }
+        }
+    }
     var words: [2]Id = undefined;
     for (&words, [_][]const Id{ vals[0..4], vals[4..8] }) |*word, half| {
         var b: Bit = .{ .of = half[0], .at = 0 };
@@ -560,9 +588,9 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     _ = try @import("pipeline.zig").optimizeFunc(a, &f);
     try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
-    try t.expect(std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
-    try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
-    try t.expect(std.mem.findScalar(ssa.Op, ops, .load8) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .load64) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .load8) == null);
 
     // Multi-run packing with a nonzero source offset inside a wide store must not index `bytes` out of bounds.
     var b2 = try ssa.SsaBuilder.init(a, "multi_run_off", &.{ .u64, .u64 }, .u64);
@@ -578,7 +606,7 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     defer f2.deinit(a);
     _ = try @import("pipeline.zig").optimizeFunc(a, &f2);
     try ssa.validateFunc(a, &f2, null);
-    try t.expect(std.mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
+    try t.expect(mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
 }
 
 test "sroa gives up on a vector of which only half is known and leaves nothing behind" {
@@ -601,8 +629,8 @@ test "sroa gives up on a vector of which only half is known and leaves nothing b
         try t.expect(try runSroa(a, &f));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load8));
-        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load128));
+        try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .load8));
+        try t.expectEqual(1, mem.countScalar(ssa.Op, ops, .load128));
         // The low half was taken for zero, which nothing needs. The mask of the byte is another number.
         for (f.insts.items(.op), 0..) |op, i| if (op == .const_u64) try t.expect(f.insts.get(i).constVal() != 0);
     }

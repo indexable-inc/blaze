@@ -3,6 +3,7 @@
 const std = @import("std");
 const WorkPool = @import("work_pool.zig").WorkPool;
 const WorkerCtx = @import("work_pool.zig").WorkerCtx;
+const atomic = std.atomic;
 
 pub const Team = struct {
     /// Null inside a job of the pool, which cannot dispatch again.
@@ -22,7 +23,7 @@ pub const Team = struct {
             for (0..count) |i| func(ctx, 0, i);
             return;
         };
-        const Shared = struct { next: std.atomic.Value(usize) = .init(0), count: usize, ctx: @TypeOf(ctx) };
+        const Shared = struct { next: atomic.Value(usize) = .init(0), count: usize, ctx: @TypeOf(ctx) };
         var shared: Shared = .{ .count = count, .ctx = ctx };
         p.parallelFor(p.threadCount(), &shared, struct {
             fn run(s: *Shared, lane: usize, _: *WorkerCtx) void {
@@ -40,13 +41,13 @@ test "rust.session a team visits each item once" {
     const t = std.testing;
     const pool = try WorkPool.init(t.allocator, t.io, 4);
     defer pool.deinit();
-    var seen: [1000]std.atomic.Value(u8) = @splat(.init(0));
+    var seen: [1000]atomic.Value(u8) = @splat(.init(0));
     const visit = struct {
-        fn visit(s: []std.atomic.Value(u8), lane: usize, i: usize) void {
+        fn visit(s: []atomic.Value(u8), lane: usize, i: usize) void {
             std.debug.assert(lane < 4);
             _ = s[i].fetchAdd(1, .monotonic);
         }
     }.visit;
-    for ([_]Team{ .{}, .{ .pool = pool } }) |team| team.each(seen.len, @as([]std.atomic.Value(u8), &seen), visit);
+    for ([_]Team{ .{}, .{ .pool = pool } }) |team| team.each(seen.len, @as([]atomic.Value(u8), &seen), visit);
     for (&seen) |*s| try t.expectEqual(2, s.load(.monotonic));
 }

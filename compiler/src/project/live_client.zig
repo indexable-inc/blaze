@@ -10,7 +10,9 @@ pub const Reply = wire.Reply;
 
 fn pair() ![2]c_int {
     var fds: [2]c_int = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM | (if (os == .macos) 0 else c.SOCK.CLOEXEC), 0, &fds) != 0) return error.HostPipe;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM | (if (os == .macos) 0 else c.SOCK.CLOEXEC), 0, &fds) != 0) {
+        return error.HostPipe;
+    }
     errdefer for (fds) |fd| {
         _ = c.close(fd);
     };
@@ -20,6 +22,7 @@ fn pair() ![2]c_int {
     }
     return fds;
 }
+
 fn file(fd: c_int) std.Io.File {
     return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
@@ -50,25 +53,42 @@ pub const Client = struct {
         const out = try pair();
         defer _ = c.close(out[1]);
         errdefer _ = c.close(out[0]);
-        return .{ .host = try confined.startHost(a, io, may, blaze, file(in[0]), file(out[1])), .io = io, .input = in[1], .output = out[0], .frame = f, .slots = slots };
+        return .{
+            .host = try confined.startHost(a, io, may, blaze, file(in[0]), file(out[1])),
+            .io = io,
+            .input = in[1],
+            .output = out[0],
+            .frame = f,
+            .slots = slots,
+        };
     }
+
     pub fn close(self: *Client) !u8 {
         _ = c.close(self.input);
         _ = c.close(self.output);
         return self.host.wait(self.io);
     }
+
     fn request(self: *Client, op: wire.Op) !void {
         self.frame.len = 0;
         try self.frame.put(u8, @backingInt(op));
     }
+
     fn exchange(self: *Client) !Reply {
         try self.frame.send(self.input);
         return self.receive();
     }
+
     fn receive(self: *Client) !Reply {
         const f = self.frame;
         if (!try f.receive(self.output)) return error.HostPipe;
-        var r: Reply = .{ .status = try f.tag(wire.Status), .depth = try f.get(u32), .memory = try f.get(u64), .slots = try f.slots(self.slots), .code = try f.get(u32) };
+        var r: Reply = .{
+            .status = try f.tag(wire.Status),
+            .depth = try f.get(u32),
+            .memory = try f.get(u64),
+            .slots = try f.slots(self.slots),
+            .code = try f.get(u32),
+        };
         const signal = try f.get(u32);
         if (signal != 0) r.signal = signal;
         const exit = try f.get(u16);
@@ -81,6 +101,7 @@ pub const Client = struct {
         try f.finish();
         return r;
     }
+
     pub fn run(self: *Client, path: []const u8, slots: []const Slot, limits: Limits) !Reply {
         if (self.requester) |fd| if (try disconnected(fd, -1, 0)) return error.CellCancelled;
         try self.request(if (self.requester == null) .run else if (self.observer != null) .watch else .trial);
@@ -95,6 +116,7 @@ pub const Client = struct {
         try f.send(self.input);
         return self.guarded(fd);
     }
+
     fn guarded(self: *Client, fd: c_int) !Reply {
         const f = self.frame;
         var lost = false;
@@ -110,7 +132,11 @@ pub const Client = struct {
             const observer = self.observer orelse return error.HostFrame;
             if (failure == null) {
                 const err = r.stderr.len != 0;
-                observer.output(observer.context, if (err) .Err else .Out, if (err) r.stderr else r.output) catch |why| {
+                observer.output(
+                    observer.context,
+                    if (err) .Err else .Out,
+                    if (err) r.stderr else r.output,
+                ) catch |why| {
                     failure = why;
                 };
             }
@@ -124,6 +150,7 @@ pub const Client = struct {
         try self.request(if (try disconnected(fd, -1, 0)) .cancel else .commit);
         return self.exchange();
     }
+
     fn disconnected(fd: c_int, response: c_int, timeout: c_int) !bool {
         var poll = [_]c.pollfd{
             .{ .fd = fd, .events = c.POLL.IN, .revents = 0 },
@@ -135,14 +162,17 @@ pub const Client = struct {
             if (c.errno(n) != .INTR) return error.HostPipe;
         }
     }
+
     pub fn state(self: *Client) !Reply {
         try self.request(.state);
         return self.exchange();
     }
+
     pub fn undo(self: *Client) !Reply {
         try self.request(.undo);
         return self.exchange();
     }
+
     pub fn quit(self: *Client) !Reply {
         try self.request(.quit);
         return self.exchange();

@@ -15,6 +15,13 @@ const S = []const u8;
 const Wait = @import("../project/shared.zig").Shared.Wait;
 const path = std.fs.path;
 const carry = @import("carry.zig");
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
+const process = std.process;
+
+const answers_name = "answers";
 
 pub const Slot = extern struct {
     /// Place in `todo` plus one, or one of the two below.
@@ -58,21 +65,27 @@ pub const Slot = extern struct {
         s.enter(.graph);
         @atomicStore(u32, &s.crate, crate, .release);
     }
+
     pub fn beginSysroot(s: *Slot) void {
         s.begin(sysroot);
     }
+
     pub fn beginCrate(s: *Slot, i: usize) void {
         s.begin(@intCast(i + 1));
     }
+
     pub fn enter(s: *Slot, rung: Rung) void {
         @atomicStore(u32, &s.rung, @backingInt(rung), .monotonic);
     }
+
     pub fn at(s: *const Slot) Rung {
         return @fromBackingInt(@intCast(@atomicLoad(u32, &s.rung, .monotonic)));
     }
+
     pub fn late(s: *const Slot) bool {
         return @atomicLoad(u32, &s.over, .monotonic) == 3;
     }
+
     pub fn end(s: *Slot) void {
         if (s.doing() != idle) {
             s.busy_ns += now() - s.since;
@@ -80,9 +93,11 @@ pub const Slot = extern struct {
         }
         @atomicStore(u32, &s.crate, idle, .release);
     }
+
     fn doing(s: *const Slot) u32 {
         return @atomicLoad(u32, &s.crate, .acquire);
     }
+
     fn isCrate(crate: u32) bool {
         return crate != idle and crate != sysroot;
     }
@@ -127,21 +142,21 @@ pub const Part = struct {
     answers_at: ?S,
     answers: ?*carry.Answers = null,
 
-    /// Parses `todo`: a line for the limit in G instructions, whether to score the library and whether to keep answers, then names,
-    /// each with the inputs of the last score where that still counts.
+    /// Parses `todo`: a line for the limit in G instructions, whether to score the library and whether to keep answers,
+    /// then names, each with the inputs of the last score where that still counts.
     pub fn open(a: A, io: Io, dir: S, stage: @import("names.zig").Stage) !Part {
         const text = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, "todo" }), a, .limited(16 << 20));
-        var lines = std.mem.tokenizeScalar(u8, text, '\n');
-        var head = std.mem.splitScalar(u8, lines.next() orelse return error.InvalidTodo, ' ');
-        const giga = try std.fmt.parseInt(u32, head.first(), 10);
-        const sysroot = std.mem.eql(u8, head.next() orelse return error.InvalidTodo, "sysroot");
-        const answers = std.mem.eql(u8, head.next() orelse return error.InvalidTodo, "answers");
-        var names: std.ArrayList(S) = .empty;
-        var unless: std.ArrayList(u64) = .empty;
+        var lines = mem.tokenizeScalar(u8, text, '\n');
+        var head = mem.splitScalar(u8, lines.next() orelse return error.InvalidTodo, ' ');
+        const giga = try fmt.parseInt(u32, head.first(), 10);
+        const sysroot = mem.eql(u8, head.next() orelse return error.InvalidTodo, "sysroot");
+        const answers = mem.eql(u8, head.next() orelse return error.InvalidTodo, answers_name);
+        var names: ArrayList(S) = .empty;
+        var unless: ArrayList(u64) = .empty;
         while (lines.next()) |line| {
-            var parts = std.mem.splitScalar(u8, line, ' ');
+            var parts = mem.splitScalar(u8, line, ' ');
             try names.append(a, parts.first());
-            try unless.append(a, try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTodo, 16));
+            try unless.append(a, try fmt.parseInt(u64, parts.next() orelse return error.InvalidTodo, 16));
         }
         const file = try Io.Dir.cwd().openFile(io, try path.join(a, &.{ dir, "slots" }), .{ .mode = .read_write });
         const journal = try Io.Dir.cwd().openFile(io, try path.join(a, &.{ dir, "journal" }), .{ .mode = .write_only });
@@ -157,13 +172,13 @@ pub const Part = struct {
             .journal = journal,
             .end = try journal.length(io),
             .limit = @as(u64, giga) * 1_000_000_000,
-            .answers_at = if (answers) try path.join(a, &.{ dir, "answers" }) else null,
+            .answers_at = if (answers) try path.join(a, &.{ dir, answers_name }) else null,
         };
     }
 
     /// Appends one root. It is settled here, on the lane that has it.
     pub fn record(p: *Part, group: ledger.Group, root: *ledger.Root) !void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = heap.ArenaAllocator.init(heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const name = path.basename(root.dir);
@@ -177,7 +192,7 @@ pub const Part = struct {
         try out.writer.writeInt(u64, 0, .little);
         try ledger.write(a, &out.writer, &table);
         const bytes = out.written();
-        std.mem.writeInt(u64, bytes[0..8], bytes.len - 8, .little);
+        mem.writeInt(u64, bytes[0..8], bytes.len - 8, .little);
         try p.lock.lock(p.io);
         defer p.lock.unlock(p.io);
         try p.journal.writePositionalAll(p.io, bytes, p.end);
@@ -198,11 +213,11 @@ pub const Part = struct {
         while (!p.finished.load(.acquire)) {
             p.io.sleep(.fromMilliseconds(50), .awake) catch return;
             // Nobody reads the journal of a worker whose parent is gone.
-            if (parentId() != parent) std.process.exit(1);
+            if (parentId() != parent) process.exit(1);
             p.mark();
             if (p.stuck()) {
-                p.map.write(p.io) catch std.process.exit(1);
-                std.process.exit(over_exit);
+                p.map.write(p.io) catch process.exit(1);
+                process.exit(over_exit);
             }
         }
     }
@@ -210,10 +225,12 @@ pub const Part = struct {
     fn mark(p: *Part) void {
         for (p.slots, 0..) |*s, lane| {
             const crate = s.doing();
-            if (crate != Slot.idle) if (@as(Work, @bitCast(s.work)).blocked()) |yes| {
-                s.looks += 1;
-                s.blocked += @intFromBool(yes);
-            };
+            if (crate != Slot.idle) {
+                if (@as(Work, @bitCast(s.work)).blocked()) |yes| {
+                    s.looks += 1;
+                    s.blocked += @intFromBool(yes);
+                }
+            }
             if (!Slot.isCrate(crate) or s.over == 1) continue;
             const work: Work = @bitCast(s.work);
             const spent = work.done() -| s.from;
@@ -281,11 +298,33 @@ pub const Workers = struct {
     /// When the last line of progress was printed.
     said: u64,
 
-    pub fn init(a: A, io: Io, corpus: S, dir: S, stage: @import("names.zig").Stage, limit: u32, total: usize, w: *Io.Writer) !Workers {
+    pub fn init(
+        a: A,
+        io: Io,
+        corpus: S,
+        dir: S,
+        stage: @import("names.zig").Stage,
+        limit: u32,
+        total: usize,
+        w: *Io.Writer,
+    ) !Workers {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, dir);
-        cwd.deleteFile(io, try path.join(a, &.{ dir, "answers" })) catch |err| if (err != error.FileNotFound) return err;
-        return .{ .a = a, .io = io, .corpus = corpus, .dir = dir, .stage = stage, .limit = limit, .total = total, .w = w, .started = now(), .said = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
+        cwd.deleteFile(io, try path.join(a, &.{ dir, answers_name })) catch |err|
+            if (err != error.FileNotFound) return err;
+        return .{
+            .a = a,
+            .io = io,
+            .corpus = corpus,
+            .dir = dir,
+            .stage = stage,
+            .limit = limit,
+            .total = total,
+            .w = w,
+            .started = now(),
+            .said = now(),
+            .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }),
+        };
     }
 
     /// Prints a line each 30 s while the worker is at work. Its caller does not write meanwhile.
@@ -305,9 +344,10 @@ pub const Workers = struct {
                 g.line() catch return;
             }
         }
+
         fn line(g: *Progress) !void {
             const p = g.p;
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = heap.ArenaAllocator.init(heap.smp_allocator);
             defer arena.deinit();
             var fresh: ledger.Table = .initFill(.empty);
             const journal = try p.unread(arena.allocator(), g.at);
@@ -315,7 +355,10 @@ pub const Workers = struct {
             g.at += journal.len;
             g.n += fresh.getPtr(.corpus).count();
             const s = @as(f64, @floatFromInt(now() - p.started)) / std.time.ns_per_s;
-            try p.w.print("{d} of {d} crates, {d:.0} s, {d:.1} crates/s\n", .{ g.n, p.total, s, @as(f64, @floatFromInt(g.n)) / s });
+            try p.w.print("{d} of {d} crates, {d:.0} s, {d:.1} crates/s\n", .{
+                g.n,                              p.total, s,
+                @as(f64, @floatFromInt(g.n)) / s,
+            });
             try p.w.flush();
         }
     };
@@ -330,7 +373,11 @@ pub const Workers = struct {
     pub fn run(p: *Workers, names: []const S, sysroot: bool, jobs: u32) !End {
         const cwd = Io.Dir.cwd();
         var todo = Io.Writer.Allocating.init(p.a);
-        try todo.writer.print("{d} {s} {s}\n", .{ p.limit, if (sysroot) "sysroot" else "-", if (p.answers) "answers" else "-" });
+        try todo.writer.print("{d} {s} {s}\n", .{
+            p.limit,
+            if (sysroot) "sysroot" else "-",
+            if (p.answers) answers_name else "-",
+        });
         for (names) |name| try todo.writer.print("{s} {x}\n", .{ name, p.unless.get(name) orelse 0 });
         const files = [_]S{ "todo", "slots" };
         var paths: [files.len]S = undefined;
@@ -339,22 +386,22 @@ pub const Workers = struct {
             try cwd.writeFile(p.io, .{ .sub_path = at.*, .data = text });
         }
         const start = now();
-        var argv: std.ArrayList(S) = .empty;
+        var argv: ArrayList(S) = .empty;
         try argv.appendSlice(p.a, &.{
-            try std.process.executablePathAlloc(p.io, p.a),
-            try std.fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
-            try std.fmt.allocPrint(p.a, "--stage={t}", .{p.stage}),
-            try std.fmt.allocPrint(p.a, "--target={s}", .{p.target}),
-            try std.fmt.allocPrint(p.a, "--jobs={d}", .{jobs}),
+            try process.executablePathAlloc(p.io, p.a),
+            try fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
+            try fmt.allocPrint(p.a, "--stage={t}", .{p.stage}),
+            try fmt.allocPrint(p.a, "--target={s}", .{p.target}),
+            try fmt.allocPrint(p.a, "--jobs={d}", .{jobs}),
             p.corpus,
         });
-        if (p.bodies) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--bodies={s}", .{at}));
+        if (p.bodies) |at| try argv.append(p.a, try fmt.allocPrint(p.a, "--bodies={s}", .{at}));
         if (p.seed_only) try argv.append(p.a, "--seed-only");
-        if (p.from) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--from={s}", .{at}));
-        if (@import("mod.zig").second_file) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--second={s}", .{at}));
-        if (p.forms) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--forms={s}", .{at}));
-        if (p.together) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--together={s}", .{at}));
-        var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = argv.items });
+        if (p.from) |at| try argv.append(p.a, try fmt.allocPrint(p.a, "--from={s}", .{at}));
+        if (@import("mod.zig").second_file) |at| try argv.append(p.a, try fmt.allocPrint(p.a, "--second={s}", .{at}));
+        if (p.forms) |at| try argv.append(p.a, try fmt.allocPrint(p.a, "--forms={s}", .{at}));
+        if (p.together) |at| try argv.append(p.a, try fmt.allocPrint(p.a, "--together={s}", .{at}));
+        var child = try process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = argv.items });
         var progress: Progress = .{ .p = p, .at = p.end, .n = p.crates };
         const thread = try std.Thread.spawn(.{}, Progress.run, .{&progress});
         const term = blk: {
@@ -384,7 +431,7 @@ pub const Workers = struct {
         };
         const slots = try cwd.readFileAlloc(p.io, paths[1], p.a, .limited(slots_size + 1));
         if (slots.len != slots_size) return error.InvalidSlots;
-        @memcpy(std.mem.asBytes(&end.slots), slots);
+        @memcpy(mem.asBytes(&end.slots), slots);
         p.spent.add(&end.slots, start, jobs);
         return end;
     }
@@ -392,7 +439,12 @@ pub const Workers = struct {
     /// What the workers were told, for the ledger. Empty when they kept nothing.
     pub fn kept(p: *Workers) !S {
         if (!p.answers) return "";
-        return Io.Dir.cwd().readFileAlloc(p.io, try path.join(p.a, &.{ p.dir, "answers" }), p.a, .limited(4 << 30)) catch |err| if (err == error.FileNotFound) "" else err;
+        return Io.Dir.cwd().readFileAlloc(
+            p.io,
+            try path.join(p.a, &.{ p.dir, answers_name }),
+            p.a,
+            .limited(4 << 30),
+        ) catch |err| if (err == error.FileNotFound) "" else err;
     }
 
     /// Not after an error: the journal has what was scored.
@@ -427,7 +479,12 @@ const Spent = struct {
             const busy = slot.busy_ns + if (slot.doing() == Slot.idle) 0 else end -| slot.since;
             s.busy_ns += busy;
             if (slot.doing() == Slot.idle) s.ran_ns += slot.ran_ns;
-            if (slot.looks != 0) s.blocked_ns += @trunc(@as(f64, @floatFromInt(busy)) * @as(f64, @floatFromInt(slot.blocked)) / @as(f64, @floatFromInt(slot.looks)));
+            if (slot.looks != 0) {
+                s.blocked_ns += @trunc(@as(f64, @floatFromInt(busy)) * @as(
+                    f64,
+                    @floatFromInt(slot.blocked),
+                ) / @as(f64, @floatFromInt(slot.looks)));
+            }
             s.waited_ns += slot.wait.ns;
             s.made += slot.made;
             s.read += slot.read;
@@ -443,14 +500,37 @@ const Spent = struct {
                 return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
             }
         }.seconds;
-        try w.print("{d} workers, lanes {d:.0} s: {d:.0} with a crate, which is {d:.0} running, {d:.0} blocked ({d:.0} of that for another lane's crate) and the rest without a core; processors in all {d:.0} s\n", .{ s.workers, f(s.lanes_ns), f(s.busy_ns), f(s.ran_ns), f(s.blocked_ns), f(s.waited_ns), f(processor(.children) orelse 0) });
-        if (s.made + s.read != 0) try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ s.made, s.read });
-        if (s.carried != 0) try w.print("code rung: {d} instances were taken over and {d} were made, which saved {d:.1} G instructions that the table counts as the earlier score did\n", .{ s.carried, s.instances, @as(f64, @floatFromInt(s.saved)) / 1e9 });
+        try w.print(
+            "{d} workers, lanes {d:.0} s: {d:.0} with a crate, which is {d:.0} running, {d:.0} blocked ({d:.0} of that for another lane's crate) and the rest without a core; processors in all {d:.0} s\n",
+            .{
+                s.workers,                        f(s.lanes_ns),   f(s.busy_ns),
+                f(s.ran_ns),                      f(s.blocked_ns), f(s.waited_ns),
+                f(processor(.children) orelse 0),
+            },
+        );
+        if (s.made + s.read != 0) {
+            try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ s.made, s.read });
+        }
+        if (s.carried != 0) {
+            try w.print(
+                "code rung: {d} instances were taken over and {d} were made, which saved {d:.1} G instructions that the table counts as the earlier score did\n",
+                .{ s.carried, s.instances, @as(f64, @floatFromInt(s.saved)) / 1e9 },
+            );
+        }
     }
 };
 
 /// Puts a root for each name and for the library into `table`. `workers.run(names, sysroot, jobs)` starts one worker.
-pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit: u32, w: *Io.Writer, table: *ledger.Table) !void {
+pub fn score(
+    a: A,
+    workers: anytype,
+    src: S,
+    all: []const S,
+    jobs: u32,
+    limit: u32,
+    w: *Io.Writer,
+    table: *ledger.Table,
+) !void {
     const corpus = table.getPtr(.corpus);
     const units = table.getPtr(.sysroot);
     var left = try a.dupe(S, all);
@@ -464,15 +544,17 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit: u
         const end = try workers.run(part, library, width);
         try ledger.join(a, end.journal, table);
         workers.crates = corpus.count();
-        for (corpus.keys()[before..], corpus.values()[before..]) |name, *root| for (root.rows.bad.items) |row| {
-            if (std.mem.eql(u8, row.reason, late)) try tell(w, name, root.dir, row);
-        };
+        for (corpus.keys()[before..], corpus.values()[before..]) |name, *root| {
+            for (root.rows.bad.items) |row| {
+                if (mem.eql(u8, row.reason, late)) try tell(w, name, root.dir, row);
+            }
+        }
         if (units.count() == 0) {
             const rung = std.enums.fromInt(Rung, end.slots[0].rung) orelse return error.InvalidSlots;
             try w.print("CRASH the library in {t}\n", .{rung});
             return error.LibraryNotScored;
         }
-        var flight: std.ArrayList(S) = .empty;
+        var flight: ArrayList(S) = .empty;
         var known = false;
         for (&end.slots) |*slot| {
             if (!Slot.isCrate(slot.crate)) continue;
@@ -489,20 +571,26 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit: u
         }
         if (known) flight.clearRetainingCapacity();
         if (end.how == .crashed and !known and (width == 1 or flight.items.len == 1)) {
-            for (&end.slots) |*slot| if (Slot.isCrate(slot.crate) and !corpus.contains(part[slot.crate - 1])) try convict(a, w, corpus, src, part[slot.crate - 1], slot, null);
+            for (&end.slots) |*slot| {
+                if (Slot.isCrate(slot.crate) and !corpus.contains(part[slot.crate - 1])) {
+                    try convict(a, w, corpus, src, part[slot.crate - 1], slot, null);
+                }
+            }
             flight.clearRetainingCapacity();
         }
         var kept: usize = 0;
-        for (left) |name| if (!corpus.contains(name)) {
-            left[kept] = name;
-            kept += 1;
-        };
+        for (left) |name| {
+            if (!corpus.contains(name)) {
+                left[kept] = name;
+                kept += 1;
+            }
+        }
         left = left[0..kept];
         if (end.how == .crashed and flight.items.len > 1) {
             alone = flight.items;
             continue;
         }
-        var still: std.ArrayList(S) = .empty;
+        var still: ArrayList(S) = .empty;
         for (alone) |name| if (!corpus.contains(name)) try still.append(a, name);
         alone = still.items;
         if (left.len != 0 and corpus.count() == before) return error.ScorerMadeNoProgress;
@@ -513,7 +601,16 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit: u
 fn convict(a: A, w: *Io.Writer, corpus: *ledger.Roots, src: S, name: S, slot: *const Slot, limit: ?u32) !void {
     const rung = std.enums.fromInt(Rung, slot.rung) orelse return error.InvalidSlots;
     const reason: S = "crash";
-    const row: ledger.Row = if (limit) |s| try overtime(a, rung, s) else .{ .key = std.hash.Wyhash.hash(0, reason), .rung = rung, .mark = .wrong, .reason = reason, .detail = "the scorer died here" };
+    const row: ledger.Row = if (limit) |s|
+        try overtime(a, rung, s)
+    else
+        .{
+            .key = std.hash.Wyhash.hash(0, reason),
+            .rung = rung,
+            .mark = .wrong,
+            .reason = reason,
+            .detail = "the scorer died here",
+        };
     var root: ledger.Root = .{ .dir = try path.join(a, &.{ src, name }) };
     try root.rows.bad.append(a, row);
     try corpus.put(a, name, root);
@@ -523,17 +620,30 @@ fn convict(a: A, w: *Io.Writer, corpus: *ledger.Roots, src: S, name: S, slot: *c
 const late: S = "time";
 
 pub fn overtime(a: A, rung: Rung, limit: u64) !ledger.Row {
-    return .{ .key = std.hash.Wyhash.hash(0, late), .rung = rung, .mark = .gap, .reason = late, .detail = try std.fmt.allocPrint(a, "more than {d} G instructions", .{limit}) };
+    return .{
+        .key = std.hash.Wyhash.hash(0, late),
+        .rung = rung,
+        .mark = .gap,
+        .reason = late,
+        .detail = try fmt.allocPrint(a, "more than {d} G instructions", .{limit}),
+    };
 }
 
 fn tell(w: *Io.Writer, name: S, dir: S, row: ledger.Row) !void {
-    try w.print("{s} {s} in {t}: {s}; alone: zig-out/bin/blaze-ladder {s} --rung={t}\n", .{ if (row.mark == .wrong) "CRASH" else "TIME", name, row.rung, row.detail, dir, row.rung });
+    try w.print("{s} {s} in {t}: {s}; alone: zig-out/bin/blaze-ladder {s} --rung={t}\n", .{
+        if (row.mark == .wrong) "CRASH" else "TIME",
+        name,
+        row.rung,
+        row.detail,
+        dir,
+        row.rung,
+    });
     try w.flush();
 }
 
 test "rust.session a crate that crashes the scorer or never ends costs only its own verdict" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // Behaves like a worker with `jobs` lanes that take the names in order.
@@ -563,16 +673,18 @@ test "rust.session a crate that crashes the scorer or never ends costs only its 
                 const batch = names[next..@min(names.len, next + jobs)];
                 for (batch, 0..) |name, lane| {
                     end.slots[lane] = .{ .crate = @intCast(next + lane + 1), .rung = @backingInt(Rung.bodies) };
-                    if (std.mem.startsWith(u8, name, "bad")) end.how = .crashed;
-                    if (std.mem.startsWith(u8, name, "slow") and end.how != .crashed) end.how = .over;
+                    if (mem.startsWith(u8, name, "bad")) end.how = .crashed;
+                    if (mem.startsWith(u8, name, "slow") and end.how != .crashed) end.how = .over;
                 }
                 if (end.how == .crashed) break;
-                for (batch, 0..) |name, lane| if (std.mem.startsWith(u8, name, "slow")) {
-                    end.slots[lane].over = 1;
-                } else {
-                    end.slots[lane].crate = Slot.idle;
-                    try f.put(&out.writer, .corpus, name);
-                };
+                for (batch, 0..) |name, lane| {
+                    if (mem.startsWith(u8, name, "slow")) {
+                        end.slots[lane].over = 1;
+                    } else {
+                        end.slots[lane].crate = Slot.idle;
+                        try f.put(&out.writer, .corpus, name);
+                    }
+                }
                 next += batch.len;
             }
             // What a worker that died was writing.
@@ -591,13 +703,19 @@ test "rust.session a crate that crashes the scorer or never ends costs only its 
         try t.expectEqual(names.len, table.getPtr(.corpus).count());
         try t.expectEqual(6, fake.scored);
         for (table.getPtr(.corpus).keys(), table.getPtr(.corpus).values()) |name, root| {
-            const bad = std.mem.startsWith(u8, name, "bad");
-            const slow = std.mem.startsWith(u8, name, "slow");
+            const bad = mem.startsWith(u8, name, "bad");
+            const slow = mem.startsWith(u8, name, "slow");
             try t.expectEqual(@as(usize, @intFromBool(bad or slow)), root.rows.bad.items.len);
             if (bad) try t.expectEqualStrings("crash", root.rows.bad.items[0].reason);
             if (slow) try t.expectEqualStrings("time", root.rows.bad.items[0].reason);
         }
-        for ([_]S{ "CRASH bad1 in bodies", "CRASH bad3 in bodies", "TIME slow in bodies: more than 100 G instructions; alone: zig-out/bin/blaze-ladder /src" ++ path.sep_str ++ "slow --rung=bodies" }) |text|
-            try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
+        for ([_]S{
+            "CRASH bad1 in bodies",
+            "CRASH bad3 in bodies",
+            "TIME slow in bodies: more than 100 G instructions; alone: zig-out/bin/blaze-ladder /src" ++
+                path.sep_str ++
+                "slow --rung=bodies",
+        }) |text|
+            try t.expect(mem.indexOf(u8, out.written(), text) != null);
     }
 }

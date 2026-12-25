@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const convention = @import("../ir/ssa/mod.zig").convention;
 const Target = convention.Target;
+const mem = std.mem;
 
 const triple = @tagName(builtin.cpu.arch) ++ "-linux-gnu";
 /// Where ld.so looks without `DT_RUNPATH`, and what `project/confined.zig` lets a program read. `/usr/local/lib` is
@@ -24,15 +25,17 @@ pub fn here(target: Target) bool {
 /// The loader's name for `name`, or null where no directory has it as a shared object. `dirs` come first, as `-L` does.
 pub fn find(a: A, io: Io, name: S, verbatim: bool, dirs: []const S) !?S {
     const file = if (verbatim) name else try std.fmt.allocPrint(a, "lib{s}.so", .{name});
-    for ([_][]const S{ dirs, &system }) |list| for (list) |dir| {
-        const path = try std.fs.path.join(a, &.{ dir, file });
-        var f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir, error.AccessDenied => continue,
-            else => return err,
-        };
-        defer f.close(io);
-        return try soname(a, io, f) orelse continue;
-    };
+    for ([_][]const S{ dirs, &system }) |list| {
+        for (list) |dir| {
+            const path = try std.fs.path.join(a, &.{ dir, file });
+            var f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.AccessDenied => continue,
+                else => return err,
+            };
+            defer f.close(io);
+            return try soname(a, io, f) orelse continue;
+        }
+    }
     return null;
 }
 
@@ -41,14 +44,16 @@ fn soname(a: A, io: Io, f: Io.File) !?S {
     var head: [64]u8 = undefined;
     if (try f.readPositionalAll(io, &head, 0) != head.len) return null;
     // ELFCLASS64, ELFDATA2LSB, ET_DYN.
-    if (!std.mem.eql(u8, head[0..4], "\x7fELF") or head[4] != 2 or head[5] != 1 or int(u16, &head, 16) != 3) return null;
+    if (!mem.eql(u8, head[0..4], "\x7fELF") or head[4] != 2 or head[5] != 1 or int(u16, &head, 16) != 3) return null;
     const phnum = int(u16, &head, 0x38);
     const phdrs = try a.alloc(u8, @as(usize, phnum) * 56);
     if (try f.readPositionalAll(io, phdrs, int(u64, &head, 0x20)) != phdrs.len) return null;
     var dynamic: ?[2]u64 = null;
-    for (0..phnum) |i| if (int(u32, phdrs, 56 * i) == @backingInt(elf.PT.DYNAMIC)) {
-        dynamic = .{ int(u64, phdrs, 56 * i + 8), int(u64, phdrs, 56 * i + 32) };
-    };
+    for (0..phnum) |i| {
+        if (int(u32, phdrs, 56 * i) == @backingInt(elf.PT.DYNAMIC)) {
+            dynamic = .{ int(u64, phdrs, 56 * i + 8), int(u64, phdrs, 56 * i + 32) };
+        }
+    }
     const at, const size = dynamic orelse return null;
     const entries = try a.alloc(u8, @intCast(@min(size, 1 << 20)));
     if (try f.readPositionalAll(io, entries, at) != entries.len) return null;
@@ -66,19 +71,21 @@ fn soname(a: A, io: Io, f: Io.File) !?S {
     const offset = for (0..phnum) |k| {
         const p = 56 * k;
         const vaddr = int(u64, phdrs, p + 16);
-        if (int(u32, phdrs, p) == @backingInt(elf.PT.LOAD) and vaddr <= address and address - vaddr < int(u64, phdrs, p + 32))
+        if (int(u32, phdrs, p) == @backingInt(elf.PT.LOAD) and
+            vaddr <= address and
+            address - vaddr < int(u64, phdrs, p + 32))
             break address - vaddr +| int(u64, phdrs, p + 8);
     } else return null;
     var text: [256]u8 = undefined;
     const n = try f.readPositionalAll(io, &text, offset +| (name orelse return null));
-    const got = std.mem.sliceTo(text[0..n], 0);
-    if (got.len == 0 or got.len == n or std.mem.findScalar(u8, got, '/') != null) return null;
+    const got = mem.sliceTo(text[0..n], 0);
+    if (got.len == 0 or got.len == n or mem.findScalar(u8, got, '/') != null) return null;
     return try a.dupe(u8, got);
 }
 
 fn int(comptime T: type, bytes: []const u8, at: usize) T {
     if (at + @sizeOf(T) > bytes.len) return 0;
-    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+    return mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
 }
 
 test "project.sonames a library is linked by the name that its file gives itself" {

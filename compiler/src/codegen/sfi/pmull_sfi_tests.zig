@@ -35,6 +35,7 @@ fn reject(words: []const u32) !void {
     s.verify(.capabilities, words) catch return;
     return error.UnexpectedAcceptance;
 }
+
 test "SFI rejects forbidden instructions and invalid control flow" {
     try reject(&.{});
     try reject(&.{0xd2800000});
@@ -48,6 +49,7 @@ test "SFI rejects forbidden instructions and invalid control flow" {
     for ([_]u32{ 18, 24, 25, 26, 27, 28, 29, 30, 31 }) |r| try reject(&.{ 0xd2800000 | r, 0xd61f0300 });
     try s.verify(.capabilities, &.{ 0x14000001, 0x34000020, 0x35000020, 0x54000020, 0xd61f0300 });
 }
+
 test "capture, reset window, clock, exit and denial" {
     if (!s.supported) return error.SkipZigTest;
     var storage: [16]u32 = undefined;

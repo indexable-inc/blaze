@@ -3,6 +3,7 @@
 const std = @import("std");
 const ssa = @import("mod.zig");
 const Id = ssa.ValueId;
+const testing = std.testing;
 const Order = @This();
 
 scratch: std.mem.Allocator,
@@ -118,7 +119,7 @@ pub fn finish(links: []Id, blocks: []ssa.BlockInfo) Id {
 }
 
 test "LICM order moves a chain twice without changing its IDs or block ranges" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var blocks = [_]ssa.BlockInfo{
         .{ .inst_start = 0, .inst_end = 2 },
@@ -127,30 +128,30 @@ test "LICM order moves a chain twice without changing its IDs or block ranges" {
     };
     const original = blocks;
     var order = try init(arena.allocator(), &blocks, 9);
-    try std.testing.expect(order.links == null);
+    try testing.expect(order.links == null);
     var middle = order.body(1);
     for ([_]Id{ 3, 4 }) |id| {
-        try std.testing.expectEqual(id, middle.next().?);
+        try testing.expectEqual(id, middle.next().?);
         try middle.moveToEnd(0);
     }
-    try std.testing.expect(middle.next() == null);
+    try testing.expect(middle.next() == null);
     var first = order.body(0);
     for ([_]Id{ 3, 4 }) |id| {
-        try std.testing.expectEqual(id, first.next().?);
+        try testing.expectEqual(id, first.next().?);
         try first.moveToEnd(2);
     }
     var last = order.body(2);
-    try std.testing.expectEqual(7, last.next().?);
+    try testing.expectEqual(7, last.next().?);
     try last.moveToEnd(1);
     for ([_]Id{ 3, 4 }) |id| {
-        try std.testing.expectEqual(id, last.next().?);
-        try std.testing.expectEqual(2, order.owner[id]);
+        try testing.expectEqual(id, last.next().?);
+        try testing.expectEqual(2, order.owner[id]);
     }
-    try std.testing.expect(last.next() == null);
-    try std.testing.expectEqualDeep(original, blocks);
+    try testing.expect(last.next() == null);
+    try testing.expectEqualDeep(original, blocks);
     const map = order.links.?;
-    try std.testing.expectEqual(map.len, finish(map, &blocks));
-    try std.testing.expectEqualSlices(Id, &.{ 0, 1, 2, 6, 7, 4, 5, 3, 8 }, map);
-    try std.testing.expectEqual(5, blocks[1].inst_end);
-    try std.testing.expectEqual(5, blocks[2].inst_start);
+    try testing.expectEqual(map.len, finish(map, &blocks));
+    try testing.expectEqualSlices(Id, &.{ 0, 1, 2, 6, 7, 4, 5, 3, 8 }, map);
+    try testing.expectEqual(5, blocks[1].inst_end);
+    try testing.expectEqual(5, blocks[2].inst_start);
 }

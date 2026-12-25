@@ -46,7 +46,14 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, rung: Rung, places
             if (cause.places.items.len < places) try cause.places.append(a, .{ .crate = name, .row = row });
         }
     }
-    try w.print("{t}: {d} of {d} units ok, {d} of {d} library crates whole, {d} causes\n", .{ rung, sum.done, sum.total, clean, roots.count(), causes.count() });
+    try w.print("{t}: {d} of {d} units ok, {d} of {d} library crates whole, {d} causes\n", .{
+        rung,
+        sum.done,
+        sum.total,
+        clean,
+        roots.count(),
+        causes.count(),
+    });
     std.mem.sortUnstable(Cause, causes.values(), {}, Cause.before);
     for (causes.values()) |*c| {
         try w.print("{d} in {d} crates: {t} {s}\n", .{ c.n, c.crates, c.row.mark, c.row.reason });
@@ -74,8 +81,19 @@ test "rust.session blockers lists the library's causes on one rung with places" 
     for ([_]S{ "core", "alloc" }) |name| {
         var root: ledger.Root = .{ .dir = name };
         root.cells.getPtr(.flow).* = .{ .measured = true, .done = 2, .total = 5 };
-        for ([_]struct { Rung, ledger.Mark, S }{ .{ .flow, .gap, "x" }, .{ .flow, .gap, "x" }, .{ .flow, .blocked, "waits" }, .{ .code, .gap, "other rung" } }, 0..) |row, i|
-            try root.rows.bad.append(a, .{ .key = i, .rung = row[0], .mark = row[1], .path = "f", .reason = row[2], .file = "src/lib.rs", .line = 3 });
+        for ([_]struct { Rung, ledger.Mark, S }{
+            .{ .flow, .gap, "x" },          .{ .flow, .gap, "x" }, .{ .flow, .blocked, "waits" },
+            .{ .code, .gap, "other rung" },
+        }, 0..) |row, i|
+            try root.rows.bad.append(a, .{
+                .key = i,
+                .rung = row[0],
+                .mark = row[1],
+                .path = "f",
+                .reason = row[2],
+                .file = "src/lib.rs",
+                .line = 3,
+            });
         try table.getPtr(.sysroot).put(a, name, root);
     }
     var out = Io.Writer.Allocating.init(a);

@@ -7,6 +7,7 @@ const ssa = @import("../ssa/mod.zig");
 const Edges = ssa.remap.Edges;
 const Allocator = std.mem.Allocator;
 pub const ValId = @import("../../cas.zig").ContentId;
+const mem = std.mem;
 
 pub const Options = struct {
     /// Any externally referenced symbols whose names must survive.
@@ -39,14 +40,14 @@ fn columns(f: *const ssa.Function) Columns {
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
-    const bytes = std.mem.sliceAsBytes;
+    const bytes = mem.sliceAsBytes;
     return .{
-        std.mem.asBytes(&f.attrs),
-        std.mem.asBytes(&f.system_heap),
-        std.mem.asBytes(&f.param_noalias_mask),
+        mem.asBytes(&f.attrs),
+        mem.asBytes(&f.system_heap),
+        mem.asBytes(&f.param_noalias_mask),
         bytes(f.param_types[0..f.param_count]),
-        std.mem.asBytes(&f.ret_type),
-        std.mem.asBytes(&f.convention),
+        mem.asBytes(&f.ret_type),
+        mem.asBytes(&f.convention),
         bytes(f.insts.items(.op)),
         bytes(f.insts.items(.ty)),
         bytes(f.insts.items(.lhs)),
@@ -64,7 +65,7 @@ pub fn valId(f: *const ssa.Function) ValId {
     h.update("blaze.ssa.body.v7");
     for (columns(f)) |data| {
         const len: u64 = data.len;
-        h.update(std.mem.asBytes(&len));
+        h.update(mem.asBytes(&len));
         h.update(data);
     }
     var id: ValId = undefined;
@@ -75,7 +76,7 @@ pub fn valId(f: *const ssa.Function) ValId {
 // Only byte equality authorizes a rewrite.
 fn equal(a: *const ssa.Function, b: *const ssa.Function) bool {
     for (columns(a), columns(b)) |x, y| {
-        if (!std.mem.eql(u8, x, y)) return false;
+        if (!mem.eql(u8, x, y)) return false;
     }
     return true;
 }
@@ -104,14 +105,18 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         if (entry.callee >= funcs.len) return error.InvalidFunctionReference;
         pinned[entry.callee] = true;
     }
-    for (module.data_pointers.items) |p| if (p.target == .function) {
-        if (p.target.function >= funcs.len) return error.InvalidFunctionReference;
-        pinned[p.target.function] = true;
-    };
-    for (module.definitions.items) |d| if (d.at == .code) {
-        if (d.at.code.function >= funcs.len) return error.InvalidFunctionReference;
-        pinned[d.at.code.function] = true;
-    };
+    for (module.data_pointers.items) |p| {
+        if (p.target == .function) {
+            if (p.target.function >= funcs.len) return error.InvalidFunctionReference;
+            pinned[p.target.function] = true;
+        }
+    }
+    for (module.definitions.items) |d| {
+        if (d.at == .code) {
+            if (d.at.code.function >= funcs.len) return error.InvalidFunctionReference;
+            pinned[d.at.code.function] = true;
+        }
+    }
     for (funcs) |*f| {
         var edges = Edges{ .ops = f.insts.items(.op) };
         while (edges.next(true)) |index| {
@@ -119,30 +124,40 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
             if (id >= funcs.len) return error.InvalidFunctionReference;
             if (edges.ops[index] == .fn_ptr) pinned[id] = true;
         }
-        if (f.machine) |m| for (m.refs) |*r| if (r.target()) |id| {
-            if (id.* >= funcs.len) return error.InvalidFunctionReference;
-            if (r.kind == .function) pinned[id.*] = true;
-        };
+        if (f.machine) |m| {
+            for (m.refs) |*r| {
+                if (r.target()) |id| {
+                    if (id.* >= funcs.len) return error.InvalidFunctionReference;
+                    if (r.kind == .function) pinned[id.*] = true;
+                }
+            }
+        }
     }
 
     const result = try fold(a, module, pinned, options.code_sizes);
     if (module.personality) |*id| id.* = result.aliases[id.*];
     for (module.vtable_entries.items) |*entry| entry.callee = result.aliases[entry.callee];
-    for (module.data_pointers.items) |*p| if (p.target == .function) {
-        p.target.function = result.aliases[p.target.function];
-    };
-    for (module.definitions.items) |*d| if (d.at == .code) {
-        d.at.code.function = result.aliases[d.at.code.function];
-    };
+    for (module.data_pointers.items) |*p| {
+        if (p.target == .function) {
+            p.target.function = result.aliases[p.target.function];
+        }
+    }
+    for (module.definitions.items) |*d| {
+        if (d.at == .code) {
+            d.at.code.function = result.aliases[d.at.code.function];
+        }
+    }
     return result;
 }
 
 const Bodies = struct {
     funcs: []const ssa.Function,
+
     pub fn hash(self: Bodies, i: ssa.FnId) u64 {
         const digest = valId(&self.funcs[i]);
-        return std.mem.readInt(u64, digest[0..8], .little);
+        return mem.readInt(u64, digest[0..8], .little);
     }
+
     pub fn eql(self: Bodies, i: ssa.FnId, j: ssa.FnId) bool {
         return equal(&self.funcs[i], &self.funcs[j]);
     }
@@ -161,7 +176,7 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
     var next: ssa.FnId = 0;
     for (funcs, pinned, 0..) |*f, keep, i| {
         if (f.param_count > ssa.MAX_PARAMS) return error.InvalidSignature;
-        if (!keep and f.insts.len != 0 and !std.mem.eql(u8, f.name, "main") and !std.mem.eql(u8, f.name, "_start")) {
+        if (!keep and f.insts.len != 0 and !mem.eql(u8, f.name, "main") and !mem.eql(u8, f.name, "_start")) {
             const entry = table.getOrPutAssumeCapacityContext(@intCast(i), ctx);
             if (entry.found_existing) {
                 aliases[i] = aliases[entry.key_ptr.*];
@@ -184,9 +199,13 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
         var edges = Edges{ .ops = insts.items(.op) };
         const targets = insts.items(.aux);
         while (edges.next(true)) |index| targets[index] = aliases[targets[index]];
-        if (f.machine) |m| for (m.refs) |*r| if (r.target()) |id| {
-            id.* = aliases[id.*];
-        };
+        if (f.machine) |m| {
+            for (m.refs) |*r| {
+                if (r.target()) |id| {
+                    id.* = aliases[id.*];
+                }
+            }
+        }
     }
     // Aliases address retained code, but only the first owner contributes
     // debug origins and dirty bits to the compacted module.

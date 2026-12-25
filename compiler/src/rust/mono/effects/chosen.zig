@@ -1,6 +1,7 @@
-//! What a call decides in the function that it calls, by a constant that it passes: `x.load(Acquire)` never comes to the
-//! panic of a load with the order `Release`. Only a `bool` and an enum without fields can decide, in a parameter that the
-//! function branches on or passes on to one that does. A value that the call does not know counts as every value.
+//! What a call decides in the function that it calls, by a constant that it passes: `x.load(Acquire)` never comes to
+//! the panic of a load with the order `Release`. Only a `bool` and an enum without fields can decide, in a parameter
+//! that the function branches on or passes on to one that does. A value that the call does not know counts as every
+//! value.
 const std = @import("std");
 const row = @import("../../effect.zig");
 const ty = @import("../../types/ty.zig");
@@ -8,6 +9,8 @@ const g = @import("../../flow/graph.zig");
 const Map = @import("../../map.zig").Map;
 const T = ty.Term;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const testing = std.testing;
 const Switch = @FieldType(g.Terminator, "switch_int");
 
 /// The variant, or 0 and 1, of each of the first arguments.
@@ -20,20 +23,27 @@ pub const Chosen = struct {
     pub fn isNone(c: Chosen) bool {
         return c.knows() == 0;
     }
+
     fn only(c: Chosen, asked: u8) Chosen {
         var out = c;
-        for (&out.at, 0..) |*x, i| if (asked >> @intCast(i) & 1 == 0) {
-            x.* = open;
-        };
+        for (&out.at, 0..) |*x, i| {
+            if (asked >> @intCast(i) & 1 == 0) {
+                x.* = open;
+            }
+        }
         return out;
     }
+
     fn knows(c: Chosen) u8 {
         var out: u8 = 0;
-        for (c.at, 0..) |x, i| if (x != open) {
-            out |= @as(u8, 1) << @intCast(i);
-        };
+        for (c.at, 0..) |x, i| {
+            if (x != open) {
+                out |= @as(u8, 1) << @intCast(i);
+            }
+        }
         return out;
     }
+
     pub fn with(c: Chosen, p: Pass) Chosen {
         var out = c;
         out.at[p.to] = switch (p.from) {
@@ -99,7 +109,12 @@ pub const Body = struct {
             .copy, .move => |p| p,
         };
         // The bits of an enum are the numbers that the program gave its variants.
-        if (x.names == .values) return if (place.path.len == 0 and b.body.locals[@backingInt(place.local)].ty != T.bool) null else b.known(q, x.value);
+        if (x.names == .values) {
+            return if (place.path.len == 0 and b.body.locals[@backingInt(place.local)].ty != T.bool)
+                null
+            else
+                b.known(q, x.value);
+        }
         const range = b.body.blocks[n].statements;
         var i = range.len;
         while (i > 0) {
@@ -113,7 +128,7 @@ pub const Body = struct {
     }
 
     /// Adds what a call passes. `call` is its place among the calls.
-    pub fn passes(b: *Body, q: anytype, args: g.Range, call: u32, out: *std.ArrayList(Pass)) error{OutOfMemory}!void {
+    pub fn passes(b: *Body, q: anytype, args: g.Range, call: u32, out: *ArrayList(Pass)) error{OutOfMemory}!void {
         for (b.body.operands[args.start..][0..@min(args.len, arguments_max)], 0..) |op, i| {
             try out.append(b.a, .{ .call = call, .to = @intCast(i), .from = try b.known(q, op) orelse continue });
         }
@@ -142,7 +157,10 @@ pub const Body = struct {
             const n = @backingInt(place.local);
             const write = (try b.written())[n];
             if (n != 0 and n <= b.body.args)
-                return if (path.len == 0 and n <= arguments_max and write == .never) .{ .param = @intCast(n - 1) } else null;
+                return if (path.len == 0 and n <= arguments_max and write == .never)
+                    .{ .param = @intCast(n - 1) }
+                else
+                    null;
             if (write != .once) return null;
             switch (write.once.*) {
                 .use => |y| {
@@ -150,7 +168,12 @@ pub const Body = struct {
                     op = y;
                 },
                 .aggregate => |y| {
-                    if (path.len == 0) return if (y.kind == .adt and y.fields.len == 0 and y.kind.adt.variant < Chosen.open) .{ .value = @intCast(y.kind.adt.variant) } else null;
+                    if (path.len == 0) {
+                        return if (y.kind == .adt and y.fields.len == 0 and y.kind.adt.variant < Chosen.open)
+                            .{ .value = @intCast(y.kind.adt.variant) }
+                        else
+                            null;
+                    }
                     // `match (success, failure)`.
                     if (path.len != 1 or y.kind != .tuple or path[0] != .field) return null;
                     op = b.body.operands[y.fields.start + path[0].field.index];
@@ -192,11 +215,13 @@ pub const Body = struct {
     /// Every choice for the parameters in `asked`, each open too. Null where there are too many.
     pub fn ways(b: *const Body, q: anytype, asked: u8) error{OutOfMemory}!?Ways {
         var out: Ways = .{ .left = 1 };
-        for (&out.counts, 0..) |*to, i| if (asked >> @intCast(i) & 1 != 0) {
-            to.* = try count(q, b.ts, b.body.locals[i + 1].ty) orelse return null;
-            out.left *= to.* + 1;
-            if (out.left > ways_max) return null;
-        };
+        for (&out.counts, 0..) |*to, i| {
+            if (asked >> @intCast(i) & 1 != 0) {
+                to.* = try count(q, b.ts, b.body.locals[i + 1].ty) orelse return null;
+                out.left *= to.* + 1;
+                if (out.left > ways_max) return null;
+            }
+        }
         // The last leaves all open.
         out.left -= 1;
         return out;
@@ -251,28 +276,34 @@ pub fn expand(a: A, base: Graph, functions: []const Function) error{OutOfMemory}
     const looks = try a.alloc(u8, n);
     @memset(looks, 0);
     var any = false;
-    for (functions, looks[0..functions.len]) |f, *to| for (f.ways) |w| {
-        to.* |= w.chosen.knows();
-        any = true;
-    };
+    for (functions, looks[0..functions.len]) |f, *to| {
+        for (f.ways) |w| {
+            to.* |= w.chosen.knows();
+            any = true;
+        }
+    }
     if (!any) return null;
     const asks = try a.dupe(u8, looks);
     var again = true;
     while (again) {
         again = false;
-        for (functions, asks[0..functions.len], 0..) |f, *to, i| for (f.passes) |p| if (p.from == .param) {
-            const asked = @as(u8, 1) << @intCast(p.from.param);
-            if (to.* & asked == 0 and asks[base.edges[base.starts[i] + p.call]] >> @intCast(p.to) & 1 != 0) {
-                to.* |= asked;
-                again = true;
+        for (functions, asks[0..functions.len], 0..) |f, *to, i| {
+            for (f.passes) |p| {
+                if (p.from == .param) {
+                    const asked = @as(u8, 1) << @intCast(p.from.param);
+                    if (to.* & asked == 0 and asks[base.edges[base.starts[i] + p.call]] >> @intCast(p.to) & 1 != 0) {
+                        to.* |= asked;
+                        again = true;
+                    }
+                }
             }
-        };
+        }
     }
     var numbers: Map(Pair, u32) = .empty;
-    var pairs: std.ArrayList(Pair) = .empty;
-    var starts: std.ArrayList(usize) = try .initCapacity(a, n + 1);
-    var edges: std.ArrayList(u32) = try .initCapacity(a, base.edges.len);
-    var local: std.ArrayList(row.Row) = try .initCapacity(a, n);
+    var pairs: ArrayList(Pair) = .empty;
+    var starts: ArrayList(usize) = try .initCapacity(a, n + 1);
+    var edges: ArrayList(u32) = try .initCapacity(a, base.edges.len);
+    var local: ArrayList(row.Row) = try .initCapacity(a, n);
     var i: usize = 0;
     while (i < n + pairs.items.len) : (i += 1) {
         const at: Pair = if (i < n) .{ .f = @intCast(i), .chosen = .none } else pairs.items[i - n];
@@ -281,18 +312,24 @@ pub fn expand(a: A, base: Graph, functions: []const Function) error{OutOfMemory}
         var effects = base.local[at.f];
         var passes = f.passes;
         const here = at.chosen.only(looks[at.f]);
-        if (!here.isNone()) for (f.ways) |w| if (std.meta.eql(w.chosen, here)) {
-            calls = w.calls;
-            passes = w.passes;
-            effects = w.effects;
-            break;
-        };
+        if (!here.isNone()) {
+            for (f.ways) |w| {
+                if (std.meta.eql(w.chosen, here)) {
+                    calls = w.calls;
+                    passes = w.passes;
+                    effects = w.effects;
+                    break;
+                }
+            }
+        }
         try starts.append(a, edges.items.len);
         try local.append(a, effects);
         var p: usize = 0;
         for (calls, 0..) |callee, k| {
             var chosen: Chosen = .none;
-            while (p < passes.len and passes[p].call == k) : (p += 1) chosen.at[passes[p].to] = at.chosen.with(passes[p]).at[passes[p].to];
+            while (p < passes.len and passes[p].call == k) : (p += 1) {
+                chosen.at[passes[p].to] = at.chosen.with(passes[p]).at[passes[p].to];
+            }
             const kept = chosen.only(asks[callee]);
             const to: u32 = if (kept.isNone()) callee else to: {
                 const slot = try numbers.getOrPut(a, .{ .f = callee, .chosen = kept });
@@ -318,18 +355,33 @@ pub fn expand(a: A, base: Graph, functions: []const Function) error{OutOfMemory}
         mask.* = base.trusted[x.f];
         name.* = base.names[x.f];
     }
-    return .{ .starts = starts.items, .edges = edges.items, .local = local.items, .trusted = trusted, .names = names, .pairs = pairs.items, .numbers = numbers, .asks = asks };
+    return .{
+        .starts = starts.items,
+        .edges = edges.items,
+        .local = local.items,
+        .trusted = trusted,
+        .names = names,
+        .pairs = pairs.items,
+        .numbers = numbers,
+        .asks = asks,
+    };
 }
 
 test "rust.effects a choice counts where the callee decides by it, also when another function passes it on" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // 0 calls 1 with the value 2. 1 passes it on to 2, which calls 3 unless it has 2. 4 calls 1 with what nobody knows.
     var local = [_]row.Row{ 0, 0, 0, 1, 0 };
     var trusted: [5]row.Row = @splat(0);
     const names: [5][]const u8 = @splat("");
-    const base: Graph = .{ .starts = &.{ 0, 1, 2, 3, 3, 4 }, .edges = &.{ 1, 2, 3, 1 }, .local = &local, .trusted = &trusted, .names = &names };
+    const base: Graph = .{
+        .starts = &.{ 0, 1, 2, 3, 3, 4 },
+        .edges = &.{ 1, 2, 3, 1 },
+        .local = &local,
+        .trusted = &trusted,
+        .names = &names,
+    };
     var two: Chosen = .none;
     two.at[1] = 2;
     const functions = [_]Function{
@@ -341,15 +393,15 @@ test "rust.effects a choice counts where the callee decides by it, also when ano
     };
     const made = (try expand(a, base, &functions)).?;
     const rows = try @import("graph.zig").settle(row.Row, a, made.starts, made.edges, made.local, 0);
-    try std.testing.expectEqualSlices(row.Row, &.{ 0, 1, 1, 1, 1 }, rows[0..5]);
-    try std.testing.expectEqual(2, made.pairs.len);
-    try std.testing.expect(made.find(1, .{ .at = .{ 2, 0, 0, 0, 0, 0, 0, 0 } }) >= 5);
-    try std.testing.expectEqual(null, try expand(a, base, &@as([5]Function, @splat(.{}))));
+    try testing.expectEqualSlices(row.Row, &.{ 0, 1, 1, 1, 1 }, rows[0..5]);
+    try testing.expectEqual(2, made.pairs.len);
+    try testing.expect(made.find(1, .{ .at = .{ 2, 0, 0, 0, 0, 0, 0, 0 } }) >= 5);
+    try testing.expectEqual(null, try expand(a, base, &@as([5]Function, @splat(.{}))));
 }
 
 test "rust.effects the ways are every known part of the values but none" {
     var ways: Ways = .{ .counts = .{ 0, 2, 0, 1, 0, 0, 0, 0 }, .left = 5 };
     var seen: usize = 0;
-    while (ways.next()) |c| : (seen += 1) try std.testing.expect(!c.isNone());
-    try std.testing.expectEqual(5, seen);
+    while (ways.next()) |c| : (seen += 1) try testing.expect(!c.isNone());
+    try testing.expectEqual(5, seen);
 }

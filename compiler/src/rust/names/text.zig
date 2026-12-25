@@ -15,8 +15,8 @@ pub const Text = struct {
     lines: []const u32,
     /// The bytes that continue a character.
     rest: []const u32,
-    /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a token
-    /// stands. Null in an image.
+    /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a
+    /// token stands. Null in an image.
     placed: ?*std.atomic.Value(bool) = null,
     /// For `splice.zig`: no edit can be put in, and what its comments on items say.
     fixed: bool = false,
@@ -47,7 +47,14 @@ pub const Text = struct {
         }
         const placed = try a.create(std.atomic.Value(bool));
         placed.* = .init(false);
-        return .{ .file = file, .len = len, .bytes = bytes, .lines = lines, .rest = try rest.toOwnedSlice(a), .placed = placed };
+        return .{
+            .file = file,
+            .len = len,
+            .bytes = bytes,
+            .lines = lines,
+            .rest = try rest.toOwnedSlice(a),
+            .placed = placed,
+        };
     }
 
     /// How many of `list`, which rises, are at most `at`.
@@ -66,6 +73,7 @@ pub const Text = struct {
     }
 
     pub const At = struct { line: u32, column: u32 };
+
     /// Both from 1; columns count characters.
     pub fn place(t: *const Text, offset: u32) At {
         if (t.placed) |placed| placed.store(true, .monotonic);
@@ -95,7 +103,11 @@ test "rust.names source line offsets across streaming blocks and an incomplete t
     var bytes: [32769]u8 = @splat('x');
     for ([_]usize{ 0, 63, 64, 127, 128, 191, 192, 255, 256, 16383, 16384, 32767, 32768 }) |i| bytes[i] = '\n';
     const text = try Text.of(arena.allocator(), "f", &bytes);
-    try t.expectEqualSlices(u32, &.{ 0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 16384, 16385, 32768, 32769 }, text.lines);
+    try t.expectEqualSlices(
+        u32,
+        &.{ 0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 16384, 16385, 32768, 32769 },
+        text.lines,
+    );
 }
 
 test "rust.names the text of a file gives the line and column of any offset" {

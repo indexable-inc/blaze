@@ -9,6 +9,7 @@ const remote = @import("gh_fetch.zig");
 const A = std.mem.Allocator;
 const S = m.S;
 const mem = std.mem;
+const fs = std.fs;
 
 const Versions = struct {
     dirs: std.StringHashMapUnmanaged(S) = .empty,
@@ -29,7 +30,7 @@ pub const Vendor = struct {
     crates: std.StringHashMapUnmanaged(Versions) = .empty,
 
     pub fn init(a: A, c: *Cache, root: S) !Vendor {
-        var v: Vendor = .{ .a = a, .cache = c, .root = try std.fs.path.join(a, &.{ root, "vendor" }) };
+        var v: Vendor = .{ .a = a, .cache = c, .root = try fs.path.join(a, &.{ root, "vendor" }) };
         const dir = std.Io.Dir.cwd().openDir(c.io, v.root, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
             if (err == error.FileNotFound) return v;
             return err;
@@ -61,9 +62,13 @@ pub const Vendor = struct {
             }
         }.less);
         for (folders.items) |folder| {
-            const path = try std.fs.path.join(v.a, &.{ v.root, folder });
+            const path = try fs.path.join(v.a, &.{ v.root, folder });
             const p = try v.cache.local(path);
-            if (!mem.eql(u8, p.name, name) or (folder.len > name.len and !mem.eql(u8, folder[name.len + 1 ..], p.version))) return error.RegistryMismatch;
+            if (!mem.eql(u8, p.name, name) or
+                (folder.len > name.len and !mem.eql(u8, folder[name.len + 1 ..], p.version)))
+            {
+                return error.RegistryMismatch;
+            }
             if (result.dirs.contains(p.version)) return error.DuplicateVendoredVersion;
             try result.dirs.put(v.a, p.version, path);
             try result.records.append(v.a, .{
@@ -83,7 +88,9 @@ pub const Vendor = struct {
         const entry = try v.candidates(name);
         if (entry.records.items.len == 0) {
             if (v.cache.download) |download| {
-                if (!v.cache.headers.contains(name)) try @import("fetch.zig").batch(download.allocator, v.cache.io, v.cache.index_dir, &.{name});
+                if (!v.cache.headers.contains(name)) {
+                    try @import("fetch.zig").batch(download.allocator, v.cache.io, v.cache.index_dir, &.{name});
+                }
             }
             return v.cache.records(name);
         }
@@ -92,15 +99,25 @@ pub const Vendor = struct {
     }
 
     pub fn registry(v: *Vendor, name: S, r: Record) !m.Package {
-        if (v.crates.get(name)) |entry| return v.cache.local(entry.dirs.get(r.text) orelse return error.RegistryMismatch);
+        if (v.crates.get(name)) |entry| {
+            return v.cache.local(entry.dirs.get(r.text) orelse return error.RegistryMismatch);
+        }
         const c = v.cache;
         return c.registry(name, r) catch |err| {
             if (err != error.MissingRegistrySource) return err;
             const download = c.download orelse return err;
             const missing = c.last_missing orelse return err;
-            const base = std.fs.path.dirname(c.src_dir) orelse return error.InvalidPath;
+            const base = fs.path.dirname(c.src_dir) orelse return error.InvalidPath;
             try std.Io.Dir.cwd().createDirPath(c.io, c.src_dir);
-            try @import("corpus.zig").install(v.a, c.io, base, c.src_dir, c, &.{std.fs.path.basename(missing)}, download.log);
+            try @import("corpus.zig").install(
+                v.a,
+                c.io,
+                base,
+                c.src_dir,
+                c,
+                &.{fs.path.basename(missing)},
+                download.log,
+            );
             _ = c.missing.remove(missing);
             c.last_missing = null;
             return c.registry(name, r);
@@ -111,10 +128,12 @@ pub const Vendor = struct {
         const parsed = try remote.parseRemoteSpec(spec) orelse return error.InvalidRemoteSpec;
         if (!remote.isCommit(parsed.ref) or parsed.subpath.len != 0) return error.InvalidRemoteSpec;
         const folder = try std.fmt.allocPrint(v.a, "{s}-{s}", .{ name, parsed.ref });
-        const path = if (v.folders.contains(folder)) try std.fs.path.join(v.a, &.{ v.root, folder }) else blk: {
+        const path = if (v.folders.contains(folder)) try fs.path.join(v.a, &.{ v.root, folder }) else blk: {
             if (v.cache.home) |home| {
                 if (try remote.cached(v.a, v.cache.io, home, parsed)) |dir| break :blk dir;
-                if (v.cache.download) |d| break :blk (try remote.checkout(v.a, v.cache.io, d.env, home, parsed, d.log)).path;
+                if (v.cache.download) |d| {
+                    break :blk (try remote.checkout(v.a, v.cache.io, d.env, home, parsed, d.log)).path;
+                }
             }
             v.cache.clash = try std.fmt.allocPrint(v.a, "place {s} in vendor/{s} or run blaze lock", .{ spec, folder });
             return error.MissingRegistrySource;
@@ -135,11 +154,13 @@ pub const Vendor = struct {
             break :blk &.{};
         };
         var best: ?S = null;
-        for (available) |r| if (!r.yanked and req.matches(r.version)) {
-            best = r.text;
-            break;
-        };
-        const root = std.fs.path.dirname(v.root) orelse return error.InvalidPath;
+        for (available) |r| {
+            if (!r.yanked and req.matches(r.version)) {
+                best = r.text;
+                break;
+            }
+        }
+        const root = fs.path.dirname(v.root) orelse return error.InvalidPath;
         const pins = try @import("project_lock.zig").preferences(v.a, v.cache.io, root);
         var ids = pins.registry.keyIterator();
         while (ids.next()) |id| {
@@ -166,7 +187,10 @@ test "rust.package vendor suggests the newest matching local version and reads i
     inline for (.{ "1.9.0", "2.0.0", "1.10.0" }) |version| {
         const path = "vendor/a-b-" ++ version;
         try tmp.dir.createDirPath(t.io, path ++ "/src");
-        try tmp.dir.writeFile(t.io, .{ .sub_path = path ++ "/Cargo.toml", .data = "[package]\nname='a-b'\nversion='" ++ version ++ "'\n" });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = path ++ "/Cargo.toml",
+            .data = "[package]\nname='a-b'\nversion='" ++ version ++ "'\n",
+        });
         try tmp.dir.writeFile(t.io, .{ .sub_path = path ++ "/src/lib.rs", .data = "" });
     }
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -176,6 +200,9 @@ test "rust.package vendor suggests the newest matching local version and reads i
     const list = try v.records("a-b");
     try t.expectEqualStrings("2.0.0", (try v.registry("a-b", list[0])).version);
     try t.expect(try v.newest("absent", "*") == null);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = "known 2.4.0 " ++ "0000000000000000000000000000000000000000000000000000000000000000" ++ "\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "blaze.lock",
+        .data = "known 2.4.0 " ++ "0000000000000000000000000000000000000000000000000000000000000000" ++ "\n",
+    });
     try t.expectEqualStrings("2.4.0", (try v.newest("known", "2")).?);
 }

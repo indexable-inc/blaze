@@ -48,9 +48,11 @@ pub const Covered = struct {
         if (!slot.found_existing) slot.value_ptr.* = z.places.count();
         var out = at;
         out.place = slot.value_ptr.*;
-        for (siblings, 0..) |passes, j| if (i != j and !passes) {
-            out.sole = false;
-        };
+        for (siblings, 0..) |passes, j| {
+            if (i != j and !passes) {
+                out.sole = false;
+            }
+        }
         return out;
     }
 
@@ -59,7 +61,8 @@ pub const Covered = struct {
         const i = @backingInt(p);
         const node = c.b.pats[i];
         var at = start;
-        at.borrowed = at.borrowed or c.pat_derefs[i].len > @intFromBool(unions.projected(c.ts, c.pat_derefs[i]) != null);
+        at.borrowed = at.borrowed or
+            c.pat_derefs[i].len > @intFromBool(unions.projected(c.ts, c.pat_derefs[i]) != null);
         const on = unions.projected(c.ts, c.pat_derefs[i]);
         if (on) |u| {
             const held = (unions.position(c.ts, u, c.pat_ty[i]) orelse return error.UnionPatternMember).index;
@@ -86,7 +89,12 @@ pub const Covered = struct {
                 const passes = try c.a.alloc(bool, fields.len);
                 for (fields, passes) |f, *pass| pass.* = total(c, f.pat);
                 for (fields, 0..) |f, j|
-                    try z.walk(c, f.pat, try z.child(c, at, c.pat_resolution[i].variant, @backingInt(f.name), passes, j), depth + 1);
+                    try z.walk(
+                        c,
+                        f.pat,
+                        try z.child(c, at, c.pat_resolution[i].variant, @backingInt(f.name), passes, j),
+                        depth + 1,
+                    );
             },
             .wild, .value, .range, .path, .slice, .rest, .deref, .box, .guard, .never, .err => {},
         }
@@ -129,7 +137,13 @@ pub const Covered = struct {
         const adt = try c.q.adt(def);
         if (adt.kind == .enum_) {
             if (adt.flags.non_exhaustive and def.crate != c.b.owner.crate) return;
-            if ((try z.variants.getOrPut(c.a, .{ .place = place, .member = held, .variant = c.pat_resolution[i].variant })).found_existing) return;
+            if ((try z.variants.getOrPut(c.a, .{
+                .place = place,
+                .member = held,
+                .variant = c.pat_resolution[i].variant,
+            })).found_existing) {
+                return;
+            }
             const seen = try z.counts.getOrPutValue(c.a, .{ .place = place, .member = held }, 0);
             seen.value_ptr.* += 1;
             if (seen.value_ptr.* != adt.variants.len) return;
@@ -144,19 +158,23 @@ pub const Covered = struct {
         var on = c.pat_ty[i];
         var mode = c.pat_mode[i];
         var chain: std.ArrayList(ty.Term) = .empty;
-        if (mode == .move) while (c.ts.tag(on) == .ref) {
-            const r = c.ts.get(on).ref;
-            if (mode == .move or r.mutability == .not) mode = .{ .ref = r.mutability };
-            try chain.append(c.a, on);
-            on = c.table.shallow(r.ty);
-        };
+        if (mode == .move) {
+            while (c.ts.tag(on) == .ref) {
+                const r = c.ts.get(on).ref;
+                if (mode == .move or r.mutability == .not) mode = .{ .ref = r.mutability };
+                try chain.append(c.a, on);
+                on = c.table.shallow(r.ty);
+            }
+        }
         const all = unions.members(c.ts, def, on) orelse return;
         var left: [unions.capacity]Arg = undefined;
         var n: usize = 0;
-        for (all, 0..) |arg, j| if (!z.taken.contains(.{ .place = at.place, .member = @intCast(j) })) {
-            left[n] = arg;
-            n += 1;
-        };
+        for (all, 0..) |arg, j| {
+            if (!z.taken.contains(.{ .place = at.place, .member = @intCast(j) })) {
+                left[n] = arg;
+                n += 1;
+            }
+        }
         // No member left means an arm that cannot run: its type does not matter.
         if (n == all.len or n == 0) return;
         const by_ref = mode == .ref;

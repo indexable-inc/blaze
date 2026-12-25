@@ -5,19 +5,48 @@ const Place = @import("../defs.zig").Place;
 const tree = @import("../../syntax/tree.zig");
 const tt = @import("../tt.zig");
 const Str = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+
+const self_word = "self";
 const Kind = enum { clone, default, equal, hash, order, check, debug };
 
-pub const SourceMap = std.ArrayList(struct { offset: usize, token: tree.Token });
+pub const SourceMap = ArrayList(struct { offset: usize, token: tree.Token });
 
-pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, kind: Kind, packed_: bool, method: Str) !void {
+pub fn write(
+    c: *Crate,
+    p: Place,
+    out: *ArrayList(u8),
+    spans: *SourceMap,
+    kind: Kind,
+    packed_: bool,
+    method: Str,
+) !void {
     return writeBody(c, p, out, spans, kind, packed_, method, "");
 }
 
-pub fn writeDebug(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, packed_: bool, record: Str, tuple: Str) !void {
+pub fn writeDebug(
+    c: *Crate,
+    p: Place,
+    out: *ArrayList(u8),
+    spans: *SourceMap,
+    packed_: bool,
+    record: Str,
+    tuple: Str,
+) !void {
     return writeBody(c, p, out, spans, .debug, packed_, record, tuple);
 }
 
-fn writeBody(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, kind: Kind, packed_: bool, method: Str, tuple: Str) !void {
+fn writeBody(
+    c: *Crate,
+    p: Place,
+    out: *ArrayList(u8),
+    spans: *SourceMap,
+    kind: Kind,
+    packed_: bool,
+    method: Str,
+    tuple: Str,
+) !void {
     const w: Writer = .{
         .c = c,
         .t = c.ast(p.buffer),
@@ -61,7 +90,7 @@ const Writer = struct {
     c: *Crate,
     t: *const tree.Tree,
     v: tt.View,
-    out: *std.ArrayList(u8),
+    out: *ArrayList(u8),
     spans: *SourceMap,
     kind: Kind,
     method: Str,
@@ -156,7 +185,7 @@ const Writer = struct {
                 .hash, .order, .check, .debug => unreachable,
                 .equal => {
                     if (i != 0) try w.put(" && ");
-                    if (name != null) try w.binding("a", i) else try w.access(field, "self", i);
+                    if (name != null) try w.binding("a", i) else try w.access(field, self_word, i);
                     try w.put(" == ");
                     if (name != null) try w.binding("b", i) else try w.access(field, "other", i);
                 },
@@ -176,7 +205,7 @@ const Writer = struct {
                             try w.binding("a", i);
                         } else {
                             try w.put("&");
-                            try w.access(field, "self", i);
+                            try w.access(field, self_word, i);
                         }
                     }
                     try w.put("),");
@@ -189,7 +218,7 @@ const Writer = struct {
     }
 
     fn debug(w: Writer, name: ?tree.Token, data: Shape) !void {
-        const record = std.mem.eql(u8, data.open, "{");
+        const record = mem.eql(u8, data.open, "{");
         const tok = name orelse w.t.as(.item_struct, w.item.node).name;
         // The receiver supplies the lifetime of the inherent impl.
         try w.put("__fmt.");
@@ -212,7 +241,7 @@ const Writer = struct {
         for (data.fields) |n| {
             if (!w.c.active(w.place(n))) continue;
             try w.put("&");
-            try w.reference(name, w.t.as(.field, n).name.unwrap(), "self", i);
+            try w.reference(name, w.t.as(.field, n).name.unwrap(), self_word, i);
             try w.put(",");
             i += 1;
         }
@@ -220,7 +249,7 @@ const Writer = struct {
     }
 
     fn reference(w: Writer, name: ?tree.Token, field: ?tree.Token, side: Str, i: usize) !void {
-        if (name != null) return w.binding(if (std.mem.eql(u8, side, "self")) "a" else "b", i);
+        if (name != null) return w.binding(if (mem.eql(u8, side, self_word)) "a" else "b", i);
         try w.put("&");
         try w.access(field, side, i);
     }
@@ -233,14 +262,16 @@ const Writer = struct {
             const field = w.t.as(.field, n).name.unwrap();
             if (w.kind == .order) try w.put("let __r=");
             if (w.kind == .check) try w.put("__is(") else try w.out.print(w.c.work, "__Trait::{s}(", .{w.method});
-            try w.reference(name, field, "self", i);
+            try w.reference(name, field, self_word, i);
             if (w.kind == .hash) try w.put(",__state");
             if (w.kind == .order) {
                 try w.put(",");
                 try w.reference(name, field, "other", i);
             }
             try w.put(");");
-            if (w.kind == .order) try w.out.print(w.c.work, "if __r!=__Trait::{s}(&(),&()){{return __r;}}", .{w.method});
+            if (w.kind == .order) {
+                try w.out.print(w.c.work, "if __r!=__Trait::{s}(&(),&()){{return __r;}}", .{w.method});
+            }
             i += 1;
         }
         if (w.kind == .order) try w.out.print(w.c.work, "__Trait::{s}(&(),&())", .{w.method});
@@ -264,8 +295,8 @@ const Writer = struct {
                 const path = w.t.as(.path, a.path);
                 if (path.global == .yes or path.segments.len != 1) continue;
                 const key = w.v.word(@backingInt(w.t.token(w.t.list(path.segments)[0])));
-                if (std.mem.eql(u8, key, "non_exhaustive")) non_exhaustive = true;
-                if (!std.mem.eql(u8, key, "default")) continue;
+                if (mem.eql(u8, key, "non_exhaustive")) non_exhaustive = true;
+                if (!mem.eql(u8, key, "default")) continue;
                 if (marked or chosen != null) return error.DuplicateDefaultVariant;
                 if (a.args.start != a.args.end) return error.InvalidDefaultAttribute;
                 _ = w.c.builtins.attributes.defaults.remove(attr);
@@ -275,7 +306,9 @@ const Writer = struct {
             if (non_exhaustive or variant.data == .none or w.t.tag(variant.data) == .data_tuple)
                 return error.InvalidDefaultVariant;
             for ((try w.shape(variant.data)).fields) |field| {
-                if (w.c.active(w.place(field)) and w.t.as(.field, field).default == .none) return error.InvalidDefaultVariant;
+                if (w.c.active(w.place(field)) and w.t.as(.field, field).default == .none) {
+                    return error.InvalidDefaultVariant;
+                }
             }
             chosen = n;
         }
@@ -314,9 +347,11 @@ const Writer = struct {
 
     fn enumeration(w: Writer, variants: []const tree.Index) !void {
         if (w.kind == .default) return w.defaultVariant(variants);
-        if (w.kind == .debug) for (variants) |n| {
-            if (w.c.active(w.place(n)) and try w.bare(n)) return w.debugVariants(variants);
-        };
+        if (w.kind == .debug) {
+            for (variants) |n| {
+                if (w.c.active(w.place(n)) and try w.bare(n)) return w.debugVariants(variants);
+            }
+        }
         const compare = w.kind == .equal or w.kind == .order;
         if (compare or w.kind == .hash or w.kind == .check) {
             var active: usize = 0;
@@ -325,12 +360,16 @@ const Writer = struct {
                 if (!w.c.active(w.place(n))) continue;
                 active += 1;
                 const data = try w.shape(w.t.as(.variant, n).data);
-                for (data.fields) |field| if (w.c.active(w.place(field))) {
-                    payload = true;
-                    break;
-                };
+                for (data.fields) |field| {
+                    if (w.c.active(w.place(field))) {
+                        payload = true;
+                        break;
+                    }
+                }
             }
-            if (active > 1 and w.kind == .hash) try w.out.print(w.c.work, "__Trait::{s}(&__Disc(self),__state);", .{w.method});
+            if (active > 1 and w.kind == .hash) {
+                try w.out.print(w.c.work, "__Trait::{s}(&__Disc(self),__state);", .{w.method});
+            }
             // Matching pairs of fieldless variants forces exhaustiveness
             // checking to enumerate their Cartesian product.
             if (active != 0 and !payload) switch (w.kind) {
@@ -362,7 +401,9 @@ const Writer = struct {
             try w.put(",");
         }
         if (count == 0) return w.put("match *self {}");
-        if (count > 1 and w.kind == .order) try w.out.print(w.c.work, "_=>__Trait::{s}(&__Disc(self),&__Disc(other)),", .{w.method});
+        if (count > 1 and w.kind == .order) {
+            try w.out.print(w.c.work, "_=>__Trait::{s}(&__Disc(self),&__Disc(other)),", .{w.method});
+        }
         if (count > 1 and w.kind == .equal) try w.put("_ => false,");
         try w.put("}");
     }
@@ -370,7 +411,7 @@ const Writer = struct {
 
 test "rust.builtin packed copies and enum dispatch match expansion oracle" {
     const fixture = struct {
-        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+        fn read(_: mem.Allocator, _: Str) anyerror!Str {
             return
             \\#[repr(packed)] pub struct S<T>(T,u8);
             \\pub struct Config { a:u8, b:u32=5 }
@@ -406,22 +447,41 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
         .{ "S", .debug, true, "__fmt.positional(\"S\",&[&&({self.0}),&&({self.1}),])" },
         .{ "Config", .debug, false, "__fmt.named(\"Config\",&[\"a\",\"b\",],&[&&self.a,&&self.b,])" },
-        .{ "Code", .debug, false, "let __name=match self {Self::A=>\"A\",Self::B=>\"B\",Self::C=>\"C\",};__fmt.positional(__name,&[])" },
-        .{ "E", .debug, false, "let __name=match self {Self::A=>\"A\",Self::B(__a_0,)=>return __fmt.positional(\"B\",&[&__a_0,]),};__fmt.positional(__name,&[])" },
+        .{
+            "Code",
+            .debug,
+            false,
+            "let __name=match self {Self::A=>\"A\",Self::B=>\"B\",Self::C=>\"C\",};__fmt.positional(__name,&[])",
+        },
+        .{
+            "E",
+            .debug,
+            false,
+            "let __name=match self {Self::A=>\"A\",Self::B(__a_0,)=>return __fmt.positional(\"B\",&[&__a_0,]),};__fmt.positional(__name,&[])",
+        },
         .{ "Code", .equal, false, "__Disc(self)==__Disc(other)" },
         .{ "Code", .order, false, "__Trait::call(&__Disc(self),&__Disc(other))" },
         .{ "Code", .hash, false, "__Trait::call(&__Disc(self),__state);" },
         .{ "One", .hash, false, "" },
         .{ "One", .equal, false, "true" },
-        .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
+        .{
+            "E",
+            .equal,
+            false,
+            "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}",
+        },
         .{ "U", .clone, false, "*self" },
         .{ "U", .check, false, "__is(unsafe{&self.a});__is(unsafe{&self.b});" },
         .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
     }) |case| {
         const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         var spans: SourceMap = .empty;
-        if (case[1] == .debug) try writeDebug(&c, c.column(r.def, .place), &out, &spans, case[2], "named", "positional") else try write(&c, c.column(r.def, .place), &out, &spans, case[1], case[2], "call");
+        if (case[1] == .debug) {
+            try writeDebug(&c, c.column(r.def, .place), &out, &spans, case[2], "named", "positional");
+        } else {
+            try write(&c, c.column(r.def, .place), &out, &spans, case[1], case[2], "call");
+        }
         try t.expectEqualStrings(case[3], out.items);
     }
 }

@@ -1,14 +1,13 @@
 //! The errors that leave a body, for a function that returns `Result<T, _>`: see `items/error_set.zig`.
 //!
-//! The body is checked with the place of the errors open. Each value that is returned gets a variable of its own there, so
-//! that no two of them have to agree, and a `?` gives the errors of what it is applied to. A closure returns to
+//! The body is checked with the place of the errors open. Each value that is returned gets a variable of its own there,
+//! so that no two of them have to agree, and a `?` gives the errors of what it is applied to. A closure returns to
 //! itself, so what leaves one is not among them. Nothing else comes of this check: once the set is known, the body is
 //! checked against it as if it had been written, and that decides whether the set is right.
 const std = @import("std");
 const h = @import("../hir.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
-const calls = @import("calls.zig");
 const error_set = @import("../../items/error_set.zig");
 const T = ty.Term;
 const E = h.Expr;
@@ -104,6 +103,7 @@ pub const Leaving = struct {
 
 const Lasting = struct {
     ts: ty.Types,
+
     pub fn visit(w: *const Lasting, t: T) (ty.Error)!T {
         if (t == T.re_erased) return .re_static;
         if (!w.ts.flags(t).has_hidden) return t;

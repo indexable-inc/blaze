@@ -38,7 +38,12 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
     for (t.list(fields.attrs)) |n| {
         if (t.tag(n) != .attr) continue;
         const x = t.as(.attr, n);
-        if (!c.builtins.attributes.derives.contains(.{ .buffer = at.buffer, .node = n }) and !hasName(t, v, x, "derive") and !hasName(t, v, x, "derive_const")) continue;
+        if (!c.builtins.attributes.derives.contains(.{ .buffer = at.buffer, .node = n }) and
+            !hasName(t, v, x, "derive") and
+            !hasName(t, v, x, "derive_const"))
+        {
+            continue;
+        }
         const start = @backingInt(x.args.start);
         const end = @backingInt(x.args.end);
         const tags = v.tokens.tags;
@@ -59,7 +64,14 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             i += 1;
             const collect = @import("../collect.zig");
             const site = collect.definition(c, v.tokens.context(first));
-            const res = collect.markedPath(c, scope, site, .attribute, path.items, if (global) c.absolute(v.tokens.editionAt(first - 1)) else .scope) orelse continue;
+            const res = collect.markedPath(
+                c,
+                scope,
+                site,
+                .attribute,
+                path.items,
+                if (global) c.absolute(v.tokens.editionAt(first - 1)) else .scope,
+            ) orelse continue;
             if (res.unresolved != 0 or res.res != .def) continue;
             const d = res.res.def;
             const key = c.home(d).metadata.items[d.index].builtin orelse continue;
@@ -139,7 +151,9 @@ fn single(c: *Crate, p: Place, item: Item) !Input {
     const v = c.view(p.buffer);
     var parsed = try parse(c.work, &v.tokens, .ty, start);
     defer parsed.tree.deinit(c.work);
-    if (parsed.tree.faults().len != 0 or parsed.end <= start or parsed.end >= v.tokens.tags.len) return error.InvalidFieldType;
+    if (parsed.tree.faults().len != 0 or parsed.end <= start or parsed.end >= v.tokens.tags.len) {
+        return error.InvalidFieldType;
+    }
     switch (v.tokens.tags[parsed.end]) {
         .eq, .comma, .r_brace, .r_paren => {},
         else => return error.InvalidFieldType,
@@ -161,11 +175,15 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     const range = arg orelse return error.MissingSharedTarget;
     const first = @backingInt(range.start);
     const after = @backingInt(range.end);
-    if (after <= first or after - first < 3 or v.tokens.tags[first] != .l_paren or v.mate(first) != after - 1) return error.InvalidSharedTarget;
+    if (after <= first or after - first < 3 or v.tokens.tags[first] != .l_paren or v.mate(first) != after - 1) {
+        return error.InvalidSharedTarget;
+    }
     var parsed = try parse(c.work, &v.tokens, .ty, first + 1);
     defer parsed.tree.deinit(c.work);
     const tr = &parsed.tree;
-    if (tr.faults().len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) return error.InvalidSharedTarget;
+    if (tr.faults().len != 0 or parsed.end != after - 1 or parsed.node == .none or tr.tag(parsed.node) != .ty_path) {
+        return error.InvalidSharedTarget;
+    }
     const path = tr.as(.path, tr.as(.ty_path, parsed.node).path);
     if (path.segments.len == 0) return error.InvalidSharedTarget;
     const segment = tr.list(path.segments)[path.segments.len - 1];
@@ -173,9 +191,13 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     if (args == .none or tr.tag(args) != .angle_args) return error.SharedTargetRequiresGenerics;
     var taken: std.StringHashMapUnmanaged(void) = .empty;
     defer taken.deinit(c.work);
-    if (g != .none) for (t.list(t.as(.generics, g).params)) |n| {
-        if (t.tag(n) == .param_lifetime) try taken.put(c.work, v.word(@backingInt(t.as(.param_lifetime, n).name)), {});
-    };
+    if (g != .none) {
+        for (t.list(t.as(.generics, g).params)) |n| {
+            if (t.tag(n) == .param_lifetime) {
+                try taken.put(c.work, v.word(@backingInt(t.as(.param_lifetime, n).name)), {});
+            }
+        }
+    }
     // Only lifetime arguments on the final segment are shortened. A reference
     // nested in a type argument still refers to the original lifetime.
     var regions: std.ArrayList(Region) = .empty;
@@ -264,7 +286,9 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
             part += 1;
         }
         if (part < count and start >= copies[part].start) {
-            if (original >= input.end or result.tokens.tags[i] != v.tokens.tags[original]) return error.DeriveTokenBoundary;
+            if (original >= input.end or result.tokens.tags[i] != v.tokens.tags[original]) {
+                return error.DeriveTokenBoundary;
+            }
             o.* = v.origin(original);
             original += 1;
         } else o.* = origin;
@@ -273,7 +297,12 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
     }
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     try c.direct.put(c.a, .{ .buffer = target, .token = pos orelse return error.MissingDeriveBinding }, trait);
-    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
+    return .{
+        .tags = result.tokens.tags,
+        .text = result.tokens.text,
+        .origin = .{ .loose = origins },
+        .edition = origin.edition,
+    };
 }
 
 test "rust.builtin conversion, reborrow and shortened shared targets" {
@@ -302,7 +331,14 @@ test "rust.builtin conversion, reborrow and shortened shared targets" {
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    const c = try @import("../crate.zig").build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try t.expectEqual(0, c.faults().len);
     var count: usize = 0;

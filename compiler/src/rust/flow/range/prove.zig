@@ -1,8 +1,7 @@
-//! Proves that the arithmetic, division and indexing of one body cannot fail. It walks the flow graph with the value each place
-//! holds and the facts of the conditions passed. A proved check disappears, so
-//! it costs nothing and has no panic. One not proved stays and stops the
-//! program, or is a fault where the function promised not to panic. Arithmetic
-//! that never fits is a fault everywhere.
+//! Proves that the arithmetic, division and indexing of one body cannot fail. It walks the flow graph with the value
+//! each place holds and the facts of the conditions passed. A proved check disappears, so it costs nothing and has no
+//! panic. One not proved stays and stops the program, or is a fault where the function promised not to panic.
+//! Arithmetic that never fits is a fault everywhere.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
@@ -15,7 +14,11 @@ const A = std.mem.Allocator;
 const T = ty.Ty;
 const Id = terms.Id;
 const N = terms.N;
-const none = std.math.maxInt(u32);
+const contracts = @import("../contracts.zig");
+const ArrayList = std.ArrayList;
+const math = std.math;
+const mem = std.mem;
+const none = math.maxInt(u32);
 
 /// A place whose value is followed: a local, or a field or dereference of one.
 const Node = struct {
@@ -38,9 +41,14 @@ const Step = struct {
 
     const Context = struct {
         pub fn hash(_: Context, s: Step) u64 {
-            const h = std.math.mulWide(u64, (@as(u64, s.parent) << 32 | s.index) ^ 0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db +% @as(u64, @backingInt(s.kind)) * 2);
+            const h = math.mulWide(
+                u64,
+                (@as(u64, s.parent) << 32 | s.index) ^ 0x9e37_79b9_7f4a_7c15,
+                0xe703_7ed1_a0b4_28db +% @as(u64, @backingInt(s.kind)) * 2,
+            );
             return @as(u64, @truncate(h)) ^ @as(u64, @truncate(h >> 64));
         }
+
         pub fn eql(_: Context, x: Step, y: Step) bool {
             return x.parent == y.parent and x.index == y.index and x.kind == y.kind;
         }
@@ -51,9 +59,9 @@ pub const Observations = struct {
     const Interval = struct { at: Origin, lo: i128, hi: i128 };
     const Removed = struct { at: Origin, operation: []const u8, unreachable_path: bool };
     want_checks: bool,
-    removed: std.ArrayList(Removed) = .empty,
+    removed: ArrayList(Removed) = .empty,
     want_ranges: bool,
-    ranges: std.ArrayList(Interval) = .empty,
+    ranges: ArrayList(Interval) = .empty,
     clauses: []Clause = &.{},
 };
 
@@ -79,7 +87,10 @@ pub fn primRange(p: ty.Prim, word: u8) ?struct { lo: i130, hi: i130 } {
     return switch (p) {
         .bool => .{ .lo = 0, .hi = 1 },
         .char => .{ .lo = 0, .hi = 0x10ffff },
-        .u8, .u16, .u32, .u64, .u128, .usize => .{ .lo = 0, .hi = (@as(i130, 1) << @intCast(layout.primitive(p, word).size * 8)) - 1 },
+        .u8, .u16, .u32, .u64, .u128, .usize => .{
+            .lo = 0,
+            .hi = (@as(i130, 1) << @intCast(layout.primitive(p, word).size * 8)) - 1,
+        },
         .i8, .i16, .i32, .i64, .i128, .isize => blk: {
             const top = @as(i130, 1) << @intCast(layout.primitive(p, word).size * 8 - 1);
             break :blk .{ .lo = -top, .hi = top - 1 };
@@ -98,12 +109,12 @@ fn Walk(comptime Q: type) type {
         b: *const g.Body,
         t: terms.Terms,
         items: bool,
-        nodes: std.ArrayList(Node) = .empty,
+        nodes: ArrayList(Node) = .empty,
         steps: std.HashMapUnmanaged(Step, u32, Step.Context, std.hash_map.default_max_load_percentage) = .empty,
         fixed: []Id = &.{},
-        loose: std.ArrayList(u32) = .empty,
+        loose: ArrayList(u32) = .empty,
         /// Type of the place in each column of the state.
-        columns: std.ArrayList(T) = .empty,
+        columns: ArrayList(T) = .empty,
         entry: []?State = &.{},
         visits: []u32 = &.{},
         /// Edges into each block.
@@ -114,8 +125,8 @@ fn Walk(comptime Q: type) type {
         output: A,
         changed: bool = false,
         /// Where a value that keeps growing may stop, see `stop`.
-        stops: std.ArrayList(N) = .empty,
-        slots: IdMap(ids.Def, []const @import("../contracts.zig").Slot) = .empty,
+        stops: ArrayList(N) = .empty,
+        slots: IdMap(ids.Def, []const contracts.Slot) = .empty,
         missing_input: bool = false,
         requirements: IdMap(ids.Def, []const Equality) = .empty,
         mismatch: ?[2]u32 = null,
@@ -128,9 +139,11 @@ fn Walk(comptime Q: type) type {
         labels: []Step = &.{},
 
         fn typeRange(w: *W, t: T) struct { lo: i130, hi: i130 } {
-            if (w.ts.tag(t) == .prim) if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.hi };
+            if (w.ts.tag(t) == .prim) {
+                if (primRange(w.ts.get(t).prim, w.ts.word())) |r| return .{ .lo = r.lo, .hi = r.hi };
+            }
             // Pointers, records and floats have identity, not order.
-            return .{ .lo = std.math.minInt(i130), .hi = std.math.maxInt(i130) };
+            return .{ .lo = math.minInt(i130), .hi = math.maxInt(i130) };
         }
 
         fn integer(w: *W, t: T) bool {
@@ -172,7 +185,13 @@ fn Walk(comptime Q: type) type {
                 at = w.steps.get(step) orelse blk: {
                     if (!add) return .{ .id = at, .whole = false };
                     const id: u32 = @intCast(w.nodes.items.len);
-                    try w.nodes.append(w.a, .{ .ty = t, .parent = at, .root = w.nodes.items[at].root, .next = n.child, .loose = loose });
+                    try w.nodes.append(w.a, .{
+                        .ty = t,
+                        .parent = at,
+                        .root = w.nodes.items[at].root,
+                        .next = n.child,
+                        .loose = loose,
+                    });
                     w.nodes.items[at].child = id;
                     try w.steps.put(w.a, step, id);
                     break :blk id;
@@ -215,12 +234,17 @@ fn Walk(comptime Q: type) type {
                 if (tr.tag(n) == .param and tr.lengthPath(tr.as(.param, n).ty) != null) break;
             } else return;
             const params = try w.q.active(d, f.params);
-            var list: std.ArrayList(Equality) = .empty;
+            var list: ArrayList(Equality) = .empty;
             for (0..params.len + 1) |i| {
                 const result = i == params.len;
                 // Only a crate of the blaze edition proves what its results promise.
                 if (result and !@import("../../body/written.zig").stops(w.q, d)) continue;
-                const ty_node = if (result) f.ret else if (tr.tag(params[i]) == .param) tr.as(.param, params[i]).ty else continue;
+                const ty_node = if (result)
+                    f.ret
+                else if (tr.tag(params[i]) == .param)
+                    tr.as(.param, params[i]).ty
+                else
+                    continue;
                 const path = (if (result) tr.resultLength(ty_node) else tr.lengthPath(ty_node)) orelse continue;
                 const r = w.q.path(d, path) orelse continue;
                 if (r.res != .local or r.res.local.node == path) continue;
@@ -246,48 +270,69 @@ fn Walk(comptime Q: type) type {
                 if (d.crate != w.b.owner.crate or w.q.kind(d) != .fn_ or w.slots.contains(d)) continue;
                 if (!(try w.q.signature(d)).measured) continue;
                 w.q.read(d, .body);
-                const answer = try @import("../contracts.zig").ask(w.q, d);
+                const answer = try contracts.ask(w.q, d);
                 try w.slots.put(w.a, d, answer.slots);
             }
         }
 
         fn prepare(w: *W) !void {
             const b = w.b;
-            const Seen = struct { writes: u32 = 0, uses: u32 = 0, part: bool = false, shared: bool = false, stepped: bool = false };
+            const Seen = struct {
+                writes: u32 = 0,
+                uses: u32 = 0,
+                part: bool = false,
+                shared: bool = false,
+                stepped: bool = false,
+            };
             const seen = try w.a.alloc(Seen, b.locals.len);
             @memset(seen, .{});
             for (seen[1..][0..b.args]) |*s| s.writes = 1;
             for (b.operands) |op| use(seen, op);
-            for (b.statements) |st| if (st == .assign) switch (st.assign.value) {
-                .use => |v| use(seen, v),
-                inline .repeat, .cast, .unary => |v| use(seen, v.value),
-                inline .binary, .checked, .unchecked => |v| {
-                    use(seen, v.lhs);
-                    use(seen, v.rhs);
-                },
-                inline .ref, .raw_ref => |v| seen[@backingInt(v.place.local)].uses += 1,
-                .discriminant => |p| seen[@backingInt(p.local)].uses += 1,
-                .thread_local, .aggregate, .size_of, .align_of, .runtime_check => {},
-            };
-            for (b.blocks) |block| if (block.terminator == .call) {
-                const c = block.terminator.call;
-                if (!w.stepCall(c.callee) or c.args.len != 1) continue;
-                const arg = b.operands[c.args.start];
-                if (arg == .constant) continue;
-                const p = if (arg == .copy) arg.copy else arg.move;
-                if (p.path.len == 0) try w.steppers.put(w.a, p.local, none);
-            };
+            for (b.statements) |st| {
+                if (st == .assign) switch (st.assign.value) {
+                    .use => |v| use(seen, v),
+                    inline .repeat, .cast, .unary => |v| use(seen, v.value),
+                    inline .binary, .checked, .unchecked => |v| {
+                        use(seen, v.lhs);
+                        use(seen, v.rhs);
+                    },
+                    inline .ref, .raw_ref => |v| seen[@backingInt(v.place.local)].uses += 1,
+                    .discriminant => |p| seen[@backingInt(p.local)].uses += 1,
+                    .thread_local, .aggregate, .size_of, .align_of, .runtime_check => {},
+                };
+            }
+            for (b.blocks) |block| {
+                if (block.terminator == .call) {
+                    const c = block.terminator.call;
+                    if (!w.stepCall(c.callee) or c.args.len != 1) continue;
+                    const arg = b.operands[c.args.start];
+                    if (arg == .constant) continue;
+                    const p = if (arg == .copy) arg.copy else arg.move;
+                    if (p.path.len == 0) try w.steppers.put(w.a, p.local, none);
+                }
+            }
             // `next(&mut *tmp)` with `tmp = &mut x`: both borrows only step `x`.
-            for (0..2) |_| for (b.statements) |st| if (st == .assign and st.assign.value == .ref) {
-                const x = st.assign;
-                if (x.place.path.len != 0 or x.value.ref.kind == .shared or !w.steppers.contains(x.place.local)) continue;
-                const p = x.value.ref.place;
-                const steps = b.projection(p);
-                const whole = steps.len == 0;
-                const again = steps.len == 1 and steps[0] == .deref and w.ts.tag(b.locals[@backingInt(p.local)].ty) == .ref;
-                if (whole or again) try w.steppers.put(w.a, x.place.local, @backingInt(p.local));
-                if (again and !w.steppers.contains(p.local)) try w.steppers.put(w.a, p.local, none);
-            };
+            for (0..2) |_| {
+                for (b.statements) |st| {
+                    if (st == .assign and st.assign.value == .ref) {
+                        const x = st.assign;
+                        if (x.place.path.len != 0 or
+                            x.value.ref.kind == .shared or
+                            !w.steppers.contains(x.place.local))
+                        {
+                            continue;
+                        }
+                        const p = x.value.ref.place;
+                        const steps = b.projection(p);
+                        const whole = steps.len == 0;
+                        const again = steps.len == 1 and
+                            steps[0] == .deref and
+                            w.ts.tag(b.locals[@backingInt(p.local)].ty) == .ref;
+                        if (whole or again) try w.steppers.put(w.a, x.place.local, @backingInt(p.local));
+                        if (again and !w.steppers.contains(p.local)) try w.steppers.put(w.a, p.local, none);
+                    }
+                }
+            }
             for (b.statements) |st| switch (st) {
                 .assign => |x| {
                     const s = &seen[@backingInt(x.place.local)];
@@ -298,8 +343,14 @@ fn Walk(comptime Q: type) type {
                         else => null,
                     };
                     if (borrowed) |p| {
-                        const only = x.place.path.len == 0 and w.steppers.get(x.place.local) == @backingInt(p.local) and seen[@backingInt(x.place.local)].uses == 1;
-                        if (only) seen[@backingInt(p.local)].stepped = true else seen[@backingInt(p.local)].shared = true;
+                        const only = x.place.path.len == 0 and
+                            w.steppers.get(x.place.local) == @backingInt(p.local) and
+                            seen[@backingInt(x.place.local)].uses == 1;
+                        if (only) {
+                            seen[@backingInt(p.local)].stepped = true;
+                        } else {
+                            seen[@backingInt(p.local)].shared = true;
+                        }
                     }
                 },
                 .set_discriminant => |x| seen[@backingInt(x.place.local)].part = true,
@@ -313,7 +364,9 @@ fn Walk(comptime Q: type) type {
                 .yield => |y| seen[@backingInt(y.resume_arg.local)].part = true,
                 else => {},
             };
-            for (b.locals, seen, 0..) |l, s, i| try w.nodes.append(w.a, .{ .ty = l.ty, .parent = none, .root = @intCast(i), .loose = s.shared });
+            for (b.locals, seen, 0..) |l, s, i| {
+                try w.nodes.append(w.a, .{ .ty = l.ty, .parent = none, .root = @intCast(i), .loose = s.shared });
+            }
             for (b.statements) |st| switch (st) {
                 .assign => |x| {
                     _ = try w.node(x.place, true);
@@ -377,7 +430,9 @@ fn Walk(comptime Q: type) type {
                 .constant => |k| if (w.integer(k.ty) and w.stops.items.len < 64) {
                     const v = w.t.get(try w.constant(k));
                     if (v.lo != v.hi) return;
-                    for ([_]N{ v.lo - 1, v.lo, v.lo + 1 }) |n| if (std.mem.indexOfScalar(N, w.stops.items, n) == null) try w.stops.append(w.a, n);
+                    for ([_]N{ v.lo - 1, v.lo, v.lo + 1 }) |n| {
+                        if (mem.indexOfScalar(N, w.stops.items, n) == null) try w.stops.append(w.a, n);
+                    }
                 },
             }
         }
@@ -427,16 +482,20 @@ fn Walk(comptime Q: type) type {
         /// A write to `p` ends what was known of it, its parts and its owners.
         fn overwrite(w: *W, p: g.Place) !?u32 {
             const steps = w.b.projection(p);
-            for (steps, 0..) |x, i| if (x == .deref) {
-                var keep: u32 = @backingInt(p.local);
-                for (steps[i..], i..) |y, k| if (y == .deref) {
-                    var base = p;
-                    base.path.len = @intCast(k);
-                    if (w.ts.tag(try w.typeOf(.{ .copy = base })) != .ref) keep = none;
-                };
-                try w.escapeExcept(keep);
-                break;
-            };
+            for (steps, 0..) |x, i| {
+                if (x == .deref) {
+                    var keep: u32 = @backingInt(p.local);
+                    for (steps[i..], i..) |y, k| {
+                        if (y == .deref) {
+                            var base = p;
+                            base.path.len = @intCast(k);
+                            if (w.ts.tag(try w.typeOf(.{ .copy = base })) != .ref) keep = none;
+                        }
+                    }
+                    try w.escapeExcept(keep);
+                    break;
+                }
+            }
             const n = try w.node(p, false);
             var up = n.id;
             while (up != none) : (up = w.nodes.items[up].parent) {
@@ -460,13 +519,18 @@ fn Walk(comptime Q: type) type {
                 .zero_sized, .static, .bytes, .assembly => null,
             };
             const r = w.typeRange(k.ty);
-            if (term) |v| if (w.ts.tag(v) == .ct_unevaluated) {
-                term = try @import("../../types/solve/constant.zig").value(w.q, v, w.ts) orelse v;
-            };
+            if (term) |v| {
+                if (w.ts.tag(v) == .ct_unevaluated) {
+                    term = try @import("../../types/solve/constant.zig").value(w.q, v, w.ts) orelse v;
+                }
+            }
             if (term) |v| {
                 if (w.ts.tag(v) == .ct_int and w.integer(k.ty)) {
                     const c = w.ts.get(v).ct_int;
-                    const bits = @as(u128, c.w0) | @as(u128, c.w1) << 32 | @as(u128, c.w2) << 64 | @as(u128, c.w3) << 96;
+                    const bits = @as(u128, c.w0) |
+                        @as(u128, c.w1) << 32 |
+                        @as(u128, c.w2) << 64 |
+                        @as(u128, c.w3) << 96;
                     return w.t.int(w.signed(k.ty, bits));
                 }
                 return w.t.make(.{ .kind = .constant, .a = @backingInt(v), .lo = r.lo, .hi = r.hi });
@@ -520,14 +584,20 @@ fn Walk(comptime Q: type) type {
                     if (n.whole) return w.get(n.id);
                     const r = w.typeRange(try w.typeOf(op));
                     // The end of a projection list names the place.
-                    return w.t.make(.{ .kind = .free, .a = w.point, .b = 1 << 31 | (p.path.start + p.path.len), .lo = r.lo, .hi = r.hi });
+                    return w.t.make(.{
+                        .kind = .free,
+                        .a = w.point,
+                        .b = 1 << 31 | (p.path.start + p.path.len),
+                        .lo = r.lo,
+                        .hi = r.hi,
+                    });
                 },
             }
         }
 
         const Copy = struct { to: u32, value: Id };
 
-        fn gather(w: *W, to: u32, from: ?u32, out: *std.ArrayList(Copy), root: bool) anyerror!void {
+        fn gather(w: *W, to: u32, from: ?u32, out: *ArrayList(Copy), root: bool) anyerror!void {
             if (from) |f| if (root) try out.append(w.a, .{ .to = to, .value = w.get(f) });
             const f = from orelse return;
             var c = w.nodes.items[to].child;
@@ -605,7 +675,7 @@ fn Walk(comptime Q: type) type {
 
         fn assign(w: *W, p: g.Place, v: g.Rvalue) !void {
             const dest = try w.node(p, false);
-            var copies: std.ArrayList(Copy) = .empty;
+            var copies: ArrayList(Copy) = .empty;
             var result: ?Id = null;
             switch (v) {
                 .use => |op| {
@@ -625,18 +695,29 @@ fn Walk(comptime Q: type) type {
                         const has = w.t.range(&w.now.facts, x, terms.Terms.deep);
                         const r = w.typeRange(c.ty);
                         if (has.lo >= r.lo and has.hi <= r.hi) result = x;
-                    } else if (c.kind == .unsize) if (w.deref(from)) |to| if (w.ts.tag(to.ty) == .array) {
-                        const len = try w.constant(.{ .ty = .usize, .value = .{ .term = w.ts.get(to.ty).array.len } });
-                        const r = w.typeRange(c.ty);
-                        result = try w.t.make(.{ .kind = .fat, .a = @backingInt(len), .lo = r.lo, .hi = r.hi });
-                    };
+                    } else if (c.kind == .unsize) {
+                        if (w.deref(from)) |to| {
+                            if (w.ts.tag(to.ty) == .array) {
+                                const len = try w.constant(.{
+                                    .ty = .usize,
+                                    .value = .{ .term = w.ts.get(to.ty).array.len },
+                                });
+                                const r = w.typeRange(c.ty);
+                                result = try w.t.make(.{ .kind = .fat, .a = @backingInt(len), .lo = r.lo, .hi = r.hi });
+                            }
+                        }
+                    }
                 },
                 .binary => |x| {
                     const t = try w.typeOf(x.lhs);
                     const l = try w.value(x.lhs);
                     const r = try w.value(x.rhs);
                     if (w.integer(t)) {
-                        if (t == T.bool and x.op == .bit_and) result = try w.t.truth(.both, l, r) else result = try w.compare(x.op, l, r) orelse try w.wrapping(x.op, l, r, t);
+                        if (t == T.bool and x.op == .bit_and) {
+                            result = try w.t.truth(.both, l, r);
+                        } else {
+                            result = try w.compare(x.op, l, r) orelse try w.wrapping(x.op, l, r, t);
+                        }
                     }
                 },
                 .checked => |x| {
@@ -656,7 +737,10 @@ fn Walk(comptime Q: type) type {
                         };
                         if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 0 })) |n| {
                             // A shift may lose bits and still be right.
-                            const exact = if (x.op == .shl) try w.wrapping(x.op, l, r, t) else try w.arithmetic(x.op, l, r, t);
+                            const exact = if (x.op == .shl)
+                                try w.wrapping(x.op, l, r, t)
+                            else
+                                try w.arithmetic(x.op, l, r, t);
                             if (exact) |id| try copies.append(w.a, .{ .to = n, .value = id });
                         }
                         const flag = try w.t.make(.{
@@ -664,9 +748,14 @@ fn Walk(comptime Q: type) type {
                             .a = @backingInt(l),
                             .b = @backingInt(r),
                             .lo = if (shifts) 0 else range.lo,
-                            .hi = if (shifts) layout.primitive(w.ts.get(t).prim, w.ts.word()).size * 8 - 1 else range.hi,
+                            .hi = if (shifts)
+                                layout.primitive(w.ts.get(t).prim, w.ts.word()).size * 8 - 1
+                            else
+                                range.hi,
                         });
-                        if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 1 })) |n| try copies.append(w.a, .{ .to = n, .value = flag });
+                        if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 1 })) |n| {
+                            try copies.append(w.a, .{ .to = n, .value = flag });
+                        }
                     }
                 },
                 .unary => |x| {
@@ -677,10 +766,12 @@ fn Walk(comptime Q: type) type {
                             result = try w.t.truth(.not, in, try w.t.int(0));
                         },
                         .neg => if (w.integer(t)) {
-                            // The check of `-x` comes before it, where there is one, and has said that `x` is not the least.
+                            // The check of `-x` comes before it, where there is one, and has said that `x` is not the
+                            // least.
                             w.t.ask();
                             const least = w.typeRange(t).lo;
-                            const fits = w.t.range(&w.now.facts, in, terms.Terms.deep).lo > least or w.t.misses(&w.now.facts, in, least);
+                            const fits = w.t.range(&w.now.facts, in, terms.Terms.deep).lo > least or
+                                w.t.misses(&w.now.facts, in, least);
                             if (fits) result = try w.arithmetic(.sub, try w.t.int(0), in, t);
                         },
                         .ptr_metadata => result = try w.length(in, t),
@@ -690,31 +781,46 @@ fn Walk(comptime Q: type) type {
                     const n = try w.node(of, false);
                     if (n.whole and w.t.get(w.get(n.id)).kind == .next)
                         result = try w.t.make(.{ .kind = .next_tag, .a = @backingInt(w.get(n.id)), .lo = 0, .hi = 1 })
-                    else if (dest.whole) if (try w.variants(try w.typeOf(.{ .copy = of }))) |count| {
-                        // An index into a table with one entry for each variant.
-                        result = try w.t.make(.{ .kind = .free, .a = w.point, .b = dest.id, .lo = 0, .hi = @intCast(count - 1) });
-                    };
+                    else if (dest.whole) {
+                        if (try w.variants(try w.typeOf(.{ .copy = of }))) |count| {
+                            // An index into a table with one entry for each variant.
+                            result = try w.t.make(.{
+                                .kind = .free,
+                                .a = w.point,
+                                .b = dest.id,
+                                .lo = 0,
+                                .hi = @intCast(count - 1),
+                            });
+                        }
+                    }
                 },
                 .aggregate => |x| if (dest.whole) {
                     const fields = w.b.operands[x.fields.start..][0..x.fields.len];
                     var base: ?u32 = dest.id;
                     switch (x.kind) {
                         .adt => |adt| {
-                            if (w.rangeOver(w.nodes.items[dest.id].ty) and w.langIs(adt.def, .Range) and fields.len == 2)
+                            if (w.rangeOver(w.nodes.items[dest.id].ty) and
+                                w.langIs(adt.def, .Range) and
+                                fields.len == 2)
                                 result = try w.t.truth(.open, try w.value(fields[0]), try w.value(fields[1]));
-                            if (w.child(dest.id, .{ .parent = 0, .kind = .downcast, .index = adt.variant })) |n| base = n;
+                            if (w.child(dest.id, .{ .parent = 0, .kind = .downcast, .index = adt.variant })) |n| {
+                                base = n;
+                            }
                             if (adt.active_field != null) base = null;
                         },
                         .array, .raw_ptr => base = null,
                         .tuple, .closure, .coroutine => {},
                     }
-                    if (base) |to| for (fields, 0..) |op, i| {
-                        const n = w.child(to, .{ .parent = 0, .kind = .field, .index = @intCast(i) }) orelse continue;
-                        try copies.append(w.a, .{ .to = n, .value = try w.value(op) });
-                        if (op == .constant) continue;
-                        const src = try w.node(if (op == .copy) op.copy else op.move, false);
-                        if (src.whole) try w.gather(n, src.id, &copies, false);
-                    };
+                    if (base) |to| {
+                        for (fields, 0..) |op, i| {
+                            const n = w.child(to, .{ .parent = 0, .kind = .field, .index = @intCast(i) }) orelse
+                                continue;
+                            try copies.append(w.a, .{ .to = n, .value = try w.value(op) });
+                            if (op == .constant) continue;
+                            const src = try w.node(if (op == .copy) op.copy else op.move, false);
+                            if (src.whole) try w.gather(n, src.id, &copies, false);
+                        }
+                    }
                 },
                 .repeat, .thread_local, .unchecked, .size_of, .align_of, .runtime_check => {},
             }
@@ -727,8 +833,12 @@ fn Walk(comptime Q: type) type {
                         var reader = w.t;
                         reader.ask();
                         const r = reader.range(&w.now.facts, id, terms.Terms.deep);
-                        if (r.lo <= r.hi and r.lo >= std.math.minInt(i128) and r.hi <= std.math.maxInt(i128)) {
-                            try out.ranges.append(w.output, .{ .at = w.b.statement_origins[w.point - 1], .lo = @intCast(r.lo), .hi = @intCast(r.hi) });
+                        if (r.lo <= r.hi and r.lo >= math.minInt(i128) and r.hi <= math.maxInt(i128)) {
+                            try out.ranges.append(w.output, .{
+                                .at = w.b.statement_origins[w.point - 1],
+                                .lo = @intCast(r.lo),
+                                .hi = @intCast(r.hi),
+                            });
                         }
                     }
                 }
@@ -737,9 +847,11 @@ fn Walk(comptime Q: type) type {
         }
 
         /// `&x`: reading through the new pointer reads what `x` holds now.
-        fn reference(w: *W, _: g.Place, to: u32, whole: bool, of: g.Place, copies: *std.ArrayList(Copy)) !?Id {
+        fn reference(w: *W, _: g.Place, to: u32, whole: bool, of: g.Place, copies: *ArrayList(Copy)) !?Id {
             const src = try w.node(of, false);
-            if (whole and src.whole) if (w.child(to, .{ .parent = 0, .kind = .deref })) |n| try w.gather(n, src.id, copies, true);
+            if (whole and src.whole) {
+                if (w.child(to, .{ .parent = 0, .kind = .deref })) |n| try w.gather(n, src.id, copies, true);
+            }
             // `&*p` is `p`.
             if (of.path.len == 0) {
                 if (src.whole and w.ts.tag(w.nodes.items[src.id].ty) == .adt and
@@ -761,7 +873,7 @@ fn Walk(comptime Q: type) type {
             if (d.crate != w.b.owner.crate or d == w.b.owner) return &.{};
             const node_ = try w.node(dest, false);
             if (!node_.whole or !w.integer(w.nodes.items[node_.id].ty)) return &.{};
-            return @import("../contracts.zig").promised(w.q, d);
+            return contracts.promised(w.q, d);
         }
 
         fn returned(w: *W, bounds: []const Bound, inputs: []const ?Id, lengths: []const ?Id, to: u32) !void {
@@ -789,7 +901,20 @@ fn Walk(comptime Q: type) type {
                         lo = @max(lo, n);
                         hi = @min(hi, n);
                     },
-                    .ne, .and_, .or_, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => unreachable,
+                    .ne,
+                    .and_,
+                    .or_,
+                    .add,
+                    .sub,
+                    .mul,
+                    .div,
+                    .rem,
+                    .bit_and,
+                    .bit_or,
+                    .bit_xor,
+                    .shl,
+                    .shr,
+                    => unreachable,
                 }
             }
             if (lo <= hi) try w.t.bound(&w.now.facts, w.get(to), lo, hi);
@@ -800,8 +925,14 @@ fn Walk(comptime Q: type) type {
             if (k.kind == .fat) return @fromBackingInt(k.a);
             // No object is larger than `isize::MAX` bytes, and a reference leads to one. A raw pointer need not, and
             // any number of elements without a size fit.
-            const least: N = if (w.deref(t)) |to| if (w.ts.tag(to.ty) == .slice) try w.leastSize(w.ts.get(to.ty).slice.elem, 4) else 0 else 0;
-            const hi = if (least == 0) primRange(.usize, w.ts.word()).?.hi else @divTrunc(primRange(.isize, w.ts.word()).?.hi, @as(i130, @intCast(least)));
+            const least: N = if (w.deref(t)) |to|
+                if (w.ts.tag(to.ty) == .slice) try w.leastSize(w.ts.get(to.ty).slice.elem, 4) else 0
+            else
+                0;
+            const hi = if (least == 0)
+                primRange(.usize, w.ts.word()).?.hi
+            else
+                @divTrunc(primRange(.isize, w.ts.word()).?.hi, @as(i130, @intCast(least)));
             return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = hi });
         }
 
@@ -902,7 +1033,15 @@ fn Walk(comptime Q: type) type {
                         while (part != none) : (part = w.nodes.items[part].next) try w.forget(part);
                         // Stepping raises the start only, so every value
                         // stays inside the range as it was made.
-                        if (pure and (k == .open or k == .closed)) result = try w.t.make(.{ .kind = .next, .a = @backingInt(over), .b = w.point, .lo = 0, .hi = 0 });
+                        if (pure and (k == .open or k == .closed)) {
+                            result = try w.t.make(.{
+                                .kind = .next,
+                                .a = @backingInt(over),
+                                .b = w.point,
+                                .lo = 0,
+                                .hi = 0,
+                            });
+                        }
                     }
                 } else if (w.langIs(f.def, .into_iter) and args.len == 1 and w.rangeOver(try w.typeOf(args[0]))) {
                     result = try w.value(args[0]);
@@ -913,9 +1052,14 @@ fn Walk(comptime Q: type) type {
                 } else if (w.langIs(f.def, .into_iter) and args.len == 1) {
                     const input = try w.typeOf(args[0]);
                     const base = if (w.deref(input)) |r| r.ty else input;
-                    if (w.ts.tag(base) == .slice or w.ts.tag(base) == .array or input == try w.typeOf(.{ .copy = c.dest }))
+                    if (w.ts.tag(base) == .slice or
+                        w.ts.tag(base) == .array or
+                        input == try w.typeOf(.{ .copy = c.dest }))
                         w.returned_length = try w.countOf(args[0]);
-                } else if (w.langIs(f.def, .range_inclusive_new) and args.len == 2 and w.integer(try w.typeOf(args[0]))) {
+                } else if (w.langIs(f.def, .range_inclusive_new) and
+                    args.len == 2 and
+                    w.integer(try w.typeOf(args[0])))
+                {
                     result = try w.t.truth(.closed, try w.value(args[0]), try w.value(args[1]));
                 } else if (w.langIs(f.def, .from) and args.len == 1) {
                     // Only primitive, lossless conversions preserve the mathematical value.
@@ -936,33 +1080,39 @@ fn Walk(comptime Q: type) type {
                 // A bound names integers and lengths only, so it holds for all arguments of the types.
                 if (result == null) bounds = try w.postconditions(f.def, c.dest);
                 if (w.slots.count() != 0) output_limit = try w.callBounds(f.def, args);
-                if (w.requirements.get(f.def)) |pairs| for (pairs) |pair| {
-                    if (pair.first >= args.len) continue;
-                    const lhs = try w.length(try w.value(args[pair.first]), try w.typeOf(args[pair.first]));
-                    const j = pair.other orelse {
-                        w.returned_length = lhs;
-                        continue;
-                    };
-                    if (j >= args.len) continue;
-                    const rhs = try w.length(try w.value(args[j]), try w.typeOf(args[j]));
-                    w.t.ask();
-                    if (!(w.t.decide(&w.now.facts, try w.t.truth(.eq, lhs, rhs)) orelse false))
-                        w.mismatch = .{ pair.first, j };
-                };
+                if (w.requirements.get(f.def)) |pairs| {
+                    for (pairs) |pair| {
+                        if (pair.first >= args.len) continue;
+                        const lhs = try w.length(try w.value(args[pair.first]), try w.typeOf(args[pair.first]));
+                        const j = pair.other orelse {
+                            w.returned_length = lhs;
+                            continue;
+                        };
+                        if (j >= args.len) continue;
+                        const rhs = try w.length(try w.value(args[j]), try w.typeOf(args[j]));
+                        w.t.ask();
+                        if (!(w.t.decide(&w.now.facts, try w.t.truth(.eq, lhs, rhs)) orelse false))
+                            w.mismatch = .{ pair.first, j };
+                    }
+                }
             }
             // Save values, never their places. The destination may itself be an argument.
             var inputs: [8]?Id = @splat(null);
             var lengths: [8]?Id = @splat(null);
-            for (bounds) |bound| if (bound.input) |i| {
-                if (i < inputs.len and i < args.len and !bound.length and w.integer(try w.typeOf(args[i])))
-                    inputs[i] = try w.value(args[i]);
-                if (i < lengths.len and i < args.len and bound.length)
-                    lengths[i] = try w.length(try w.value(args[i]), try w.typeOf(args[i]));
-            };
+            for (bounds) |bound| {
+                if (bound.input) |i| {
+                    if (i < inputs.len and i < args.len and !bound.length and w.integer(try w.typeOf(args[i])))
+                        inputs[i] = try w.value(args[i]);
+                    if (i < lengths.len and i < args.len and bound.length)
+                        lengths[i] = try w.length(try w.value(args[i]), try w.typeOf(args[i]));
+                }
+            }
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
             const id = result orelse {
-                if (output_limit) |len| if (w.nodes.items[to].ty == T.usize) try w.t.apart(&w.now.facts, w.get(to), len, -1);
+                if (output_limit) |len| {
+                    if (w.nodes.items[to].ty == T.usize) try w.t.apart(&w.now.facts, w.get(to), len, -1);
+                }
                 if (w.returned_length) |len| {
                     const target = w.nodes.items[to].ty;
                     if (w.ts.tag(target) == .adt or w.ts.tag(target) == .ref) {
@@ -983,9 +1133,17 @@ fn Walk(comptime Q: type) type {
         /// Records `phi <= other`, or `<`, when it holds for both values that meet.
         fn relate(w: *W, old: *State, phi: Id, have: Id, from: *const State, come: Id, other: Id) !void {
             w.t.ask();
-            const up = @max(w.t.gap(&old.facts, have, other, terms.Terms.deep), w.t.gap(&from.facts, come, other, terms.Terms.deep), -1);
+            const up = @max(
+                w.t.gap(&old.facts, have, other, terms.Terms.deep),
+                w.t.gap(&from.facts, come, other, terms.Terms.deep),
+                -1,
+            );
             w.t.ask();
-            const down = @max(w.t.gap(&old.facts, other, have, terms.Terms.deep), w.t.gap(&from.facts, other, come, terms.Terms.deep), -1);
+            const down = @max(
+                w.t.gap(&old.facts, other, have, terms.Terms.deep),
+                w.t.gap(&from.facts, other, come, terms.Terms.deep),
+                -1,
+            );
             if (up <= 0) try w.t.apart(&old.facts, phi, other, up);
             if (down <= 0) try w.t.apart(&old.facts, other, phi, down);
         }
@@ -1001,7 +1159,7 @@ fn Walk(comptime Q: type) type {
             const old = &w.entry[i].?;
             // One way in: its state is the state here.
             if (w.ways[i] == 1) {
-                if (std.mem.eql(Id, old.cells, from.cells) and old.facts.same(from.facts)) return;
+                if (mem.eql(Id, old.cells, from.cells) and old.facts.same(from.facts)) return;
                 @memcpy(old.cells, from.cells);
                 old.facts = try from.facts.clone(w.a);
                 w.changed = true;
@@ -1031,23 +1189,35 @@ fn Walk(comptime Q: type) type {
                     if (x == y) try w.relate(old, phi, have, from, come, x);
                     if (o.kind == .phi and o.a == i) {
                         w.t.ask();
-                        const up = @max(w.t.gap(&from.facts, come, y, terms.Terms.deep), w.t.gap(&old.facts, have, x, terms.Terms.deep), -1);
-                        const down = @max(w.t.gap(&from.facts, y, come, terms.Terms.deep), w.t.gap(&old.facts, x, have, terms.Terms.deep), -1);
+                        const up = @max(
+                            w.t.gap(&from.facts, come, y, terms.Terms.deep),
+                            w.t.gap(&old.facts, have, x, terms.Terms.deep),
+                            -1,
+                        );
+                        const down = @max(
+                            w.t.gap(&from.facts, y, come, terms.Terms.deep),
+                            w.t.gap(&old.facts, x, have, terms.Terms.deep),
+                            -1,
+                        );
                         if (up <= 0) try w.t.apart(&old.facts, phi, x, up);
                         if (down <= 0) try w.t.apart(&old.facts, x, phi, down);
                     }
                 }
-                if (k.lo >= -(1 << 128)) for ([_]Id{ have, come }) |other| {
-                    w.t.ask();
-                    if (!w.t.mentions(other, i)) try w.relate(old, phi, have, from, come, other);
-                };
+                if (k.lo >= -(1 << 128)) {
+                    for ([_]Id{ have, come }) |other| {
+                        w.t.ask();
+                        if (!w.t.mentions(other, i)) try w.relate(old, phi, have, from, come, other);
+                    }
+                }
                 // Values that are in no changing place, as a length.
-                for (from.facts.gaps.items) |e| for ([_]Id{ e.a, e.b }) |other| {
-                    if (tried == 24) break;
-                    tried += 1;
-                    w.t.ask();
-                    if (!w.t.mentions(other, i)) try w.relate(old, phi, have, from, come, other);
-                };
+                for (from.facts.gaps.items) |e| {
+                    for ([_]Id{ e.a, e.b }) |other| {
+                        if (tried == 24) break;
+                        tried += 1;
+                        w.t.ask();
+                        if (!w.t.mentions(other, i)) try w.relate(old, phi, have, from, come, other);
+                    }
+                }
                 // The first way through `while i < n` compares a constant with `n`, which leaves a bound and no order.
                 for (from.facts.bounds.items) |e| {
                     if (tried == 24) break;
@@ -1155,7 +1325,8 @@ fn Walk(comptime Q: type) type {
                 switch (w.b.blocks[i].terminator) {
                     .goto, .switch_int, .false_edge, .false_unwind => {},
                     .assert => if (try w.holds(i) != true) return false,
-                    .call => |x| if (!w.langIs((w.callee(x.callee) orelse return false).def, .slice_len_fn)) return false,
+                    .call => |x| if (!w.langIs((w.callee(x.callee) orelse return false).def, .slice_len_fn))
+                        return false,
                     else => return false,
                 }
             }
@@ -1231,8 +1402,8 @@ fn Walk(comptime Q: type) type {
 fn order(a: A, b: *const g.Body, ways: []u32) ![]const u32 {
     const seen = try a.alloc(bool, b.blocks.len);
     @memset(seen, false);
-    var out: std.ArrayList(u32) = .empty;
-    var stack: std.ArrayList(struct { block: u32, next: u32 = 0 }) = .empty;
+    var out: ArrayList(u32) = .empty;
+    var stack: ArrayList(struct { block: u32, next: u32 = 0 }) = .empty;
     seen[0] = true;
     try stack.append(a, .{ .block = 0 });
     while (stack.items.len != 0) {
@@ -1246,7 +1417,12 @@ fn order(a: A, b: *const g.Body, ways: []u32) ![]const u32 {
             .assert => |x| if (k == 0) x.target else null,
             .call => |x| if (k == 0) x.target else null,
             .yield => |x| if (k == 0) x.resume_at else null,
-            .switch_int => |x| if (k < x.targets.len) b.targets[x.targets.start + k].block else if (k == x.targets.len) x.otherwise else null,
+            .switch_int => |x| if (k < x.targets.len)
+                b.targets[x.targets.start + k].block
+            else if (k == x.targets.len)
+                x.otherwise
+            else
+                null,
             .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => null,
         };
         if (to) |x| {
@@ -1259,14 +1435,14 @@ fn order(a: A, b: *const g.Body, ways: []u32) ![]const u32 {
             _ = stack.pop();
         }
     }
-    std.mem.reverse(u32, out.items);
+    mem.reverse(u32, out.items);
     return out.items;
 }
 
 pub const Result = union(enum) { body: g.Body, fault: flow.Fault };
 
-/// Takes what computed the condition of a proved check out of its block, so the check costs nothing. Only the check reads
-/// a condition. Beside the condition of an overflow check is the result, which the next block computes instead.
+/// Takes what computed the condition of a proved check out of its block, so the check costs nothing. Only the check
+/// reads a condition. Beside the condition of an overflow check is the result, which the next block computes instead.
 fn uncheck(blocks: []g.BlockInfo, statements: []g.Statement, i: u32, check: @FieldType(g.Terminator, "assert")) void {
     const flag = switch (check.cond) {
         .constant => return,
@@ -1290,7 +1466,20 @@ fn uncheck(blocks: []g.BlockInfo, statements: []g.Statement, i: u32, check: @Fie
             if (from.local != flag or from.path.len != 1) return;
             first.assign.value = .{ .binary = .{ .op = c.op, .lhs = c.lhs, .rhs = c.rhs } };
         },
-        .use, .repeat, .ref, .raw_ref, .thread_local, .cast, .unchecked, .unary, .discriminant, .aggregate, .size_of, .align_of, .runtime_check => return,
+        .use,
+        .repeat,
+        .ref,
+        .raw_ref,
+        .thread_local,
+        .cast,
+        .unchecked,
+        .unary,
+        .discriminant,
+        .aggregate,
+        .size_of,
+        .align_of,
+        .runtime_check,
+        => return,
     }
     // No block has it now, and the checks that read all statements see nothing in it.
     last.* = .{ .storage_live = flag };
@@ -1311,13 +1500,29 @@ fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message"))
 
 /// `strict` tells which sources follow the rules of the blaze edition. With
 /// `panics` the function may panic, so what is not proved keeps its check.
-pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool, observations: ?*Observations) !Result {
+pub fn prove(
+    gpa: A,
+    ts: ty.Types,
+    q: anytype,
+    b: *const g.Body,
+    strict: anytype,
+    panics: bool,
+    observations: ?*Observations,
+) !Result {
     const first = if (observations) |out| out.ranges.items.len else 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
-    var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a, .left = strict.work }, .items = strict.items };
+    var w: W = .{
+        .output = gpa,
+        .a = a,
+        .ts = ts,
+        .q = q,
+        .b = b,
+        .t = .{ .a = a, .left = strict.work },
+        .items = strict.items,
+    };
     try w.measuredCalls();
     const clauses: []Clause = if (observations) |out| out.clauses else &.{};
     const measured = w.slots.count() != 0 or w.requirements.count() != 0;
@@ -1338,18 +1543,22 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     while (true) : (rounds += 1) {
         // Widening ends every chain long before this.
         if (rounds == 64) return error.GapRangeProofRounds;
-        if (observations) |out| if (out.want_ranges) {
-            // Only the last, stable round describes all paths.
-            out.ranges.items.len = first;
-            w.observe = out;
-        };
+        if (observations) |out| {
+            if (out.want_ranges) {
+                // Only the last, stable round describes all paths.
+                out.ranges.items.len = first;
+                w.observe = out;
+            }
+        }
         w.changed = false;
         const before = try a.dupe(Id, w.fixed);
-        for (blocks) |i| if (w.entry[i] != null) {
-            if (w.t.left == 0) return error.GapRangeProofWork;
-            try w.walk(i);
-        };
-        w.changed = w.changed or !std.mem.eql(Id, before, w.fixed);
+        for (blocks) |i| {
+            if (w.entry[i] != null) {
+                if (w.t.left == 0) return error.GapRangeProofWork;
+                try w.walk(i);
+            }
+        }
+        w.changed = w.changed or !mem.eql(Id, before, w.fixed);
         if (!w.changed) break;
     }
     w.observe = null;
@@ -1368,7 +1577,15 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         if (x == .call and measured and w.entry[i] != null) {
             try w.walk(i);
             // The function called tests its lengths at its start as well, so an older caller goes on.
-            if (w.mismatch) |pair| if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = .{ .left = pair[0], .right = pair[1] } } };
+            if (w.mismatch) |pair| {
+                if (strict.at(b.blocks[i].origin)) {
+                    return .{ .fault = .{
+                        .code = .length_mismatch,
+                        .origin = b.blocks[i].origin,
+                        .lengths = .{ .left = pair[0], .right = pair[1] },
+                    } };
+                }
+            }
             if (w.missing_input and strict.at(b.blocks[i].origin))
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }
@@ -1378,19 +1595,29 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         if (holds == true) {
             const root = @import("root");
             if (@hasDecl(root, "keep_bounds") and root.keep_bounds and x.assert.message == .bounds) continue;
-            if (observations) |seen| if (seen.want_checks) {
-                try seen.removed.append(gpa, .{
-                    .at = b.blocks[i].origin,
-                    .operation = if (x.assert.message == .overflow) @tagName(x.assert.message.overflow) else @tagName(x.assert.message),
-                    .unreachable_path = w.entry[i] == null,
-                });
-            };
+            if (observations) |seen| {
+                if (seen.want_checks) {
+                    try seen.removed.append(gpa, .{
+                        .at = b.blocks[i].origin,
+                        .operation = if (x.assert.message == .overflow)
+                            @tagName(x.assert.message.overflow)
+                        else
+                            @tagName(x.assert.message),
+                        .unreachable_path = w.entry[i] == null,
+                    });
+                }
+            }
             out[i].terminator = .{ .goto = x.assert.target };
             uncheck(out, statements, i, x.assert);
             continue;
         }
         const code: @FieldType(flow.Fault, "code") = switch (x.assert.message) {
-            .overflow, .overflow_neg => if (holds == false) .arithmetic_always_overflows else if (panics) continue else .arithmetic_may_overflow,
+            .overflow, .overflow_neg => if (holds == false)
+                .arithmetic_always_overflows
+            else if (panics)
+                continue
+            else
+                .arithmetic_may_overflow,
             .div_by_zero, .rem_by_zero => if (panics) continue else .divisor_may_be_zero,
             .bounds => |bound| switch (bound.site) {
                 // Keep an entry check even for callers without a typed signature.
@@ -1400,7 +1627,13 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
             },
             .misaligned, .null_pointer, .invalid_enum, .resumed => continue,
         };
-        if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = code, .origin = b.blocks[i].origin, .operation = try operation(x.assert.message) } };
+        if (strict.at(b.blocks[i].origin)) {
+            return .{ .fault = .{
+                .code = code,
+                .origin = b.blocks[i].origin,
+                .operation = try operation(x.assert.message),
+            } };
+        }
     }
     var done = b.*;
     done.blocks = out;

@@ -1,6 +1,10 @@
 const std = @import("std");
 const Ast = std.zig.Ast;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const Function = struct {
     path: S,
@@ -61,8 +65,8 @@ pub fn fixed(text: S) u64 {
 }
 
 pub const Builder = struct {
-    hashes: std.ArrayList(u64) = .empty,
-    lines: std.ArrayList(u32) = .empty,
+    hashes: ArrayList(u64) = .empty,
+    lines: ArrayList(u32) = .empty,
     ids: std.StringHashMapUnmanaged(u64) = .empty,
 
     pub fn clear(b: *Builder) void {
@@ -71,7 +75,7 @@ pub const Builder = struct {
         b.ids.clearRetainingCapacity();
     }
 
-    pub fn add(b: *Builder, tmp: std.mem.Allocator, text: S, normalize: bool, line: u32) !void {
+    pub fn add(b: *Builder, tmp: mem.Allocator, text: S, normalize: bool, line: u32) !void {
         const hash = if (normalize) id: {
             const id = try b.ids.getOrPut(tmp, text);
             if (!id.found_existing) id.value_ptr.* = b.ids.count();
@@ -81,7 +85,7 @@ pub const Builder = struct {
         try b.lines.append(tmp, line);
     }
 
-    pub fn finish(b: Builder, a: std.mem.Allocator, f: *Function) !void {
+    pub fn finish(b: Builder, a: mem.Allocator, f: *Function) !void {
         f.tokens = try a.dupe(u64, b.hashes.items);
         errdefer a.free(f.tokens);
         f.lines = try a.dupe(u32, b.lines.items);
@@ -97,9 +101,9 @@ const Mark = struct {
 
 /// Borrows path and source. Each body owns tokens and lines. Skip nested declarations
 /// in their parents so each body token contributes to only one score.
-pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.ArrayList(Function)) !void {
+pub fn extract(a: mem.Allocator, path: S, source: [:0]const u8, out: *ArrayList(Function)) !void {
     // The caller keeps a repository-wide arena. Discard parse data per file.
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var scratch = heap.ArenaAllocator.init(heap.page_allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     var tree = try Ast.parse(tmp, source, .{ .recover = false });
@@ -111,7 +115,7 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
     var line: usize = 1;
     for (marks, 0..) |*mark, i| {
         const start = tree.tokenStart(@intCast(i));
-        line += std.mem.countScalar(u8, source[offset..start], '\n');
+        line += mem.countScalar(u8, source[offset..start], '\n');
         mark.* = .{ .line = @intCast(line) };
         offset = start;
     }
@@ -167,7 +171,12 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
                 else => .other,
             }, marks[t].line);
             const text = tree.tokenSlice(t);
-            try builder.add(tmp, text, tag == .identifier and previous != .period and !marks[t].field and !literal(text), marks[t].line);
+            try builder.add(
+                tmp,
+                text,
+                tag == .identifier and previous != .period and !marks[t].field and !literal(text),
+                marks[t].line,
+            );
             previous = tag;
         }
         score.finish(&f);
@@ -179,14 +188,14 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
 }
 
 fn literal(text: S) bool {
-    for ([_]S{ "true", "false", "null", "undefined", "_" }) |word| if (std.mem.eql(u8, text, word)) return true;
+    for ([_]S{ "true", "false", "null", "undefined", "_" }) |word| if (mem.eql(u8, text, word)) return true;
     return false;
 }
 
 test "jank recognizes alpha-equivalent bodies and preserves references, fields, operators and literals" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
+    var list: ArrayList(Function) = .empty;
     try extract(arena.allocator(), "x.zig",
         \\extern fn prototype() void;
         \\test "ignore" { const X = struct { fn helper() void {} }; }
@@ -201,20 +210,20 @@ test "jank recognizes alpha-equivalent bodies and preserves references, fields, 
         \\fn six() u32 { return x.size - x.size + 2; }
     , &list);
     const f = list.items;
-    try std.testing.expectEqual(6, f.len);
-    try std.testing.expectEqualStrings("two", f[1].name);
-    try std.testing.expectEqual(4, f[1].line);
-    try std.testing.expectEqual(7, f[1].end);
-    try std.testing.expectEqualSlices(u64, f[0].tokens, f[1].tokens);
-    for (f) |body| try std.testing.expectEqual(body.tokens.len, body.lines.len);
-    for (f[1].lines) |line_number| try std.testing.expectEqual(6, line_number);
-    for (f[2..]) |other| try std.testing.expect(!std.mem.eql(u64, f[0].tokens, other.tokens));
+    try testing.expectEqual(6, f.len);
+    try testing.expectEqualStrings("two", f[1].name);
+    try testing.expectEqual(4, f[1].line);
+    try testing.expectEqual(7, f[1].end);
+    try testing.expectEqualSlices(u64, f[0].tokens, f[1].tokens);
+    for (f) |body| try testing.expectEqual(body.tokens.len, body.lines.len);
+    for (f[1].lines) |line_number| try testing.expectEqual(6, line_number);
+    for (f[2..]) |other| try testing.expect(!mem.eql(u64, f[0].tokens, other.tokens));
 }
 
 test "jank counts a method inside a returned struct separately" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
+    var list: ArrayList(Function) = .empty;
     try extract(arena.allocator(), "factory.zig",
         \\fn factory() type {
         \\    return struct {
@@ -222,40 +231,45 @@ test "jank counts a method inside a returned struct separately" {
         \\    };
         \\}
     , &list);
-    try std.testing.expectEqual(2, list.items.len);
-    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2, 4, 4 }, list.items[0].lines);
-    try std.testing.expectEqual(0, list.items[0].branches);
-    try std.testing.expectEqual(1, list.items[0].depth);
-    try std.testing.expectEqual(2, list.items[1].branches);
-    try std.testing.expectEqual(2, list.items[1].depth);
-    try std.testing.expectEqual(3, list.items[1].complexity);
+    try testing.expectEqual(2, list.items.len);
+    try testing.expectEqualSlices(u32, &.{ 2, 2, 2, 4, 4 }, list.items[0].lines);
+    try testing.expectEqual(0, list.items[0].branches);
+    try testing.expectEqual(1, list.items[0].depth);
+    try testing.expectEqual(2, list.items[1].branches);
+    try testing.expectEqual(2, list.items[1].depth);
+    try testing.expectEqual(3, list.items[1].complexity);
 }
 
 test "jank keeps declared fields and boolean values distinct" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
+    var list: ArrayList(Function) = .empty;
     try extract(arena.allocator(), "fields.zig",
         \\fn a() type { return struct { x: bool = true }; }
         \\fn b() type { return struct { y: bool = true }; }
         \\fn c() type { return struct { x: bool = false }; }
     , &list);
-    try std.testing.expectEqual(3, list.items.len);
-    for (list.items[1..]) |other| try std.testing.expect(!std.mem.eql(u64, list.items[0].tokens, other.tokens));
+    try testing.expectEqual(3, list.items.len);
+    for (list.items[1..]) |other| try testing.expect(!mem.eql(u64, list.items[0].tokens, other.tokens));
 }
 
 test "one switch decision, independent of dispatch table width" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
-    try extract(arena.allocator(), "table.zig", "fn f(n:u8) u8 {return switch(n){ 0 => 1, 1 => 2, else => 3 };}", &list);
-    try std.testing.expectEqual(1, list.items[0].branches);
+    var list: ArrayList(Function) = .empty;
+    try extract(
+        arena.allocator(),
+        "table.zig",
+        "fn f(n:u8) u8 {return switch(n){ 0 => 1, 1 => 2, else => 3 };}",
+        &list,
+    );
+    try testing.expectEqual(1, list.items[0].branches);
 }
 
 test "jank shows the first deepest decision and distinguishes flat guards" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Function) = .empty;
+    var list: ArrayList(Function) = .empty;
     try extract(arena.allocator(), "example.zig",
         \\fn a() void {
         \\    if (x) {
@@ -264,7 +278,7 @@ test "jank shows the first deepest decision and distinguishes flat guards" {
         \\}
         \\fn b() void { if (x) return; if (y) return; }
     , &list);
-    try std.testing.expectEqual(3, list.items[0].peak_line);
-    try std.testing.expectEqual(3, list.items[0].complexity);
-    try std.testing.expectEqual(2, list.items[1].complexity);
+    try testing.expectEqual(3, list.items[0].peak_line);
+    try testing.expectEqual(3, list.items[0].complexity);
+    try testing.expectEqual(2, list.items[1].complexity);
 }

@@ -29,18 +29,22 @@ pub const Shapes = struct {
 
     const Context = struct {
         s: *const Shapes,
+
         pub fn hash(c: Context, id: Id) u64 {
             return digest(c.s.at(id));
         }
+
         pub fn eql(_: Context, x: Id, y: Id) bool {
             return x == y;
         }
     };
     const Adapted = struct {
         s: *const Shapes,
+
         pub fn hash(_: Adapted, l: *const Layout) u64 {
             return digest(l);
         }
+
         pub fn eql(c: Adapted, l: *const Layout, id: Id) bool {
             return same(l.*, c.s.at(id).*);
         }
@@ -63,8 +67,16 @@ fn digest(l: *const Layout) u64 {
     for (l.variants) |*v| mix(&h, v);
     return h.final();
 }
+
 fn mix(h: *std.hash.Wyhash, l: *const Layout) void {
-    const head = [_]u64{ l.size, l.alignment, @backingInt(l.class), @backingInt(l.metadata), l.niche.offset, l.niche.width, @truncate(l.niche.start), @truncate(l.niche.end), @backingInt(std.meta.activeTag(l.tag)), l.offsets.len, l.variants.len };
+    const head = [_]u64{
+        l.size,                                 l.alignment,
+        @backingInt(l.class),                   @backingInt(l.metadata),
+        l.niche.offset,                         l.niche.width,
+        @truncate(l.niche.start),               @truncate(l.niche.end),
+        @backingInt(std.meta.activeTag(l.tag)), l.offsets.len,
+        l.variants.len,
+    };
     h.update(std.mem.sliceAsBytes(&head));
     h.update(std.mem.sliceAsBytes(l.offsets));
 }
@@ -72,7 +84,9 @@ fn mix(h: *std.hash.Wyhash, l: *const Layout) void {
 fn same(x: anytype, y: @TypeOf(x)) bool {
     switch (@typeInfo(@TypeOf(x))) {
         .@"struct" => {
-            inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| if (!same(@field(x, name), @field(y, name))) return false;
+            inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
+                if (!same(@field(x, name), @field(y, name))) return false;
+            }
             return true;
         },
         .pointer => {
@@ -92,7 +106,14 @@ test "rust.layout equal layouts are one, and every field tells two apart" {
     const a = arena.allocator();
     var s: Shapes = .{};
     const part: Layout = .{ .size = 4, .alignment = 4, .offsets = &.{0} };
-    const whole: Layout = .{ .size = 8, .alignment = 4, .offsets = &.{ 4, 0 }, .variants = &.{ part, .{} }, .tag = .{ .direct = 1 }, .niche = .{ .width = 1, .end = 1 } };
+    const whole: Layout = .{
+        .size = 8,
+        .alignment = 4,
+        .offsets = &.{ 4, 0 },
+        .variants = &.{ part, .{} },
+        .tag = .{ .direct = 1 },
+        .niche = .{ .width = 1, .end = 1 },
+    };
     var offsets = [_]u64{ 4, 0 };
     var again = whole;
     again.offsets = &offsets;

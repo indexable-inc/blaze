@@ -3,10 +3,11 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Attrs = ssa.Attributes;
 const derived = @import("derived.zig");
+const Allocator = std.mem.Allocator;
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
-pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
+pub fn infer(a: Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
     const funcs = module.functions.items;
     const facts = try a.alloc(Attrs, funcs.len);
     errdefer a.free(facts);
@@ -141,7 +142,23 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
             switch (op) {
                 .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
                 .str_ptr, .global_addr, .fn_ptr, .stack_alloc => {},
-                .v128, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => {},
+                .v128,
+                .add,
+                .sub,
+                .mul,
+                .umulh,
+                .smulh,
+                .adds_c,
+                .subs_b,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .shl,
+                .lsr,
+                .asr,
+                .ror,
+                .ror32,
+                => {},
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
                 .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt => {},
                 .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => {},
@@ -176,8 +193,14 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                             if (orig != .local) out.readonly = false;
                             if (orig == .arg0) {
                                 // The first operand of a call with two results is the caller's slot, not an argument.
-                                const at = if (callee.written_end == 0 or f.insts.items(.ty)[idx].isPair()) null else place.at;
-                                written.add(if (at) |n| n +| callee.written_first else null, callee.written_end - callee.written_first);
+                                const at = if (callee.written_end == 0 or f.insts.items(.ty)[idx].isPair())
+                                    null
+                                else
+                                    place.at;
+                                written.add(
+                                    if (at) |n| n +| callee.written_first else null,
+                                    callee.written_end - callee.written_first,
+                                );
                             }
                             if (orig == .other or (is_pair and orig == .arg0)) out.writes_only_arg0 = false;
                         } else {
@@ -218,7 +241,15 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                 // Removable would let a call of it run before the test that the processor has the instruction.
                 .encoded => out.removable = false,
                 .argument_area, .extern_addr, .thread_addr => return unknown,
-                .caught, .unwind, .call_indirect, .syscall, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return unknown,
+                .caught,
+                .unwind,
+                .call_indirect,
+                .syscall,
+                .sfi_load8,
+                .sfi_load64,
+                .sfi_store8,
+                .sfi_store64,
+                => return unknown,
                 .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => return unknown,
                 .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => return unknown,
             }
@@ -229,7 +260,13 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
 }
 
 /// `Attributes.lent` and `Attributes.unwritten`.
-fn borrows(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeFacts, from: []derived.Mask, out: *Attrs) void {
+fn borrows(
+    f: *const ssa.Function,
+    module: *const ssa.Module,
+    facts: ssa.CalleeFacts,
+    from: []derived.Mask,
+    out: *Attrs,
+) void {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return;
     // A parameter without an instruction is one that nobody reads, such as the `&self` of an allocator without fields.
     const all: derived.Mask = (@as(derived.Mask, 1) << @min(f.param_count, 32)) - 1;
@@ -251,7 +288,18 @@ const Id = ssa.ValueId;
 pub const Edge = struct {
     before: Id,
     after: Id,
-    reason: enum { value, overlap, possible_alias, fault, call, capability, row, control, floating_environment, observable },
+    reason: enum {
+        value,
+        overlap,
+        possible_alias,
+        fault,
+        call,
+        capability,
+        row,
+        control,
+        floating_environment,
+        observable,
+    },
 };
 
 pub const Answer = union(enum) {
@@ -264,7 +312,14 @@ pub const Answer = union(enum) {
 
 /// Query the implicit graph without building a quadratic table. The caller
 /// owns an ordered path. Zero is reserved for instructions without a line.
-pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa.FnId, lines: []const u32, left: u32, right: u32) !Answer {
+pub fn whyOrdered(
+    a: Allocator,
+    module: *const ssa.Module,
+    function: ssa.FnId,
+    lines: []const u32,
+    left: u32,
+    right: u32,
+) !Answer {
     return explain(a, module, &module.functions.items[function], lines, left, right, .{});
 }
 
@@ -274,7 +329,15 @@ pub const Observations = struct {
     capabilities: []const u16 = &.{},
 };
 
-pub fn explain(a: std.mem.Allocator, module: *const ssa.Module, f: *const ssa.Function, lines: []const u32, left: u32, right: u32, observations: Observations) !Answer {
+pub fn explain(
+    a: Allocator,
+    module: *const ssa.Module,
+    f: *const ssa.Function,
+    lines: []const u32,
+    left: u32,
+    right: u32,
+    observations: Observations,
+) !Answer {
     std.debug.assert(f.insts.len == lines.len);
     if (left == 0 or right == 0 or left == right) return .missing_line;
     var first: usize = lines.len;
@@ -297,7 +360,13 @@ pub fn explain(a: std.mem.Allocator, module: *const ssa.Module, f: *const ssa.Fu
     }
     const facts = try infer(a, module);
     defer a.free(facts);
-    const graph = Graph{ .f = f, .facts = facts, .lines = lines[first .. last + 1], .base = @intCast(first), .observations = observations };
+    const graph = Graph{
+        .f = f,
+        .facts = facts,
+        .lines = lines[first .. last + 1],
+        .base = @intCast(first),
+        .observations = observations,
+    };
     const parents = try a.alloc(?Edge, graph.lines.len);
     defer a.free(parents);
     if (try graph.path(a, parents, left, right)) |p| return .{ .ordered = p };
@@ -312,7 +381,7 @@ const Graph = struct {
     lines: []const u32,
     base: Id,
 
-    fn path(g: Graph, a: std.mem.Allocator, parents: []?Edge, from: u32, to: u32) !?[]const Edge {
+    fn path(g: Graph, a: Allocator, parents: []?Edge, from: u32, to: u32) !?[]const Edge {
         @memset(parents, null);
         for (g.lines, 0..) |line, j| {
             if (line == from) continue;
@@ -348,7 +417,8 @@ const Graph = struct {
             .lhs => y.lhs == i,
             .pair => y.lhs == i or y.rhs == i,
             .triple => y.lhs == i or y.rhs == i or y.aux == i,
-            .arguments, .indirect => (y.op == .call_indirect and y.aux == i) or std.mem.findScalar(Id, g.f.callArgsOf(j), i) != null,
+            .arguments, .indirect => (y.op == .call_indirect and y.aux == i) or
+                std.mem.findScalar(Id, g.f.callArgsOf(j), i) != null,
         };
         var result = Edge{ .before = i, .after = j, .reason = .value };
         if (uses) return result;
@@ -378,7 +448,22 @@ const Graph = struct {
     fn effect(g: Graph, i: Id, inst: ssa.Inst) ?@FieldType(Edge, "reason") {
         return switch (inst.op) {
             .block, .jump, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep, .v128 => null,
-            .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => null,
+            .add,
+            .sub,
+            .mul,
+            .umulh,
+            .smulh,
+            .adds_c,
+            .subs_b,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .lsr,
+            .asr,
+            .ror,
+            .ror32,
+            => null,
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => null,
             .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => null,
             .branch, .ret, .unwind, .trap => .control,
@@ -389,8 +474,28 @@ const Graph = struct {
                 break :blk if (Attrs.movable(g.facts, g.f, i)) null else .call;
             },
             .call_indirect => .call,
-            .udiv, .sdiv, .urem, .encoded, .memchr, .peek128, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
-            .load8, .load16, .load32, .load64, .load128, .store8, .store16, .store32, .store64, .store128 => .observable,
+            .udiv,
+            .sdiv,
+            .urem,
+            .encoded,
+            .memchr,
+            .peek128,
+            .sfi_load8,
+            .sfi_load64,
+            .sfi_store8,
+            .sfi_store64,
+            => .fault,
+            .load8,
+            .load16,
+            .load32,
+            .load64,
+            .load128,
+            .store8,
+            .store16,
+            .store32,
+            .store64,
+            .store128,
+            => .observable,
             .stack_alloc, .argument_area, .vector, .caught, .syscall => .observable,
             .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => .observable,
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .observable,

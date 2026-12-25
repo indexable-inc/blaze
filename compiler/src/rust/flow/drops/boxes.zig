@@ -37,8 +37,13 @@ pub fn pointer(a: A, ts: ty.Types, solver: anytype, box: ty.Ty) ![]const g.Proje
         .ptr, .pattern => break,
         .adt => |adt| {
             const info = try solver.q.adt(adt.def);
-            if (info.kind != .struct_ or info.variants[0].fields.len == 0 or out.items.len == 8) return error.GapBoxPointer;
-            t = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(info.variants[0].fields[0]), adt.args));
+            if (info.kind != .struct_ or info.variants[0].fields.len == 0 or out.items.len == 8) {
+                return error.GapBoxPointer;
+            }
+            t = try types.fold.erase(
+                ts,
+                try types.fold.subst(ts, try solver.q.typeOf(info.variants[0].fields[0]), adt.args),
+            );
             _ = try solver.normalize(&t);
             try out.append(a, .{ .field = .{ .index = 0, .ty = t } });
         },
@@ -102,7 +107,10 @@ fn Boxes(comptime Solver: type) type {
                 t = try g.stepType(s.ts, t, step);
             }
             if (measured and s.ts.tag(t) == .adt) try s.projections.appendSlice(s.a, try s.inner(t));
-            try paths.put(s.a, p, .{ .start = start, .len = std.math.cast(u32, s.projections.items.len - start) orelse return error.TooManyDropProjections });
+            try paths.put(s.a, p, .{
+                .start = start,
+                .len = std.math.cast(u32, s.projections.items.len - start) orelse return error.TooManyDropProjections,
+            });
         }
 
         fn inner(s: *S, box: ty.Ty) ![]const g.Projection {
@@ -126,13 +134,15 @@ fn Boxes(comptime Solver: type) type {
                 if (s.moved.get(value.*)) |path| value.path = path;
                 return;
             }
-            if (T == g.Rvalue) if (measures(value.*)) |p| {
-                if (s.measured.get(p)) |path| switch (value.unary.value) {
-                    .copy, .move => |*q| q.path = path,
-                    .constant => unreachable,
-                };
-                return;
-            };
+            if (T == g.Rvalue) {
+                if (measures(value.*)) |p| {
+                    if (s.measured.get(p)) |path| switch (value.unary.value) {
+                        .copy, .move => |*q| q.path = path,
+                        .constant => unreachable,
+                    };
+                    return;
+                }
+            }
             switch (@typeInfo(T)) {
                 .@"union" => switch (value.*) {
                     inline else => |*payload| s.rewrite(payload),

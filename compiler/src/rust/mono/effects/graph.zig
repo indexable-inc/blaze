@@ -11,7 +11,15 @@ pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local
     return settleMasked(Bits, a, starts, edges, local, cycle, null);
 }
 
-pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits, trusted: ?[]const Bits) ![]Bits {
+pub fn settleMasked(
+    Bits: type,
+    a: A,
+    starts: []const usize,
+    edges: []const u32,
+    local: []Bits,
+    cycle: Bits,
+    trusted: ?[]const Bits,
+) ![]Bits {
     return solve(Bits, a, starts, edges, local, cycle, trusted, null);
 }
 
@@ -19,22 +27,39 @@ pub fn settleMasked(Bits: type, a: A, starts: []const usize, edges: []const u32,
 /// Discard it if any callee changed, including through a recursive edge.
 pub const Previous = struct { row: Row, recursive: Row };
 
-pub fn solve(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits, trusted: ?[]const Bits, previous: ?[]?Previous) ![]Bits {
+pub fn solve(
+    Bits: type,
+    a: A,
+    starts: []const usize,
+    edges: []const u32,
+    local: []Bits,
+    cycle: Bits,
+    trusted: ?[]const Bits,
+    previous: ?[]?Previous,
+) ![]Bits {
     const n = local.len;
     // Trust in all that a vertex does not do by itself ends every path there, so no cycle goes through it.
     const ends = try a.alloc(bool, n);
     for (ends, local, 0..) |*end, own, v| end.* = if (trusted) |m| m[v] | own == std.math.maxInt(Bits) else false;
     const rev = try a.alloc(usize, n + 1);
     @memset(rev, 0);
-    for (0..n) |i| if (!ends[i]) for (edges[starts[i]..starts[i + 1]]) |to| {
-        rev[to] += 1;
-    };
+    for (0..n) |i| {
+        if (!ends[i]) {
+            for (edges[starts[i]..starts[i + 1]]) |to| {
+                rev[to] += 1;
+            }
+        }
+    }
     for (1..n + 1) |i| rev[i] += rev[i - 1];
     const callers = try a.alloc(u32, edges.len);
-    for (0..n) |i| if (!ends[i]) for (edges[starts[i]..starts[i + 1]]) |to| {
-        rev[to] -= 1;
-        callers[rev[to]] = @intCast(i);
-    };
+    for (0..n) |i| {
+        if (!ends[i]) {
+            for (edges[starts[i]..starts[i + 1]]) |to| {
+                rev[to] -= 1;
+                callers[rev[to]] = @intCast(i);
+            }
+        }
+    }
     const order = try a.alloc(u32, n);
     const stack = try a.alloc(u32, n);
     const cursor = try a.dupe(usize, rev);
@@ -44,10 +69,12 @@ pub fn solve(Bits: type, a: A, starts: []const usize, edges: []const u32, local:
     @memset(rows, 0);
     if (previous) |old| {
         var len: usize = 0;
-        for (old, 0..) |x, i| if (x == null) {
-            stack[len] = @intCast(i);
-            len += 1;
-        };
+        for (old, 0..) |x, i| {
+            if (x == null) {
+                stack[len] = @intCast(i);
+                len += 1;
+            }
+        }
         var at: usize = 0;
         while (at < len) : (at += 1) {
             const v = stack[at];
@@ -58,11 +85,13 @@ pub fn solve(Bits: type, a: A, starts: []const usize, edges: []const u32, local:
                 len += 1;
             }
         }
-        for (old, 0..) |x, i| if (x) |hit| {
-            seen[i] = true;
-            rows[i] = @intCast(hit.row);
-            local[i] |= @intCast(hit.recursive);
-        };
+        for (old, 0..) |x, i| {
+            if (x) |hit| {
+                seen[i] = true;
+                rows[i] = @intCast(hit.row);
+                local[i] |= @intCast(hit.recursive);
+            }
+        }
     }
     var end = n;
     for (0..n) |root| {
@@ -86,9 +115,11 @@ pub fn solve(Bits: type, a: A, starts: []const usize, edges: []const u32, local:
             depth += 1;
         }
     }
-    if (previous) |old| for (old, 0..) |x, i| {
-        if (x != null) seen[i] = false;
-    };
+    if (previous) |old| {
+        for (old, 0..) |x, i| {
+            if (x != null) seen[i] = false;
+        }
+    }
     for (order[end..]) |root| {
         if (!seen[root]) continue;
         seen[root] = false;
@@ -102,16 +133,18 @@ pub fn solve(Bits: type, a: A, starts: []const usize, edges: []const u32, local:
             const v = stack[i];
             if (trusted) |m| masked = masked or m[v] != 0;
             summary |= local[v];
-            if (!ends[v]) for (edges[starts[v]..starts[v + 1]]) |next| {
-                if (next == v) recursive = true;
-                if (!seen[next]) {
-                    summary |= rows[next];
-                    continue;
+            if (!ends[v]) {
+                for (edges[starts[v]..starts[v + 1]]) |next| {
+                    if (next == v) recursive = true;
+                    if (!seen[next]) {
+                        summary |= rows[next];
+                        continue;
+                    }
+                    seen[next] = false;
+                    stack[count] = next;
+                    count += 1;
                 }
-                seen[next] = false;
-                stack[count] = next;
-                count += 1;
-            };
+            }
         }
         for (stack[0..count]) |v| {
             if (recursive or count > 1) local[v] |= cycle;
@@ -144,7 +177,15 @@ pub fn solve(Bits: type, a: A, starts: []const usize, edges: []const u32, local:
     return rows;
 }
 
-pub fn witness(a: A, starts: []const usize, edges: []const u32, local: []const Row, rows: []const Row, root: u32, mask: Row) ![]const u32 {
+pub fn witness(
+    a: A,
+    starts: []const usize,
+    edges: []const u32,
+    local: []const Row,
+    rows: []const Row,
+    root: u32,
+    mask: Row,
+) ![]const u32 {
     const parent = try a.alloc(u32, local.len);
     @memset(parent, unseen);
     const queue = try a.alloc(u32, local.len);

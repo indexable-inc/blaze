@@ -105,7 +105,13 @@ fn withExpr(p: *P) E!t.Index {
         const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
         _ = try p.expect(.eq);
         const value = try expr.condition(p);
-        try p.push(try p.add(start, .{ .stmt_let = .{ .attrs = .{}, .pat = pat, .ty = .none, .init = value, .else_ = .none } }));
+        try p.push(try p.add(start, .{ .stmt_let = .{
+            .attrs = .{},
+            .pat = pat,
+            .ty = .none,
+            .init = value,
+            .else_ = .none,
+        } }));
         if (!p.eat(.comma) or p.tag() == .l_brace) break;
     }
     const entries = try p.finish(mark);
@@ -154,7 +160,9 @@ fn armList(p: *P) E!t.List {
 
 /// Whether an `else` after an expression handles its errors. `let` has a block there, whose statements have no `=>`.
 pub fn handles(p: *const P) bool {
-    if (p.peek(1) != .l_brace or !@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return false;
+    if (p.peek(1) != .l_brace or !@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) {
+        return false;
+    }
     var depth: u32 = 0;
     var i: u32 = 2;
     while (true) : (i += 1) switch (p.peek(i)) {
@@ -175,7 +183,11 @@ pub fn handle(p: *P, at: t.Token, value: t.Index) E!t.Index {
     _ = try p.expect(.kw_else);
     _ = try p.expect(.l_brace);
     const arms = try armList(p);
-    return p.add(at, .{ .expr_handle = .{ .value = value, .arms = arms, .rest = if (p.eat(.question)) .yes else .no } });
+    return p.add(at, .{ .expr_handle = .{
+        .value = value,
+        .arms = arms,
+        .rest = if (p.eat(.question)) .yes else .no,
+    } });
 }
 
 fn matchExpr(p: *P) E!t.Index {
@@ -214,7 +226,13 @@ pub fn loop(p: *P) E!t.Index {
     _ = try p.expect(.kw_in);
     const iter = try expr.marked(p, true, 0);
     const body = try stmts.block(p, .plain, .none);
-    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .kind = if (unrolled) .@"inline" else if (is_await) .await else .plain } });
+    return p.add(at, .{ .expr_for = .{
+        .label = label,
+        .pat = pat,
+        .iter = iter,
+        .body = body,
+        .kind = if (unrolled) .@"inline" else if (is_await) .await else .plain,
+    } });
 }
 
 fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
@@ -227,7 +245,9 @@ fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
     flags.is_const = p.eat(.kw_const);
     if (!bound and flags.is_const and p.tag() == .l_brace) return stmts.block(p, .const_, .none);
     flags.is_static = p.eat(.kw_static);
-    const move_async = p.tag() == .kw_move and p.peek(1) == .kw_async and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos));
+    const move_async = p.tag() == .kw_move and
+        p.peek(1) == .kw_async and
+        @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos));
     if (move_async) _ = p.bump();
     if (p.tag() == .kw_async) try p.rustWaiting("use an ordinary closure for work that may wait");
     flags.is_async = p.eat(.kw_async);
@@ -257,5 +277,11 @@ fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
     const params = try p.finish(mark);
     const ret: t.Index = if (p.eat(.arrow)) try types.ty(p) else .none;
     const body = if (ret == .none) try expr.rhs(p, restricted, 0) else try stmts.block(p, .plain, .none);
-    return p.add(at, .{ .expr_closure = .{ .binder = binder, .flags = flags, .params = params, .ret = ret, .body = body } });
+    return p.add(at, .{ .expr_closure = .{
+        .binder = binder,
+        .flags = flags,
+        .params = params,
+        .ret = ret,
+        .body = body,
+    } });
 }

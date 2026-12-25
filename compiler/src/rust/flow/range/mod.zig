@@ -19,7 +19,9 @@ fn subscripts(b: *const g.Body) u64 {
     var count: u64 = 0;
     for (b.blocks) |block| {
         const term = block.terminator;
-        if (term == .assert and term.assert.message == .bounds and term.assert.message.bounds.site == .subscript) count += 1;
+        if (term == .assert and term.assert.message == .bounds and term.assert.message.bounds.site == .subscript) {
+            count += 1;
+        }
     }
     return count;
 }
@@ -52,9 +54,9 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 ///   borrow checks of every edition prove these for safe code. Unsafe code that breaks one is undefined in Rust too.
 /// - What the core library means by a range's `next`, `into_iter`, a slice's `len` and `from` between numbers. No other
 ///   crate can write those for these types.
-/// It takes nothing from `assert_unchecked`, which costs nothing in return, or from `unreachable_unchecked`, which stops.
-/// What it cannot follow it does not name: a raw pointer, a union, a cell. A write through one ends what was known of
-/// every place whose address was taken.
+/// It takes nothing from `assert_unchecked`, which costs nothing in return, or from `unreachable_unchecked`, which
+/// stops. What it cannot follow it does not name: a raw pointer, a union, a cell. A write through one ends what was
+/// known of every place whose address was taken.
 fn spares(q: anytype, owner: ids.Def) bool {
     return follows(q, owner) and !q.db.crates.inReuseKey()[owner.crate].options.overflow;
 }
@@ -63,7 +65,15 @@ pub const Observations = range.Observations;
 pub const Clause = range.Clause;
 
 /// The graph without the checks that cannot fail, or the first that may.
-pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body, observations: ?*Observations) !range.Result {
+pub fn guard(
+    a: std.mem.Allocator,
+    ts: ty.Types,
+    q: anytype,
+    owner: ids.Def,
+    edition: ids.Edition,
+    b: *const g.Body,
+    observations: ?*Observations,
+) !range.Result {
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
     const asked = observations != null and observations.?.clauses.len != 0;
     const strict = proves(q, owner, edition);
@@ -91,8 +101,9 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         /// The proof may ask for the types of fields and the variants of enums. An older crate has functions that its
         /// types wait for, and gains nothing worth a cycle.
         items: bool,
-        /// How many steps the proof may take in all. The steps of one question have a limit, but there can be a question
-        /// for each statement and round, with each fact so far to look at. Counted, so every machine decides the same.
+        /// How many steps the proof may take in all. The steps of one question have a limit, but there can be a
+        /// question for each statement and round, with each fact so far to look at. Counted, so every machine decides
+        /// the same.
         work: u64,
 
         pub fn needsSlot(s: @This(), o: hir.Origin) bool {
@@ -108,13 +119,19 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         .q = q,
         .owner = owner,
         .items = strict or promised,
-        // The rules of the blaze edition ask for an answer. In an older one without a promise it is a gain, and has to be cheap.
-        .work = if (strict or asked or promised) std.math.maxInt(u64) else 20_000 + 64 * @as(u64, b.blocks.len + b.statements.len),
+        // The rules of the blaze edition ask for an answer. In an older one without a promise it is a gain, and has to
+        // be cheap.
+        .work = if (strict or asked or promised)
+            std.math.maxInt(u64)
+        else
+            20_000 + 64 * @as(u64, b.blocks.len + b.statements.len),
         .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
     };
     const result = range.prove(a, ts, q, b, source, panics, observations) catch |err|
         return if (strict or asked or promised or err == error.OutOfMemory) err else .{ .body = b.* };
-    if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
+    if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) {
+        root.countBounds(subscripts(b), subscripts(&result.body));
+    }
     return result;
 }
 

@@ -9,6 +9,7 @@ const Prim = @import("../rust/types/ty.zig").Prim;
 const A = std.mem.Allocator;
 const S = []const u8;
 const eq = common.eq;
+const Io = std.Io;
 const triple = "wasm32-unknown-unknown";
 pub const usage = "blaze build FILE.rs --target " ++ triple ++ " --export NAME [--export NAME ...] -o FILE.wasm";
 
@@ -29,10 +30,17 @@ test "wasm only a command line that names exports is for one file" {
     try t.expect(requested(&.{ "a.bl", "--target", triple, "--export", "f", "-o", "a.wasm" }));
     try t.expect(!requested(&.{ "dir", "--target", triple, "-o", "a.wasm" }));
     try t.expect(!requested(&.{ "a.bl", "--export", "f" }));
-    try t.expect(@import("../project/commands.zig").BuildOptions.parse(&.{ "dir", "--target", triple, "-o", "a.wasm" }).?.target == .wasm32);
+    try t.expect(@import("../project/commands.zig").BuildOptions.parse(&.{
+        "dir",
+        "--target",
+        triple,
+        "-o",
+        "a.wasm",
+    }).?.target == .wasm32);
 }
 
 const Options = struct { file: S, output: S, names: []const S };
+
 fn parse(a: A, args: []const S) !?Options {
     var input: ?S = null;
     var output: ?S = null;
@@ -73,7 +81,21 @@ fn scalar(t: Prim) !ssa.IrType {
         .i64, .u64 => .u64,
         .f32 => .f32,
         .f64 => .f64,
-        .bool, .char, .str, .never, .i8, .i16, .i128, .isize, .u8, .u16, .u128, .usize, .f16, .f128 => error.InvalidRootType,
+        .bool,
+        .char,
+        .str,
+        .never,
+        .i8,
+        .i16,
+        .i128,
+        .isize,
+        .u8,
+        .u16,
+        .u128,
+        .usize,
+        .f16,
+        .f128,
+        => error.InvalidRootType,
     };
 }
 
@@ -108,14 +130,17 @@ fn compile(a: A, source: S, names: []const S) !S {
     return wasm.emitTyped(a, &product.module, names, exports);
 }
 
-pub fn run(a: A, io: std.Io, args: []const S, out: *std.Io.Writer) !u8 {
+pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer) !u8 {
     const opts = try parse(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
-    const source = try @import("../fast/os_fast.zig").readSource(std.Io.Dir.cwd(), io, a, opts.file);
+    const source = try @import("../fast/os_fast.zig").readSource(Io.Dir.cwd(), io, a, opts.file);
     const bytes = compile(a, source, opts.names) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return common.diagnose("{s}: {t}. WebAssembly exports require self-contained functions with i32, u32, i64, u64, f32 or f64 arguments and results.", .{ opts.file, err });
+        return common.diagnose(
+            "{s}: {t}. WebAssembly exports require self-contained functions with i32, u32, i64, u64, f32 or f64 arguments and results.",
+            .{ opts.file, err },
+        );
     };
-    try @import("../store/publication.zig").write(io, std.Io.Dir.cwd(), opts.output, &.{bytes}, .{});
+    try @import("../store/publication.zig").write(io, Io.Dir.cwd(), opts.output, &.{bytes}, .{});
     try out.print("built {s}\n", .{opts.output});
     return 0;
 }
@@ -133,7 +158,10 @@ test "wasm exports named scalar functions and rejects host widths" {
     try t.expect(std.mem.startsWith(u8, bytes, "\x00asm\x01\x00\x00\x00"));
     try t.expectError(error.InvalidRootType, compile(a, "pub fn width(a:usize)->usize{a}", &.{"width"}));
     try t.expectError(error.MissingRoot, compile(a, "fn other()->i64 {4}", &.{"absent"}));
-    try t.expectEqual(null, try parse(a, &.{ "--target", triple, "x.rs", "--export", "a", "--export", "a", "-o", "x.wasm" }));
+    try t.expectEqual(
+        null,
+        try parse(a, &.{ "--target", triple, "x.rs", "--export", "a", "--export", "a", "-o", "x.wasm" }),
+    );
 }
 
 test "wasm dispatches local function pointers alongside a loop and preserves the scalar ABI" {
@@ -160,5 +188,12 @@ test "wasm dispatches local function pointers alongside a loop and preserves the
     // One funcref table with a null slot, up and down.
     try t.expect(std.mem.indexOf(u8, bytes, "\x04\x04\x01\x70\x00\x03") != null);
     try t.expectError(error.InvalidRootType, compile(a, "pub fn call(f:fn(u64)->u64)->u64{ f(1) }", &.{"call"}));
-    try t.expectError(error.InvalidRootType, compile(a, "fn f(n:usize)->usize{n} pub fn call(x:u64)->u64{ let p:fn(usize)->usize=f; p(x as usize) as u64 }", &.{"call"}));
+    try t.expectError(
+        error.InvalidRootType,
+        compile(
+            a,
+            "fn f(n:usize)->usize{n} pub fn call(x:u64)->u64{ let p:fn(usize)->usize=f; p(x as usize) as u64 }",
+            &.{"call"},
+        ),
+    );
 }

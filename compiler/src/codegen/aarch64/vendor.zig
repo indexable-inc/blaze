@@ -6,6 +6,10 @@ const eql = std.mem.eql;
 
 const vendor = @import("../vendor.zig");
 const Shape = vendor.Shape;
+const mem = std.mem;
+const testing = std.testing;
+
+const fcmla = "fcmla";
 /// Vectors take the vector registers from 0 up in the order of the arguments, and so do scalars where
 /// `scalars` says so. What is left but constants takes the general ones. Results start again from 0.
 const Text = struct { text: []const u8, scalars: bool = true, general_result: bool = false };
@@ -56,7 +60,7 @@ pub const Row = struct {
         };
     }
 
-    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !vendor.Call {
+    pub fn call(row: Row, a: mem.Allocator, args: []const Shape, out: []const Shape) !vendor.Call {
         const x = try row.text(a, args, out);
         var in: std.ArrayList([]const u8) = .empty;
         var next: [2]u32 = .{ 0, 0 };
@@ -67,12 +71,14 @@ pub const Row = struct {
             next[file] += 1;
         }
         const results = try a.alloc([]const u8, out.len);
-        for (results, 0..) |*r, n| r.* = try std.fmt.allocPrint(a, "{c}{d}", .{ "vx"[@intFromBool(x.general_result)], n });
+        for (results, 0..) |*r, n| {
+            r.* = try std.fmt.allocPrint(a, "{c}{d}", .{ "vx"[@intFromBool(x.general_result)], n });
+        }
         return .{ .text = x.text, .in = in.items, .out = results };
     }
 
     /// `out`: the results, of which a load of several registers has as many.
-    fn text(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !Text {
+    fn text(row: Row, a: mem.Allocator, args: []const Shape, out: []const Shape) !Text {
         const name = row.name orelse row.id;
         const bad = error.InvalidVendorIntrinsic;
         var w: Writer = .{ .a = a };
@@ -127,12 +133,20 @@ pub const Row = struct {
                 const from = try Writer.letter(v.size);
                 if (out[0] == .int) {
                     // Of two elements there is only the pairwise sum.
-                    if (v.count == 2) try w.print("{c}addlp v0.1d, v0.2s", .{name[0]}) else try w.print("{s} {c}0, v0.{d}{c}", .{ name, try Writer.letter(2 * v.size), v.count, from });
+                    if (v.count == 2) {
+                        try w.print("{c}addlp v0.1d, v0.2s", .{name[0]});
+                    } else {
+                        try w.print("{s} {c}0, v0.{d}{c}", .{ name, try Writer.letter(2 * v.size), v.count, from });
+                    }
                 } else {
                     const base = name[0 .. name.len - 1];
                     const add = eql(u8, base, "fadd");
                     if (add and v.count == 4) try w.print("faddp v0.4{c}, v0.4{c}, v0.4{c}\n", .{ from, from, from });
-                    if (v.count == 2 or add) try w.print("{s}p {c}0, v0.2{c}", .{ base, from, from }) else try w.print("{s} {c}0, v0.{d}{c}", .{ name, from, v.count, from });
+                    if (v.count == 2 or add) {
+                        try w.print("{s}p {c}0, v0.2{c}", .{ base, from, from });
+                    } else {
+                        try w.print("{s} {c}0, v0.{d}{c}", .{ name, from, v.count, from });
+                    }
                 }
             },
             .table => |keep| {
@@ -148,7 +162,7 @@ pub const Row = struct {
             .text => |x| {
                 const s, const count = x;
                 if (out.len != 1 or args.len != count) return bad;
-                result.scalars = !std.mem.startsWith(u8, s, "crc32");
+                result.scalars = !mem.startsWith(u8, s, "crc32");
                 result.general_result = !result.scalars;
                 for (s) |c| if (c == '#') try w.print("{d}", .{constant orelse return bad}) else try w.out.append(a, c);
             },
@@ -169,7 +183,13 @@ pub const Row = struct {
             },
             .whole => |x| {
                 const vectors = if (x.name[0] == 'l') out else args[0 .. args.len - 1];
-                if (vectors.len != x.count or args.len == 0 or args[args.len - 1] != .pointer or vectors[0] != .vector) return bad;
+                if (vectors.len != x.count or
+                    args.len == 0 or
+                    args[args.len - 1] != .pointer or
+                    vectors[0] != .vector)
+                {
+                    return bad;
+                }
                 // Single doublewords do not alternate, so only the plain form has them.
                 const each: u8 = if (x.name.len == 3 or vectors[0].vector.count == 1) 1 else x.count;
                 try w.print("{s}{d} ", .{ x.name[0..2], each });
@@ -197,38 +217,49 @@ pub const Row = struct {
 const rows = blk: {
     @setEvalBranchQuota(100_000);
     var out: []const Row = &.{};
-    const plain = "shadd uhadd srhadd urhadd shsub uhsub sqadd uqadd sqsub uqsub sshl ushl sqshl uqshl srshl urshl sqrshl uqrshl " ++
+    const plain =
+        "shadd uhadd srhadd urhadd shsub uhsub sqadd uqadd sqsub uqsub sshl ushl sqshl uqshl srshl urshl sqrshl uqrshl " ++
         "sabd uabd smaxp sminp umaxp uminp addp sqdmulh sqrdmulh pmul pmull sqdmull fmulx frecps frsqrts fabd fmax fmin fmaxnm fminnm " ++
         "fmaxnmp fminnmp fmaxp fminp faddp famax famin cls clz sqabs sqneg abs urecpe ursqrte frecpe frsqrte frecpx frint32z frint32x frint64z frint64x " ++
         "saddlp uaddlp sqxtn uqxtn sqxtun fcvtxn addhn raddhn subhn rsubhn " ++
         "aesmc aesimc sha1h rax1 sm4ekey sm3ss1";
-    var it = std.mem.tokenizeScalar(u8, plain, ' ');
+    var it = mem.tokenizeScalar(u8, plain, ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .plain }};
-    it = std.mem.tokenizeScalar(u8, "rshrn sqshrn uqshrn sqrshrn uqrshrn sqshrun sqrshrun sqshlu xar", ' ');
+    it = mem.tokenizeScalar(u8, "rshrn sqshrn uqshrn sqrshrn uqrshrn sqshrun sqrshrun sqshlu xar", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .plain, .constant = true }};
-    it = std.mem.tokenizeScalar(u8, "suqadd usqadd sqrdmlah sqrdmlsh sdot udot usdot smmla ummla usmmla aese aesd sha1su0 sha1su1 sha256su0 sha256su1 sha512su0 sha512su1 sm3partw1 sm3partw2 sm4e", ' ');
+    it = mem.tokenizeScalar(
+        u8,
+        "suqadd usqadd sqrdmlah sqrdmlsh sdot udot usdot smmla ummla usmmla aese aesd sha1su0 sha1su1 sha256su0 sha256su1 sha512su0 sha512su1 sm3partw1 sm3partw2 sm4e",
+        ' ',
+    );
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .tied }};
-    it = std.mem.tokenizeScalar(u8, "fcvtns fcvtnu fcvtps fcvtpu fcvtms fcvtmu fcvtas fcvtau fjcvtzs", ' ');
+    it = mem.tokenizeScalar(u8, "fcvtns fcvtnu fcvtps fcvtpu fcvtms fcvtmu fcvtas fcvtau fjcvtzs", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .to_int }};
-    it = std.mem.tokenizeScalar(u8, "saddlv uaddlv faddv fmaxv fminv fmaxnmv fminnmv", ' ');
+    it = mem.tokenizeScalar(u8, "saddlv uaddlv faddv fmaxv fminv fmaxnmv fminnmv", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .across }};
-    it = std.mem.tokenizeScalar(u8, "sha1c sha1p sha1m", ' ');
+    it = mem.tokenizeScalar(u8, "sha1c sha1p sha1m", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .{ .text = .{ s ++ " q0, s1, v2.4s", 3 } } }};
-    it = std.mem.tokenizeScalar(u8, "sha256h sha256h2", ' ');
+    it = mem.tokenizeScalar(u8, "sha256h sha256h2", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .{ .text = .{ s ++ " q0, q1, v2.4s", 3 } } }};
-    it = std.mem.tokenizeScalar(u8, "sha512h sha512h2", ' ');
+    it = mem.tokenizeScalar(u8, "sha512h sha512h2", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .{ .text = .{ s ++ " q0, q1, v2.2d", 3 } } }};
-    it = std.mem.tokenizeScalar(u8, "sm3tt1a sm3tt1b sm3tt2a sm3tt2b", ' ');
-    while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .{ .text = .{ s ++ " v0.4s, v1.4s, v2.s[#]", 4 } }, .constant = true }};
-    it = std.mem.tokenizeScalar(u8, "crc32b crc32h crc32w crc32cb crc32ch crc32cw", ' ');
+    it = mem.tokenizeScalar(u8, "sm3tt1a sm3tt1b sm3tt2a sm3tt2b", ' ');
+    while (it.next()) |s| {
+        out = out ++ [_]Row{.{ .id = s, .form = .{ .text = .{ s ++ " v0.4s, v1.4s, v2.s[#]", 4 } }, .constant = true }};
+    }
+    it = mem.tokenizeScalar(u8, "crc32b crc32h crc32w crc32cb crc32ch crc32cw", ' ');
     while (it.next()) |s| out = out ++ [_]Row{.{ .id = s, .form = .{ .text = .{ s ++ " w0, w0, w1", 2 } } }};
     for ("1234") |n| {
         const c = n - '0';
         out = out ++ [_]Row{
-            .{ .id = "tbl" ++ .{n}, .form = .{ .table = false } },                                 .{ .id = "tbx" ++ .{n}, .form = .{ .table = true } },
-            .{ .id = "ld" ++ .{n} ++ "r", .form = .{ .repeat = c } },                              .{ .id = "ld" ++ .{n} ++ "lane", .form = .{ .lane = .{ .name = "ld", .count = c } } },
-            .{ .id = "st" ++ .{n} ++ "lane", .form = .{ .lane = .{ .name = "st", .count = c } } }, .{ .id = "ld" ++ .{n}, .form = .{ .whole = .{ .name = "ld", .count = c } } },
-            .{ .id = "st" ++ .{n}, .form = .{ .whole = .{ .name = "st", .count = c } } },          .{ .id = "ld1x" ++ .{n}, .form = .{ .whole = .{ .name = "ld1", .count = c } } },
+            .{ .id = "tbl" ++ .{n}, .form = .{ .table = false } },
+            .{ .id = "tbx" ++ .{n}, .form = .{ .table = true } },
+            .{ .id = "ld" ++ .{n} ++ "r", .form = .{ .repeat = c } },
+            .{ .id = "ld" ++ .{n} ++ "lane", .form = .{ .lane = .{ .name = "ld", .count = c } } },
+            .{ .id = "st" ++ .{n} ++ "lane", .form = .{ .lane = .{ .name = "st", .count = c } } },
+            .{ .id = "ld" ++ .{n}, .form = .{ .whole = .{ .name = "ld", .count = c } } },
+            .{ .id = "st" ++ .{n}, .form = .{ .whole = .{ .name = "st", .count = c } } },
+            .{ .id = "ld1x" ++ .{n}, .form = .{ .whole = .{ .name = "ld1", .count = c } } },
             .{ .id = "st1x" ++ .{n}, .form = .{ .whole = .{ .name = "st1", .count = c } } },
         };
     }
@@ -253,10 +284,10 @@ const rows = blk: {
         .{ .id = "vcvtfxu2fp", .form = .from_int, .name = "ucvtf", .constant = true },
         .{ .id = "vcadd.rot90", .form = .plain, .name = "fcadd", .tail = ", #90" },
         .{ .id = "vcadd.rot270", .form = .plain, .name = "fcadd", .tail = ", #270" },
-        .{ .id = "vcmla.rot0", .form = .tied, .name = "fcmla", .tail = ", #0" },
-        .{ .id = "vcmla.rot90", .form = .tied, .name = "fcmla", .tail = ", #90" },
-        .{ .id = "vcmla.rot180", .form = .tied, .name = "fcmla", .tail = ", #180" },
-        .{ .id = "vcmla.rot270", .form = .tied, .name = "fcmla", .tail = ", #270" },
+        .{ .id = "vcmla.rot0", .form = .tied, .name = fcmla, .tail = ", #0" },
+        .{ .id = "vcmla.rot90", .form = .tied, .name = fcmla, .tail = ", #90" },
+        .{ .id = "vcmla.rot180", .form = .tied, .name = fcmla, .tail = ", #180" },
+        .{ .id = "vcmla.rot270", .form = .tied, .name = fcmla, .tail = ", #270" },
     };
 };
 /// LLVM's intrinsics that any processor has.
@@ -271,9 +302,9 @@ const general = [_]Row{
 /// The name without the types at its end.
 fn stem(name: []const u8) []const u8 {
     var s = name;
-    while (std.mem.findScalarLast(u8, s, '.')) |at| {
+    while (mem.findScalarLast(u8, s, '.')) |at| {
         const t = s[at + 1 ..];
-        const digits = if (t.len >= 2 and std.mem.findScalar(u8, "vifp", t[0]) != null) t[1..] else break;
+        const digits = if (t.len >= 2 and mem.findScalar(u8, "vifp", t[0]) != null) t[1..] else break;
         for (digits) |c| {
             if (!std.ascii.isDigit(c) and !(t[0] == 'v' and (c == 'i' or c == 'f' or c == 'p'))) return s;
         }
@@ -284,28 +315,31 @@ fn stem(name: []const u8) []const u8 {
 
 pub fn find(link: []const u8) ?Row {
     var s = stem(link);
-    if (!std.mem.startsWith(u8, s, "llvm.")) return null;
+    if (!mem.startsWith(u8, s, "llvm.")) return null;
     s = s["llvm.".len..];
-    if (!std.mem.startsWith(u8, s, "aarch64.")) {
+    if (!mem.startsWith(u8, s, "aarch64.")) {
         for (general) |r| if (eql(u8, s, r.id)) return r;
         return null;
     }
     s = s["aarch64.".len..];
-    for ([_][]const u8{ "neon.scalar.", "neon.", "crypto." }) |prefix| if (std.mem.startsWith(u8, s, prefix)) {
-        s = s[prefix.len..];
-        break;
-    };
+    for ([_][]const u8{ "neon.scalar.", "neon.", "crypto." }) |prefix| {
+        if (mem.startsWith(u8, s, prefix)) {
+            s = s[prefix.len..];
+            break;
+        }
+    }
     for (rows) |r| if (eql(u8, s, r.id)) return r;
     return null;
 }
 
 const Writer = struct {
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     out: std.ArrayList(u8) = .empty,
 
     fn print(w: *Writer, comptime f: []const u8, args: anytype) !void {
         try w.out.print(w.a, f, args);
     }
+
     fn letter(size: u8) !u8 {
         return switch (size) {
             1 => 'b',
@@ -316,15 +350,20 @@ const Writer = struct {
             else => error.InvalidVendorIntrinsic,
         };
     }
+
     /// `n`: the register. `whole`: a doubleword is a vector of one, not a scalar.
     fn value(w: *Writer, s: Shape, n: usize, whole: bool) !void {
         switch (s) {
-            .vector => |v| if (v.count == 1 and !whole) try w.print("d{d}", .{n}) else try w.print("v{d}.{d}{c}", .{ n, v.count, try letter(v.size) }),
+            .vector => |v| if (v.count == 1 and !whole)
+                try w.print("d{d}", .{n})
+            else
+                try w.print("v{d}.{d}{c}", .{ n, v.count, try letter(v.size) }),
             .float, .int => |size| try w.print("{c}{d}", .{ try letter(size), n }),
             .constant => |v| try w.print("#{d}", .{v}),
             .pointer => return error.InvalidVendorIntrinsic,
         }
     }
+
     fn list(w: *Writer, all: []const Shape, from: usize) !void {
         try w.print("{{", .{});
         for (all, from..) |s, n| {
@@ -337,9 +376,9 @@ const Writer = struct {
 };
 
 test "codegen.aarch64.vendor names the instruction and its registers" {
-    try std.testing.expect(find("llvm.aarch64.neon.umaxp.v16i8").?.registerOnly());
-    try std.testing.expect(!find("llvm.aarch64.neon.ld2.v1i64.p0").?.registerOnly());
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    try testing.expect(find("llvm.aarch64.neon.umaxp.v16i8").?.registerOnly());
+    try testing.expect(!find("llvm.aarch64.neon.ld2.v1i64.p0").?.registerOnly());
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const V = struct {
@@ -362,8 +401,16 @@ test "codegen.aarch64.vendor names the instruction and its registers" {
         .{ "neon.fcvtzs.i64.f64", &.{.{ .float = 8 }}, &.{.{ .int = 8 }}, "" },
         .{ "neon.fcvtns.i64.f64", &.{.{ .float = 8 }}, &.{.{ .int = 8 }}, "fcvtns x0, d0" },
         .{ "neon.vcvtfxs2fp.f32.i32", &.{ .{ .int = 4 }, one }, &.{.{ .float = 4 }}, "scvtf s0, w0, #1" },
-        .{ "neon.tbx2.v8i8", &.{ V(1, 8), V(1, 16), V(1, 16), V(1, 8) }, &.{V(1, 8)}, "tbx v0.8b, {v1.16b, v2.16b}, v3.8b" },
-        .{ "neon.ld2lane.v4i32.p0", &.{ V(4, 4), V(4, 4), one, .pointer }, &.{ V(4, 4), V(4, 4) }, "ld2 {v0.s, v1.s}[1], [x0]" },
+        .{
+            "neon.tbx2.v8i8",
+            &.{ V(1, 8), V(1, 16), V(1, 16), V(1, 8) },
+            &.{V(1, 8)},
+            "tbx v0.8b, {v1.16b, v2.16b}, v3.8b",
+        },
+        .{
+            "neon.ld2lane.v4i32.p0", &.{ V(4, 4), V(4, 4), one, .pointer },
+            &.{ V(4, 4), V(4, 4) },  "ld2 {v0.s, v1.s}[1], [x0]",
+        },
         .{ "neon.ld2.v1i64.p0", &.{.pointer}, &.{ V(8, 1), V(8, 1) }, "ld1 {v0.1d, v1.1d}, [x0]" },
         .{ "neon.st1x2.v16i8.p0", &.{ V(1, 16), V(1, 16), .pointer }, &.{}, "st1 {v0.16b, v1.16b}, [x0]" },
         .{ "crc32cx", &.{ .{ .int = 4 }, .{ .int = 8 } }, &.{.{ .int = 4 }}, "crc32cx w0, w0, x1" },
@@ -373,11 +420,11 @@ test "codegen.aarch64.vendor names the instruction and its registers" {
         .{ "neon.fmlal.v2f32.v4f16", &.{ V(4, 2), V(2, 4), V(2, 4) }, &.{V(4, 2)}, "" },
     }) |case| {
         const name, const args, const out, const want = case;
-        const row = find(try std.mem.concat(a, u8, &.{ "llvm.aarch64.", name })) orelse {
-            try std.testing.expectEqualStrings(want, "");
+        const row = find(try mem.concat(a, u8, &.{ "llvm.aarch64.", name })) orelse {
+            try testing.expectEqualStrings(want, "");
             continue;
         };
         const got = if (row.text(a, args, out)) |t| t.text else |_| "";
-        try std.testing.expectEqualStrings(want, got);
+        try testing.expectEqualStrings(want, got);
     }
 }

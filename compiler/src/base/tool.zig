@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const c = std.c;
 pub const A = std.mem.Allocator;
 pub const S = []const u8;
+const mem = std.mem;
 
 pub const Env = std.StringArrayHashMapUnmanaged(S);
 
@@ -45,7 +46,7 @@ pub const Tool = struct {
 
     /// Null after a message, when it cannot be read.
     pub fn read(t: *Tool, file: S) Error!?S {
-        if (std.mem.eql(u8, file, "-")) {
+        if (mem.eql(u8, file, "-")) {
             if (t.input) |text| return text;
             return slurp(t.a, 0) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else {
                 t.say("stdin: cannot read", .{});
@@ -141,7 +142,8 @@ pub fn open(a: A, file: S, flags: c.O) ?c.fd_t {
     return if (fd < 0) null else fd;
 }
 
-/// What the system says of a file, the same on each: the `Stat` of Zig's C library is another type on every system, and none on Linux.
+/// What the system says of a file, the same on each: the `Stat` of Zig's C library is another type on every system, and
+/// none on Linux.
 pub const Status = struct {
     kind: Kind,
     /// Without its kind.
@@ -162,7 +164,10 @@ pub const Status = struct {
 
     /// As calls that set a time take it.
     pub fn time(s: Status) c.timespec {
-        return .{ .sec = @intCast(@divFloor(s.mtime, std.time.ns_per_s)), .nsec = @intCast(@mod(s.mtime, std.time.ns_per_s)) };
+        return .{
+            .sec = @intCast(@divFloor(s.mtime, std.time.ns_per_s)),
+            .nsec = @intCast(@mod(s.mtime, std.time.ns_per_s)),
+        };
     }
 
     fn of(mode: u32, s: struct { size: u64, links: u64, dev: u64, ino: u64, sec: i64, nsec: i64 }) Status {
@@ -176,7 +181,15 @@ pub const Status = struct {
             c.S.IFSOCK => .socket,
             else => .other,
         };
-        return .{ .kind = kind, .mode = @intCast(mode & 0o7777), .size = s.size, .links = s.links, .dev = s.dev, .ino = s.ino, .mtime = @as(i128, s.sec) * std.time.ns_per_s + s.nsec };
+        return .{
+            .kind = kind,
+            .mode = @intCast(mode & 0o7777),
+            .size = s.size,
+            .links = s.links,
+            .dev = s.dev,
+            .ino = s.ino,
+            .mtime = @as(i128, s.sec) * std.time.ns_per_s + s.nsec,
+        };
     }
 };
 
@@ -198,8 +211,23 @@ pub fn fstat(fd: c.fd_t) ?Status {
 fn ask(dir: c.fd_t, file: [*:0]const u8, flags: u32) ?Status {
     if (builtin.os.tag == .linux) {
         var s: std.os.linux.Statx = undefined;
-        if (c.statx(dir, file, flags, .{ .TYPE = true, .MODE = true, .NLINK = true, .MTIME = true, .INO = true, .SIZE = true }, &s) != 0) return null;
-        return .of(s.mode, .{ .size = s.size, .links = s.nlink, .dev = @as(u64, s.dev_major) << 32 | s.dev_minor, .ino = s.ino, .sec = s.mtime.sec, .nsec = s.mtime.nsec });
+        if (c.statx(
+            dir,
+            file,
+            flags,
+            .{ .TYPE = true, .MODE = true, .NLINK = true, .MTIME = true, .INO = true, .SIZE = true },
+            &s,
+        ) != 0) {
+            return null;
+        }
+        return .of(s.mode, .{
+            .size = s.size,
+            .links = s.nlink,
+            .dev = @as(u64, s.dev_major) << 32 | s.dev_minor,
+            .ino = s.ino,
+            .sec = s.mtime.sec,
+            .nsec = s.mtime.nsec,
+        });
     }
     var s: c.Stat = undefined;
     return if (c.fstatat(dir, file, &s, flags) == 0) apple(s) else null;
@@ -207,7 +235,14 @@ fn ask(dir: c.fd_t, file: [*:0]const u8, flags: u32) ?Status {
 
 fn apple(s: c.Stat) Status {
     const m = s.mtime();
-    return .of(s.mode, .{ .size = @intCast(s.size), .links = s.nlink, .dev = @as(u32, @bitCast(s.dev)), .ino = s.ino, .sec = m.sec, .nsec = m.nsec });
+    return .of(s.mode, .{
+        .size = @intCast(s.size),
+        .links = s.nlink,
+        .dev = @as(u32, @bitCast(s.dev)),
+        .ino = s.ino,
+        .sec = m.sec,
+        .nsec = m.nsec,
+    });
 }
 
 test "base: a file has the same status by its name and when it is open" {
@@ -220,7 +255,11 @@ test "base: a file has the same status by its name and when it is open" {
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const name = try join(a, dir, "file");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "12345", .flags = .{ .permissions = .fromMode(0o640) } });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "file",
+        .data = "12345",
+        .flags = .{ .permissions = .fromMode(0o640) },
+    });
     try tmp.dir.symLink(t.io, "file", "link", .{});
     // Before 1970 too, where whole seconds and the rest have to go the same way.
     for ([_]i128{ 1_700_000_000_123_456_789, -1_500_000_000 }) |when| {
@@ -249,24 +288,24 @@ pub fn list(a: A, dir: S) error{ OutOfMemory, OpenFailed }![]const S {
     defer _ = c.closedir(d);
     var names: std.ArrayList(S) = .empty;
     while (c.readdir(d)) |e| {
-        const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const name = mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0);
+        if (mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) continue;
         try names.append(a, try a.dupe(u8, name));
     }
-    std.mem.sortUnstable(S, names.items, {}, less);
+    mem.sortUnstable(S, names.items, {}, less);
     return names.items;
 }
 
 pub fn less(_: void, x: S, y: S) bool {
-    return std.mem.lessThan(u8, x, y);
+    return mem.lessThan(u8, x, y);
 }
 
 pub fn eql(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
 
 pub fn join(a: A, dir: S, name: S) error{OutOfMemory}!S {
-    return std.mem.concat(a, u8, &.{ dir, if (std.mem.endsWith(u8, dir, "/")) "" else "/", name });
+    return mem.concat(a, u8, &.{ dir, if (mem.endsWith(u8, dir, "/")) "" else "/", name });
 }
 
 /// The single letters of an option word: `-rf` is `r` and `f`.

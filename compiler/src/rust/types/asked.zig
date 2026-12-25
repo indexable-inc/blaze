@@ -50,7 +50,12 @@ pub const Asked = struct {
         defer db.lock.unlock();
         const s: *Asked = &db.asked;
         if (x.args.isLocal() or x.value.isLocal()) s.unsound = true;
-        const slot = try s.at.getOrPut(db.a, .{ .def = x.def, .args = x.args, .owner = x.owner, .held = @intFromBool(x.what == .held) });
+        const slot = try s.at.getOrPut(db.a, .{
+            .def = x.def,
+            .args = x.args,
+            .owner = x.owner,
+            .held = @intFromBool(x.what == .held),
+        });
         if (slot.found_existing) {
             const old = s.list.items[slot.value_ptr.*];
             if (old.outcome != x.outcome or old.value != x.value) s.unsound = true;

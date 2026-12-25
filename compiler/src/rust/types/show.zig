@@ -5,15 +5,16 @@ const ty = @import("ty.zig");
 const ids = @import("../ids.zig");
 const Def = ids.Def;
 const Term = ty.Term;
-const W = *std.Io.Writer;
+const Io = std.Io;
+const W = *Io.Writer;
 
 /// Needs `text`, `name` and `parent` of an item query.
-pub fn write(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
+pub fn write(w: W, ts: ty.Types, q: anytype, t: Term) Io.Writer.Error!void {
     return term(w, ts, q, t, 0);
 }
 
 /// The same with the path of each item from its crate.
-pub fn writePaths(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
+pub fn writePaths(w: W, ts: ty.Types, q: anytype, t: Term) Io.Writer.Error!void {
     return term(w, ts, Paths(@TypeOf(q)){ .q = q }, t, 0);
 }
 
@@ -21,15 +22,19 @@ fn Paths(comptime Q: type) type {
     return struct {
         q: Q,
         pub const paths = true;
+
         fn text(s: @This(), name_: ids.Symbol) []const u8 {
             return s.q.text(name_);
         }
+
         fn name(s: @This(), d: Def) ids.Symbol {
             return s.q.name(d);
         }
+
         fn parent(s: @This(), d: Def) ?Def {
             return s.q.parent(d);
         }
+
         fn kind(s: @This(), d: Def) @TypeOf(s.q.kind(d)) {
             return s.q.kind(d);
         }
@@ -37,7 +42,7 @@ fn Paths(comptime Q: type) type {
 }
 
 /// The path of an item from its crate.
-pub fn path(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
+pub fn path(w: W, q: anytype, d: Def) Io.Writer.Error!void {
     return item(w, Paths(@TypeOf(q)){ .q = q }, d);
 }
 
@@ -45,13 +50,15 @@ fn full(comptime Q: type) bool {
     return @typeInfo(Q) == .@"struct" and @hasDecl(Q, "paths");
 }
 
-fn item(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
-    if (comptime full(@TypeOf(q))) if (q.parent(d)) |up| {
-        // A block that has items of its own. No path goes through it.
-        if (q.kind(d) == .module and q.text(q.name(d)).len == 0) return item(w, q, up);
-        try item(w, q, up);
-        try w.writeAll("::");
-    };
+fn item(w: W, q: anytype, d: Def) Io.Writer.Error!void {
+    if (comptime full(@TypeOf(q))) {
+        if (q.parent(d)) |up| {
+            // A block that has items of its own. No path goes through it.
+            if (q.kind(d) == .module and q.text(q.name(d)).len == 0) return item(w, q, up);
+            try item(w, q, up);
+            try w.writeAll("::");
+        }
+    }
     const word = q.text(q.name(d));
     if (comptime full(@TypeOf(q))) if (word.len == 0) return w.print("{{{{{t}}}}}", .{q.kind(d)});
     try w.writeAll(word);
@@ -59,7 +66,7 @@ fn item(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
 
 /// Named by the item that it stands in. A number of the definition depends on what else was there before, and
 /// a place moves with every line above, but the text of a refusal is kept for as long as its body is.
-fn unnamed(w: W, q: anytype, kind: ty.Tag, d: Def) std.Io.Writer.Error!void {
+fn unnamed(w: W, q: anytype, kind: ty.Tag, d: Def) Io.Writer.Error!void {
     var at = d;
     while (q.parent(at)) |up| {
         at = up;
@@ -74,14 +81,16 @@ fn explicit(comptime Q: type) bool {
     return @typeInfo(Q) == .@"struct" and @hasDecl(Q, "lifetime");
 }
 
-fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
+fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) Io.Writer.Error!void {
     if (comptime explicit(@TypeOf(q))) {
         if (depth == ty.nesting_limit) return q.refuse(error.SignatureTooDeep);
         if (ts.tag(t) == .param or ts.tag(t) == .ct_param) {
             const index = if (ts.tag(t) == .param) ts.get(t).param.index else ts.get(t).ct_param.index;
             if (q.synthetic(index)) return w.print("__Arg{d}", .{index});
         }
-        if (ts.tag(t) == .alias and ts.get(t).alias.kind == .opaque_) return q.opaqueBounds(w, ts.get(t).alias) catch |err| q.refuse(err);
+        if (ts.tag(t) == .alias and ts.get(t).alias.kind == .opaque_) {
+            return q.opaqueBounds(w, ts.get(t).alias) catch |err| q.refuse(err);
+        }
         if (ts.tag(t) == .re_bound or ts.tag(t) == .re_param) return q.lifetime(w, t);
     } else if (depth == 12) return w.writeAll("..");
     const n = depth + 1;
@@ -146,13 +155,18 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             }
             try w.writeAll("fn(");
             try list(w, ts, q, all[0 .. all.len - 1], n);
-            if (comptime explicit(@TypeOf(q))) if (x.flags.variadic) try w.writeAll(if (all.len == 1) "..." else ", ...");
+            if (comptime explicit(@TypeOf(q))) {
+                if (x.flags.variadic) try w.writeAll(if (all.len == 1) "..." else ", ...");
+            }
             try w.writeByte(')');
             if (comptime full(@TypeOf(q)) or explicit(@TypeOf(q))) if (all[all.len - 1].term() == Term.unit) return;
             try w.writeAll(" -> ");
             try term(w, ts, q, all[all.len - 1].term(), n);
         },
-        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try unnamed(w, q, k, x.def),
+        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q)))
+            try item(w, q, x.def)
+        else
+            try unnamed(w, q, k, x.def),
         .dynamic => |x| {
             try w.writeAll("dyn ");
             const inner = try binder(w, &q, x.regions);
@@ -165,7 +179,10 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
                 try term(w, ts, inner, x.region, n);
             }
         },
-        inline .param, .re_param, .ct_param => |x| if (x.name == .empty) try w.print("#{d}", .{x.index}) else try w.writeAll(q.text(x.name)),
+        inline .param, .re_param, .ct_param => |x| if (x.name == .empty)
+            try w.print("#{d}", .{x.index})
+        else
+            try w.writeAll(q.text(x.name)),
         .alias => |x| {
             const args = ts.items(x.args);
             if (x.kind == .projection and args.len != 0) {
@@ -194,7 +211,11 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         .re_placeholder => |x| try w.print("'!{d}", .{x.index}),
         .ct_int => |x| {
             const low = @as(u64, x.w1) << 32 | x.w0;
-            if (x.w2 | x.w3 == 0) try w.print("{d}", .{low}) else try w.print("0x{x}", .{@as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | low});
+            if (x.w2 | x.w3 == 0) {
+                try w.print("{d}", .{low});
+            } else {
+                try w.print("0x{x}", .{@as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | low});
+            }
         },
         .ct_tree => |x| {
             try term(w, ts, q, x.ty, n);
@@ -260,7 +281,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
     }
 }
 
-fn binder(w: W, q: anytype, regions: u32) std.Io.Writer.Error!@TypeOf(q.*) {
+fn binder(w: W, q: anytype, regions: u32) Io.Writer.Error!@TypeOf(q.*) {
     if (comptime explicit(@TypeOf(q.*))) return q.bind(w, regions);
     if (regions != 0) try w.print("for<{d}> ", .{regions});
     return q.*;
@@ -308,9 +329,11 @@ test "rust.types.show prints predicates with generics and leaves erased regions 
                 else => "T",
             };
         }
+
         pub fn name(_: @This(), d: Def) Symbol {
             return @fromBackingInt(d.index);
         }
+
         pub fn parent(_: @This(), _: Def) ?Def {
             return .{ .crate = 0, .index = 2 };
         }
@@ -324,13 +347,44 @@ test "rust.types.show prints predicates with generics and leaves erased regions 
     try local.init(t.allocator);
     defer local.deinit();
     const ts: ty.Types = .{ .global = global, .local = local };
-    const ref = try ts.make(.{ .ref = .{ .region = .re_erased, .ty = try ts.make(.{ .infer = .{ .kind = .int, .id = 0 } }), .mutability = .mut } });
-    const map = try ts.make(.{ .adt = .{ .def = .{ .crate = 0, .index = 1 }, .args = try ts.list(&.{ .of(.region, .re_erased), .of(.ty, ref) }) } });
+    const ref = try ts.make(.{ .ref = .{
+        .region = .re_erased,
+        .ty = try ts.make(.{ .infer = .{ .kind = .int, .id = 0 } }),
+        .mutability = .mut,
+    } });
+    const map = try ts.make(.{ .adt = .{
+        .def = .{ .crate = 0, .index = 1 },
+        .args = try ts.list(&.{ .of(.region, .re_erased), .of(.ty, ref) }),
+    } });
     const args = try ts.list(&.{.of(.ty, map)});
-    var out = std.Io.Writer.Allocating.init(t.allocator);
+    var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    try write(&out.writer, ts, Q{}, try ts.make(.{ .is_projection = .{ .regions = 1, .def = .{ .crate = 0, .index = 3 }, .args = args, .term = .of(.ty, .unit) } }));
+    try write(
+        &out.writer,
+        ts,
+        Q{},
+        try ts.make(.{ .is_projection = .{
+            .regions = 1,
+            .def = .{ .crate = 0, .index = 3 },
+            .args = args,
+            .term = .of(.ty, .unit),
+        } }),
+    );
     try out.writer.writeAll("; ");
-    try write(&out.writer, ts, Q{}, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = .{ .crate = 0, .index = 2 }, .args = args, .polarity = .positive, .constness = .maybe } }));
-    try t.expectEqualStrings("for<1> <Map<&mut ?int> as Iterator>::Item == (); Map<&mut ?int>: [const] Iterator", out.written());
+    try write(
+        &out.writer,
+        ts,
+        Q{},
+        try ts.make(.{ .is_trait = .{
+            .regions = 0,
+            .trait = .{ .crate = 0, .index = 2 },
+            .args = args,
+            .polarity = .positive,
+            .constness = .maybe,
+        } }),
+    );
+    try t.expectEqualStrings(
+        "for<1> <Map<&mut ?int> as Iterator>::Item == (); Map<&mut ?int>: [const] Iterator",
+        out.written(),
+    );
 }

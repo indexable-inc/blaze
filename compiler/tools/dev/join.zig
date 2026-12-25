@@ -32,7 +32,13 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         if (try d.runFor(.{ .argv = &.{ "git", "merge", "-q", "--no-edit", branch }, .log = merge }, &.{ 0, 1 }) != 0) {
             const files = try git.text(d, &.{ "diff", "--name-only", "--diff-filter=U" });
             // Without a merge that it began git says why.
-            const began = try d.runFor(.{ .argv = &.{ "git", "rev-parse", "-q", "--verify", "MERGE_HEAD" }, .log = try d.path(&.{ out, "head" }) }, &.{ 0, 1 }) == 0;
+            const began = try d.runFor(
+                .{
+                    .argv = &.{ "git", "rev-parse", "-q", "--verify", "MERGE_HEAD" },
+                    .log = try d.path(&.{ out, "head" }),
+                },
+                &.{ 0, 1 },
+            ) == 0;
             // `rerere.autoupdate` stages each conflict that it knows and still fails: the tests below judge the result.
             if (began and files.len == 0) {
                 try git.run(d, &.{ "commit", "-q", "--no-edit" });
@@ -74,7 +80,12 @@ fn indented(d: *Dev, lines: []const S) !void {
 
 /// The names of failing tests, sorted. A build that stops before the tests gives its first error.
 fn failing(d: *Dev, log: S) ![]S {
-    d.run(.{ .argv = try d.self(&.{ "zig", "build", "test" }), .cwd = d.compiler, .log = log, .quiet = true }) catch |err| {
+    d.run(.{
+        .argv = try d.self(&.{ "zig", "build", "test" }),
+        .cwd = d.compiler,
+        .log = log,
+        .quiet = true,
+    }) catch |err| {
         if (err != error.StepFailed) return err;
         return failed(d, try d.read(log), d.code);
     };
@@ -94,6 +105,10 @@ fn failed(d: *Dev, text: S, code: u8) ![]S {
     }
     if (ran and names.items.len > 0) return r.sorted(names.items);
     const told = try d.a.alloc(S, 1);
-    told[0] = try d.fmt("{s} (exit {d}): {s}", .{ if (ran) "fails without a failed test" else "does not build", code, why orelse r.tail(text, 1) });
+    told[0] = try d.fmt("{s} (exit {d}): {s}", .{
+        if (ran) "fails without a failed test" else "does not build",
+        code,
+        why orelse r.tail(text, 1),
+    });
     return told;
 }

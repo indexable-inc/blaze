@@ -1,20 +1,21 @@
 //! A word that is only read up to some bit is, for all its readers, the word without what stands above that bit.
 //!
-//! In `h = h * p; out = h & 0xffffffff` with `h` going round in 32 bits, the optimizer keeps two values: the product, since
-//! no reader needs a mask, and the masked one. A target computes the low half of a sum or a product and clears the rest in
-//! one instruction, and takes a field out of a word in one. So here the masked value takes the place of the other one,
-//! directly where that is made, and there is one instruction and one register instead of two.
+//! In `h = h * p; out = h & 0xffffffff` with `h` going round in 32 bits, the optimizer keeps two values: the product,
+//! since no reader needs a mask, and the masked one. A target computes the low half of a sum or a product and clears
+//! the rest in one instruction, and takes a field out of a word in one. So here the masked value takes the place of the
+//! other one, directly where that is made, and there is one instruction and one register instead of two.
 //!
-//! The optimizer wants the opposite, a value without its mask, because then more expressions are equal. So this is done to
-//! a function that is about to get its registers.
+//! The optimizer wants the opposite, a value without its mask, because then more expressions are equal. So this is done
+//! to a function that is about to get its registers.
 //!
-//! The `n` lowest bits of a word are `x & (1 << n) - 1`, or `x & ~(-1 << n)`. A target that takes the inverse of an operand
-//! as it is has nothing left of the subtraction then.
+//! The `n` lowest bits of a word are `x & (1 << n) - 1`, or `x & ~(-1 << n)`. A target that takes the inverse of an
+//! operand as it is has nothing left of the subtraction then.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
 const F = ssa.Function;
 const Id = ssa.ValueId;
+const math = std.math;
 
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
 pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
@@ -35,7 +36,7 @@ fn counted(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
         for (i + 1..seen.insts.len) |u| {
             if (seen.insts.items(.op)[u] == .bit_and and only(seen, @intCast(i), @intCast(u))) break;
         } else continue;
-        const all = try plan.emit(ssa.Inst.makeConst(.u64, std.math.maxInt(u64)));
+        const all = try plan.emit(ssa.Inst.makeConst(.u64, math.maxInt(u64)));
         _ = try plan.binary(.shl, all, by);
         try plan.stage(power, .replace);
         _ = try plan.binary(.bit_xor, power, all);
@@ -55,10 +56,12 @@ fn only(f: *const F, v: Id, u: Id) bool {
     var n: usize = 0;
     for (0..f.insts.len) |i| {
         var inputs = f.operands(i);
-        while (inputs.next()) |input| if (input.value == v) {
-            if (i != u) return false;
-            n += 1;
-        };
+        while (inputs.next()) |input| {
+            if (input.value == v) {
+                if (i != u) return false;
+                n += 1;
+            }
+        }
     }
     return n == 1;
 }
@@ -67,7 +70,7 @@ fn only(f: *const F, v: Id, u: Id) bool {
 fn ones(f: *const F, i: Id) ?Id {
     const x = f.insts.get(i);
     if (x.ty != .u64 or (x.op != .sub and x.op != .add)) return null;
-    const one: u64 = if (x.op == .sub) 1 else std.math.maxInt(u64);
+    const one: u64 = if (x.op == .sub) 1 else math.maxInt(u64);
     const ops = f.insts.items(.op);
     if (ops[x.rhs] != .const_u64 or f.constValueAt(x.rhs) != one or ops[x.lhs] != .shl) return null;
     const s = f.insts.get(x.lhs);
@@ -98,7 +101,9 @@ fn words(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
     for (0..uses.len) |i| {
         const found = match(seen, @intCast(i)) orelse continue;
         // With one reader the two stand for one instruction as they are.
-        if (uses[found.word] > 1 and wanted.bits[found.word] & ~found.mask == 0) try masks.put(scratch, found.word, found.mask);
+        if (uses[found.word] > 1 and wanted.bits[found.word] & ~found.mask == 0) {
+            try masks.put(scratch, found.word, found.mask);
+        }
     }
     if (masks.count() == 0) return;
     if (lowered.* == null) lowered.* = try original.clone(scratch);
@@ -133,7 +138,7 @@ fn match(f: *const F, i: Id) ?Part {
     if (ops[x.rhs] != .const_u64 or f.insts.items(.ty)[x.lhs] != .u64) return null;
     const mask = f.constValueAt(x.rhs);
     const fits = switch (ops[x.lhs]) {
-        .add, .sub, .mul => mask == std.math.maxInt(u32),
+        .add, .sub, .mul => mask == math.maxInt(u32),
         .lsr => ops[f.insts.items(.rhs)[x.lhs]] == .const_u64 and mask != 0 and mask & (mask +% 1) == 0,
         else => false,
     };
@@ -143,7 +148,13 @@ fn match(f: *const F, i: Id) ?Part {
 test "a word whose readers all want its low half is made once, without the rest" {
     const t = std.testing;
     const a = t.allocator;
-    const Case = struct { op: ssa.Op = .mul, mask: u64 = std.math.maxInt(u32), reader: enum { low, whole, none } = .low, twice: bool = false, done: bool = true };
+    const Case = struct {
+        op: ssa.Op = .mul,
+        mask: u64 = math.maxInt(u32),
+        reader: enum { low, whole, none } = .low,
+        twice: bool = false,
+        done: bool = true,
+    };
     for ([_]Case{
         .{},
         .{ .op = .add },
@@ -181,37 +192,56 @@ test "a word whose readers all want its low half is made once, without the rest"
         try t.expectEqual(case.done, changed != null);
         const f = if (changed) |*f| f else continue;
         try ssa.validateFunc(a, f, null);
-        for (f.insts.items(.op), 0..) |op, i| if (op == case.op) {
-            try t.expectEqual(ssa.Op.bit_and, f.insts.items(.op)[i + 1]);
-            try t.expectEqual(i, f.insts.items(.lhs)[i + 1]);
-            break;
-        };
-        const m: ssa.Module = .{};
-        for ([_]u64{ 0, 1, 1 << 32, 0x8000_0000_8000_0001, 0xfeed_face_8123_4567, std.math.maxInt(u64) }) |v| for ([_]u64{ 3, 0x1_0000_0001 }) |w| {
-            var got: [2]u64 = undefined;
-            for (&got, [_]*const F{ &before, f }) |*g, func| {
-                var arena = std.heap.ArenaAllocator.init(a);
-                defer arena.deinit();
-                var i = ssa.Interp.init(arena.allocator(), &m, .{});
-                g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = w } })).bits();
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == case.op) {
+                try t.expectEqual(ssa.Op.bit_and, f.insts.items(.op)[i + 1]);
+                try t.expectEqual(i, f.insts.items(.lhs)[i + 1]);
+                break;
             }
-            try t.expectEqual(got[0], got[1]);
-        };
+        }
+        const m: ssa.Module = .{};
+        for ([_]u64{ 0, 1, 1 << 32, 0x8000_0000_8000_0001, 0xfeed_face_8123_4567, math.maxInt(u64) }) |v| {
+            for ([_]u64{ 3, 0x1_0000_0001 }) |w| {
+                var got: [2]u64 = undefined;
+                for (&got, [_]*const F{ &before, f }) |*g, func| {
+                    var arena = std.heap.ArenaAllocator.init(a);
+                    defer arena.deinit();
+                    var i = ssa.Interp.init(arena.allocator(), &m, .{});
+                    g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = w } })).bits();
+                }
+                try t.expectEqual(got[0], got[1]);
+            }
+        }
     }
 }
 
 test "the mask of the n lowest bits becomes the inverse of those above them" {
     const t = std.testing;
     const a = t.allocator;
-    const Case = struct { add: bool = false, first: bool = false, reader: ssa.Op = .bit_and, again: bool = false, done: bool = true };
-    for ([_]Case{ .{}, .{ .add = true, .first = true }, .{ .reader = .bit_or, .done = false }, .{ .again = true, .done = false } }) |case| {
+    const Case = struct {
+        add: bool = false,
+        first: bool = false,
+        reader: ssa.Op = .bit_and,
+        again: bool = false,
+        done: bool = true,
+    };
+    for ([_]Case{
+        .{},                                   .{ .add = true, .first = true },
+        .{ .reader = .bit_or, .done = false }, .{ .again = true, .done = false },
+    }) |case| {
         var b = try ssa.SsaBuilder.init(a, "low", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const x = try b.param(0);
         const power = try b.shl(try b.constU64(1), try b.param(1));
-        const mask = if (case.add) try b.add(power, try b.constU64(std.math.maxInt(u64))) else try b.sub(power, try b.constU64(1));
-        const low = if (case.first) try b.binop(case.reader, .u64, mask, x) else try b.binop(case.reader, .u64, x, mask);
+        const mask = if (case.add)
+            try b.add(power, try b.constU64(math.maxInt(u64)))
+        else
+            try b.sub(power, try b.constU64(1));
+        const low = if (case.first)
+            try b.binop(case.reader, .u64, mask, x)
+        else
+            try b.binop(case.reader, .u64, x, mask);
         try b.ret(if (case.again) try b.mul(low, mask) else low);
         var before = try b.finish();
         defer before.deinit(a);
@@ -223,15 +253,17 @@ test "the mask of the n lowest bits becomes the inverse of those above them" {
         try ssa.validateFunc(a, f, null);
         try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .sub));
         const m: ssa.Module = .{};
-        for ([_]u64{ 0, 1, 0x0123_4567_89ab_cdef, std.math.maxInt(u64) }) |v| for ([_]u64{ 0, 1, 7, 31, 32, 63 }) |n| {
-            var got: [2]u64 = undefined;
-            for (&got, [_]*const F{ &before, f }) |*g, func| {
-                var arena = std.heap.ArenaAllocator.init(a);
-                defer arena.deinit();
-                var i = ssa.Interp.init(arena.allocator(), &m, .{});
-                g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = n } })).bits();
+        for ([_]u64{ 0, 1, 0x0123_4567_89ab_cdef, math.maxInt(u64) }) |v| {
+            for ([_]u64{ 0, 1, 7, 31, 32, 63 }) |n| {
+                var got: [2]u64 = undefined;
+                for (&got, [_]*const F{ &before, f }) |*g, func| {
+                    var arena = std.heap.ArenaAllocator.init(a);
+                    defer arena.deinit();
+                    var i = ssa.Interp.init(arena.allocator(), &m, .{});
+                    g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = n } })).bits();
+                }
+                try t.expectEqual(got[0], got[1]);
             }
-            try t.expectEqual(got[0], got[1]);
-        };
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Pinned bridge/mod.rs and rpc.rs. The worker owns the frame until the
 //! consumer has interned its strings. The expansion owns handle liveness.
 const std = @import("std");
+const meta = std.meta;
 
 /// What the macro library reads and writes is said in these. The library holds the text, so a compiler with another one
 /// never takes it.
@@ -76,7 +77,29 @@ pub const most_output = 256 << 20;
 
 fn punctuation(ch: u8) Error!u8 {
     return switch (ch) {
-        '=', '<', '>', '!', '~', '+', '-', '*', '/', '%', '^', '&', '|', '@', '.', ',', ';', ':', '#', '$', '?', '\'' => ch,
+        '=',
+        '<',
+        '>',
+        '!',
+        '~',
+        '+',
+        '-',
+        '*',
+        '/',
+        '%',
+        '^',
+        '&',
+        '|',
+        '@',
+        '.',
+        ',',
+        ';',
+        ':',
+        '#',
+        '$',
+        '?',
+        '\'',
+        => ch,
         else => error.InvalidBridgePunctuation,
     };
 }
@@ -119,19 +142,19 @@ pub const Reader = struct {
 
     fn tag(r: *Reader, comptime T: type) Error!T {
         const id = try r.number(u8);
-        if (id >= (comptime std.meta.fieldNames(T)).len) return error.InvalidBridgeTag;
+        if (id >= (comptime meta.fieldNames(T)).len) return error.InvalidBridgeTag;
         return @fromBackingInt(id);
     }
 
     fn kind(r: *Reader) Error!Kind {
-        return switch (try r.tag(std.meta.Tag(Kind))) {
+        return switch (try r.tag(meta.Tag(Kind))) {
             inline .str_raw, .byte_str_raw, .c_str_raw => |t| @unionInit(Kind, @tagName(t), try r.number(u8)),
             inline else => |t| @unionInit(Kind, @tagName(t), {}),
         };
     }
 
     pub fn tree(r: *Reader) Error!Tree {
-        return switch (try r.tag(std.meta.Tag(Tree))) {
+        return switch (try r.tag(meta.Tag(Tree))) {
             .group => .{
                 .group = .{
                     .delimiter = try r.tag(Delimiter),
@@ -211,7 +234,7 @@ pub const Writer = struct {
     }
 
     pub fn tree(w: *Writer, value: Tree) Error!void {
-        try w.number(u8, @backingInt(@as(std.meta.Tag(Tree), value)));
+        try w.number(u8, @backingInt(@as(meta.Tag(Tree), value)));
         switch (value) {
             .group => |g| {
                 try w.number(u8, @backingInt(g.delimiter));
@@ -232,7 +255,7 @@ pub const Writer = struct {
                 try w.handle(i.span);
             },
             .literal => |l| {
-                try w.number(u8, @backingInt(@as(std.meta.Tag(Kind), l.kind)));
+                try w.number(u8, @backingInt(@as(meta.Tag(Kind), l.kind)));
                 switch (l.kind) {
                     .str_raw, .byte_str_raw, .c_str_raw => |n| try w.number(u8, n),
                     .byte, .char, .integer, .float, .str, .byte_str, .c_str, .err_with_guarantee => {},

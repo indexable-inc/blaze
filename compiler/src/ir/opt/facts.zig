@@ -12,9 +12,10 @@ const Op = ssa.Op;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
-const full = std.math.maxInt(u64);
-const lowest = std.math.minInt(i64);
-const highest = std.math.maxInt(i64);
+const math = std.math;
+const full = math.maxInt(u64);
+const lowest = math.minInt(i64);
+const highest = math.maxInt(i64);
 
 /// The words that a value can be.
 pub const Range = struct {
@@ -53,7 +54,12 @@ pub const Range = struct {
 
     pub fn has(r: Range, c: u64) bool {
         const signed: i64 = @bitCast(c);
-        return r.umin <= c and c <= r.umax and r.smin <= signed and signed <= r.smax and c & r.zeros == 0 and ~c & r.ones == 0;
+        return r.umin <= c and
+            c <= r.umax and
+            r.smin <= signed and
+            signed <= r.smax and
+            c & r.zeros == 0 and
+            ~c & r.ones == 0;
     }
 
     /// A contradiction means that the place is never reached. Claim nothing there.
@@ -85,19 +91,38 @@ pub const Range = struct {
     }
 
     pub fn join(a: Range, b: Range) Range {
-        var r = Range{ .umin = @min(a.umin, b.umin), .umax = @max(a.umax, b.umax), .smin = @min(a.smin, b.smin), .smax = @max(a.smax, b.smax), .zeros = a.zeros & b.zeros, .ones = a.ones & b.ones };
+        var r = Range{
+            .umin = @min(a.umin, b.umin),
+            .umax = @max(a.umax, b.umax),
+            .smin = @min(a.smin, b.smin),
+            .smax = @max(a.smax, b.smax),
+            .zeros = a.zeros & b.zeros,
+            .ones = a.ones & b.ones,
+        };
         r.tighten();
         return r;
     }
 
     pub fn meet(a: Range, b: Range) Range {
-        var r = Range{ .umin = @max(a.umin, b.umin), .umax = @min(a.umax, b.umax), .smin = @max(a.smin, b.smin), .smax = @min(a.smax, b.smax), .zeros = a.zeros | b.zeros, .ones = a.ones | b.ones };
+        var r = Range{
+            .umin = @max(a.umin, b.umin),
+            .umax = @min(a.umax, b.umax),
+            .smin = @max(a.smin, b.smin),
+            .smax = @min(a.smax, b.smax),
+            .zeros = a.zeros | b.zeros,
+            .ones = a.ones | b.ones,
+        };
         r.tighten();
         return r;
     }
 
     pub fn eql(a: Range, b: Range) bool {
-        return a.umin == b.umin and a.umax == b.umax and a.smin == b.smin and a.smax == b.smax and a.zeros == b.zeros and a.ones == b.ones;
+        return a.umin == b.umin and
+            a.umax == b.umax and
+            a.smin == b.smin and
+            a.smax == b.smax and
+            a.zeros == b.zeros and
+            a.ones == b.ones;
     }
 };
 
@@ -117,7 +142,16 @@ pub const Answer = struct { truth: bool, because: Because };
 
 /// `a - b <= gap`, wherever `block` dominates. One that was only supposed for an edge has no block.
 /// Over the integers that the words are, or that they are with a sign.
-pub const Order = struct { a: Id, b: Id, gap: i128, signed: bool, block: ?Block, because: Because, next: u32, before: u32 };
+pub const Order = struct {
+    a: Id,
+    b: Id,
+    gap: i128,
+    signed: bool,
+    block: ?Block,
+    because: Because,
+    next: u32,
+    before: u32,
+};
 
 pub const Store = @This();
 a: A,
@@ -170,7 +204,19 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
         r.* = if (f.insts.items(.op)[i] == .const_u64) .exact(f.constValueAt(i)) else .top;
         s.* = r.*;
     }
-    return .{ .a = a, .f = f, .tree = tree, .home = home, .ranges = ranges, .settled = settled, .why = why, .first = first, .last = last, .taken = taken, .incoming = incoming };
+    return .{
+        .a = a,
+        .f = f,
+        .tree = tree,
+        .home = home,
+        .ranges = ranges,
+        .settled = settled,
+        .why = why,
+        .first = first,
+        .last = last,
+        .taken = taken,
+        .incoming = incoming,
+    };
 }
 
 pub fn deinit(s: *Store) void {
@@ -248,14 +294,18 @@ pub fn estimate(s: *const Store, id: Id, left: u8) Range {
     if (left == 0 or !s.word(id)) return now;
     const x = s.f.insts.get(id);
     if (x.op.isCompare()) return if (s.known(id)) |c| .exact(c) else now.meet(.upTo(1));
-    if (x.op == .lsr and s.known(x.rhs) == 56) if (bit_count.init(s.f).count(id)) |n| if (n.wide) {
-        // The steps in between are more than anyone wants to walk.
-        if (s.estimate(n.src, left - 1).single()) |c| return .exact(switch (n.kind) {
-            .ones => @popCount(c),
-            .leading => @clz(c),
-            .trailing => @ctz(c),
-        });
-    };
+    if (x.op == .lsr and s.known(x.rhs) == 56) {
+        if (bit_count.init(s.f).count(id)) |n| {
+            if (n.wide) {
+                // The steps in between are more than anyone wants to walk.
+                if (s.estimate(n.src, left - 1).single()) |c| return .exact(switch (n.kind) {
+                    .ones => @popCount(c),
+                    .leading => @clz(c),
+                    .trailing => @ctz(c),
+                });
+            }
+        }
+    }
     if (x.op.operands() == .pair and x.op.isPureValue() and !s.wide(x))
         return now.meet(arithmetic(x.op, s.estimate(x.lhs, left - 1), s.estimate(x.rhs, left - 1)));
     if (x.op == .select) {
@@ -299,7 +349,13 @@ pub fn define(s: *Store, id: Id) !void {
     if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(id, x), .operation);
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
     try s.remember(id, x);
-    if (x.op == .sub and !s.supposing and !s.wide(x) and s.word(x.rhs) and s.of(x.rhs).single() == null and s.taken[x.rhs] != id) {
+    if (x.op == .sub and
+        !s.supposing and
+        !s.wide(x) and
+        s.word(x.rhs) and
+        s.of(x.rhs).single() == null and
+        s.taken[x.rhs] != id)
+    {
         const entry = try s.sooner.getOrPut(s.a, id);
         if (entry.found_existing) return;
         entry.value_ptr.* = s.taken[x.rhs];
@@ -307,8 +363,8 @@ pub fn define(s: *Store, id: Id) !void {
     }
 }
 
-/// What a sum or a difference is to its left side, if it cannot wrap here and later nobody could tell: that a branch let
-/// control come to the definition is true wherever the value is read.
+/// What a sum or a difference is to its left side, if it cannot wrap here and later nobody could tell: that a branch
+/// let control come to the definition is true wherever the value is read.
 fn remember(s: *Store, id: Id, x: ssa.Inst) !void {
     if (x.op != .add and x.op != .sub or s.supposing or s.wide(x) or !s.word(x.lhs) or !s.word(x.rhs)) return;
     var next = s.first[id];
@@ -339,7 +395,16 @@ pub fn precede(s: *Store, x: Id, y: Id, gap: i128, because: Because) !void {
 fn order(s: *Store, x: Id, y: Id, gap: i128, signed: bool, because: Because) !void {
     if (x == y or !s.word(x) or !s.word(y)) return;
     const place = if (s.supposing) null else s.block;
-    try s.orders.append(s.a, .{ .a = x, .b = y, .gap = gap, .signed = signed, .block = place, .because = because, .next = s.first[x], .before = s.last[y] });
+    try s.orders.append(s.a, .{
+        .a = x,
+        .b = y,
+        .gap = gap,
+        .signed = signed,
+        .block = place,
+        .because = because,
+        .next = s.first[x],
+        .before = s.last[y],
+    });
     s.first[x] = @intCast(s.orders.items.len - 1);
     s.last[y] = s.first[x];
 }
@@ -357,21 +422,32 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
         const at = list[n];
         if (!s.word(at.id)) continue;
         if (at.truth) {
-            if (s.of(at.id).umax == 1) try s.learn(at.id, .exact(1), because) else try s.learn(at.id, .{ .umin = 1 }, because);
+            if (s.of(at.id).umax == 1) {
+                try s.learn(at.id, .exact(1), because);
+            } else {
+                try s.learn(at.id, .{ .umin = 1 }, because);
+            }
         } else try s.learn(at.id, .exact(0), because);
         const x = s.f.insts.get(at.id);
-        if (s.overflow(x)) |test_| if (test_.truth != at.truth) {
-            // The integers gave this word.
-            const low, const high = ends(test_.of.op, s.of(test_.of.a), s.of(test_.of.b));
-            if (low <= highest and high >= lowest) try s.learn(test_.of.result, .within(@max(low, lowest), @min(high, highest)), because);
-        };
+        if (s.overflow(x)) |test_| {
+            if (test_.truth != at.truth) {
+                // The integers gave this word.
+                const low, const high = ends(test_.of.op, s.of(test_.of.a), s.of(test_.of.b));
+                if (low <= highest and high >= lowest) {
+                    try s.learn(test_.of.result, .within(@max(low, lowest), @min(high, highest)), because);
+                }
+            }
+        }
         if (n + 2 > list.len) continue;
         switch (x.op) {
             .copy, .reinterpret => if (s.word(x.lhs)) {
                 list[n] = .{ .id = x.lhs, .truth = at.truth };
                 n += 1;
             },
-            .bit_and, .bit_or => if ((x.op == .bit_and) == at.truth and s.of(x.lhs).umax <= 1 and s.of(x.rhs).umax <= 1) {
+            .bit_and, .bit_or => if ((x.op == .bit_and) == at.truth and
+                s.of(x.lhs).umax <= 1 and
+                s.of(x.rhs).umax <= 1)
+            {
                 list[n] = .{ .id = x.lhs, .truth = at.truth };
                 list[n + 1] = .{ .id = x.rhs, .truth = at.truth };
                 n += 2;
@@ -391,11 +467,13 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
                 try s.equal(x.lhs, x.rhs, because);
                 for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                     const c = s.of(pair[1]).single() orelse continue;
-                    if (s.f.insts.items(.op)[pair[0]] == .select) if (s.arm(pair[0], .exact(c))) |taken| {
-                        list[n] = .{ .id = s.f.insts.items(.lhs)[pair[0]], .truth = taken };
-                        n += 1;
-                        break;
-                    };
+                    if (s.f.insts.items(.op)[pair[0]] == .select) {
+                        if (s.arm(pair[0], .exact(c))) |taken| {
+                            list[n] = .{ .id = s.f.insts.items(.lhs)[pair[0]], .truth = taken };
+                            n += 1;
+                            break;
+                        }
+                    }
                 }
             } else try s.unequal(x.lhs, x.rhs, because),
             .cmp_ult, .cmp_ule => {
@@ -441,7 +519,12 @@ pub fn armOf(s: *const Store, id: Id, truth: bool) Range {
 }
 
 fn disjoint(q: Range, r: Range) bool {
-    return q.umax < r.umin or r.umax < q.umin or q.smax < r.smin or r.smax < q.smin or q.ones & r.zeros != 0 or q.zeros & r.ones != 0;
+    return q.umax < r.umin or
+        r.umax < q.umin or
+        q.smax < r.smin or
+        r.smax < q.smin or
+        q.ones & r.zeros != 0 or
+        q.zeros & r.ones != 0;
 }
 
 pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
@@ -452,7 +535,9 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
         const before = s.bars.items.len;
         for (before -| barred_most..before) |i| {
             const one = s.bars.items[i];
-            for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
+            for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
+                if (one.id == s.plain(p[0])) try s.bars.append(s.a, .{ .id = s.plain(p[1]), .not = one.not });
+            }
         }
     }
     try s.precede(x, y, 0, because);
@@ -469,7 +554,9 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         const c = s.of(pair[1]).single() orelse continue;
         var r = s.of(pair[0]);
         if (r.umin == r.umax) continue;
-        if (r.umin < c and c < r.umax and s.word(pair[0])) try s.bars.append(s.a, .{ .id = s.plain(pair[0]), .not = c });
+        if (r.umin < c and c < r.umax and s.word(pair[0])) {
+            try s.bars.append(s.a, .{ .id = s.plain(pair[0]), .not = c });
+        }
         if (r.umin == c) r.umin += 1;
         if (r.umax == c) r.umax -= 1;
         r.tighten();
@@ -579,7 +666,12 @@ pub fn overflow(s: *const Store, x: ssa.Inst) ?checks.Test {
 }
 
 fn overflowTest(s: *const Store, x: ssa.Inst) ?checks.Test {
-    if (x.op == .cmp_eq or x.op == .cmp_ne) return .{ .of = s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs) orelse return null, .truth = x.op == .cmp_ne };
+    if (x.op == .cmp_eq or x.op == .cmp_ne) {
+        return .{
+            .of = s.product(x.lhs, x.rhs) orelse s.product(x.rhs, x.lhs) orelse return null,
+            .truth = x.op == .cmp_ne,
+        };
+    }
     const left = s.of(x.lhs);
     const right = s.of(x.rhs);
     return checks.addSub(s.f, x, left.single(), right.single(), @max(left.umax, right.umax));
@@ -611,12 +703,14 @@ fn ends(op: Op, a: Range, b: Range) struct { i128, i128 } {
         .add => return .{ @as(i128, a.smin) + b.smin, @as(i128, a.smax) + b.smax },
         .sub => return .{ @as(i128, a.smin) - b.smax, @as(i128, a.smax) - b.smin },
         .mul => {
-            var low: i128 = std.math.maxInt(i128);
-            var high: i128 = std.math.minInt(i128);
-            for ([_]i128{ a.smin, a.smax }) |x| for ([_]i128{ b.smin, b.smax }) |y| {
-                low = @min(low, x * y);
-                high = @max(high, x * y);
-            };
+            var low: i128 = math.maxInt(i128);
+            var high: i128 = math.minInt(i128);
+            for ([_]i128{ a.smin, a.smax }) |x| {
+                for ([_]i128{ b.smin, b.smax }) |y| {
+                    low = @min(low, x * y);
+                    high = @max(high, x * y);
+                }
+            }
             return .{ low, high };
         },
         else => unreachable,
@@ -630,9 +724,18 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
     const r = s.of(y);
     switch (op) {
         .cmp_eq, .cmp_ne => {
-            const same: ?bool = if (x == y) true else if (l.umin == l.umax and r.umin == r.umax) l.umin == r.umin else if (disjoint(s.of(x), r)) false else null;
+            const same: ?bool = if (x == y)
+                true
+            else if (l.umin == l.umax and r.umin == r.umax)
+                l.umin == r.umin
+            else if (disjoint(s.of(x), r))
+                false
+            else
+                null;
             if (same) |v| return v == (op == .cmp_eq);
-            if (l.umin == l.umax and s.barred(y, l.umin) or r.umin == r.umax and s.barred(x, r.umin)) return op == .cmp_ne;
+            if (l.umin == l.umax and s.barred(y, l.umin) or r.umin == r.umax and s.barred(x, r.umin)) {
+                return op == .cmp_ne;
+            }
             if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return op == .cmp_ne;
             if (s.bounded(x, y, 0) and s.bounded(y, x, 0)) return op == .cmp_eq;
             return null;
@@ -730,9 +833,12 @@ const Walk = struct {
             .bit_and => return w.show(v.lhs, y, gap, at, left - 1) or w.show(v.rhs, y, gap, at, left - 1),
             .lsr, .udiv => return w.show(v.lhs, y, gap, at, left - 1),
             .urem => return s.settledOf(v.rhs).umin > 0 and w.show(v.rhs, y, gap + 1, at, left - 1) or
-                at == null and s.of(v.rhs).umin > 0 and w.show(v.rhs, y, gap + 1, at, left - 1) or w.show(v.lhs, y, gap, at, left - 1),
+                at == null and s.of(v.rhs).umin > 0 and w.show(v.rhs, y, gap + 1, at, left - 1) or
+                w.show(v.lhs, y, gap, at, left - 1),
             .select => {
-                if (s.rangeAt(v.lhs, at).single()) |c| return w.show(if (c != 0) v.rhs else v.aux, y, gap, at, left - 1);
+                if (s.rangeAt(v.lhs, at).single()) |c| {
+                    return w.show(if (c != 0) v.rhs else v.aux, y, gap, at, left - 1);
+                }
                 if (s.minimum(v)) return w.show(v.rhs, y, gap, at, left - 1) or w.show(v.aux, y, gap, at, left - 1);
                 for ([_]bool{ true, false }) |truth| {
                     const taken = if (truth) v.rhs else v.aux;
@@ -757,12 +863,15 @@ const Walk = struct {
         switch (v.op) {
             .copy => return w.show(x, v.lhs, gap, at, left),
             .add, .sub => {
-                const step = s.shift(v, at) orelse return v.op == .add and (s.fits(v, at) or w.room(v, at, left) != null) and
-                    (w.show(x, v.lhs, gap, at, left - 1) or w.show(x, v.rhs, gap, at, left - 1));
+                const step = s.shift(v, at) orelse
+                    return v.op == .add and (s.fits(v, at) or w.room(v, at, left) != null) and
+                        (w.show(x, v.lhs, gap, at, left - 1) or w.show(x, v.rhs, gap, at, left - 1));
                 return w.show(x, v.lhs, gap + step, at, left - 1);
             },
             .select => {
-                if (s.rangeAt(v.lhs, at).single()) |c| return w.show(x, if (c != 0) v.rhs else v.aux, gap, at, left - 1);
+                if (s.rangeAt(v.lhs, at).single()) |c| {
+                    return w.show(x, if (c != 0) v.rhs else v.aux, gap, at, left - 1);
+                }
                 for ([_]bool{ true, false }) |truth| {
                     const taken = if (truth) v.rhs else v.aux;
                     const t = s.unwrapped(.add, v.lhs, truth, taken) orelse {
@@ -778,15 +887,18 @@ const Walk = struct {
         }
     }
 
-    /// For `v = a + b`: a p that has at least b left without a. Then the sum does not wrap, and is at most p. The same if
-    /// a is what is left of p without a q that is at least b.
+    /// For `v = a + b`: a p that has at least b left without a. Then the sum does not wrap, and is at most p. The same
+    /// if a is what is left of p without a q that is at least b.
     fn room(w: *Walk, v: ssa.Inst, at: ?Block, left: u8) ?Id {
         const s = w.s;
         for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
             if (!s.word(pair[0])) continue;
             const rest = s.f.insts.get(pair[0]);
             if (rest.op == .sub and !s.wide(rest) and s.word(rest.lhs) and s.word(rest.rhs) and
-                w.show(rest.rhs, rest.lhs, 0, at, left - 1) and w.show(pair[1], rest.rhs, 0, at, left - 1)) return rest.lhs;
+                w.show(rest.rhs, rest.lhs, 0, at, left - 1) and w.show(pair[1], rest.rhs, 0, at, left - 1))
+            {
+                return rest.lhs;
+            }
             // Those are about where the pass stands.
             if (at != null) continue;
             var next = s.taken[pair[0]];
@@ -831,8 +943,8 @@ fn rangeAt(s: *const Store, id: Id, at: ?Block) Range {
     return if (at == null) s.of(id) else s.settledOf(id);
 }
 
-/// The `op` that `id` is, a sum or a difference, if it is one over the integers whenever `asked` is `truth`: that is how a saturating
-/// operation asks whether it has to stop at the end.
+/// The `op` that `id` is, a sum or a difference, if it is one over the integers whenever `asked` is `truth`: that is
+/// how a saturating operation asks whether it has to stop at the end.
 fn unwrapped(s: *const Store, op: Op, asked: Id, truth: bool, id: Id) ?ssa.Inst {
     if (!s.word(asked) or !s.word(id)) return null;
     const c = s.f.insts.get(asked);
@@ -846,7 +958,10 @@ fn unwrapped(s: *const Store, op: Op, asked: Id, truth: bool, id: Id) ?ssa.Inst 
         .subs_b => return if (!truth and op == .sub and v.lhs == c.lhs and v.rhs == c.rhs) v else null,
         else => return null,
     };
-    return if (if (op == .add) low == id and (high == v.lhs or high == v.rhs) else low == v.lhs and high == v.rhs) v else null;
+    return if (if (op == .add) low == id and (high == v.lhs or high == v.rhs) else low == v.lhs and high == v.rhs)
+        v
+    else
+        null;
 }
 
 /// The step of `v = lhs + step` over the integers, if it is a constant and cannot wrap.
@@ -944,7 +1059,12 @@ pub fn transfer(s: *const Store, id: Id) Range {
         },
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => return .upTo(1),
         .select => return s.choice(x),
-        .reinterpret => return if (x.ty == .u64 and s.f.insts.items(.ty)[x.lhs] == .f32) .upTo(0xffffffff) else if (s.word(x.lhs)) s.of(x.lhs) else .top,
+        .reinterpret => return if (x.ty == .u64 and s.f.insts.items(.ty)[x.lhs] == .f32)
+            .upTo(0xffffffff)
+        else if (s.word(x.lhs))
+            s.of(x.lhs)
+        else
+            .top,
         .phi => return s.joined(x, s.home[id]).meet(s.settled[id]),
         .add, .sub, .mul, .umulh, .udiv, .urem, .sdiv, .bit_and, .bit_or, .bit_xor, .lsr, .asr, .shl => {},
         // The object is somewhere, and nothing is at address zero.
@@ -961,19 +1081,21 @@ pub fn transfer(s: *const Store, id: Id) Range {
     if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return .top;
     var r = arithmetic(x.op, s.of(x.lhs), s.of(x.rhs));
     // Every bit of a word was counted.
-    if (x.op == .lsr) if (s.of(x.rhs).single()) |by| {
-        const pattern = bit_count.init(s.f);
-        if (by == 56 and pattern.source(id, u64) != null) r.umax = @min(r.umax, 64);
-        if (by == 24 and pattern.source(id, u32) != null) r.umax = @min(r.umax, 32);
-    };
+    if (x.op == .lsr) {
+        if (s.of(x.rhs).single()) |by| {
+            const pattern = bit_count.init(s.f);
+            if (by == 56 and pattern.source(id, u64) != null) r.umax = @min(r.umax, 64);
+            if (by == 24 and pattern.source(id, u32) != null) r.umax = @min(r.umax, 32);
+        }
+    }
     if (x.op == .add and r.umin == 0 and (s.within(x.lhs, x.rhs, 1) or s.within(x.rhs, x.lhs, 1))) r.umin = 1;
     if (x.op == .sub and s.bounded(x.rhs, x.lhs, 0)) r.umax = @min(r.umax, s.of(x.lhs).umax -| s.of(x.rhs).umin);
     r.tighten();
     return r;
 }
 
-/// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not zero:
-/// the elements lie one after the other below the end of memory, and nothing is at zero.
+/// Whether `base + at * size` is the address of an element of a slice that the caller lent. Such an address is not
+/// zero: the elements lie one after the other below the end of memory, and nothing is at zero.
 fn within(s: *const Store, base: Id, at: Id, size: u32) bool {
     if (base >= s.f.insts.len or s.f.insts.items(.op)[base] != .param) return false;
     const proof = s.f.borrow(base) orelse return false;
@@ -982,7 +1104,8 @@ fn within(s: *const Store, base: Id, at: Id, size: u32) bool {
     return s.bounded(at, count, -1);
 }
 
-/// How many elements there are at most in the slice whose length the parameter is: no value is larger than half of memory.
+/// How many elements there are at most in the slice whose length the parameter is: no value is larger than half of
+/// memory.
 fn elements(s: *const Store, x: ssa.Inst) u64 {
     if (x.aux == 0) return full;
     const proof = s.f.borrow(s.input(x.aux - 1) orelse return full) orelse return full;
@@ -1013,8 +1136,8 @@ fn joined(s: *const Store, x: ssa.Inst, block: Block) Range {
     return all orelse .top;
 }
 
-/// What the branch at the end of `inc.block` says of the input, whoever has been there. A loop that asks before each turn
-/// has the answer in every turn, and the walk comes to its header first.
+/// What the branch at the end of `inc.block` says of the input, whoever has been there. A loop that asks before each
+/// turn has the answer in every turn, and the walk comes to its header first.
 fn across(s: *const Store, inc: ssa.PhiIncoming, to: Block) ?Range {
     const e = s.edge(inc.block, to) orelse return null;
     const small, const great = .{ s.settledOf(e.a), s.settledOf(e.b) };
@@ -1057,11 +1180,13 @@ fn plain(s: *const Store, id: Id) Id {
 
 /// What the front end put on the definition itself.
 fn written(s: *const Store, id: Id) Range {
-    if (s.f.borrow(id)) |proof| if (proof.alignment != 0) {
-        var r: Range = .{ .umin = 1, .zeros = proof.alignment - 1 };
-        r.tighten();
-        return r;
-    };
+    if (s.f.borrow(id)) |proof| {
+        if (proof.alignment != 0) {
+            var r: Range = .{ .umin = 1, .zeros = proof.alignment - 1 };
+            r.tighten();
+            return r;
+        }
+    }
     if (ssa.Known.decode(s.f.insts.get(id))) |k| {
         var r: Range = .{ .umin = @intFromBool(k.nonzero), .umax = if (k.below != 0) k.below - 1 else full };
         r.tighten();
@@ -1191,22 +1316,30 @@ pub fn arithmetic(op: Op, a: Range, b: Range) Range {
 test "facts arithmetic holds for every word of small ranges" {
     const ops = [_]Op{ .bit_and, .bit_or, .bit_xor, .lsr, .asr, .shl, .add, .sub, .mul, .umulh, .udiv, .urem, .sdiv };
     const edges = [_]u64{ 0, 1, 2, 3, 7, 8, 63, 64, 65, highest - 1, highest, highest + 1, full - 7, full - 2, full };
-    for (edges) |a0| for (edges) |b0| for (0..4) |da| for (0..4) |db| {
-        const a: Range = .{ .umin = a0, .umax = a0 +| da };
-        const b: Range = .{ .umin = b0, .umax = b0 +| db };
-        var x = a;
-        var y = b;
-        x.tighten();
-        y.tighten();
-        for (ops) |op| {
-            const r = arithmetic(op, x, y);
-            for (0..da + 1) |i| for (0..db + 1) |j| {
-                const l = a0 +| i;
-                const h = b0 +| j;
-                if (h == 0 and (op == .udiv or op == .urem or op == .sdiv)) continue;
-                // The least word over -1 is no word.
-                try std.testing.expect(r.has(ssa.meaning.binary(op, l, h) orelse continue));
-            };
+    for (edges) |a0| {
+        for (edges) |b0| {
+            for (0..4) |da| {
+                for (0..4) |db| {
+                    const a: Range = .{ .umin = a0, .umax = a0 +| da };
+                    const b: Range = .{ .umin = b0, .umax = b0 +| db };
+                    var x = a;
+                    var y = b;
+                    x.tighten();
+                    y.tighten();
+                    for (ops) |op| {
+                        const r = arithmetic(op, x, y);
+                        for (0..da + 1) |i| {
+                            for (0..db + 1) |j| {
+                                const l = a0 +| i;
+                                const h = b0 +| j;
+                                if (h == 0 and (op == .udiv or op == .urem or op == .sdiv)) continue;
+                                // The least word over -1 is no word.
+                                try std.testing.expect(r.has(ssa.meaning.binary(op, l, h) orelse continue));
+                            }
+                        }
+                    }
+                }
+            }
         }
-    };
+    }
 }

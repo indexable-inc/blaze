@@ -7,6 +7,9 @@ const A = std.mem.Allocator;
 const View = tt.View;
 const Tag = @import("../syntax/tokens.zig").Tag;
 const Str = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const Range = struct {
     start: u32,
@@ -34,11 +37,11 @@ pub const Set = struct {
     version: Str = release,
 
     pub fn fromFlags(a: A, raw: []const Str, features: []const Str) !Set {
-        var flags: std.ArrayList(Str) = .empty;
-        var values: std.ArrayList(Value) = .empty;
+        var flags: ArrayList(Str) = .empty;
+        var values: ArrayList(Value) = .empty;
         for (raw) |flag| {
-            if (std.mem.indexOfScalar(u8, flag, '=')) |at| {
-                try values.append(a, .{ .key = flag[0..at], .value = std.mem.trim(u8, flag[at + 1 ..], "\"") });
+            if (mem.indexOfScalar(u8, flag, '=')) |at| {
+                try values.append(a, .{ .key = flag[0..at], .value = mem.trim(u8, flag[at + 1 ..], "\"") });
             } else try flags.append(a, flag);
         }
         return .{ .flags = flags.items, .values = values.items, .features = features };
@@ -78,7 +81,7 @@ pub const Set = struct {
 
     fn sameKey(target: bool, key: Str, actual: Str) bool {
         if (!target) return eq(key, actual);
-        return std.mem.startsWith(u8, actual, "target_") and eq(key, actual["target_".len..]);
+        return mem.startsWith(u8, actual, "target_") and eq(key, actual["target_".len..]);
     }
 };
 
@@ -133,8 +136,10 @@ const gated = std.StaticStringMap(Feature).initComptime(.{
 });
 comptime {
     // `target(..)` is a form, not a name.
-    for (std.enums.values(Feature)) |f| if (f != .cfg_target_compact and std.mem.findScalar(Feature, gated.values(), f) == null)
-        @compileError("no predicate needs " ++ @tagName(f));
+    for (std.enums.values(Feature)) |f| {
+        if (f != .cfg_target_compact and mem.findScalar(Feature, gated.values(), f) == null)
+            @compileError("no predicate needs " ++ @tagName(f));
+    }
 }
 /// The features that evaluated predicates need, each with the first token that asks. Also of a branch that decides
 /// nothing. `Crate.gate` judges them.
@@ -177,7 +182,7 @@ const cpu = blk: {
 };
 
 fn eq(a: Str, b: Str) bool {
-    return std.mem.eql(u8, a, b);
+    return mem.eql(u8, a, b);
 }
 
 pub const Error = error{
@@ -213,7 +218,7 @@ pub fn stableSince(text: Str) ?[3]u16 {
 }
 
 fn parseVersion(text: Str, minimum: usize) ?[3]u16 {
-    var parts = std.mem.splitScalar(u8, text, '.');
+    var parts = mem.splitScalar(u8, text, '.');
     var out: [3]u16 = @splat(0);
     var i: usize = 0;
     while (parts.next()) |part| : (i += 1) {
@@ -250,11 +255,11 @@ const Cursor = struct {
         if (tag != .str_lit and tag != .raw_str_lit) return error.InvalidCfg;
         const raw = self.view.word(r.start);
         self.at = last + 1;
-        const start = std.mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidCfg;
-        const end = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidCfg;
+        const start = mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidCfg;
+        const end = mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidCfg;
         if (start == end or raw.len - end - 1 != start -| 1) return error.InvalidCfg;
         const text = raw[start + 1 .. end];
-        if (tag == .raw_str_lit or std.mem.indexOfScalar(u8, text, '\\') == null) return text;
+        if (tag == .raw_str_lit or mem.indexOfScalar(u8, text, '\\') == null) return text;
         var stack = std.heap.FixedBufferAllocator.init(buf);
         return lexer.unescapeStringLit(stack.allocator(), raw, @fromBackingInt(@backingInt(tag))) catch |e| switch (e) {
             error.OutOfMemory => error.EscapedCfgLiteralTooLong,
@@ -286,7 +291,7 @@ const Cursor = struct {
         const actual = version(self.set.version).?;
         _ = self.eat(.comma);
         if (!self.eat(.r_paren)) return error.InvalidCfg;
-        return std.mem.order(u16, &actual, &(required orelse return false)) != .lt;
+        return mem.order(u16, &actual, &(required orelse return false)) != .lt;
     }
 
     fn predicate(self: *Cursor, target: bool, depth: u32) Error!bool {
@@ -335,8 +340,8 @@ const Cursor = struct {
 
 /// Whether the word starts a path, so that no condition has its name, written `r#crate` neither.
 fn path(name: Str) bool {
-    const start = std.mem.findNone(u8, name, "$") orelse return false;
-    const plain = if (std.mem.startsWith(u8, name[start..], "r#")) name[start + 2 ..] else name[start..];
+    const start = mem.findNone(u8, name, "$") orelse return false;
+    const plain = if (mem.startsWith(u8, name[start..], "r#")) name[start + 2 ..] else name[start..];
     for ([_]Str{ "crate", "self", "super", "Self" }) |x| if (eq(plain, x)) return true;
     return false;
 }
@@ -356,7 +361,7 @@ const Expansion = struct {
     a: A,
     view: View,
     set: Set,
-    out: *std.ArrayList(Range),
+    out: *ArrayList(Range),
     needs: *Needs,
 
     fn attr(self: *Expansion, start: u32, end: u32, depth: u32) ExpandError!bool {
@@ -371,9 +376,17 @@ const Expansion = struct {
         const nested = eq(name, "cfg_attr");
         const tags = self.view.tokens.tags;
         if ((nested or eq(name, "cfg")) and !(start + 1 < end and tags[start + 1] == .colon_colon)) {
-            if (end - start < 2 or tags[start + 1] != .l_paren or self.view.mate(start + 1) != end - 1) return error.InvalidCfg;
+            if (end - start < 2 or tags[start + 1] != .l_paren or self.view.mate(start + 1) != end - 1) {
+                return error.InvalidCfg;
+            }
             if (nested) {
-                var p: Cursor = .{ .view = self.view, .at = start + 2, .end = end - 1, .set = self.set, .needs = self.needs };
+                var p: Cursor = .{
+                    .view = self.view,
+                    .at = start + 2,
+                    .end = end - 1,
+                    .set = self.set,
+                    .needs = self.needs,
+                };
                 if (p.at == p.end) return error.InvalidCfg;
                 const yes = try p.predicate(false, 0);
                 if (!p.eat(.comma)) return error.InvalidCfg;
@@ -405,7 +418,7 @@ const Expansion = struct {
 /// Input excludes the brackets. null removes the owner, an empty list
 /// removes just this attribute. Retain a true cfg like any inert attribute.
 pub fn expand(a: A, view: View, start: u32, end: u32, set: Set, needs: *Needs) ExpandError!?[]const Range {
-    var out: std.ArrayList(Range) = .empty;
+    var out: ArrayList(Range) = .empty;
     defer out.deinit(a);
     if (!try appendActive(a, view, start, end, set, &out, needs)) return null;
     return try out.toOwnedSlice(a);
@@ -413,7 +426,15 @@ pub fn expand(a: A, view: View, start: u32, end: u32, set: Set, needs: *Needs) E
 
 /// A nested cfg can disable the owner after emitting earlier attributes.
 /// Keep the caller's prefix intact on both rejection and failure.
-pub fn appendActive(a: A, view: View, start: u32, end: u32, set: Set, out: *std.ArrayList(Range), needs: *Needs) ExpandError!bool {
+pub fn appendActive(
+    a: A,
+    view: View,
+    start: u32,
+    end: u32,
+    set: Set,
+    out: *ArrayList(Range),
+    needs: *Needs,
+) ExpandError!bool {
     var batch: Expansion = .{ .a = a, .view = view, .set = set, .out = out, .needs = needs };
     const mark = out.items.len;
     errdefer out.shrinkRetainingCapacity(mark);
@@ -423,14 +444,14 @@ pub fn appendActive(a: A, view: View, start: u32, end: u32, set: Set, out: *std.
 }
 
 test "rust.names a library release can name the bundled version or just the major" {
-    try std.testing.expectEqual(version(release), stableSince("CURRENT_RUSTC_VERSION"));
-    try std.testing.expectEqual(version("1.0.0"), stableSince("1"));
-    try std.testing.expectEqual(null, version("CURRENT_RUSTC_VERSION"));
-    try std.testing.expectEqual(null, stableSince("1.80-nightly"));
+    try testing.expectEqual(version(release), stableSince("CURRENT_RUSTC_VERSION"));
+    try testing.expectEqual(version("1.0.0"), stableSince("1"));
+    try testing.expectEqual(null, version("CURRENT_RUSTC_VERSION"));
+    try testing.expectEqual(null, stableSince("1.80-nightly"));
 }
 
 test "rust.names cfg predicates and ordered conditional attributes" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

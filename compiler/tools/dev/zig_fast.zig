@@ -50,7 +50,15 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const work = try d.scratch();
     defer d.discard(work);
     const archive = try d.path(&.{ work, "src.tar.xz" });
-    try d.run(.{ .argv = &.{ "curl", "-fsS", "-A", "blaze", "https://ziglang.org/download/" ++ version ++ "/zig-" ++ version ++ ".tar.xz", "-o", archive } });
+    try d.run(.{ .argv = &.{
+        "curl",
+        "-fsS",
+        "-A",
+        "blaze",
+        "https://ziglang.org/download/" ++ version ++ "/zig-" ++ version ++ ".tar.xz",
+        "-o",
+        archive,
+    } });
     const got = try sha256(d, archive);
     if (!r.eql(got, digest)) {
         try d.note("zig-fast: the download has the digest {s}, not {s}\n", .{ got, digest });
@@ -60,13 +68,35 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try d.run(.{ .argv = &.{ "tar", "xf", archive, "-C", src, "--strip-components", "1" } });
     try d.run(.{ .argv = &.{ "patch", "-s", "-d", src, "-p1", "-i", try patchFile(d) } });
     slot.niceTo(5);
-    try d.run(.{ .argv = &.{ zig, "build", "-Doptimize=fast", "-Dno-lib", "-Dversion-string=" ++ version, "--prefix", try d.path(&.{ work, "out" }) }, .cwd = src });
+    try d.run(.{
+        .argv = &.{
+            zig,                           "build",                        "-Doptimize=fast",
+            "-Dno-lib",                    "-Dversion-string=" ++ version, "--prefix",
+            try d.path(&.{ work, "out" }),
+        },
+        .cwd = src,
+    });
     const new = try d.path(&.{ work, "out", "bin", "zig" });
     const lib = try d.path(&.{ std.fs.path.dirname(try d.real(zig)) orelse return error.NoZigLib, "lib" });
     const tls = try d.path(&.{ work, "tls" });
-    try d.run(.{ .argv = &.{ new, "build-exe", "-fno-llvm", "-target", "x86_64-macos", "-lc", try d.path(&.{ d.compiler, "tools", "zig-fast", "tls.zig" }), try d.fmt("-femit-bin={s}", .{tls}) }, .cwd = work, .env = &.{.{ "ZIG_LIB_DIR", lib }} });
+    try d.run(.{
+        .argv = &.{
+            new,
+            "build-exe",
+            "-fno-llvm",
+            "-target",
+            "x86_64-macos",
+            "-lc",
+            try d.path(&.{ d.compiler, "tools", "zig-fast", "tls.zig" }),
+            try d.fmt("-femit-bin={s}", .{tls}),
+        },
+        .cwd = work,
+        .env = &.{.{ "ZIG_LIB_DIR", lib }},
+    });
     d.run(.{ .argv = &.{tls} }) catch |err| {
-        if (err == error.StepFailed) try d.note("zig-fast: the new compiler loses an argument when a thread-local is written (tls.zig)\n", .{});
+        if (err == error.StepFailed) {
+            try d.note("zig-fast: the new compiler loses an argument when a thread-local is written (tls.zig)\n", .{});
+        }
         return err;
     };
     const dir = try d.makeDir(std.fs.path.dirname(to).?);

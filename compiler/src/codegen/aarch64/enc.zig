@@ -8,27 +8,33 @@ pub const umaxv16B = TwoRegisters(0x6E30_A800).encode;
 pub const umovW_B0 = TwoRegisters(0x0E01_3C00).encode;
 pub const umovX_D1 = TwoRegisters(0x4E18_3C00).encode;
 pub const rbit = TwoRegisters(0xDAC0_0000).encode;
+
 pub inline fn rbitW(rd: u5, rn: u5) u32 {
     return rbit(rd, rn) & 0x7FFF_FFFF;
 }
+
 pub const rev = TwoRegisters(0xDAC0_0C00).encode;
 pub const revW = TwoRegisters(0x5AC0_0800).encode;
 pub const clz = TwoRegisters(0xDAC0_1000).encode;
+
 pub inline fn clzW(rd: u5, rn: u5) u32 {
     return clz(rd, rn) & 0x7FFF_FFFF;
 }
 
 pub const cnt = TwoRegisters(0xDAC0_1C00).encode;
+
 pub inline fn cntW(rd: u5, rn: u5) u32 {
     return cnt(rd, rn) & 0x7FFF_FFFF;
 }
 
 pub const ctz = TwoRegisters(0xDAC0_1800).encode;
+
 pub inline fn ctzW(rd: u5, rn: u5) u32 {
     return ctz(rd, rn) & 0x7FFF_FFFF;
 }
 
 pub const abs = TwoRegisters(0xDAC0_2000).encode;
+
 pub inline fn absW(rd: u5, rn: u5) u32 {
     return abs(rd, rn) & 0x7FFF_FFFF;
 }
@@ -95,6 +101,7 @@ pub const uminImmW = MinMax(3).immW;
 pub inline fn cbnzW(rt: u5, word_delta: i19) u32 {
     return cbnz(rt, word_delta) & 0x7fff_ffff;
 }
+
 pub const NOP: u32 = 0xD503_201F;
 pub const BTI_C: u32 = 0xD503_245F;
 pub const RET = retReg(types.LR);
@@ -136,7 +143,11 @@ pub inline fn asrImm(rd: u5, rn: u5, shift: u6) u32 {
 }
 
 pub inline fn lslImm(rd: u5, rn: u5, shift: u6) u32 {
-    return 0xD340_0000 | (@as(u32, @as(u6, 0) -% shift) << 16) | (@as(u32, 63 - shift) << 10) | (@as(u32, rn) << 5) | rd;
+    return 0xD340_0000 |
+        (@as(u32, @as(u6, 0) -% shift) << 16) |
+        (@as(u32, 63 - shift) << 10) |
+        (@as(u32, rn) << 5) |
+        rd;
 }
 
 fn atomicFields(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
@@ -198,11 +209,13 @@ pub inline fn movn(rd: u5, imm16: u16, hw: u2) u32 {
 }
 
 pub const addReg = ThreeRegisters(0x8B00_0000).encode;
+
 pub inline fn addRegLsl(rd: u5, rn: u5, rm: u5, shift: u6) u32 {
     return 0x8B00_0000 | (@as(u32, rm) << 16) | (@as(u32, shift) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
 pub const subReg = ThreeRegisters(0xCB00_0000).encode;
+
 pub inline fn addImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
     const sh: u32 = if (shift12) 1 << 22 else 0;
     return 0x9100_0000 | sh | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
@@ -244,11 +257,13 @@ pub const sbcReg = ThreeRegisters(0xDA00_0000).encode;
 pub const adcsReg = ThreeRegisters(0xBA00_0000).encode;
 pub const subsReg = ThreeRegisters(0xEB00_0000).encode;
 pub const sbcsReg = ThreeRegisters(0xFA00_0000).encode;
+
 pub inline fn blr(rn: u5) u32 {
     return 0xD63F_0000 | (@as(u32, rn) << 5);
 }
 
 pub const mul = mulReg;
+
 pub inline fn mulReg(rd: u5, rn: u5, rm: u5) u32 {
     return maddReg(rd, rn, rm, types.XZR);
 }
@@ -269,6 +284,7 @@ pub const udivReg = ThreeRegisters(0x9AC0_0800).encode;
 pub const sdivReg = ThreeRegisters(0x9AC0_0C00).encode;
 pub const andReg = ThreeRegisters(0x8A00_0000).encode;
 pub const orrReg = ThreeRegisters(0xAA00_0000).encode;
+
 pub inline fn mvnReg(rd: u5, rn: u5) u32 {
     return 0xAA20_03E0 | (@as(u32, rn) << 16) | rd;
 }
@@ -278,6 +294,7 @@ pub const lslvReg = ThreeRegisters(0x9AC0_2000).encode;
 pub const lsrvReg = ThreeRegisters(0x9AC0_2400).encode;
 pub const asrvReg = ThreeRegisters(0x9AC0_2800).encode;
 pub const rorvReg = ThreeRegisters(0x9AC0_2C00).encode;
+
 pub inline fn cset(rd: u5, cond: Cond) u32 {
     const inv: u32 = @backingInt(cond.invert());
     return 0x9A9F_07E0 | (inv << 12) | rd;
@@ -310,6 +327,7 @@ pub const ldr32Imm = UnsignedOffset(0xB940_0000).encode;
 pub const str32Imm = UnsignedOffset(0xB900_0000).encode;
 pub const ldr64Imm = UnsignedOffset(0xF940_0000).encode;
 pub const str64Imm = UnsignedOffset(0xF900_0000).encode;
+
 // Register-offset byte load `[Xn, Xm]` for fast `memchr` loop
 pub inline fn ldrbReg(rt: u5, rn: u5, rm: u5) u32 {
     // size=00, V=0, opc=01, option=011(LSL), S=0
@@ -342,22 +360,28 @@ pub inline fn precision(word: u32, single: bool) u32 {
 pub inline fn fmovGprToD(vd: u5, rn: u5) u32 {
     return 0x9E67_0000 | (@as(u32, rn) << 5) | vd;
 }
+
 pub inline fn fmovDToGpr(rd: u5, vn: u5) u32 {
     return 0x9E66_0000 | (@as(u32, vn) << 5) | rd;
 }
+
 /// The upper 64 bits of a vector register. The lower ones stay.
 pub inline fn fmovGprToHigh(vd: u5, rn: u5) u32 {
     return 0x9EAF_0000 | (@as(u32, rn) << 5) | vd;
 }
+
 pub inline fn fmovHighToGpr(rd: u5, vn: u5) u32 {
     return 0x9EAE_0000 | (@as(u32, vn) << 5) | rd;
 }
+
 pub inline fn fmovDReg(vd: u5, vn: u5) u32 {
     return 0x1E60_4000 | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fmovDImm(vd: u5, imm8: u8) u32 {
     return 0x1E60_1000 | (@as(u32, imm8) << 13) | vd;
 }
+
 /// Encodes a representable IEEE-754 float bit pattern as AArch64's 8-bit FP immediate.
 /// Single precision requires zero upper bits so the 64-bit constant matches bit-for-bit.
 pub fn encodeFpImm8(val: u64, single: bool) ?u8 {
@@ -374,47 +398,66 @@ pub fn encodeFpImm8(val: u64, single: bool) ?u8 {
     if (top != 0x0ff and top != 0x100) return null;
     return @intCast(((val >> 56) & 0x80) | ((val >> 55) & 0x40) | ((val >> 48) & 0x3f));
 }
+
 pub const Precision = enum(u2) { single = 0, double = 1, half = 3 };
+
 pub inline fn fcvt(vd: u5, to: Precision, vn: u5, from: Precision) u32 {
-    return 0x1E22_4000 | (@as(u32, @backingInt(from)) << 22) | (@as(u32, @backingInt(to)) << 15) | (@as(u32, vn) << 5) | vd;
+    return 0x1E22_4000 |
+        (@as(u32, @backingInt(from)) << 22) |
+        (@as(u32, @backingInt(to)) << 15) |
+        (@as(u32, vn) << 5) |
+        vd;
 }
+
 pub inline fn faddD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_2800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fsubD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_3800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fmulD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_0800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fmaddD(vd: u5, vn: u5, vm: u5, va: u5) u32 {
     return multiplyAccumulate(0x1F40_0000, vd, vn, vm, va);
 }
+
 /// Single rounding of Va - Vn * Vm.
 pub inline fn fmsubD(vd: u5, vn: u5, vm: u5, va: u5) u32 {
     return multiplyAccumulate(0x1F40_8000, vd, vn, vm, va);
 }
+
 pub inline fn fdivD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_1800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fnegD(vd: u5, vn: u5) u32 {
     return 0x1E61_4000 | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fsqrtD(vd: u5, vn: u5) u32 {
     return 0x1E61_C000 | (@as(u32, vn) << 5) | vd;
 }
+
 pub inline fn fcmpD(vn: u5, vm: u5) u32 {
     return 0x1E60_2000 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5);
 }
+
 pub inline fn ucvtfD(vd: u5, rn: u5) u32 {
     return 0x9E63_0000 | (@as(u32, rn) << 5) | vd;
 }
+
 pub inline fn scvtfD(vd: u5, rn: u5) u32 {
     return 0x9E62_0000 | (@as(u32, rn) << 5) | vd;
 }
+
 pub inline fn fcvtzuD(rd: u5, vn: u5) u32 {
     return 0x9E79_0000 | (@as(u32, vn) << 5) | rd;
 }
+
 pub inline fn fcvtzsD(rd: u5, vn: u5) u32 {
     return 0x9E78_0000 | (@as(u32, vn) << 5) | rd;
 }
@@ -428,6 +471,7 @@ fn Pair(comptime opcode: u32) type {
         }
     };
 }
+
 pub const stp64 = Pair(0xA900_0000).encode;
 pub const ldp64 = Pair(0xA940_0000).encode;
 pub const stp32 = Pair(0x2900_0000).encode;
@@ -435,13 +479,16 @@ pub const ldp32 = Pair(0x2940_0000).encode;
 /// The low halves of two vector registers.
 pub const stpD = Pair(0x6D00_0000).encode;
 pub const ldpD = Pair(0x6D40_0000).encode;
+
 /// The low half of a vector register, at a multiple of 8 bytes.
 pub fn strD(t: u5, n: u5, at: u12) u32 {
     return 0xFD00_0000 | @as(u32, at) << 10 | @as(u32, n) << 5 | t;
 }
+
 pub fn ldrD(t: u5, n: u5, at: u12) u32 {
     return 0xFD40_0000 | @as(u32, at) << 10 | @as(u32, n) << 5 | t;
 }
+
 pub const stpQ = Pair(0xAD00_0000).encode;
 pub const ldpQ = Pair(0xAD40_0000).encode;
 pub const stpPre = Pair(0xA980_0000).encode;
@@ -560,8 +607,8 @@ pub const LogicalImm64 = struct {
     }
 };
 
-/// The low `size` bytes of `value` in every lane of that size, if one MOVI or MVNI makes them: the same byte everywhere,
-/// bytes that are 0 or 255, or one byte of a half or whole word with zeros, or with ones, around it.
+/// The low `size` bytes of `value` in every lane of that size, if one MOVI or MVNI makes them: the same byte
+/// everywhere, bytes that are 0 or 255, or one byte of a half or whole word with zeros, or with ones, around it.
 pub fn moviSplat(rd: u5, value: u64, size: u7) ?u32 {
     const all: u64 = switch (size) {
         1 => (value & 0xff) * 0x0101_0101_0101_0101,
@@ -571,7 +618,12 @@ pub fn moviSplat(rd: u5, value: u64, size: u7) ?u32 {
     };
     const word = struct {
         fn of(inverted: u1, cmode: u4, byte: u8, to: u5) u32 {
-            return 0x4f00_0400 | @as(u32, inverted) << 29 | @as(u32, byte >> 5) << 16 | @as(u32, cmode) << 12 | @as(u32, byte & 31) << 5 | to;
+            return 0x4f00_0400 |
+                @as(u32, inverted) << 29 |
+                @as(u32, byte >> 5) << 16 |
+                @as(u32, cmode) << 12 |
+                @as(u32, byte & 31) << 5 |
+                to;
         }
     }.of;
     const low: u8 = @truncate(all);
@@ -738,23 +790,29 @@ pub inline fn strbReg(rt: u5, rn: u5, rm: u5) u32 {
 }
 
 pub const PLDL1STRM: u5 = 0b00001;
+
 /// The offset counts 8 bytes.
 pub fn prfm(op: u5, rn: u5, offset: u12) u32 {
     return 0xF980_0000 | (@as(u32, offset) << 10) | (@as(u32, rn) << 5) | op;
 }
+
 /// The offset counts 16 bytes.
 pub fn ldrQ(d: u5, n: u5, offset: u12) u32 {
     return 0x3DC0_0000 | (@as(u32, offset) << 10) | (@as(u32, n) << 5) | d;
 }
+
 pub fn strQ(d: u5, n: u5, offset: u12) u32 {
     return 0x3D80_0000 | (@as(u32, offset) << 10) | (@as(u32, n) << 5) | d;
 }
+
 pub fn cmeq16B(d: u5, n: u5, m: u5) u32 {
     return neonBinary(0x6E20_8C00, d, n, m);
 }
+
 pub fn orr16B(d: u5, n: u5, m: u5) u32 {
     return neonBinary(0x4EA0_1C00, d, n, m);
 }
+
 pub fn eor16B(d: u5, n: u5, m: u5) u32 {
     return neonBinary(0x6E20_1C00, d, n, m);
 }
@@ -777,7 +835,9 @@ pub inline fn umovHalf(rd: u5) u32 {
 
 test "aarch64 prefetch and byte mask instruction words" {
     const equal = @import("std").testing.expectEqual;
-    for ([_]u12{ 0, 32, 48, 64 }, [_]u32{ 0xf9800061, 0xf9808061, 0xf980c061, 0xf9810061 }) |offset, word| try equal(word, prfm(PLDL1STRM, 3, offset));
+    for ([_]u12{ 0, 32, 48, 64 }, [_]u32{ 0xf9800061, 0xf9808061, 0xf980c061, 0xf9810061 }) |offset, word| {
+        try equal(word, prfm(PLDL1STRM, 3, offset));
+    }
     try equal(0x12001c42, andByteW(2, 2));
 }
 

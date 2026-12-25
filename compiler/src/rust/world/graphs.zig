@@ -1,6 +1,7 @@
-//! The checked bodies of one crate as records: `flow/graph.zig` in JSON, with types written out and items named as in
-//! `id.zig`. One object a line: a function or constant with its graph, or why it has none, each struct, enum or union
-//! that a line before it names, and each impl that has an item which one names. Overflow is always checked. The reader is `foundation/meaning/translate.zig` in ix.
+//! The checked bodies of one crate as records: `flow/graph.zig` in JSON, with types written out and items named as in `id.zig`.
+//! One object a line: a function or constant with its graph, or why it has none, each struct, enum or union that a line
+//! before it names, and each impl that has an item which one names. Overflow is always checked. The reader is `foundation/meaning/translate.zig`
+//! in ix.
 //!
 //! What a graph has that no line says: where it came from, regions, what unwinds, and what only the borrow check reads.
 const std = @import("std");
@@ -20,6 +21,9 @@ const Database = @import("../session.zig").Database;
 const Map = @import("../map.zig").Map;
 const Def = ids.Def;
 const Instance = types.select.Instance;
+const AutoArrayHashMapUnmanaged = std.AutoArrayHashMapUnmanaged;
+
+const args_key = ",\"args\":";
 const Destructor = struct { method: Def, body: Def };
 const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
@@ -36,18 +40,19 @@ pub const Graphs = struct {
     /// For the solver.
     cache: flows.Cache = .{},
     /// Structs, enums and unions that a line names, in that order.
-    data: std.AutoArrayHashMapUnmanaged(Def, void) = .empty,
-    /// Impls with an item that a line names. An id has the trait as the source writes it, so two of one name look the same there.
-    impls: std.AutoArrayHashMapUnmanaged(Def, void) = .empty,
+    data: AutoArrayHashMapUnmanaged(Def, void) = .empty,
+    /// Impls with an item that a line names. An id has the trait as the source writes it, so two of one name look the
+    /// same there.
+    impls: AutoArrayHashMapUnmanaged(Def, void) = .empty,
     /// Items of other crates that a line names, in that order.
-    reached: std.AutoArrayHashMapUnmanaged(Def, void) = .empty,
+    reached: AutoArrayHashMapUnmanaged(Def, void) = .empty,
     diagnostics: ?*Writer,
     warned: Map(Def, void) = .empty,
     drops: Map(Def, ?Destructor) = .empty,
     // A body is printed once. Replay only its parameter-dependent edges for each caller.
     edges: Map(Def, []const Instance) = .empty,
     calls: std.ArrayList(Instance) = .empty,
-    instances: std.AutoArrayHashMapUnmanaged(Instance, u16) = .empty,
+    instances: AutoArrayHashMapUnmanaged(Instance, u16) = .empty,
 
     /// A non-null diagnostics writer enables transitive reachability and receives selection failures.
     pub fn write(a: A, c: *const Crate, db: *Database, diagnostics: ?*Writer, to: *Writer) !void {
@@ -62,7 +67,15 @@ pub const Graphs = struct {
         var made: Writer.Allocating = .init(a);
         var local: ty.Types.Local = undefined;
         try local.init(a);
-        var w: Graphs = .{ .a = a, .c = c, .q = &q, .ts = .{ .global = db.types.global, .local = &local }, .names = .{ .a = a, .of = c }, .to = &made.writer, .diagnostics = diagnostics };
+        var w: Graphs = .{
+            .a = a,
+            .c = c,
+            .q = &q,
+            .ts = .{ .global = db.types.global, .local = &local },
+            .names = .{ .a = a, .of = c },
+            .to = &made.writer,
+            .diagnostics = diagnostics,
+        };
         var data: usize = 0;
         var impls: usize = 0;
         for (0..c.rows.len) |i| {
@@ -106,8 +119,12 @@ pub const Graphs = struct {
     /// The types and impls that no line is about yet. Each can name more of both.
     fn named(w: *Graphs, made: *Writer.Allocating, to: *Writer, data: *usize, impls: *usize) !void {
         while (data.* < w.data.count() or impls.* < w.impls.count()) {
-            while (data.* < w.data.count()) : (data.* += 1) try w.line(made, to, "data", w.data.keys()[data.*], definition);
-            while (impls.* < w.impls.count()) : (impls.* += 1) try w.line(made, to, "impl", w.impls.keys()[impls.*], implementation);
+            while (data.* < w.data.count()) : (data.* += 1) {
+                try w.line(made, to, "data", w.data.keys()[data.*], definition);
+            }
+            while (impls.* < w.impls.count()) : (impls.* += 1) {
+                try w.line(made, to, "impl", w.impls.keys()[impls.*], implementation);
+            }
         }
     }
 
@@ -168,7 +185,19 @@ pub const Graphs = struct {
         };
         const checked = try kept.take(w.a, w.q.db, .judge);
         const output = try types.fold.erase(w.ts, try flows.stored.declared(w.ts, w.q, d));
-        return flows.family(w.a, w.ts, w.q, &w.cache, &checked.h, &checked.t, output, w.q.db.crates.inReuseKey()[d.crate].options.edition, true, children, .whole);
+        return flows.family(
+            w.a,
+            w.ts,
+            w.q,
+            &w.cache,
+            &checked.h,
+            &checked.t,
+            output,
+            w.q.db.crates.inReuseKey()[d.crate].options.edition,
+            true,
+            children,
+            .whole,
+        );
     }
 
     fn generics(w: *Graphs, d: Def) !void {
@@ -194,10 +223,12 @@ pub const Graphs = struct {
             .union_ => "union",
             .enum_ => "enum",
         }, x.flags.unsafe_cell, drop != null });
-        if (w.diagnostics != null) if (drop) |destructor_fn| {
-            try w.to.writeAll(",\"destructor\":");
-            try w.def(destructor_fn.body);
-        };
+        if (w.diagnostics != null) {
+            if (drop) |destructor_fn| {
+                try w.to.writeAll(",\"destructor\":");
+                try w.def(destructor_fn.body);
+            }
+        }
         try w.generics(d);
         try w.to.writeAll(",\"variants\":[");
         var next: ?i128 = 0;
@@ -230,7 +261,7 @@ pub const Graphs = struct {
         try w.to.writeAll(",\"trait\":");
         if (x.trait) |tr| {
             try w.def(tr.def);
-            try w.to.writeAll(",\"args\":");
+            try w.to.writeAll(args_key);
             try w.list(tr.args);
         } else try w.to.writeAll("null");
         try w.to.writeAll(",\"for\":");
@@ -307,13 +338,15 @@ pub const Graphs = struct {
         if (d.isMade()) return w.string("made");
         const c = w.c.home(d);
         var above = d;
-        while (above != Def.none) : (above = c.column(above, .parent)) if (c.column(above, .kind) == .impl) try w.impls.put(w.a, above, {});
+        while (above != Def.none) : (above = c.column(above, .parent)) {
+            if (c.column(above, .kind) == .impl) try w.impls.put(w.a, above, {});
+        }
         const home = id.itemOf(c, d);
         try w.reach(d);
         if (d != home) try w.reach(home);
         const base = try w.names.get(home);
         if (d == home) return w.string(base);
-        var out: std.Io.Writer.Allocating = .init(w.a);
+        var out: Writer.Allocating = .init(w.a);
         try out.writer.writeAll(base);
         var chain: [64]Def = undefined;
         var n: usize = 0;
@@ -329,7 +362,10 @@ pub const Graphs = struct {
             const name = c.text(c.column(x, .name));
             if (name.len != 0) try out.writer.print("::{s}", .{name}) else {
                 const near = c.children(c.column(x, .parent));
-                try out.writer.print("::{{{t}#{d}}}", .{ c.column(x, .kind), std.mem.indexOfScalar(Def, near, x) orelse near.len });
+                try out.writer.print("::{{{t}#{d}}}", .{
+                    c.column(x, .kind),
+                    std.mem.indexOfScalar(Def, near, x) orelse near.len,
+                });
             }
         }
         try w.string(out.written());
@@ -359,7 +395,7 @@ pub const Graphs = struct {
                 }
                 try to.writeAll("{\"adt\":");
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try to.writeByte('}');
             },
@@ -402,7 +438,7 @@ pub const Graphs = struct {
             .fn_def => |x| {
                 try to.writeAll("{\"fn\":");
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try w.selection(x.def, x.args);
                 try to.writeByte('}');
@@ -410,21 +446,25 @@ pub const Graphs = struct {
             .closure => |x| {
                 try to.writeAll("{\"closure\":");
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try to.writeByte('}');
             },
             .alias => |x| {
                 try to.print("{{\"alias\":\"{t}\",\"of\":", .{x.kind});
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try to.writeByte('}');
             },
             .param => |x| try to.print("{{\"param\":{d}}}", .{x.index}),
             .ct_param => |x| try to.print("{{\"param\":{d}}}", .{x.index}),
             .ct_int => |x| {
-                if (signed(w.ts, x)) |n| try to.print("{{\"int\":\"{d}\",\"ty\":", .{n}) else |_| try to.print("{{\"int\":\"{d}\",\"ty\":", .{bitsOf(x)});
+                if (signed(w.ts, x)) |n| {
+                    try to.print("{{\"int\":\"{d}\",\"ty\":", .{n});
+                } else |_| {
+                    try to.print("{{\"int\":\"{d}\",\"ty\":", .{bitsOf(x)});
+                }
                 try w.term(x.ty);
                 try to.writeByte('}');
             },
@@ -433,7 +473,7 @@ pub const Graphs = struct {
                 if (try w.integer(x.def, x.args)) |n| try to.print("{{\"int\":\"{d}\",\"ty\":\"usize\"}}", .{n}) else {
                     try to.writeAll("{\"item\":");
                     try w.def(x.def);
-                    try to.writeAll(",\"args\":");
+                    try to.writeAll(args_key);
                     try w.list(x.args);
                     if (w.diagnostics != null) try w.selection(x.def, x.args);
                     try to.writeByte('}');
@@ -450,10 +490,12 @@ pub const Graphs = struct {
             try w.to.writeAll(",\"with\":");
             try w.list(i.args);
         } else if (w.diagnostics != null and !d.isMade()) {
-            if (w.q.parent(d)) |parent| if (w.q.kind(parent) == .trait) {
-                try w.to.writeAll(",\"unresolved\":true");
-                return;
-            };
+            if (w.q.parent(d)) |parent| {
+                if (w.q.kind(parent) == .trait) {
+                    try w.to.writeAll(",\"unresolved\":true");
+                    return;
+                }
+            }
             if (w.q.kind(d) != .closure and !check.hasBody(w.c.home(d), d, w.q.kind(d)))
                 try w.to.writeAll(",\"declaration\":true");
         }
@@ -528,7 +570,9 @@ const View = struct {
             .@"enum" => try to.print("\"{t}\"", .{x}),
             .optional => if (x) |y| try v.value(y) else try to.writeAll("null"),
             .@"union" => switch (x) {
-                inline else => |payload, tag| if (@TypeOf(payload) == void) try to.writeAll("\"" ++ @tagName(tag) ++ "\"") else {
+                inline else => |payload, tag| if (@TypeOf(payload) == void)
+                    try to.writeAll("\"" ++ @tagName(tag) ++ "\"")
+                else {
                     try to.writeAll("{\"" ++ @tagName(tag) ++ "\":");
                     try v.value(payload);
                     try to.writeByte('}');
@@ -580,11 +624,13 @@ const View = struct {
                 try w.term(t);
             },
             .item => |x| {
-                if (x.promoted == null) if (try w.integer(x.def, x.args)) |n| try to.print(",\"value\":{{\"int\":\"{d}\"}}", .{n});
+                if (x.promoted == null) {
+                    if (try w.integer(x.def, x.args)) |n| try to.print(",\"value\":{{\"int\":\"{d}\"}}", .{n});
+                }
                 try to.writeAll(",\"item\":");
                 try w.def(x.def);
                 if (x.promoted == null and w.diagnostics != null) {
-                    try to.writeAll(",\"args\":");
+                    try to.writeAll(args_key);
                     try w.list(x.args);
                     try w.selection(x.def, x.args);
                 }

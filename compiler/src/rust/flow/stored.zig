@@ -18,6 +18,7 @@ const questions = @import("questions.zig");
 const Def = ids.Def;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const A = std.mem.Allocator;
+const meta = std.meta;
 
 pub const Graph = union(enum) {
     family: Family,
@@ -78,10 +79,11 @@ pub const Family = struct {
         const x = s.questions orelse return out;
         var asks: Asks = .{ .drops = x.drops, .asked = undefined, .once = undefined };
         inline for (.{ questions.Asked, questions.Once }, .{ "asked", "once" }) |V, name| {
-            inline for (@field(x, name), comptime std.meta.fieldNames(Ends)) |bytes, side| {
+            inline for (@field(x, name), comptime meta.fieldNames(Ends)) |bytes, side| {
                 const from = rest.bytes.items.len;
                 try rest.one(V, &try x.unpack(scratch, V, bytes));
-                @field(@field(asks, name), side) = std.math.cast(u32, rest.bytes.items.len - from) orelse return error.GapBodySize;
+                @field(@field(asks, name), side) = std.math.cast(u32, rest.bytes.items.len - from) orelse
+                    return error.GapBodySize;
             }
         }
         out.asks = asks;
@@ -94,7 +96,11 @@ pub const Family = struct {
         const front = try r.one(a, Front, found.front);
         const children = try a.alloc(Stored, front.children.len);
         for (front.children, children) |*child, *to| to.* = try placedWhole(r, a, child, found.rest);
-        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children, .sure = front.sure };
+        const out: Family = .{
+            .body = try placedWhole(r, a, &front.body, found.rest),
+            .children = children,
+            .sure = front.sure,
+        };
         if (squeeze.marked) try out.prove(r.ts.allocator());
         return out;
     }
@@ -103,10 +109,12 @@ pub const Family = struct {
     fn prove(f: *const Family, backing: A) portable.Record.Error!void {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
-        for ([2][]const Stored{ (&f.body)[0..1], f.children }) |list| for (list) |*s| {
-            try s.opens(arena.allocator());
-            for (s.promoted) |x| try x.opens(arena.allocator());
-        };
+        for ([2][]const Stored{ (&f.body)[0..1], f.children }) |list| {
+            for (list) |*s| {
+                try s.opens(arena.allocator());
+                for (s.promoted) |x| try x.opens(arena.allocator());
+            }
+        }
     }
 
     /// Reads the graph from its file from now on, or keeps it in the memory of `a`. `file` is what `read` gave for it.
@@ -126,16 +134,28 @@ pub const Family = struct {
         return placed(r, a, &w.body, promoted, bytes);
     }
 
-    fn placed(r: *portable.Record, a: A, x: *const Part, promoted: []const *const Stored, bytes: []const u8) portable.Record.Error!Stored {
+    fn placed(
+        r: *portable.Record,
+        a: A,
+        x: *const Part,
+        promoted: []const *const Stored,
+        bytes: []const u8,
+    ) portable.Record.Error!Stored {
         if (x.at > bytes.len or x.len > bytes.len - x.at) return error.TornRecord;
-        var out: Stored = .{ .head = x.head, .promoted = promoted, .bytes = bytes[x.at..][0..x.len], .lens = undefined, .from = r };
+        var out: Stored = .{
+            .head = x.head,
+            .promoted = promoted,
+            .bytes = bytes[x.at..][0..x.len],
+            .lens = undefined,
+            .from = r,
+        };
         inline for (Stored.columns, &out.lens) |name, *len| len.* = @field(x.lens, name);
         const asks = x.asks orelse return out;
         const kept = try a.create(questions.Questions);
         kept.* = .{ .asked = undefined, .once = undefined, .drops = asks.drops, .from = r };
         var rest = bytes[x.at..][x.len..];
         inline for (.{ "asked", "once" }) |name| {
-            inline for (&@field(kept, name), comptime std.meta.fieldNames(Ends)) |*to, side| {
+            inline for (&@field(kept, name), comptime meta.fieldNames(Ends)) |*to, side| {
                 const len = @field(@field(asks, name), side);
                 if (len > rest.len) return error.TornRecord;
                 to.* = rest[0..len];
@@ -156,21 +176,36 @@ pub const Stored = struct {
     lens: [columns.len]u32,
     /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
-    /// `bytes` are in the memory of `Database.passing`: one instance needs them. Its job frees them, see `Queue.prepare`, and
-    /// they are empty from then on. A record lane that makes the instance before does not: the program can still want its own.
+    /// `bytes` are in the memory of `Database.passing`: one instance needs them. Its job frees them, see `Queue.prepare`,
+    /// and they are empty from then on. A record lane that makes the instance before does not: the program can still
+    /// want its own.
     passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
 
     pub const unsaved = .{"from"};
-    const columns = std.meta.fieldNames(Columns);
-    pub const Columns = struct { locals: []g.LocalInfo, projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo, targets: []g.Target };
+    const columns = meta.fieldNames(Columns);
+    pub const Columns = struct {
+        locals: []g.LocalInfo,
+        projections: []g.Projection,
+        operands: []g.Operand,
+        statements: []g.Statement,
+        blocks: []g.BlockInfo,
+        targets: []g.Target,
+    };
 
     /// The body in the memory of `a`, but for `bytes` in that of `passing`.
     pub fn of(a: A, passing: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
         // Only the checks read these, and they are done.
-        for ([_]usize{ whole.annotations.len, whole.written.len, whole.claims.len, whole.frozen.len }) |n| std.debug.assert(n == 0);
-        var out: Stored = .{ .head = try bodies.copy(a, g.Head.of(&whole)), .promoted = promoted, .bytes = undefined, .lens = undefined };
+        for ([_]usize{ whole.annotations.len, whole.written.len, whole.claims.len, whole.frozen.len }) |n| {
+            std.debug.assert(n == 0);
+        }
+        var out: Stored = .{
+            .head = try bodies.copy(a, g.Head.of(&whole)),
+            .promoted = promoted,
+            .bytes = undefined,
+            .lens = undefined,
+        };
         var w: squeeze.Writer = .{ .by = {}, .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
             const column = @field(whole, name);
@@ -212,7 +247,7 @@ pub const Stored = struct {
     fn unpack(a: A, r: anytype, lens: [columns.len]u32) squeeze.Reader.Error!Columns {
         var out: Columns = undefined;
         inline for (columns, lens) |name, len| {
-            const V = std.meta.Child(@FieldType(Columns, name));
+            const V = meta.Child(@FieldType(Columns, name));
             const column = try a.alloc(V, len);
             try r.all(V, column);
             @field(out, name) = column;
@@ -226,7 +261,7 @@ pub const Stored = struct {
         const opened = try s.open(a);
         // The header only holds the argument locals. Prefer the full columns.
         // Check-only slices have no stored column and reopen empty.
-        inline for (comptime std.meta.fieldNames(g.Body)) |name| {
+        inline for (comptime meta.fieldNames(g.Body)) |name| {
             @field(out, name) = if (@hasField(Columns, name))
                 @field(opened, name)
             else if (@hasField(g.Head, name))
@@ -286,11 +321,15 @@ pub const constantList = @import("build/mod.zig").constantList;
 
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
-        const out = try q.a.create(Graph);
-        out.* = .{ .family = found };
-        return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
-    };
+    if (q.reads == null) {
+        if (q.db.recordOf(d, .graph)) |record| {
+            if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
+                const out = try q.a.create(Graph);
+                out.* = .{ .family = found };
+                return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
+            }
+        }
+    }
     const room = try bodies.Room.enter(q);
     defer room.depth -= 1;
     const crate = q.current;
@@ -334,7 +373,19 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
     const output = try types.fold.erase(ts, try declared(ts, q, d));
     var children: std.ArrayList(g.Body) = .empty;
-    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition, checks, &children, .whole)) {
+    return switch (try flow.family(
+        a,
+        ts,
+        q,
+        solved,
+        &body.h,
+        &body.t,
+        output,
+        q.db.crates.inReuseKey()[d.crate].options.edition,
+        checks,
+        &children,
+        .whole,
+    )) {
         .fault => |f| fault: {
             var kept = f;
             if (f.providers.len != 0) kept.providers = try q.a.dupe(@import("fault.zig").Provider, f.providers);
@@ -344,7 +395,10 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
                 .file => .{ .settles = p.of(d, .instance) },
                 // A program takes the inlined functions that nobody called after all others.
-                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d, if (@import("../items/data.zig").inlined(q, d)) .end else .instance) } else .stays,
+                .readers => if (!in_const and try once(q, d))
+                    .{ .once = p.of(d, if (@import("../items/data.zig").inlined(q, d)) .end else .instance) }
+                else
+                    .stays,
             } else .stays, a, .{ .global = ts.global }, q, b, children.items);
             out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
             break :family .{ .family = out };
@@ -407,7 +461,15 @@ fn own(a: A, room: Room, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !St
 }
 
 /// The body in memory of its own, with its questions.
-pub fn alone(a: A, room: Room, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted: []const *const Stored) !Stored {
+pub fn alone(
+    a: A,
+    room: Room,
+    scratch: A,
+    ts: ty.Types,
+    q: *Worker,
+    body: g.Body,
+    promoted: []const *const Stored,
+) !Stored {
     var out = body;
     out.annotations = &.{};
     out.written = &.{};

@@ -20,7 +20,9 @@ pub fn start(a: A, bytes: S, why: ?*S) !Reader {
     if (lexed.invalid_count != 0 or lexed.doc_comment_count != 0) return error.ExpectedRecord;
     // The first word is a field, or there is none.
     if (tags[0] != .eof and tags[1] != .colon) {
-        if (why) |out| out.* = "write only the fields, as in a call: name: \"value\", with no type and no bracket around them";
+        if (why) |out| {
+            out.* = "write only the fields, as in a call: name: \"value\", with no type and no bracket around them";
+        }
         return error.ExpectedRecord;
     }
     return .{ .a = a, .bytes = bytes, .lexed = lexed, .why = why };
@@ -94,9 +96,11 @@ pub fn comma(r: *Reader) !void {
 /// The start of a record inside of another.
 pub fn open(r: *Reader) !void {
     if (r.take(.l_paren)) return;
-    if (r.tag() == .l_brace) if (r.why) |out| {
-        out.* = "write a record in ( ): { } holds code";
-    };
+    if (r.tag() == .l_brace) {
+        if (r.why) |out| {
+            out.* = "write a record in ( ): { } holds code";
+        }
+    }
     return error.ExpectedRecord;
 }
 
@@ -111,8 +115,10 @@ pub fn finish(r: *Reader) !void {
 }
 
 fn ended(r: *Reader, comptime wrong: anytype) @TypeOf(wrong) {
-    if (r.tag() == .dot_dot) if (r.why) |out| {
-        out.* = "remove `..`: an omitted field has its default";
-    };
+    if (r.tag() == .dot_dot) {
+        if (r.why) |out| {
+            out.* = "remove `..`: an omitted field has its default";
+        }
+    }
     return wrong;
 }

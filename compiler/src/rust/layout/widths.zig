@@ -50,7 +50,10 @@ test "rust.ext_types integer storage and enum niches" {
             }
             const valid = (@as(u128, 1) << @intCast(n)) - 1;
             try t.expectEqual(layout.mask(@intCast(storage.size)) - valid, niche.count());
-            const variants = [_]@import("variants.zig").Variant{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{storage}, .discriminant = 1 } };
+            const variants = [_]@import("variants.zig").Variant{
+                .{ .fields = &.{}, .discriminant = 0 },
+                .{ .fields = &.{storage}, .discriminant = 1 },
+            };
             const option = try layout.enumeration(arena.allocator(), &variants, .{});
             try t.expectEqual(storage.size, option.size);
             // `None` is a word that no extended value has.

@@ -14,9 +14,20 @@ const Set = std.array_hash_map.Auto(Term, void);
 pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
     const first = [_]ty.Arg{.of(.ty, try fold.shift(s.ts, t, 1))};
     return switch (s.ts.get(p)) {
-        .exists_trait => |x| s.ts.make(.{ .is_trait = .{ .regions = regions, .trait = x.trait, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .constness = .not, .polarity = .positive } }),
+        .exists_trait => |x| s.ts.make(.{ .is_trait = .{
+            .regions = regions,
+            .trait = x.trait,
+            .args = try root.concat(s.ts, &first, s.ts.items(x.args)),
+            .constness = .not,
+            .polarity = .positive,
+        } }),
         .exists_auto => |x| s.ts.traitGoal(x.trait, try s.ts.list(&first)),
-        .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = regions, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
+        .exists_projection => |x| s.ts.make(.{ .is_projection = .{
+            .regions = regions,
+            .def = x.def,
+            .args = try root.concat(s.ts, &first, s.ts.items(x.args)),
+            .term = x.term,
+        } }),
         else => error.InvalidExistential,
     };
 }
@@ -43,6 +54,7 @@ const A = std.mem.Allocator;
 /// The list says nothing until it is this long, and then `endless` has to. Each bound of a list without end
 /// can name a longer type than the one before, so the cost is the square of this.
 pub const long = 64;
+
 pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     var seen: IdMap(Def, bool) = .empty;
     defer seen.deinit(a);
@@ -52,6 +64,7 @@ pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     }
     return false;
 }
+
 /// Whether `tr` or a supertrait of it is above itself. `seen` holds whether a trait is still open.
 pub fn cyclic(a: A, ts: ty.Types, q: anytype, tr: Def, seen: *IdMap(Def, bool)) !bool {
     const known = try seen.getOrPut(a, tr);
@@ -67,6 +80,7 @@ pub fn cyclic(a: A, ts: ty.Types, q: anytype, tr: Def, seen: *IdMap(Def, bool)) 
 pub const Cache = struct {
     entries: IdMap(Term, Index) = .empty,
     builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
     pub fn deinit(c: *Cache, a: A) void {
         var it = c.entries.valueIterator();
         while (it.next()) |idx| idx.deinit(a);
@@ -108,7 +122,8 @@ const Index = struct {
         defer set.deinit(a);
         switch (s.ts.get(source)) {
             .list => for (s.ts.items(source)) |p| try set.put(a, p.term(), {}),
-            .alias => |alias| for (try s.q.itemBounds(alias.def)) |p| try set.put(a, try fold.subst(s.ts, p, alias.args), {}),
+            .alias => |alias| for (try s.q.itemBounds(alias.def)) |p|
+                try set.put(a, try fold.subst(s.ts, p, alias.args), {}),
             .dynamic => try addObject(s, &set, source),
             else => return error.InvalidBoundSource,
         }
@@ -122,14 +137,20 @@ const Index = struct {
             const def = key(k) orelse continue;
             const head = try idx.heads.getOrPut(a, def);
             var form: Index.Form = .written;
-            if (env) |values| if (values == s.env) {
-                // One of the rounds that find the values: a bound is what the round before made of it.
-                if (binderless(k)) form = .values;
-            } else if (try normal(s, values, p)) |own| {
-                form = if (own == p) .values else .named;
-                if (own != p) try set.put(a, own, {});
-            };
-            try idx.rows.append(a, .{ .pred = p, .next = if (head.found_existing) head.value_ptr.* else null, .form = form });
+            if (env) |values| {
+                if (values == s.env) {
+                    // One of the rounds that find the values: a bound is what the round before made of it.
+                    if (binderless(k)) form = .values;
+                } else if (try normal(s, values, p)) |own| {
+                    form = if (own == p) .values else .named;
+                    if (own != p) try set.put(a, own, {});
+                }
+            }
+            try idx.rows.append(a, .{
+                .pred = p,
+                .next = if (head.found_existing) head.value_ptr.* else null,
+                .form = form,
+            });
             head.value_ptr.* = @intCast(idx.rows.items.len - 1);
             if (k != .is_trait or k.is_trait.polarity != .positive) continue;
             const supers = try s.q.superPredicates(def);
@@ -157,9 +178,11 @@ pub fn settledBounds(s: anytype) anyerror!Term {
     var found = try s.ts.list(list);
     // A bound's value can give another one its value. Each round that changes something settles at least one.
     for (0..env.len) |_| {
-        for (list[0..env.len]) |*p| if (key(s.ts.get(p.term())) != null) {
-            if (try normal(s, found, p.term())) |own| p.* = .of(p.sort, own);
-        };
+        for (list[0..env.len]) |*p| {
+            if (key(s.ts.get(p.term())) != null) {
+                if (try normal(s, found, p.term())) |own| p.* = .of(p.sort, own);
+            }
+        }
         const next = try s.ts.list(list);
         if (next == found) break;
         found = next;
@@ -220,12 +243,19 @@ pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term)
             if (parent.regions > buf.len or p.regions > buf.len - parent.regions) return error.BinderOverflow;
             var args = parent.args;
             if (p.regions != 0) {
-                for (buf[0..parent.regions], 0..) |*arg, i| arg.* = .of(.region, try ts.make(.{ .re_bound = .{ .depth = 0, .index = p.regions + @as(u32, @intCast(i)) } }));
+                for (buf[0..parent.regions], 0..) |*arg, i| {
+                    arg.* = .of(
+                        .region,
+                        try ts.make(.{ .re_bound = .{ .depth = 0, .index = p.regions + @as(u32, @intCast(i)) } }),
+                    );
+                }
                 args = try fold.open(ts, args, try ts.list(buf[0..parent.regions]));
             }
             p.regions += parent.regions;
             p.args = try fold.subst(ts, p.args, args);
-            if (comptime @hasField(@TypeOf(p.*), "term")) p.term = .of(p.term.sort, try fold.subst(ts, p.term.term(), args));
+            if (comptime @hasField(@TypeOf(p.*), "term")) {
+                p.term = .of(p.term.sort, try fold.subst(ts, p.term.term(), args));
+            }
         },
         else => return error.InvalidBoundGoal,
     }
@@ -331,13 +361,15 @@ const Search = struct {
             const regional = s.regional;
             const related = try m.declares(s, g, row.pred, candidate);
             var match: Match = if (related) try matches(s, g, candidate, row.form) else .no;
-            if (match == .no and related) if (try underBinder(s, g, row.pred, candidate)) |known| {
-                // The choice outlives the trial, and so do its variables.
-                s.table.rollback(snap);
-                candidate = try root.instantiate(s, known, false);
-                snap = s.table.snapshot();
-                match = try matches(s, g, candidate, row.form);
-            };
+            if (match == .no and related) {
+                if (try underBinder(s, g, row.pred, candidate)) |known| {
+                    // The choice outlives the trial, and so do its variables.
+                    s.table.rollback(snap);
+                    candidate = try root.instantiate(s, known, false);
+                    snap = s.table.snapshot();
+                    match = try matches(s, g, candidate, row.form);
+                }
+            }
             switch (match) {
                 .yes => {},
                 .no => {
@@ -352,7 +384,10 @@ const Search = struct {
                 },
             }
             // An object states `Output` itself and through its supertrait, each with lifetimes of its own.
-            const resolved = if (s.table.erased) try fold.erase(s.ts, try s.table.resolve(g)) else try s.table.resolve(g);
+            const resolved = if (s.table.erased)
+                try fold.erase(s.ts, try s.table.resolve(g))
+            else
+                try s.table.resolve(g);
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
             m.answer = resolved;
             m.choice = candidate;
@@ -374,7 +409,9 @@ pub fn stated(s: anytype, g: Term) anyerror!bool {
 pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
     const found = try lookup(s, g, t, s.env) orelse return null;
     const k = s.ts.get(g);
-    if (found.status != .yes or k != .is_trait or k.is_trait.polarity != .positive or s.ts.tag(t) != .dynamic) return found;
+    if (found.status != .yes or k != .is_trait or k.is_trait.polarity != .positive or s.ts.tag(t) != .dynamic) {
+        return found;
+    }
     // A bound in scope answers for what it says.
     if (s.env != Term.no_args) {
         const snap = s.table.snapshot();
@@ -393,7 +430,11 @@ fn listed(s: anytype, g: Term, tr: Def, t: Term) anyerror!Result {
         if (s.ts.tag(p.term()) != .exists_projection) continue;
         const def = s.ts.field(p.term(), .exists_projection, .def);
         if (!try above(s, tr, s.q.parent(def) orelse return error.MissingProjectionParent)) continue;
-        const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
+        const own = s.ts.get(try root.instantiate(
+            s,
+            try existential(s, t, p.term(), object_.regions),
+            true,
+        )).is_projection;
         for (try s.q.itemBounds(def)) |bound| {
             var k = s.ts.get(try root.instantiate(s, try fold.subst(s.ts, bound, own.args), true));
             switch (k) {
@@ -437,13 +478,21 @@ fn agrees(s: anytype, tr: Def, args: Term, t: Term, depth: u32) anyerror!?Result
             if (try agrees(s, x.trait, try fold.subst(s.ts, x.args, args), t, depth + 1)) |r| return r;
         },
         .is_projection => |x| if (x.regions == 0) for (s.ts.items(object_.preds)) |p| {
-            if (s.ts.tag(p.term()) != .exists_projection or s.ts.field(p.term(), .exists_projection, .def) != x.def) continue;
-            const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
+            if (s.ts.tag(p.term()) != .exists_projection or s.ts.field(p.term(), .exists_projection, .def) != x.def) {
+                continue;
+            }
+            const own = s.ts.get(try root.instantiate(
+                s,
+                try existential(s, t, p.term(), object_.regions),
+                true,
+            )).is_projection;
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             if (!try relate.eq(s.table, own.args, try s.asCompared(try fold.subst(s.ts, x.args, args)))) continue;
             var term = try s.asCompared(try fold.subst(s.ts, x.term.term(), args));
-            if ((try s.normalize(&term)).status == .yes and !try relate.eq(s.table, own.term.term(), term)) return root.no(try fold.subst(s.ts, pred, args));
+            if ((try s.normalize(&term)).status == .yes and !try relate.eq(s.table, own.term.term(), term)) {
+                return root.no(try fold.subst(s.ts, pred, args));
+            }
         },
         else => {},
     };
@@ -454,7 +503,13 @@ fn above(s: anytype, tr: Def, super: Def) anyerror!bool {
     if (tr == super) return true;
     for (try s.q.superPredicates(tr)) |pred| {
         const p = s.ts.get(pred);
-        if (p == .is_trait and p.is_trait.polarity == .positive and p.is_trait.trait != tr and try above(s, p.is_trait.trait, super)) return true;
+        if (p == .is_trait and
+            p.is_trait.polarity == .positive and
+            p.is_trait.trait != tr and
+            try above(s, p.is_trait.trait, super))
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -490,7 +545,9 @@ pub fn pending(s: anytype, g: Term, t: Term) anyerror!?root.Expansion {
     if (try m.gather(s, g, t, s.env) != null or m.choice != null or m.opens != 1) return null;
     const goal = try told(s, g);
     const bound = try told(s, m.open.?);
-    if (!try relate.eq(s.table, goal[0].term(), (try written(s, bound[0].term())).value)) return error.InconsistentBound;
+    if (!try relate.eq(s.table, goal[0].term(), (try written(s, bound[0].term())).value)) {
+        return error.InconsistentBound;
+    }
     return .{ .value = try s.ts.list(bound[1..]), .expected = try s.ts.list(goal[1..]) };
 }
 
@@ -513,7 +570,10 @@ pub fn subject(s: anytype, p: Term) error{InvalidBoundGoal}!Term {
 /// `t`, where nothing but `t` itself can equal it.
 fn settled(s: anytype, t: Term) ?Term {
     const f = s.ts.flags(t);
-    return if (f.has_infer or f.has_alias or f.has_unevaluated or f.has_err or f.has_region or f.outer != 0) null else t;
+    return if (f.has_infer or f.has_alias or f.has_unevaluated or f.has_err or f.has_region or f.outer != 0)
+        null
+    else
+        t;
 }
 
 /// Whether the two are about one type as they are written.
@@ -546,7 +606,10 @@ fn written(s: anytype, t: Term) anyerror!Written {
     // Not another bound for each that has no end: the goal that asked gives up. The last goal that the limit allows
     // needs no value of a bound.
     if (r.status == .overflow and s.depth - s.rewritten < s.limit) return error.InferenceOverflow;
-    return if (r.status == .yes) .{ .value = value } else .{ .value = t, .open = r.status == .ambiguous and t.isLocal() };
+    return if (r.status == .yes)
+        .{ .value = value }
+    else
+        .{ .value = t, .open = r.status == .ambiguous and t.isLocal() };
 }
 
 /// `F: for<'a> FnOnce(&'a mut Self::W<'a>)` with the alias's value put in while `'a` is still the binder's own.
@@ -611,7 +674,8 @@ fn fits(s: anytype, goal: Term, declared: Term) anyerror!?bool {
     const aliases = &s.table.obligations;
     const mark = aliases.items.len;
     defer aliases.shrinkRetainingCapacity(mark);
-    const open = relate.generalizeValues(s.table, declared, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) null else err;
+    const open = relate.generalizeValues(s.table, declared, aliases, .refuse) catch |err|
+        return if (err == error.EscapingAliasBinder) null else err;
     return try relate.eq(s.table, goal, open);
 }
 
@@ -621,7 +685,9 @@ fn matches(s: anytype, g: Term, candidate: Term, form: Index.Form) anyerror!Matc
     switch (s.ts.get(g)) {
         .is_trait => |p| {
             if (c != .is_trait or c.is_trait.trait != p.trait or c.is_trait.polarity != p.polarity) return .no;
-            if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) return .no;
+            if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) {
+                return .no;
+            }
             return arguments(s, p.args, c.is_trait.args, form);
         },
         .is_projection => |p| {
@@ -650,7 +716,12 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
     const dst = s.ts.get(target).dynamic;
     const src = s.ts.get(t);
     if (src == .dynamic) {
-        if (dst.region != Term.re_erased and src.dynamic.region != Term.re_static and dst.region != src.dynamic.region) return error.ObjectOutlives;
+        if (dst.region != Term.re_erased and
+            src.dynamic.region != Term.re_static and
+            dst.region != src.dynamic.region)
+        {
+            return error.ObjectOutlives;
+        }
     } else {
         const sized = s.q.lang(.sized) orelse return error.MissingSized;
         const r = try s.require(sized, t);
@@ -661,7 +732,10 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
         const goal = try existential(s, t, p.term(), dst.regions);
         // Upcasting requires evidence on the object itself. Blanket impls
         // cannot supply a missing vtable segment.
-        const result = if (src == .dynamic) (try lookup(s, try root.instantiate(s, goal, true), t, .no_args)) orelse return root.no(goal) else try s.prove(goal);
+        const result = if (src == .dynamic)
+            (try lookup(s, try root.instantiate(s, goal, true), t, .no_args)) orelse return root.no(goal)
+        else
+            try s.prove(goal);
         if (result.status != .yes) return result;
     }
     return root.yes;

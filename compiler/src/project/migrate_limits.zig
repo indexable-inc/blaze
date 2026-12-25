@@ -9,6 +9,9 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Row = effects.Row;
 const apply = @import("recheck.zig").apply;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const testing = std.testing;
 
 const Promise = struct {
     checked: Row = 0,
@@ -46,15 +49,26 @@ const File = struct {
         if (t.faults().len != 0 or t.tag(.none) != .root) return error.InvalidSourceEdit;
         var f: File = .{ .view = view, .tree = t.*, .functions = &.{}, .defaults = 0, .closed = true };
         f.defaults = (try f.promise(t.as(.root, .none).attrs)).checked;
-        var list: std.ArrayList(Function) = .empty;
+        var list: ArrayList(Function) = .empty;
         for (1..t.len()) |i| {
             const n: syntax.Index = @fromBackingInt(@intCast(i));
             const tag = t.tag(n);
             // An external module or expansion can contain functions we cannot exempt here.
-            if ((tag == .item_mod and t.as(.item_mod, n).inline_ == .file) or tag == .item_macro_call or tag == .item_macro_rules or tag == .item_macro) f.closed = false;
+            if ((tag == .item_mod and t.as(.item_mod, n).inline_ == .file) or
+                tag == .item_macro_call or
+                tag == .item_macro_rules or
+                tag == .item_macro)
+            {
+                f.closed = false;
+            }
             if (tag != .item_fn) continue;
             const fun = t.as(.item_fn, n);
-            try list.append(a, .{ .node = n, .name = view.word(@backingInt(fun.name)), .promise = try f.promise(fun.attrs), .body = fun.body != .none });
+            try list.append(a, .{
+                .node = n,
+                .name = view.word(@backingInt(fun.name)),
+                .promise = try f.promise(fun.attrs),
+                .body = fun.body != .none,
+            });
         }
         f.functions = list.items;
         return f;
@@ -64,7 +78,7 @@ const File = struct {
         if (f.tree.tag(n) != .attr) return null;
         const path = f.tree.as(.path, f.tree.as(.attr, n).path);
         const parts = f.tree.list(path.segments);
-        if (parts.len != 2 or !std.mem.eql(u8, f.view.word(@backingInt(f.tree.token(parts[0]))), "blaze")) return null;
+        if (parts.len != 2 or !mem.eql(u8, f.view.word(@backingInt(f.tree.token(parts[0]))), "blaze")) return null;
         return effects.mark(f.view.word(@backingInt(f.tree.token(parts[1]))));
     }
 
@@ -108,7 +122,15 @@ const File = struct {
     fn verify(before: File, after: File) !void {
         if (before.functions.len != after.functions.len) return error.InvalidSourceEdit;
         for (before.functions, after.functions) |x, y| {
-            if (!std.mem.eql(u8, x.name, y.name) or x.body != y.body or !std.meta.eql(x.promise.effective(if (x.body) before.defaults else 0), y.promise.effective(if (y.body) after.defaults else 0))) return error.InvalidSourceEdit;
+            if (!mem.eql(u8, x.name, y.name) or
+                x.body != y.body or
+                !std.meta.eql(
+                    x.promise.effective(if (x.body) before.defaults else 0),
+                    y.promise.effective(if (y.body) after.defaults else 0),
+                ))
+            {
+                return error.InvalidSourceEdit;
+            }
         }
     }
 };
@@ -121,17 +143,23 @@ fn remaining(a: A, bytes: S) !S {
     const view = try tt.lex(a, syms, bytes, .blaze2027);
     const tags = view.tokens.tags;
     const starts = view.tokens.starts.?;
-    var edits: std.ArrayList(Edit) = .empty;
+    var edits: ArrayList(Edit) = .empty;
     var i: u32 = 3;
     while (i + 1 < tags.len) : (i += 1) {
-        if (tags[i - 1] != .colon_colon or !std.mem.eql(u8, view.word(i - 2), "blaze")) continue;
+        if (tags[i - 1] != .colon_colon or !mem.eql(u8, view.word(i - 2), "blaze")) continue;
         if (tags[i - 3] != .l_bracket and tags[i - 3] != .comma) continue;
         const m = effects.mark(view.word(i)) orelse continue;
         const bits = ~effects.limit(m);
         if (bits == 0) continue;
         const label = try attribute(a, bits, "limit(");
         const trusted = tags[i + 1] == .l_paren;
-        const text = if (trusted) try std.fmt.allocPrint(a, "{s},{s}", .{ label[0 .. label.len - 2], if (starts.at(i + 2) == starts.at(i + 1) + 1) @as(S, " ") else "" }) else label[0 .. label.len - 1];
+        const text = if (trusted)
+            try std.fmt.allocPrint(a, "{s},{s}", .{
+                label[0 .. label.len - 2],
+                if (starts.at(i + 2) == starts.at(i + 1) + 1) @as(S, " ") else "",
+            })
+        else
+            label[0 .. label.len - 1];
         const end = if (trusted) starts.at(i + 1) + 1 else starts.at(i) + view.word(i).len;
         try change(a, &edits, bytes, starts.at(i), end, text);
     }
@@ -139,7 +167,7 @@ fn remaining(a: A, bytes: S) !S {
 }
 
 fn attribute(a: A, bits: Row, prefix: S) !S {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     try out.appendSlice(a, prefix);
     var sep: S = "";
     for (std.enums.values(effects.Effect)) |e| {
@@ -152,7 +180,7 @@ fn attribute(a: A, bits: Row, prefix: S) !S {
     return out.items;
 }
 
-fn change(a: A, edits: *std.ArrayList(Edit), bytes: S, start: usize, end: usize, text: S) !void {
+fn change(a: A, edits: *ArrayList(Edit), bytes: S, start: usize, end: usize, text: S) !void {
     try edits.append(a, .{ .file = "", .original = bytes, .start = start, .end = end, .text = text });
 }
 
@@ -160,7 +188,7 @@ fn migrate(a: A, bytes: S) !S {
     const f = try File.parse(a, bytes);
     const scope = f.majority();
     const starts = f.view.tokens.starts.?;
-    var edits: std.ArrayList(Edit) = .empty;
+    var edits: ArrayList(Edit) = .empty;
     for (f.functions) |fun| {
         const item = f.tree.as(.item_fn, fun.node);
         const inherited = if (fun.body) scope else 0;
@@ -170,9 +198,9 @@ fn migrate(a: A, bytes: S) !S {
             const args = f.tree.as(.attr, n).args;
             if (effects.limit(m) == effects.all or args.start != args.end) continue;
             const at = starts.at(@backingInt(f.tree.token(n)));
-            const start = if (std.mem.lastIndexOfScalar(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
+            const start = if (mem.lastIndexOfScalar(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
             const end = starts.at(@backingInt(args.end)) + 1;
-            if (std.mem.trim(u8, bytes[start..at], " \t").len != 0 or end >= bytes.len or bytes[end] != '\n') continue;
+            if (mem.trim(u8, bytes[start..at], " \t").len != 0 or end >= bytes.len or bytes[end] != '\n') continue;
             try change(a, &edits, bytes, start, end + 1, "");
             local |= ~effects.limit(m);
         }
@@ -180,25 +208,30 @@ fn migrate(a: A, bytes: S) !S {
         const may = inherited & ~fun.promise.checked;
         if (deny == 0 and may == 0) continue;
         const at = starts.at(@backingInt(f.tree.token(fun.node)));
-        const start = if (std.mem.lastIndexOfScalar(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
+        const start = if (mem.lastIndexOfScalar(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
         const indent = bytes[start..at];
-        const pad = if (std.mem.trim(u8, indent, " \t").len == 0) indent else "";
-        var text: std.ArrayList(u8) = .empty;
+        const pad = if (mem.trim(u8, indent, " \t").len == 0) indent else "";
+        var text: ArrayList(u8) = .empty;
         if (deny != 0) try text.print(a, "{s}\n{s}", .{ try attribute(a, deny, "#[blaze::limit("), pad });
         if (may != 0) try text.print(a, "{s}\n{s}", .{ try attribute(a, may, "#[blaze::may("), pad });
         try change(a, &edits, bytes, at, at, text.items);
     }
     var prepend = scope != 0;
-    if (prepend) for (f.tree.list(f.tree.as(.root, .none).attrs)) |n| {
-        if (f.mark(n) != .sans_io) continue;
-        const start = starts.at(@backingInt(f.tree.token(n)));
-        const end = starts.at(@backingInt(f.tree.as(.attr, n).args.end)) + 1;
-        try change(a, &edits, bytes, start, end, try attribute(a, scope | effects.bit(.io), "#![blaze::limit("));
-        prepend = false;
-        break;
-    };
+    if (prepend) {
+        for (f.tree.list(f.tree.as(.root, .none).attrs)) |n| {
+            if (f.mark(n) != .sans_io) continue;
+            const start = starts.at(@backingInt(f.tree.token(n)));
+            const end = starts.at(@backingInt(f.tree.as(.attr, n).args.end)) + 1;
+            try change(a, &edits, bytes, start, end, try attribute(a, scope | effects.bit(.io), "#![blaze::limit("));
+            prepend = false;
+            break;
+        }
+    }
     const body = try remaining(a, try apply(a, bytes, edits.items));
-    const result = if (!prepend) body else try std.fmt.allocPrint(a, "{s}\n{s}", .{ try attribute(a, scope, "#![blaze::limit("), body });
+    const result = if (!prepend)
+        body
+    else
+        try std.fmt.allocPrint(a, "{s}\n{s}", .{ try attribute(a, scope, "#![blaze::limit("), body });
     try f.verify(try File.parse(a, result));
     return result;
 }
@@ -216,13 +249,13 @@ pub fn run(io: std.Io, args: []const S, out: *std.Io.Writer) !u8 {
             failed = true;
             continue;
         };
-        if (!std.mem.eql(u8, result, bytes)) try dir.writeFile(io, .{ .sub_path = path, .data = result });
+        if (!mem.eql(u8, result, bytes)) try dir.writeFile(io, .{ .sub_path = path, .data = result });
     }
     return @intFromBool(failed);
 }
 
 test "migration preserves every checked and trusted effect including exceptions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source =
         \\#[blaze::noalloc]
@@ -234,8 +267,8 @@ test "migration preserves every checked and trusted effect including exceptions"
         \\fn c() {}
     ;
     const result = try migrate(arena.allocator(), source);
-    try std.testing.expect(std.mem.startsWith(u8, result, "#![blaze::limit(alloc)]"));
-    try std.testing.expect(std.mem.indexOf(u8, result, "#[blaze::may(alloc)]") != null);
+    try testing.expect(mem.startsWith(u8, result, "#![blaze::limit(alloc)]"));
+    try testing.expect(mem.indexOf(u8, result, "#[blaze::may(alloc)]") != null);
     const method = try migrate(arena.allocator(), "impl T {\n    #[blaze::noalloc]\n    fn get(&self) {}\n}\n");
-    try std.testing.expectEqualStrings("#![blaze::limit(alloc)]\nimpl T {\n    fn get(&self) {}\n}\n", method);
+    try testing.expectEqualStrings("#![blaze::limit(alloc)]\nimpl T {\n    fn get(&self) {}\n}\n", method);
 }

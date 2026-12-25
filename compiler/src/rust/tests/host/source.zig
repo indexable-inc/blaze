@@ -11,6 +11,7 @@ const Image = @import("../../host/cache.zig").Image;
 const modules = @import("../../host/modules.zig");
 const expansion = @import("../../host/expansion.zig");
 const batch = @import("../../host/batch.zig");
+const fs = std.fs;
 
 test "rust.host supervised fixture" {
     const t = std.testing;
@@ -19,16 +20,34 @@ test "rust.host supervised fixture" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var runner = Runner{ .reads = &.{try std.fs.path.join(a, &.{ root, "dependency" })}, .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }) };
-    const image = try std.fs.path.join(a, &.{ root, "script.dylib" });
-    const src = try std.fs.path.join(a, &.{ root, "src" });
-    const out = try std.fs.path.join(a, &.{ root, "out" });
-    const build_root = try std.fs.path.join(a, &.{ src, "build.rs" });
+    var runner = Runner{
+        .reads = &.{try fs.path.join(a, &.{ root, "dependency" })},
+        .io = t.io,
+        .worker = try fs.path.join(a, &.{ root, "worker" }),
+    };
+    const image = try fs.path.join(a, &.{ root, "script.dylib" });
+    const src = try fs.path.join(a, &.{ root, "src" });
+    const out = try fs.path.join(a, &.{ root, "out" });
+    const build_root = try fs.path.join(a, &.{ src, "build.rs" });
     try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = build_root, .data = "fn main() {}" });
     var records = t.tmpDir(.{});
     defer records.cleanup();
     var cache = Cache{ .arena = a, .runner = runner, .store = records.dir };
-    const script = Unit{ .package = .{ .dir = src, .name = "example", .version = "1.0.0" }, .target = .{ .name = "build", .path = "build.rs", .kind = .build }, .crate_name = "build", .root = build_root, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    const script = Unit{
+        .package = .{ .dir = src, .name = "example", .version = "1.0.0" },
+        .target = .{ .name = "build", .path = "build.rs", .kind = .build },
+        .crate_name = "build",
+        .root = build_root,
+        .edition = .rust2021,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    };
     var helper = script;
     helper.target.kind = .lib;
     helper.package.dir = runner.reads[0];
@@ -36,7 +55,27 @@ test "rust.host supervised fixture" {
     build.dependencies = &.{.{ .unit = 0, .extern_name = "helper" }};
     const units = [_]Unit{ helper, build };
     const keys = try modules.plan(a, t.io, &units, &.{ null, null });
-    const given = [_]?Image{ null, .{ .module_id = keys[1], .run = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
+    const given = [_]?Image{
+        null,
+        .{
+            .module_id = keys[1],
+            .run = keys[1],
+            .library = image,
+            .reads = runner.reads,
+            .source = src,
+            .runtime = .{
+                .out_dir = out,
+                .cargo = "/tools/build",
+                .rustc_probe = "/tools/probe",
+                .rustdoc = "/tools/docs",
+                .jobs = 1,
+                .debug_info = true,
+                .opt_level = .@"0",
+                .profile = .debug,
+                .rustflags = &.{},
+            },
+        },
+    };
     const Session = @import("../../session.zig").Session;
     const Plan = @import("../../session.zig").Plan;
     var target = script;
@@ -68,7 +107,17 @@ test "rust.host supervised fixture" {
     try t.expectError(error.HostPlanAlreadyStarted, plan.prepareHost(a, &fresh, &plan_images));
     plan = try Plan.init(a, &plan_units, &.{3});
     const span: bridge.Span = @fromBackingInt(1);
-    const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .context = 0 };
+    const loc = server.Location{
+        .start = 0,
+        .end = 1,
+        .file = "caller.rs",
+        .local = null,
+        .parent = null,
+        .source = span,
+        .line = 1,
+        .column = 1,
+        .context = 0,
+    };
     const item = try expansion.fixtureInput(a, "pub struct Owner;");
     const request = batch.Request{ .index = 0, .globals = @splat(span), .spans = &.{loc}, .input = item };
     var attr = request;
@@ -76,8 +125,8 @@ test "rust.host supervised fixture" {
     attr.attribute = try expansion.fixtureInput(a, "mode = 42u32");
     var bang = request;
     bang.input = try expansion.fixtureInput(a, "r#type::path([1u8])");
-    const client = try std.fs.path.join(a, &.{ root, "client.dylib" });
-    const scratch = try std.fs.path.join(a, &.{ root, "macros" });
+    const client = try fs.path.join(a, &.{ root, "client.dylib" });
+    const scratch = try fs.path.join(a, &.{ root, "macros" });
     const calls = [_]batch.Request{ request, attr, bang };
     const packet = try batch.encode(a, &calls, src, scratch, runner.reads, &.{});
     const ran = try runner.expand(a, client, src, scratch, &.{}, packet);
@@ -90,15 +139,25 @@ test "rust.host supervised fixture" {
         frame.* = answer.expanded.frame;
     }
     try expansion.checkGenerated(a, &frames);
-    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ out, "result" }), .data = "changed" });
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ out, "result" }), .data = "changed" });
     try t.expectError(error.ChangedHostOutput, plan.prepareHost(a, &fresh, &plan_images));
-    const path = try std.fs.path.join(a, &.{ helper.package.dir, "edited.rs" });
-    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = "pub fn changed() {}", .flags = .{ .exclusive = true } });
+    const path = try fs.path.join(a, &.{ helper.package.dir, "edited.rs" });
+    try std.Io.Dir.cwd().writeFile(t.io, .{
+        .sub_path = path,
+        .data = "pub fn changed() {}",
+        .flags = .{ .exclusive = true },
+    });
     try t.expectError(error.StaleHostModule, plan.prepareHost(a, &cache, &plan_images));
     const applied = try result.apply(a, script);
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
-    try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
+    try t.expectError(
+        error.HostMemoryExceeded,
+        runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}),
+    );
     try t.expectEqualStrings("the limit of 256 MiB of memory", runner.diagnostic);
-    try t.expectError(error.HostTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
+    try t.expectError(
+        error.HostTimeExceeded,
+        runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}),
+    );
 }

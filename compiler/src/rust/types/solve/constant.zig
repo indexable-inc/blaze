@@ -52,7 +52,8 @@ pub fn written(q: anytype, d: Def) Error!Answer {
 }
 
 fn compute(q: anytype, d: Def) Error!Answer {
-    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err);
+    const args = fold.erase(q.types, try q.identity(d)) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err);
     const answer = try q.db.above.?.constant(q, d, args);
     return if (answer == .cycle) error.Cycle else answer;
 }

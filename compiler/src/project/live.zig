@@ -7,6 +7,8 @@ const Target = @import("../codegen/executable.zig").Target;
 const pool = @import("../fast/work_pool.zig");
 const general = @import("../fast/general.zig").general;
 const S = []const u8;
+const mem = std.mem;
+const testing = std.testing;
 
 const rules =
     \\pub struct World { pub ticks: u64, pub names: Vec<String>, pub kind: Kind }
@@ -70,23 +72,33 @@ const host =
 ;
 
 const Trial = struct {
-    a: std.mem.Allocator,
-    tmp: std.testing.TmpDir,
+    a: mem.Allocator,
+    tmp: testing.TmpDir,
     dir: S,
     lease: pool.SharedPoolLease,
     lib: Library,
 
-    fn open(t: *Trial, a: std.mem.Allocator) !void {
-        const io = std.testing.io;
+    fn open(t: *Trial, a: mem.Allocator) !void {
+        const io = testing.io;
         if (Target.host != .aarch64_macos) return error.SkipZigTest;
         const source = try @import("../rust/session.zig").pinned(a);
         std.Io.Dir.cwd().access(io, source, .{}) catch return error.SkipZigTest;
-        t.* = .{ .a = a, .tmp = std.testing.tmpDir(.{}), .dir = undefined, .lease = undefined, .lib = undefined };
+        t.* = .{ .a = a, .tmp = testing.tmpDir(.{}), .dir = undefined, .lease = undefined, .lib = undefined };
         errdefer t.tmp.cleanup();
         for ([_]S{ "rules/src", "host/src" }) |dir| try t.tmp.dir.createDirPath(io, dir);
         const live = try std.Io.Dir.cwd().realPathFileAlloc(io, "../packages/live", a);
-        try t.tmp.dir.writeFile(io, .{ .sub_path = "rules/Cargo.toml", .data = "[package]\nname='rules'\nversion='1.0.0'\nedition='2024'\n[workspace]\n" });
-        try t.tmp.dir.writeFile(io, .{ .sub_path = "host/Cargo.toml", .data = try std.fmt.allocPrint(a, "[package]\nname='host'\nversion='1.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrules={{path='../rules'}}\nblaze-live={{path='{s}'}}\n", .{live}) });
+        try t.tmp.dir.writeFile(io, .{
+            .sub_path = "rules/Cargo.toml",
+            .data = "[package]\nname='rules'\nversion='1.0.0'\nedition='2024'\n[workspace]\n",
+        });
+        try t.tmp.dir.writeFile(io, .{
+            .sub_path = "host/Cargo.toml",
+            .data = try std.fmt.allocPrint(
+                a,
+                "[package]\nname='host'\nversion='1.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrules={{path='../rules'}}\nblaze-live={{path='{s}'}}\n",
+                .{live},
+            ),
+        });
         t.dir = try t.tmp.dir.realPathFileAlloc(io, ".", a);
         t.lease = try pool.acquirePool(io, 4);
         errdefer t.lease.release();
@@ -108,11 +120,25 @@ const Trial = struct {
     }
 
     fn buildFor(t: *Trial, target: Target, package: S, text: S, output: ?S) !Got {
-        const io = std.testing.io;
-        try t.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(t.a, "{s}/src/{s}.rs", .{ package, if (std.mem.eql(u8, package, "host")) "main" else "lib" }), .data = text });
+        const io = testing.io;
+        try t.tmp.dir.writeFile(io, .{
+            .sub_path = try std.fmt.allocPrint(t.a, "{s}/src/{s}.rs", .{
+                package,
+                if (mem.eql(u8, package, "host")) "main" else "lib",
+            }),
+            .data = text,
+        });
         var said: std.Io.Writer.Allocating = .init(t.a);
         const dir = try std.fs.path.join(t.a, &.{ t.dir, package });
-        const made = try commands.make(t.a, io, dir, &t.lib, .{ .dir = dir, .output = output, .target = target }, t.lease.pool, &said.writer);
+        const made = try commands.make(
+            t.a,
+            io,
+            dir,
+            &t.lib,
+            .{ .dir = dir, .output = output, .target = target },
+            t.lease.pool,
+            &said.writer,
+        );
         return if (made.status == 0) .{ .made = made } else .{ .refused = said.written() };
     }
 };
@@ -121,12 +147,12 @@ const Got = union(enum) { made: commands.Made, refused: S };
 
 fn expectBuilt(x: Got) !commands.Made {
     if (x == .refused) std.debug.print("{s}", .{x.refused});
-    try std.testing.expect(x == .made);
+    try testing.expect(x == .made);
     return x.made;
 }
 
 test "rust.live a program replaces its code, catches its panics, and refuses another layout" {
-    const t = std.testing;
+    const t = testing;
     confined.supported() catch return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -137,8 +163,14 @@ test "rust.live a program replaces its code, catches its panics, and refuses ano
 
     var files: [3]S = undefined;
     for ([_]S{
-        try std.mem.replaceOwned(u8, a, rules, "BY: u64 = 1", "BY: u64 = 1000"),
-        try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, rules, "ticks: u64", "ticks: u32"), "BY: u64", "BY: u32"),
+        try mem.replaceOwned(u8, a, rules, "BY: u64 = 1", "BY: u64 = 1000"),
+        try mem.replaceOwned(
+            u8,
+            a,
+            try mem.replaceOwned(u8, a, rules, "ticks: u64", "ticks: u32"),
+            "BY: u64",
+            "BY: u32",
+        ),
         rules,
     }, [_]usize{ 1, 2, 0 }) |text, i| {
         files[i] = try std.fmt.allocPrint(a, "{s}/host/{d}.dylib", .{ trial.dir, i });
@@ -158,7 +190,7 @@ test "rust.live a program replaces its code, catches its panics, and refuses ano
         \\fn main() {}
     , null);
     try t.expect(borrowed == .refused);
-    try t.expect(std.mem.find(u8, borrowed.refused, "borrow") != null);
+    try t.expect(mem.find(u8, borrowed.refused, "borrow") != null);
     // The program is held to the same types as the module.
     const typed = try trial.build("host",
         \\use blaze_live::Live;
@@ -167,27 +199,49 @@ test "rust.live a program replaces its code, catches its panics, and refuses ano
     , null);
     try t.expect(typed == .refused);
     errdefer std.debug.print("{s}", .{typed.refused});
-    try t.expect(std.mem.find(u8, typed.refused, "the entry's argument 1.names[..] is `&str`, and a module cannot share that") != null);
+    try t.expect(mem.find(
+        u8,
+        typed.refused,
+        "the entry's argument 1.names[..] is `&str`, and a module cannot share that",
+    ) != null);
 }
 
 test "rust.live what std does behind a module's back is refused with the call that starts it" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var trial: Trial = undefined;
     try trial.open(arena.allocator());
     defer trial.close();
     for ([_]struct { S, S }{
-        .{ "fn log(n: &u32) { println!(\"{n}\"); } #[blaze::module] pub fn step(n: &mut u32) { log(n); }", "step -> log -> _print -> .. -> " },
-        .{ "#[blaze::module] pub fn step(n: &mut u32) { std::thread::spawn(|| 1).join().unwrap(); }", "step -> spawn -> .. -> pthread_create: " },
-        .{ "#[blaze::module] pub fn step(n: &mut u32) { let _ = std::time::Instant::now(); }", "step -> now -> .. -> clock_gettime: " },
-        .{ "use std::collections::HashMap; pub struct World { map: HashMap<u8, u8> } #[blaze::module] pub fn step(world: &mut World) {}", "step's argument 1.map." },
-        .{ "pub struct World { hooks: Vec<Box<dyn Fn(u8) -> u8>> } #[blaze::module] pub fn step(world: &mut World) {}", "step's argument 1.hooks[..][..] is `dyn " },
-        .{ "use std::sync::atomic::{AtomicU32, Ordering}; static N: AtomicU32 = AtomicU32::new(0); #[blaze::module] pub fn step(n: &mut u32) { *n = N.fetch_add(1, Ordering::Relaxed); }", "`rules::N`, a static that can change" },
+        .{
+            "fn log(n: &u32) { println!(\"{n}\"); } #[blaze::module] pub fn step(n: &mut u32) { log(n); }",
+            "step -> log -> _print -> .. -> ",
+        },
+        .{
+            "#[blaze::module] pub fn step(n: &mut u32) { std::thread::spawn(|| 1).join().unwrap(); }",
+            "step -> spawn -> .. -> pthread_create: ",
+        },
+        .{
+            "#[blaze::module] pub fn step(n: &mut u32) { let _ = std::time::Instant::now(); }",
+            "step -> now -> .. -> clock_gettime: ",
+        },
+        .{
+            "use std::collections::HashMap; pub struct World { map: HashMap<u8, u8> } #[blaze::module] pub fn step(world: &mut World) {}",
+            "step's argument 1.map.",
+        },
+        .{
+            "pub struct World { hooks: Vec<Box<dyn Fn(u8) -> u8>> } #[blaze::module] pub fn step(world: &mut World) {}",
+            "step's argument 1.hooks[..][..] is `dyn ",
+        },
+        .{
+            "use std::sync::atomic::{AtomicU32, Ordering}; static N: AtomicU32 = AtomicU32::new(0); #[blaze::module] pub fn step(n: &mut u32) { *n = N.fetch_add(1, Ordering::Relaxed); }",
+            "`rules::N`, a static that can change",
+        },
     }) |case| {
         const got = try trial.build("rules", case[0], null);
         errdefer std.debug.print("{s}\n{s}\n", .{ case[0], if (got == .refused) got.refused else "built" });
         try t.expect(got == .refused);
-        try t.expect(std.mem.find(u8, got.refused, case[1]) != null);
+        try t.expect(mem.find(u8, got.refused, case[1]) != null);
     }
 }

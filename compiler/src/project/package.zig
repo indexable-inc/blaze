@@ -18,6 +18,11 @@ const S = []const u8;
 const path = std.fs.path;
 
 pub const Unit = graph.Unit;
+const os_fast = @import("../fast/os_fast.zig");
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const fmt = std.fmt;
+const mem = std.mem;
 
 pub const Options = struct {
     dir: S,
@@ -66,17 +71,26 @@ pub const Ready = struct {
     pub fn of(a: A, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Ready {
         const start = now();
         const meter = Meter.start(.thread);
-        const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)}) else try graph.plan(a, cache, o.dir, o.graph);
+        const units = if (o.file) |name|
+            try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)})
+        else
+            try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
         const requested = switch (o.goal) {
-            .main => if (o.file != null) try session.mainUnits(a, units, o.dir) else try mainOf(a, units, try graph.chosenDirs(a, cache, o.dir)),
-            .items => if (o.file != null) try session.mainUnits(a, units, o.dir) else try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
+            .main => if (o.file != null)
+                try session.mainUnits(a, units, o.dir)
+            else
+                try mainOf(a, units, try graph.chosenDirs(a, cache, o.dir)),
+            .items => if (o.file != null)
+                try session.mainUnits(a, units, o.dir)
+            else
+                try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
             .targets => try targetRoots(a, units, o.graph.testing),
         };
         var plan = try session.Plan.init(a, units, requested);
         // Ready.half also needs roots on the host for the macros the tests use.
         const main = if (o.goal == .targets and o.graph.testing) blk: {
-            var needed: std.ArrayList(usize) = .empty;
+            var needed: ArrayList(usize) = .empty;
             for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
             break :blk needed.items;
         } else requested;
@@ -88,7 +102,7 @@ pub const Ready = struct {
         plan.scoring = true;
         const planned = @max(1, now() - start);
         const instructions = meter.spent();
-        var roots: std.ArrayList(S) = .empty;
+        var roots: ArrayList(S) = .empty;
         try roots.appendSlice(a, o.roots);
         const reaches: []const files.Reach = if (o.roots.len == 0) try files.reaches(a, cache.io, units) else &.{};
         if (scripts) |from| switch (from) {
@@ -105,10 +119,19 @@ pub const Ready = struct {
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
         for (main) |i| whole.update(&keys[i]);
-        return .{ .plan = plan, .roots = main, .sources = roots.items, .reaches = reaches, .graph_ns = planned, .graph_instructions = instructions, .inputs = whole.final(), .keys = keys };
+        return .{
+            .plan = plan,
+            .roots = main,
+            .sources = roots.items,
+            .reaches = reaches,
+            .graph_ns = planned,
+            .graph_instructions = instructions,
+            .inputs = whole.final(),
+            .keys = keys,
+        };
     }
 
-    pub fn reader(ready: Ready, io: std.Io) files.Reader {
+    pub fn reader(ready: Ready, io: Io) files.Reader {
         return .{ .io = io, .roots = ready.sources, .units = ready.reaches };
     }
 
@@ -116,8 +139,8 @@ pub const Ready = struct {
     pub fn half(ready: Ready, a: A, triple: S, faces: []const ?S) !Ready {
         var out = ready;
         out.plan = try ready.plan.half(a, triple, faces);
-        var roots: std.ArrayList(usize) = .empty;
-        for (ready.roots) |i| if (std.mem.eql(u8, ready.plan.units[i].triple, triple)) try roots.append(a, i);
+        var roots: ArrayList(usize) = .empty;
+        for (ready.roots) |i| if (mem.eql(u8, ready.plan.units[i].triple, triple)) try roots.append(a, i);
         // A macro crate asked about as if for another system.
         if (roots.items.len == 0) return error.UnitOfAnotherSystem;
         out.roots = roots.items;
@@ -125,21 +148,48 @@ pub const Ready = struct {
     }
 
     /// `lib` is null only in tests that have no library. `witness` hears of every file that is read.
-    pub fn open(ready: Ready, a: A, lib: ?*const Library, io: std.Io, o: Options, witness: ?*files.Witness) !Package {
+    pub fn open(ready: Ready, a: A, lib: ?*const Library, io: Io, o: Options, witness: ?*files.Witness) !Package {
         var plan = ready.plan;
         var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
         if (lib == null) front.lane = .init(o.backing);
         errdefer front.lane.deinit();
         var from = ready.reader(io);
         from.witness = witness;
-        if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, from, o.pool.?);
+        if (o.kept) |kept| {
+            kept.library.dependencies = try .put(
+                a,
+                general,
+                kept.library,
+                &plan,
+                ready.keys,
+                &front,
+                kept.published,
+                from,
+                o.pool.?,
+            );
+        }
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
         // A verdict can need the exact source for line and column queries even without a settled record.
         plan.shown = if (o.kept != null or plan.again or witness != null) .kept else .read;
-        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?.threadCount()) else false;
-        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, from, held) else _ = try files.build(&plan, &front, from, o.pool);
-        return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
+        const mapped = if (o.program) |p|
+            try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?.threadCount())
+        else
+            false;
+        if (mapped) {} else if (o.held) |held| {
+            try held.shared.build(&plan, ready.keys, &front, from, held);
+        } else {
+            _ = try files.build(&plan, &front, from, o.pool);
+        }
+        return .{
+            .plan = plan,
+            .front = front,
+            .roots = ready.roots,
+            .graph_ns = ready.graph_ns,
+            .graph_instructions = ready.graph_instructions,
+            .inputs = ready.inputs,
+            .keys = ready.keys,
+        };
     }
 };
 
@@ -159,7 +209,13 @@ pub const Package = struct {
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
         var ready: Ready = try .of(a, cache, scripts, o);
         if (o.unless != 0 and ready.inputs == o.unless) return error.Unchanged;
-        if (ready.plan.mixed(o.graph.target)) ready = try ready.half(a, o.graph.target, try (o.faces orelse return error.UnitOfAnotherSystem).of(a, &ready, o));
+        if (ready.plan.mixed(o.graph.target)) {
+            ready = try ready.half(
+                a,
+                o.graph.target,
+                try (o.faces orelse return error.UnitOfAnotherSystem).of(a, &ready, o),
+            );
+        }
         return ready.open(a, lib, cache.io, o, null);
     }
 
@@ -177,18 +233,23 @@ pub const Package = struct {
 
     /// The same as `crates`, without whether each is whole.
     pub fn made(p: *const Package, a: A) ![]const *const names.Crate {
-        var out: std.ArrayList(*const names.Crate) = .empty;
+        var out: ArrayList(*const names.Crate) = .empty;
         for (p.plan.built) |c| if (c) |crate| try out.append(a, crate);
         return out.items;
     }
 
     /// Every crate of the plan, in build order.
     pub fn crates(p: *const Package, a: A) ![]const check.Root {
-        var out: std.ArrayList(check.Root) = .empty;
-        for (p.plan.built, 0..) |c, i| if (c) |crate| {
-            const why = if (p.plan.units[i].build_script) |script| (if (script < p.plan.why.len) p.plan.why[script] else "") else "";
-            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why });
-        };
+        var out: ArrayList(check.Root) = .empty;
+        for (p.plan.built, 0..) |c, i| {
+            if (c) |crate| {
+                const why = if (p.plan.units[i].build_script) |script|
+                    (if (script < p.plan.why.len) p.plan.why[script] else "")
+                else
+                    "";
+                try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why });
+            }
+        }
         return out.items;
     }
 };
@@ -199,10 +260,12 @@ fn targetRoots(a: A, units: []const Unit, testing: bool) ![]const usize {
     const roots = try a.alloc(usize, units.len);
     if (testing) {
         var n: usize = 0;
-        for (units, 0..) |u, i| if (u.harness or u.target.kind == .bin) {
-            roots[n] = i;
-            n += 1;
-        };
+        for (units, 0..) |u, i| {
+            if (u.harness or u.target.kind == .bin) {
+                roots[n] = i;
+                n += 1;
+            }
+        }
         if (n != 0) return roots[0..n];
     }
     // Keep checking packages with no tests before reporting that fact.
@@ -238,8 +301,14 @@ test "rust.check test roots include only the libraries needed by harnesses and i
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
     try tmp.dir.createDirPath(t.io, "derive/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/src/lib.rs", .data = "" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/Cargo.toml", .data = "[package]\nname='derive'\nversion='1.0.0'\n[lib]\nproc-macro=true\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest ++ "[dev-dependencies]\nderive={path='derive'}\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "derive/Cargo.toml",
+        .data = "[package]\nname='derive'\nversion='1.0.0'\n[lib]\nproc-macro=true\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = manifest ++ "[dev-dependencies]\nderive={path='derive'}\n",
+    });
     o.graph.host = "x86_64-unknown-linux-gnu";
     o.graph.target = "aarch64-apple-darwin";
     var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
@@ -260,18 +329,20 @@ test "rust.check test roots include only the libraries needed by harnesses and i
 
 /// A binary can have its own definitions even in a package with a library.
 fn itemRoots(a: A, units: []const Unit, dirs: []const S, member: ?S) ![]const usize {
-    var roots: std.ArrayList(usize) = .empty;
+    var roots: ArrayList(usize) = .empty;
     for (units, 0..) |u, i| {
         if (u.harness) continue;
-        if (member) |name| if (!std.mem.eql(u8, name, u.package.name)) continue;
+        if (member) |name| if (!mem.eql(u8, name, u.package.name)) continue;
         switch (u.target.kind) {
             .build, .@"test" => continue,
             .lib, .bin, .proc_macro => {},
         }
-        for (dirs) |dir| if (std.mem.eql(u8, u.package.dir, dir)) {
-            try roots.append(a, i);
-            break;
-        };
+        for (dirs) |dir| {
+            if (mem.eql(u8, u.package.dir, dir)) {
+                try roots.append(a, i);
+                break;
+            }
+        }
     }
     if (roots.items.len == 0) return error.NoItemTarget;
     return roots.items;
@@ -279,8 +350,13 @@ fn itemRoots(a: A, units: []const Unit, dirs: []const S, member: ?S) ![]const us
 
 /// `session.mainUnits` of each package. One that has only tests or examples gives none.
 fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
-    var out: std.ArrayList(usize) = .empty;
-    for (dirs) |dir| try out.appendSlice(a, session.mainUnits(a, units, dir) catch |err| if (err == error.NoTargets) continue else return err);
+    var out: ArrayList(usize) = .empty;
+    for (dirs) |dir| {
+        try out.appendSlice(
+            a,
+            session.mainUnits(a, units, dir) catch |err| if (err == error.NoTargets) continue else return err,
+        );
+    }
     return if (out.items.len == 0) error.NoTargets else out.items;
 }
 
@@ -288,8 +364,12 @@ fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
 fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
-    std.mem.replaceScalar(u8, crate_name, '-', '_');
-    for (crate_name, 0..) |c, i| if (c != '_' and !(if (i == 0) std.ascii.isAlphabetic(c) else std.ascii.isAlphanumeric(c))) return error.FileNameIsNoCrateName;
+    mem.replaceScalar(u8, crate_name, '-', '_');
+    for (crate_name, 0..) |c, i| {
+        if (c != '_' and !(if (i == 0) std.ascii.isAlphabetic(c) else std.ascii.isAlphanumeric(c))) {
+            return error.FileNameIsNoCrateName;
+        }
+    }
     const flags = try @import("../rust/package/cfg.zig").flags(o.target, .target);
     return .{
         .package = .{ .dir = dir, .name = name, .version = "0.0.0" },
@@ -297,9 +377,9 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
-        .edition = if (std.mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024,
+        .edition = if (mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024,
         .features = &.{},
-        .cfgs = if (o.testing) try std.mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
+        .cfgs = if (o.testing) try mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
         .env = &.{},
         .run_env = &.{},
         .dependencies = &.{},
@@ -314,25 +394,26 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
 pub fn configureRegistry(cache: *graph.Cache, root: S) !void {
     const a = cache.a;
     const config = try path.join(a, &.{ root, ".cargo", "config.toml" });
-    const bytes = std.Io.Dir.cwd().readFileAlloc(cache.io, config, a, .limited(1 << 20)) catch |err| switch (err) {
+    const bytes = Io.Dir.cwd().readFileAlloc(cache.io, config, a, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     const Mirror = @import("../rust/package/mirror.zig");
-    const mirror = try Mirror.parse(a, bytes, cache.online != null, @import("../fast/os_fast.zig").envVar, &cache.note) orelse return;
+    const mirror = try Mirror.parse(a, bytes, cache.online != null, os_fast.envVar, &cache.note) orelse return;
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(mirror.base, &digest, .{});
-    const base = try path.join(a, &.{ try files.corpus(a), "mirrors", &std.fmt.bytesToHex(digest, .lower) });
+    const base = try path.join(a, &.{ try files.corpus(a), "mirrors", &fmt.bytesToHex(digest, .lower) });
     cache.index_dir = try path.join(a, &.{ base, "index" });
     cache.src_dir = try path.join(a, &.{ base, "src" });
     cache.mirror = mirror;
 }
 
-fn registryFailure(cache: *const graph.Cache, err: anyerror, w: *std.Io.Writer) anyerror {
+fn registryFailure(cache: *const graph.Cache, err: anyerror, w: *Io.Writer) anyerror {
     if (cache.note.len != 0) w.print("{s}", .{cache.note}) catch return error.WriteFailed;
     if (err == error.RegistryUnauthorized or err == error.RegistryForbidden) {
         const name = if (cache.mirror) |m| m.name else "crates.io";
-        w.print("{s} for registry {s}\n", .{ if (err == error.RegistryUnauthorized) "401" else "403", name }) catch return error.WriteFailed;
+        w.print("{s} for registry {s}\n", .{ if (err == error.RegistryUnauthorized) "401" else "403", name }) catch
+            return error.WriteFailed;
     }
     return err;
 }
@@ -348,16 +429,16 @@ test "rust.package sparse mirror reports only status and registry name on denial
         .mirror = .{ .name = "test-mirror", .base = "https://mirror.invalid/", .token = "synthetic" },
     };
     var buf: [128]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
+    var writer = Io.Writer.fixed(&buf);
     try t.expect(registryFailure(&cache, error.RegistryUnauthorized, &writer) == error.RegistryUnauthorized);
     try t.expectEqualStrings("401 for registry test-mirror\n", writer.buffered());
 }
 
 /// Fetches what the plan of `dir` needs and is not here, each source checked against its checksum in the index.
 /// Call it only after a plan failed, so that a command with all of its sources stays offline.
-pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Writer) !void {
+pub fn fetchMissing(a: A, io: Io, dir: S, o: graph.Options, w: *Io.Writer) !void {
     const corpus = @import("../rust/package/corpus.zig");
-    var env = try @import("../fast/os_fast.zig").environment(a);
+    var env = try os_fast.environment(a);
     try env.put("GIT_TERMINAL_PROMPT", "0");
     var said = false;
     while (true) {
@@ -370,19 +451,34 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
         if (cache.note.len != 0 and !said) try w.print("{s}", .{cache.note});
         said = true;
         cache.note = "";
-        try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
-        corpus.install(a, io, path.dirname(cache.src_dir) orelse return error.MissingRegistrySource, cache.src_dir, &cache, missing, w) catch |err| return registryFailure(&cache, err, w);
+        try Io.Dir.cwd().createDirPath(io, cache.src_dir);
+        corpus.install(
+            a,
+            io,
+            path.dirname(cache.src_dir) orelse return error.MissingRegistrySource,
+            cache.src_dir,
+            &cache,
+            missing,
+            w,
+        ) catch |err| return registryFailure(&cache, err, w);
     }
 }
 
 /// Published sources that were fetched before. Nothing here reaches the network. See `graph.Cache.until`.
-pub fn registry(a: A, io: std.Io, until: ?S) !graph.Cache {
+pub fn registry(a: A, io: Io, until: ?S) !graph.Cache {
     const home = try files.corpus(a);
-    return .{ .until = until, .a = a, .io = io, .home = @import("../fast/os_fast.zig").home(), .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+    return .{
+        .until = until,
+        .a = a,
+        .io = io,
+        .home = os_fast.home(),
+        .src_dir = try path.join(a, &.{ home, "src" }),
+        .index_dir = try path.join(a, &.{ home, "index" }),
+    };
 }
 
 /// See `graph.from_cargo`. `dirs` are the root and packages below it that its workspace leaves out.
-pub fn fromCargo(a: A, io: std.Io, dirs: []const S, compare: bool, w: *std.Io.Writer) !u8 {
+pub fn fromCargo(a: A, io: Io, dirs: []const S, compare: bool, w: *Io.Writer) !u8 {
     if (!compare) {
         try graph.from_cargo.convert(a, io, dirs[0], dirs[1..], w);
         return 0;
@@ -392,14 +488,16 @@ pub fn fromCargo(a: A, io: std.Io, dirs: []const S, compare: bool, w: *std.Io.Wr
     return graph.from_cargo.compare(a, &cache, dirs[0], w);
 }
 
-pub fn lock(a: A, io: std.Io, dir: S, w: *std.Io.Writer) !void {
+pub fn lock(a: A, io: Io, dir: S, w: *Io.Writer) !void {
     var cache = try registry(a, io, null);
     defer if (cache.note.len != 0) w.print("{s}\n", .{cache.note}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     graph.updateLock(a, &cache, dir) catch |err| {
-        if (err != error.MissingIndex and err != error.MissingRegistrySource and err != error.VersionConflict) return err;
+        if (err != error.MissingIndex and err != error.MissingRegistrySource and err != error.VersionConflict) {
+            return err;
+        }
         cache = try registry(a, io, null);
-        var env = try @import("../fast/os_fast.zig").environment(a);
+        var env = try os_fast.environment(a);
         try env.put("GIT_TERMINAL_PROMPT", "0");
         cache.download = .{ .allocator = general, .log = w, .env = &env };
         try graph.updateLock(a, &cache, dir);
@@ -415,15 +513,29 @@ test "rust.check a source names files of its own workspace alone, and only a mem
     const a = arena.allocator();
     const links = @import("builtin").os.tag != .windows;
     const package = "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n";
-    // Published, though it lies in the workspace, left out of the workspace, and one from elsewhere that says it is a member.
+    // Published, though it lies in the workspace, left out of the workspace, and one from elsewhere that says it is a
+    // member.
     const guests = [_]S{ "ws/src/guest-1.0.0", "ws/apart", "away" };
-    for ([_]S{ "ws/app/src", "ws/assets/.cache", "ws/.git", "ws/deep/er", "ws-other", "ws/src/guest-1.0.0/src", "ws/apart/src", "away/src" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_]S{
+        "ws/app/src", "ws/assets/.cache",       "ws/.git",      "ws/deep/er",
+        "ws-other",   "ws/src/guest-1.0.0/src", "ws/apart/src", "away/src",
+    }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+    }
     for ([_][2]S{
         .{ "ws/Cargo.toml", "[workspace]\nmembers=['app']\nexclude=['apart']\n" },
-        .{ "ws/app/Cargo.toml", try std.fmt.allocPrint(a, package ++ "[dependencies]\nguest={{path='../src/guest-1.0.0'}}\napart={{path='../apart'}}\naway={{path='../../away'}}\n", .{"app"}) },
-        .{ "ws/src/guest-1.0.0/Cargo.toml", try std.fmt.allocPrint(a, package, .{"guest"}) },
-        .{ "ws/apart/Cargo.toml", try std.fmt.allocPrint(a, package, .{"apart"}) },
-        .{ "away/Cargo.toml", try std.fmt.allocPrint(a, package ++ "workspace='../ws'\n", .{"away"}) },
+        .{
+            "ws/app/Cargo.toml",
+            try fmt.allocPrint(
+                a,
+                package ++
+                    "[dependencies]\nguest={{path='../src/guest-1.0.0'}}\napart={{path='../apart'}}\naway={{path='../../away'}}\n",
+                .{"app"},
+            ),
+        },
+        .{ "ws/src/guest-1.0.0/Cargo.toml", try fmt.allocPrint(a, package, .{"guest"}) },
+        .{ "ws/apart/Cargo.toml", try fmt.allocPrint(a, package, .{"apart"}) },
+        .{ "away/Cargo.toml", try fmt.allocPrint(a, package ++ "workspace='../ws'\n", .{"away"}) },
         .{ "ws/assets/a.txt", "text" },
         .{ "ws/assets/part.rs", "pub mod inner; pub fn part() {}" },
         .{ "ws/assets/inner.rs", "" },
@@ -445,15 +557,27 @@ test "rust.check a source names files of its own workspace alone, and only a mem
         .{ "../../away/src", "ws/assets/turn", true },
         .{ "../../assets", "ws/src/guest-1.0.0/assets", true },
     }) |link| try tmp.dir.symLink(t.io, link[0], link[1], .{ .is_directory = link[2] });
-    const macros = "#[rustc_builtin_macro] macro_rules! include_str { () => {} } #[rustc_builtin_macro] macro_rules! include_bytes { () => {} } #[rustc_builtin_macro] macro_rules! include { () => {} }\n";
+    const macros =
+        "#[rustc_builtin_macro] macro_rules! include_str { () => {} } #[rustc_builtin_macro] macro_rules! include_bytes { () => {} } #[rustc_builtin_macro] macro_rules! include { () => {} }\n";
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ root, "ws", "src" }), .index_dir = root };
+    var cache: graph.Cache = .{
+        .until = null,
+        .a = a,
+        .io = t.io,
+        .src_dir = try path.join(a, &.{ root, "ws", "src" }),
+        .index_dir = root,
+    };
     const outside = "outside the workspace";
     const own = "outside this package";
     // The package, its source, why it is refused, and whether it needs links.
     const Case = struct { S, S, ?S, bool };
     for ([_]Case{
-        .{ "ws/app", "fn f() { include_str!(\"../../assets/a.txt\"); include_bytes!(\"../../assets/a.txt\"); }", null, false },
+        .{
+            "ws/app",
+            "fn f() { include_str!(\"../../assets/a.txt\"); include_bytes!(\"../../assets/a.txt\"); }",
+            null,
+            false,
+        },
         .{ "ws/app", "include!(\"../../assets/item.rs\"); fn f() { item() }", null, false },
         .{ "ws/app", "#[path = \"../../assets/part.rs\"] mod part; fn f() { part::part() }", null, false },
         .{ "ws/app", "mod linked; fn f() { linked::item() }", null, true },
@@ -482,18 +606,29 @@ test "rust.check a source names files of its own workspace alone, and only a mem
     }) |case| {
         if (case[3] and !links) continue;
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
-        for (guests ++ .{"ws/app"}) |dir| try tmp.dir.writeFile(t.io, .{ .sub_path = try std.mem.concat(a, u8, &.{ dir, "/src/lib.rs" }), .data = if (std.mem.eql(u8, dir, case[0])) try std.mem.concat(a, u8, &.{ macros, case[1] }) else "" });
-        const o: Options = .{ .dir = try path.join(a, &.{ root, "ws", "app" }), .backing = t.allocator, .goal = .targets };
+        for (guests ++ .{"ws/app"}) |dir| {
+            try tmp.dir.writeFile(t.io, .{
+                .sub_path = try mem.concat(a, u8, &.{ dir, "/src/lib.rs" }),
+                .data = if (mem.eql(u8, dir, case[0])) try mem.concat(a, u8, &.{ macros, case[1] }) else "",
+            });
+        }
+        const o: Options = .{
+            .dir = try path.join(a, &.{ root, "ws", "app" }),
+            .backing = t.allocator,
+            .goal = .targets,
+        };
         var p = try (try Ready.of(a, &cache, null, o)).open(a, null, t.io, o, null);
         defer p.release();
         var refused: usize = 0;
-        for (p.plan.built) |built| for (if (built) |c| c.faults() else &.{}) |f| {
-            errdefer std.debug.print("{t}: {s}\n", .{ f.code, f.text });
-            try t.expect(f.code != .missing_file);
-            if (f.code != .refused_file) continue;
-            refused += 1;
-            try t.expect(std.mem.find(u8, f.text, case[2] orelse return error.Refused) != null);
-        };
+        for (p.plan.built) |built| {
+            for (if (built) |c| c.faults() else &.{}) |f| {
+                errdefer std.debug.print("{t}: {s}\n", .{ f.code, f.text });
+                try t.expect(f.code != .missing_file);
+                if (f.code != .refused_file) continue;
+                refused += 1;
+                try t.expect(mem.find(u8, f.text, case[2] orelse return error.Refused) != null);
+            }
+        }
         try t.expectEqual(@as(usize, @intFromBool(case[2] != null)), refused);
     }
 }

@@ -5,6 +5,8 @@ const A = std.mem.Allocator;
 const Function = ssa.Function;
 const Inst = ssa.Inst;
 const NONE = ssa.NONE;
+const mem = std.mem;
+const testing = std.testing;
 
 /// Lets a callee that cannot unwind return without its landing pad. The caller of this rebuilds
 /// the predecessors, which leaves the pad unreachable.
@@ -14,7 +16,8 @@ pub fn dropPad(f: *Function, call: usize) void {
     f.insts.items(.rhs)[call + 1] = NONE;
 }
 
-/// Whether a function of the C library returns whatever happens. It calls nothing of the program, so no panic starts below it.
+/// Whether a function of the C library returns whatever happens. It calls nothing of the program, so no panic starts
+/// below it.
 pub fn returns(symbol: []const u8) bool {
     return library.has(symbol);
 }
@@ -30,9 +33,10 @@ pub fn heapOrigin(m: *const ssa.Module, role: ssa.SystemHeap, body: []Inst) void
 }
 
 const library = std.StaticStringMap(ssa.SystemHeap).initComptime(.{
-    .{ "memcpy", .unknown },         .{ "memmove", .unknown },       .{ "memset", .unknown },  .{ "memcmp", .unknown },
-    .{ "bcmp", .unknown },           .{ "memchr", .unknown },        .{ "memrchr", .unknown }, .{ "strlen", .unknown },
-    .{ "malloc", .allocate },        .{ "calloc", .unknown },        .{ "realloc", .unknown }, .{ "reallocf", .unknown },
+    .{ "memcpy", .unknown },         .{ "memmove", .unknown },       .{ "memset", .unknown },
+    .{ "memcmp", .unknown },         .{ "bcmp", .unknown },          .{ "memchr", .unknown },
+    .{ "memrchr", .unknown },        .{ "strlen", .unknown },        .{ "malloc", .allocate },
+    .{ "calloc", .unknown },         .{ "realloc", .unknown },       .{ "reallocf", .unknown },
     .{ "posix_memalign", .unknown }, .{ "aligned_alloc", .unknown }, .{ "free", .release },
 });
 
@@ -41,7 +45,7 @@ const library = std.StaticStringMap(ssa.SystemHeap).initComptime(.{
 pub fn dropPads(a: A, m: *ssa.Module) !void {
     for (m.functions.items) |*f| {
         const ops = f.insts.items(.op);
-        if (std.mem.findScalar(ssa.Op, ops, .unwind) == null) continue;
+        if (mem.findScalar(ssa.Op, ops, .unwind) == null) continue;
         for (0..ops.len) |i| if (f.unwinds(i)) dropPad(f, i);
         try rebuildPreds(a, f);
         _ = try simplify(a, f, a, null);
@@ -97,9 +101,11 @@ pub fn split(a: A, f: *Function, edge: Edge) !ssa.BlockId {
     try f.block_preds.append(a, edge.from);
     try f.blocks.append(a, .{ .inst_start = start, .inst_end = start + 2, .preds_start = preds, .preds_len = 1 });
     var end = f.terminator(edge.from);
-    for (end.targets()) |target| if (target) |t| {
-        if (t.* == edge.to) t.* = new;
-    };
+    for (end.targets()) |target| {
+        if (target) |t| {
+            if (t.* == edge.to) t.* = new;
+        }
+    }
     f.insts.set(f.blocks.items[edge.from].inst_end - 1, end);
     renamePred(f, edge.to, edge.from, new);
     return new;
@@ -177,9 +183,11 @@ fn terminators(f: *const Function, terms: []Inst, dest: []u32, path: []u32) void
         for (path[0..len]) |id| dest[id] = target;
     }
     for (terms) |*t| {
-        for (t.targets()) |target| if (target) |id| {
-            id.* = dest[id.*];
-        };
+        for (t.targets()) |target| {
+            if (target) |id| {
+                id.* = dest[id.*];
+            }
+        }
         t.* = fold(f, t.*);
     }
 }
@@ -261,7 +269,12 @@ pub fn simplify(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
     defer move.copies.deinit(scratch);
     for (kept) |first| {
         const start: u32 = @intCast(out.insts.len);
-        out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .lhs = f.insts.items(.lhs)[f.blocks.items[first].inst_start], .aux = ids[first] });
+        out.insts.appendAssumeCapacity(.{
+            .op = .block,
+            .ty = .void,
+            .lhs = f.insts.items(.lhs)[f.blocks.items[first].inst_start],
+            .aux = ids[first],
+        });
         values[f.blocks.items[first].inst_start] = start;
         var block = first;
         while (continuation(terms, entries, block)) |next| : (block = next) try move.body(scratch, block, false);
@@ -328,15 +341,23 @@ const Move = struct {
             m.values[i] = first;
             return false;
         }
-        m.append(i, .{ .op = .phi, .ty = x.ty, .lhs = base, .rhs = @intCast(m.to.phi_incomings.items.len - base), .aux = m.ids[block] });
+        m.append(i, .{
+            .op = .phi,
+            .ty = x.ty,
+            .lhs = base,
+            .rhs = @intCast(m.to.phi_incomings.items.len - base),
+            .aux = m.ids[block],
+        });
         return true;
     }
 
     fn inst(m: *Move, i: u32, old: Inst) !void {
         var x = old;
-        for (x.targets()) |target| if (target) |block| {
-            block.* = m.ids[block.*];
-        };
+        for (x.targets()) |target| {
+            if (target) |block| {
+                block.* = m.ids[block.*];
+            }
+        }
         switch (x.op.operands()) {
             .arguments, .indirect => {
                 const args = m.from.call_args.items[x.lhs..][0..x.rhs];
@@ -379,7 +400,7 @@ fn result(a: A, m: *const ssa.Module, id: ssa.FnId, args: [3]u64) !?u64 {
 }
 
 test "a check stays beside a proof with an equal block, and still stops the program" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     for ([_]bool{ false, true }) |whole| {
         var m: ssa.Module = .{};
@@ -389,14 +410,14 @@ test "a check stays beside a proof with an equal block, and still stops the prog
         if (whole) {
             _ = try @import("driver.zig").optimizeModule(a, &m);
         } else for (m.functions.items) |*f| {
-            const traps = std.mem.countScalar(ssa.Op, f.insts.items(.op), .trap);
+            const traps = mem.countScalar(ssa.Op, f.insts.items(.op), .trap);
             try t.expectEqual(2, traps);
             try t.expect(try trust(a, f));
         }
         try ssa.validateModule(a, &m);
         for (m.functions.items, 0..) |*f, id| {
             // Only the check is left, and it is the one that stops: 5 is behind the length but inside the proof.
-            try t.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+            try t.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
             try t.expectEqual(6, try result(a, &m, @intCast(id), .{ 3, 4, 9 }));
             try t.expectEqual(null, try result(a, &m, @intCast(id), .{ 5, 4, 9 }));
         }
@@ -404,7 +425,7 @@ test "a check stays beside a proof with an equal block, and still stops the prog
 }
 
 test "every operation with a list of operands keeps it when its block joins another" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for (std.enums.values(ssa.Op)) |op| {
         switch (op.operands()) {
             .arguments, .indirect => {},
@@ -425,17 +446,17 @@ test "every operation with a list of operands keeps it when its block joins anot
         try f.blocks.appendSlice(a, &.{ .{ .inst_start = 0, .inst_end = 3 }, .{ .inst_start = 3, .inst_end = 7 } });
         // The first belongs to nobody, so a list left where it was is seen.
         try f.call_args.appendSlice(a, &.{ 4, 1, 4 });
-        try std.testing.expect(try simplify(a, &f, a, null));
-        try std.testing.expectEqual(1, f.blocks.items.len);
-        const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), op).?;
+        try testing.expect(try simplify(a, &f, a, null));
+        try testing.expectEqual(1, f.blocks.items.len);
+        const at = mem.findScalar(ssa.Op, f.insts.items(.op), op).?;
         const args = f.callArgsOf(at);
-        try std.testing.expectEqual(2, args.len);
-        for (args, [_]u64{ 7, 9 }) |v, want| try std.testing.expectEqual(want, f.constValueAt(v));
+        try testing.expectEqual(2, args.len);
+        for (args, [_]u64{ 7, 9 }) |v, want| try testing.expectEqual(want, f.constValueAt(v));
     }
 }
 
 test "functions that differ only in the mark of a trap stay two" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);

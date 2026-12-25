@@ -45,7 +45,8 @@ pub const Pool = struct {
         if (p.len == max or size == 0 or size % 4 != 0) return error.InvalidLength;
         if (msl.supported) {
             // MTLResourceStorageModeShared = 0
-            const buf = p.r.send(?Obj, p.device, "newBufferWithLength:options:", .{ size, @as(usize, 0) }) orelse return error.BufferAllocationFailed;
+            const buf = p.r.send(?Obj, p.device, "newBufferWithLength:options:", .{ size, @as(usize, 0) }) orelse
+                return error.BufferAllocationFailed;
             const ptr = p.r.send([*]align(4) u8, buf, "contents", .{});
             p.slots[p.len] = .{ .data = ptr[0..size], .buffer = buf };
         } else {
@@ -63,7 +64,12 @@ pub const Pool = struct {
         const page = std.heap.pageSize();
         for (buffers) |buf| {
             if (buf.len == 0 or buf.len % page != 0 or @intFromPtr(buf.ptr) % page != 0) return error.InvalidBuffer;
-            const obj = p.r.send(?Obj, p.device, "newBufferWithBytesNoCopy:length:options:deallocator:", .{ buf.ptr, buf.len, @as(usize, 0), @as(?Obj, null) }) orelse return error.BufferAllocationFailed;
+            const obj = p.r.send(?Obj, p.device, "newBufferWithBytesNoCopy:length:options:deallocator:", .{
+                buf.ptr,
+                buf.len,
+                @as(usize, 0),
+                @as(?Obj, null),
+            }) orelse return error.BufferAllocationFailed;
             p.slots[p.len] = .{ .data = @alignCast(buf), .buffer = obj };
             p.len += 1;
         }
@@ -101,7 +107,9 @@ pub const Pool = struct {
     /// Borrowed until deinit. The device is fixed per pool.
     pub fn pipeline(p: *Pool, source: []const u8, name: []const u8) !Obj {
         if (!msl.supported) return error.UnsupportedPlatform;
-        if (std.mem.findScalar(u8, source, 0) != null or std.mem.findScalar(u8, name, 0) != null) return error.InvalidGpuName;
+        if (std.mem.findScalar(u8, source, 0) != null or std.mem.findScalar(u8, name, 0) != null) {
+            return error.InvalidGpuName;
+        }
         const key = archive.blobKey(source, name, "metal", "").valId();
         if (p.pipes.get(key)) |pipe| return pipe;
         const scope = p.r.push();
@@ -128,12 +136,23 @@ pub const Pool = struct {
         if (!msl.supported) return error.UnsupportedPlatform;
         const b = p.batch orelse return error.NoBatch;
         const r = p.r;
-        if (count == 0 or count > std.math.maxInt(u32) or threads == 0 or threads > r.send(usize, pipe, "maxTotalThreadsPerThreadgroup", .{})) return error.InvalidLength;
+        if (count == 0 or
+            count > std.math.maxInt(u32) or
+            threads == 0 or
+            threads > r.send(usize, pipe, "maxTotalThreadsPerThreadgroup", .{}))
+        {
+            return error.InvalidLength;
+        }
         if (indices.len > max) return error.InvalidBuffer;
         for (indices) |i| if (i >= p.len) return error.InvalidBuffer;
         r.send(void, b.enc, "setComputePipelineState:", .{pipe});
-        for (indices, 0..) |slot, i| r.send(void, b.enc, "setBuffer:offset:atIndex:", .{ p.slots[slot].buffer, @as(usize, 0), i });
-        r.send(void, b.enc, "dispatchThreads:threadsPerThreadgroup:", .{ msl.Size{ .x = count }, msl.Size{ .x = threads } });
+        for (indices, 0..) |slot, i| {
+            r.send(void, b.enc, "setBuffer:offset:atIndex:", .{ p.slots[slot].buffer, @as(usize, 0), i });
+        }
+        r.send(void, b.enc, "dispatchThreads:threadsPerThreadgroup:", .{
+            msl.Size{ .x = count },
+            msl.Size{ .x = threads },
+        });
     }
 
     pub fn finish(p: *Pool) !f64 {

@@ -1,7 +1,6 @@
 //! Operations on 16 bytes, as the vector instructions that every engine has had since 2023.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
-const wasm = @import("wasm.zig");
 const Body = @import("wasm_body.zig").Body;
 const code = @import("wasm_op.zig");
 const V = ssa.ValueId;
@@ -195,6 +194,7 @@ const Inputs = struct {
         try b.address(in.ids[k]);
         try access(b, .load, 0);
     }
+
     fn word(in: Inputs, b: *Body, k: usize, t: ssa.IrType) !void {
         if (k >= in.ids.len) return error.InvalidWasmOperand;
         try b.get(in.ids[k], t);
@@ -413,6 +413,7 @@ fn operation(b: *Body, o: Op, aux: u32, in: Inputs) !void {
 fn keep(b: *Body) !void {
     try b.setLocal(b.vector);
 }
+
 fn kept(b: *Body) !void {
     try b.getLocal(b.vector);
 }

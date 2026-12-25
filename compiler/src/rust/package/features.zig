@@ -4,6 +4,7 @@ const std = @import("std");
 const m = @import("model.zig");
 const S = m.S;
 const A = std.mem.Allocator;
+const mem = std.mem;
 const Names = std.StringArrayHashMapUnmanaged(void);
 
 const Alias = struct {
@@ -42,7 +43,7 @@ const Closure = struct {
             entry.value_ptr.* = feature.values;
             // Even an inactive dep: reference suppresses the implicit feature.
             for (feature.values) |value| {
-                if (std.mem.startsWith(u8, value, "dep:")) {
+                if (mem.startsWith(u8, value, "dep:")) {
                     const alias = self.aliases.getPtr(value[4..]) orelse return error.UnknownFeatureDependency;
                     if (!alias.optional) return error.RequiredFeatureDependency;
                     alias.suppressed = true;
@@ -67,17 +68,19 @@ const Closure = struct {
     }
 
     fn visit(self: *Closure, value: S) !void {
-        if (std.mem.startsWith(u8, value, "dep:")) {
+        if (mem.startsWith(u8, value, "dep:")) {
             const alias = self.aliases.getPtr(value[4..]) orelse return error.UnknownFeatureDependency;
             if (!alias.optional) return error.RequiredFeatureDependency;
             alias.active = true;
             return;
         }
-        const slash = std.mem.findScalar(u8, value, '/') orelse return self.enable(value);
+        const slash = mem.findScalar(u8, value, '/') orelse return self.enable(value);
         const weak = slash != 0 and value[slash - 1] == '?';
         const name = value[0 .. slash - @as(usize, @intFromBool(weak))];
         const child = value[slash + 1 ..];
-        if (name.len == 0 or child.len == 0 or std.mem.findScalar(u8, child, '/') != null) return error.InvalidFeatureForward;
+        if (name.len == 0 or child.len == 0 or mem.findScalar(u8, child, '/') != null) {
+            return error.InvalidFeatureForward;
+        }
         const alias = self.aliases.getPtr(name) orelse return error.UnknownFeatureDependency;
         if (weak and !alias.optional) return error.WeakRequiredDependency;
         if (!weak and alias.optional) {
@@ -90,7 +93,7 @@ const Closure = struct {
 };
 
 fn less(_: void, left: S, right: S) bool {
-    return std.mem.order(u8, left, right) == .lt;
+    return mem.order(u8, left, right) == .lt;
 }
 
 /// The names of all that a package has.
@@ -128,7 +131,7 @@ pub fn expand(a: A, p: m.Package, requested: []const S, defaults: bool, testing:
         });
     }
     const features = c.enabled.keys();
-    std.mem.sort(S, features, {}, less);
+    mem.sort(S, features, {}, less);
     return .{ .features = features, .requests = out.items };
 }
 
@@ -153,13 +156,31 @@ test "rust.package feature closure, renamed and weak forwarding, implicit names 
             .{ .name = "weak", .values = &.{"x?/flag"} },
         },
     };
-    const Case = struct { requested: []const S, defaults: bool, testing: bool, expected: []const S, edges: []const usize };
+    const Case = struct {
+        requested: []const S,
+        defaults: bool,
+        testing: bool,
+        expected: []const S,
+        edges: []const usize,
+    };
     var unknown: S = "";
     for ([_]Case{
-        .{ .requested = &.{}, .defaults = true, .testing = false, .expected = &.{ "a", "b", "default", "y" }, .edges = &.{ 0, 1, 3 } },
+        .{
+            .requested = &.{},
+            .defaults = true,
+            .testing = false,
+            .expected = &.{ "a", "b", "default", "y" },
+            .edges = &.{ 0, 1, 3 },
+        },
         .{ .requested = &.{"weak"}, .defaults = false, .testing = false, .expected = &.{"weak"}, .edges = &.{} },
         .{ .requested = &.{"y"}, .defaults = false, .testing = true, .expected = &.{"y"}, .edges = &.{ 1, 2 } },
-        .{ .requested = &.{ "b", "weak" }, .defaults = false, .testing = true, .expected = &.{ "a", "b", "weak", "y" }, .edges = &.{ 0, 1, 2, 3 } },
+        .{
+            .requested = &.{ "b", "weak" },
+            .defaults = false,
+            .testing = true,
+            .expected = &.{ "a", "b", "weak", "y" },
+            .edges = &.{ 0, 1, 2, 3 },
+        },
     }) |case| {
         const result = try expand(a, p, case.requested, case.defaults, case.testing, &unknown);
         try t.expectEqual(case.expected.len, result.features.len);

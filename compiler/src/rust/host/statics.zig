@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const A = std.mem.Allocator;
+const mem = std.mem;
 const Word = usize;
 
 const Change = struct { word: u32, call: u32, from: Word, to: Word };
@@ -33,7 +34,9 @@ pub const Statics = struct {
         }
         if (builtin.os.tag != .macos) return error.UnsupportedMacroSystem;
         const macho = std.macho;
-        const header: *const macho.mach_header_64 = @ptrCast(@alignCast(std.c._dyld_get_image_header_containing_address(inside) orelse return error.UnknownMacroImage));
+        const header: *const macho.mach_header_64 =
+            @ptrCast(@alignCast(std.c._dyld_get_image_header_containing_address(inside) orelse
+                return error.UnknownMacroImage));
         if (header.magic != macho.MH_MAGIC_64) return error.UnknownMacroImage;
         const commands = @as([*]const u8, @ptrCast(header)) + @sizeOf(macho.mach_header_64);
         const base = @intFromPtr(header);
@@ -47,9 +50,10 @@ pub const Statics = struct {
                 if (command.cmd != .SEGMENT_64) continue;
                 const segment: *const macho.segment_command_64 = @ptrCast(@alignCast(command));
                 if (finding) {
-                    if (std.mem.eql(u8, segment.segName(), "__TEXT")) text = segment.vmaddr;
+                    if (mem.eql(u8, segment.segName(), "__TEXT")) text = segment.vmaddr;
                 } else if (segment.initprot.WRITE and segment.vmsize != 0) {
-                    const from: [*]Word = @ptrFromInt(base +% (segment.vmaddr -% (text orelse return error.UnknownMacroImage)));
+                    const from: [*]Word = @ptrFromInt(base +% (segment.vmaddr -% (text orelse
+                        return error.UnknownMacroImage)));
                     try live.append(a, from[0..@intCast(segment.vmsize / @sizeOf(Word))]);
                 }
             }
@@ -86,11 +90,18 @@ pub const Statics = struct {
             while (at < part.len) : (at += block) {
                 const end = @min(part.len, at + block);
                 const old = s.last[base + at .. base + end];
-                if (std.mem.eql(Word, part[at..end], old)) continue;
-                for (part[at..end], old, base + at..) |now, *was, word| if (now != was.*) {
-                    try s.changes.append(s.a, .{ .word = @intCast(word), .call = number, .from = was.*, .to = now });
-                    was.* = now;
-                };
+                if (mem.eql(Word, part[at..end], old)) continue;
+                for (part[at..end], old, base + at..) |now, *was, word| {
+                    if (now != was.*) {
+                        try s.changes.append(s.a, .{
+                            .word = @intCast(word),
+                            .call = number,
+                            .from = was.*,
+                            .to = now,
+                        });
+                        was.* = now;
+                    }
+                }
             }
             base += part.len;
         }
@@ -124,7 +135,9 @@ pub const Statics = struct {
         s.copy(twice);
         for (s.changes.items) |c| {
             const w = c.word;
-            const set = once[w] == twice[w] and c.from == s.first[w] and (c.to == once[w] or (allocated(c.to) and allocated(once[w])));
+            const set = once[w] == twice[w] and
+                c.from == s.first[w] and
+                (c.to == once[w] or (allocated(c.to) and allocated(once[w])));
             if (!set) changed[c.call] = true;
         }
     }
@@ -141,16 +154,24 @@ const Elf = struct {
         const all = info.phdr[0..info.phnum];
         const first = e.end == 0;
         var has = false;
-        for (all) |p| if (p.type == .LOAD) {
-            const from = info.addr +% p.vaddr;
-            if (first) e.end = @max(e.end, from + p.memsz);
-            if (e.inside >= from and e.inside < from + p.memsz) has = true;
-        };
-        if (has) for (all) |p| if (p.type == .LOAD and p.flags.W) {
-            const from = std.mem.alignForward(usize, info.addr +% p.vaddr, @sizeOf(Word));
-            const to = std.mem.alignBackward(usize, info.addr +% p.vaddr + p.memsz, @sizeOf(Word));
-            if (to > from) try e.live.append(e.a, @as([*]Word, @ptrFromInt(from))[0 .. (to - from) / @sizeOf(Word)]);
-        };
+        for (all) |p| {
+            if (p.type == .LOAD) {
+                const from = info.addr +% p.vaddr;
+                if (first) e.end = @max(e.end, from + p.memsz);
+                if (e.inside >= from and e.inside < from + p.memsz) has = true;
+            }
+        }
+        if (has) {
+            for (all) |p| {
+                if (p.type == .LOAD and p.flags.W) {
+                    const from = mem.alignForward(usize, info.addr +% p.vaddr, @sizeOf(Word));
+                    const to = mem.alignBackward(usize, info.addr +% p.vaddr + p.memsz, @sizeOf(Word));
+                    if (to > from) {
+                        try e.live.append(e.a, @as([*]Word, @ptrFromInt(from))[0 .. (to - from) / @sizeOf(Word)]);
+                    }
+                }
+            }
+        }
     }
 };
 
@@ -158,8 +179,8 @@ const Elf = struct {
 fn allocated(word: Word) bool {
     if (word % 16 != 0 or word == 0) return false;
     if (builtin.os.tag == .macos) return std.c.malloc_size(@ptrFromInt(word)) != 0;
-    // Nothing says it of any address here. The heap of the first thread starts behind the program and ends at the break. One
-    // elsewhere is taken for state, and then only the key is longer than needed.
+    // Nothing says it of any address here. The heap of the first thread starts behind the program and ends at the
+    // break. One elsewhere is taken for state, and then only the key is longer than needed.
     var program: Elf = .{};
     std.posix.dl_iterate_phdr(&program, error{OutOfMemory}, Elf.see) catch return false;
     return word >= program.end and word < @intFromPtr(@import("../../fast/os_fast.zig").sbrk(0));
@@ -188,6 +209,7 @@ test "rust.host statics tell state from what is only initialised" {
             if (input >= 20) d.words[2047] = input;
             if (input >= 30) d.words[1] = 1;
         }
+
         pub fn run(d: *@This()) !void {
             try d.call(0);
         }
@@ -214,6 +236,7 @@ test "rust.host statics tell state from what is only initialised" {
     // A counter that every call bumps is state, though the empty call bumps it too.
     const Counter = struct {
         words: [1]Word = .{0},
+
         pub fn run(d: *@This()) !void {
             d.words[0] += 1;
         }

@@ -36,41 +36,58 @@ pub const Rows = struct {
     /// The projections with a part that asks for each lifetime.
     readers: []const []const u32 = &.{},
     work: std.ArrayList(u32) = .empty,
-    /// How often a projection was looked at: for each row at most once, and once for each lifetime that a part asks for.
+    /// How often a projection was looked at: for each row at most once, and once for each lifetime that a part asks
+    /// for.
     steps: usize = 0,
 
     /// Rows for `n` lifetimes and, in the last one, `'static`.
     pub fn init(a: A, n: usize) !Rows {
         const span = (n + 63) / 64;
-        const r: Rows = .{ .a = a, .span = span, .words = try a.alloc(u64, (n + 1) * span), .closed = try a.alloc(bool, n + 1) };
+        const r: Rows = .{
+            .a = a,
+            .span = span,
+            .words = try a.alloc(u64, (n + 1) * span),
+            .closed = try a.alloc(bool, n + 1),
+        };
         @memset(r.words, 0);
         @memset(r.closed, false);
         return r;
     }
+
     pub fn row(r: *const Rows, i: usize) []u64 {
         return r.words[i * r.span ..][0..r.span];
     }
+
     /// After all promises, and before the first `outlives` about a projection.
     pub fn hold(r: *Rows, projections: []const Projection) !void {
         r.projections = projections;
         const lists = try r.a.alloc(std.ArrayList(u32), 64 * r.span);
         @memset(lists, .empty);
-        for (projections, 0..) |p, at| for (p.parts) |part| for ([_][]const u64{ part.all, part.any }) |set| {
-            var it: Iterator = .{ .words = set };
-            while (it.next()) |k| if (lists[k].getLastOrNull() != @as(u32, @intCast(at))) try lists[k].append(r.a, @intCast(at));
-        };
+        for (projections, 0..) |p, at| {
+            for (p.parts) |part| {
+                for ([_][]const u64{ part.all, part.any }) |set| {
+                    var it: Iterator = .{ .words = set };
+                    while (it.next()) |k| {
+                        if (lists[k].getLastOrNull() != @as(u32, @intCast(at))) try lists[k].append(r.a, @intCast(at));
+                    }
+                }
+            }
+        }
         const readers = try r.a.alloc([]const u32, lists.len);
         for (lists, readers) |list, *out| out.* = list.items;
         r.readers = readers;
     }
+
     pub fn known(r: *const Rows, j: usize, i: usize) bool {
         return r.row(i)[j / 64] >> @truncate(j) & 1 != 0;
     }
+
     /// Whether `j` outlives `i`.
     pub fn outlives(r: *Rows, j: usize, i: usize) !bool {
         if (!r.closed[i]) try r.close(i);
         return r.known(j, i);
     }
+
     fn close(r: *Rows, i: usize) !void {
         const own = r.row(i);
         r.work.clearRetainingCapacity();
@@ -92,6 +109,7 @@ pub const Rows = struct {
 pub const Iterator = struct {
     words: []const u64,
     at: usize = 0,
+
     pub fn next(it: *Iterator) ?usize {
         while (it.at < 64 * it.words.len) {
             const word = it.words[it.at / 64] >> @truncate(it.at);
@@ -108,6 +126,7 @@ pub const Iterator = struct {
 };
 
 const t = std.testing;
+
 fn bits(a: A, n: usize, members: []const usize) ![]u64 {
     const out = try a.alloc(u64, (n + 63) / 64);
     @memset(out, 0);
@@ -129,7 +148,9 @@ test "rust.flow projections that hold each other prove nothing for each other" {
             .{ .of = 2, .parts = &.{.{ .all = try bits(a, 5, &.{1}) }} },
             .{ .of = 3, .parts = &.{.{ .all = try bits(a, 5, &.{0}) }} },
         });
-        for ([_]bool{ promised, false, false, promised, true }, 0..) |want, j| try t.expectEqual(want, try r.outlives(j, 4));
+        for ([_]bool{ promised, false, false, promised, true }, 0..) |want, j| {
+            try t.expectEqual(want, try r.outlives(j, 4));
+        }
         // Each holds itself, and so outlives what the other is known to.
         try t.expect(try r.outlives(1, 2) and try r.outlives(2, 1));
     }
@@ -162,25 +183,27 @@ test "rust.flow each pair of lifetimes is looked at a few times, whether the pro
     defer arena.deinit();
     const a = arena.allocator();
     // Each projection of a layer holds both of the next one: 2^layers ways lead down.
-    for ([_]usize{ 8, 32, 128 }) |layers| for ([_]bool{ false, true }) |promised| {
-        const n = 2 * layers + 2;
-        var r: Rows = try .init(a, n);
-        for (0..n) |i| r.row(i)[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-        if (promised) r.row(n - 1)[(n - 2) / 64] |= @as(u64, 1) << @intCast((n - 2) % 64);
-        const list = try a.alloc(Projection, 2 * layers);
-        for (list, 0..) |*p, i| {
-            const below = 2 * (i / 2 + 1);
-            const parts = try a.alloc(Part, 2);
-            for (parts, 0..) |*part, k| part.* = .{ .all = try bits(a, n, &.{@min(below + k, n - 2)}) };
-            p.* = .{ .of = i, .parts = parts };
+    for ([_]usize{ 8, 32, 128 }) |layers| {
+        for ([_]bool{ false, true }) |promised| {
+            const n = 2 * layers + 2;
+            var r: Rows = try .init(a, n);
+            for (0..n) |i| r.row(i)[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (promised) r.row(n - 1)[(n - 2) / 64] |= @as(u64, 1) << @intCast((n - 2) % 64);
+            const list = try a.alloc(Projection, 2 * layers);
+            for (list, 0..) |*p, i| {
+                const below = 2 * (i / 2 + 1);
+                const parts = try a.alloc(Part, 2);
+                for (parts, 0..) |*part, k| part.* = .{ .all = try bits(a, n, &.{@min(below + k, n - 2)}) };
+                p.* = .{ .of = i, .parts = parts };
+            }
+            try r.hold(list);
+            try t.expectEqual(promised, try r.outlives(0, n - 1));
+            // Once each, and at most once more for each of the two that it holds.
+            try t.expect(r.steps <= 3 * list.len);
+            // Another question about the same lifetime costs nothing.
+            const before = r.steps;
+            for (0..n - 2) |j| try t.expectEqual(promised, try r.outlives(j, n - 1));
+            try t.expectEqual(before, r.steps);
         }
-        try r.hold(list);
-        try t.expectEqual(promised, try r.outlives(0, n - 1));
-        // Once each, and at most once more for each of the two that it holds.
-        try t.expect(r.steps <= 3 * list.len);
-        // Another question about the same lifetime costs nothing.
-        const before = r.steps;
-        for (0..n - 2) |j| try t.expectEqual(promised, try r.outlives(j, n - 1));
-        try t.expectEqual(before, r.steps);
-    };
+    }
 }

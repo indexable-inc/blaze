@@ -72,6 +72,7 @@ pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool 
     }
     return true;
 }
+
 /// A pointer that takes one word has no metadata.
 pub fn registerField(ts: ty.Types, t: ty.Ty, size: u64) bool {
     if (places.pointer(ts, t)) return size == ts.word();
@@ -82,7 +83,12 @@ pub fn read(c: *C, op: g.Operand) !Value {
     const t = try c.operandType(op);
     const class = try classify(c.ts, c.records, t);
     if (class == .none) {
-        if (op == .constant and op.constant.value != .zero_sized and try lower.constants.find(c.pool, op.constant) == null) return error.GapConstant;
+        if (op == .constant and
+            op.constant.value != .zero_sized and
+            try lower.constants.find(c.pool, op.constant) == null)
+        {
+            return error.GapConstant;
+        }
         return .none;
     }
     if (!composite(c.ts, t)) {
@@ -112,14 +118,18 @@ fn composite(ts: ty.Types, t: ty.Ty) bool {
 
 pub fn load(c: *C, t: ty.Ty, base: V) !Value {
     if (!composite(c.ts, t)) {
-        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = try places.loadPair(c.b, base, 0, places.half(c, t)) };
+        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) {
+            return .{ .pair = try places.loadPair(c.b, base, 0, places.half(c, t)) };
+        }
         return .{ .word = try (try places.Home.init(c, t, base, 0)).load(c.b) };
     }
     if (c.ts.tag(t) == .tuple) {
         const info = (try records.lookup(c.records, t)).info;
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         var parts: [2]V = undefined;
-        for (fields, info.offsets, &parts) |f, off, *v| v.* = try (try places.Home.init(c, f.term(), base, @intCast(off))).load(c.b);
+        for (fields, info.offsets, &parts) |f, off, *v| {
+            v.* = try (try places.Home.init(c, f.term(), base, @intCast(off))).load(c.b);
+        }
         return .{ .pair = .{ .lo = parts[0], .hi = parts[1] } };
     }
     const rec = try records.lookup(c.records, t);
@@ -151,7 +161,9 @@ fn wordFields(ts: ty.Types, rec: *const records.Record) bool {
     if (rec.overlay or rec.enumeration != null or rec.fields.len < 2 or rec.fields.len > 4) return false;
     if (rec.info.size != rec.fields.len * 4 or rec.info.offsets.len != rec.fields.len) return false;
     for (rec.fields, rec.info.offsets, 0..) |field, offset, i| {
-        if (offset != i * 4 or ts.tag(field) != .prim or layout.known(ts.get(field).prim, ts.word()).size != 4) return false;
+        if (offset != i * 4 or ts.tag(field) != .prim or layout.known(ts.get(field).prim, ts.word()).size != 4) {
+            return false;
+        }
     }
     return true;
 }
@@ -171,13 +183,15 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
             const record = if (tag == .array) null else try records.lookup(c.records, t);
             const info = if (record) |rec| rec.info.extent() else try arrays.shape(c.ts, c.records, t);
             if (info.class == .vector) return @import("vectors.zig").copy(c, base, src, info.size);
-            if (record) |rec| if (wordFields(c.ts, rec)) {
-                for (rec.info.offsets) |off| {
-                    const disp: u32 = @intCast(off);
-                    try c.b.store32(base, try c.b.load32(src, disp), disp);
+            if (record) |rec| {
+                if (wordFields(c.ts, rec)) {
+                    for (rec.info.offsets) |off| {
+                        const disp: u32 = @intCast(off);
+                        try c.b.store32(base, try c.b.load32(src, disp), disp);
+                    }
+                    return;
                 }
-                return;
-            };
+            }
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
@@ -192,7 +206,10 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
             };
             if (rec.enumeration) |e| return enums.store(c, e, base, p);
             for ([_]V{ p.lo, p.hi }, 0..) |v, i| {
-                const home = if (tag == .tuple) try places.Home.init(c, rec.fields[i], base, @intCast(rec.info.offsets[i])) else try records.fieldHome(c, rec, base, i);
+                const home = if (tag == .tuple)
+                    try places.Home.init(c, rec.fields[i], base, @intCast(rec.info.offsets[i]))
+                else
+                    try records.fieldHome(c, rec, base, i);
                 try home.store(c.b, v);
             }
         },
@@ -214,7 +231,10 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
             .constant => continue,
         };
         if (dest.derefs == 0 and src.derefs == 0 and src.id / lower.stride != dest.id / lower.stride) continue;
-        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info.extent();
+        const info = if (c.ts.tag(t) == .array)
+            try arrays.shape(c.ts, c.records, t)
+        else
+            (try records.lookup(c.records, t)).info.extent();
         const temp = try reserve(c, info);
         try arrays.copyBytes(c, temp, v.memory, info.size);
         v.* = .{ .memory = temp };
@@ -271,14 +291,22 @@ pub fn unitType(size: u64) !ssa.IrType {
 
 /// Whether one access moves the whole value.
 fn single(c: *C, t: ty.Ty, info: layout.Extent, aligned: bool) !bool {
-    return (aligned or info.size == 1) and !composite(c.ts, t) and try classify(c.ts, c.records, t) == .word and info.size <= info.alignment;
+    return (aligned or info.size == 1) and
+        !composite(c.ts, t) and
+        try classify(c.ts, c.records, t) == .word and
+        info.size <= info.alignment;
 }
 
 /// Moves a volatile value in the widest units that its address allows.
 fn moveVolatile(c: *C, to: V, from: V, info: layout.Extent, aligned: bool) !void {
     const b = c.b;
     const unit: u8 = if (aligned) @intCast(@min(info.alignment, 8)) else 1;
-    if (info.size / unit > 16) return arrays.transferBytes(c, to, unit, try b.constU64(info.size), .{ .copy = from }, .{ .ascending = true, .each = true });
+    if (info.size / unit > 16) {
+        return arrays.transferBytes(c, to, unit, try b.constU64(info.size), .{ .copy = from }, .{
+            .ascending = true,
+            .each = true,
+        });
+    }
     const t = try unitType(unit);
     var i: u64 = 0;
     while (i < info.size) : (i += unit) {
@@ -299,7 +327,11 @@ pub fn readVolatile(c: *C, dest: places.Slot, ptr: V, aligned: bool) !void {
     }
     const temp = try reserve(c, info);
     try moveVolatile(c, temp, ptr, info, aligned);
-    try put(c, dest, if (try classify(c.ts, c.records, dest.t) == .memory) .{ .memory = temp } else try load(c, dest.t, temp));
+    try put(
+        c,
+        dest,
+        if (try classify(c.ts, c.records, dest.t) == .memory) .{ .memory = temp } else try load(c, dest.t, temp),
+    );
 }
 
 pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand, aligned: bool) !void {
@@ -307,7 +339,13 @@ pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand, aligned: bool) !voi
     const value = try read(c, op);
     if (info.size == 0) return;
     const b = c.b;
-    if (try single(c, t, info, aligned)) return b.atomicStore(try unitType(info.size), ptr, if (floats.kind(t) != null) try floats.bits(b, value.word, .u64) else value.word);
+    if (try single(c, t, info, aligned)) {
+        return b.atomicStore(
+            try unitType(info.size),
+            ptr,
+            if (floats.kind(t) != null) try floats.bits(b, value.word, .u64) else value.word,
+        );
+    }
     const base = if (value == .memory) value.memory else blk: {
         const temp = try reserve(c, info);
         try store(c, t, temp, 0, value);
@@ -325,5 +363,8 @@ pub fn reserve(c: *C, info: layout.Extent) !V {
     const spare: u64 = info.alignment - 16;
     if (info.size + spare > std.math.maxInt(u24)) return error.FrameTooLarge;
     const raw = try c.b.stackAlloc(@intCast(@max(1, info.size) + spare), 16);
-    return c.b.bitAnd(try c.b.add(raw, try c.b.constU64(info.alignment - 1)), try c.b.constU64(~@as(u64, info.alignment - 1)));
+    return c.b.bitAnd(
+        try c.b.add(raw, try c.b.constU64(info.alignment - 1)),
+        try c.b.constU64(~@as(u64, info.alignment - 1)),
+    );
 }

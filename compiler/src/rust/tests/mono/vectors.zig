@@ -1,4 +1,10 @@
 const std = @import("std");
+const Io = std.Io;
+const debug = std.debug;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 
 /// Without an instruction, a conversion of a half calls a routine that an x86-64 Mac passes a half another way
 /// (`ir/ssa/convention.zig`), and a fused sum of doubles has no code.
@@ -6,7 +12,7 @@ const fused_halves = @import("builtin").cpu.arch == .aarch64;
 
 test "rust.code vector lanes, instructions and the evaluator agree" {
     const dispatch = @import("../programs.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const prelude =
@@ -25,9 +31,17 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
         "0x80017f00ff028180u64,0x7fffffff7fffffffu64,0x0107030a05000708u64,0x0000000100000002u64",
     };
     // Ordinary numbers for floats: exact, so both sides round alike.
-    const floats = [2][]const u8{ "3.5,-2.0,0.0,1024.0,-0.0,7.0,100.0,-9.25,2.5,-3.5,0.5,-0.5,12.75,1023.5,-6.0,1.0", "0.5,-2.0,4.0,-3.0,8.0,7.0,-1.0,2.0,-0.5,4.0,2.0,0.25,16.0,-1.0,8.0,1.0" };
+    const floats = [2][]const u8{
+        "3.5,-2.0,0.0,1024.0,-0.0,7.0,100.0,-9.25,2.5,-3.5,0.5,-0.5,12.75,1023.5,-6.0,1.0",
+        "0.5,-2.0,4.0,-3.0,8.0,7.0,-1.0,2.0,-0.5,4.0,2.0,0.25,16.0,-1.0,8.0,1.0",
+    };
     var failed: usize = 0;
-    const Case = struct { ops: []const u8, types: []const u8, sizes: []const u32 = &.{ 8, 16, 32 }, form: enum { three, two, one, mask, count } = .two };
+    const Case = struct {
+        ops: []const u8,
+        types: []const u8,
+        sizes: []const u32 = &.{ 8, 16, 32 },
+        form: enum { three, two, one, mask, count } = .two,
+    };
     for ([_]Case{
         .{ .ops = "add sub mul and or xor saturating_add saturating_sub", .types = "u8 i8 u16 i16 u32 i32 u64 i64" },
         .{ .ops = "eq ne lt le gt ge", .types = "u8 i8 u16 i16 u32 i32 u64 i64", .form = .mask },
@@ -41,56 +55,72 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
         .{ .ops = "relaxed_fma", .types = "f16 f32 f64", .form = .three },
         .{ .ops = "bitmask", .types = "i8 u8", .form = .count, .sizes = &.{ 8, 16, 32 } },
     }) |case| {
-        var types = std.mem.tokenizeScalar(u8, case.types, ' ');
-        while (types.next()) |t| for (case.sizes) |size| {
-            if (std.mem.eql(u8, t, "f16") and !fused_halves) continue;
-            const float = t[0] == 'f';
-            const width = try std.fmt.parseInt(u32, t[1..], 10) / 8;
-            const n = size / width;
-            var text: std.Io.Writer.Allocating = .init(a);
-            const w = &text.writer;
-            try w.writeAll(prelude);
-            var ops = std.mem.tokenizeScalar(u8, case.ops, ' ');
-            var body: std.Io.Writer.Allocating = .init(a);
-            var count: u32 = 0;
-            while (ops.next()) |op| : (count += 1) {
-                const mask = try std.fmt.allocPrint(a, "S<i{d},{d}>", .{ width * 8, n });
-                const vector = try std.fmt.allocPrint(a, "S<{s},{d}>", .{ t, n });
-                switch (case.form) {
-                    .three => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T,z:T)->T;", .{op}),
-                    .two => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T)->T;", .{op}),
-                    .one => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T)->T;", .{op}),
-                    .mask => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T,y:T)->U;", .{op}),
-                    .count => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T)->U;", .{op}),
+        var types = mem.tokenizeScalar(u8, case.types, ' ');
+        while (types.next()) |t| {
+            for (case.sizes) |size| {
+                if (mem.eql(u8, t, "f16") and !fused_halves) continue;
+                const float = t[0] == 'f';
+                const width = try fmt.parseInt(u32, t[1..], 10) / 8;
+                const n = size / width;
+                var text: Io.Writer.Allocating = .init(a);
+                const w = &text.writer;
+                try w.writeAll(prelude);
+                var ops = mem.tokenizeScalar(u8, case.ops, ' ');
+                var body: Io.Writer.Allocating = .init(a);
+                var count: u32 = 0;
+                while (ops.next()) |op| : (count += 1) {
+                    const mask = try fmt.allocPrint(a, "S<i{d},{d}>", .{ width * 8, n });
+                    const vector = try fmt.allocPrint(a, "S<{s},{d}>", .{ t, n });
+                    switch (case.form) {
+                        .three => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T,z:T)->T;", .{op}),
+                        .two => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T)->T;", .{op}),
+                        .one => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T)->T;", .{op}),
+                        .mask => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T,y:T)->U;", .{op}),
+                        .count => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T)->U;", .{op}),
+                    }
+                    const digest = if (size == 8) "one" else if (size == 16) "two" else "four";
+                    const args = if (case.form == .three)
+                        "x,y,x"
+                    else if (case.form == .two or case.form == .mask)
+                        "x,y"
+                    else
+                        "x";
+                    if (case.form == .count)
+                        try body.writer.print(
+                            "let v:u{d}=unsafe{{simd_{s}::<{s},u{d}>(x)}}; h=(h<<7)^(h>>57)^(v as u64);",
+                            .{ n, op, vector, n },
+                        )
+                    else
+                        try body.writer.print(
+                            "let v:{s}=unsafe{{simd_{s}({s})}}; h=(h<<7)^(h>>57)^{s}(unsafe{{transmute(v)}});",
+                            .{ if (case.form == .mask) mask else vector, op, args, digest },
+                        );
                 }
-                const digest = if (size == 8) "one" else if (size == 16) "two" else "four";
-                const args = if (case.form == .three) "x,y,x" else if (case.form == .two or case.form == .mask) "x,y" else "x";
-                if (case.form == .count)
-                    try body.writer.print("let v:u{d}=unsafe{{simd_{s}::<{s},u{d}>(x)}}; h=(h<<7)^(h>>57)^(v as u64);", .{ n, op, vector, n })
-                else
-                    try body.writer.print("let v:{s}=unsafe{{simd_{s}({s})}}; h=(h<<7)^(h>>57)^{s}(unsafe{{transmute(v)}});", .{ if (case.form == .mask) mask else vector, op, args, digest });
+                try w.writeAll("const fn run()->u64{let mut h=0u64;");
+                for ("xy", if (float) floats else inputs) |name, all| {
+                    var it = mem.splitScalar(u8, all, ',');
+                    try w.print("let {c}:S<{s},{d}>=", .{ name, t, n });
+                    if (float) try w.writeAll("S([") else try w.writeAll("unsafe{transmute([");
+                    for (0..if (float) n else size / 8) |_| try w.print("{s},", .{it.next().?});
+                    try w.writeAll(if (float) "]);" else "])};");
+                }
+                try w.print(
+                    "{s} h}} const K:u64=run(); fn f()->i32{{if run()==K {{37}} else {{0}}}} ",
+                    .{body.written()},
+                );
+                dispatch.expectSource(text.written(), 37) catch |err| {
+                    debug.print("vector case {t}: {s} of {s} in {d} bytes\n", .{ err, case.ops, t, size });
+                    failed += 1;
+                };
             }
-            try w.writeAll("const fn run()->u64{let mut h=0u64;");
-            for ("xy", if (float) floats else inputs) |name, all| {
-                var it = std.mem.splitScalar(u8, all, ',');
-                try w.print("let {c}:S<{s},{d}>=", .{ name, t, n });
-                if (float) try w.writeAll("S([") else try w.writeAll("unsafe{transmute([");
-                for (0..if (float) n else size / 8) |_| try w.print("{s},", .{it.next().?});
-                try w.writeAll(if (float) "]);" else "])};");
-            }
-            try w.print("{s} h}} const K:u64=run(); fn f()->i32{{if run()==K {{37}} else {{0}}}} ", .{body.written()});
-            dispatch.expectSource(text.written(), 37) catch |err| {
-                std.debug.print("vector case {t}: {s} of {s} in {d} bytes\n", .{ err, case.ops, t, size });
-                failed += 1;
-            };
-        };
+        }
     }
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code masks, choices, folds, shifts and wider lanes agree with the evaluator" {
     const dispatch = @import("../programs.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const prelude =
@@ -113,43 +143,73 @@ test "rust.code masks, choices, folds, shifts and wider lanes agree with the eva
         "0x80017f00ff028183u64,0x7fffffff7fffffffu64,0x0107030a05000708u64,0x7000000100000002u64",
     };
     var failed: usize = 0;
-    for ([_][]const u8{ "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64" }) |t| for ([_]u32{ 4, 8, 16, 32 }) |size| {
-        const bits = try std.fmt.parseInt(u32, t[1..], 10);
-        const n = size * 8 / bits;
-        if (n < 2 or size == 4 and bits == 64) continue;
-        var text: std.Io.Writer.Allocating = .init(a);
-        const w = &text.writer;
-        const words = @max(1, size / 8);
-        try w.print("{s} type V=S<{s},{d}>; type M=S<i{d},{d}>; const fn run()->u64{{unsafe{{let mut h=0u64; let mut i;", .{ prelude, t, n, bits, n });
-        for ("xy", inputs) |name, all| {
-            var it = std.mem.splitScalar(u8, all, ',');
-            try w.print("let {c}:V=transmute([", .{name});
-            for (0..words) |_| try w.print("({s}) as u{d},", .{ it.next().?, @min(64, size * 8) });
-            try w.writeAll("]);");
+    for ([_][]const u8{ "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64" }) |t| {
+        for ([_]u32{ 4, 8, 16, 32 }) |size| {
+            const bits = try fmt.parseInt(u32, t[1..], 10);
+            const n = size * 8 / bits;
+            if (n < 2 or size == 4 and bits == 64) continue;
+            var text: Io.Writer.Allocating = .init(a);
+            const w = &text.writer;
+            const words = @max(1, size / 8);
+            try w.print(
+                "{s} type V=S<{s},{d}>; type M=S<i{d},{d}>; const fn run()->u64{{unsafe{{let mut h=0u64; let mut i;",
+                .{ prelude, t, n, bits, n },
+            );
+            for ("xy", inputs) |name, all| {
+                var it = mem.splitScalar(u8, all, ',');
+                try w.print("let {c}:V=transmute([", .{name});
+                for (0..words) |_| try w.print("({s}) as u{d},", .{ it.next().?, @min(64, size * 8) });
+                try w.writeAll("]);");
+            }
+            try w.writeAll(
+                "let m:M=simd_lt(x,y); let ge:M=simd_ge(x,y); let none:M=simd_xor(m,m); let every:M=simd_or(m,ge); let raw:M=transmute(x);",
+            );
+            for ([_][]const u8{ "m", "ge", "none", "every", "raw" }) |mask| {
+                try w.print(
+                    "h=(h<<2)^(h>>62)^(simd_reduce_any({0s}) as u64)^((simd_reduce_all({0s}) as u64)<<1);",
+                    .{mask},
+                );
+                try w.print(
+                    "let c:V=simd_select({s},x,y); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}",
+                    .{ mask, n },
+                );
+            }
+            for ([_][]const u8{ "add_unordered", "mul_unordered", "and", "or", "xor", "min", "max" }) |op|
+                try w.print(
+                    "let r:{0s}=simd_reduce_{1s}(x); h=(h<<7)^(h>>57)^(r as u64); let r:{0s}=simd_reduce_{1s}(y); h=(h<<7)^(h>>57)^(r as u64);",
+                    .{ t, op },
+                );
+            for ([_]u32{ 8, 16, 32, 64 }) |to| {
+                for ("ui") |sign| {
+                    try w.print(
+                        "let c:S<{0c}{1d},{2d}>=simd_cast(x); i=0; while i<{2d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}",
+                        .{ sign, to, n },
+                    );
+                }
+            }
+            // By lanes that differ, by one number for all, and round in a circle by the two that make the width.
+            try w.print(
+                "let by:V=simd_and(y,simd_splat({d}{s})); let c:V=simd_xor(simd_shl(x,by),simd_shr(y,by)); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}",
+                .{ bits - 1, t, n },
+            );
+            for ([_]u32{ 1, 3, bits / 2, bits - 1 }) |by| {
+                try w.print(
+                    "let c:V=simd_shr(x,simd_splat({d}{s})); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}",
+                    .{ by, t, n },
+                );
+                try w.print(
+                    "let c:V=simd_or(simd_shl(x,simd_splat({d}{s})),simd_shr(x,simd_splat({d}{s}))); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}",
+                    .{ by, t, bits - by, t, n },
+                );
+            }
+            try w.writeAll("h}} const K:u64=run(); fn f()->i32{if run()==K {37} else {0}} ");
+            dispatch.expectSource(text.written(), 37) catch |err| {
+                debug.print("vector masks {t}: {s} in {d} bytes\n", .{ err, t, size });
+                failed += 1;
+            };
         }
-        try w.writeAll("let m:M=simd_lt(x,y); let ge:M=simd_ge(x,y); let none:M=simd_xor(m,m); let every:M=simd_or(m,ge); let raw:M=transmute(x);");
-        for ([_][]const u8{ "m", "ge", "none", "every", "raw" }) |mask| {
-            try w.print("h=(h<<2)^(h>>62)^(simd_reduce_any({0s}) as u64)^((simd_reduce_all({0s}) as u64)<<1);", .{mask});
-            try w.print("let c:V=simd_select({s},x,y); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ mask, n });
-        }
-        for ([_][]const u8{ "add_unordered", "mul_unordered", "and", "or", "xor", "min", "max" }) |op|
-            try w.print("let r:{0s}=simd_reduce_{1s}(x); h=(h<<7)^(h>>57)^(r as u64); let r:{0s}=simd_reduce_{1s}(y); h=(h<<7)^(h>>57)^(r as u64);", .{ t, op });
-        for ([_]u32{ 8, 16, 32, 64 }) |to| for ("ui") |sign| {
-            try w.print("let c:S<{0c}{1d},{2d}>=simd_cast(x); i=0; while i<{2d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ sign, to, n });
-        };
-        // By lanes that differ, by one number for all, and round in a circle by the two that make the width.
-        try w.print("let by:V=simd_and(y,simd_splat({d}{s})); let c:V=simd_xor(simd_shl(x,by),simd_shr(y,by)); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ bits - 1, t, n });
-        for ([_]u32{ 1, 3, bits / 2, bits - 1 }) |by| {
-            try w.print("let c:V=simd_shr(x,simd_splat({d}{s})); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ by, t, n });
-            try w.print("let c:V=simd_or(simd_shl(x,simd_splat({d}{s})),simd_shr(x,simd_splat({d}{s}))); i=0; while i<{d} {{h=(h<<7)^(h>>57)^(c.0[i] as u64); i+=1}}", .{ by, t, bits - by, t, n });
-        }
-        try w.writeAll("h}} const K:u64=run(); fn f()->i32{if run()==K {37} else {0}} ");
-        dispatch.expectSource(text.written(), 37) catch |err| {
-            std.debug.print("vector masks {t}: {s} in {d} bytes\n", .{ err, t, size });
-            failed += 1;
-        };
-    };
-    try std.testing.expectEqual(0, failed);
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code vector shuffles, casts and lane access" {
@@ -178,7 +238,7 @@ test "rust.code vector shuffles, casts and lane access" {
         \\const F:S<i32,4> =S([-1,2,-3,400]);
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -190,7 +250,8 @@ test "rust.code vector shuffles, casts and lane access" {
         // Halves, joins, windows across both inputs, and a reversal.
         "let v:S<u8,8> =simd_shuffle(A,A,const{I([8,9,10,11,12,13,14,15])}); (v.0[0]+v.0[7]) as i32+14",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20])}); (v.0[10]+v.0[11]) as i32+v.0[0] as i32+1",
-        // The other input first, one input that goes on at its own start, lanes of four bytes, and one lane out of the row.
+        // The other input first, one input that goes on at its own start, lanes of four bytes, and one lane out of the
+        // row.
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([29,30,31,0,1,2,3,4,5,6,7,8,9,10,11,12])}); v.0[0] as i32+v.0[3] as i32+v.0[15] as i32-4",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([9,10,11,12,13,14,15,0,1,2,3,4,5,6,7,8])}); v.0[0] as i32+v.0[6] as i32+v.0[7] as i32+v.0[15] as i32+5",
         "let v:S<i32,4> =simd_shuffle(F,F,const{I([3,4,5,6])}); let w:S<i32,4> =simd_shuffle(F,v,const{I([5,6,7,0])}); v.0[0]+v.0[1]+v.0[2]+w.0[0]+w.0[1]+w.0[2]+w.0[3]-361",
@@ -227,11 +288,25 @@ test "rust.code vector shuffles, casts and lane access" {
         // A size is a power of two; a local has its whole alignment.
         "(size_of::<S<u8,3>>()+align_of::<S<u32,3>>()+size_of::<S<u64,2>>()) as i32+1",
         "struct H{n:u8,v:S<u32,8>} let h=H{n:1,v:simd_splat(18u32)}; let g=h.v; let p=&g; (p.0[7]+h.v.0[0]) as i32+h.n as i32",
-    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} " }), 37) catch |err| {
-        std.debug.print("vector case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    }) |case| {
+        dispatch.expectSource(
+            try mem.concat(
+                a,
+                u8,
+                &.{
+                    prelude,
+                    "const fn run()->i32{unsafe{",
+                    case,
+                    "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} ",
+                },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("vector case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 fn castLaneMask(bits: u7) u64 {
@@ -259,37 +334,48 @@ test "rust.code casts give every integer lane its own value, for each width, sig
         .{ .name = "u64", .bits = 64, .signed = false }, .{ .name = "i64", .bits = 64, .signed = true },
     };
     var failed: usize = 0;
-    for (ints) |from| for (ints) |to| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var out: std.Io.Writer.Allocating = .init(a);
-        const w = &out.writer;
-        try w.writeAll(prelude);
-        // The answer names the first wrong lane: 100 times the count, and the lane.
-        for (1..17) |count| {
-            try w.print("fn c{d}(x:S<{s},{d}>)->i32{{let v:S<{s},{d}> =unsafe{{simd_cast(x)}}; ", .{ count, from.name, count, to.name, count });
-            for (0..count) |i| {
-                const unused: u6 = @intCast(64 - @as(u8, from.bits));
-                const x = castLane(i, from.bits);
-                const whole: u64 = if (from.signed) @bitCast(@as(i64, @bitCast(x << unused)) >> unused) else x;
-                try w.print("if v.0[{d}] as u64&{d}!={d} {{return {d};}} ", .{ i, castLaneMask(to.bits), whole & castLaneMask(to.bits), 100 * count + i });
+    for (ints) |from| {
+        for (ints) |to| {
+            var arena = heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var out: Io.Writer.Allocating = .init(a);
+            const w = &out.writer;
+            try w.writeAll(prelude);
+            // The answer names the first wrong lane: 100 times the count, and the lane.
+            for (1..17) |count| {
+                try w.print("fn c{d}(x:S<{s},{d}>)->i32{{let v:S<{s},{d}> =unsafe{{simd_cast(x)}}; ", .{
+                    count,
+                    from.name,
+                    count,
+                    to.name,
+                    count,
+                });
+                for (0..count) |i| {
+                    const unused: u6 = @intCast(64 - @as(u8, from.bits));
+                    const x = castLane(i, from.bits);
+                    const whole: u64 = if (from.signed) @bitCast(@as(i64, @bitCast(x << unused)) >> unused) else x;
+                    try w.print("if v.0[{d}] as u64&{d}!={d} {{return {d};}} ", .{
+                        i,               castLaneMask(to.bits), whole & castLaneMask(to.bits),
+                        100 * count + i,
+                    });
+                }
+                try w.writeAll("0}\n");
             }
-            try w.writeAll("0}\n");
+            try w.writeAll("fn f()->i32{");
+            for (1..17) |count| {
+                try w.print("let r=c{d}(S([", .{count});
+                for (0..count) |i| try w.print("{d}u64 as {s},", .{ castLane(i, from.bits), from.name });
+                try w.writeAll("])); if r!=0 {return r;} ");
+            }
+            try w.writeAll("0} ");
+            dispatch.expectSource(out.written(), 0) catch |err| {
+                debug.print("cast {s} to {s}: {t}\n", .{ from.name, to.name, err });
+                failed += 1;
+            };
         }
-        try w.writeAll("fn f()->i32{");
-        for (1..17) |count| {
-            try w.print("let r=c{d}(S([", .{count});
-            for (0..count) |i| try w.print("{d}u64 as {s},", .{ castLane(i, from.bits), from.name });
-            try w.writeAll("])); if r!=0 {return r;} ");
-        }
-        try w.writeAll("0} ");
-        dispatch.expectSource(out.written(), 0) catch |err| {
-            std.debug.print("cast {s} to {s}: {t}\n", .{ from.name, to.name, err });
-            failed += 1;
-        };
-    };
-    try std.testing.expectEqual(0, failed);
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code vector square roots, fused sums and rounding at the edges" {
@@ -305,7 +391,7 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
         \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // Each value is 37.
@@ -324,11 +410,13 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
     } ++ if (fused_halves) [_][]const u8{
         // One double, whose product keeps its last bits: (1+3*2^-52)^2-1 is 6*2^-52+9*2^-104.
         "let e=transmute::<u64,f64>(0x3ff0000000000003); let v:S<f64,1> =simd_fma(S([e]),S([e]),S([-1.0])); if transmute::<f64,u64>(v.0[0])==0x3cd8000000000002 {37} else {0}",
-    } else [_][]const u8{}) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
-        std.debug.print("vector case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    } else [_][]const u8{}) |case| {
+        dispatch.expectSource(try mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
+            debug.print("vector case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a square root is one operation, and nothing but its body for a float of another size" {
@@ -341,7 +429,7 @@ test "rust.code a square root is one operation, and nothing but its body for a f
         \\#[rustc_intrinsic] fn sqrt<T:Float>(x:T)->T { x.other() }
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -351,11 +439,13 @@ test "rust.code a square root is one operation, and nothing but its body for a f
         // The nearest numbers to the roots of 2, and a zero keeps its sign.
         "if transmute::<f64,u64>(sqrt(2.0f64))==0x3ff6a09e667f3bcd&&transmute::<f32,u32>(sqrt(2.0f32))==0x3fb504f3&&transmute::<f64,u64>(sqrt(-0.0f64))==1<<63 {37} else {0}",
         "let x=sqrt(-1.0f64); if x!=x {37} else {0}",
-    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
-        std.debug.print("root case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    }) |case| {
+        dispatch.expectSource(try mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
+            debug.print("root case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a square root has the bits of the C library's" {
@@ -365,14 +455,14 @@ test "rust.code a square root has the bits of the C library's" {
         var double: *const fn (f64) callconv(.c) f64 = &library.sqrt;
         var single: *const fn (f32) callconv(.c) f32 = &library.sqrtf;
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const mono = @import("../../mono/mod.zig");
     inline for (.{ f32, f64 }) |E| {
         const Bits = @Int(.unsigned, @bitSizeOf(E));
         var product: mono.Product = .{};
-        try @import("../../compile.zig").single(a, try std.fmt.allocPrint(a,
+        try @import("../../compile.zig").single(a, try fmt.allocPrint(a,
             \\{0s}
             \\#[lang="copy"] trait Duplicable {{}} impl Duplicable for {1s} {{}}
             \\trait Float: Duplicable {{ fn other(self)->Self; }} impl Float for {1s} {{ fn other(self)->{1s}{{1.0}} }}
@@ -389,32 +479,41 @@ test "rust.code a square root has the bits of the C library's" {
         // Zero, the least and the greatest that is not normal, the least normal one, the greatest, infinity, and
         // numbers that are none, one of which is loud.
         const smallest: Bits = @bitCast(std.math.floatMin(E));
-        for ([_]Bits{ 0, 1, 2, smallest - 1, smallest, inf - 1, inf, inf + 1, inf | quiet, inf | quiet | 5, @bitCast(@as(E, 1)), @bitCast(@as(E, 2)) }) |magnitude| {
+        for ([_]Bits{
+            0,                   1,                   2,       smallest - 1, smallest,
+            inf - 1,             inf,                 inf + 1, inf | quiet,  inf | quiet | 5,
+            @bitCast(@as(E, 1)), @bitCast(@as(E, 2)),
+        }) |magnitude| {
             for ([_]Bits{ 0, sign }) |s| try same(E, root, if (E == f32) C.single else C.double, magnitude | s);
         }
         for (0..20_000) |_| try same(E, root, if (E == f32) C.single else C.double, @truncate(random.next()));
     }
 }
 
-fn same(comptime E: type, root: *const fn (i32, *E) callconv(.c) i32, wanted: *const fn (E) callconv(.c) E, bits: @Int(.unsigned, @bitSizeOf(E))) !void {
-    errdefer std.debug.print("root of {s} 0x{x}\n", .{ @typeName(E), bits });
+fn same(
+    comptime E: type,
+    root: *const fn (i32, *E) callconv(.c) i32,
+    wanted: *const fn (E) callconv(.c) E,
+    bits: @Int(.unsigned, @bitSizeOf(E)),
+) !void {
+    errdefer debug.print("root of {s} 0x{x}\n", .{ @typeName(E), bits });
     const Bits = @TypeOf(bits);
     var got = bits;
-    try std.testing.expectEqual(37, root(0, @ptrCast(&got)));
-    try std.testing.expectEqual(@as(Bits, @bitCast(wanted(@bitCast(bits)))), got);
+    try testing.expectEqual(37, root(0, @ptrCast(&got)));
+    try testing.expectEqual(@as(Bits, @bitCast(wanted(@bitCast(bits)))), got);
 }
 
 test "rust.code half vectors round once, as Zig's halves do" {
     if (!fused_halves) return error.SkipZigTest;
     const n = 256;
     const table = struct {
-        fn of(a: std.mem.Allocator, values: []const f16) ![]const u8 {
-            var text: std.Io.Writer.Allocating = .init(a);
+        fn of(a: mem.Allocator, values: []const f16) ![]const u8 {
+            var text: Io.Writer.Allocating = .init(a);
             for (values) |v| try text.writer.print("{d},", .{@as(u16, @bitCast(v))});
             return text.written();
         }
     }.of;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var prng = std.Random.DefaultPrng.init(16);
@@ -434,7 +533,7 @@ test "rust.code half vectors round once, as Zig's halves do" {
         root[i] = @sqrt(@abs(in[0][i]));
         near[i] = @round(in[0][i]);
     }
-    try @import("../programs.zig").expectSource(try std.fmt.allocPrint(a,
+    try @import("../programs.zig").expectSource(try fmt.allocPrint(a,
         \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
         \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; #[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T; #[rustc_intrinsic] const unsafe fn simd_fabs<T>(x:T)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_fma<T>(x:T,y:T,z:T)->T; #[rustc_intrinsic] const unsafe fn simd_round<T>(x:T)->T;
@@ -442,7 +541,10 @@ test "rust.code half vectors round once, as Zig's halves do" {
         \\fn same(v:S,w:[u16;{0d}])->i32{{let v=unsafe{{transmute::<S,[u16;{0d}]>(v)}}; let mut n=0; let mut i=0; while i<{0d} {{if v[i]==w[i] {{n+=1}} i+=1;}} n}}
         \\fn f()->i32{{unsafe{{let x=transmute::<[u16;{0d}],S>([{1s}]); let y=transmute::<[u16;{0d}],S>([{2s}]); let z=transmute::<[u16;{0d}],S>([{3s}]);
         \\  same(simd_fma(x,y,z),[{4s}])+same(simd_fsqrt(simd_fabs(x)),[{5s}])+same(simd_round(x),[{6s}])}}}}
-    , .{ n, try table(a, &in[0]), try table(a, &in[1]), try table(a, &in[2]), try table(a, &fused), try table(a, &root), try table(a, &near) }), 3 * n);
+    , .{
+        n,                   try table(a, &in[0]), try table(a, &in[1]), try table(a, &in[2]), try table(a, &fused),
+        try table(a, &root), try table(a, &near),
+    }), 3 * n);
 }
 
 test "rust.code masked and scattered vector memory" {
@@ -459,7 +561,7 @@ test "rust.code masked and scattered vector memory" {
         \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // Each `run` gives 37 when compiled and when evaluated.
@@ -473,19 +575,34 @@ test "rust.code masked and scattered vector memory" {
         "let a=30i32; let b=5i32; let v=simd_gather(S([0i32,2,0]),S([&raw const a,&raw const b,&raw const b]),S([-1i32,0,-1])); v.0[0]+v.0[1]+v.0[2]",
         // The later of two stores to one place stays.
         "let mut a=0i32; let mut b=7i32; let p=&raw mut a; let q=&raw mut b; simd_scatter(S([1i32,30,2,99]),S([p,p,q,q]),S([-1i32,-1,0,0])); a+b",
-    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} " }), 37) catch |err| {
-        std.debug.print("vector case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
+    }) |case| {
+        dispatch.expectSource(
+            try mem.concat(
+                a,
+                u8,
+                &.{
+                    prelude,
+                    "const fn run()->i32{unsafe{",
+                    case,
+                    "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} ",
+                },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("vector case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
     // One byte past an aligned word.
-    const unaligned = "fn f()->i32{unsafe{let a=[0u64,37<<8]; let p=(&raw const a as usize+9) as *const u32; let v=simd_masked_load::<_,_,_,{Align::Unaligned}>(S([-1i32,0]),p,S([1u32,0])); (v.0[0]+v.0[1]) as i32}}";
+    const unaligned =
+        "fn f()->i32{unsafe{let a=[0u64,37<<8]; let p=(&raw const a as usize+9) as *const u32; let v=simd_masked_load::<_,_,_,{Align::Unaligned}>(S([-1i32,0]),p,S([1u32,0])); (v.0[0]+v.0[1]) as i32}}";
     try dispatch.expectSource(prelude ++ unaligned, 37);
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code vector funnel shifts by nothing, by one and by all but one" {
     const dispatch = @import("../programs.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     inline for (.{ u8, i16, u32, i64 }) |E| {
@@ -498,10 +615,15 @@ test "rust.code vector funnel shifts by nothing, by one and by all but one" {
         const by = [4]U{ 0, 1, width / 2 - 1, width - 1 };
         for ([_][]const u8{ "l", "r" }) |way| {
             var want: [4]E = undefined;
-            for (&want, by) |*v, n| v.* = @bitCast(if (way[0] == 'l') @as(U, @truncate(whole << @intCast(n) >> width)) else @as(U, @truncate(whole >> @intCast(n))));
+            for (&want, by) |*v, n| {
+                v.* = @bitCast(if (way[0] == 'l')
+                    @as(U, @truncate(whole << @intCast(n) >> width))
+                else
+                    @as(U, @truncate(whole >> @intCast(n))));
+            }
             const x: E = @bitCast(high);
             const y: E = @bitCast(low);
-            try dispatch.expectSource(try std.fmt.allocPrint(a,
+            try dispatch.expectSource(try fmt.allocPrint(a,
                 \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
                 \\#[rustc_intrinsic] const unsafe fn simd_funnel_sh{0s}<T>(a:T,b:T,by:T)->T;
                 \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {{}} type V=S<{1s},4>;
@@ -516,15 +638,15 @@ test "rust.code vector funnel shifts by nothing, by one and by all but one" {
 
 test "rust.code x86-64 takes roots of halves through singles" {
     const mono = @import("../../mono/mod.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{ .target = .sysv };
-    try @import("../../compile.zig").single(a, mono.fixture[0..comptime std.mem.find(u8, mono.fixture, "fn leaf").?] ++
+    try @import("../../compile.zig").single(a, mono.fixture[0..comptime mem.find(u8, mono.fixture, "fn leaf").?] ++
         "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[repr(simd)] struct S([f16;8]); #[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let _v=unsafe{simd_fsqrt(S([4.0;8]))}; 0}", null, &product);
     var missing: usize = 2;
     for (product.module.extern_syms.items) |name| {
-        if (std.mem.eql(u8, name, "__extendhfsf2") or std.mem.eql(u8, name, "__truncsfhf2")) missing -= 1;
+        if (mem.eql(u8, name, "__extendhfsf2") or mem.eql(u8, name, "__truncsfhf2")) missing -= 1;
     }
-    try std.testing.expectEqual(0, missing);
+    try testing.expectEqual(0, missing);
 }

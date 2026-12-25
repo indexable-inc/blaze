@@ -1,11 +1,12 @@
 //! Numbers of 32 bits of which those beside each other differ little, in half the room. Nothing can be added.
 const std = @import("std");
 const A = std.mem.Allocator;
+const math = std.math;
 
-/// There are many short lists, so this has 16 bytes and not two slices.
-/// Do not pack the numbers to as many bits as each group needs. That took the image of the library's names from 164 to
-/// 140 MB and its first build no more memory, but each read is a shift across two words: a warm hello world, which reads
-/// millions, went from 0.80 to 0.86 G instructions, and to 0.82 at best with the texts of tokens left as they were.
+/// There are many short lists, so this has 16 bytes and not two slices. Do not pack the numbers to as many bits as each
+/// group needs. That took the image of the library's names from 164 to 140 MB and its first build no more memory, but
+/// each read is a shift across two words: a warm hello world, which reads millions, went from 0.80 to 0.86 G
+/// instructions, and to 0.82 at best with the texts of tokens left as they were.
 pub const Near = struct {
     /// How far each is past the lowest of its group. Before it, and read backwards, is the lowest of each group, and
     /// before those are `far` pairs of a place and the number there, in the order of the places. So one address finds
@@ -16,10 +17,10 @@ pub const Near = struct {
     far: u32,
 
     pub const empty: Near = .{ .past = &.{}, .n = 0, .far = wide };
-    const wide = std.math.maxInt(u32);
+    const wide = math.maxInt(u32);
     /// Usual for "no value", and near to nothing.
-    const none = std.math.maxInt(u32);
-    const absent = std.math.maxInt(u16);
+    const none = math.maxInt(u32);
+    const absent = math.maxInt(u16);
     /// It is one of the pairs.
     const elsewhere = absent - 1;
     const group = 32;
@@ -50,8 +51,8 @@ pub const Near = struct {
         return pairs[std.sort.binarySearch([2]u32, pairs, i, order).?][1];
     }
 
-    fn order(i: usize, x: [2]u32) std.math.Order {
-        return std.math.order(i, x[0]);
+    fn order(i: usize, x: [2]u32) math.Order {
+        return math.order(i, x[0]);
     }
 
     fn groupsOf(n: usize) usize {
@@ -60,7 +61,10 @@ pub const Near = struct {
 
     pub fn imaged(s: *const Near, w: anytype, start: usize) @TypeOf(w.*).Error!void {
         const after = if (s.far == wide) s.n else halves(s.n);
-        w.point(start + @offsetOf(Near, "past"), try w.place(u32, (s.whole() - s.before())[0 .. s.before() + after]) + s.before() * @sizeOf(u32));
+        w.point(
+            start + @offsetOf(Near, "past"),
+            try w.place(u32, (s.whole() - s.before())[0 .. s.before() + after]) + s.before() * @sizeOf(u32),
+        );
     }
 
     /// The words that `n` halves take.
@@ -95,7 +99,15 @@ pub const Near = struct {
             // What is below the base wraps, and so is far too.
             const distance = row -% @as(Row, @splat(base.*));
             const close = distance < @as(Row, @splat(elsewhere));
-            const short: [group]u16 = @as(@Vector(group, u16), @truncate(@select(u32, row == nothing, nothing, @select(u32, close, distance, @as(Row, @splat(elsewhere))))));
+            const short: [group]u16 = @as(
+                @Vector(group, u16),
+                @truncate(@select(
+                    u32,
+                    row == nothing,
+                    nothing,
+                    @select(u32, close, distance, @as(Row, @splat(elsewhere))),
+                )),
+            );
             @memcpy(past[g * group ..][0..here.len], short[0..here.len]);
             if (!wider) continue;
             var left = ~@as(u32, @bitCast(close)) & ~@as(u32, @bitCast(row == nothing));
@@ -116,7 +128,11 @@ pub const Near = struct {
         @memcpy(all[2 * far.items.len ..], words);
         defer a.free(words);
         defer far.deinit(a);
-        return .{ .past = @ptrCast(all[2 * far.items.len + groups.len ..].ptr), .n = n, .far = @intCast(far.items.len) };
+        return .{
+            .past = @ptrCast(all[2 * far.items.len + groups.len ..].ptr),
+            .n = n,
+            .far = @intCast(far.items.len),
+        };
     }
 
     /// The lowest number of the largest crowd, where each crowd starts at the lowest number that is in none before it.
@@ -145,7 +161,10 @@ pub const Near = struct {
 test "store.near every number is the one that was given" {
     const t = std.testing;
     const Kind = enum { close, most, wide };
-    for ([_]struct { u32, usize, Kind }{ .{ 0, 100, .close }, .{ 65533 - 31, 100, .close }, .{ 65534 - 31, 1000, .most }, .{ 1 << 30, 1000, .most }, .{ 1 << 30, 100, .wide }, .{ 1 << 30, 4000, .wide } }) |case| {
+    for ([_]struct { u32, usize, Kind }{
+        .{ 0, 100, .close },       .{ 65533 - 31, 100, .close }, .{ 65534 - 31, 1000, .most },
+        .{ 1 << 30, 1000, .most }, .{ 1 << 30, 100, .wide },     .{ 1 << 30, 4000, .wide },
+    }) |case| {
         var list: [4000]u32 = undefined;
         // In a long list half of each group is far.
         for (&list, 0..) |*x, i| x.* = @intCast(5 + i + if (i > 40 and (i < 1000 or i % 2 == 0)) case[0] else 0);

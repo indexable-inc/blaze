@@ -7,6 +7,7 @@ const tt = @import("../rust/names/tt.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 const Wrapper = @import("../rust/body/stored.zig").Wrapper;
+const fmt = std.fmt;
 
 pub fn propose(a: A, f: check.Fault, bytes: S) ![]const check.Fix {
     if (f.cause != .typed or f.cause.typed != .mismatched_types) return &.{};
@@ -26,12 +27,23 @@ fn proposal(a: A, f: check.Fault, bytes: S, in_cell: bool) ![]const check.Fix {
     if (view.tokens.origin != .file or at.place.node == .none) return &.{};
     const spot = try at.crate.find(at.place, at.token) orelse return &.{};
     const tree = at.crate.ast(at.place.buffer);
-    const wrapper = if (f.wrapper == .file_only or f.wrapper == .receiver or (!in_cell and f.wrapper == .cell_option)) Wrapper.propagate else f.wrapper;
+    const wrapper = if (f.wrapper == .file_only or f.wrapper == .receiver or (!in_cell and f.wrapper == .cell_option))
+        Wrapper.propagate
+    else
+        f.wrapper;
     if (f.cause.typed != .mismatched_types) return receiver(a, wrapper, tree, at.place.node, view, spot.file, bytes);
     return edit(a, wrapper, tree, at.place.node, view, spot.file, bytes, in_cell);
 }
 
-fn receiver(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, view: tt.View, file: S, bytes: S) ![]const check.Fix {
+fn receiver(
+    a: A,
+    wrapper: Wrapper,
+    tree: *const syntax.Tree,
+    node: syntax.Index,
+    view: tt.View,
+    file: S,
+    bytes: S,
+) ![]const check.Fix {
     const tag = tree.tag(node);
     if (tag == .expr_unary) {
         const x = tree.as(.expr_unary, node);
@@ -39,14 +51,24 @@ fn receiver(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index
         return edit(a, wrapper, tree, x.value, view, file, bytes, true);
     }
     // Re-parsing the receiver would consume the rest of the method chain.
-    const name = if (tag == .expr_method) tree.as(.expr_method, node).name else if (tag == .expr_field and tree.as(.expr_field, node).part != .second) tree.as(.expr_field, node).name else return &.{};
+    const name = if (tag == .expr_method)
+        tree.as(.expr_method, node).name
+    else if (tag == .expr_field and tree.as(.expr_field, node).part != .second)
+        tree.as(.expr_field, node).name
+    else
+        return &.{};
     const index = @backingInt(name);
     if (index < 2 or view.tokens.tags[index - 1] != .dot) return &.{};
     const starts = view.tokens.starts orelse return &.{};
     const pos: usize = starts.at(index - 1);
     const first: usize = starts.at(@backingInt(tree.token(node)));
     if (first >= pos or pos > bytes.len) return &.{};
-    return single(a, wrapper, .{ .file = file, .start = pos, .end = pos, .text = if (wrapper == .cell_option) option_suffix else "?" }, bytes[first..pos]);
+    return single(
+        a,
+        wrapper,
+        .{ .file = file, .start = pos, .end = pos, .text = if (wrapper == .cell_option) option_suffix else "?" },
+        bytes[first..pos],
+    );
 }
 
 const option_suffix = ".ok_or_else(|| ::std::io::Error::other(\"None\"))?";
@@ -68,7 +90,16 @@ fn isTail(tree: *const syntax.Tree, node: syntax.Index) bool {
     return false;
 }
 
-fn edit(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, view: tt.View, file: S, bytes: S, in_cell: bool) ![]const check.Fix {
+fn edit(
+    a: A,
+    wrapper: Wrapper,
+    tree: *const syntax.Tree,
+    node: syntax.Index,
+    view: tt.View,
+    file: S,
+    bytes: S,
+    in_cell: bool,
+) ![]const check.Fix {
     const expr = if (tree.tag(node) == .block) tail(tree, node) orelse return &.{} else node;
     if ((wrapper == .ok or wrapper == .some) and !isTail(tree, expr)) return &.{};
     const starts = view.tokens.starts orelse return &.{};
@@ -76,20 +107,45 @@ fn edit(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, vi
     var parsed = try parse(a, &view.tokens, .expr, first);
     defer parsed.tree.deinit(a);
     const tag = tree.tag(expr);
-    if (parsed.node == .none or parsed.tree.tag(parsed.node) != tag or parsed.remainder != null or parsed.end <= first) return &.{};
+    if (parsed.node == .none or
+        parsed.tree.tag(parsed.node) != tag or
+        parsed.remainder != null or
+        parsed.end <= first)
+    {
+        return &.{};
+    }
     const last = parsed.end - 1;
     const start: usize = starts.at(first);
-    const end: usize = @as(usize, starts.at(last)) + view.word(last).len + @as(usize, if (view.tokens.tags[last] == .raw_ident) 2 else 0);
+    const end: usize = @as(usize, starts.at(last)) + view.word(last).len + @as(
+        usize,
+        if (view.tokens.tags[last] == .raw_ident) 2 else 0,
+    );
     if (start >= end or end > bytes.len) return &.{};
     const value = bytes[start..end];
-    const simple = tag == .expr_path or tag == .expr_call or tag == .expr_method or tag == .expr_paren or tag == .expr_field or tag == .expr_index or tag == .expr_await;
+    const simple = tag == .expr_path or
+        tag == .expr_call or
+        tag == .expr_method or
+        tag == .expr_paren or
+        tag == .expr_field or
+        tag == .expr_index or
+        tag == .expr_await;
     const replacement = switch (wrapper) {
         .none, .file_only, .receiver => return &.{},
-        .ok => try std.fmt.allocPrint(a, "Ok({s})", .{value}),
-        .some => try std.fmt.allocPrint(a, "Some({s})", .{value}),
-        .propagate, .cell_option => try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ if (simple) "" else "(", value, if (simple) "" else ")", if (wrapper == .cell_option) option_suffix else "?" }),
+        .ok => try fmt.allocPrint(a, "Ok({s})", .{value}),
+        .some => try fmt.allocPrint(a, "Some({s})", .{value}),
+        .propagate, .cell_option => try fmt.allocPrint(a, "{s}{s}{s}{s}", .{
+            if (simple) "" else "(",
+            value,
+            if (simple) "" else ")",
+            if (wrapper == .cell_option) option_suffix else "?",
+        }),
     };
-    return single(a, wrapper, .{ .file = file, .start = start, .end = end, .text = replacement }, if (in_cell) value else null);
+    return single(
+        a,
+        wrapper,
+        .{ .file = file, .start = start, .end = end, .text = replacement },
+        if (in_cell) value else null,
+    );
 }
 
 fn single(a: A, wrapper: Wrapper, change: check.Edit, value: ?S) ![]const check.Fix {
@@ -101,7 +157,13 @@ fn single(a: A, wrapper: Wrapper, change: check.Edit, value: ?S) ![]const check.
             .none, .file_only, .receiver => return &.{},
             .ok => "Ok(..)",
             .some => "Some(..)",
-            .propagate, .cell_option => if (value) |expr| try std.fmt.allocPrint(a, "added `{s}` after {s}", .{ if (wrapper == .cell_option) option_suffix else "?", expr }) else "propagate with ?",
+            .propagate, .cell_option => if (value) |expr|
+                try fmt.allocPrint(a, "added `{s}` after {s}", .{
+                    if (wrapper == .cell_option) option_suffix else "?",
+                    expr,
+                })
+            else
+                "propagate with ?",
         },
         // Propagation can return early.
         .producer = if (wrapper == .ok or wrapper == .some) .wrap else .question,

@@ -18,6 +18,7 @@ fn Ring(comptime T: type, comptime size: usize) type {
         fn init(v: T) Self {
             return .{ .items = @splat(v) };
         }
+
         fn put(self: *Self, v: T) T {
             const old = self.items[self.at];
             self.items[self.at] = v;

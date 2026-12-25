@@ -28,10 +28,30 @@ pub fn neg(s: anytype, o: hir.Origin, dest: g.Place, t: ty.Ty, value: g.Operand)
     try s.assign(dest, .{ .unary = .{ .op = .neg, .value = value } }, o);
 }
 
-pub fn binary(s: anytype, o: hir.Origin, dest: g.Place, op: hir.Op, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) anyerror!void {
+pub fn binary(
+    s: anytype,
+    o: hir.Origin,
+    dest: g.Place,
+    op: hir.Op,
+    t: ty.Ty,
+    lhs: g.Operand,
+    rhs: g.Operand,
+) anyerror!void {
     const integer = if (s.ts.tag(t) == .ptr) switch (op) {
         .eq, .ne, .lt, .le, .gt, .ge => false,
-        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .and_, .or_ => return error.GapOverloadedBinary,
+        .add,
+        .sub,
+        .mul,
+        .div,
+        .rem,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .shr,
+        .and_,
+        .or_,
+        => return error.GapOverloadedBinary,
     } else if (s.ts.tag(t) != .prim) return error.GapOverloadedBinary else switch (s.ts.get(t).prim) {
         .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => true,
         .f16, .f32, .f64, .f128, .bool, .char => false,

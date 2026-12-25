@@ -1,6 +1,7 @@
-//! What one run leaves for the next: the rows of each body, and what each function does by itself. `../reuse.zig` holds them
-//! next to the check's own answers and says which still stand. Nothing here has a number or a place of its run: an item is
-//! its name and the digest of its text, a token counts from the first of its item, a definition is what `facts.zig` calls it.
+//! What one run leaves for the next: the rows of each body, and what each function does by itself. `../reuse.zig` holds
+//! them next to the check's own answers and says which still stand. Nothing here has a number or a place of its run: an
+//! item is its name and the digest of its text, a token counts from the first of its item, a definition is what `facts.zig`
+//! calls it.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
@@ -20,6 +21,8 @@ const Def = ids.Def;
 const Term = ty.Term;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const meta = std.meta;
 
 /// Into `Outline.definitions`.
 pub const Item = enum(u32) { _ };
@@ -30,7 +33,13 @@ pub const What = enum(u8) { head, body, call };
 /// An item with the digest of all its tokens. Equal ones have the same tokens at the same distances.
 const Home = struct { name: u128, text: u128 };
 /// What the numbers in the bytes after it mean.
-const Tables = struct { homes: []const Home, defs: []const u128, nodes: []const u128, texts: []const S, words: []const u32 };
+const Tables = struct {
+    homes: []const Home,
+    defs: []const u128,
+    nodes: []const u128,
+    texts: []const S,
+    words: []const u32,
+};
 
 pub const Error = A.Error || error{ StaleRead, OutOfStep };
 
@@ -52,6 +61,7 @@ pub const Keep = struct {
 
     const Names = struct {
         facts: *const facts.Facts,
+
         pub fn definition(n: Names, d: Def) error{ OutOfMemory, GapCrateIdentity }!u128 {
             if (d == Def.none) return 0;
             return if (d.isMade()) error.GapCrateIdentity else n.facts.name(d);
@@ -61,7 +71,16 @@ pub const Keep = struct {
     pub fn of(a: A, ts: ty.Types, symbols: *Symbols, with: reuse.Keeping, uses: *const Uses) !Keep {
         const f = &with.reuse.facts;
         const o = uses.o;
-        var k: Keep = .{ .a = a, .ts = ts, .symbols = symbols, .reuse = with.reuse, .reads = with.reads, .o = o, .homes = undefined, .walk = .{ .a = a, .ts = ts, .text = symbols, .names = .{ .facts = f } } };
+        var k: Keep = .{
+            .a = a,
+            .ts = ts,
+            .symbols = symbols,
+            .reuse = with.reuse,
+            .reads = with.reads,
+            .o = o,
+            .homes = undefined,
+            .walk = .{ .a = a, .ts = ts, .text = symbols, .names = .{ .facts = f } },
+        };
         try k.defs.ensureTotalCapacity(a, @intCast(f.names.len));
         for (f.db.definitions[f.below..], f.names) |d, name| if (d != Def.none) k.defs.putAssumeCapacity(name, d);
         const homes = try a.alloc(Home, o.definitions.len);
@@ -97,16 +116,27 @@ pub const Keep = struct {
             fn self(x: *anyopaque) *Keep {
                 return @ptrCast(@alignCast(x));
             }
+
             fn name(x: *anyopaque, c: Called) A.Error!?u128 {
                 return self(x).function(c.term, c.env);
             }
+
             fn take(x: *anyopaque, n: u128, e: *effects.Effects) anyerror!?effects.Function {
                 return self(x).take(effects.Function, n, &.{}, e);
             }
+
             fn called(x: *anyopaque, n: u128) anyerror!Called {
                 return self(x).called(n);
             }
-            fn put(x: *anyopaque, n: u128, from: reads.Ref, nodes: []const ?u128, subject: Called, value: *const effects.Function) anyerror!void {
+
+            fn put(
+                x: *anyopaque,
+                n: u128,
+                from: reads.Ref,
+                nodes: []const ?u128,
+                subject: Called,
+                value: *const effects.Function,
+            ) anyerror!void {
                 return self(x).put(effects.Function, .call, n, from, &.{}, nodes, subject, value);
             }
         };
@@ -125,7 +155,8 @@ pub const Keep = struct {
         return h.end();
     }
 
-    /// The value that an earlier run made, if it would be made again. It stands in `around`, items with the same text as then.
+    /// The value that an earlier run made, if it would be made again. It stands in `around`, items with the same text
+    /// as then.
     pub fn take(k: *Keep, comptime T: type, name: u128, around: []const u32, nodes: anytype) !?T {
         const bytes = try k.reuse.piece(name) orelse return null;
         var in = try In.read(k, bytes);
@@ -151,7 +182,17 @@ pub const Keep = struct {
     }
 
     /// `from` is what it was made from. One that names something of this run alone is made again in each.
-    pub fn put(k: *Keep, comptime T: type, what: What, name: u128, from: reads.Ref, around: []const u32, nodes: []const ?u128, subject: ?Called, value: *const T) !void {
+    pub fn put(
+        k: *Keep,
+        comptime T: type,
+        what: What,
+        name: u128,
+        from: reads.Ref,
+        around: []const u32,
+        nodes: []const ?u128,
+        subject: ?Called,
+        value: *const T,
+    ) !void {
         k.made[@backingInt(what)] += 1;
         k.reuse.drop(name);
         if (from == reads.Ref.faulty) return;
@@ -164,7 +205,16 @@ pub const Keep = struct {
         try w.one(T, value);
         if (out.failed) |err| return if (err == error.OutOfMemory) error.OutOfMemory;
         var all: squeeze.Writer = .{ .by = {}, .a = out.a };
-        try all.one(Tables, &.{ .homes = out.homes.items, .defs = out.defs.items, .nodes = out.nodes.items, .texts = out.texts.items, .words = out.words.items });
+        try all.one(
+            Tables,
+            &.{
+                .homes = out.homes.items,
+                .defs = out.defs.items,
+                .nodes = out.nodes.items,
+                .texts = out.texts.items,
+                .words = out.words.items,
+            },
+        );
         try all.bytes.appendSlice(out.a, w.bytes.items);
         try k.reuse.keepPiece(name, from, all.bytes.items);
     }
@@ -179,15 +229,15 @@ const Out = struct {
     a: A,
     /// By `Node`.
     numbers: []const ?u128,
-    homes: std.ArrayList(Home) = .empty,
+    homes: ArrayList(Home) = .empty,
     home_of: Map(Item, u32) = .empty,
-    defs: std.ArrayList(u128) = .empty,
+    defs: ArrayList(u128) = .empty,
     def_of: Map(Def, u32) = .empty,
-    nodes: std.ArrayList(u128) = .empty,
+    nodes: ArrayList(u128) = .empty,
     node_of: Map(Node, u32) = .empty,
-    texts: std.ArrayList(S) = .empty,
+    texts: ArrayList(S) = .empty,
     /// Of each term that not every program knows: how many words follow, its tag, and those of its parts.
-    words: std.ArrayList(u32) = .empty,
+    words: ArrayList(u32) = .empty,
     terms: Map(Term, u32) = .empty,
     /// `squeeze` asks for numbers where nothing can fail.
     failed: ?Failure = null,
@@ -197,6 +247,7 @@ const Out = struct {
     pub fn moves(comptime V: type) bool {
         return moved(V);
     }
+
     pub fn out(o: *Out, comptime V: type, v: V) V {
         return (switch (V) {
             Item => o.item(v),
@@ -209,6 +260,7 @@ const Out = struct {
             return v;
         };
     }
+
     fn item(o: *Out, x: Item) Failure!Item {
         const slot = try o.home_of.getOrPut(o.a, x);
         if (!slot.found_existing) {
@@ -217,6 +269,7 @@ const Out = struct {
         }
         return @fromBackingInt(slot.value_ptr.*);
     }
+
     fn node(o: *Out, x: Node) Failure!Node {
         const slot = try o.node_of.getOrPut(o.a, x);
         if (!slot.found_existing) {
@@ -225,6 +278,7 @@ const Out = struct {
         }
         return @fromBackingInt(slot.value_ptr.*);
     }
+
     fn definition(o: *Out, d: Def) Failure!Def {
         if (d == Def.none) return d;
         if (d.isMade()) return error.OnlyHere;
@@ -235,16 +289,17 @@ const Out = struct {
         }
         return .fromRaw(slot.value_ptr.*);
     }
+
     fn term(o: *Out, t: Term) Failure!Term {
         if (ty.isKnown(t)) return t;
         if (o.terms.get(t)) |n| return @fromBackingInt(n);
-        var w: std.ArrayList(u32) = .empty;
+        var w: ArrayList(u32) = .empty;
         const kind = o.k.ts.get(t);
-        try w.append(o.a, @backingInt(std.meta.activeTag(kind)));
+        try w.append(o.a, @backingInt(meta.activeTag(kind)));
         switch (kind) {
             .prim => return error.OnlyHere,
             .list => |args| for (args) |x| try o.word(&w, x),
-            inline else => |x| inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| try o.word(&w, @field(x, name)),
+            inline else => |x| inline for (comptime meta.fieldNames(@TypeOf(x))) |name| try o.word(&w, @field(x, name)),
         }
         const n: u32 = @intCast(ty.known_terms + o.terms.count());
         try o.terms.put(o.a, t, n);
@@ -252,7 +307,8 @@ const Out = struct {
         try o.words.appendSlice(o.a, w.items);
         return @fromBackingInt(n);
     }
-    fn word(o: *Out, w: *std.ArrayList(u32), v: anytype) Failure!void {
+
+    fn word(o: *Out, w: *ArrayList(u32), v: anytype) Failure!void {
         switch (@TypeOf(v)) {
             Term => try w.append(o.a, @backingInt(try o.term(v))),
             ty.Arg => try w.append(o.a, @as([1]u32, @bitCast(ty.Arg.of(v.sort, try o.term(v.term()))))[0]),
@@ -278,6 +334,7 @@ const In = struct {
     pub fn moves(comptime V: type) bool {
         return moved(V);
     }
+
     pub fn in(i: *In, comptime V: type, v: V) V {
         return switch (V) {
             Item => @fromBackingInt(i.items[@backingInt(v)]),
@@ -288,9 +345,11 @@ const In = struct {
             else => comptime unreachable,
         };
     }
+
     fn definition(i: *const In, d: Def) Def {
         return if (d == Def.none) d else i.defs[d.raw()];
     }
+
     fn term(i: *const In, t: Term) Term {
         return if (ty.isKnown(t)) t else i.terms[@backingInt(t) - ty.known_terms];
     }
@@ -329,13 +388,13 @@ const In = struct {
 
     fn make(i: *In) !void {
         const k = i.k;
-        var out: std.ArrayList(Term) = .empty;
+        var out: ArrayList(Term) = .empty;
         var at: usize = 0;
         while (at < i.t.words.len) {
             const w = i.t.words[at + 1 ..][0..i.t.words[at]];
             at += 1 + w.len;
             i.terms = out.items;
-            const tag: ty.Tag = @fromBackingInt(@as(std.meta.Tag(ty.Tag), @intCast(w[0])));
+            const tag: ty.Tag = @fromBackingInt(@as(meta.Tag(ty.Tag), @intCast(w[0])));
             try out.append(k.a, switch (tag) {
                 .prim => return error.OutOfStep,
                 .list => blk: {
@@ -346,7 +405,9 @@ const In = struct {
                 inline else => |name| blk: {
                     const P = @FieldType(ty.Kind, @tagName(name));
                     var x: P = undefined;
-                    inline for (comptime std.meta.fieldNames(P), 1..) |f, n| @field(x, f) = try i.field(@FieldType(P, f), w[n]);
+                    inline for (comptime meta.fieldNames(P), 1..) |f, n| {
+                        @field(x, f) = try i.field(@FieldType(P, f), w[n]);
+                    }
                     // The auto traits of an object stand by their numbers.
                     if (name == .dynamic) x.preds = try i.sorted(x.preds);
                     break :blk try k.ts.make(@unionInit(ty.Kind, @tagName(name), x));
@@ -355,6 +416,7 @@ const In = struct {
         }
         i.terms = out.items;
     }
+
     fn field(i: *const In, comptime F: type, x: u32) !F {
         return switch (F) {
             Term => i.term(@fromBackingInt(x)),
@@ -367,6 +429,7 @@ const In = struct {
             else => @bitCast([1]u32{x}),
         };
     }
+
     fn sorted(i: *const In, preds: Term) !Term {
         const ts = i.k.ts;
         const list = try i.k.a.dupe(ty.Arg, ts.items(preds));
@@ -395,7 +458,10 @@ fn written(a: A, uses: *const Uses) ![]const u128 {
         const b: ids.Buffer = @fromBackingInt(@as(u32, @intCast(i)));
         const v = o.c.view(b);
         const source = o.isSource(b);
-        const outer: ?ids.Span = if (home.outer) |x| .{ .buffer = x.buffer, .token = @backingInt(o.c.ast(x.buffer).token(x.node)) } else null;
+        const outer: ?ids.Span = if (home.outer) |x|
+            .{ .buffer = x.buffer, .token = @backingInt(o.c.ast(x.buffer).token(x.node)) }
+        else
+            null;
         for (v.tokens.tags, 0..) |tag, n| {
             const token: u32 = @intCast(n);
             const owner = o.owner(b, token);
@@ -405,7 +471,10 @@ fn written(a: A, uses: *const Uses) ![]const u128 {
             const word = try known.getOrPut(a, text);
             if (!word.found_existing) word.value_ptr.* = std.hash.Wyhash.hash(0, o.c.text(text));
             const own = x.place.buffer == b;
-            h.word(@as(u64, @backingInt(tag)) << 40 | @as(u64, @intFromBool(o.hidden(b, token))) << 33 | @as(u64, @intFromBool(own)) << 32 | if (own) token - x.extent.first else token);
+            h.word(@as(u64, @backingInt(tag)) << 40 |
+                @as(u64, @intFromBool(o.hidden(b, token))) << 33 |
+                @as(u64, @intFromBool(own)) << 32 |
+                if (own) token - x.extent.first else token);
             h.word(word.value_ptr.*);
             if (source) continue;
             for ([_]?ids.Span{ outer, uses.written(b, token) }) |span| if (span) |at| {

@@ -3,6 +3,7 @@ const std = @import("std");
 const code = @import("wasm_op.zig");
 const Slot = @import("inline_asm.zig").Slot;
 const A = std.mem.Allocator;
+const testing = std.testing;
 
 pub const Row = enum(u8) {
     size = 0x3f,
@@ -50,13 +51,16 @@ fn offset(a: A, text: *std.ArrayList(u8), n: u32) !void {
 }
 
 test "codegen.wasm_vendor growing memory reads its operand and writes the result in memory" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const row = find("llvm.wasm.memory.grow.i32").?;
-    try std.testing.expect(row.immediate(0, 2) and !row.immediate(1, 2));
+    try testing.expect(row.immediate(0, 2) and !row.immediate(1, 2));
     const made = try body(arena.allocator(), row, &.{.{ .offset = 200, .size = 4 }}, .{ .offset = 0, .size = 4 });
-    try std.testing.expectEqualStrings("\x20\x01\xa7\x20\x00\xa7\x28\x00\xc8\x01\x40\x00\x36\x00\x00\x0b", made);
-    try std.testing.expectEqual(null, find("llvm.wasm.absent"));
-    try std.testing.expectError(error.InvalidVendorIntrinsic, body(arena.allocator(), row, &.{}, null));
-    try std.testing.expectError(error.InvalidVendorIntrinsic, body(arena.allocator(), row, &.{}, .{ .offset = 0, .size = 4 }));
+    try testing.expectEqualStrings("\x20\x01\xa7\x20\x00\xa7\x28\x00\xc8\x01\x40\x00\x36\x00\x00\x0b", made);
+    try testing.expectEqual(null, find("llvm.wasm.absent"));
+    try testing.expectError(error.InvalidVendorIntrinsic, body(arena.allocator(), row, &.{}, null));
+    try testing.expectError(
+        error.InvalidVendorIntrinsic,
+        body(arena.allocator(), row, &.{}, .{ .offset = 0, .size = 4 }),
+    );
 }

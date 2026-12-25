@@ -79,7 +79,12 @@ pub fn addMain(mod: *Module, alignment: u32, other: bool) !ssa.FnId {
             _ = try b.callIndirect(join, .u32, &.{ try b.load64(handle, 0), try b.globalAddr(thread + 8) });
             break :blk try b.load64(try b.globalAddr(thread + 8), 0);
         };
-        code = try b.select(.u64, try b.cmp(.cmp_eq, got, try b.constU64(expected(calls))), code, try b.constU64(wrong));
+        code = try b.select(
+            .u64,
+            try b.cmp(.cmp_eq, got, try b.constU64(expected(calls))),
+            code,
+            try b.constU64(wrong),
+        );
     }
     try b.ret(code);
     return mod.addFunction(a, try b.finish());

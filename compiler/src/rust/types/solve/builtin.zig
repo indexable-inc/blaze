@@ -28,7 +28,15 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
     const t = s.table.shallow(args[0].term());
     const k = s.ts.get(t);
     const lang = s.q.langOf(tr);
-    if (k == .infer and k.infer.kind == .general and lang != .pointee_sized and lang != .destruct and lang != .pointee_trait and lang != .discriminant_kind) return maybe;
+    if (k == .infer and
+        k.infer.kind == .general and
+        lang != .pointee_sized and
+        lang != .destruct and
+        lang != .pointee_trait and
+        lang != .discriminant_kind)
+    {
+        return maybe;
+    }
     if (!proj and p.is_trait.constness != .not) {
         if (lang == .destruct) return constDestruct(s, tr, t, k, p.is_trait.constness);
         // Non-const impls cannot supply a const candidate. Only compiler
@@ -57,7 +65,9 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
     if (lang) |item| switch (item) {
         .blaze_described => {
             if (comptime !@hasField(@TypeOf(s.q.*), "db") or !@hasDecl(@TypeOf(s.q.*), "typeOf")) return null;
-            if (args.len != 2 or args[1].sort != .const_ or k != .adt or k.adt.def != s.q.lang(.blaze_type_desc)) return check(false, goal);
+            if (args.len != 2 or args[1].sort != .const_ or k != .adt or k.adt.def != s.q.lang(.blaze_type_desc)) {
+                return check(false, goal);
+            }
             if (!proj) return yes;
             const desc = s.ts.get(args[1].term());
             if (desc != .ct_unevaluated) return maybe;
@@ -78,10 +88,18 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
-        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t, null) orelse return if (k == .infer) maybe else null, goal),
-        .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_struct => return check(
+            try @import("../members.zig").reflectable(s.ts, s.q, t, null) orelse
+                return if (k == .infer) maybe else null,
+            goal,
+        ),
+        .blaze_enum => return check(
+            try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null,
+            goal,
+        ),
         .blaze_unit_enum => {
-            const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null;
+            const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse
+                return if (k == .infer) maybe else null;
             if (!enumeration) return check(false, goal);
             for ((try s.q.adt(k.adt.def)).variants) |v| if (v.shape != .unit) return check(false, goal);
             return yes;
@@ -89,7 +107,11 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .blaze_variant => {
             if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;
             const view: ?Term = if (proj) p.is_projection.term.term() else null;
-            return check(try @import("../members.zig").implements(s, t, args[1].term(), view) orelse return if (k == .infer) maybe else null, goal);
+            return check(
+                try @import("../members.zig").implements(s, t, args[1].term(), view) orelse
+                    return if (k == .infer) maybe else null,
+                goal,
+            );
         },
         .sized, .meta_sized => {
             const meta = item == .meta_sized;
@@ -142,7 +164,9 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             if (k == .infer or dst == .infer) return maybe;
             if (dst == .dynamic) return try s.object(t, to);
             if (k == .array and dst == .slice) return check(try relate.eq(s.table, k.array.elem, dst.slice.elem), goal);
-            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) return if (try unsizeStruct(s, tr, k.adt, dst.adt)) |last| try s.prove(last) else check(false, goal);
+            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) {
+                return if (try unsizeStruct(s, tr, k.adt, dst.adt)) |last| try s.prove(last) else check(false, goal);
+            }
             return check(false, goal);
         },
         .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => return callable(s, item, k, goal, args),
@@ -159,7 +183,9 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             if (item != expected) return null;
             if (item == .coroutine) {
                 if (args.len != 2) return error.InvalidTraitArguments;
-                if (!try relate.eq(s.table, args[1].term(), try fold.subst(s.ts, info.resume_ty, c.args))) return check(false, goal);
+                if (!try relate.eq(s.table, args[1].term(), try fold.subst(s.ts, info.resume_ty, c.args))) {
+                    return check(false, goal);
+                }
             }
             if (!proj) return yes;
             const value = switch (item) {
@@ -194,6 +220,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
     if (lang == .unpin and k == .coroutine) return check((try s.coroutine(k.coroutine.def)).kind == .gen, goal);
     return structural(s, .{ .tr = tr }, k);
 }
+
 fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
     switch (k) {
         .tuple => |x| {
@@ -218,7 +245,10 @@ fn metadata(s: anytype, t: Term, depth: usize) anyerror!?Term {
     switch (k) {
         .prim => |p| return if (p == .str) .usize else .unit,
         .slice => return .usize,
-        .dynamic => return try s.ts.make(.{ .adt = .{ .def = s.q.lang(.dyn_metadata) orelse return error.MissingMetadataItem, .args = try s.ts.list(&.{.of(.ty, t)}) } }),
+        .dynamic => return try s.ts.make(.{ .adt = .{
+            .def = s.q.lang(.dyn_metadata) orelse return error.MissingMetadataItem,
+            .args = try s.ts.list(&.{.of(.ty, t)}),
+        } }),
         .param, .alias, .placeholder, .infer => {
             const tr = s.q.lang(.sized) orelse return error.MissingSizedItem;
             const r = try s.require(tr, t);
@@ -251,7 +281,13 @@ const Requirement = struct {
     fn prove(r: Requirement, s: anytype, t: Term) anyerror!Result {
         if (r.constness == .not) return s.require(r.tr, t);
         const args = try s.ts.list(&.{.of(.ty, t)});
-        return s.prove(try s.ts.make(.{ .is_trait = .{ .regions = 0, .args = args, .trait = r.tr, .constness = r.constness, .polarity = .positive } }));
+        return s.prove(try s.ts.make(.{ .is_trait = .{
+            .regions = 0,
+            .args = args,
+            .trait = r.tr,
+            .constness = r.constness,
+            .polarity = .positive,
+        } }));
     }
 };
 
@@ -265,7 +301,8 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
             if (adt.flags.manually_drop or adt.flags.phantom_data) return yes;
             const drop = s.q.lang(.drop) orelse return error.MissingDropLangItem;
             const args = try s.ts.list(&.{.of(.ty, t)});
-            const custom = s.selectImpl(drop, args) catch |err| return if (err == error.AmbiguousImpl and t.isLocal()) maybe else err;
+            const custom = s.selectImpl(drop, args) catch |err|
+                return if (err == error.AmbiguousImpl and t.isLocal()) maybe else err;
             if (custom != null) {
                 const destructor: Requirement = .{ .tr = drop, .constness = condition };
                 const answer = try destructor.prove(s, t);
@@ -311,10 +348,18 @@ fn bytes(s: anytype, tr: Def, plain: bool, k: ty.Kind, goal: Term) anyerror!?Res
         }, goal),
         .infer => |v| if (v.kind == .general) maybe else yes,
         .array => |a| try s.require(tr, a.elem),
-        .tuple => |x| if (x.elems == Term.no_args) yes else if (plain) check(false, goal) else try structural(s, .{ .tr = tr }, k),
+        .tuple => |x| if (x.elems == Term.no_args)
+            yes
+        else if (plain)
+            check(false, goal)
+        else
+            try structural(s, .{ .tr = tr }, k),
         .fn_def => yes,
         .arbitrary_int => check(!plain, goal),
-        .ptr => |p| if (plain) check(false, goal) else try s.require(s.q.lang(.sized) orelse return error.MissingSized, p.ty),
+        .ptr => |p| if (plain)
+            check(false, goal)
+        else
+            try s.require(s.q.lang(.sized) orelse return error.MissingSized, p.ty),
         .adt => |a| if ((try s.q.adt(a.def)).flags.phantom_data) yes else null,
         .alias, .param, .placeholder, .err => null,
         // A pattern type leaves out some values, and a capture list has no fixed layout.
@@ -349,9 +394,14 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         },
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
-                // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
+                // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the
+                // graph.
                 try s.askedAbout(.unknown);
-                try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
+                try s.table.owed.append(s.table.a, .{
+                    .def = .none,
+                    .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) },
+                    .args = .no_args,
+                });
                 return yes;
             }
             const fields = try s.q.held(c.def);
@@ -359,7 +409,10 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
-        .prim => |p| return if (p == .str) try req.prove(s, try s.ts.make(.{ .slice = .{ .elem = .prim(.u8) } })) else yes,
+        .prim => |p| return if (p == .str)
+            try req.prove(s, try s.ts.make(.{ .slice = .{ .elem = .prim(.u8) } }))
+        else
+            yes,
         .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
         // Whether the type behind an `impl Trait` is `Send` is no secret.
@@ -367,16 +420,20 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
             if (a.kind != .opaque_) return null;
             const args = try query.front(s.q, s.ts, a.def, a.args);
             const owner = query.definer(s.q, a.def) orelse return error.MissingOpaqueParent;
-            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
-                const value = @import("../hidden.zig").find(s, owner, a.def, args) catch |err| return if (err == error.AmbiguousImpl) maybe else err;
-                return try req.prove(s, try s.asCompared(value orelse return null));
-            };
+            if (s.q.parent(owner)) |p| {
+                if (s.q.kind(p) == .trait) {
+                    const value = @import("../hidden.zig").find(s, owner, a.def, args) catch |err|
+                        return if (err == error.AmbiguousImpl) maybe else err;
+                    return try req.prove(s, try s.asCompared(value orelse return null));
+                }
+            }
             return try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), args)));
         },
         .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
     }
 }
+
 /// A `const` closure relies on the `[const]` bounds of the item it is written
 /// in, whose parameters are the closure's own.
 fn constClosure(s: anytype, closure: Def, args: Term, condition: ty.Constness) anyerror!Result {
@@ -391,8 +448,15 @@ fn constClosure(s: anytype, closure: Def, args: Term, condition: ty.Constness) a
     const parent = s.q.parent(item) orelse return error.MissingMethodOwner;
     if (s.q.kind(parent) != .trait) return constBounds(s, parent, args, condition);
     if (!(try s.q.trait(parent)).flags.const_) return yes;
-    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = parent, .args = try query.front(s.q, s.ts, parent, args), .regions = 0, .polarity = .positive, .constness = condition } }));
+    return s.prove(try s.ts.make(.{ .is_trait = .{
+        .trait = parent,
+        .args = try query.front(s.q, s.ts, parent, args),
+        .regions = 0,
+        .polarity = .positive,
+        .constness = condition,
+    } }));
 }
+
 /// The `[const]` bounds of an item, each as strong as the caller needs.
 fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror!Result {
     for (try s.q.predicates(d)) |bound| {
@@ -404,6 +468,7 @@ fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror
     }
     return yes;
 }
+
 /// Whether constant evaluation may run this body, under its `[const]` bounds. The signature does not
 /// say so for a method of a const trait or impl: its callers ask for the impl.
 pub fn constBody(q: anytype, d: Def) !bool {
@@ -416,9 +481,14 @@ pub fn constBody(q: anytype, d: Def) !bool {
         else => false,
     };
 }
+
 fn excluded(q: anytype, d: Def) bool {
-    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "keptFromConstants")) q.keptFromConstants(d) else false;
+    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "keptFromConstants"))
+        q.keptFromConstants(d)
+    else
+        false;
 }
+
 /// Whether constant evaluation may call this item. A `[const]` bound of the
 /// item must hold as strongly as the caller needs.
 pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
@@ -442,9 +512,17 @@ pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: 
     const facts = try s.q.trait(tr);
     if (!facts.flags.const_) return check(false, goal);
     for (facts.items) |item| {
-        if (s.q.kind(item) == .assoc_fn and s.q.name(item) == s.q.name(d) and excluded(s.q, item)) return check(false, goal);
+        if (s.q.kind(item) == .assoc_fn and s.q.name(item) == s.q.name(d) and excluded(s.q, item)) {
+            return check(false, goal);
+        }
     }
-    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = trait_args, .regions = 0, .polarity = .positive, .constness = condition } }));
+    return s.prove(try s.ts.make(.{ .is_trait = .{
+        .trait = tr,
+        .args = trait_args,
+        .regions = 0,
+        .polarity = .positive,
+        .constness = condition,
+    } }));
 }
 
 fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []const ty.Arg) anyerror!?Result {
@@ -512,13 +590,18 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // An input still to be inferred can become a type without lifetimes only where the goal has none.
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
-    const out = if (moved) |def| try s.ts.make(.{ .coroutine = .{ .def = def, .args = params } }) else values[values.len - 1].term();
+    const out = if (moved) |def|
+        try s.ts.make(.{ .coroutine = .{ .def = def, .args = params } })
+    else
+        values[values.len - 1].term();
     const p = s.ts.get(goal);
     // The caller has to hold what it gets back. A closure's body has shown that already.
-    if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
-        const held = try s.require(sized, out);
-        if (held.status == .no) return held;
-    };
+    if (!closure and p == .is_trait) {
+        if (s.q.lang(.sized)) |sized| {
+            const held = try s.require(sized, out);
+            if (held.status == .no) return held;
+        }
+    }
     if (async_call) {
         const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
         const proof = try s.require(future, out);
@@ -549,6 +632,7 @@ const TailParams = struct {
     allowed: []bool,
     last: bool = true,
     depth: usize = 0,
+
     pub fn visit(self: *TailParams, t: Term) anyerror!Term {
         if (!self.ts.flags(t).has_param) return t;
         if (self.depth >= 128) return error.UnsizeOverflow;
@@ -566,7 +650,12 @@ const TailParams = struct {
 };
 
 /// The goal for the last fields, once the arguments that may not change agree. Null when they cannot.
-pub fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @FieldType(ty.Kind, "adt")) anyerror!?Term {
+pub fn unsizeStruct(
+    s: anytype,
+    tr: Def,
+    src: @FieldType(ty.Kind, "adt"),
+    dst: @FieldType(ty.Kind, "adt"),
+) anyerror!?Term {
     const adt = try s.q.adt(src.def);
     if (adt.kind != .struct_) return null;
     const fields = adt.variants[0].fields;

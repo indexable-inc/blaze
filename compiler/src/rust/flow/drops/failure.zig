@@ -22,7 +22,14 @@ pub const Copies = struct {
         return slot.value_ptr.*;
     }
 
-    pub fn route(c: *Copies, a: A, blocks: *Blocks, targets: *std.ArrayList(g.Target), unwind: g.Unwind, origin: Origin) !g.Block {
+    pub fn route(
+        c: *Copies,
+        a: A,
+        blocks: *Blocks,
+        targets: *std.ArrayList(g.Target),
+        unwind: g.Unwind,
+        origin: Origin,
+    ) !g.Block {
         var i = blocks.items.len;
         const entry = switch (unwind) {
             .cleanup => |to| try c.copy(a, blocks, to),
@@ -59,7 +66,14 @@ pub const Copies = struct {
                     x.unwind = .terminate;
                 },
                 .unreachable_ => {},
-                .unwind_terminate, .return_, .canceled, .tail_call, .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+                .unwind_terminate,
+                .return_,
+                .canceled,
+                .tail_call,
+                .yield,
+                .false_edge,
+                .false_unwind,
+                => return error.InvalidLoweredTerminator,
             }
             blocks.items[i] = block;
         }
@@ -83,8 +97,23 @@ test "rust.flow failed ends share the remaining guarded cleanup and leave unwind
     var targets: std.ArrayList(g.Target) = .empty;
     try targets.append(a, .{ .value = 1, .block = drop });
     try blocks.appendSlice(a, &.{
-        .{ .origin = o, .statements = .{}, .cleanup = true, .terminator = .{ .switch_int = .{ .value = .{ .copy = .of(.ret) }, .ty = .bool, .targets = .{ .len = 1 }, .otherwise = resume_block } } },
-        .{ .origin = o, .statements = .{}, .cleanup = true, .terminator = .{ .drop = .{ .place = .of(.ret), .target = resume_block, .unwind = .terminate } } },
+        .{
+            .origin = o,
+            .statements = .{},
+            .cleanup = true,
+            .terminator = .{ .switch_int = .{
+                .value = .{ .copy = .of(.ret) },
+                .ty = .bool,
+                .targets = .{ .len = 1 },
+                .otherwise = resume_block,
+            } },
+        },
+        .{
+            .origin = o,
+            .statements = .{},
+            .cleanup = true,
+            .terminator = .{ .drop = .{ .place = .of(.ret), .target = resume_block, .unwind = .terminate } },
+        },
         .{ .origin = o, .statements = .{}, .cleanup = true, .terminator = .unwind_resume },
     });
     var copies: Copies = .{};

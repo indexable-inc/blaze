@@ -6,11 +6,13 @@ const lock = @import("../rust/package/project_lock.zig");
 const Piece = @import("../merge/mod.zig").Piece;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 // Quoting and spaces around dots do not change a key. Keep a literal
 // dot inside a quoted component distinct from a path separator.
 fn identity(a: A, span: toml.Span) !S {
-    var key: std.ArrayList(u8) = .empty;
+    var key: ArrayList(u8) = .empty;
     for (span.key.parts, 0..) |part, i| {
         if (i != 0) try key.append(a, '.');
         for (part) |c| {
@@ -22,10 +24,10 @@ fn identity(a: A, span: toml.Span) !S {
 }
 
 fn pins(a: A, text: S) !Piece {
-    var rows: std.ArrayList(Piece) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    var rows: ArrayList(Piece) = .empty;
+    var lines = mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const split = std.mem.findScalarLast(u8, line, ' ') orelse return error.InvalidPin;
+        const split = mem.findScalarLast(u8, line, ' ') orelse return error.InvalidPin;
         const start = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
         try rows.append(a, .{
             .kind = "pin",
@@ -39,14 +41,14 @@ fn pins(a: A, text: S) !Piece {
 pub fn read(a: A, path: S, text: S) !?Piece {
     const file = std.fs.path.basename(path);
     // Older blaze.lock files are TOML.
-    if (std.mem.eql(u8, file, "blaze.lock") and lock.valid(text)) return try pins(a, text);
-    var spans: std.ArrayList(toml.Span) = .empty;
+    if (mem.eql(u8, file, "blaze.lock") and lock.valid(text)) return try pins(a, text);
+    var spans: ArrayList(toml.Span) = .empty;
     const tables = toml.parseWithSpans(a, text, &spans) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return null;
     };
-    var groups: std.ArrayList(Piece) = .empty;
-    var pos: usize = if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) 3 else 0;
+    var groups: ArrayList(Piece) = .empty;
+    var pos: usize = if (mem.startsWith(u8, text, "\xef\xbb\xbf")) 3 else 0;
     const begin = pos;
     var i: usize = 0;
     // The first table always exists. Otherwise adding a global after adding
@@ -61,9 +63,16 @@ pub fn read(a: A, path: S, text: S) !?Piece {
             group.docs = text[pos..h.start];
             if (h.multiple) {
                 // Ordinary arrays of tables have positional semantics.
-                if (!std.mem.eql(u8, file, "Cargo.lock")) return null;
+                if (!mem.eql(u8, file, "Cargo.lock")) return null;
                 const row = tables[h.table orelse return null];
-                group.key = try std.mem.join(a, " ", &.{ try identity(a, h), row.get("name") orelse return null, row.get("version") orelse return null, row.get("source") orelse "" });
+                group.key = try mem.join(
+                    a,
+                    " ",
+                    &.{
+                        try identity(a, h),                    row.get("name") orelse return null,
+                        row.get("version") orelse return null, row.get("source") orelse "",
+                    },
+                );
             } else {
                 group.key = try identity(a, h);
                 group.name = h.key.raw;
@@ -72,11 +81,17 @@ pub fn read(a: A, path: S, text: S) !?Piece {
             i += 1;
         }
         group.begin = pos - start;
-        var fields: std.ArrayList(Piece) = .empty;
+        var fields: ArrayList(Piece) = .empty;
         while (i < spans.items.len and spans.items[i].table == null) : (i += 1) {
             const f = spans.items[i];
             if (pos > f.start) return null;
-            try fields.append(a, .{ .kind = "entry", .key = try identity(a, f), .name = f.key.raw, .docs = text[pos..f.start], .text = text[pos..f.end] });
+            try fields.append(a, .{
+                .kind = "entry",
+                .key = try identity(a, f),
+                .name = f.key.raw,
+                .docs = text[pos..f.start],
+                .text = text[pos..f.end],
+            });
             pos = f.end;
         }
         group.children = fields.items;
@@ -126,5 +141,11 @@ test "merge lock pins by package and version in canonical order" {
     try expect(path, first, first, edited, edited);
     try expect(path, first, first ++ second, edited, edited ++ second);
     try expect(path, first, "", edited, null);
-    try expect(path, first, "a 1 " ++ "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" ++ "\n", edited, null);
+    try expect(
+        path,
+        first,
+        "a 1 " ++ "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" ++ "\n",
+        edited,
+        null,
+    );
 }

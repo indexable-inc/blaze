@@ -12,6 +12,8 @@ const eval = @import("../code/eval.zig");
 const native = @import("../../codegen/tests/calling.zig");
 const Float = @import("../code/scalar_eval.zig").Float;
 const t = std.testing;
+const math = std.math;
+const mem = std.mem;
 
 const all = [_]type{ f16, f32, f64, f128, i8, u8, i16, u16, i32, u32, i64, u64, i128, u128 };
 
@@ -39,27 +41,33 @@ fn address(comptime target: abi.Target, routine: soft.Routine) usize {
                 fn one(x: native.Passed(A)) callconv(cc) native.Returned(R, target) {
                     return native.as(native.Returned(R, target), native.as(R, linked(native.as(LA, native.as(A, x)))));
                 }
+
                 fn two(x: native.Passed(A), y: native.Passed(A)) callconv(cc) native.Returned(R, target) {
-                    return native.as(native.Returned(R, target), native.as(R, linked(native.as(LA, native.as(A, x)), native.as(LA, native.as(A, y)))));
+                    return native.as(
+                        native.Returned(R, target),
+                        native.as(R, linked(native.as(LA, native.as(A, x)), native.as(LA, native.as(A, y)))),
+                    );
                 }
             };
             return if (s.args.len == 1) @intFromPtr(&wrapper.one) else @intFromPtr(&wrapper.two);
         },
     };
 }
+
 /// How the linked copy takes or returns a T. On an x86-64 Mac, Apple's convention for these routines
 /// puts an f16 in an integer register, unless the other format is f128.
 fn Linked(comptime T: type, comptime other: type) type {
     if (T == f16 and other != f128 and host.cpu.arch == .x86_64 and host.os.tag.isDarwin()) return u16;
     return if (T == f16) native.Passed(T) else T;
 }
+
 fn Zig(comptime prim: ty.Prim) type {
-    for (all) |T| if (std.mem.eql(u8, @typeName(T), @tagName(prim))) return T;
+    for (all) |T| if (mem.eql(u8, @typeName(T), @tagName(prim))) return T;
     unreachable;
 }
 
 const Bench = struct {
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     ts: ty.Types,
     routines: soft.Routines,
     rng: std.Random,
@@ -78,34 +86,57 @@ const Bench = struct {
         while (it.next()) |routine| routines.put(routine, self.routines.getAssertContains(routine));
         var f = try lower.lowerWith(a, self.ts, body, .{ .target = target, .export_c = target, .routines = &routines });
         // The linker's part.
-        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lo, *hi| if (op.* == .extern_addr) {
-            const at = address(target, @fromBackingInt(@as(@typeInfo(soft.Routine).@"enum".tag_type, @intCast(lo.*))));
-            op.* = .const_u64;
-            lo.* = @truncate(at);
-            hi.* = @truncate(at >> 32);
-        };
+        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lo, *hi| {
+            if (op.* == .extern_addr) {
+                const at = address(
+                    target,
+                    @fromBackingInt(@as(@typeInfo(soft.Routine).@"enum".tag_type, @intCast(lo.*))),
+                );
+                op.* = .const_u64;
+                lo.* = @truncate(at);
+                hi.* = @truncate(at >> 32);
+            }
+        }
         var module: ssa.Module = .{};
         _ = try module.addFunction(a, f);
         try ssa.validateFunc(a, &module.functions.items[0], &module);
         return native.publishAbi(a, &module, target);
     }
 
-    fn check(self: *Bench, comptime target: abi.Target, comptime op: []const u8, comptime A: type, comptime R: type) !void {
+    fn check(
+        self: *Bench,
+        comptime target: abi.Target,
+        comptime op: []const u8,
+        comptime A: type,
+        comptime R: type,
+    ) !void {
         errdefer std.debug.print("{t} {s} {s} to {s}\n", .{ target, op, @typeName(A), @typeName(R) });
         const pair = comptime std.meta.stringToEnum(g.BinaryOp, op) != null;
         const text = comptime std.fmt.comptimePrint("{d} {s}{s}; 0 {s} 1{s}; ret", .{
-            1 + @as(u8, @intFromBool(pair)), @typeName(R), " " ++ @typeName(A) ++ if (pair) " " ++ @typeName(A) else "", op, if (pair) " 2" else "",
+            1 + @as(u8, @intFromBool(pair)),
+            @typeName(R),
+            " " ++ @typeName(A) ++ if (pair) " " ++ @typeName(A) else "",
+            op,
+            if (pair) " 2" else "",
         });
         var body = try @import("../code/native_test.zig").parse(self.a, text);
-        if (comptime std.mem.eql(u8, op, "cast")) {
+        if (comptime mem.eql(u8, op, "cast")) {
             const statements = try self.a.dupe(g.Statement, body.statements);
-            statements[0].assign.value.cast.kind = if (!isFloat(A)) .int_to_float else if (isFloat(R)) .float_to_float else .float_to_int;
+            statements[0].assign.value.cast.kind = if (!isFloat(A))
+                .int_to_float
+            else if (isFloat(R))
+                .float_to_float
+            else
+                .float_to_int;
             body.statements = statements;
         }
         var code = try self.build(target, &body);
         defer code.deinit();
         const cc = comptime native.callerConvention(target);
-        const F = if (pair) fn (native.Passed(A), native.Passed(A)) callconv(cc) native.Returned(R, target) else fn (native.Passed(A)) callconv(cc) native.Returned(R, target);
+        const F = if (pair)
+            fn (native.Passed(A), native.Passed(A)) callconv(cc) native.Returned(R, target)
+        else
+            fn (native.Passed(A)) callconv(cc) native.Returned(R, target);
         const run = try code.getFn(*const F, 0);
         for (0..1500) |i| {
             const x = value(A, self.rng, i);
@@ -115,10 +146,12 @@ const Bench = struct {
             const args = [_]u128{ bits(x), bits(y) };
             const expected = try eval.eval(self.a, self.ts, &body, args[0 .. 1 + @as(usize, @intFromBool(pair))]);
             const wanted: R = compute(op, R, x, y);
-            if (Float.of(body.locals[0].ty)) |f| if (f.isNan(bits(wanted))) {
-                try t.expect(f.isNan(expected) and f.isNan(bits(got)));
-                continue;
-            };
+            if (Float.of(body.locals[0].ty)) |f| {
+                if (f.isNan(bits(wanted))) {
+                    try t.expect(f.isNan(expected) and f.isNan(bits(got)));
+                    continue;
+                }
+            }
             try t.expectEqual(bits(wanted), expected);
             try t.expectEqual(bits(wanted), bits(got));
         }
@@ -127,17 +160,17 @@ const Bench = struct {
 
 fn compute(comptime op: []const u8, comptime R: type, x: anytype, y: @TypeOf(x)) R {
     const A = @TypeOf(x);
-    if (comptime std.mem.eql(u8, op, "neg")) return -x;
-    if (comptime std.mem.eql(u8, op, "cast")) {
+    if (comptime mem.eql(u8, op, "neg")) return -x;
+    if (comptime mem.eql(u8, op, "cast")) {
         if (comptime !isFloat(A)) return @floatFromInt(x);
-        return if (comptime isFloat(R)) @import("../code/scalar_eval.zig").cast(R, x) else std.math.lossyCast(R, x);
+        return if (comptime isFloat(R)) @import("../code/scalar_eval.zig").cast(R, x) else math.lossyCast(R, x);
     }
     return switch (comptime std.meta.stringToEnum(g.BinaryOp, op) orelse unreachable) {
         .add => x + y,
         .sub => x - y,
         .mul => x * y,
         .div => x / y,
-        .rem => if (y == 0 or std.math.isNan(y) or !std.math.isFinite(x)) std.math.nan(A) else @rem(x, y),
+        .rem => if (y == 0 or math.isNan(y) or !math.isFinite(x)) math.nan(A) else @rem(x, y),
         .eq => x == y,
         .ne => x != y,
         .lt => x < y,
@@ -151,6 +184,7 @@ fn compute(comptime op: []const u8, comptime R: type, x: anytype, y: @TypeOf(x))
 fn isFloat(comptime T: type) bool {
     return @typeInfo(T) == .float;
 }
+
 fn bits(x: anytype) u128 {
     const T = @TypeOf(x);
     if (T == bool) return @intFromBool(x);
@@ -161,13 +195,27 @@ fn bits(x: anytype) u128 {
 fn value(comptime T: type, rng: std.Random, i: usize) T {
     const U = @Int(.unsigned, @bitSizeOf(T));
     if (comptime !isFloat(T)) {
-        if (i % 11 == i) return @bitCast(([_]U{ 0, 1, 2, 3, 7, 1 << (@bitSizeOf(T) - 1), (1 << (@bitSizeOf(T) - 1)) - 1, std.math.maxInt(U), std.math.maxInt(U) - 1, std.math.maxInt(U) / 3, 100 })[i]);
-        return @bitCast(rng.int(U) >> rng.uintLessThan(std.math.Log2Int(U), @bitSizeOf(T) - 1));
+        if (i % 11 == i) {
+            return @bitCast(([_]U{
+                0,                              1,              2,
+                3,                              7,              1 << (@bitSizeOf(T) - 1),
+                (1 << (@bitSizeOf(T) - 1)) - 1, math.maxInt(U), math.maxInt(U) - 1,
+                math.maxInt(U) / 3,             100,
+            })[i]);
+        }
+        return @bitCast(rng.int(U) >> rng.uintLessThan(math.Log2Int(U), @bitSizeOf(T) - 1));
     }
-    const edges = [_]T{ 0, -0.0, 1, -1.5, std.math.inf(T), -std.math.inf(T), std.math.nan(T), std.math.floatMin(T), std.math.floatTrueMin(T), std.math.floatMax(T), 0.1 };
+    const edges = [_]T{
+        0,            -0.0,        1,                -1.5,                 math.inf(T),
+        -math.inf(T), math.nan(T), math.floatMin(T), math.floatTrueMin(T), math.floatMax(T),
+        0.1,
+    };
     if (i % 11 == i) return edges[i];
     if (i % 3 == 0) return @bitCast(rng.int(U));
-    const scale = std.math.ldexp(@as(T, 1), rng.intRangeAtMost(i32, -26, 20) * @as(i32, if (i % 3 == 1) 1 else if (T == f16) 1 else 6));
+    const scale = math.ldexp(
+        @as(T, 1),
+        rng.intRangeAtMost(i32, -26, 20) * @as(i32, if (i % 3 == 1) 1 else if (T == f16) 1 else 6),
+    );
     return (@as(T, @floatFromInt(rng.int(i11))) + @as(T, @floatCast(rng.float(f64)))) * scale;
 }
 
@@ -200,7 +248,9 @@ test "rust.code soft floats agree with the evaluator and with Zig" {
         }
         var unused = bench.used.complement();
         for ([_]soft.Routine{ .memcpy, .memmove, .memset }) |r| unused.remove(r);
-        if (ssa.convention.of(target).half == .instruction) for ([_]soft.Routine{ .__extendhfsf2, .__truncsfhf2, .__truncdfhf2 }) |r| unused.remove(r);
+        if (ssa.convention.of(target).half == .instruction) {
+            for ([_]soft.Routine{ .__extendhfsf2, .__truncsfhf2, .__truncdfhf2 }) |r| unused.remove(r);
+        }
         try t.expectEqual(0, unused.count());
     }
 }

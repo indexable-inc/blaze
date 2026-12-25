@@ -128,7 +128,14 @@ pub const Draft = struct {
         const arithmetic = l.pairs.items[used / 2 ..];
         if (arithmetic.len <= used / 2) return null;
         const read = exitOnly(f, form, l, arithmetic) orelse p;
-        return .{ .head = form.head, .entry = entry, .latch = latch, .read_fields = read, .fields = fields.items[0..used], .arithmetic = arithmetic };
+        return .{
+            .head = form.head,
+            .entry = entry,
+            .latch = latch,
+            .read_fields = read,
+            .fields = fields.items[0..used],
+            .arithmetic = arithmetic,
+        };
     }
 
     /// Keep the fields together until the exit if every use in the loop

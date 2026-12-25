@@ -1,6 +1,6 @@
-//! The matcher and the builder of every algebraic rewrite of the scalar pass, made from the lines of
-//! `learned/words.rules`. The test below evaluates both sides of each line for many values. Lean reads the same lines and
-//! proves them for all values (`packages/proofs/BlazeIr`, `lake build BlazeIr`): a line without a proof fails there.
+//! The matcher and the builder of every algebraic rewrite of the scalar pass, made from the lines of `learned/words.rules`.
+//! The test below evaluates both sides of each line for many values. Lean reads the same lines and proves them for all
+//! values (`packages/proofs/BlazeIr`, `lake build BlazeIr`): a line without a proof fails there.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
@@ -10,6 +10,7 @@ const Op = ssa.Op;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const value = ssa.meaning.lanes;
+const math = std.math;
 
 const file = @embedFile("../../learned/words.rules");
 pub const rules = made(rule_text.lines(file, .rule));
@@ -27,6 +28,7 @@ pub const Head = union(enum) {
     pub fn parse(comptime word: []const u8) Head {
         return if (@hasField(Op, word)) .{ .op = @field(Op, word) } else @field(std.meta.Tag(Head), word);
     }
+
     pub fn arity(h: Head) usize {
         return switch (h) {
             .op => |op| if (op == .select or op == .gep) 3 else 2,
@@ -34,6 +36,7 @@ pub const Head = union(enum) {
             .low8, .low16, .low32, .low64 => 1,
         };
     }
+
     /// Which argument is a field of the instruction in place of a value.
     pub fn field(h: Head) ?usize {
         return switch (h) {
@@ -53,17 +56,26 @@ fn made(comptime lines: []const rule_text.Line) [lines.len]Rule {
     @setEvalBranchQuota(200_000);
     var out: [lines.len]Rule = undefined;
     for (&out, lines) |*r, line| {
-        r.* = .{ .text = line.text, .lhs = parse(line.lhs), .rhs = parse(line.rhs), .when = if (line.when) |when| parse(when) else null };
+        r.* = .{
+            .text = line.text,
+            .lhs = parse(line.lhs),
+            .rhs = parse(line.rhs),
+            .when = if (line.when) |when| parse(when) else null,
+        };
         if (r.when) |when| if (!isConstant(when)) @compileError("a condition is about constants: " ++ line.text);
         if (isConstant(r.rhs) or r.rhs != .node) continue;
         var inner = 0;
-        for (r.rhs.node.args) |arg| if (arg == .node and !isConstant(arg)) {
-            const plain = for (arg.node.args) |leaf| {
-                if (leaf != .leaf and !isConstant(leaf)) break false;
-            } else arg.node.head == .op and arg.node.args.len == 2;
-            if (!plain or r.rhs.node.head != .op) @compileError("the inner instruction reads two values that are there: " ++ line.rhs);
-            inner += 1;
-        };
+        for (r.rhs.node.args) |arg| {
+            if (arg == .node and !isConstant(arg)) {
+                const plain = for (arg.node.args) |leaf| {
+                    if (leaf != .leaf and !isConstant(leaf)) break false;
+                } else arg.node.head == .op and arg.node.args.len == 2;
+                if (!plain or r.rhs.node.head != .op) {
+                    @compileError("the inner instruction reads two values that are there: " ++ line.rhs);
+                }
+                inner += 1;
+            }
+        }
         if (inner > 1) @compileError("two instructions at most replace what is there: " ++ line.rhs);
     }
     return out;
@@ -99,9 +111,9 @@ pub fn constantAt(comptime T: type, comptime t: Term, width: T, a: T, b: T, c: T
             .A => a,
             .B => b,
             .C => c,
-            .ones => std.math.maxInt(T),
+            .ones => math.maxInt(T),
             .sign => @as(T, 1) << @bitSizeOf(T) - 1,
-            .smax => std.math.maxInt(T) >> 1,
+            .smax => math.maxInt(T) >> 1,
             .log2A => @ctz(a),
             .x, .y, .z, .f => comptime unreachable,
         },
@@ -112,7 +124,14 @@ pub fn constantAt(comptime T: type, comptime t: Term, width: T, a: T, b: T, c: T
                 .udiv, .sdiv, .urem => if (node.args[1] != .width) @compileError("a constant is divided by W alone"),
                 else => {},
             }
-            break :blk value(T, 1, node.head.op, .{constantAt(T, node.args[0], width, a, b, c)}, .{constantAt(T, node.args[1], width, a, b, c)})[0];
+            break :blk value(T, 1, node.head.op, .{constantAt(
+                T,
+                node.args[0],
+                width,
+                a,
+                b,
+                c,
+            )}, .{constantAt(T, node.args[1], width, a, b, c)})[0];
         },
     };
 }
@@ -182,10 +201,12 @@ pub const Facts = struct {
             .values = &.{},
         };
         const values = try a.alloc(u64, n);
-        for (facts.ops, values, 0..) |op, *v, i| if (op == .const_u64) {
-            facts.is_const.set(i);
-            v.* = f.constValueAt(@intCast(i));
-        };
+        for (facts.ops, values, 0..) |op, *v, i| {
+            if (op == .const_u64) {
+                facts.is_const.set(i);
+                v.* = f.constValueAt(@intCast(i));
+            }
+        }
         facts.values = values;
         return facts;
     }
@@ -193,7 +214,7 @@ pub const Facts = struct {
     /// Limit the walk on shared expressions. Saturation can lose precision
     /// but never wraps an upper bound into a smaller value.
     fn upper(f: *const Facts, id: Id, depth: u8) u64 {
-        const full = std.math.maxInt(u64);
+        const full = math.maxInt(u64);
         if (f.is_const.get(id)) return f.values[id];
         if (id < f.is_bool.bit_len and f.is_bool.get(id)) return 1;
         if (depth == 0 or id >= f.ops.len or f.tys[id] != .u64) return full;
@@ -282,7 +303,11 @@ const Match = struct {
         const start = m.*;
         if (m.each(node, args)) return true;
         // Constants already stand on the right.
-        if (comptime node.head == .op and node.head.op.isCommutative() and node.args[0] == .node and node.args[1] == .node) {
+        if (comptime node.head == .op and
+            node.head.op.isCommutative() and
+            node.args[0] == .node and
+            node.args[1] == .node)
+        {
             m.* = start;
             return m.each(node, .{ args[1], args[0], args[2] });
         }
@@ -311,15 +336,21 @@ const Match = struct {
         for (args[0..arity]) |id| {
             if (m.facts.is_const.get(id) and m.facts.values[id] == v) return .{ .value = id };
         }
-        for ([_]?Known{ m.a, m.b }) |k| if (k) |old| {
-            if (old.id != NONE and old.value == v) return .{ .value = old.id };
-        };
+        for ([_]?Known{ m.a, m.b }) |k| {
+            if (k) |old| {
+                if (old.id != NONE and old.value == v) return .{ .value = old.id };
+            }
+        }
         return .{ .constant = v };
     }
 
     fn operand(m: *const Match, comptime t: Term, comptime arity: usize, args: [3]u32) Replacement.Operand {
         if (comptime isConstant(t) or t == .leaf) return .of(m.result(t, arity, args));
-        return .{ .inner = .{ .op = t.node.head.op, .l = m.result(t.node.args[0], arity, args), .r = m.result(t.node.args[1], arity, args) } };
+        return .{ .inner = .{
+            .op = t.node.head.op,
+            .l = m.result(t.node.args[0], arity, args),
+            .r = m.result(t.node.args[1], arity, args),
+        } };
     }
 };
 
@@ -344,7 +375,9 @@ pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof
     inline for (rules) |rule| {
         if (comptime !std.meta.eql(rule.lhs.node.head, head)) continue;
         var m = Match{ .facts = facts };
-        if (m.arguments(rule.lhs.node, args) and allowed(u64, rule.when, Match.known(m.a), Match.known(m.b), Match.known(m.c))) {
+        if (m.arguments(rule.lhs.node, args) and
+            allowed(u64, rule.when, Match.known(m.a), Match.known(m.b), Match.known(m.c)))
+        {
             if (@TypeOf(proof) != void) proof.* = .{
                 .text = rule.text,
                 .x = m.x,
@@ -406,7 +439,16 @@ pub fn isField(comptime t: Term, comptime leaf: Leaf) bool {
 }
 
 /// What a side of a rule gives for 256 values of x. The Lean proofs are compared with it too (`samples.zig`).
-pub fn eval(comptime T: type, comptime t: Term, x: @Vector(256, T), y: @Vector(256, T), z: @Vector(256, T), a: T, b: T, c: T) @Vector(256, T) {
+pub fn eval(
+    comptime T: type,
+    comptime t: Term,
+    x: @Vector(256, T),
+    y: @Vector(256, T),
+    z: @Vector(256, T),
+    a: T,
+    b: T,
+    c: T,
+) @Vector(256, T) {
     const w = @bitSizeOf(T);
     const V = @Vector(256, T);
     if (t == .leaf) return switch (t.leaf) {
@@ -444,24 +486,38 @@ fn agrees(comptime T: type, comptime rule: Rule, words: *const [256]T) bool {
     const halves = fields(T);
     const ys: []const T = if (comptime uses(rule.lhs, .y)) words else &one;
     const zs: []const T = if (comptime uses(rule.lhs, .z)) words else &one;
-    const as: []const T = if (comptime isField(rule.lhs, .A)) &halves else if (comptime uses(rule.lhs, .A)) words else &one;
-    const bs: []const T = if (comptime isField(rule.lhs, .B)) &halves else if (comptime uses(rule.lhs, .B)) words else &one;
+    const as: []const T = if (comptime isField(rule.lhs, .A))
+        &halves
+    else if (comptime uses(rule.lhs, .A))
+        words
+    else
+        &one;
+    const bs: []const T = if (comptime isField(rule.lhs, .B))
+        &halves
+    else if (comptime uses(rule.lhs, .B))
+        words
+    else
+        &one;
     const cs: []const T = if (comptime uses(rule.lhs, .C)) &halves else &one;
     // Five is coprime to the four kinds of sample, so every kind stays.
     const stride = if (T != u8 and comptime uses(rule.lhs, .C)) 5 else 1;
     const z_stride = if (comptime uses(rule.lhs, .z)) 8 else 1;
-    for (as, 0..) |a, i| for (bs) |b| for (cs) |c| {
-        if (i % stride != 0 or !allowed(T, rule.when, a, b, c)) continue;
-        for (ys, 0..) |y, yi| {
-            if (yi % z_stride != 0) continue;
-            for (zs, 0..) |z, zi| {
-                if (zi % z_stride != 0) continue;
-                const l = eval(T, rule.lhs, words.*, @splat(y), @splat(z), a, b, c);
-                const r = eval(T, rule.rhs, words.*, @splat(y), @splat(z), a, b, c);
-                if (!@reduce(.And, l == r)) return false;
+    for (as, 0..) |a, i| {
+        for (bs) |b| {
+            for (cs) |c| {
+                if (i % stride != 0 or !allowed(T, rule.when, a, b, c)) continue;
+                for (ys, 0..) |y, yi| {
+                    if (yi % z_stride != 0) continue;
+                    for (zs, 0..) |z, zi| {
+                        if (zi % z_stride != 0) continue;
+                        const l = eval(T, rule.lhs, words.*, @splat(y), @splat(z), a, b, c);
+                        const r = eval(T, rule.rhs, words.*, @splat(y), @splat(z), a, b, c);
+                        if (!@reduce(.And, l == r)) return false;
+                    }
+                }
             }
         }
-    };
+    }
     return true;
 }
 
@@ -470,7 +526,7 @@ fn fields(comptime T: type) [16]T {
     var out: [16]T = undefined;
     const half = @bitSizeOf(T) / 2;
     for (&out, 0..) |*x, i| {
-        const k: std.math.Log2Int(T) = @intCast(i / 2 * half / 8);
+        const k: math.Log2Int(T) = @intCast(i / 2 * half / 8);
         x.* = if (T == u8) @intCast(i) else if (i % 2 == 0) @as(T, 1) << k else (@as(T, 1) << half - 1 - k) - 1;
     }
     return out;
@@ -511,20 +567,35 @@ fn Eighth(comptime part: usize) type {
     return struct {
         test "every scalar rewrite rule means the same on both sides" {
             @setEvalBranchQuota(10_000);
-            inline for (rules, 0..) |rule, i| if (comptime i % 8 == part) {
-                errdefer std.debug.print("rule {s}\n", .{rule.text});
-                try std.testing.expect(holds(rule));
-            };
+            inline for (rules, 0..) |rule, i| {
+                if (comptime i % 8 == part) {
+                    errdefer std.debug.print("rule {s}\n", .{rule.text});
+                    try std.testing.expect(holds(rule));
+                }
+            }
         }
     };
 }
+
 test {
     inline for (0..8) |part| _ = Eighth(part);
 }
 
 test "what counts as a boolean is 0 or 1 for every pair of bytes" {
-    const facts = Facts{ .ops = &.{}, .tys = &.{}, .lhs = &.{}, .rhs = &.{}, .aux = &.{}, .is_const = .{ .words = &.{}, .bit_len = 0 }, .is_bool = .{ .words = &.{}, .bit_len = 0 }, .values = &.{} };
-    inline for (.{ .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule }) |op| {
+    const facts = Facts{
+        .ops = &.{},
+        .tys = &.{},
+        .lhs = &.{},
+        .rhs = &.{},
+        .aux = &.{},
+        .is_const = .{ .words = &.{}, .bit_len = 0 },
+        .is_bool = .{ .words = &.{}, .bit_len = 0 },
+        .values = &.{},
+    };
+    inline for (.{
+        .add, .sub,    .mul,    .umulh,  .smulh,  .adds_c,  .subs_b,  .bit_or, .bit_xor, .shl, .lsr,
+        .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule,
+    }) |op| {
         const all = samples(u8);
         var most: u8 = 0;
         for (all) |b| most = @max(most, @reduce(.Max, value(u8, 256, op, all, @splat(b))));

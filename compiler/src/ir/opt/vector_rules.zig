@@ -6,8 +6,8 @@
 //! A shift by lanes becomes one by a number where all the lanes are that number, and two that together go round
 //! become one rotation.
 //!
-//! The rewrites are the lines of `learned/vectors.rules`. `ssa.meaning.packet` says what the operations mean, and the test
-//! compares each line with it. Lean reads the same lines and proves each for all values of a lane
+//! The rewrites are the lines of `learned/vectors.rules`. `ssa.meaning.packet` says what the operations mean, and the
+//! test compares each line with it. Lean reads the same lines and proves each for all values of a lane
 //! (`packages/proofs/BlazeIr`), as it does for words.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
@@ -42,15 +42,18 @@ pub const Head = enum {
     pub fn parse(comptime word: []const u8) Head {
         return @field(Head, word);
     }
+
     pub fn arity(h: Head) usize {
         return if (h == .not) 1 else 2;
     }
+
     fn commutes(h: Head) bool {
         return switch (h) {
             .@"and", .@"or", .xor, .eq => true,
             else => false,
         };
     }
+
     /// The second operand counts bits.
     fn counts(h: Head) bool {
         return switch (h) {
@@ -58,6 +61,7 @@ pub const Head = enum {
             else => false,
         };
     }
+
     /// The same shift by a number in the instruction.
     fn numbered(h: Head) Head {
         return switch (h) {
@@ -67,6 +71,7 @@ pub const Head = enum {
             else => unreachable,
         };
     }
+
     /// The number stands in the instruction.
     pub fn numbers(h: Head) bool {
         return switch (h) {
@@ -74,6 +79,7 @@ pub const Head = enum {
             else => false,
         };
     }
+
     fn operation(h: Head) VectorOp {
         return switch (h) {
             .shli => .vshli,
@@ -91,11 +97,19 @@ const Rule = struct { text: []const u8, lhs: text.Term, rhs: text.Term, when: ?w
 fn parsed(comptime lines: []const rule_text.Line) [lines.len]Rule {
     @setEvalBranchQuota(100_000);
     var out: [lines.len]Rule = undefined;
-    for (&out, lines) |*r, line| r.* = .{ .text = line.text, .lhs = text.parse(line.lhs), .rhs = text.parse(line.rhs), .when = if (line.when) |when| words.parse(when) else null };
+    for (&out, lines) |*r, line| {
+        r.* = .{
+            .text = line.text,
+            .lhs = text.parse(line.lhs),
+            .rhs = text.parse(line.rhs),
+            .when = if (line.when) |when| words.parse(when) else null,
+        };
+    }
     return out;
 }
 
-/// An operation of a rule, and the bits of its lanes: 0 for one that works on bits, whose lanes are what the others say.
+/// An operation of a rule, and the bits of its lanes: 0 for one that works on bits, whose lanes are what the others
+/// say.
 const Shape = struct { head: Head, width: u8 };
 
 fn shape(aux: u32) ?Shape {
@@ -156,7 +170,10 @@ fn constant(f: *const Facts, id: Id, depth: u8) ?u64 {
     const r = f.rhs[id];
     switch (op) {
         .vsplat64 => return if (f.is_const.get(l)) f.values[l] else null,
-        .vwords => return if (f.is_const.get(l) and f.is_const.get(r) and f.values[l] == f.values[r]) f.values[l] else null,
+        .vwords => return if (f.is_const.get(l) and f.is_const.get(r) and f.values[l] == f.values[r])
+            f.values[l]
+        else
+            null,
         .vxor128 => if (l == r) return 0,
         .veq_u8x16, .veq_u16x8, .veq_u32x4 => if (l == r) return full,
         else => {},
@@ -174,7 +191,15 @@ fn within(op: VectorOp) bool {
         .vand128, .vor128, .vxor128 => true,
         .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 => true,
         .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4 => true,
-        .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
+        .vqadd_u8x16,
+        .vqadd_u16x8,
+        .vqadd_i8x16,
+        .vqadd_i16x8,
+        .vqsub_u8x16,
+        .vqsub_u16x8,
+        .vqsub_i8x16,
+        .vqsub_i16x8,
+        => true,
         else => false,
     };
 }
@@ -193,7 +218,10 @@ fn mask(f: *const Facts, id: Id, depth: u8) u8 {
     const op = operation(f, id) orelse return 0;
     if (width(op)) |w| return w;
     return switch (op) {
-        .vand128, .vor128, .vxor128 => if (depth == 0) 0 else @min(mask(f, f.lhs[id], depth - 1), mask(f, f.rhs[id], depth - 1)),
+        .vand128, .vor128, .vxor128 => if (depth == 0)
+            0
+        else
+            @min(mask(f, f.lhs[id], depth - 1), mask(f, f.rhs[id], depth - 1)),
         // Nothing but copies of the sign.
         .vsari => if (VectorOp.turn(f.aux[id])) |t| (if (t.by == t.width - 1) t.width / 8 else 0) else 0,
         else => 0,
@@ -295,7 +323,10 @@ const Match = struct {
             },
             .node => |node| .{ .turned = .{
                 .of = m.x,
-                .aux = (VectorOp.Turn{ .width = m.width, .by = @intCast(number(node.args[1].leaf, m.width, m.a.value, m.b.value)) }).encode(node.head.operation()),
+                .aux = (VectorOp.Turn{
+                    .width = m.width,
+                    .by = @intCast(number(node.args[1].leaf, m.width, m.a.value, m.b.value)),
+                }).encode(node.head.operation()),
             } },
         };
     }
@@ -320,18 +351,20 @@ pub fn allowed(comptime when: ?words.Term, w: u64, a: u64, b: u64) bool {
 /// The first rule for `x head y`. A shift has the number of its bits in place of y.
 fn first(f: *const Facts, head: Head, bits: u8, x: Id, y: union(enum) { id: Id, count: u64 }) ?Found {
     @setEvalBranchQuota(10_000);
-    inline for (rules) |rule| if (rule.lhs.node.head == head) {
-        const node = rule.lhs.node;
-        // The condition decides too which operand is which.
-        for (0..if (node.head.commutes()) 2 else 1) |order| {
-            var m = Match{ .f = f, .width = bits };
-            const hit = if (comptime node.head.counts()) counted: {
-                m.know(node.args[1].leaf, .{ .value = y.count });
-                break :counted m.term(node.args[0], x);
-            } else if (order == 0) m.each(node, x, y.id) else m.each(node, y.id, x);
-            if (hit and allowed(rule.when, m.width, m.a.value, m.b.value)) return m.result(rule.rhs);
+    inline for (rules) |rule| {
+        if (rule.lhs.node.head == head) {
+            const node = rule.lhs.node;
+            // The condition decides too which operand is which.
+            for (0..if (node.head.commutes()) 2 else 1) |order| {
+                var m = Match{ .f = f, .width = bits };
+                const hit = if (comptime node.head.counts()) counted: {
+                    m.know(node.args[1].leaf, .{ .value = y.count });
+                    break :counted m.term(node.args[0], x);
+                } else if (order == 0) m.each(node, x, y.id) else m.each(node, y.id, x);
+                if (hit and allowed(rule.when, m.width, m.a.value, m.b.value)) return m.result(rule.rhs);
+            }
         }
-    };
+    }
     return null;
 }
 
@@ -370,7 +403,8 @@ fn possibleBits(f: *const Facts, id: Id, depth: u8) u8 {
         .vsplat64 => if (f.is_const.get(x)) f.values[x] else return 0xff,
         .vwords => if (f.is_const.get(x) and f.is_const.get(y)) f.values[x] | f.values[y] else return 0xff,
         .tbl => return possibleBits(f, x, depth - 1),
-        .vlow_u8x16, .vhigh_u8x16, .vor128, .vxor128 => return possibleBits(f, x, depth - 1) | possibleBits(f, y, depth - 1),
+        .vlow_u8x16, .vhigh_u8x16, .vor128, .vxor128 => return possibleBits(f, x, depth - 1) |
+            possibleBits(f, y, depth - 1),
         .vand128 => return possibleBits(f, x, depth - 1) & possibleBits(f, y, depth - 1),
         else => return 0xff,
     };
@@ -388,9 +422,11 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
     const op = VectorOp.decode(aux) orelse return null;
     if (op.shifts() != null) {
         const as = shape(aux).?;
-        const found = first(f, as.head, as.width, x, .{ .count = countOf(f, y, as.width) orelse return null }) orelse return null;
+        const found = first(f, as.head, as.width, x, .{ .count = countOf(f, y, as.width) orelse return null }) orelse
+            return null;
         if (found != .turned) return found;
-        return first(f, as.head.numbered(), as.width, x, .{ .count = VectorOp.turn(found.turned.aux).?.by }) orelse found;
+        return first(f, as.head.numbered(), as.width, x, .{ .count = VectorOp.turn(found.turned.aux).?.by }) orelse
+            found;
     }
     if (op.immediate()) {
         const as = shape(aux) orelse return null;
@@ -398,7 +434,8 @@ pub fn rewrite(f: *const Facts, aux: u32, x: Id, y: Id) ?Found {
         return first(f, as.head, as.width, x, .{ .count = VectorOp.turn(aux).?.by });
     }
     switch (op) {
-        .vxor128, .veq_u8x16, .veq_u16x8, .veq_u32x4 => if (x == y) return null, // That is how zeros and ones are spelled.
+        // That is how zeros and ones are spelled.
+        .vxor128, .veq_u8x16, .veq_u16x8, .veq_u32x4 => if (x == y) return null,
         .max, .min, .vmask_u8x16, .vword0, .vword1 => if (constant(f, x, reach)) |word| {
             return .{ .word = (ssa.meaning.packet(aux, @splat(word), @splat(0)) orelse return null)[0] };
         } else return null,
@@ -464,10 +501,12 @@ pub fn operate(comptime T: type, comptime head: Head, x: [2]u64, y: [2]u64) ?[2]
 /// The operation without a number that a rule calls `head`, for lanes of so many bits. Null where there is none.
 pub fn spelling(comptime head: Head, comptime bits: u8) ?VectorOp {
     @setEvalBranchQuota(100_000);
-    inline for (comptime std.enums.values(VectorOp)) |op| if (comptime !op.immediate()) {
-        const as = comptime shape(op.encode()) orelse continue;
-        if (comptime as.head == head and (as.width == 0 or as.width == bits)) return op;
-    };
+    inline for (comptime std.enums.values(VectorOp)) |op| {
+        if (comptime !op.immediate()) {
+            const as = comptime shape(op.encode()) orelse continue;
+            if (comptime as.head == head and (as.width == 0 or as.width == bits)) return op;
+        }
+    }
     return null;
 }
 
@@ -477,17 +516,23 @@ fn holds(comptime rule: Rule) bool {
     for (0..256) |i| {
         for (&xs, 0..) |*x, lane| x.* = @truncate(i + 17 * lane);
         // A mask has only two values in a lane.
-        if (comptime uses(rule.lhs, .m)) for (&xs, 0..) |*x, lane| {
-            x.* = if (i >> @intCast(lane % 8) & 1 == 0) 0 else 255;
-        };
-        for (0..16) |k| for (0..17) |a| for (0..17) |b| {
-            const values = [2]u8{ @truncate(if (a == 16) i else a), @truncate(if (b == 16) k * 17 else b) };
-            if (!allowed(rule.when, 8, values[0], values[1])) continue;
-            const y = splat(u8, @intCast(k * 17));
-            const l = eval(u8, rule.lhs, @bitCast(xs), y, values[0], values[1]) orelse continue;
-            const r = eval(u8, rule.rhs, @bitCast(xs), y, values[0], values[1]) orelse return false;
-            if (!std.mem.eql(u64, &l, &r)) return false;
-        };
+        if (comptime uses(rule.lhs, .m)) {
+            for (&xs, 0..) |*x, lane| {
+                x.* = if (i >> @intCast(lane % 8) & 1 == 0) 0 else 255;
+            }
+        }
+        for (0..16) |k| {
+            for (0..17) |a| {
+                for (0..17) |b| {
+                    const values = [2]u8{ @truncate(if (a == 16) i else a), @truncate(if (b == 16) k * 17 else b) };
+                    if (!allowed(rule.when, 8, values[0], values[1])) continue;
+                    const y = splat(u8, @intCast(k * 17));
+                    const l = eval(u8, rule.lhs, @bitCast(xs), y, values[0], values[1]) orelse continue;
+                    const r = eval(u8, rule.rhs, @bitCast(xs), y, values[0], values[1]) orelse return false;
+                    if (!std.mem.eql(u64, &l, &r)) return false;
+                }
+            }
+        }
     }
     return true;
 }
@@ -524,6 +569,7 @@ const Sheet = struct {
         s.ops[s.len] = .load128;
         s.len += 1;
     }
+
     fn word(s: *Sheet, v: u64) void {
         s.ops[s.len] = .const_u64;
         s.tys[s.len] = .u64;
@@ -532,32 +578,53 @@ const Sheet = struct {
         s.len += 1;
         s.push(.vsplat64, s.len - 1, s.len - 1);
     }
+
     fn push(s: *Sheet, op: VectorOp, x: Id, y: Id) void {
         s.encoded(op.encode(), x, y);
     }
+
     fn encoded(s: *Sheet, aux: u32, x: Id, y: Id) void {
         s.lhs[s.len] = x;
         s.rhs[s.len] = y;
         s.aux[s.len] = aux;
         s.len += 1;
     }
+
     fn facts(s: *Sheet) Facts {
         const n = s.len;
-        return .{ .ops = s.ops[0..n], .tys = s.tys[0..n], .lhs = s.lhs[0..n], .rhs = s.rhs[0..n], .aux = s.aux[0..n], .is_const = .{ .words = &s.known, .bit_len = most }, .is_bool = .{ .words = &.{}, .bit_len = 0 }, .values = s.values[0..n] };
+        return .{
+            .ops = s.ops[0..n],
+            .tys = s.tys[0..n],
+            .lhs = s.lhs[0..n],
+            .rhs = s.rhs[0..n],
+            .aux = s.aux[0..n],
+            .is_const = .{ .words = &s.known, .bit_len = most },
+            .is_bool = .{ .words = &.{}, .bit_len = 0 },
+            .values = s.values[0..n],
+        };
     }
 };
 
 test "a rewrite of vectors gives what the operation gives, and the question whether a mask is one is answered" {
     var prng = std.Random.DefaultPrng.init(39);
     const r = prng.random();
-    const ops = [_]VectorOp{ .vxor128, .vand128, .vor128, .veq_u8x16, .veq_u16x8, .veq_u32x4, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vadd_u8x16, .vqsub_u8x16, .vshl_u8x16, .vshl_u32x4, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i32x4, .vadd_u16x8, .vadd_u32x4 };
+    const ops = [_]VectorOp{
+        .vxor128,    .vand128,    .vor128,      .veq_u8x16,  .veq_u16x8,  .veq_u32x4,  .vgt_i8x16,  .vgt_i16x8,
+        .vgt_i32x4,  .vadd_u8x16, .vqsub_u8x16, .vshl_u8x16, .vshl_u32x4, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2,
+        .vshr_i8x16, .vshr_i32x4, .vadd_u16x8,  .vadd_u32x4,
+    };
     const ends = [_]VectorOp{ .max, .min, .vmask_u8x16, .vword0, .vword1 };
     var seen = std.EnumArray(std.meta.Tag(Found), u32).initFill(0);
     for (0..40000) |_| {
         var s: Sheet = .{};
         s.leaf();
         s.leaf();
-        for ([_]u64{ 0, full, 0xffff_0000_ffff_0000, 0x00ff_ffff_0000_ff01, 0x0303_0303_0303_0303, 0x1000_0000_10 }) |v| s.word(v);
+        for ([_]u64{
+            0,                     full,           0xffff_0000_ffff_0000, 0x00ff_ffff_0000_ff01,
+            0x0303_0303_0303_0303, 0x1000_0000_10,
+        }) |v| {
+            s.word(v);
+        }
         const made = s.len;
         // Lanes that are often equal, often zero and often all ones.
         var values: [Sheet.most][2]u64 = undefined;
@@ -610,23 +677,39 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
     for (std.enums.values(std.meta.Tag(Found))) |tag| try testing.expect(tag == .joined or seen.get(tag) > 100);
 
     // Even lanes and odd ones, in either order, of the same two vectors.
-    for ([_][3]VectorOp{ .{ .veven_u8x16, .vodd_u8x16, .vadd_u8x16 }, .{ .veven_u16x8, .vodd_u16x8, .vadd_u16x8 }, .{ .veven_u32x4, .vodd_u32x4, .vadd_u32x4 } }) |ops_| for (0..8) |way| {
-        var s: Sheet = .{};
-        s.leaf();
-        s.leaf();
-        s.push(ops_[0], 0, 1);
-        s.push(ops_[@intFromBool(way & 4 == 0)], @intFromBool(way & 2 != 0), 1);
-        const l: Id = if (way & 1 == 0) 2 else 3;
-        const found = rewrite(&s.facts(), ops_[2].encode(), l, 5 - l);
-        try testing.expectEqual(way < 2, found != null);
-        const j = (found orelse continue).joined;
-        const in = [2][2]u64{ .{ r.int(u64), r.int(u64) }, .{ r.int(u64), r.int(u64) } };
-        const parts = [2][2]u64{ ssa.meaning.packet(ops_[0].encode(), in[0], in[1]).?, ssa.meaning.packet(ops_[1].encode(), in[0], in[1]).? };
-        try testing.expectEqual(ssa.meaning.packet(ops_[2].encode(), parts[0], parts[1]).?, ssa.meaning.packet(j.op.encode(), in[j.x], in[j.y]).?);
-    };
+    for ([_][3]VectorOp{
+        .{ .veven_u8x16, .vodd_u8x16, .vadd_u8x16 },
+        .{ .veven_u16x8, .vodd_u16x8, .vadd_u16x8 },
+        .{ .veven_u32x4, .vodd_u32x4, .vadd_u32x4 },
+    }) |ops_| {
+        for (0..8) |way| {
+            var s: Sheet = .{};
+            s.leaf();
+            s.leaf();
+            s.push(ops_[0], 0, 1);
+            s.push(ops_[@intFromBool(way & 4 == 0)], @intFromBool(way & 2 != 0), 1);
+            const l: Id = if (way & 1 == 0) 2 else 3;
+            const found = rewrite(&s.facts(), ops_[2].encode(), l, 5 - l);
+            try testing.expectEqual(way < 2, found != null);
+            const j = (found orelse continue).joined;
+            const in = [2][2]u64{ .{ r.int(u64), r.int(u64) }, .{ r.int(u64), r.int(u64) } };
+            const parts = [2][2]u64{
+                ssa.meaning.packet(ops_[0].encode(), in[0], in[1]).?,
+                ssa.meaning.packet(ops_[1].encode(), in[0], in[1]).?,
+            };
+            try testing.expectEqual(
+                ssa.meaning.packet(ops_[2].encode(), parts[0], parts[1]).?,
+                ssa.meaning.packet(j.op.encode(), in[j.x], in[j.y]).?,
+            );
+        }
+    }
 
     // `Mask` asks whether each lane is zero or all ones, for each of its widths, and `all` whether that holds.
-    for ([_][2]VectorOp{ .{ .veq_u8x16, .vgt_i8x16 }, .{ .veq_u16x8, .vgt_i16x8 }, .{ .veq_u32x4, .vgt_i32x4 } }) |pair| {
+    for ([_][2]VectorOp{
+        .{ .veq_u8x16, .vgt_i8x16 },
+        .{ .veq_u16x8, .vgt_i16x8 },
+        .{ .veq_u32x4, .vgt_i32x4 },
+    }) |pair| {
         var s: Sheet = .{};
         s.leaf();
         s.leaf();
@@ -641,7 +724,10 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
         try testing.expectEqual(Found{ .value = m }, rewrite(&s.facts(), pair[0].encode(), m, one).?);
         try testing.expectEqual(Found{ .ones = {} }, rewrite(&s.facts(), VectorOp.vor128.encode(), s.len - 1, m).?);
         s.push(.veq_u8x16, m, m);
-        try testing.expectEqual(Found{ .word = 255 }, rewrite(&s.facts(), VectorOp.min.encode(), s.len - 1, s.len - 1).?);
+        try testing.expectEqual(
+            Found{ .word = 255 },
+            rewrite(&s.facts(), VectorOp.min.encode(), s.len - 1, s.len - 1).?,
+        );
         // A vector from memory may hold anything.
         try testing.expectEqual(null, rewrite(&s.facts(), pair[0].encode(), 0, one));
     }
@@ -654,31 +740,46 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
 }
 
 test "two shifts that go round are one rotation, whatever number the library wrote them with" {
-    const kinds = [_]struct { u8, VectorOp, VectorOp }{ .{ 8, .vshl_u8x16, .vshr_u8x16 }, .{ 16, .vshl_u16x8, .vshr_u16x8 }, .{ 32, .vshl_u32x4, .vshr_u32x4 }, .{ 64, .vshl_u64x2, .vshr_u64x2 } };
+    const kinds = [_]struct { u8, VectorOp, VectorOp }{
+        .{ 8, .vshl_u8x16, .vshr_u8x16 },  .{ 16, .vshl_u16x8, .vshr_u16x8 }, .{ 32, .vshl_u32x4, .vshr_u32x4 },
+        .{ 64, .vshl_u64x2, .vshr_u64x2 },
+    };
     const value = [2]u64{ 0x8123_4567_89ab_cdef, 0x0f1e_2d3c_4b5a_6978 };
     for (kinds) |kind| {
         const bits, const left, const right = kind;
         const lane = full / (@as(u64, full) >> @intCast(64 - @as(u7, @intCast(bits))));
-        for (1..bits) |by| for ([_]VectorOp{ .vor128, .vxor128 }) |join| for ([_]bool{ false, true }) |swapped| {
-            var s: Sheet = .{};
-            s.leaf();
-            s.word(by * lane);
-            s.word((bits - by) * lane);
-            s.word((bits - 1) * lane);
-            // The number modulo the width is the number.
-            const down = rewrite(&s.facts(), VectorOp.vand128.encode(), 4, 6).?;
-            try testing.expectEqual(Found{ .value = 4 }, down);
-            for ([_]VectorOp{ left, right }, [_]Id{ 2, 4 }) |op, n| {
-                const one = rewrite(&s.facts(), op.encode(), 0, n).?.turned;
-                try testing.expectEqual(0, one.of);
-                s.encoded(one.aux, 0, 0);
+        for (1..bits) |by| {
+            for ([_]VectorOp{ .vor128, .vxor128 }) |join| {
+                for ([_]bool{ false, true }) |swapped| {
+                    var s: Sheet = .{};
+                    s.leaf();
+                    s.word(by * lane);
+                    s.word((bits - by) * lane);
+                    s.word((bits - 1) * lane);
+                    // The number modulo the width is the number.
+                    const down = rewrite(&s.facts(), VectorOp.vand128.encode(), 4, 6).?;
+                    try testing.expectEqual(Found{ .value = 4 }, down);
+                    for ([_]VectorOp{ left, right }, [_]Id{ 2, 4 }) |op, n| {
+                        const one = rewrite(&s.facts(), op.encode(), 0, n).?.turned;
+                        try testing.expectEqual(0, one.of);
+                        s.encoded(one.aux, 0, 0);
+                    }
+                    const got = rewrite(
+                        &s.facts(),
+                        join.encode(),
+                        if (swapped) 8 else 7,
+                        if (swapped) 7 else 8,
+                    ).?.turned;
+                    try testing.expectEqual(VectorOp.vroli, VectorOp.decode(got.aux).?);
+                    const a = ssa.meaning.packet(left.encode(), value, @splat(by * lane)).?;
+                    const b = ssa.meaning.packet(right.encode(), value, @splat((bits - by) * lane)).?;
+                    try testing.expectEqual(
+                        ssa.meaning.packet(VectorOp.vor128.encode(), a, b).?,
+                        ssa.meaning.packet(got.aux, value, value).?,
+                    );
+                }
             }
-            const got = rewrite(&s.facts(), join.encode(), if (swapped) 8 else 7, if (swapped) 7 else 8).?.turned;
-            try testing.expectEqual(VectorOp.vroli, VectorOp.decode(got.aux).?);
-            const a = ssa.meaning.packet(left.encode(), value, @splat(by * lane)).?;
-            const b = ssa.meaning.packet(right.encode(), value, @splat((bits - by) * lane)).?;
-            try testing.expectEqual(ssa.meaning.packet(VectorOp.vor128.encode(), a, b).?, ssa.meaning.packet(got.aux, value, value).?);
-        };
+        }
     }
 }
 
@@ -696,8 +797,14 @@ test "vector masks keep every possible bit after a lookup and interleave" {
     s.push(.vlow_u8x16, 0, 7);
     const op = VectorOp.vand128.encode();
     for ([_]Id{ 6, 10, 11 }) |value| {
-        try testing.expectEqual(Found{ .value = value }, rewrite(&s.facts(), op, value, 9) orelse return error.MissedMask);
-        try testing.expectEqual(Found{ .value = value }, rewrite(&s.facts(), op, 9, value) orelse return error.MissedMask);
+        try testing.expectEqual(
+            Found{ .value = value },
+            rewrite(&s.facts(), op, value, 9) orelse return error.MissedMask,
+        );
+        try testing.expectEqual(
+            Found{ .value = value },
+            rewrite(&s.facts(), op, 9, value) orelse return error.MissedMask,
+        );
     }
     try testing.expect(rewrite(&s.facts(), op, 12, 9) == null);
     // Even the last entry can be selected into any byte.

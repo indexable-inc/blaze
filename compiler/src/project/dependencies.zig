@@ -1,9 +1,9 @@
-//! The published packages below a package, with their names and all that was found out about them, in two files that the
-//! next check maps. As for the library, the names have an image of their own, on which the answers lie. Both lie above the
-//! library: their terms and symbols are those of the library's image, which has to be one of the same row
-//! (`library_image.Root.row`). Nothing above can change an answer here, because the answers are
-//! computed by a database that does not know what is above.
-//! Only published packages: their unpacked sources never change, so their directory stands for them.
+//! The published packages below a package, with their names and all that was found out about them, in two files that
+//! the next check maps. As for the library, the names have an image of their own, on which the answers lie. Both lie
+//! above the library: their terms and symbols are those of the library's image, which has to be one of the same row
+//! (`library_image.Root.row`). Nothing above can change an answer here, because the answers are computed by a database
+//! that does not know what is above. Only published packages: their unpacked sources never change, so their directory
+//! stands for them.
 const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const heap_image = @import("../store/heap_image.zig");
@@ -26,6 +26,8 @@ const Place = library_names.Place;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Hash = std.crypto.hash.Blake3;
+const fs = std.fs;
+const heap = std.heap;
 
 /// The names of these crates, which are written as soon as they are read. The memory that reading takes is gone then.
 const Names = struct {
@@ -65,13 +67,25 @@ pub const Dependencies = struct {
 
     /// Gives `plan` the crates of its published packages and puts `front` on them. Null where there are none, or
     /// where one has an impl that nobody can place: the program that uses it reports that.
-    pub fn put(a: A, backing: A, l: *Library, plan: *session.Plan, keys: []const session.Key, front: *session.Session, published: S, reader: files.Reader, pool: *WorkPool) !?Dependencies {
+    pub fn put(
+        a: A,
+        backing: A,
+        l: *Library,
+        plan: *session.Plan,
+        keys: []const session.Key,
+        front: *session.Session,
+        published: S,
+        reader: files.Reader,
+        pool: *WorkPool,
+    ) !?Dependencies {
         var place = l.place orelse return null;
         if (l.names == null) return null;
         const part = try a.alloc(bool, plan.units.len);
         var count: usize = 0;
         for (plan.units, plan.needed, part, 0..) |unit, needed, *in, i| {
-            in.* = needed and below(published, unit.package.dir) != null and (if (plan.printed) |p| below(p.dir, unit.package.dir) == null else true);
+            in.* = needed and
+                below(published, unit.package.dir) != null and
+                (if (plan.printed) |p| below(p.dir, unit.package.dir) == null else true);
             for (unit.dependencies) |dep| in.* = in.* and dep.unit < i and part[dep.unit];
             count += @intFromBool(in.*);
         }
@@ -81,37 +95,70 @@ pub const Dependencies = struct {
         const team: Team = .{ .pool = pool };
         // An earlier package of this process had the same ones. Their address is taken, so no image opens again.
         // Those that have no image were in its own memory.
-        if (l.dependencies) |d| if (d.names != null and std.mem.eql(u8, &d.below.key, &place.key)) {
-            try give(d.db, a, l, plan, front, part);
-            var again = d;
-            again.team = team;
-            return again;
-        };
+        if (l.dependencies) |d| {
+            if (d.names != null and std.mem.eql(u8, &d.below.key, &place.key)) {
+                try give(d.db, a, l, plan, front, part);
+                var again = d;
+                again.team = team;
+                return again;
+            }
+        }
         var out = (try read(a, backing, l, place, plan, front, reader, pool, part, count)) orelse return null;
         errdefer out.close();
         try give(out.db, a, l, plan, front, part);
         // The keys need the crates that `plan` has by now.
-        out.bodies = try shelf(if (out.names != null) l.front.a else a, backing, l, plan, keys, part, out.contents, out.db, team);
+        out.bodies = try shelf(
+            if (out.names != null) l.front.a else a,
+            backing,
+            l,
+            plan,
+            keys,
+            part,
+            out.contents,
+            out.db,
+            team,
+        );
         return out;
     }
 
     /// All but `bodies`. Null where one has an impl that nobody can place.
-    fn read(a: A, backing: A, l: *Library, place: Place, plan: *session.Plan, front: *session.Session, reader: files.Reader, pool: *WorkPool, part: []const bool, count: usize) !?Dependencies {
+    fn read(
+        a: A,
+        backing: A,
+        l: *Library,
+        place: Place,
+        plan: *session.Plan,
+        front: *session.Session,
+        reader: files.Reader,
+        pool: *WorkPool,
+        part: []const bool,
+        count: usize,
+    ) !?Dependencies {
         // An image lives as long as the library, and so does what it learns.
         const long = l.front.a;
         const team: Team = .{ .pool = pool };
         const contents = try long.alloc(?verdicts.Key, part.len);
         @memset(contents, null);
-        var out: Dependencies = .{ .db = undefined, .below = place, .names = null, .whole = true, .contents = contents, .bodies = undefined, .team = team };
+        var out: Dependencies = .{
+            .db = undefined,
+            .below = place,
+            .names = null,
+            .whole = true,
+            .contents = contents,
+            .bodies = undefined,
+            .team = team,
+        };
         const first = l.front.crates.items.len;
         out.names = place.map(NamesImage, long) catch |err| none: {
             out.refused = err;
             break :none null;
         };
-        if (out.names) |x| if (l.image == null or std.mem.findScalar(u64, l.image.?.root.row, x.root.on) == null) {
-            x.close();
-            out.names = null;
-        };
+        if (out.names) |x| {
+            if (l.image == null or std.mem.findScalar(u64, l.image.?.root.row, x.root.on) == null) {
+                x.close();
+                out.names = null;
+            }
+        }
         errdefer out.close();
         const lanes: u32 = @intCast(pool.threadCount());
         var crates: []const *const Crate = undefined;
@@ -132,6 +179,7 @@ pub const Dependencies = struct {
             const Hashing = struct {
                 crates: []const *const Crate,
                 out: []verdicts.Key,
+
                 fn one(s: @This(), _: usize, i: usize) void {
                     s.out[i] = verdicts.content(s.crates[i]);
                 }
@@ -139,13 +187,17 @@ pub const Dependencies = struct {
             const hashed = try made.a.alloc(verdicts.Key, crates.len);
             team.each(crates.len, Hashing{ .crates = crates, .out = hashed }, Hashing.one);
             spread(part, hashed, contents);
-            for (crates) |c| for (c.faults()) |f| {
-                if (f.code.state() == .gap) out.whole = false;
-            };
+            for (crates) |c| {
+                for (c.faults()) |f| {
+                    if (f.code.state() == .gap) out.whole = false;
+                }
+            }
             // An image with this address is in use by another library of this process.
-            if (out.refused) |err| if (err == error.ImageAddressTaken) {
-                out.whole = false;
-            };
+            if (out.refused) |err| {
+                if (err == error.ImageAddressTaken) {
+                    out.whole = false;
+                }
+            }
             if (out.whole) {
                 const root: Names = .{ .crates = crates, .on = l.upcoming(place.io), .contents = hashed };
                 if (place.swap(NamesImage, &l.strange, &.{l.names.?.memory}, long, backing, &root, 0)) |x| {
@@ -188,9 +240,11 @@ pub const Dependencies = struct {
         };
         if (placed) return out;
         // The program has all crates in memory of its own then.
-        for (part, plan.built) |in, *built| if (in) {
-            built.* = null;
-        };
+        for (part, plan.built) |in, *built| {
+            if (in) {
+                built.* = null;
+            }
+        }
         stored.dismiss(db);
         out.close();
         return null;
@@ -199,10 +253,12 @@ pub const Dependencies = struct {
     /// `some` has one for each unit of `part`, in their order.
     fn spread(part: []const bool, some: []const verdicts.Key, out: []?verdicts.Key) void {
         var at: usize = 0;
-        for (part, out) |in, *to| if (in) {
-            to.* = some[at];
-            at += 1;
-        };
+        for (part, out) |in, *to| {
+            if (in) {
+                to.* = some[at];
+                at += 1;
+            }
+        }
         std.debug.assert(at == some.len);
     }
 
@@ -226,28 +282,55 @@ pub const Dependencies = struct {
         return p;
     }
 
-    fn shelf(a: A, backing: A, l: *const Library, plan: *const session.Plan, keys: []const session.Key, part: []const bool, contents: []const ?verdicts.Key, db: *session.Database, team: Team) !Bodies {
+    fn shelf(
+        a: A,
+        backing: A,
+        l: *const Library,
+        plan: *const session.Plan,
+        keys: []const session.Key,
+        part: []const bool,
+        contents: []const ?verdicts.Key,
+        db: *session.Database,
+        team: Team,
+    ) !Bodies {
         const place = l.place.?;
-        const all = try verdicts.keys(a, plan, keys, .{ .home = place.home, .base = place.key, .contents = contents }, team);
+        const all = try verdicts.keys(
+            a,
+            plan,
+            keys,
+            .{ .home = place.home, .base = place.key, .contents = contents },
+            team,
+        );
         const first = l.db.?.crates.unkept.len;
         const own = try a.alloc(?verdicts.Key, db.crates.unkept.len - first);
         var at: usize = 0;
-        for (part, all) |in, one| if (in) {
-            own[at] = one;
-            at += 1;
-        };
+        for (part, all) |in, one| {
+            if (in) {
+                own[at] = one;
+                at += 1;
+            }
+        }
         std.debug.assert(at == own.len);
         return .open(a, backing, place.io, place.home, db, first, place.key, own, team, null);
     }
 
-    fn give(db: *session.Database, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
+    fn give(
+        db: *session.Database,
+        a: A,
+        l: *const Library,
+        plan: *session.Plan,
+        front: *session.Session,
+        part: []const bool,
+    ) !void {
         const mapped = db.crates.unkept[l.db.?.crates.unkept.len..];
         var at: usize = 0;
-        for (part, plan.built) |in, *built| if (in) {
-            try front.crates.append(a, mapped[at]);
-            built.* = mapped[at];
-            at += 1;
-        };
+        for (part, plan.built) |in, *built| {
+            if (in) {
+                try front.crates.append(a, mapped[at]);
+                built.* = mapped[at];
+                at += 1;
+            }
+        }
         front.base = db;
     }
 
@@ -289,7 +372,15 @@ pub const Dependencies = struct {
         if (d.bodies.past.written.files == 0) return;
         d.bodies.past.written = .{};
         const time = std.Io.Clock.real.now(d.below.io).nanoseconds;
-        _ = try Bodies.prune(d.below.io, d.bodies.dir, backing, time, time, try @import("../store/gc.zig").volume(d.below.io, d.bodies.dir), Bodies.room);
+        _ = try Bodies.prune(
+            d.below.io,
+            d.bodies.dir,
+            backing,
+            time,
+            time,
+            try @import("../store/gc.zig").volume(d.below.io, d.bodies.dir),
+            Bodies.room,
+        );
     }
 
     /// `row` is that of the library, whose image has all terms and symbols by now.
@@ -297,20 +388,40 @@ pub const Dependencies = struct {
         _ = try d.bodies.keep(backing, d.team);
         try d.pruned(backing);
         const root: Root = .{ .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
-        _ = try d.answers().save(Image, library_image.Above{ .bodies = false }, strange, &.{ l.names.?.memory, d.names.?.memory }, backing, &root, if (d.image) |x| x.memory.len else 0);
+        _ = try d.answers().save(
+            Image,
+            library_image.Above{ .bodies = false },
+            strange,
+            &.{ l.names.?.memory, d.names.?.memory },
+            backing,
+            &root,
+            if (d.image) |x| x.memory.len else 0,
+        );
     }
 };
 
 /// Of everything that the crates which `part` marks are made from. What the library is made of is in its row.
 fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.Key, part: []const bool) heap_image.Key {
     var h = Hash.init(.{});
-    for ([_]S{ "dependencies 4", &sources.library, &names, std.mem.asBytes(&@import("../fast/shape.zig").all(&.{ Names, Root })), std.mem.asBytes(&library_image.shaped) }) |s| text(&h, s);
+    for ([_]S{
+        "dependencies 4",
+        &sources.library,
+        &names,
+        std.mem.asBytes(&@import("../fast/shape.zig").all(&.{ Names, Root })),
+        std.mem.asBytes(&library_image.shaped),
+    }) |s| {
+        text(&h, s);
+    }
     for (keys, part) |*unit, in| if (in) text(&h, unit);
-    if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
-        const macros = given orelse continue;
-        text(&h, macros.tools);
-        for (part, 0..) |in, i| if (in) text(&h, if (i < macros.ids.len) (if (macros.ids[i]) |*id| id else "") else "none");
-    };
+    if (plan.macros) |m| {
+        for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
+            const macros = given orelse continue;
+            text(&h, macros.tools);
+            for (part, 0..) |in, i| {
+                if (in) text(&h, if (i < macros.ids.len) (if (macros.ids[i]) |*id| id else "") else "none");
+            }
+        }
+    }
     var out: heap_image.Key = undefined;
     h.final(&out);
     return out;
@@ -330,7 +441,7 @@ test "rust.mono an image of the dependencies answers as they do" {
     const Uses = @import("replay.zig").Uses;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", arena.allocator());
     const core =
@@ -342,36 +453,59 @@ test "rust.mono an image of the dependencies answers as they do" {
         \\#[lang="fn"] #[rustc_paren_sugar] pub trait Fn<A:Tuple>: FnMut<A> { extern "rust-call" fn call(&self,a:A)->Self::Output; }
         \\pub struct Pair<A,B>(pub A,pub B); pub trait Read { fn read(&self)->i32; } impl Read for i32 { fn read(&self)->i32 { *self } } #[lang="drop"] pub trait Drop { fn drop(&mut self); }
     ;
-    const inner = "pub trait Shape { const SIDES:usize; type Of; fn of(&self)->Self::Of; } pub struct Square(pub i32); impl Shape for Square { const SIDES:usize=4; type Of=i32; fn of(&self)->i32 {self.0} } pub fn wrong()->i32 {true}";
-    const outer = "pub use inner::{Shape,Square}; pub fn hidden(n:i32)->impl core::Read {n} pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn both()->core::Pair<Square,i32> {core::Pair(Square(1),2)} pub fn area<T:Shape<Of=i32>>(x:&T)->i32 {x.of()} pub struct Row(pub [i32; <Square as Shape>::SIDES]);";
+    const inner =
+        "pub trait Shape { const SIDES:usize; type Of; fn of(&self)->Self::Of; } pub struct Square(pub i32); impl Shape for Square { const SIDES:usize=4; type Of=i32; fn of(&self)->i32 {self.0} } pub fn wrong()->i32 {true}";
+    const outer =
+        "pub use inner::{Shape,Square}; pub fn hidden(n:i32)->impl core::Read {n} pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn both()->core::Pair<Square,i32> {core::Pair(Square(1),2)} pub fn area<T:Shape<Of=i32>>(x:&T)->i32 {x.of()} pub struct Row(pub [i32; <Square as Shape>::SIDES]);";
     const Step = struct { app: S, dep: S = outer, mapped: bool };
-    const good = "use outer::*; use core::Read; struct Mine; impl Shape for Mine { const SIDES:usize=1; type Of=i32; fn of(&self)->i32 {with(|x| x)} } pub fn f()->i32 { let p=both(); let r=Row([1,2,3,4]); let _x=area(&p.0); let _y=area(&Mine); hidden(3).read() }";
+    const good =
+        "use outer::*; use core::Read; struct Mine; impl Shape for Mine { const SIDES:usize=1; type Of=i32; fn of(&self)->i32 {with(|x| x)} } pub fn f()->i32 { let p=both(); let r=Row([1,2,3,4]); let _x=area(&p.0); let _y=area(&Mine); hidden(3).read() }";
     const steps = [_]Step{
         .{ .app = good, .mapped = false },
         .{ .app = good, .mapped = true },
         .{ .app = good ++ " fn g()->i32 {area(&1)}", .mapped = true },
         .{ .app = good ++ " fn g()->i32 {let p=both(); p.1} fn h(x:Row)->[i32;3] {x.0}", .mapped = true },
-        .{ .app = good ++ " struct Twice<T>(T); impl<T:Shape<Of=i32>> Shape for Twice<T> { const SIDES:usize=2; type Of=i32; fn of(&self)->i32 {area(&self.0)} } fn g(p:&Twice<Mine>,q:&Twice<Square>)->i32 {area(p); area(q)} fn h(p:&Twice<i32>)->i32 {area(p)}", .mapped = true },
+        .{
+            .app = good ++
+                " struct Twice<T>(T); impl<T:Shape<Of=i32>> Shape for Twice<T> { const SIDES:usize=2; type Of=i32; fn of(&self)->i32 {area(&self.0)} } fn g(p:&Twice<Mine>,q:&Twice<Square>)->i32 {area(p); area(q)} fn h(p:&Twice<i32>)->i32 {area(p)}",
+            .mapped = true,
+        },
         .{ .app = good, .dep = outer ++ " pub fn more(x:&'static i32)->&'static i32 {x}", .mapped = false },
-        .{ .app = good ++ " fn g(x:&i32)->&'static i32 {more(x)}", .dep = outer ++ " pub fn more(x:&'static i32)->&'static i32 {x}", .mapped = true },
+        .{
+            .app = good ++ " fn g(x:&i32)->&'static i32 {more(x)}",
+            .dep = outer ++ " pub fn more(x:&'static i32)->&'static i32 {x}",
+            .mapped = true,
+        },
         .{ .app = good, .mapped = true },
     };
     const Maker = struct {
         dir: S,
+
         pub fn read(m: @This(), memory: A) !library_names.Read {
             var made = try @import("../rust/front.zig").Names.init(memory, &.{});
             const before = files.enter(.{ .io = t.io, .roots = &.{m.dir} });
             defer _ = files.enter(before);
-            _ = try made.add(.{ .id = @fromBackingInt(0), .symbols = made.symbols, .edition = .rust2021, .name = "core", .file = try std.fs.path.join(memory, &.{ m.dir, "lib.rs" }), .read = files.Reader.read });
+            _ = try made.add(.{
+                .id = @fromBackingInt(0),
+                .symbols = made.symbols,
+                .edition = .rust2021,
+                .name = "core",
+                .file = try fs.path.join(memory, &.{ m.dir, "lib.rs" }),
+                .read = files.Reader.read,
+            });
             return .{ .front = made, .plan = null };
         }
+
         pub fn current(_: @This(), _: Uses) !bool {
             return true;
         }
     };
     for ([_]S{ "core", "app/src", "src/inner-1.0.0/src", "home", "both" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     const a = arena.allocator();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inner-1.0.0/Cargo.toml", .data = "[package]\nname='inner'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "src/inner-1.0.0/Cargo.toml",
+        .data = "[package]\nname='inner'\nversion='1.0.0'\nedition='2021'\n",
+    });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inner-1.0.0/src/lib.rs", .data = inner });
     const pool = try WorkPool.init(t.allocator, t.io, 2);
@@ -379,25 +513,54 @@ test "rust.mono an image of the dependencies answers as they do" {
     for (steps, 0..) |step, n| {
         // A published package never changes, so another text is another version.
         const version: S = if (step.dep.len == outer.len) "outer" else "outer-2";
-        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ "src", version, "src" }));
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ "src", version, "Cargo.toml" }), .data = "[package]\nname='outer'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ninner={path='../inner-1.0.0'}\n" });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ "src", version, "src/lib.rs" }), .data = step.dep });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = try std.mem.concat(a, u8, &.{ "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/", version, "'}\n" }) });
+        try tmp.dir.createDirPath(t.io, try fs.path.join(a, &.{ "src", version, "src" }));
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fs.path.join(a, &.{ "src", version, "Cargo.toml" }),
+            .data = "[package]\nname='outer'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ninner={path='../inner-1.0.0'}\n",
+        });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fs.path.join(a, &.{ "src", version, "src/lib.rs" }),
+            .data = step.dep,
+        });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/Cargo.toml",
+            .data = try std.mem.concat(
+                a,
+                u8,
+                &.{
+                    "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/",
+                    version,
+                    "'}\n",
+                },
+            ),
+        });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = step.app });
         var said: [2]S = undefined;
         for (&said, [_]bool{ false, true }) |*to, kept_apart| {
-            var held = std.heap.ArenaAllocator.init(t.allocator);
+            var held = heap.ArenaAllocator.init(t.allocator);
             defer held.deinit();
             const mem = held.allocator();
-            const dir = try std.fs.path.join(mem, &.{ root, "core" });
-            const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "home" }), dir, .own, "");
+            const dir = try fs.path.join(mem, &.{ root, "core" });
+            const place: Place = try .of(mem, t.io, try fs.path.join(mem, &.{ root, "home" }), dir, .own, "");
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
-            var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
-            const options: project.Options = .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null };
+            var cache: graph.Cache = .{
+                .until = null,
+                .a = mem,
+                .io = t.io,
+                .src_dir = try fs.path.join(mem, &.{ root, "src" }),
+                .index_dir = root,
+            };
+            const options: project.Options = .{
+                .dir = try fs.path.join(mem, &.{ root, "app" }),
+                .goal = .targets,
+                .backing = t.allocator,
+                .pool = pool,
+                .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null,
+            };
             {
                 // A package whose memory is gone when the next one opens.
-                var short = std.heap.ArenaAllocator.init(t.allocator);
+                var short = heap.ArenaAllocator.init(t.allocator);
                 defer short.deinit();
                 var first = try project.Package.open(short.allocator(), &l, &cache, null, options);
                 first.release();
@@ -411,7 +574,16 @@ test "rust.mono an image of the dependencies answers as they do" {
             var from = at;
             if (l.dependencies) |d| from.contents = d.contents;
             try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
-            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow, null);
+            const report = try checker.program(
+                mem,
+                t.allocator,
+                &db,
+                try p.crates(mem),
+                .{ .pool = pool },
+                null,
+                .flow,
+                null,
+            );
             var out: std.Io.Writer.Allocating = .init(a);
             try @import("report.zig").write(mem, &out.writer, root, "app", report);
             to.* = out.written();
@@ -421,7 +593,9 @@ test "rust.mono an image of the dependencies answers as they do" {
                 try t.expect(d.refused == null and d.whole);
                 try t.expectEqual(step.mapped, d.image != null);
                 // Nothing is checked twice.
-                if (n == 1) try t.expectEqual(0, d.db.memo.bodies.load(.monotonic) + l.db.?.memo.bodies.load(.monotonic));
+                if (n == 1) {
+                    try t.expectEqual(0, d.db.memo.bodies.load(.monotonic) + l.db.?.memo.bodies.load(.monotonic));
+                }
                 _ = try l.keep(t.allocator);
             }
         }
@@ -431,17 +605,40 @@ test "rust.mono an image of the dependencies answers as they do" {
     }
     // One process saves what is below each of two packages, and the next one maps both.
     for ([_]bool{ false, true }) |mapped| {
-        var held = std.heap.ArenaAllocator.init(t.allocator);
+        var held = heap.ArenaAllocator.init(t.allocator);
         defer held.deinit();
         const mem = held.allocator();
-        const dir = try std.fs.path.join(mem, &.{ root, "core" });
-        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "both" }), dir, .own, "");
+        const dir = try fs.path.join(mem, &.{ root, "core" });
+        const place: Place = try .of(mem, t.io, try fs.path.join(mem, &.{ root, "both" }), dir, .own, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
         defer l.close();
         for ([_]S{ "outer", "outer-2" }) |version| {
-            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = try std.mem.concat(mem, u8, &.{ "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/", version, "'}\n" }) });
-            var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
-            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = .{ .library = &l, .published = cache.src_dir } });
+            try tmp.dir.writeFile(t.io, .{
+                .sub_path = "app/Cargo.toml",
+                .data = try std.mem.concat(
+                    mem,
+                    u8,
+                    &.{
+                        "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/",
+                        version,
+                        "'}\n",
+                    },
+                ),
+            });
+            var cache: graph.Cache = .{
+                .until = null,
+                .a = mem,
+                .io = t.io,
+                .src_dir = try fs.path.join(mem, &.{ root, "src" }),
+                .index_dir = root,
+            };
+            var p = try project.Package.open(mem, &l, &cache, null, .{
+                .dir = try fs.path.join(mem, &.{ root, "app" }),
+                .goal = .targets,
+                .backing = t.allocator,
+                .pool = pool,
+                .kept = .{ .library = &l, .published = cache.src_dir },
+            });
             defer p.release();
             try t.expectEqual(mapped, l.dependencies.?.image != null);
             const size = try l.keep(t.allocator);

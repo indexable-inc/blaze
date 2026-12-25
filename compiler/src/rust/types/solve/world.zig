@@ -10,16 +10,23 @@ const infer = @import("../infer.zig");
 const root = @import("root.zig");
 const Def = ids.Def;
 const T = ty.Term;
+const debug = std.debug;
+const mem = std.mem;
+const testing = std.testing;
+
 pub fn id(c: u8) Def {
     return .fromRaw(c);
 }
+
 const params = [_]q.Generics.Param{
     .{ .name = .empty, .def = id('0'), .sort = .ty },
     .{ .name = .empty, .def = id('1'), .sort = .ty },
 };
+
 fn gens(n: usize) q.Generics {
     return .{ .parent = null, .start = 0, .own = params[0..n], .has_self = false, .late_regions = 0 };
 }
+
 const Row = struct {
     g: q.Generics = gens(0),
     tr: q.Trait = .{ .items = &.{}, .flags = .{} },
@@ -34,16 +41,24 @@ pub const World = struct {
     ts: ty.Types,
     rows: [192]Row = @splat(.{}),
     end: u8 = 128,
-    pub fn init(_: std.mem.Allocator, ts: ty.Types) World {
+
+    pub fn init(_: mem.Allocator, ts: ty.Types) World {
         return .{ .ts = ts };
     }
+
     pub fn deinit(_: *World) void {}
+
     pub fn setup(w: *World) !void {
         for ("ABCDEFGHIJKLMNOPQRSTUVWXYZ") |c| {
             w.rows[c].g = gens(if (contains("FGBNUQHR", c)) 2 else 1);
             w.rows[c].g.has_self = true;
         }
-        for ("ISCLNTUDP", [_]q.LangItem{ .iterator, .sized, .copy, .clone, .@"fn", .tuple_trait, .unsize, .destruct, .fn_ptr_trait }) |c, l| w.rows[c].lang = l;
+        for ("ISCLNTUDP", [_]q.LangItem{
+            .iterator, .sized,        .copy, .clone, .@"fn", .tuple_trait, .unsize,
+            .destruct, .fn_ptr_trait,
+        }) |c, l| {
+            w.rows[c].lang = l;
+        }
         w.rows['A'].tr.flags.auto = true;
         w.rows['Q'].lang = .fn_once;
         w.rows['Q'].tr.items = &.{comptime id('=')};
@@ -66,7 +81,12 @@ pub const World = struct {
         for ("hkj") |c| {
             const input = try w.parse(if (c == 'k') "'x" else "x");
             const tys = try w.ts.list(&.{ .of(.ty, input), .of(.ty, if (c == 'j') try w.parse("p") else .bool) });
-            w.rows[c].sig = .{ .regions = @intFromBool(c == 'k'), .sig = try w.ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }), .constness = .not, .has_self = false };
+            w.rows[c].sig = .{
+                .regions = @intFromBool(c == 'k'),
+                .sig = try w.ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }),
+                .constness = .not,
+                .has_self = false,
+            };
         }
         for ([_][]const u8{
             "Ii",  "Im0 I0", "J0 I0", "F00",   "Fbi",      "G01 F10",
@@ -74,19 +94,33 @@ pub const World = struct {
             "Xb",  "Yb",     "Zb",    "W0 W0",
         }) |rule| try w.add(rule);
     }
+
     fn contains(text: []const u8, c: u8) bool {
-        return std.mem.indexOfScalar(u8, text, c) != null;
+        return mem.indexOfScalar(u8, text, c) != null;
     }
+
     pub fn add(w: *World, rule: []const u8) !void {
         const r = &w.rows[w.end];
-        var it = std.mem.tokenizeScalar(u8, rule, ' ');
+        var it = mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
-        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness, .any_lifetimes = try @import("../outlives.zig").takesAny(w.ts, h.args) }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        r.im = .{
+            .trait = .{
+                .def = h.trait,
+                .args = h.args,
+                .polarity = h.polarity,
+                .constness = h.constness,
+                .any_lifetimes = try @import("../outlives.zig").takesAny(w.ts, h.args),
+            },
+            .self = w.ts.items(h.args)[0].term(),
+            .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{},
+            .has_defaults = false,
+        };
         for (&r.bound) |*b| b.* = try w.goal(it.next() orelse break);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
         w.end += 1;
     }
+
     fn read(w: *World, src: *[]const u8) anyerror!T {
         const c = src.*[0];
         src.* = src.*[1..];
@@ -104,27 +138,41 @@ pub const World = struct {
             't' => ts.make(.{ .tuple = .{ .elems = try w.single(src) } }),
             'a' => ts.make(.{ .slice = .{ .elem = try w.read(src) } }),
             'g', 'p', 'c' => ts.make(.{ .coroutine = .{ .def = id(c), .args = .no_args } }),
-            'l' => ts.make(.{ .array = .{ .elem = try w.read(src), .len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 4, .w1 = 0, .w2 = 0, .w3 = 0 } }) } }),
+            'l' => ts.make(.{ .array = .{
+                .elem = try w.read(src),
+                .len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 4, .w1 = 0, .w2 = 0, .w3 = 0 } }),
+            } }),
             'h', 'k', 'j' => ts.make(.{ .closure = .{ .def = id(c), .args = .no_args } }),
             'f' => ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = w.rows['h'].sig.?.sig } }),
-            '&', '*', '\'' => ts.make(.{ .ref = .{ .ty = try w.read(src), .region = if (c == '\'') try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } }) else .re_erased, .mutability = if (c == '*') .mut else .not } }),
+            '&', '*', '\'' => ts.make(.{ .ref = .{
+                .ty = try w.read(src),
+                .region = if (c == '\'') try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } }) else .re_erased,
+                .mutability = if (c == '*') .mut else .not,
+            } }),
             'd' => blk: {
                 const p = try ts.make(.{ .exists_trait = .{ .trait = id(src.*[0]), .args = .no_args } });
                 src.* = src.*[1..];
-                break :blk ts.make(.{ .dynamic = .{ .regions = 0, .preds = try ts.list(&.{.of(.ty, p)}), .region = .re_erased } });
+                break :blk ts.make(.{ .dynamic = .{
+                    .regions = 0,
+                    .preds = try ts.list(&.{.of(.ty, p)}),
+                    .region = .re_erased,
+                } });
             },
             else => error.BadType,
         };
     }
+
     fn single(w: *World, src: *[]const u8) !T {
         return w.ts.list(&.{.of(.ty, try w.read(src))});
     }
+
     pub fn parse(w: *World, text: []const u8) !T {
         var src = text;
         const out = try w.read(&src);
         if (src.len != 0) return error.BadType;
         return out;
     }
+
     pub fn goal(w: *World, text: []const u8) !T {
         const condition: ty.Constness = switch (text[0]) {
             '+' => .const_,
@@ -140,47 +188,77 @@ pub const World = struct {
             const self = try w.read(&src);
             const input = try w.read(&src);
             const args = try w.ts.list(&.{ .of(.ty, self), .of(.ty, input) });
-            return w.ts.make(.{ .is_projection = .{ .regions = regions, .def = id(c), .args = args, .term = .of(.ty, try w.parse(src)) } });
+            return w.ts.make(.{ .is_projection = .{
+                .regions = regions,
+                .def = id(c),
+                .args = args,
+                .term = .of(.ty, try w.parse(src)),
+            } });
         }
         if (c == '@') {
             const args = try w.single(&src);
-            return w.ts.make(.{ .is_projection = .{ .regions = regions, .def = id(c), .args = args, .term = .of(.ty, try w.parse(src)) } });
+            return w.ts.make(.{ .is_projection = .{
+                .regions = regions,
+                .def = id(c),
+                .args = args,
+                .term = .of(.ty, try w.parse(src)),
+            } });
         }
         const first = ty.Arg.of(.ty, try w.read(&src));
-        const args = if (src.len == 0) try w.ts.list(&.{first}) else try w.ts.list(&.{ first, .of(.ty, try w.parse(src)) });
-        return w.ts.make(.{ .is_trait = .{ .regions = regions, .trait = id(c), .args = args, .polarity = if (text[0] == '-') .negative else .positive, .constness = condition } });
+        const args = if (src.len == 0)
+            try w.ts.list(&.{first})
+        else
+            try w.ts.list(&.{ first, .of(.ty, try w.parse(src)) });
+        return w.ts.make(.{ .is_trait = .{
+            .regions = regions,
+            .trait = id(c),
+            .args = args,
+            .polarity = if (text[0] == '-') .negative else .positive,
+            .constness = condition,
+        } });
     }
+
     pub fn lang(w: *World, comptime l: q.LangItem) ?Def {
         for (&w.rows, 0..) |*r, i| if (r.lang == l) return id(@intCast(i));
         return null;
     }
+
     pub fn langOf(w: *World, d: Def) ?q.LangItem {
         return w.rows[d.index].lang;
     }
+
     pub fn trait(w: *World, d: Def) q.Error!*const q.Trait {
         return &w.rows[d.index].tr;
     }
+
     pub fn impl(w: *World, d: Def) q.Error!*const q.Impl {
         return &w.rows[d.index].im.?;
     }
+
     pub fn generics(w: *World, d: Def) q.Error!*const q.Generics {
         return &w.rows[d.index].g;
     }
+
     pub fn predicates(w: *World, d: Def) q.Error![]const T {
         const b = &w.rows[d.index].bound;
-        return b[0 .. std.mem.indexOfScalar(T, b, .err) orelse b.len];
+        return b[0 .. mem.indexOfScalar(T, b, .err) orelse b.len];
     }
+
     pub const superPredicates = predicates;
     pub const itemBounds = predicates;
+
     pub fn typeOf(w: *World, d: Def) q.Error!T {
         return w.rows[d.index].value orelse error.Reported;
     }
+
     pub fn signature(w: *World, d: Def) q.Error!q.Signature {
         return w.rows[d.index].sig orelse error.Reported;
     }
+
     pub fn callable(w: *World, d: Def) q.Error!q.Callable {
         return .{ .kind = .fn_, .signature = try w.signature(d), .captures = .no_args };
     }
+
     pub fn coroutine(_: *World, d: Def) q.Error!q.Coroutine {
         return .{ .kind = switch (d.index) {
             'g' => .gen,
@@ -189,18 +267,23 @@ pub const World = struct {
             else => return error.Reported,
         }, .resume_ty = .unit, .yield_ty = .i32, .output = .bool };
     }
+
     pub fn revealed(_: *World, _: Def) q.Error!T {
         return error.Reported;
     }
+
     pub fn held(_: *World, _: Def) q.Error!ty.List {
         return .no_args;
     }
+
     pub fn parent(_: *World, d: Def) ?Def {
         return if (d == id('@')) id('J') else if (d == id('=')) id('Q') else null;
     }
+
     pub fn name(_: *World, d: Def) ids.Symbol {
         return @fromBackingInt(if (d == id('$')) @as(u32, '@') else d.raw());
     }
+
     pub fn kind(_: *World, d: Def) defs.Kind {
         return switch (d.index) {
             '$', '@', '=' => .assoc_type,
@@ -210,12 +293,25 @@ pub const World = struct {
             else => .struct_,
         };
     }
+
     fn record(comptime c: u8, comptime fields: []const Def) q.Adt {
-        return .{ .kind = .struct_, .variants = &.{.{ .def = id(c), .constructor = null, .shape = .tuple, .fields = fields, .discriminant = .previous_plus_one }}, .repr = .{} };
+        return .{
+            .kind = .struct_,
+            .variants = &.{.{
+                .def = id(c),
+                .constructor = null,
+                .shape = .tuple,
+                .fields = fields,
+                .discriminant = .previous_plus_one,
+            }},
+            .repr = .{},
+        };
     }
+
     const recursive = record('r', &.{id('!')});
     const adapter = record('m', &.{id('#')});
     const unit = record('i', &.{});
+
     pub fn adt(_: *World, d: Def) q.Error!*const q.Adt {
         return switch (d.index) {
             'r' => &recursive,
@@ -224,6 +320,7 @@ pub const World = struct {
             else => error.Reported,
         };
     }
+
     pub const Iterator = struct {
         w: *World,
         home: ?ids.Crate,
@@ -232,13 +329,16 @@ pub const World = struct {
         i: u8 = 128,
         want: match.Shape = .{},
         pub fn learn(_: *Iterator, _: match.Shape) void {}
+
         pub fn next(it: *Iterator) ?Def {
             while (it.i < it.w.end) {
                 const i = it.i;
                 it.i += 1;
-                if (it.home) |home| if (it.w.rows[i].private_to) |owner| {
-                    if (owner != home) continue;
-                };
+                if (it.home) |home| {
+                    if (it.w.rows[i].private_to) |owner| {
+                        if (owner != home) continue;
+                    }
+                }
                 const im = it.w.rows[i].im.?;
                 if (im.trait.?.def != it.tr) continue;
                 const key = q.SelfKey.of(it.w.ts, im.self);
@@ -247,13 +347,14 @@ pub const World = struct {
             return null;
         }
     };
+
     pub fn implsOf(w: *World, home: ?ids.Crate, tr: Def, key: q.SelfKey) Iterator {
         return .{ .w = w, .home = home, .tr = tr, .key = key };
     }
 };
 
 test "rust.types cached impl selection respects the viewing crate and codegen in either order" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var global: ty.Global = undefined;
     try global.init(a);
     defer global.deinit();
@@ -278,14 +379,14 @@ test "rust.types cached impl selection respects the viewing crate and codegen in
             table.home = home;
             var solver = root.Solver(*World).init(&w, &table, &cache, .no_args);
             const chosen = try solver.selectImpl(id('M'), args);
-            try std.testing.expectEqual(home != upstream, chosen != null);
-            if (chosen) |instance| try std.testing.expectEqual(id(concrete), instance.def);
+            try testing.expectEqual(home != upstream, chosen != null);
+            if (chosen) |instance| try testing.expectEqual(id(concrete), instance.def);
         }
     }
 }
 
 test "rust.types trait rules, projections, objects, higher ranked calls and recursive auto traits" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const global = try a.create(ty.Global);
     defer a.destroy(global);
     try global.init(a);
@@ -361,40 +462,46 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
         const env = if (g.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(g.env))});
         var s = root.Solver(*World).init(&w, &table, &cache, env);
         for ([_][]const u8{ g.yes, g.no }, 0..) |line, i| {
-            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            var it = mem.tokenizeScalar(u8, line, ' ');
             while (it.next()) |text| {
                 const expected: @FieldType(root.Result, "status") = if (i == 0) .yes else .no;
                 const goal = try w.goal(text);
                 const answer = s.prove(goal) catch |err| {
-                    std.debug.print("goal {s} under {s}\n", .{ text, g.env });
+                    debug.print("goal {s} under {s}\n", .{ text, g.env });
                     return err;
                 };
-                if (answer.status != expected) std.debug.print("goal {s} under {s}\n", .{ text, g.env });
-                try std.testing.expectEqual(expected, answer.status);
+                if (answer.status != expected) debug.print("goal {s} under {s}\n", .{ text, g.env });
+                try testing.expectEqual(expected, answer.status);
                 count += 1;
             }
         }
     }
-    try std.testing.expectEqual(294, count);
+    try testing.expectEqual(294, count);
     const before = table.bounds.builds;
     const env = try ts.list(&.{ .of(.ty, try w.goal("Z0")), .of(.ty, try w.goal("I0")) });
     for ([_][]const u8{ "Z0", "Y0", "X0", "I0" }) |text| {
         var fresh = root.Solver(*World).init(&w, &table, &cache, env);
-        try std.testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
+        try testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
     }
-    try std.testing.expectEqual(before + 1, table.bounds.builds);
+    try testing.expectEqual(before + 1, table.bounds.builds);
     const ranked = try ts.list(&.{.of(.ty, try w.goal("Z'0"))});
     var probe = root.Solver(*World).init(&w, &table, &cache, ranked);
-    try std.testing.expect((try probe.prove(try w.goal("X'0"))).status == .yes);
-    try std.testing.expect((try probe.prove(try w.goal("Y'0"))).status == .yes);
-    try std.testing.expect((try probe.prove(try w.goal("X0"))).status == .no);
-    try std.testing.expectEqual(before + 2, table.bounds.builds);
+    try testing.expect((try probe.prove(try w.goal("X'0"))).status == .yes);
+    try testing.expect((try probe.prove(try w.goal("Y'0"))).status == .yes);
+    try testing.expect((try probe.prove(try w.goal("X0"))).status == .no);
+    try testing.expectEqual(before + 2, table.bounds.builds);
 }
 
 test "rust.types an answer found inside a cycle is the one that its goal has alone" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     // `no` names the traits whose goals fail.
-    const Case = struct { rules: []const []const u8, holds: bool = false, env: []const u8 = "", goals: [3][]const u8, no: []const u8 = "" };
+    const Case = struct {
+        rules: []const []const u8,
+        holds: bool = false,
+        env: []const u8 = "",
+        goals: [3][]const u8,
+        no: []const u8 = "",
+    };
     for ([_]Case{
         // `Ki` asks for `Mi` again, which has no answer there. Then the bound proves `Mi`, and so `Ki`.
         .{ .rules = &.{ "M0 K0", "K0 M0" }, .env = "Mi", .goals = .{ "Mi", "Ki", "Mi" } },
@@ -407,40 +514,46 @@ test "rust.types an answer found inside a cycle is the one that its goal has alo
         .{ .rules = &.{ "M0 K0 I0", "K0 Q0", "Q0 M0" }, .holds = true, .goals = .{ "Mb", "Kb", "Qb" }, .no = "MKQ" },
         .{ .rules = &.{ "M0 K0", "K0 Q0 I0", "Q0 M0" }, .holds = true, .goals = .{ "Mb", "Kb", "Qb" }, .no = "MKQ" },
         .{ .rules = &.{ "M0 K0 I0", "K0 Q0", "Q0 M0" }, .holds = true, .goals = .{ "Mi", "Ki", "Qi" } },
-    }) |case| for ([_][3]u8{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
-        const global = try a.create(ty.Global);
-        defer a.destroy(global);
-        try global.init(a);
-        defer global.deinit();
-        const local = try a.create(ty.Types.Local);
-        defer a.destroy(local);
-        try local.init(a);
-        defer local.deinit();
-        const ts: ty.Types = .{ .global = global, .local = local };
-        var w = World.init(a, ts);
-        try w.setup();
-        w.rows['Q'] = .{ .g = w.rows['M'].g };
-        if (case.holds) for ("MKQ") |c| {
-            w.rows[c].tr.flags.coinductive = true;
-        };
-        for (case.rules) |rule| try w.add(rule);
-        var cache: root.Cache = .{};
-        var table = infer.Table.init(a, ts, null);
-        defer table.deinit();
-        const env = if (case.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(case.env))});
-        for (order) |i| {
-            var s = root.Solver(*World).init(&w, &table, &cache, env);
-            const status = (try s.prove(try w.goal(case.goals[i]))).status;
-            const expected: @TypeOf(status) = if (World.contains(case.no, case.goals[i][0])) .no else .yes;
-            if (status != expected) std.debug.print("{s} under {s}, order {any}\n", .{ case.goals[i], case.env, order });
-            try std.testing.expectEqual(expected, status);
+    }) |case| {
+        for ([_][3]u8{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+            const global = try a.create(ty.Global);
+            defer a.destroy(global);
+            try global.init(a);
+            defer global.deinit();
+            const local = try a.create(ty.Types.Local);
+            defer a.destroy(local);
+            try local.init(a);
+            defer local.deinit();
+            const ts: ty.Types = .{ .global = global, .local = local };
+            var w = World.init(a, ts);
+            try w.setup();
+            w.rows['Q'] = .{ .g = w.rows['M'].g };
+            if (case.holds) {
+                for ("MKQ") |c| {
+                    w.rows[c].tr.flags.coinductive = true;
+                }
+            }
+            for (case.rules) |rule| try w.add(rule);
+            var cache: root.Cache = .{};
+            var table = infer.Table.init(a, ts, null);
+            defer table.deinit();
+            const env = if (case.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(case.env))});
+            for (order) |i| {
+                var s = root.Solver(*World).init(&w, &table, &cache, env);
+                const status = (try s.prove(try w.goal(case.goals[i]))).status;
+                const expected: @TypeOf(status) = if (World.contains(case.no, case.goals[i][0])) .no else .yes;
+                if (status != expected) {
+                    debug.print("{s} under {s}, order {any}\n", .{ case.goals[i], case.env, order });
+                }
+                try testing.expectEqual(expected, status);
+            }
         }
-    };
+    }
 }
 
 // BLAZE_TEST_JOBS=1 zig build test -j2 -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
 test "rust.types adapter chain throughput and recursion limits" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var global: ty.Global = undefined;
     try global.init(a);
     defer global.deinit();
@@ -465,52 +578,56 @@ test "rust.types adapter chain throughput and recursion limits" {
     const text = "I" ++ adapters ++ "i";
     const goal20 = try w.goal(text);
     s.goal_limit = 3;
-    try std.testing.expect((try s.prove(goal20)).status == .overflow);
+    try testing.expect((try s.prove(goal20)).status == .overflow);
     s.goal_limit = 8192;
     const start = now();
-    try std.testing.expect((try s.prove(goal20)).status == .yes);
+    try testing.expect((try s.prove(goal20)).status == .yes);
     const cold = now() - start;
     if (@import("builtin").mode == .fast) {
         const n = 1000000;
         const begin = now();
-        for (0..n) |_| try std.testing.expect((try s.prove(goal20)).status == .yes);
+        for (0..n) |_| try testing.expect((try s.prove(goal20)).status == .yes);
         const elapsed = now() - begin;
         const rounds = 10000;
         const parse_start = now();
         for (0..rounds) |_| {
             cache = .{};
-            try std.testing.expect((try s.prove(try w.goal(text))).status == .yes);
+            try testing.expect((try s.prove(try w.goal(text))).status == .yes);
         }
         const ns = now() - parse_start;
         const rate = @as(f64, rounds * text.len * 1000) / @as(f64, @floatFromInt(ns));
-        std.debug.print("synthetic adapter parse + cache reset + solve bytes={d} ns={d} {d:.2} MB/s per core\n", .{ rounds * text.len, ns, rate });
-        std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
+        debug.print("synthetic adapter parse + cache reset + solve bytes={d} ns={d} {d:.2} MB/s per core\n", .{
+            rounds * text.len,
+            ns,
+            rate,
+        });
+        debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
-    try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
+    try testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
     s.limit = 128;
     // Of a deeper chain nothing is known, whatever its end is.
     const hundred = adapters ++ adapters ++ adapters ++ adapters ++ adapters;
-    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .overflow);
-    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ "b"))).status == .no);
+    try testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    try testing.expect((try s.prove(try w.goal("I" ++ hundred ++ "b"))).status == .no);
     s.limit = 200;
-    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .no);
+    try testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .no);
     s.limit = 20;
-    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ "0"))).status == .overflow);
+    try testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ "0"))).status == .overflow);
     s.limit = 128;
     const actual = try s.selectImpl(id('M'), ts.field(try w.goal("Mi"), .is_trait, .args));
-    try std.testing.expectEqual(id(concrete), actual.?.def);
+    try testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
     const rows = table.rows.len;
-    try std.testing.expect((try s.normalize(&nested)).status == .yes);
-    try std.testing.expectEqual(try w.parse("tmi"), nested);
-    try std.testing.expectEqual(rows, table.rows.len);
-    try std.testing.expectEqual(0, table.obligations.items.len);
+    try testing.expect((try s.normalize(&nested)).status == .yes);
+    try testing.expectEqual(try w.parse("tmi"), nested);
+    try testing.expectEqual(rows, table.rows.len);
+    try testing.expectEqual(0, table.obligations.items.len);
     const builds = cache.normalizations.load(.monotonic);
     var again = try w.parse("t%m%i");
     var other = root.Solver(*World).init(&w, &table, &cache, .no_args);
-    try std.testing.expect((try other.normalize(&again)).status == .yes);
-    try std.testing.expectEqual(nested, again);
-    try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
+    try testing.expect((try other.normalize(&again)).status == .yes);
+    try testing.expectEqual(nested, again);
+    try testing.expectEqual(builds, cache.normalizations.load(.monotonic));
     // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again
     // when the closure learns something.
     for ([_]struct { bool, bool, usize }{ .{ false, false, 1 }, .{ true, false, 1 }, .{ true, true, 2 } }) |case| {
@@ -523,45 +640,46 @@ test "rust.types adapter chain throughput and recursion limits" {
         if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
         for (0..2) |_| {
-            for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+            for (0..2) |_| try testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
             if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         }
-        try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));
+        try testing.expectEqual(asked, kept.evaluations.load(.monotonic));
     }
     const x = try table.fresh(.ty, .general);
     // Even an only impl does not choose a type for its variable (E0283).
-    try std.testing.expect((try s.require(id('X'), x)).status == .ambiguous);
-    try std.testing.expectEqual(x, try table.resolve(x));
+    try testing.expect((try s.require(id('X'), x)).status == .ambiguous);
+    try testing.expectEqual(x, try table.resolve(x));
     const y = try table.fresh(.ty, .general);
-    try std.testing.expect((try s.require(id('I'), y)).status == .ambiguous);
-    try std.testing.expectEqual(y, try table.resolve(y));
+    try testing.expect((try s.require(id('I'), y)).status == .ambiguous);
+    try testing.expectEqual(y, try table.resolve(y));
     w.rows['Z'].lang = .arbitrary_int;
     const narrow = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
     const borrowed = try ts.make(.{ .ref = .{ .ty = y, .region = .re_static, .mutability = .not } });
     inline for ([_]T{ narrow, .i32, borrowed, y }, .{ .yes, .no, .no, .ambiguous }) |subject, expected| {
-        try std.testing.expectEqual(expected, (try s.require(id('Z'), subject)).status);
+        try testing.expectEqual(expected, (try s.require(id('Z'), subject)).status);
     }
     const assumed = try w.goal("X0");
     s.env = try ts.list(&.{.of(.ty, assumed)});
-    try std.testing.expect((try s.prove(assumed)).status == .yes);
+    try testing.expect((try s.prove(assumed)).status == .yes);
     s.env = .no_args;
-    try std.testing.expect((try s.prove(assumed)).status == .no);
+    try testing.expect((try s.prove(assumed)).status == .no);
     const param = try ts.make(.{ .ct_param = .{ .index = 0, .name = .empty } });
     const declared = try ts.make(.{ .const_has_type = .{ .value = param, .ty = .usize } });
     s.env = try ts.list(&.{.of(.ty, declared)});
-    try std.testing.expect((try s.prove(declared)).status == .yes);
+    try testing.expect((try s.prove(declared)).status == .yes);
     const wrong = try ts.make(.{ .const_has_type = .{ .value = param, .ty = .bool } });
-    try std.testing.expect((try s.prove(wrong)).status == .no);
+    try testing.expect((try s.prove(wrong)).status == .no);
     s.env = .no_args;
-    try std.testing.expectError(error.ConstTypeUnavailable, s.prove(declared));
+    try testing.expectError(error.ConstTypeUnavailable, s.prove(declared));
     const constant = id('7');
     w.rows[constant.index].value = .usize;
     const delayed = try ts.make(.{ .ct_unevaluated = .{ .def = constant, .args = .no_args } });
     const check = try ts.make(.{ .const_has_type = .{ .value = delayed, .ty = .usize } });
-    try std.testing.expect((try s.prove(check)).status == .yes);
+    try testing.expect((try s.prove(check)).status == .yes);
     const failed = try s.prove(try w.goal("Jmb"));
-    try std.testing.expectEqual(try w.goal("Ib"), failed.failed.?);
+    try testing.expectEqual(try w.goal("Ib"), failed.failed.?);
 }
+
 fn now() i128 {
-    return std.Io.Timestamp.now(std.testing.io, .boot).nanoseconds;
+    return std.Io.Timestamp.now(testing.io, .boot).nanoseconds;
 }

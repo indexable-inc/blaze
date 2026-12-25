@@ -8,7 +8,6 @@ const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const layout = @import("../layout/mod.zig");
 const arrays = @import("arrays.zig");
 const lower = @import("lower.zig");
 const floats = @import("floats.zig");
@@ -17,6 +16,10 @@ const measure = @import("measure.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
 const B = ssa.SsaBuilder;
+const wide = @import("wide.zig");
+const dispatch = @import("dispatch.zig");
+const math = std.math;
+const testing = std.testing;
 
 pub fn pointer(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.tag(ts.bare(t))) {
@@ -60,15 +63,18 @@ pub const Home = struct {
     pub fn init(c: *C, t: ty.Ty, base: V, offset: u32) !Home {
         return .{ .base = base, .offset = offset, .size = try width(c.ts, t, c.records), .float = floats.kind(t) };
     }
+
     pub fn displaced(c: *C, t: ty.Ty, base: V, offset: u64) !Home {
         // Keep larger offsets in pointer arithmetic outside the signed disp32 range.
-        if (offset <= std.math.maxInt(i32)) return init(c, t, base, @intCast(offset));
+        if (offset <= math.maxInt(i32)) return init(c, t, base, @intCast(offset));
         return init(c, t, try c.b.add(base, try c.b.constU64(offset)), 0);
     }
+
     fn address(h: Home, b: *B) !V {
         if (h.offset == 0) return h.base;
         return b.add(h.base, try b.constU64(h.offset));
     }
+
     pub fn load(h: Home, b: *B) !V {
         const v = switch (h.size) {
             1 => try b.load8(h.base, h.offset),
@@ -79,6 +85,7 @@ pub const Home = struct {
         };
         return if (h.float) |f| floats.bits(b, v, f) else v;
     }
+
     pub fn store(h: Home, b: *B, v: V) !void {
         return switch (h.size) {
             1 => b.store8(h.base, v, h.offset),
@@ -91,16 +98,19 @@ pub const Home = struct {
 };
 
 /// Both words of a wide pointer, or both halves of an integer that is two registers. Each has `size` bytes.
-pub fn loadPair(b: *B, base: V, at: u32, size: u8) !@import("wide.zig").Pair {
+pub fn loadPair(b: *B, base: V, at: u32, size: u8) !wide.Pair {
     return .{ .lo = try loadWord(b, base, at, size), .hi = try loadWord(b, base, at + size, size) };
 }
-pub fn storePair(b: *B, base: V, at: u32, size: u8, pair: @import("wide.zig").Pair) !void {
+
+pub fn storePair(b: *B, base: V, at: u32, size: u8, pair: wide.Pair) !void {
     try (Home{ .base = base, .offset = at, .size = size }).store(b, pair.lo);
     try (Home{ .base = base, .offset = at + size, .size = size }).store(b, pair.hi);
 }
+
 pub fn loadWord(b: *B, base: V, at: u32, size: u8) !V {
     return (Home{ .base = base, .offset = at, .size = size }).load(b);
 }
+
 /// The bytes of one word of `t`, which has two.
 pub fn half(c: *const C, t: ty.Ty) u8 {
     return if (slices.fat(c.ts, c.records, t)) c.ts.word() else 8;
@@ -108,7 +118,7 @@ pub fn half(c: *const C, t: ty.Ty) u8 {
 
 fn partOffset(c: *C, t: ty.Ty, sub: @FieldType(g.Projection, "subslice")) !u32 {
     const size = (try values.layoutOf(c.ts, c.records, c.ts.get(t).array.elem)).size;
-    return std.math.cast(u32, try std.math.mul(u64, sub.from, size)) orelse error.FieldOffsetOverflow;
+    return math.cast(u32, try math.mul(u64, sub.from, size)) orelse error.FieldOffsetOverflow;
 }
 
 pub const Slot = struct {
@@ -137,7 +147,9 @@ pub const Slot = struct {
                 const at = p.path.start + @as(u32, @intCast(i));
                 if (slices.fat(c.ts, c.records, s.t)) {
                     if (s.projected()) {
-                        if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
+                        if (s.indirect == null) {
+                            s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
+                        }
                         const start = s.indirect.?.path.start;
                         s.fat = .{ .start = start, .len = at - start };
                     }
@@ -157,12 +169,21 @@ pub const Slot = struct {
                 if (in_memory or try values.inMemory(c.ts, c.records, s.t)) {
                     const start = try fieldOffset(c, s.t, s.variant, field);
                     // The path a later deref replays includes the downcast that names the variant.
-                    if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)) - @intFromBool(s.variant != null), .len = 0 }, .before = s.derefs };
+                    if (s.indirect == null) {
+                        s.indirect = .{
+                            .root = s.t,
+                            .path = .{
+                                .start = p.path.start + @as(u32, @intCast(i)) - @intFromBool(s.variant != null),
+                                .len = 0,
+                            },
+                            .before = s.derefs,
+                        };
+                    }
                     if (start.dynamic) {
                         const chain = &s.indirect.?;
                         chain.path.len = p.path.start + @as(u32, @intCast(i)) + 1 - chain.path.start;
                         s.offset = null;
-                    } else s.offset = std.math.add(u32, s.offset orelse 0, start.at) catch return error.FieldOffsetOverflow;
+                    } else s.offset = math.add(u32, s.offset orelse 0, start.at) catch return error.FieldOffsetOverflow;
                     s.t = field.ty;
                     s.variant = null;
                     continue;
@@ -176,7 +197,9 @@ pub const Slot = struct {
                         s.variant = null;
                         continue;
                     }
-                    if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
+                    if (field.index >= record.fields.len or record.fields[field.index] != field.ty) {
+                        return error.InvalidField;
+                    }
                     s.id += field.index;
                     s.t = field.ty;
                     s.record_float = floats.kind(s.t) != null;
@@ -198,7 +221,13 @@ pub const Slot = struct {
             .index, .constant_index => {
                 const at = p.path.start + @as(u32, @intCast(i));
                 if (s.index != null) s.fold(at);
-                if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at - @intFromBool(s.trim != null), .len = 0 }, .before = s.derefs };
+                if (s.indirect == null) {
+                    s.indirect = .{
+                        .root = s.t,
+                        .path = .{ .start = at - @intFromBool(s.trim != null), .len = 0 },
+                        .before = s.derefs,
+                    };
+                }
                 s.index = try arrays.Index.of(c, s.t, proj);
                 s.t = switch (c.ts.get(s.t)) {
                     inline .array, .slice => |a| a.elem,
@@ -211,8 +240,10 @@ pub const Slot = struct {
                 s.fold(at);
                 if (!s.projected() and !try values.inMemory(c.ts, c.records, s.t)) return error.GapSubslice;
                 const off = try partOffset(c, s.t, sub);
-                if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
-                s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
+                if (s.indirect == null) {
+                    s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
+                }
+                s.offset = math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
                 s.t = try g.stepType(c.ts, s.t, proj);
             } else {
                 if (c.ts.tag(s.t) != .slice or s.trim != null or s.derefs == 0) return error.GapSubslice;
@@ -227,6 +258,7 @@ pub const Slot = struct {
         };
         return s;
     }
+
     /// Make the steps before `at` part of the path, so one more step can follow an index.
     fn fold(s: *Slot, at: u32) void {
         if (s.index == null) return;
@@ -236,10 +268,12 @@ pub const Slot = struct {
         s.index = null;
         s.trim = null;
     }
+
     /// The place is reached through memory, so its value is not in a local's registers.
     pub fn projected(s: Slot) bool {
         return s.derefs != 0 or s.index != null or s.offset != null;
     }
+
     const Length = struct {
         word: u32 = 0,
         /// The address of the wide pointer in memory.
@@ -252,25 +286,38 @@ pub const Slot = struct {
             return if (l.trim) |sub| c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to)) else len;
         }
     };
+
     pub fn length(s: Slot, c: *C) !V {
         const constant = s.trim != null and !s.trim.?.from_end;
-        return (Length{ .word = s.id + 1, .beside = if (s.fat != null and !constant) try s.walk(c, s.fat.?) else null, .trim = s.trim }).length(c);
+        return (Length{
+            .word = s.id + 1,
+            .beside = if (s.fat != null and !constant) try s.walk(c, s.fat.?) else null,
+            .trim = s.trim,
+        }).length(c);
     }
+
     pub fn address(s: Slot, c: *C) !V {
         var base = try s.baseAddress(c);
-        if (s.offset) |off| if (off != 0) {
-            base = try c.b.add(base, try c.b.constU64(off));
-        };
+        if (s.offset) |off| {
+            if (off != 0) {
+                base = try c.b.add(base, try c.b.constU64(off));
+            }
+        }
         if (s.trim) |sub| {
             const elem = if (s.index == null) c.ts.get(s.t).slice.elem else s.t;
-            base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(c.ts, c.records, elem)).size));
+            base = try c.b.add(
+                base,
+                try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(c.ts, c.records, elem)).size),
+            );
         }
         return if (s.index) |idx| idx.address(c, base, s.t, s) else base;
     }
+
     fn baseAddress(s: Slot, c: *C) !V {
         const chain = s.indirect orelse return s.rootAddress(c, s.derefs);
         return s.walk(c, chain.path);
     }
+
     fn walk(s: Slot, c: *C, path: g.Range) !V {
         const chain = s.indirect.?;
         var ptr = try s.rootAddress(c, chain.before);
@@ -283,7 +330,10 @@ pub const Slot = struct {
                 const start = try fieldOffset(c, t, variant, field);
                 variant = null;
                 if (start.dynamic) {
-                    ptr = try c.b.add(ptr, try measure.nativeTail(c, try records_api.lookup(c.records, t), start.at, try len.length(c)));
+                    ptr = try c.b.add(
+                        ptr,
+                        try measure.nativeTail(c, try records_api.lookup(c.records, t), start.at, try len.length(c)),
+                    );
                 } else if (start.at != 0) ptr = try c.b.add(ptr, try c.b.constU64(start.at));
                 t = field.ty;
             },
@@ -307,14 +357,24 @@ pub const Slot = struct {
             } else {
                 if (len.trim != null) return error.GapSubslice;
                 len.trim = sub;
-                ptr = try c.b.add(ptr, try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(c.ts, c.records, c.ts.get(t).slice.elem)).size));
+                ptr = try c.b.add(
+                    ptr,
+                    try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(
+                        c.ts,
+                        c.records,
+                        c.ts.get(t).slice.elem,
+                    )).size),
+                );
             },
         };
         return ptr;
     }
+
     fn rootAddress(s: Slot, c: *C, depth: u32) !V {
         if (depth == 0) {
-            if (c.homes) |homes| if (homes[s.id].base != ssa.NONE) return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
+            if (c.homes) |homes| {
+                if (homes[s.id].base != ssa.NONE) return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
+            }
             // A local without bytes has a home only when it is borrowed. An array in it still goes by address, and
             // any aligned one does for a copy of nothing.
             const t = c.body.locals[s.id / lower.stride].ty;
@@ -325,17 +385,20 @@ pub const Slot = struct {
         for (1..depth) |_| ptr = try loadWord(c.b, ptr, 0, c.ts.word());
         return ptr;
     }
-    pub fn readPair(s: Slot, c: *C) !@import("wide.zig").Pair {
+
+    pub fn readPair(s: Slot, c: *C) !wide.Pair {
         if (!s.projected()) return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
         return loadPair(c.b, try s.address(c), 0, half(c, s.t));
     }
-    pub fn writePair(s: Slot, c: *C, pair: @import("wide.zig").Pair) !void {
+
+    pub fn writePair(s: Slot, c: *C, pair: wide.Pair) !void {
         if (!s.projected()) {
             try c.write(s.id, pair.lo);
             return c.write(s.id + 1, pair.hi);
         }
         return storePair(c.b, try s.address(c), 0, half(c, s.t), pair);
     }
+
     fn scalarHome(s: Slot, c: *C) !Home {
         // Only a final static projection can move into the load/store displacement.
         // An index or trim still needs the full address of its containing field.
@@ -344,11 +407,13 @@ pub const Slot = struct {
         }
         return Home.init(c, s.t, try s.address(c), 0);
     }
+
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
         if (!s.projected()) return c.read(s.id);
         return (try s.scalarHome(c)).load(c.b);
     }
+
     pub fn put(s: Slot, c: *C, v: V) !void {
         if (s.record_float) return c.write(s.id, try floats.bits(c.b, v, .u64));
         if (!s.projected()) return c.write(s.id, v);
@@ -356,11 +421,19 @@ pub const Slot = struct {
     }
 };
 
-fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "field")) !struct { at: u32, dynamic: bool } {
+fn fieldOffset(
+    c: *C,
+    t: ty.Ty,
+    variant: ?u32,
+    field: @FieldType(g.Projection, "field"),
+) !struct { at: u32, dynamic: bool } {
     if (!records_api.nominal(c.ts, t) and c.ts.tag(t) != .tuple) return error.GapProjection;
     const record = try records_api.lookup(c.records, t);
-    const start: records_api.Record.Start = if (record.enumeration) |e| .{ .at = try e.fieldOffset(variant, field), .dynamic = false } else try record.offset(field);
-    return .{ .at = std.math.cast(u32, start.at) orelse return error.FieldOffsetOverflow, .dynamic = start.dynamic };
+    const start: records_api.Record.Start = if (record.enumeration) |e|
+        .{ .at = try e.fieldOffset(variant, field), .dynamic = false }
+    else
+        try record.offset(field);
+    return .{ .at = math.cast(u32, start.at) orelse return error.FieldOffsetOverflow, .dynamic = start.dynamic };
 }
 
 fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
@@ -396,7 +469,7 @@ pub fn given(c: *C, local: usize, at: V) !void {
 }
 
 /// Gives each other local that needs an address its home.
-pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table) !void {
+pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const dispatch.Table) !void {
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
@@ -404,7 +477,10 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
         const root = if (c.sharing) |roots| roots[i] else i;
         // The first local with a place is the one that the others have it from.
         std.debug.assert(root <= i);
-        const base = if (root == i) try values.reserve(c, try values.layoutOf(c.ts, c.records, local.ty)) else homes[root * lower.stride].base;
+        const base = if (root == i)
+            try values.reserve(c, try values.layoutOf(c.ts, c.records, local.ty))
+        else
+            homes[root * lower.stride].base;
         std.debug.assert(base != ssa.NONE);
         homes[i * lower.stride].base = base;
     }
@@ -416,11 +492,13 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
         };
         try reservePlace(c, a, p);
     }
-    for (c.body.blocks) |block| if (block.terminator == .drop) {
-        const p = block.terminator.drop.place;
-        const s = try Slot.of(c, p);
-        if (try @import("dispatch.zig").resolve(glue, s.t, block.terminator.drop) != .trivial) try reservePlace(c, a, p);
-    };
+    for (c.body.blocks) |block| {
+        if (block.terminator == .drop) {
+            const p = block.terminator.drop.place;
+            const s = try Slot.of(c, p);
+            if (try dispatch.resolve(glue, s.t, block.terminator.drop) != .trivial) try reservePlace(c, a, p);
+        }
+    }
 }
 
 fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
@@ -464,7 +542,9 @@ fn scalarHomes(c: *C, homes: []Home, id: u32, t: ty.Ty, supplied: ?V) !void {
         // Only the record knows the order of the fields in memory: one with a niche goes first.
         const info = (try records_api.lookup(c.records, t)).info;
         const ptr = supplied orelse try c.b.stackAlloc(@intCast(info.size), info.alignment);
-        for (fields, info.offsets, homes[id..][0..2]) |field, offset, *home| home.* = try Home.init(c, field.term(), ptr, @intCast(offset));
+        for (fields, info.offsets, homes[id..][0..2]) |field, offset, *home| {
+            home.* = try Home.init(c, field.term(), ptr, @intCast(offset));
+        }
     } else {
         const size = try width(c.ts, t, c.records);
         homes[id] = try Home.init(c, t, supplied orelse try c.b.stackAlloc(size, size), 0);
@@ -480,9 +560,15 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try thinWith(c.ts, dest.t, c.records);
     const v = switch (r) {
         .thread_local => |def| try lower.constants.threadAddress(c, dest.t, def),
-        inline .binary, .unchecked => |op| if (op.op == .offset) try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs) else return error.GapPointerRvalue,
+        inline .binary, .unchecked => |op| if (op.op == .offset)
+            try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs)
+        else
+            return error.GapPointerRvalue,
         // The word of an object beside its address is a pointer too.
-        .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
+        .unary => |x| if (x.op == .ptr_metadata)
+            try slices.metadata(c, dest.t, x.value)
+        else
+            return error.GapPointerRvalue,
         .use => |op| blk: {
             if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
@@ -501,14 +587,24 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 // A foreign declaration is unsafe, and the function that defines its symbol need not be.
                 const to = c.ts.get(try @import("../types/fold.zig").called(c.ts, dest.t)).sig;
                 const from = instance.signature.get(c.ts);
-                if (!try interchangeable(c.ts, to.tys, from.tys) or to.abi != from.abi or to.flags.variadic != from.flags.variadic) return error.CallSignatureMismatch;
-                break :blk try @import("dispatch.zig").pointer(c, src);
+                if (!try interchangeable(c.ts, to.tys, from.tys) or
+                    to.abi != from.abi or
+                    to.flags.variadic != from.flags.variadic)
+                {
+                    return error.CallSignatureMismatch;
+                }
+                break :blk try dispatch.pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {
-                const n = if (lower.wide(c.ts, src)) (try c.pair(x.value)).lo else try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
-                break :blk if (c.ts.word() == 4) try c.b.bitAnd(n, try c.b.constU64(std.math.maxInt(u32))) else n;
+                const n = if (lower.wide(c.ts, src))
+                    (try c.pair(x.value)).lo
+                else
+                    try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
+                break :blk if (c.ts.word() == 4) try c.b.bitAnd(n, try c.b.constU64(math.maxInt(u32))) else n;
             }
-            if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
+            if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) {
+                return error.GapPointerCast;
+            }
             if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try slices.pair(c, x.value)).lo;
             try thinWith(c.ts, src, c.records);
             break :blk try c.operand(x.value);
@@ -520,12 +616,12 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
 
 test "rust.code stores through mutable borrows update the original scalar" {
     const native = @import("native_test.zig");
-    const global = try std.testing.allocator.create(ty.Global);
-    defer std.testing.allocator.destroy(global);
-    try global.init(std.testing.allocator);
+    const global = try testing.allocator.create(ty.Global);
+    defer testing.allocator.destroy(global);
+    try global.init(testing.allocator);
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]ty.Prim{ .u8, .u16, .u32, .u64, .f32, .f64 }) |p| {
@@ -536,7 +632,11 @@ test "rust.code stores through mutable borrows update the original scalar" {
         body.locals = locals;
         const statements = try a.dupe(g.Statement, body.statements);
         body.statements = statements;
-        statements[0].assign.value = .{ .ref = .{ .kind = .mutable, .region = .erased, .place = .of(@fromBackingInt(1)) } };
+        statements[0].assign.value = .{ .ref = .{
+            .kind = .mutable,
+            .region = .erased,
+            .place = .of(@fromBackingInt(1)),
+        } };
         statements[1].assign.place.path.len = 1;
         body.projections = &.{.deref};
         try native.runCases(ts, &body, false);
@@ -547,7 +647,7 @@ test "rust.code stores through mutable borrows update the original scalar" {
 
 test "rust.code addressable wide limbs alias through load and store" {
     const native = @import("native_test.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -555,7 +655,11 @@ test "rust.code addressable wide limbs alias through load and store" {
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
     for ([_][]const u8{ "i128", "u128" }) |wide_name| {
-        const text = try std.fmt.allocPrint(a, "2 u64 u64 u64 {s} {s} u64; 3 cast 1; 4 cast 2; 5 copy 3; 5 mul 5 4; 3 shr 3 2; 0 cast 3; ret", .{ wide_name, wide_name });
+        const text = try std.fmt.allocPrint(
+            a,
+            "2 u64 u64 u64 {s} {s} u64; 3 cast 1; 4 cast 2; 5 copy 3; 5 mul 5 4; 3 shr 3 2; 0 cast 3; ret",
+            .{ wide_name, wide_name },
+        );
         var body = try native.parse(a, text);
         const locals = try a.dupe(g.LocalInfo, body.locals);
         body.locals = locals;
@@ -571,7 +675,7 @@ test "rust.code addressable wide limbs alias through load and store" {
 }
 
 test "rust.code scalar fields retain static displacements without truncating large offsets" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -584,12 +688,12 @@ test "rust.code scalar fields retain static displacements without truncating lar
     var homes = [_]Home{.{ .base = base }};
     const body = try @import("native_test.zig").parse(a, "0 u64; ret");
     var c: C = .{ .ts = .{ .global = global }, .body = &body, .b = &b, .direct = null, .homes = &homes };
-    for ([_]u64{ 0, 1, 4, 8, std.math.maxInt(i32), 1 << 31, 1 << 32 }) |off| {
-        const home = if (std.math.cast(u32, off)) |small|
+    for ([_]u64{ 0, 1, 4, 8, math.maxInt(i32), 1 << 31, 1 << 32 }) |off| {
+        const home = if (math.cast(u32, off)) |small|
             try (Slot{ .id = 0, .t = .prim(.f32), .offset = small }).scalarHome(&c)
         else
             try Home.displaced(&c, .prim(.f32), base, off);
-        if (off <= std.math.maxInt(i32)) {
+        if (off <= math.maxInt(i32)) {
             try t.expectEqual(base, home.base);
             try t.expectEqual(off, home.offset);
         } else {

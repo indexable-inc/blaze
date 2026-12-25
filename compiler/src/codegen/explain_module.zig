@@ -11,6 +11,9 @@ const W = std.Io.Writer;
 const S = []const u8;
 const Module = ssa.Module;
 const mismatch = error.GlobalLayoutMismatch;
+const ArrayList = std.ArrayList;
+const math = std.math;
+const mem = std.mem;
 
 fn line(w: *W, value: anytype) !void {
     try std.json.Stringify.value(value, .{}, w);
@@ -32,7 +35,7 @@ pub fn write(a: A, w: *W, ex: *const Explanation, m: *const Module, target: Targ
     });
     const spans = try layout(a, m, ex.spans);
     const slots = try a.dupe(ssa.VtableEntry, m.vtable_entries.items);
-    std.mem.sortUnstable(ssa.VtableEntry, slots, {}, struct {
+    mem.sortUnstable(ssa.VtableEntry, slots, {}, struct {
         fn less(_: void, l: ssa.VtableEntry, r: ssa.VtableEntry) bool {
             return l.rodata_offset < r.rodata_offset;
         }
@@ -41,7 +44,12 @@ pub fn write(a: A, w: *W, ex: *const Explanation, m: *const Module, target: Targ
     const linked = m.extern_syms.items.len - m.definitions.items.len;
     const start: S = switch (target) {
         .aarch64_macos => "LC_MAIN",
-        .aarch64_linux, .x86_64_linux => if (linked != 0) "__libc_start_main" else if (m.threads.offsets.len != 0) "tls_main_exit_group" else "main_exit_group",
+        .aarch64_linux, .x86_64_linux => if (linked != 0)
+            "__libc_start_main"
+        else if (m.threads.offsets.len != 0)
+            "tls_main_exit_group"
+        else
+            "main_exit_group",
         .x86_64_windows => "main_exit",
         .wasm32 => return error.GapExplainTarget,
     };
@@ -51,20 +59,36 @@ pub fn write(a: A, w: *W, ex: *const Explanation, m: *const Module, target: Targ
 
 fn layout(a: A, m: *const Module, input: []const Span) ![]const Span {
     const sorted = try a.dupe(Span, input);
-    std.mem.sort(Span, sorted, {}, Span.less);
-    var all: std.ArrayList(Span) = .empty;
+    mem.sort(Span, sorted, {}, Span.less);
+    var all: ArrayList(Span) = .empty;
     for ([_]bool{ false, true }) |global| {
         const tls = global and m.threads.offsets.len != 0;
         const len = if (global) m.globals.items.len else m.rodata.items.len;
-        const end = if (tls) try std.math.add(u32, m.threads.at, m.threads.size) else std.math.cast(u32, len) orelse return mismatch;
+        const end = if (tls)
+            try math.add(u32, m.threads.at, m.threads.size)
+        else
+            math.cast(u32, len) orelse return mismatch;
         var pos: u32 = 0;
         for (sorted) |s| {
             if (s.global != global) continue;
-            if (s.at > end or s.len > end - s.at or !Module.validGlobalAlignment(s.alignment) or s.at % s.alignment != 0) return mismatch;
+            if (s.at > end or
+                s.len > end - s.at or
+                !Module.validGlobalAlignment(s.alignment) or
+                s.at % s.alignment != 0)
+            {
+                return mismatch;
+            }
             if (s.at < pos and s.len != 0) {
                 // Interned literals can have many users but have one home.
                 const prev = all.items[all.items.len - 1];
-                if (prev.at != s.at or prev.len != s.len or prev.alignment != s.alignment or prev.kind == .shared or s.kind == .shared) return mismatch;
+                if (prev.at != s.at or
+                    prev.len != s.len or
+                    prev.alignment != s.alignment or
+                    prev.kind == .shared or
+                    s.kind == .shared)
+                {
+                    return mismatch;
+                }
                 continue;
             }
             if (pos < s.at) try gap(a, &all, m, global, pos, s.at);
@@ -76,7 +100,7 @@ fn layout(a: A, m: *const Module, input: []const Span) ![]const Span {
     return all.items;
 }
 
-fn gap(a: A, all: *std.ArrayList(Span), m: *const Module, global: bool, from: u32, to: u32) !void {
+fn gap(a: A, all: *ArrayList(Span), m: *const Module, global: bool, from: u32, to: u32) !void {
     const tls = global and m.threads.offsets.len != 0;
     var at = from;
     for ([_]u32{ if (tls) m.threads.at else to, to }) |end| {
@@ -139,8 +163,8 @@ fn pointer(m: *const Module, spans: []const Span, s: Span, p: ssa.DataPointer) !
         .global, .rodata => |at| {
             // Pool.finish folded the in-object displacement into the address.
             // Recover the base even for an end pointer beside the next static.
-            const word = std.mem.readInt(u64, m.globals.items[p.at..][0..8], .little);
-            const delta = if (p.tables.len != 0) at - p.tables.offset else std.math.cast(u32, word) orelse return mismatch;
+            const word = mem.readInt(u64, m.globals.items[p.at..][0..8], .little);
+            const delta = if (p.tables.len != 0) at - p.tables.offset else math.cast(u32, word) orelse return mismatch;
             if (delta > at) return mismatch;
             r.addend = delta;
             try r.data(spans, p.target == .global, at - delta);
@@ -150,7 +174,14 @@ fn pointer(m: *const Module, spans: []const Span, s: Span, p: ssa.DataPointer) !
 }
 
 fn nativeField(spans: []const Span, id: usize, field: ssa.Machine.Field) !Relocation {
-    var r: Relocation = .{ .offset = field.at, .width = field.width(), .kind = @tagName(field.kind), .target = .function, .id = id, .addend = field.addend };
+    var r: Relocation = .{
+        .offset = field.at,
+        .width = field.width(),
+        .kind = @tagName(field.kind),
+        .target = .function,
+        .id = id,
+        .addend = field.addend,
+    };
     switch (field.target) {
         .code => |at| r.addend += at,
         .global => |at| try r.data(spans, true, at),
@@ -176,17 +207,21 @@ fn nativeField(spans: []const Span, id: usize, field: ssa.Machine.Field) !Reloca
 }
 
 fn globals(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ssa.VtableEntry) !void {
-    var fields: std.ArrayList(Relocation) = .empty;
-    for (m.functions.items, 0..) |f, id| if (f.machine) |body| {
-        for (body.fields) |field| if (field.data) {
-            try fields.append(a, try nativeField(spans, id, field));
-        };
-    };
-    std.mem.sortUnstable(Relocation, fields.items, {}, Relocation.less);
+    var fields: ArrayList(Relocation) = .empty;
+    for (m.functions.items, 0..) |f, id| {
+        if (f.machine) |body| {
+            for (body.fields) |field| {
+                if (field.data) {
+                    try fields.append(a, try nativeField(spans, id, field));
+                }
+            }
+        }
+    }
+    mem.sortUnstable(Relocation, fields.items, {}, Relocation.less);
     var pending = fields.items;
     var pointers = m.data_pointers.items;
     var entries = slots;
-    var relocs: std.ArrayList(Relocation) = .empty;
+    var relocs: ArrayList(Relocation) = .empty;
     for (spans, 0..) |s, i| {
         relocs.clearRetainingCapacity();
         const end = s.at + s.len;
@@ -201,16 +236,22 @@ fn globals(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ss
                 r.offset -= s.at;
                 try relocs.append(a, r);
             }
-            if (fields.items.len != 0) std.mem.sortUnstable(Relocation, relocs.items, {}, Relocation.less);
+            if (fields.items.len != 0) mem.sortUnstable(Relocation, relocs.items, {}, Relocation.less);
         } else {
             while (entries.len != 0 and entries[0].rodata_offset < end) : (entries = entries[1..]) {
                 const slot = entries[0];
                 if (slot.rodata_offset < s.at or end - slot.rodata_offset < 4) return mismatch;
-                try relocs.append(a, .{ .offset = slot.rodata_offset - s.at, .target = .function, .id = slot.callee, .width = 4, .kind = "pc32" });
+                try relocs.append(a, .{
+                    .offset = slot.rodata_offset - s.at,
+                    .target = .function,
+                    .id = slot.callee,
+                    .width = 4,
+                    .kind = "pc32",
+                });
             }
         }
         const bytes = if (s.global) m.globals.items else m.rodata.items;
-        const init = std.mem.trimEnd(u8, bytes[@min(s.at, bytes.len)..@min(end, bytes.len)], "\x00");
+        const init = mem.trimEnd(u8, bytes[@min(s.at, bytes.len)..@min(end, bytes.len)], "\x00");
         const section: S = if (s.global) "globals" else "rodata";
         const name = if (s.def.len != 0) s.def else try std.fmt.allocPrint(a, "{s}.{d}", .{ section, s.at });
         try line(w, .{
@@ -233,24 +274,27 @@ fn globals(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ss
 // Check the actual handoff to the linker, including the slots already
 // resolved by code generation. Never publish evidence for different data.
 pub fn check(a: A, m: *const Module, image: anytype) !void {
-    if (!std.mem.eql(u8, m.globals.items, image.globals) or m.globals_alignment != image.globals_alignment or
-        m.threads.at != image.threads.at or m.threads.size != image.threads.size or m.threads.alignment != image.threads.alignment or
-        !std.mem.eql(u32, m.threads.offsets, image.threads.offsets)) return mismatch;
+    if (!mem.eql(u8, m.globals.items, image.globals) or m.globals_alignment != image.globals_alignment or
+        m.threads.at != image.threads.at or m.threads.size != image.threads.size or m.threads.alignment !=
+        image.threads.alignment or
+        !mem.eql(u32, m.threads.offsets, image.threads.offsets)) return mismatch;
     const base = if (@hasField(@TypeOf(image), "words")) image.code_words * 4 else image.code_len;
     const bytes = image.asBytes();
     const offsets = image.fn_byte_offsets.items;
     const literal = try a.dupe(u8, m.rodata.items);
     for (m.vtable_entries.items) |slot| {
         const delta = @as(i64, offsets[slot.callee]) - base - slot.rodata_offset;
-        std.mem.writeInt(i32, literal[slot.rodata_offset..][0..4], @intCast(delta), .little);
+        mem.writeInt(i32, literal[slot.rodata_offset..][0..4], @intCast(delta), .little);
     }
-    if (base > bytes.len or literal.len > bytes.len - base or !std.mem.eql(u8, literal, bytes[base..][0..literal.len])) return mismatch;
+    if (base > bytes.len or literal.len > bytes.len - base or !mem.eql(u8, literal, bytes[base..][0..literal.len])) {
+        return mismatch;
+    }
     if (m.data_pointers.items.len != image.data_pointers.len) return mismatch;
-    var syms: std.ArrayList([]u8) = .empty;
+    var syms: ArrayList([]u8) = .empty;
     for (m.extern_syms.items) |name| try syms.append(a, try a.dupe(u8, name));
     const settled = try common.Settled.init(a, m.definitions.items, &syms, offsets);
     if (syms.items.len != image.extern_syms.items.len) return mismatch;
-    for (syms.items, image.extern_syms.items) |x, y| if (!std.mem.eql(u8, x, y)) return mismatch;
+    for (syms.items, image.extern_syms.items) |x, y| if (!mem.eql(u8, x, y)) return mismatch;
     for (m.data_pointers.items, image.data_pointers) |p, actual| {
         var expected = [1]common.DataPointer{.{ .at = p.at, .target = switch (p.target) {
             .global => |at| .{ .global = at },
@@ -265,10 +309,18 @@ pub fn check(a: A, m: *const Module, image: anytype) !void {
 
 const Candidate = struct { target: enum { function, import }, id: u32, signature: ssa.Signature };
 
-fn calls(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ssa.VtableEntry, target: Target, libraries: []const S) !void {
-    const signatures = try a.alloc(std.ArrayList(ssa.Signature), m.extern_syms.items.len);
+fn calls(
+    a: A,
+    w: *W,
+    m: *const Module,
+    spans: []const Span,
+    slots: []const ssa.VtableEntry,
+    target: Target,
+    libraries: []const S,
+) !void {
+    const signatures = try a.alloc(ArrayList(ssa.Signature), m.extern_syms.items.len);
     @memset(signatures, .empty);
-    var targets: std.ArrayList(Candidate) = .empty;
+    var targets: ArrayList(Candidate) = .empty;
     for (m.functions.items, 0..) |*f, caller| {
         for (f.insts.items(.op), 0..) |op, site| {
             if (op != .call_indirect) continue;
@@ -276,17 +328,44 @@ fn calls(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ssa.
             const args = f.physicalArgs(site);
             const params = try a.alloc(ssa.IrType, args.len);
             for (params, args) |*p, arg| p.* = f.insts.items(.ty)[arg];
-            const sig: ssa.Signature = .{ .params = params, .result = v.ty, .convention = f.callConvention(site), .variadic = f.insts.items(.ty)[v.aux] == .variadic_ptr };
-            targets.clearRetainingCapacity();
-            var d: Domain = .{ .a = a, .m = m, .f = f, .spans = spans, .slots = slots, .targets = &targets, .sig = sig };
-            const known = try d.visit(v.aux, .callee, 0);
-            for (targets.items) |t| if (t.target == .import) {
-                const list = &signatures[t.id];
-                for (list.items) |prev| {
-                    if (prev.result == sig.result and prev.convention == sig.convention and prev.variadic == sig.variadic and std.mem.eql(ssa.IrType, prev.params, sig.params)) break;
-                } else try list.append(a, sig);
+            const sig: ssa.Signature = .{
+                .params = params,
+                .result = v.ty,
+                .convention = f.callConvention(site),
+                .variadic = f.insts.items(.ty)[v.aux] == .variadic_ptr,
             };
-            try line(w, .{ .indirect = site, .caller = caller, .signature = sig, .unknown = !known, .targets = targets.items });
+            targets.clearRetainingCapacity();
+            var d: Domain = .{
+                .a = a,
+                .m = m,
+                .f = f,
+                .spans = spans,
+                .slots = slots,
+                .targets = &targets,
+                .sig = sig,
+            };
+            const known = try d.visit(v.aux, .callee, 0);
+            for (targets.items) |t| {
+                if (t.target == .import) {
+                    const list = &signatures[t.id];
+                    for (list.items) |prev| {
+                        if (prev.result == sig.result and
+                            prev.convention == sig.convention and
+                            prev.variadic == sig.variadic and
+                            mem.eql(ssa.IrType, prev.params, sig.params))
+                        {
+                            break;
+                        }
+                    } else try list.append(a, sig);
+                }
+            }
+            try line(w, .{
+                .indirect = site,
+                .caller = caller,
+                .signature = sig,
+                .unknown = !known,
+                .targets = targets.items,
+            });
         }
     }
     const definitions = try a.alloc(?@FieldType(ssa.Definition, "at"), signatures.len);
@@ -299,7 +378,14 @@ fn calls(a: A, w: *W, m: *const Module, spans: []const Span, slots: []const ssa.
             .x86_64_windows => (try @import("pe_coff.zig").Import.of(sym)).library,
             .aarch64_linux, .x86_64_linux, .wasm32 => null,
         };
-        try line(w, .{ .import = id, .name = sym.name, .library = library, .weak = sym.weak, .signatures = list.items, .definition = def });
+        try line(w, .{
+            .import = id,
+            .name = sym.name,
+            .library = library,
+            .weak = sym.weak,
+            .signatures = list.items,
+            .definition = def,
+        });
     }
 }
 
@@ -311,14 +397,18 @@ const Domain = struct {
     f: *const ssa.Function,
     spans: []const Span,
     slots: []const ssa.VtableEntry,
-    targets: *std.ArrayList(Candidate),
+    targets: *ArrayList(Candidate),
     sig: ssa.Signature,
     fuel: u32 = 128,
     const Use = enum { callee, pointer, relative };
 
     fn add(d: *Domain, kind: @FieldType(Candidate, "target"), id: u32) !bool {
         for (d.targets.items) |prev| if (prev.target == kind and prev.id == id) return true;
-        try d.targets.append(d.a, .{ .target = kind, .id = id, .signature = if (kind == .function) d.m.functions.items[id].signature() else d.sig });
+        try d.targets.append(d.a, .{
+            .target = kind,
+            .id = id,
+            .signature = if (kind == .function) d.m.functions.items[id].signature() else d.sig,
+        });
         return true;
     }
 
@@ -399,7 +489,7 @@ const Domain = struct {
     }
 
     fn slot(d: *Domain, address: u64, use: Use, offset: u64) !bool {
-        const at = std.math.cast(u32, address) orelse return false;
+        const at = math.cast(u32, address) orelse return false;
         const s = d.spans[owner(d.spans, true, at) orelse return false];
         if (s.kind == .shared or s.thread_writable or at == s.at + s.len) return false;
         const list = d.m.data_pointers.items;

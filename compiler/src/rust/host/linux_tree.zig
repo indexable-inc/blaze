@@ -3,6 +3,8 @@ const std = @import("std");
 const linux = std.os.linux;
 const S = []const u8;
 const Pid = linux.pid_t;
+const fmt = std.fmt;
+const mem = std.mem;
 
 /// How many processes a run may have.
 pub const most = 16;
@@ -14,13 +16,13 @@ const Facts = struct { pid: Pid, parent: Pid, ticks: u64, pages: u64, ended: boo
 
 pub const Tree = struct {
     self: Pid,
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     all: std.AutoHashMapUnmanaged(Pid, Facts) = .empty,
     last: Sum = .{},
     /// Forks that the guest asked for since `last`.
     forks: usize = 0,
 
-    pub fn of(a: std.mem.Allocator) Tree {
+    pub fn of(a: mem.Allocator) Tree {
         return .{ .self = linux.getpid(), .a = a };
     }
 
@@ -38,24 +40,26 @@ pub const Tree = struct {
             if (n == 0) break;
             var at: usize = 0;
             while (at < n) {
-                const size = std.mem.readInt(u16, buffer[at + 16 ..][0..2], .native);
-                const name = std.mem.sliceTo(buffer[at + 19 .. at + size], 0);
+                const size = mem.readInt(u16, buffer[at + 16 ..][0..2], .native);
+                const name = mem.sliceTo(buffer[at + 19 .. at + size], 0);
                 at += size;
-                const pid = std.fmt.parseInt(Pid, name, 10) catch continue;
+                const pid = fmt.parseInt(Pid, name, 10) catch continue;
                 const facts = ask(pid) orelse continue;
                 try t.all.put(t.a, pid, facts);
             }
         }
         t.last = .{};
         var it = t.all.valueIterator();
-        while (it.next()) |f| if (t.has(f.pid)) {
-            // Its first thread ended and others work on, and then the system says nothing of its memory.
-            if (f.ended and f.threads > 1) return error.ProcessWithoutFirstThread;
-            t.last.ticks += f.ticks;
-            if (f.ended) continue;
-            t.last.count += 1;
-            t.last.bytes += f.pages * std.heap.pageSize();
-        };
+        while (it.next()) |f| {
+            if (t.has(f.pid)) {
+                // Its first thread ended and others work on, and then the system says nothing of its memory.
+                if (f.ended and f.threads > 1) return error.ProcessWithoutFirstThread;
+                t.last.ticks += f.ticks;
+                if (f.ended) continue;
+                t.last.count += 1;
+                t.last.bytes += f.pages * std.heap.pageSize();
+            }
+        }
         return t.last;
     }
 
@@ -96,9 +100,11 @@ pub const Tree = struct {
             _ = try t.look();
             var it = t.all.valueIterator();
             // A child of the run stays one until this process has waited for it, so its number is still its own.
-            while (it.next()) |f| if (t.has(f.pid)) {
-                _ = linux.kill(f.pid, .KILL);
-            };
+            while (it.next()) |f| {
+                if (t.has(f.pid)) {
+                    _ = linux.kill(f.pid, .KILL);
+                }
+            }
             var status: i32 = 0;
             while (true) {
                 const pid = linux.waitpid(-1, &status, linux.W.NOHANG);
@@ -115,24 +121,27 @@ pub const Tree = struct {
 fn ask(pid: Pid) ?Facts {
     var path: [32]u8 = undefined;
     var text: [1024]u8 = undefined;
-    return parse(pid, read(std.fmt.bufPrintSentinel(&path, "/proc/{d}/stat", .{pid}, 0) catch unreachable, &text) orelse return null);
+    return parse(
+        pid,
+        read(fmt.bufPrintSentinel(&path, "/proc/{d}/stat", .{pid}, 0) catch unreachable, &text) orelse return null,
+    );
 }
 
 fn parse(pid: Pid, text: S) ?Facts {
     // Its name can hold anything, also a parenthesis.
-    const start = std.mem.findScalarLast(u8, text, ')') orelse return null;
-    var words = std.mem.tokenizeScalar(u8, text[start + 1 ..], ' ');
+    const start = mem.findScalarLast(u8, text, ')') orelse return null;
+    var words = mem.tokenizeScalar(u8, text[start + 1 ..], ' ');
     var f: Facts = .{ .pid = pid, .parent = 0, .ticks = 0, .pages = 0, .ended = false, .threads = 0 };
     // Numbered as in proc_pid_stat(5).
     var i: usize = 3;
     while (words.next()) |word| : (i += 1) switch (i) {
         3 => f.ended = word[0] == 'Z' or word[0] == 'X',
-        4 => f.parent = std.fmt.parseInt(Pid, word, 10) catch return null,
+        4 => f.parent = fmt.parseInt(Pid, word, 10) catch return null,
         // Its own time, and that of the children which it waited for.
-        14, 15, 16, 17 => f.ticks += std.fmt.parseInt(u64, word, 10) catch return null,
-        20 => f.threads = std.fmt.parseInt(u64, word, 10) catch return null,
+        14, 15, 16, 17 => f.ticks += fmt.parseInt(u64, word, 10) catch return null,
+        20 => f.threads = fmt.parseInt(u64, word, 10) catch return null,
         24 => {
-            f.pages = std.fmt.parseInt(u64, word, 10) catch return null;
+            f.pages = fmt.parseInt(u64, word, 10) catch return null;
             return f;
         },
         else => {},
@@ -150,7 +159,13 @@ pub fn read(path: [*:0]const u8, to: []u8) ?S {
 }
 
 test "rust.host a process with any name has its numbers read" {
-    const f = parse(7, "7 (a ) R 9) S 5 7 7 0 -1 4194304 1 2 3 4 10 20 30 40 20 0 1 0 99 1000 55 18446744073709551615 1").?;
-    try std.testing.expectEqualDeep(Facts{ .pid = 7, .parent = 5, .ticks = 100, .pages = 55, .ended = false, .threads = 1 }, f);
+    const f = parse(
+        7,
+        "7 (a ) R 9) S 5 7 7 0 -1 4194304 1 2 3 4 10 20 30 40 20 0 1 0 99 1000 55 18446744073709551615 1",
+    ).?;
+    try std.testing.expectEqualDeep(
+        Facts{ .pid = 7, .parent = 5, .ticks = 100, .pages = 55, .ended = false, .threads = 1 },
+        f,
+    );
     try std.testing.expectEqual(null, parse(7, "7 (cut) S 5"));
 }

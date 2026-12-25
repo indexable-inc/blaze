@@ -31,7 +31,18 @@ pub const End = enum {
 pub fn edge(terminator: g.Terminator) g.Unwind {
     return switch (terminator) {
         inline .call, .assert, .drop => |x| x.unwind,
-        .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call, .yield, .false_edge, .false_unwind => .unreachable_,
+        .goto,
+        .switch_int,
+        .return_,
+        .unwind_resume,
+        .unwind_terminate,
+        .unreachable_,
+        .canceled,
+        .tail_call,
+        .yield,
+        .false_edge,
+        .false_unwind,
+        => .unreachable_,
     };
 }
 
@@ -132,7 +143,9 @@ pub fn finish(c: *Context, end: End, opts: Options) !void {
     const instance = (opts.instances orelse return error.GapInstance).get(item) orelse return error.GapInstance;
     const sig = instance.signature.get(c.ts);
     const types = c.ts.items(sig.tys);
-    if (instance.location() or sig.abi != .empty or types.len != 1 or types[0].term() != ty.Ty.never) return error.InvalidUnwindRuntime;
+    if (instance.location() or sig.abi != .empty or types.len != 1 or types[0].term() != ty.Ty.never) {
+        return error.InvalidUnwindRuntime;
+    }
     _ = try c.b.invoke(try instance.callee(c.b), .{ .params = &.{}, .result = .void }, &.{});
     try c.b.trap();
 }

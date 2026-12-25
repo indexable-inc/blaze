@@ -2,36 +2,42 @@
 const std = @import("std");
 const Def = @import("../ids.zig").Def;
 
-/// The x86 features that mean another one is there too, with those they name. Rustc's table, without the rows below AVX.
+const avx = "avx";
+const avx2 = "avx2";
+const avx512bw = "avx512bw";
+const avx512f = "avx512f";
+
+/// The x86 features that mean another one is there too, with those they name. Rustc's table, without the rows below
+/// AVX.
 const brings = std.StaticStringMap([]const []const u8).initComptime(.{
-    .{ "avx2", &.{"avx"} },
-    .{ "avx512bf16", &.{"avx512bw"} },
-    .{ "avx512bitalg", &.{"avx512bw"} },
-    .{ "avx512bw", &.{"avx512f"} },
-    .{ "avx512cd", &.{"avx512f"} },
-    .{ "avx512dq", &.{"avx512f"} },
-    .{ "avx512f", &.{ "avx2", "fma", "f16c" } },
-    .{ "avx512fp16", &.{"avx512bw"} },
-    .{ "avx512ifma", &.{"avx512f"} },
-    .{ "avx512vbmi", &.{"avx512bw"} },
-    .{ "avx512vbmi2", &.{"avx512bw"} },
-    .{ "avx512vl", &.{"avx512f"} },
-    .{ "avx512vnni", &.{"avx512f"} },
-    .{ "avx512vp2intersect", &.{"avx512f"} },
-    .{ "avx512vpopcntdq", &.{"avx512f"} },
-    .{ "avxifma", &.{"avx2"} },
-    .{ "avxneconvert", &.{"avx2"} },
-    .{ "avxvnni", &.{"avx2"} },
-    .{ "avxvnniint8", &.{"avx2"} },
-    .{ "avxvnniint16", &.{"avx2"} },
-    .{ "f16c", &.{"avx"} },
-    .{ "fma", &.{"avx"} },
-    .{ "fma4", &.{"avx"} },
-    .{ "sha512", &.{"avx2"} },
-    .{ "sm3", &.{"avx"} },
-    .{ "sm4", &.{"avx2"} },
-    .{ "vaes", &.{"avx2"} },
-    .{ "vpclmulqdq", &.{"avx"} },
+    .{ avx2, &.{avx} },
+    .{ "avx512bf16", &.{avx512bw} },
+    .{ "avx512bitalg", &.{avx512bw} },
+    .{ avx512bw, &.{avx512f} },
+    .{ "avx512cd", &.{avx512f} },
+    .{ "avx512dq", &.{avx512f} },
+    .{ avx512f, &.{ avx2, "fma", "f16c" } },
+    .{ "avx512fp16", &.{avx512bw} },
+    .{ "avx512ifma", &.{avx512f} },
+    .{ "avx512vbmi", &.{avx512bw} },
+    .{ "avx512vbmi2", &.{avx512bw} },
+    .{ "avx512vl", &.{avx512f} },
+    .{ "avx512vnni", &.{avx512f} },
+    .{ "avx512vp2intersect", &.{avx512f} },
+    .{ "avx512vpopcntdq", &.{avx512f} },
+    .{ "avxifma", &.{avx2} },
+    .{ "avxneconvert", &.{avx2} },
+    .{ "avxvnni", &.{avx2} },
+    .{ "avxvnniint8", &.{avx2} },
+    .{ "avxvnniint16", &.{avx2} },
+    .{ "f16c", &.{avx} },
+    .{ "fma", &.{avx} },
+    .{ "fma4", &.{avx} },
+    .{ "sha512", &.{avx2} },
+    .{ "sm3", &.{avx} },
+    .{ "sm4", &.{avx2} },
+    .{ "vaes", &.{avx2} },
+    .{ "vpclmulqdq", &.{avx} },
     .{ "xop", &.{"fma4"} },
 });
 

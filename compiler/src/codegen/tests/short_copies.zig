@@ -41,28 +41,30 @@ test "a copy to where there is room gives the bytes and zeros, and reads nothing
     // Beside the text there is something that must not come along.
     const secret = 0x5e;
     var wide: usize = 0;
-    for ([_]usize{ 0, 1, 15, 16, 31, 32, 33 }) |behind| for (0..41) |n| {
-        const source = from.page[from.page.len - behind - n ..][0..n];
-        @memset(from.page, secret);
-        for (source, 0..) |*byte, i| byte.* = @intCast(0x80 + i);
-        for ([_]usize{ 31, 32, 33, 48 }) |room| {
-            if (n > room) continue;
-            @memset(to.page, 0xcc);
-            // Nothing lies behind the room.
-            const dest = to.page[to.page.len - room ..];
-            errdefer std.debug.print("{d} bytes, {d} behind them, room for {d}\n", .{ n, behind, room });
-            try t.expectEqual(@intFromPtr(dest.ptr), run(dest.ptr, source.ptr, n, room));
-            try t.expectEqualSlices(u8, source, dest[0..n]);
-            const zeros = n < @min(32, room) and dest[n] == 0;
-            const written = if (zeros) 32 else n;
-            for (dest[n..written]) |byte| try t.expectEqual(0, byte);
-            for (dest[written..]) |byte| try t.expectEqual(0xcc, byte);
-            for (to.page[0 .. to.page.len - room]) |byte| try t.expectEqual(0xcc, byte);
-            // It is the fast way that is tested, and where the source or the room ends too early it is not taken.
-            if (n < @min(32, room)) try t.expectEqual(room >= 32 and (n + behind >= 32 or n + behind == 0), zeros);
-            wide += @intFromBool(zeros);
+    for ([_]usize{ 0, 1, 15, 16, 31, 32, 33 }) |behind| {
+        for (0..41) |n| {
+            const source = from.page[from.page.len - behind - n ..][0..n];
+            @memset(from.page, secret);
+            for (source, 0..) |*byte, i| byte.* = @intCast(0x80 + i);
+            for ([_]usize{ 31, 32, 33, 48 }) |room| {
+                if (n > room) continue;
+                @memset(to.page, 0xcc);
+                // Nothing lies behind the room.
+                const dest = to.page[to.page.len - room ..];
+                errdefer std.debug.print("{d} bytes, {d} behind them, room for {d}\n", .{ n, behind, room });
+                try t.expectEqual(@intFromPtr(dest.ptr), run(dest.ptr, source.ptr, n, room));
+                try t.expectEqualSlices(u8, source, dest[0..n]);
+                const zeros = n < @min(32, room) and dest[n] == 0;
+                const written = if (zeros) 32 else n;
+                for (dest[n..written]) |byte| try t.expectEqual(0, byte);
+                for (dest[written..]) |byte| try t.expectEqual(0xcc, byte);
+                for (to.page[0 .. to.page.len - room]) |byte| try t.expectEqual(0xcc, byte);
+                // It is the fast way that is tested, and where the source or the room ends too early it is not taken.
+                if (n < @min(32, room)) try t.expectEqual(room >= 32 and (n + behind >= 32 or n + behind == 0), zeros);
+                wide += @intFromBool(zeros);
+            }
         }
-    };
+    }
     try t.expect(wide > 100);
     // With no bytes the source may be anywhere.
     for ([_]usize{ 1, @intFromPtr(from.page.ptr) + from.page.len, std.math.maxInt(u64) }) |nowhere| {
@@ -104,11 +106,13 @@ test "a copy from a small object of the frame brings nothing of its neighbours a
         var arena = try jit.JitArena.load(a, &compiled);
         defer arena.deinit();
         const run = try arena.getFn(*const fn ([*]u8, u64, u64, u32) callconv(.c) u64, id);
-        for (0..5 - skip) |bytes| for ([_]u64{ 8, 40 }) |space| {
-            var to: [40]u8 = @splat(0xcc);
-            try t.expectEqual(0, run(&to, bytes, space, 0x4433_2211));
-            for (to[0..bytes], 1 + skip..) |byte, k| try t.expectEqual(@as(u8, @intCast(0x11 * k)), byte);
-            for (to[bytes..]) |byte| try t.expect(byte == 0 or byte == 0xcc);
-        };
+        for (0..5 - skip) |bytes| {
+            for ([_]u64{ 8, 40 }) |space| {
+                var to: [40]u8 = @splat(0xcc);
+                try t.expectEqual(0, run(&to, bytes, space, 0x4433_2211));
+                for (to[0..bytes], 1 + skip..) |byte, k| try t.expectEqual(@as(u8, @intCast(0x11 * k)), byte);
+                for (to[bytes..]) |byte| try t.expect(byte == 0 or byte == 0xcc);
+            }
+        }
     }
 }

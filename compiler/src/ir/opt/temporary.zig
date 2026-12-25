@@ -9,6 +9,8 @@ const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const loops = @import("loop_form.zig");
 const derived = @import("derived.zig");
+const assert = std.debug.assert;
+const testing = std.testing;
 
 /// A whole transfer of one stack slot to another. Both addresses start
 /// at zero offset and advance one access width at a time. The unsigned
@@ -34,11 +36,15 @@ pub const Move = struct {
         if (form.refused != null or form.blocks.len != 1 or form.exits.len != 1 or form.accesses.len != 2) return null;
         const read = form.accesses[0];
         const write = form.accesses[1];
-        if (read.write or !write.write or write.width != read.width or f.insts.items(.rhs)[write.inst] != read.inst) return null;
+        if (read.write or !write.write or write.width != read.width or f.insts.items(.rhs)[write.inst] != read.inst) {
+            return null;
+        }
         const src = slot(f, read) orelse return null;
         const dst = slot(f, write) orelse return null;
         const size = f.insts.items(.lhs)[src];
-        if (src == dst or size != f.insts.items(.lhs)[dst] or f.insts.items(.rhs)[src] != f.insts.items(.rhs)[dst]) return null;
+        if (src == dst or size != f.insts.items(.lhs)[dst] or f.insts.items(.rhs)[src] != f.insts.items(.rhs)[dst]) {
+            return null;
+        }
         const exit = form.exits[0];
         const cmp = f.insts.get(exit.cond);
         if (!exit.stays or !exit.asks.onlyCount() or cmp.op != .cmp_ult) return null;
@@ -96,8 +102,8 @@ pub const Move = struct {
     // Going backwards from each destination use as far as the copy, there
     // must be no source access even on a path that bypasses it altogether.
     fn apart(m: Move, f: *const F, life: []Life, work: []Block) bool {
-        std.debug.assert(work.len == life.len);
-        std.debug.assert(m.exit != m.head);
+        assert(work.len == life.len);
+        assert(m.exit != m.head);
         var n: usize = 1;
         work[0] = m.exit;
         life[m.exit].after = true;
@@ -113,10 +119,12 @@ pub const Move = struct {
             }
         }
         n = 0;
-        for (life, 0..) |l, b| if (l.dest) {
-            work[n] = @intCast(b);
-            n += 1;
-        };
+        for (life, 0..) |l, b| {
+            if (l.dest) {
+                work[n] = @intCast(b);
+                n += 1;
+            }
+        }
         i = 0;
         while (i < n) : (i += 1) {
             const b = work[i];
@@ -149,8 +157,8 @@ pub const Move = struct {
             const first = @min(m.source, m.dest);
             const second = @max(m.source, m.dest);
             if (!r.tree.dominates(r.store.home[first], r.store.home[second])) continue;
-            std.debug.assert(first < second);
-            std.debug.assert(from[first] != from[second]);
+            assert(first < second);
+            assert(from[first] != from[second]);
             f.insts.set(second, .{ .op = .copy, .ty = .ptr, .lhs = first });
             const block = f.blocks.items[m.head];
             for (block.inst_start + 1..block.inst_end - 1) |i| f.insts.set(i, .{ .op = .nop, .ty = .void });
@@ -193,7 +201,8 @@ fn reads(f: *const F, uses: []const u32, p: Id, first: Id, end: Id) ?Id {
 
 fn local(f: *const F, v: Id) bool {
     const x = f.insts.get(v);
-    return x.op == .stack_alloc or (x.op == .reinterpret and x.ty == .u64 and f.insts.items(.op)[x.lhs] == .stack_alloc);
+    return x.op == .stack_alloc or
+        (x.op == .reinterpret and x.ty == .u64 and f.insts.items(.op)[x.lhs] == .stack_alloc);
 }
 
 /// A nonreturning failure handler can have a cleanup pad when the caller owns other data.
@@ -226,7 +235,7 @@ fn borrow(m: *const ssa.Module, f: *F, uses: []const u32, p: Id, branch: ssa.Ins
     const source = f.insts.get(args[1]);
     if (!local(f, args[1]) and !(source.op == .add and (local(f, source.lhs) or local(f, source.rhs)))) return false;
     const release = reads(f, uses, p, copy + 1, ok.inst_end - 1) orelse return false;
-    std.debug.assert(uses[p] >= 4);
+    assert(uses[p] >= 4);
     f.insts.set(p, .{ .op = .copy, .ty = f.insts.items(.ty)[p], .lhs = args[1] });
     f.insts.set(p + 1, ssa.Inst.makeConst(.i1, @intFromBool(cmp.op == .cmp_ne)));
     for ([_]Id{ copy, release }) |dead| f.insts.set(dead, .{ .op = .nop, .ty = .void });
@@ -255,9 +264,26 @@ pub fn run(a: std.mem.Allocator, m: *const ssa.Module, f: *F) !bool {
 }
 
 test "ir.opt.borrow a read-only temporary from its source without escaping" {
-    const Case = enum { plain, reverse, cleanup, caught, custom, other_free, changed, size, identity, outlive, used_copy, modified, address, swapped, recover, tail };
+    const Case = enum {
+        plain,
+        reverse,
+        cleanup,
+        caught,
+        custom,
+        other_free,
+        changed,
+        size,
+        identity,
+        outlive,
+        used_copy,
+        modified,
+        address,
+        swapped,
+        recover,
+        tail,
+    };
     for (std.enums.values(Case)) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var m: ssa.Module = .{};
@@ -321,13 +347,16 @@ test "ir.opt.borrow a read-only temporary from its source without escaping" {
         const before = @import("honest.zig").Before.of(&f);
         const changed = try run(a, &m, &f);
         try before.check(&f, "temporary", changed);
-        try std.testing.expectEqual(should, changed);
+        try testing.expectEqual(should, changed);
         if (should) {
             var interp = ssa.Interp.init(a, &m, .{});
             const value = try interp.run(&f, &.{ .{ .word = 4 }, .{ .word = 3 } });
-            try std.testing.expectEqual(42, try value.bits());
+            try testing.expectEqual(42, try value.bits());
         }
         const live: usize = if (should) 0 else 3;
-        try std.testing.expectEqual(live + @intFromBool(unwinds), std.mem.countScalar(ssa.Op, f.insts.items(.op), .call_indirect));
+        try testing.expectEqual(
+            live + @intFromBool(unwinds),
+            std.mem.countScalar(ssa.Op, f.insts.items(.op), .call_indirect),
+        );
     }
 }

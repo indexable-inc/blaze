@@ -41,7 +41,9 @@ pub fn validate(frame: S, span_count: usize) !void {
         const tree = try r.tree();
         switch (tree) {
             .group => |g| {
-                for ([_]b.Span{ g.open, g.close, g.entire }) |span| if (@backingInt(span) > span_count) return error.UnknownBridgeSpan;
+                for ([_]b.Span{ g.open, g.close, g.entire }) |span| {
+                    if (@backingInt(span) > span_count) return error.UnknownBridgeSpan;
+                }
                 try stack.push(g, i + 1, count);
             },
             inline else => |v| if (@backingInt(v.span) > span_count) return error.UnknownBridgeSpan,
@@ -125,8 +127,28 @@ test "rust.host nested transport round trips group extents and rejects crossing 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const span: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = arena.allocator(), .lists = arena.allocator(), .spans = &.{.{ .start = 0, .end = 1, .file = "f", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .context = 0 }} };
-    const inner = b.Tree{ .group = .{ .delimiter = .brace, .open = span, .close = span, .entire = span, .stream = @fromBackingInt(1) } };
+    var s = Server{
+        .a = arena.allocator(),
+        .lists = arena.allocator(),
+        .spans = &.{.{
+            .start = 0,
+            .end = 1,
+            .file = "f",
+            .local = null,
+            .parent = null,
+            .source = span,
+            .line = 1,
+            .column = 1,
+            .context = 0,
+        }},
+    };
+    const inner = b.Tree{ .group = .{
+        .delimiter = .brace,
+        .open = span,
+        .close = span,
+        .entire = span,
+        .stream = @fromBackingInt(1),
+    } };
     var outer = inner;
     outer.group.delimiter = .none;
     outer.group.stream = @fromBackingInt(2);

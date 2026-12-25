@@ -103,13 +103,33 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
     const subst = try identity(c);
     const state = c.suspension orelse return c.ts.make(.{ .closure = .{ .def = x.def, .args = subst } });
     const value = try c.ts.make(.{ .coroutine = .{ .def = x.def, .args = subst } });
-    var made: typed.Closure = if (x.kind == .async_closure) .{ .def = x.def, .kind = .fn_once, .signature = .{ .regions = 0, .sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(&.{.of(.ty, c.output)}), .flags = .{}, .abi = .empty } }) }, .captures = &.{} } else out.*;
+    var made: typed.Closure = if (x.kind == .async_closure)
+        .{
+            .def = x.def,
+            .kind = .fn_once,
+            .signature = .{
+                .regions = 0,
+                .sig = try c.ts.make(.{ .sig = .{
+                    .tys = try c.ts.list(&.{.of(.ty, c.output)}),
+                    .flags = .{},
+                    .abi = .empty,
+                } }),
+            },
+            .captures = &.{},
+        }
+    else
+        out.*;
     made.coroutine = state.kind;
     made.resume_ty = state.resume_ty;
     made.yield_ty = if (state.yielded) state.yield_ty else .unit;
     made.return_ty = c.output;
     for ([_]?Def{ x.def, x.moved }) |name| if (name) |d|
-        try c.table.setCoroutine(d, .{ .kind = state.kind, .resume_ty = made.resume_ty, .yield_ty = made.yield_ty, .output = made.return_ty });
+        try c.table.setCoroutine(d, .{
+            .kind = state.kind,
+            .resume_ty = made.resume_ty,
+            .yield_ty = made.yield_ty,
+            .output = made.return_ty,
+        });
     if (x.kind != .async_closure) {
         out.* = made;
         return value;
@@ -168,7 +188,14 @@ test "rust.body async return and generator suspension have separate outputs" {
     const future = c.hidden.items[0].ty;
     try t.expectEqual(owner, ts.field(future, .coroutine, .def));
     try t.expectEqual(T.bool, c.table.coroutines.get(owner).?.output);
-    const f: h.Closure = .{ .kind = .gen_block, .params = &.{}, .body = body.value, .by_move = false, .ret = .none, .def = Def.fromRaw(90) };
+    const f: h.Closure = .{
+        .kind = .gen_block,
+        .params = &.{},
+        .body = body.value,
+        .by_move = false,
+        .ret = .none,
+        .def = Def.fromRaw(90),
+    };
     c.output = try c.fresh(.general);
     c.suspension = try begin(&c, &f, &.{});
     try t.expectEqual(T.unit, c.output);

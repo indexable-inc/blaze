@@ -4,6 +4,8 @@ const builtin = @import("builtin");
 const r = @import("run.zig");
 const Dev = r.Dev;
 const S = []const u8;
+const Io = std.Io;
+const testing = std.testing;
 
 pub const usage =
     \\dev trim [DIR [MINUTES]]      remove from DIR/.zig-cache what is older than MINUTES (default: 120)
@@ -20,7 +22,8 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 
 /// Before a build: at most once in 15 minutes.
 pub fn now_and_then(d: *Dev) !void {
-    const cache = std.Io.Dir.cwd().openDir(d.io, ".zig-cache", .{}) catch |err| return if (err == error.FileNotFound) {} else err;
+    const cache = Io.Dir.cwd().openDir(d.io, ".zig-cache", .{}) catch |err|
+        return if (err == error.FileNotFound) {} else err;
     defer cache.close(d.io);
     if (cache.statFile(d.io, "trimmed", .{})) |stat| {
         if (stat.mtime.untilNow(d.io, .real).toSeconds() < 15 * 60) return;
@@ -37,34 +40,38 @@ fn short(d: *Dev) !bool {
 }
 
 pub fn trim(d: *Dev, dir: S, minutes: i64) !void {
-    const cache = std.Io.Dir.cwd().openDir(d.io, try d.path(&.{ dir, ".zig-cache" }), .{}) catch |err| return if (err == error.FileNotFound) {} else err;
+    const cache = Io.Dir.cwd().openDir(d.io, try d.path(&.{ dir, ".zig-cache" }), .{}) catch |err|
+        return if (err == error.FileNotFound) {} else err;
     defer cache.close(d.io);
     try cache.writeFile(d.io, .{ .sub_path = "trimmed", .data = "" });
     // A manifest (h/) is written just after the output (o/) that it names, so it goes a minute earlier: none is left
     // that names a removed output.
-    const now = std.Io.Timestamp.now(d.io, .real).nanoseconds;
+    const now = Io.Timestamp.now(d.io, .real).nanoseconds;
     try old(d, cache, "h", .{ .nanoseconds = now - (minutes - 1) * std.time.ns_per_min });
     try old(d, cache, "o", .{ .nanoseconds = now - minutes * std.time.ns_per_min });
 }
 
 /// Removes what was last changed before `limit`.
-fn old(d: *Dev, cache: std.Io.Dir, name: S, limit: std.Io.Timestamp) !void {
-    var dir = cache.openDir(d.io, name, .{ .iterate = true }) catch |err| return if (err == error.FileNotFound) {} else err;
+fn old(d: *Dev, cache: Io.Dir, name: S, limit: Io.Timestamp) !void {
+    var dir = cache.openDir(d.io, name, .{ .iterate = true }) catch |err|
+        return if (err == error.FileNotFound) {} else err;
     defer dir.close(d.io);
     var it = dir.iterate();
     while (try it.next(d.io)) |entry| {
         // Another build may remove or replace it meanwhile.
-        const stat = dir.statFile(d.io, entry.name, .{ .follow_symlinks = false }) catch |err| if (err == error.FileNotFound) continue else return err;
+        const stat = dir.statFile(d.io, entry.name, .{ .follow_symlinks = false }) catch |err|
+            if (err == error.FileNotFound) continue else return err;
         if (stat.mtime.nanoseconds >= limit.nanoseconds) continue;
-        dir.deleteTree(d.io, entry.name) catch |err| try d.note("trim: {s}/{s} stays: {t}\n", .{ name, entry.name, err });
+        dir.deleteTree(d.io, entry.name) catch |err|
+            try d.note("trim: {s}/{s} stays: {t}\n", .{ name, entry.name, err });
     }
 }
 
 test "only what is old goes" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var d: Dev = .{ .a = std.testing.allocator, .io = io, .env = undefined, .root = "", .compiler = "", .home = "" };
+    var d: Dev = .{ .a = testing.allocator, .io = io, .env = undefined, .root = "", .compiler = "", .home = "" };
     try tmp.dir.createDirPath(io, "o/old");
     try tmp.dir.writeFile(io, .{ .sub_path = "o/old/f", .data = "x" });
     const limit = (try tmp.dir.statFile(io, "o/old", .{})).mtime.nanoseconds + 1;
@@ -75,6 +82,6 @@ test "only what is old goes" {
         try tmp.dir.deleteDir(io, "o/new");
     }
     try old(&d, tmp.dir, "o", .{ .nanoseconds = limit });
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "o/old", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "o/old", .{}));
     try tmp.dir.access(io, "o/new", .{});
 }

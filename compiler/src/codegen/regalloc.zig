@@ -19,6 +19,11 @@ const mir = @import("mfunc.zig");
 const fp_base = @import("regalloc_check.zig").FP;
 
 const Homes = @import("vector_homes.zig").Given;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const heap = std.heap;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 const fp_pool = [_]u5{ 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
 const all_fp = fp_pool ++ [_]u5{ 8, 9, 10, 11, 12, 13, 14, 15 };
@@ -153,16 +158,24 @@ fn preserves(op: ssa.Op) bool {
 /// Estimate how many more doubles could stay in registers across a run of
 /// arithmetic. A repeated input lives back to its definition or the start
 /// of the run. Saving and restoring one register costs two transfers.
-pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32, depth: []const u32, homes: *const Homes) u8 {
+pub fn savedInputs(
+    m: *const mir.MFunc,
+    f: *const Function,
+    counts: []const u32,
+    depth: []const u32,
+    homes: *const Homes,
+) u8 {
     var live: [all_fp.len]ValueId = undefined;
     var peak: usize = fp_pool.len;
     for (f.blocks.items, depth) |block, loops| {
         if (loops == 0 or block.inst_end - block.inst_start <= fp_pool.len) continue;
         // Input copies use only registers free of vectors for the whole block.
         var busy: usize = 0;
-        if (homes.words != 0) for (fp_pool) |r| {
-            busy += @intFromBool(!homes.free(r, 2 * (block.inst_start + 1), 2 * block.inst_end - 1));
-        };
+        if (homes.words != 0) {
+            for (fp_pool) |r| {
+                busy += @intFromBool(!homes.free(r, 2 * (block.inst_start + 1), 2 * block.inst_end - 1));
+            }
+        }
         var n: usize = 0;
         var i = block.inst_end;
         while (i > block.inst_start + 1) {
@@ -172,13 +185,13 @@ pub fn savedInputs(m: *const mir.MFunc, f: *const Function, counts: []const u32,
                 n = 0;
                 continue;
             }
-            if (std.mem.findScalar(ValueId, live[0..n], i)) |k| {
+            if (mem.findScalar(ValueId, live[0..n], i)) |k| {
                 n -= 1;
                 live[k] = live[n];
             }
             for ([_]mir.VReg{ m.rows.items(.lhs)[i], m.rows.items(.rhs)[i] }) |operand| {
                 if (operand == .zero or counts[operand.id()] < 2) continue;
-                if (std.mem.findScalar(ValueId, live[0..n], operand.id()) != null) continue;
+                if (mem.findScalar(ValueId, live[0..n], operand.id()) != null) continue;
                 live[n] = operand.id();
                 n += 1;
                 if (n + busy >= live.len) return 0xff;
@@ -261,7 +274,9 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, ops: []const ssa.O
                 taken |= @as(u32, 1) << reg;
             }
         }
-        std.debug.assert(slots[0].reg == 0 or slots[0].reg != slots[1].reg or m.rows.items(.lhs)[i] == m.rows.items(.rhs)[i]);
+        std.debug.assert(slots[0].reg == 0 or
+            slots[0].reg != slots[1].reg or
+            m.rows.items(.lhs)[i] == m.rows.items(.rhs)[i]);
         m.rows.items(.fp)[i].left = slots[0];
         m.rows.items(.fp)[i].right = slots[1];
         free |= released & available;
@@ -325,8 +340,8 @@ pub fn For(comptime Config: type) type {
             pub fn savesAt(a: *const @This(), at: u32) []const Save {
                 if (a.saves.len == 0) return &.{};
                 const range = std.sort.equalRange(Save, a.saves, at, struct {
-                    fn order(want: u32, s: Save) std.math.Order {
-                        return std.math.order(want, s.at);
+                    fn order(want: u32, s: Save) math.Order {
+                        return math.order(want, s.at);
                     }
                 }.order);
                 return a.saves[range[0]..range[1]];
@@ -344,31 +359,39 @@ pub fn For(comptime Config: type) type {
                 const ops = func.insts.items(.op);
                 std.debug.assert(a.saved_vectors == 0);
                 a.saved_vectors = saved;
-                for (register) |r| if (Config.savedVector(r)) {
-                    a.saved_vectors |= @as(u8, 1) << @intCast(r - 8);
-                };
+                for (register) |r| {
+                    if (Config.savedVector(r)) {
+                        a.saved_vectors |= @as(u8, 1) << @intCast(r - 8);
+                    }
+                }
                 a.locals_base += alignUp(@popCount(a.saved_vectors) * @as(u32, 8), 16);
                 var bytes: u32 = 0;
-                for (ops, a.locs, 0..) |op, *loc, i| if (op == .stack_alloc) {
-                    if (register.len != 0 and register[i] != 0) {
-                        loc.* = .{};
-                        continue;
+                for (ops, a.locs, 0..) |op, *loc, i| {
+                    if (op == .stack_alloc) {
+                        if (register.len != 0 and register[i] != 0) {
+                            loc.* = .{};
+                            continue;
+                        }
+                        loc.* = try stackObject(&bytes, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]);
+                        loc.val += a.locals_base;
                     }
-                    loc.* = try stackObject(&bytes, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]);
-                    loc.val += a.locals_base;
-                };
+                }
                 const spills = alignUp(a.locals_base + bytes, 8);
                 const old = a.spills_base;
                 // Both ends of the spills are at 8 bytes, and the frame ends at 16.
                 var end = spills;
-                for (a.locs) |*loc| if (loc.tag == .spill) {
-                    loc.val = loc.val - old + spills;
-                    end = @max(end, loc.val + 8);
-                };
-                for (a.saves) |*save| if (save.place.tag == .spill) {
-                    save.place.val = save.place.val - old + spills;
-                    end = @max(end, save.place.val + 8);
-                };
+                for (a.locs) |*loc| {
+                    if (loc.tag == .spill) {
+                        loc.val = loc.val - old + spills;
+                        end = @max(end, loc.val + 8);
+                    }
+                }
+                for (a.saves) |*save| {
+                    if (save.place.tag == .spill) {
+                        save.place.val = save.place.val - old + spills;
+                        end = @max(end, save.place.val + 8);
+                    }
+                }
                 a.spills_base = spills;
                 a.frame_size = alignUp(end, 16);
                 if (a.frame_size > Config.MAX_FRAME) return error.FrameTooLarge;
@@ -387,7 +410,12 @@ pub fn For(comptime Config: type) type {
         /// What costs most in memory for the moments it takes chooses first. It takes the cheapest register that is
         /// free at all of them. A register that a call loses is not forbidden: the value is saved before the call and
         /// loaded behind it, which costs little where the call is rare.
-        pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
+        pub fn allocate(
+            scratch: Allocator,
+            func: *const Function,
+            mode: CodegenMode,
+            callee_clobbers: ?[]const u32,
+        ) CodegenError!Allocation {
             const plan = try Plan.init(scratch, func, mode, callee_clobbers, &.{});
             return settle(scratch, &plan, mode);
         }
@@ -402,12 +430,25 @@ pub fn For(comptime Config: type) type {
                 if (plan.alive.of(i).len != 0) loc.* = plan.at(@intCast(i));
             }
             const p = &plan.placing;
-            var result = try finish(mode, p.kept, p.used, frame.has_calls, frame.outgoing, frame.locals, @intCast(p.slots.items.len), locs, plan.saves, plan.alive);
-            if (frame.has_area) for (func.insts.items(.op), 0..) |op, i| {
-                if (op != .argument_area) continue;
-                const incoming = func.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming);
-                locs[i] = .{ .tag = .stack_obj, .val = if (incoming) result.frame_size else 0 };
-            };
+            var result = try finish(
+                mode,
+                p.kept,
+                p.used,
+                frame.has_calls,
+                frame.outgoing,
+                frame.locals,
+                @intCast(p.slots.items.len),
+                locs,
+                plan.saves,
+                plan.alive,
+            );
+            if (frame.has_area) {
+                for (func.insts.items(.op), 0..) |op, i| {
+                    if (op != .argument_area) continue;
+                    const incoming = func.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming);
+                    locs[i] = .{ .tag = .stack_obj, .val = if (incoming) result.frame_size else 0 };
+                }
+            }
             result.locs = locs;
             return result;
         }
@@ -425,16 +466,30 @@ pub fn For(comptime Config: type) type {
             saves: []Save,
 
             /// `given`: empty, or what `splits.zig` decided for each value.
-            pub fn init(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32, given: []const webs_.Given) CodegenError!Plan {
-                const profile = try frequency.profile(scratch, func, u32, callee_clobbers orelse &.{}, frequency.marked);
+            pub fn init(
+                scratch: Allocator,
+                func: *const Function,
+                mode: CodegenMode,
+                callee_clobbers: ?[]const u32,
+                given: []const webs_.Given,
+            ) CodegenError!Plan {
+                const profile = try frequency.profile(
+                    scratch,
+                    func,
+                    u32,
+                    callee_clobbers orelse &.{},
+                    frequency.marked,
+                );
                 const often = profile.often;
                 const alive = try scratch.create(Alive);
                 alive.* = try Alive.init(scratch, func);
                 const loose = try scratch.alloc(bool, func.insts.len);
                 const worth = try worths(scratch, func, mode, alive, often, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);
-                for (alone, func.insts.items(.op)) |*x, op| x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
-                var wishes: std.ArrayListUnmanaged(webs_.Wish) = .empty;
+                for (alone, func.insts.items(.op)) |*x, op| {
+                    x.* = Config.REMAT_CONSTANTS and mode == .native and op == .const_u64;
+                }
+                var wishes: ArrayListUnmanaged(webs_.Wish) = .empty;
                 const webs = try webs_.build(scratch, func, alive, often, alone, given, &wishes);
                 for (worth, loose, 0..) |w, l, v| {
                     if (!l) webs.web[webs.find(@intCast(v))].worth += w;
@@ -460,7 +515,8 @@ pub fn For(comptime Config: type) type {
                 return self;
             }
 
-            /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it is.
+            /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it
+            /// is.
             fn inside(func: *const Function, alive: *const Alive, often: []const u32, webs: webs_.Webs) void {
                 for (func.insts.items(.op), 0..) |op, i| {
                     if (op != .phi or alive.of(i).len == 0) continue;
@@ -469,7 +525,11 @@ pub fn For(comptime Config: type) type {
                     var stored: u64 = 0;
                     var loaded: u64 = 0;
                     for (func.phiArgsOf(i)) |inc| {
-                        if (webs.find(inc.value) == web) loaded += often[inc.block] else stored += @min(here, often[inc.block]);
+                        if (webs.find(inc.value) == web) {
+                            loaded += often[inc.block];
+                        } else {
+                            stored += @min(here, often[inc.block]);
+                        }
                     }
                     webs.web[web].worth = webs.web[web].worth - loaded - here + @min(here, stored);
                 }
@@ -477,7 +537,10 @@ pub fn For(comptime Config: type) type {
 
             /// The place of a value that is alive somewhere.
             pub fn at(self: *const Plan, v: ValueId) Loc {
-                return if (self.loose[v]) .{ .tag = .remat, .val = v } else self.placing.where[self.placing.webs.find(v)];
+                return if (self.loose[v])
+                    .{ .tag = .remat, .val = v }
+                else
+                    self.placing.where[self.placing.webs.find(v)];
             }
 
             /// How often an instruction runs that is only there because of the places: loads, stores and moves. Two
@@ -493,40 +556,56 @@ pub fn For(comptime Config: type) type {
                 const f = self.func;
                 const ops = f.insts.items(.op);
                 var sum: [8]u64 = @splat(0);
-                for (f.blocks.items, self.often, 0..) |block, here, b| for (block.inst_start..block.inst_end) |i| {
-                    const v: ValueId = @intCast(i);
-                    const lives = self.alive.of(i).len != 0;
-                    switch (ops[i]) {
-                        .phi => {
-                            if (lives) for (f.phiArgsOf(i)) |inc| {
-                                sum[0] += self.move(v, inc.value) * @min(self.often[inc.block], here);
-                            };
-                            continue;
-                        },
-                        .copy => {
-                            if (lives) sum[1] += self.move(v, f.insts.items(.lhs)[i]) * here;
-                            continue;
-                        },
-                        .const_u64 => if (lives and self.at(v).tag == .remat) {
-                            sum[2] += self.worth[i];
-                            continue;
-                        },
-                        else => {},
+                for (f.blocks.items, self.often, 0..) |block, here, b| {
+                    for (block.inst_start..block.inst_end) |i| {
+                        const v: ValueId = @intCast(i);
+                        const lives = self.alive.of(i).len != 0;
+                        switch (ops[i]) {
+                            .phi => {
+                                if (lives) {
+                                    for (f.phiArgsOf(i)) |inc| {
+                                        sum[0] += self.move(v, inc.value) * @min(self.often[inc.block], here);
+                                    }
+                                }
+                                continue;
+                            },
+                            .copy => {
+                                if (lives) sum[1] += self.move(v, f.insts.items(.lhs)[i]) * here;
+                                continue;
+                            },
+                            .const_u64 => if (lives and self.at(v).tag == .remat) {
+                                sum[2] += self.worth[i];
+                                continue;
+                            },
+                            else => {},
+                        }
+                        if (lives and self.at(v).tag == .spill) sum[3] += here;
+                        var inputs = f.operands(i);
+                        while (inputs.next()) |x| {
+                            if (self.alive.of(x.value).len != 0 and self.at(x.value).tag == .spill) {
+                                sum[4] += self.often[x.block orelse b];
+                            }
+                        }
                     }
-                    if (lives and self.at(v).tag == .spill) sum[3] += here;
-                    var inputs = f.operands(i);
-                    while (inputs.next()) |x| {
-                        if (self.alive.of(x.value).len != 0 and self.at(x.value).tag == .spill) sum[4] += self.often[x.block orelse b];
-                    }
-                };
-                for (self.saves) |x| sum[5] += @as(u64, @intFromBool(x.store and x.place.tag == .spill)) * self.often[self.alive.home[x.at]] + @as(u64, @intFromBool(x.load)) * self.often[self.alive.home[x.at]];
+                }
+                for (self.saves) |x| {
+                    sum[5] += @as(
+                        u64,
+                        @intFromBool(x.store and x.place.tag == .spill),
+                    ) * self.often[self.alive.home[x.at]] + @as(
+                        u64,
+                        @intFromBool(x.load),
+                    ) * self.often[self.alive.home[x.at]];
+                }
                 for (self.placing.kept) |r| {
                     if (self.placing.used >> r & 1 != 0) sum[6] += kept_price;
                 }
-                for (self.wishes) |x| if (x.other >= webs_.Wish.fixed) {
-                    const loc = self.at(x.value);
-                    if (loc.tag == .reg and loc.val != x.other - webs_.Wish.fixed) sum[7] += x.often;
-                };
+                for (self.wishes) |x| {
+                    if (x.other >= webs_.Wish.fixed) {
+                        const loc = self.at(x.value);
+                        if (loc.tag == .reg and loc.val != x.other - webs_.Wish.fixed) sum[7] += x.often;
+                    }
+                }
                 return sum;
             }
 
@@ -535,7 +614,10 @@ pub fn For(comptime Config: type) type {
                 const y = self.at(from);
                 if (x.tag == y.tag and x.val == y.val) return 0;
                 // A constant that is made where it is read has that read in its worth.
-                return @as(u64, @intFromBool(x.tag == .spill)) + @as(u64, @intFromBool(y.tag == .spill)) + @intFromBool(x.tag == .reg and y.tag == .reg);
+                return @as(
+                    u64,
+                    @intFromBool(x.tag == .spill),
+                ) + @as(u64, @intFromBool(y.tag == .spill)) + @intFromBool(x.tag == .reg and y.tag == .reg);
             }
         };
 
@@ -552,15 +634,19 @@ pub fn For(comptime Config: type) type {
 
             fn init(func: *const Function, mode: CodegenMode, locs: []Loc) CodegenError!Frame {
                 var self: Frame = .{};
-                if (func.param_count > max_params or (mode.isSfi() and func.param_count > arg_regs.len)) return error.TooManyCallArgs;
+                if (func.param_count > max_params or (mode.isSfi() and func.param_count > arg_regs.len)) {
+                    return error.TooManyCallArgs;
+                }
                 const lhs = func.insts.items(.lhs);
                 for (func.insts.items(.op), 0..) |op, i| switch (op) {
                     .argument_area => {
                         const area = func.insts.items(.aux)[i];
                         if (mode.isSfi() or area > 1) return error.UnsupportedOp;
-                        if (lhs[i] > std.math.maxInt(u24)) return error.FrameTooLarge;
+                        if (lhs[i] > math.maxInt(u24)) return error.FrameTooLarge;
                         self.has_area = true;
-                        if (area == @backingInt(ssa.Area.outgoing)) self.outgoing = @max(self.outgoing, alignUp(lhs[i], 16));
+                        if (area == @backingInt(ssa.Area.outgoing)) {
+                            self.outgoing = @max(self.outgoing, alignUp(lhs[i], 16));
+                        }
                     },
                     // The link register, and the vectors from 16 up, are as lost as in a call.
                     .thread_addr => self.has_calls = self.has_calls or Config.THREAD_LOST != null,
@@ -580,25 +666,37 @@ pub fn For(comptime Config: type) type {
         /// What each value costs in memory: a store where it is made, a load for each read. A constant costs what it
         /// takes to make it at each read that cannot have it in the instruction, less what it takes to make it once.
         /// Where that is nothing it is loose, and needs no place.
-        fn worths(scratch: Allocator, func: *const Function, mode: CodegenMode, alive: *const Alive, often: []const u32, loose: []bool) ![]u64 {
+        fn worths(
+            scratch: Allocator,
+            func: *const Function,
+            mode: CodegenMode,
+            alive: *const Alive,
+            often: []const u32,
+            loose: []bool,
+        ) ![]u64 {
             const n = func.insts.len;
             const ops = func.insts.items(.op);
             const worth = try scratch.alloc(u64, n);
             @memset(worth, 0);
             const constants = Config.REMAT_CONSTANTS and mode == .native;
             @memset(loose, false);
-            for (func.blocks.items, 0..) |block, b| for (block.inst_start..block.inst_end) |i| {
-                var inputs = func.operands(i);
-                var k: usize = 0;
-                while (inputs.next()) |x| : (k += 1) if (x.value < n) {
-                    if (constants and ops[x.value] == .const_u64 and foldable(func, x.value, @intCast(i))) {
-                        if (often[b] > often[alive.home[x.value]] and Config.prefersRegister(func, @intCast(i), alive.count))
-                            loose[x.value] = true;
-                        continue;
+            for (func.blocks.items, 0..) |block, b| {
+                for (block.inst_start..block.inst_end) |i| {
+                    var inputs = func.operands(i);
+                    var k: usize = 0;
+                    while (inputs.next()) |x| : (k += 1) {
+                        if (x.value < n) {
+                            if (constants and ops[x.value] == .const_u64 and foldable(func, x.value, @intCast(i))) {
+                                if (often[b] > often[alive.home[x.value]] and
+                                    Config.prefersRegister(func, @intCast(i), alive.count))
+                                    loose[x.value] = true;
+                                continue;
+                            }
+                            worth[x.value] += often[x.block orelse b];
+                        }
                     }
-                    worth[x.value] += often[x.block orelse b];
-                };
-            };
+                }
+            }
             for (ops, 0..) |op, i| {
                 const optional = loose[i];
                 loose[i] = false;
@@ -626,22 +724,32 @@ pub fn For(comptime Config: type) type {
                     const args = func.callArgsOf(i);
                     if (x.op != .vector) break :held false;
                     const op = ssa.VectorOp.decode(x.aux) orelse break :held false;
-                    if (op.scalarInput(0) and args[0] == c) break :held args.len == 2 and Config.canRepeat(op, func.constValueAt(c));
+                    if (op.scalarInput(0) and args[0] == c) {
+                        break :held args.len == 2 and Config.canRepeat(op, func.constValueAt(c));
+                    }
                     break :held op.sources() != null and for (args, 0..) |arg, k| {
                         if (arg == c and k + 2 != args.len) break false;
                     } else true;
                 },
                 .none, .indirect => false,
                 .lhs => Config.canFoldConst(func, c, i, false),
-                .pair => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and (x.rhs != c or Config.canFoldConst(func, c, i, true)),
-                .triple => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and (x.rhs != c and x.aux != c or Config.canFoldConst(func, c, i, true)),
+                .pair => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and
+                    (x.rhs != c or Config.canFoldConst(func, c, i, true)),
+                .triple => (x.lhs != c or Config.canFoldConst(func, c, i, false)) and
+                    (x.rhs != c and x.aux != c or Config.canFoldConst(func, c, i, true)),
             };
         }
 
         /// The register in which the machine gives a value or wants it: parameters and results arrive in one of the
         /// calling convention, arguments and returned values leave in one. A value that lives there needs no move.
         /// Nothing depends on these, so a float or a wide argument has none.
-        fn fixedPlaces(scratch: Allocator, func: *const Function, alive: *const Alive, often: []const u32, wishes: *std.ArrayListUnmanaged(webs_.Wish)) !void {
+        fn fixedPlaces(
+            scratch: Allocator,
+            func: *const Function,
+            alive: *const Alive,
+            often: []const u32,
+            wishes: *ArrayListUnmanaged(webs_.Wish),
+        ) !void {
             if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return;
             const tys = func.insts.items(.ty);
             const result = webs_.Wish.fixed;
@@ -652,23 +760,57 @@ pub fn For(comptime Config: type) type {
                 const home = alive.home[i];
                 const here = often[home];
                 switch (op) {
-                    .thread_addr => try wishes.append(scratch, .{ .value = v, .other = result, .often = here, .at = home, .other_at = home }),
+                    .thread_addr => try wishes.append(scratch, .{
+                        .value = v,
+                        .other = result,
+                        .often = here,
+                        .at = home,
+                        .other_at = home,
+                    }),
                     .ret => {
                         const x = func.insts.items(.lhs)[i];
-                        if (x < tys.len and tys[x].isIntOrPtr()) try wishes.append(scratch, .{ .value = x, .other = result, .often = here, .at = home, .other_at = home });
+                        if (x < tys.len and tys[x].isIntOrPtr()) {
+                            try wishes.append(scratch, .{
+                                .value = x,
+                                .other = result,
+                                .often = here,
+                                .at = home,
+                                .other_at = home,
+                            });
+                        }
                     },
                     .call, .call_indirect => {
                         for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
                             if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
-                            try wishes.append(scratch, .{ .value = arg, .other = result + arg_regs[k], .often = here, .at = home, .other_at = home });
+                            try wishes.append(scratch, .{
+                                .value = arg,
+                                .other = result + arg_regs[k],
+                                .often = here,
+                                .at = home,
+                                .other_at = home,
+                            });
                         }
-                        if (tys[i].isIntOrPtr()) try wishes.append(scratch, .{ .value = v, .other = result, .often = here, .at = home, .other_at = home });
+                        if (tys[i].isIntOrPtr()) {
+                            try wishes.append(scratch, .{
+                                .value = v,
+                                .other = result,
+                                .often = here,
+                                .at = home,
+                                .other_at = home,
+                            });
+                        }
                     },
                     .param => {
                         if (wide or func.insts.items(.aux)[i] != next) continue;
                         wide = next == arg_regs.len or !tys[i].isIntOrPtr();
                         if (wide) continue;
-                        try wishes.append(scratch, .{ .value = v, .other = result + arg_regs[next], .often = often[0], .at = 0, .other_at = 0 });
+                        try wishes.append(scratch, .{
+                            .value = v,
+                            .other = result + arg_regs[next],
+                            .often = often[0],
+                            .at = 0,
+                            .other_at = 0,
+                        });
                         next += 1;
                     },
                     else => {},
@@ -693,7 +835,7 @@ pub fn For(comptime Config: type) type {
             chunks: usize,
             /// For each register the moments at which something is in it.
             taken: []u64,
-            slots: std.ArrayListUnmanaged([]u64) = .empty,
+            slots: ArrayListUnmanaged([]u64) = .empty,
             where: []Loc,
             slot_of: []u32,
             pool: []const u5,
@@ -701,11 +843,25 @@ pub fn For(comptime Config: type) type {
             used: u32 = 0,
             native: bool,
 
-            fn init(a: Allocator, func: *const Function, mode: CodegenMode, alive: *const Alive, often: []const u32, webs: webs_.Webs, moves: []const webs_.Wish, masks: ?[]const u32) !Placing {
+            fn init(
+                a: Allocator,
+                func: *const Function,
+                mode: CodegenMode,
+                alive: *const Alive,
+                often: []const u32,
+                webs: webs_.Webs,
+                moves: []const webs_.Wish,
+                masks: ?[]const u32,
+            ) !Placing {
                 const n = func.insts.len;
                 const chunks = alive_.chunksOf(func);
                 // Guard exits bypass the normal epilogue and cannot use callee saves.
-                const kept: []const u5 = if (Config.guardedFrame(mode)) &.{} else if (mode.isSfi()) Config.CALLEE_REGS_SFI else Config.CALLEE_REGS_NATIVE;
+                const kept: []const u5 = if (Config.guardedFrame(mode))
+                    &.{}
+                else if (mode.isSfi())
+                    Config.CALLEE_REGS_SFI
+                else
+                    Config.CALLEE_REGS_NATIVE;
                 var self: Placing = .{
                     .a = a,
                     .func = func,
@@ -734,14 +890,19 @@ pub fn For(comptime Config: type) type {
 
             fn readCalls(self: *Placing, masks: ?[]const u32) !void {
                 const ops = self.func.insts.items(.op);
-                var calls: std.ArrayListUnmanaged(Call) = .empty;
+                var calls: ArrayListUnmanaged(Call) = .empty;
                 const first = try self.a.alloc(u32, self.chunks + 1);
                 for (ops, 0..) |op, i| {
                     if (i % 32 == 0) first[i / 32] = @intCast(calls.items.len);
                     if (op != .call and op != .call_indirect and op != .thread_addr and !losesRegisters(op)) continue;
                     const lost = callMask(self.func, i, if (op == .call) self.func.callArgsOf(i).len else 0, masks);
                     if (lost == 0) continue;
-                    try calls.append(self.a, .{ .at = @intCast(i), .often = self.often[self.alive.home[i]], .lost = lost, .pad = if (self.func.unwinds(i)) self.func.insts.items(.rhs)[i + 1] else NONE });
+                    try calls.append(self.a, .{
+                        .at = @intCast(i),
+                        .often = self.often[self.alive.home[i]],
+                        .lost = lost,
+                        .pad = if (self.func.unwinds(i)) self.func.insts.items(.rhs)[i + 1] else NONE,
+                    });
                 }
                 @memset(first[(ops.len + 31) / 32 ..], @intCast(calls.items.len));
                 self.calls = calls.items;
@@ -764,7 +925,13 @@ pub fn For(comptime Config: type) type {
                     first[x + 1] += 1;
                     if (m.other >= webs_.Wish.fixed) continue;
                     const y = self.webs.find(m.other);
-                    wishes[first[y + 1]] = .{ .value = m.other, .other = m.value, .often = m.often, .at = m.other_at, .other_at = m.at };
+                    wishes[first[y + 1]] = .{
+                        .value = m.other,
+                        .other = m.value,
+                        .often = m.often,
+                        .at = m.other_at,
+                        .other_at = m.at,
+                    };
                     first[y + 1] += 1;
                 }
                 self.wishes = wishes;
@@ -799,14 +966,17 @@ pub fn For(comptime Config: type) type {
             }
 
             fn byWorth(self: *Placing, loose: []const bool) ![]const u32 {
-                var next: std.ArrayListUnmanaged(Next) = .empty;
+                var next: ArrayListUnmanaged(Next) = .empty;
                 for (loose, 0..) |l, v| {
                     const web = self.webs.web[v];
                     if (l or self.webs.of[v] != v or web.spans.len == 0) continue;
                     // A block that no way leads to never runs, so what lives only there takes no room.
-                    try next.append(self.a, .{ .web = @intCast(v), .rate = web.worth *| 1024 / @max(1, self.room(web.spans)) });
+                    try next.append(self.a, .{
+                        .web = @intCast(v),
+                        .rate = web.worth *| 1024 / @max(1, self.room(web.spans)),
+                    });
                 }
-                std.mem.sort(Next, next.items, {}, Next.before);
+                mem.sort(Next, next.items, {}, Next.before);
                 const order = try self.a.alloc(u32, next.items.len);
                 for (order, next.items) |*w, x| w.* = x.web;
                 return order;
@@ -833,7 +1003,9 @@ pub fn For(comptime Config: type) type {
                             const behind = if (before + 2 < 64)
                                 s.bits >> @intCast(before + 2) & 1 != 0
                             else
-                                self.k + 1 < self.spans.len and self.spans[self.k + 1].chunk == s.chunk + 1 and self.spans[self.k + 1].bits & 1 != 0;
+                                self.k + 1 < self.spans.len and
+                                    self.spans[self.k + 1].chunk == s.chunk + 1 and
+                                    self.spans[self.k + 1].bits & 1 != 0;
                             if (behind and self.p.webs.find(c.at) != self.web) return c;
                         }
                     }
@@ -845,7 +1017,7 @@ pub fn For(comptime Config: type) type {
                 return .{ .p = self, .web = web, .spans = self.webs.web[web].spans };
             }
 
-            pub const never = std.math.maxInt(i64) / 2;
+            pub const never = math.maxInt(i64) / 2;
 
             /// What each register costs a value of `web` for `spans`, apart from moves.
             pub fn prices(self: *const Placing, web: u32, spans: []const alive_.Span) [Config.MAX_REGS]i64 {
@@ -875,11 +1047,13 @@ pub fn For(comptime Config: type) type {
                 }
                 var best: ?u5 = null;
                 var least: i64 = @intCast(@min(w.worth, never - 1));
-                for ([_][]const u5{ self.pool, self.kept }) |pool| for (pool) |r| {
-                    if (cost[r] >= least or !self.free(r, w.spans)) continue;
-                    best = r;
-                    least = cost[r];
-                };
+                for ([_][]const u5{ self.pool, self.kept }) |pool| {
+                    for (pool) |r| {
+                        if (cost[r] >= least or !self.free(r, w.spans)) continue;
+                        best = r;
+                        least = cost[r];
+                    }
+                }
                 if (best) |r| self.take(web, r) else self.where[web] = try self.memory(web);
             }
 
@@ -903,8 +1077,13 @@ pub fn For(comptime Config: type) type {
 
             /// Where a value is while no register has it. A constant is made again.
             fn memory(self: *Placing, web: u32) !Loc {
-                const constant = Config.REMAT_CONSTANTS and self.native and self.func.insts.items(.op)[web] == .const_u64;
-                return if (constant) .{ .tag = .remat, .val = web } else .{ .tag = .spill, .val = 8 * try self.slot(web) };
+                const constant = Config.REMAT_CONSTANTS and
+                    self.native and
+                    self.func.insts.items(.op)[web] == .const_u64;
+                return if (constant)
+                    .{ .tag = .remat, .val = web }
+                else
+                    .{ .tag = .spill, .val = 8 * try self.slot(web) };
             }
 
             pub fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
@@ -917,7 +1096,10 @@ pub fn For(comptime Config: type) type {
             /// Behind a call with a landing pad the value is loaded in the pad too, after what the unwinder left in the
             /// register of a result is read.
             fn saveable(self: *const Placing, c: *const Call) bool {
-                return Config.SAVES and self.native and (c.pad == NONE or self.func.insts.items(.op)[self.func.blocks.items[c.pad].inst_start + 1] == .caught);
+                return Config.SAVES and
+                    self.native and
+                    (c.pad == NONE or
+                        self.func.insts.items(.op)[self.func.blocks.items[c.pad].inst_start + 1] == .caught);
             }
 
             fn slot(self: *Placing, web: u32) !u32 {
@@ -938,7 +1120,8 @@ pub fn For(comptime Config: type) type {
                 return @intCast(k);
             }
 
-            /// Whether the way on from a call that returns, and has a landing pad, reads `web`: behind the edge or on it.
+            /// Whether the way on from a call that returns, and has a landing pad, reads `web`: behind the edge or on
+            /// it.
             fn returns(self: *const Placing, web: u32, call: u32) bool {
                 const from = self.alive.home[call];
                 const to = self.func.terminator(from).aux;
@@ -954,10 +1137,10 @@ pub fn For(comptime Config: type) type {
             }
 
             fn saves(self: *Placing, order: []const u32) ![]Save {
-                var all: std.ArrayListUnmanaged(Save) = .empty;
+                var all: ArrayListUnmanaged(Save) = .empty;
                 for (order) |web| {
                     const loc = self.where[web];
-                    if (loc.tag != .reg or std.mem.findScalar(u5, self.kept, @intCast(loc.val)) != null) continue;
+                    if (loc.tag != .reg or mem.findScalar(u5, self.kept, @intCast(loc.val)) != null) continue;
                     const r: u5 = @intCast(loc.val);
                     var calls = self.crossed(web);
                     while (calls.next()) |c| {
@@ -973,10 +1156,16 @@ pub fn For(comptime Config: type) type {
                         if (c.pad == NONE) continue;
                         const start = self.func.blocks.items[c.pad].inst_start;
                         if (!alive_.holds(spans, alive_.reads(start))) continue;
-                        try all.append(self.a, .{ .at = start + 1, .register = r, .place = away, .store = false, .load = true });
+                        try all.append(self.a, .{
+                            .at = start + 1,
+                            .register = r,
+                            .place = away,
+                            .store = false,
+                            .load = true,
+                        });
                     }
                 }
-                std.mem.sort(Save, all.items, {}, Save.before);
+                mem.sort(Save, all.items, {}, Save.before);
                 return all.items;
             }
         };
@@ -984,14 +1173,28 @@ pub fn For(comptime Config: type) type {
         /// Operations beside calls that work in registers of their own.
         fn losesRegisters(op: Op) bool {
             return switch (op) {
-                .vector, .syscall, .memchr, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => true,
+                .vector,
+                .syscall,
+                .memchr,
+                .atomic_cas,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                => true,
                 else => false,
             };
         }
 
         fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
             if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
-            if (func.insts.items(.op)[pos] == .vector and Config.vectorKeepsWords(ssa.VectorOp.decode(func.insts.items(.aux)[pos]))) return 0;
+            if (func.insts.items(.op)[pos] == .vector and
+                Config.vectorKeepsWords(ssa.VectorOp.decode(func.insts.items(.aux)[pos])))
+            {
+                return 0;
+            }
             const masks = callee_clobbers orelse return 0xffff;
             const target = func.insts.items(.aux)[pos];
             // A mask says what survives a return, not what survives unwinding.
@@ -1004,7 +1207,7 @@ pub fn For(comptime Config: type) type {
 
         fn stackObject(bytes: *u32, size: u32, alignment: u32) CodegenError!Loc {
             const al = @max(alignment, 8);
-            const limit = std.math.maxInt(u24);
+            const limit = math.maxInt(u24);
             if (size > limit or al > limit or !Config.validAlignment(al)) return error.FrameTooLarge;
             const offset = alignUp(bytes.*, al);
             bytes.* = offset + @max(size, 8);
@@ -1012,7 +1215,18 @@ pub fn For(comptime Config: type) type {
             return .{ .tag = .stack_obj, .val = offset };
         }
 
-        fn finish(mode: CodegenMode, callee_pool: []const u5, used_callee_mask: u32, has_calls: bool, outgoing_bytes: u32, local_bytes: u32, spill_count: u32, locs: []Loc, saves: []Save, alive: *const Alive) CodegenError!Allocation {
+        fn finish(
+            mode: CodegenMode,
+            callee_pool: []const u5,
+            used_callee_mask: u32,
+            has_calls: bool,
+            outgoing_bytes: u32,
+            local_bytes: u32,
+            spill_count: u32,
+            locs: []Loc,
+            saves: []Save,
+            alive: *const Alive,
+        ) CodegenError!Allocation {
             const guarded = Config.guardedFrame(mode);
             var saved_callee: [12]u5 = undefined;
             var saved_callee_len: usize = 0;
@@ -1029,22 +1243,35 @@ pub fn For(comptime Config: type) type {
             // [spills_base .. spills_base + spill_count * 8): spill slots
             const save_bytes: u32 = @intCast(saved_callee_len * 8);
             const callee_save_bytes = if (mode.isSfi()) save_bytes else alignUp(save_bytes, 16);
-            const lr_save_bytes: u32 = if (!Config.LINK_REGISTER) 0 else if (mode.isSfi()) (if (has_calls) 8 else 0) else if (has_calls) 16 else 0;
+            const lr_save_bytes: u32 = if (!Config.LINK_REGISTER)
+                0
+            else if (mode.isSfi())
+                (if (has_calls) 8 else 0)
+            else if (has_calls)
+                16
+            else
+                0;
             const locals_base: u32 = outgoing_bytes + lr_save_bytes + callee_save_bytes;
             const spills_base: u32 = alignUp(locals_base + local_bytes, 8);
             const raw_frame_size: u32 = alignUp(spills_base + spill_count * 8, 16);
             // In `sc_sfi_guard4g`, `sub sp, sp, #frame` must be a single instruction (`<= 4080`, or 4096-multiple).
             const frame_size = if (guarded and raw_frame_size > 4080) alignUp(raw_frame_size, 4096) else raw_frame_size;
             // Native SP adjustments encode two 12-bit chunks. SFI fuel and IXTV1 still bound frames to 16 bits.
-            if (frame_size > Config.MAX_FRAME or (mode.isSfi() and frame_size > std.math.maxInt(u16))) return error.FrameTooLarge;
+            if (frame_size > Config.MAX_FRAME or (mode.isSfi() and frame_size > math.maxInt(u16))) {
+                return error.FrameTooLarge;
+            }
 
-            if (spill_count != 0 or (local_bytes != 0 and locals_base != 0)) for (locs) |*loc| {
-                if (loc.tag == .stack_obj) loc.val += locals_base;
-                if (loc.tag == .spill) loc.val += spills_base;
-            };
-            for (saves) |*save| if (save.place.tag == .spill) {
-                save.place.val += spills_base;
-            };
+            if (spill_count != 0 or (local_bytes != 0 and locals_base != 0)) {
+                for (locs) |*loc| {
+                    if (loc.tag == .stack_obj) loc.val += locals_base;
+                    if (loc.tag == .spill) loc.val += spills_base;
+                }
+            }
+            for (saves) |*save| {
+                if (save.place.tag == .spill) {
+                    save.place.val += spills_base;
+                }
+            }
             return .{
                 .locs = locs,
                 .use_count = alive.count,
@@ -1066,7 +1293,7 @@ pub fn For(comptime Config: type) type {
 
 test "regalloc copy transfers a dying source and retains ownership until last use" {
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "copy", &.{.u64}, .u64);
@@ -1080,55 +1307,66 @@ test "regalloc copy transfers a dying source and retains ownership until last us
     try b.ret(try b.add(y, z));
     const func = try b.finish();
     const ops = func.insts.items(.op);
-    const dest = std.mem.findScalar(Op, ops, .add).?;
+    const dest = mem.findScalar(Op, ops, .add).?;
     const source = func.insts.items(.lhs)[dest];
     ops[dest] = .copy;
     func.insts.items(.rhs)[dest] = NONE;
     const scan = try arm.allocate(a, &func, .native, &.{});
-    try std.testing.expectEqualDeep(scan.locs[source], scan.locs[dest]);
-    try std.testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
+    try testing.expectEqualDeep(scan.locs[source], scan.locs[dest]);
+    try testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
 }
 
 test "regalloc arm64 copies a spilled word only when the slots differ" {
-    const t = std.testing;
+    const t = testing;
     const arm = @import("aarch64.zig");
     const was = withheld;
     defer withheld = was;
-    withheld = std.math.maxInt(u32);
-    for ([_]ssa.IrType{ .u64, .f64, .f32 }) |ty| for ([_]bool{ true, false }) |still_live| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var b = try ssa.SsaBuilder.init(a, "copy", &.{ty}, ty);
-        b.switchToBlock(try b.createBlock());
-        const x = try b.param(0);
-        const y = try b.know(x, .{});
-        if (still_live) try b.store64(try b.stackAlloc(8, 8), x, 0);
-        try b.ret(y);
-        var m: ssa.Module = .{};
-        _ = try m.addFunction(a, try b.finish());
-        const f = &m.functions.items[0];
-        const copy = std.mem.findScalar(Op, f.insts.items(.op), .copy).?;
-        const alloc = try @import("aarch64/regalloc.zig").allocate(a, f, .native, &.{});
-        const src = alloc.locs[f.insts.items(.lhs)[copy]];
-        const dst = alloc.locs[copy];
-        try t.expect(src.tag == .spill and dst.tag == .spill);
-        try t.expectEqual(still_live, src.val != dst.val);
-        const image = try arm.compileModule(a, &m, .native, .native());
-        // The destination gets one store, either the incoming argument or its copy.
-        const code = @import("aarch64/regalloc_decode.zig").Decoder{ .words = image.words.items[0..image.code_words] };
-        var writes: u32 = 0;
-        for (0..code.words.len) |i| if (code.decode(@intCast(i))) |step| {
-            if (step.kind == .store and step.base == @import("regalloc_check.zig").SP and step.disp == dst.val) writes += 1;
-        };
-        errdefer std.debug.print("{s} still live {}\n", .{ @tagName(ty), still_live });
-        try t.expectEqual(1, writes);
-    };
+    withheld = math.maxInt(u32);
+    for ([_]ssa.IrType{ .u64, .f64, .f32 }) |ty| {
+        for ([_]bool{ true, false }) |still_live| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var b = try ssa.SsaBuilder.init(a, "copy", &.{ty}, ty);
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const y = try b.know(x, .{});
+            if (still_live) try b.store64(try b.stackAlloc(8, 8), x, 0);
+            try b.ret(y);
+            var m: ssa.Module = .{};
+            _ = try m.addFunction(a, try b.finish());
+            const f = &m.functions.items[0];
+            const copy = mem.findScalar(Op, f.insts.items(.op), .copy).?;
+            const alloc = try @import("aarch64/regalloc.zig").allocate(a, f, .native, &.{});
+            const src = alloc.locs[f.insts.items(.lhs)[copy]];
+            const dst = alloc.locs[copy];
+            try t.expect(src.tag == .spill and dst.tag == .spill);
+            try t.expectEqual(still_live, src.val != dst.val);
+            const image = try arm.compileModule(a, &m, .native, .native());
+            // The destination gets one store, either the incoming argument or its copy.
+            const code = @import("aarch64/regalloc_decode.zig").Decoder{
+                .words = image.words.items[0..image.code_words],
+            };
+            var writes: u32 = 0;
+            for (0..code.words.len) |i| {
+                if (code.decode(@intCast(i))) |step| {
+                    if (step.kind == .store and
+                        step.base == @import("regalloc_check.zig").SP and
+                        step.disp == dst.val)
+                    {
+                        writes += 1;
+                    }
+                }
+            }
+            errdefer std.debug.print("{s} still live {}\n", .{ @tagName(ty), still_live });
+            try t.expectEqual(1, writes);
+        }
+    }
 }
 
 test "regalloc leaves a value where the calling convention has it or wants it" {
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "wishes", &.{ .u64, .u64 }, .u64);
@@ -1145,20 +1383,20 @@ test "regalloc leaves a value where the calling convention has it or wants it" {
     const ops = func.insts.items(.op);
     const at = struct {
         fn at(locs: anytype, list: []const Op, op: Op) u32 {
-            return locs[std.mem.findScalar(Op, list, op).?].val;
+            return locs[mem.findScalar(Op, list, op).?].val;
         }
     }.at;
-    const param = std.mem.findScalar(Op, ops, .param).?;
-    try std.testing.expectEqual(0, scan.locs[param].val);
+    const param = mem.findScalar(Op, ops, .param).?;
+    try testing.expectEqual(0, scan.locs[param].val);
     // Both `y` and the second argument want x1, and they are alive together.
     const wanted = [_]u32{ scan.locs[param + 1].val, at(scan.locs, ops, .load64) };
-    try std.testing.expect((wanted[0] == 1) != (wanted[1] == 1));
-    for ([_]Op{ .sub, .call, .add }) |op| try std.testing.expectEqual(0, at(scan.locs, ops, op));
+    try testing.expect((wanted[0] == 1) != (wanted[1] == 1));
+    for ([_]Op{ .sub, .call, .add }) |op| try testing.expectEqual(0, at(scan.locs, ops, op));
 }
 
 test "regalloc places a value in a block that no way leads to" {
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "unreached", &.{.ptr}, .u64);
@@ -1171,13 +1409,13 @@ test "regalloc places a value in a block that no way leads to" {
     try b.ret(try b.sub(y, y));
     const func = try b.finish();
     const scan = try arm.allocate(a, &func, .native, &.{});
-    const made = std.mem.findScalarLast(Op, func.insts.items(.op), .load64).?;
-    try std.testing.expect(func.blocks.items.len == 2 and (scan.locs[made].tag == .reg or scan.locs[made].tag == .spill));
+    const made = mem.findScalarLast(Op, func.insts.items(.op), .load64).?;
+    try testing.expect(func.blocks.items.len == 2 and (scan.locs[made].tag == .reg or scan.locs[made].tag == .spill));
 }
 
 test "regalloc spills a cold parameter before a longer live loop condition" {
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const params: [26]ssa.IrType = @splat(.u64);
@@ -1202,18 +1440,18 @@ test "regalloc spills a cold parameter before a longer live loop condition" {
     const func = try b.finish();
     const scan = try arm.allocate(a, &func, .native, &.{});
     const cond = func.insts.items(.lhs)[func.blocks.items[loop].inst_end - 1];
-    try std.testing.expect(scan.locs[cond].tag == .reg);
-    try std.testing.expect(scan.frame_size > scan.spills_base);
+    try testing.expect(scan.locs[cond].tag == .reg);
+    try testing.expect(scan.frame_size > scan.spills_base);
 }
 
 test "a hot floating loop pays to preserve extra registers only under pressure" {
-    const t = std.testing;
+    const t = testing;
     const arm = @import("aarch64.zig");
     const enc = @import("aarch64/enc.zig");
     const Case = enum { small, repeated, once };
     for (std.enums.values(Case)) |case| {
         const count: usize = if (case == .small) 4 else 30;
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .f64 }, .f64);
@@ -1235,9 +1473,11 @@ test "a hot floating loop pays to preserve extra registers only under pressure" 
         if (case == .once) try b.jump(body) else try b.branch(try b.cmp(.cmp_ult, i, limit), body, exit);
         b.switchToBlock(body);
         var sum = start;
-        for (0..2) |_| for (values) |x| {
-            sum = try b.fadd(sum, x);
-        };
+        for (0..2) |_| {
+            for (values) |x| {
+                sum = try b.fadd(sum, x);
+            }
+        }
         try b.writeVar(0, body, sum);
         try b.writeVar(1, body, try b.add(i, one));
         try b.jump(if (case == .once) exit else head);
@@ -1270,7 +1510,7 @@ test "a hot floating loop pays to preserve extra registers only under pressure" 
 }
 
 test "a spare floating register belongs to its result from definition through last read" {
-    const t = std.testing;
+    const t = testing;
     var m = try mir.MFunc.init(t.allocator, &.{.{ .inst_end = 10 }});
     defer m.deinit(t.allocator);
     m.begin(3, 10);
@@ -1279,9 +1519,16 @@ test "a spare floating register belongs to its result from definition through la
     locs[5] = .{ .tag = .reg, .val = fp_base + 2 };
     const counts = [_]u32{ 0, 7, 5, 0, 0, 2 };
     const last = [_]u32{ 0, 9, 9, 0, 0, 7 };
-    var lines: [32]usize = @splat(std.math.maxInt(usize));
+    var lines: [32]usize = @splat(math.maxInt(usize));
     lines[2] = 0;
-    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &last }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, &.{}, 3, 10);
+    keepInputs(
+        &m,
+        .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &last }, .saved_vectors = 0 },
+        &.{ .lines = &lines, .words = 1 },
+        &.{},
+        3,
+        10,
+    );
     try t.expectEqual(2, m.get(3).fp.left.reg);
     try t.expect(m.get(4).fp.left.ready);
     for (5..8) |i| {
@@ -1295,7 +1542,7 @@ test "a spare floating register belongs to its result from definition through la
 }
 
 test "two spare floating registers retain the left input through eviction and forget both at a barrier" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m = try mir.MFunc.init(a, &.{.{ .inst_end = 10 }});
     defer m.deinit(a);
@@ -1306,9 +1553,16 @@ test "two spare floating registers retain the left input through eviction and fo
     var locs: [10]Loc = @splat(.{ .tag = .spill, .val = 8 });
     locs[4] = .{ .tag = .reg, .val = fp_base + 4 };
     const counts = [_]u32{ 4, 5, 6 };
-    var lines: [32]usize = @splat(std.math.maxInt(usize));
+    var lines: [32]usize = @splat(math.maxInt(usize));
     @memset(lines[2..5], 0);
-    keepInputs(&m, .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &counts }, .saved_vectors = 0 }, &.{ .lines = &lines, .words = 1 }, &.{}, 4, 10);
+    keepInputs(
+        &m,
+        .{ .locs = &locs, .use_count = &counts, .alive = .{ .last = &counts }, .saved_vectors = 0 },
+        &.{ .lines = &lines, .words = 1 },
+        &.{},
+        4,
+        10,
+    );
     try t.expectEqual(2, m.get(4).fp.left.reg);
     try t.expectEqual(3, m.get(4).fp.right.reg);
     try t.expect(m.get(5).fp.left.ready and !m.get(5).fp.right.ready);
@@ -1319,9 +1573,9 @@ test "two spare floating registers retain the left input through eviction and fo
 }
 
 test "regalloc FP bank keeps simultaneous values distinct and leaves excess homes intact" {
-    const t = std.testing;
+    const t = testing;
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]bool{ false, true }) |with_call| {
@@ -1364,9 +1618,9 @@ test "regalloc FP bank keeps simultaneous values distinct and leaves excess home
 }
 
 test "regalloc FP bank requires every read before a call or other barrier" {
-    const t = std.testing;
+    const t = testing;
     const arm = @import("aarch64/regalloc.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "escape", &.{ .f64, .f64, .ptr }, .f64);

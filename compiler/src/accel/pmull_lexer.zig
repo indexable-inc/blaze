@@ -27,5 +27,5 @@ pub fn escaped(sl: u64, carry: *bool) u64 {
     const odd = starts ^ ev;
     const sum = @addWithOverflow(sl, odd);
     carry.* = sum[1] != 0;
-    return ((((sl +% ev) ^ sl) & ~@as(u64, even)) | ((sum[0] ^ sl) & even) | incoming);
+    return (((sl +% ev) ^ sl) & ~@as(u64, even)) | ((sum[0] ^ sl) & even) | incoming;
 }

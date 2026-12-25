@@ -8,6 +8,8 @@ const Id = ssa.ValueId;
 const Function = ssa.Function;
 
 const Access = @import("memory_ssa.zig").Access;
+const mem = std.mem;
+const testing = std.testing;
 
 const Write = struct {
     addr: Access,
@@ -65,7 +67,12 @@ const Window = struct {
                     }
                     self.discard(f, old.id);
                 } else if (addr.covers(old.addr)) self.discard(f, old.id);
-            } else if (old.overwritten == 0 and addr.ptr == old.addr.ptr and addr.offset == old.addr.offset and addr.width == old.addr.width and old.forward(f, id)) {
+            } else if (old.overwritten == 0 and
+                addr.ptr == old.addr.ptr and
+                addr.offset == old.addr.offset and
+                addr.width == old.addr.width and
+                old.forward(f, id))
+            {
                 // The forwarded load no longer observes memory.
                 self.changed = true;
                 return;
@@ -114,7 +121,7 @@ pub fn run(f: *Function, forwarding_local: Bits, facts: []const ssa.Attributes) 
 const empty: Bits = .{ .words = &.{}, .bit_len = 0 };
 
 test "DSE forwards across disjoint writes and kills fully covered stores" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "writes", &.{ .ptr, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -128,14 +135,14 @@ test "DSE forwards across disjoint writes and kills fully covered stores" {
     try b.ret(v);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(run(&f, empty, &.{}));
+    try testing.expect(run(&f, empty, &.{}));
     const ops = f.insts.items(.op);
-    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .nop));
-    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .copy));
+    try testing.expectEqual(2, mem.countScalar(ssa.Op, ops, .nop));
+    try testing.expectEqual(1, mem.countScalar(ssa.Op, ops, .copy));
 }
 
 test "DSE respects pointer aliasing, partial overlap, observers, fences and calls" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for (0..5) |case| {
         var b = try ssa.SsaBuilder.init(a, "barrier", &.{ .ptr, .ptr, .u64 }, .u64);
         defer b.deinit();
@@ -156,18 +163,18 @@ test "DSE respects pointer aliasing, partial overlap, observers, fences and call
         try b.ret(result);
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expect(!run(&f, empty, &.{}));
+        try testing.expect(!run(&f, empty, &.{}));
         f.param_noalias_mask = 1;
-        try std.testing.expectEqual(case == 0 or case == 2, run(&f, empty, &.{}));
+        try testing.expectEqual(case == 0 or case == 2, run(&f, empty, &.{}));
         if (case == 4) {
-            try std.testing.expect(!run(&f, empty, &.{.{ .pure = true, .nounwind = true }}));
-            try std.testing.expect(run(&f, empty, &.{.{ .pure = true, .nounwind = true, .removable = true }}));
+            try testing.expect(!run(&f, empty, &.{.{ .pure = true, .nounwind = true }}));
+            try testing.expect(run(&f, empty, &.{.{ .pure = true, .nounwind = true, .removable = true }}));
         }
     }
 }
 
 test "DSE removes only private return stores and truncates narrow constants" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "private", &.{.ptr}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -184,11 +191,11 @@ test "DSE removes only private return stores and truncates narrow constants" {
     var slots = try Bits.init(a, f.insts.len);
     defer slots.deinit(a);
     const ops = f.insts.items(.op);
-    slots.set(std.mem.findScalar(ssa.Op, ops, .stack_alloc).?);
-    try std.testing.expect(run(&f, slots, &.{}));
-    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .store64));
-    try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .store32));
-    try std.testing.expectEqual(0xabcd0123, f.constValueAt(f.insts.items(.lhs)[ops.len - 1]));
+    slots.set(mem.findScalar(ssa.Op, ops, .stack_alloc).?);
+    try testing.expect(run(&f, slots, &.{}));
+    try testing.expectEqual(2, mem.countScalar(ssa.Op, ops, .store64));
+    try testing.expectEqual(0, mem.countScalar(ssa.Op, ops, .store32));
+    try testing.expectEqual(0xabcd0123, f.constValueAt(f.insts.items(.lhs)[ops.len - 1]));
 }
 
 // An independent byte-array model checks both the return value and every
@@ -208,10 +215,20 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
                     .param => values[i] = if (inst.aux == 0) 0 else if (inst.aux == 1) q else x,
                     .const_u64 => values[i] = inst.constVal(),
                     .copy => values[i] = values[inst.lhs],
-                    .store64 => std.mem.writeInt(u64, state.bytes[values[inst.lhs] + inst.aux ..][0..8], values[inst.rhs], .little),
-                    .store32 => std.mem.writeInt(u32, state.bytes[values[inst.lhs] + inst.aux ..][0..4], @truncate(values[inst.rhs]), .little),
-                    .load64 => values[i] = std.mem.readInt(u64, state.bytes[values[inst.lhs] + inst.rhs ..][0..8], .little),
-                    .load32 => values[i] = std.mem.readInt(u32, state.bytes[values[inst.lhs] + inst.rhs ..][0..4], .little),
+                    .store64 => mem.writeInt(
+                        u64,
+                        state.bytes[values[inst.lhs] + inst.aux ..][0..8],
+                        values[inst.rhs],
+                        .little,
+                    ),
+                    .store32 => mem.writeInt(
+                        u32,
+                        state.bytes[values[inst.lhs] + inst.aux ..][0..4],
+                        @truncate(values[inst.rhs]),
+                        .little,
+                    ),
+                    .load64 => values[i] = mem.readInt(u64, state.bytes[values[inst.lhs] + inst.rhs ..][0..8], .little),
+                    .load32 => values[i] = mem.readInt(u32, state.bytes[values[inst.lhs] + inst.rhs ..][0..4], .little),
                     .ret => {
                         state.result = values[inst.lhs];
                         return state;
@@ -222,7 +239,7 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
             return error.MissingReturn;
         }
     };
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "alias", &.{ .ptr, .ptr, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -250,13 +267,13 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
     inputs[24] = ~@as(u64, 0);
     var expected: [25]Oracle = undefined;
     for (&expected, 0..) |*out, k| out.* = try Oracle.evaluate(&f, k, inputs[k]);
-    try std.testing.expect(run(&f, empty, &.{}));
-    try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
-    for (expected, 0..) |out, k| try std.testing.expectEqualDeep(out, try Oracle.evaluate(&f, k, inputs[k]));
+    try testing.expect(run(&f, empty, &.{}));
+    try testing.expectEqual(2, mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
+    for (expected, 0..) |out, k| try testing.expectEqualDeep(out, try Oracle.evaluate(&f, k, inputs[k]));
 }
 
 test "DSE keeps a partially overwritten fill visible to a wide read" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "partial", &.{ .ptr, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -269,5 +286,5 @@ test "DSE keeps a partially overwritten fill visible to a wide read" {
     try b.ret(observed);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(!run(&f, empty, &.{}));
+    try testing.expect(!run(&f, empty, &.{}));
 }

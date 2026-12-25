@@ -18,9 +18,11 @@ const Id = ssa.ValueId;
 const opt = @import("../ir/opt.zig");
 const Wanted = opt.wanted.Wanted;
 const BitCount = opt.BitCount;
+const math = std.math;
+const mem = std.mem;
 
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
-pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
+pub fn lower(scratch: mem.Allocator, original: *const F, lowered: *?F) !void {
     if (!opt.passes.runs(.rotations)) return;
     const seen: *const F = if (lowered.*) |*f| f else original;
     var whole = false;
@@ -33,9 +35,13 @@ pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void
     if (lowered.* == null) lowered.* = try original.clone(scratch);
     const f = &lowered.*.?;
     const uses = try scratch.alloc(u32, f.insts.len);
-    if (whole) for (0..uses.len) |i| if (match(f, @intCast(i))) |found| {
-        f.insts.set(i, .{ .op = .ror, .ty = .u64, .lhs = found.word, .rhs = found.by });
-    };
+    if (whole) {
+        for (0..uses.len) |i| {
+            if (match(f, @intCast(i))) |found| {
+                f.insts.set(i, .{ .op = .ror, .ty = .u64, .lhs = found.word, .rhs = found.by });
+            }
+        }
+    }
     if (halves and !try turnHalves(scratch, f) and !whole) return;
     sweep(f, uses);
 }
@@ -91,7 +97,10 @@ fn match(f: *const F, i: Id) ?Rotation {
         return if (s != 0 and s +% t == 0 and !turns) .{ .word = up.lhs, .by = down.rhs } else null;
     }
     if (join.op != .bit_or or tys[down.rhs] != .u64) return null;
-    return if (negated(f, up.rhs, down.rhs) or negated(f, down.rhs, up.rhs)) .{ .word = up.lhs, .by = low(f, down.rhs) } else null;
+    return if (negated(f, up.rhs, down.rhs) or negated(f, down.rhs, up.rhs))
+        .{ .word = up.lhs, .by = low(f, down.rhs) }
+    else
+        null;
 }
 
 /// Whether `x` is minus `y` modulo 64.
@@ -108,9 +117,9 @@ fn low(f: *const F, id: Id) Id {
     return if (f.constValueAt(mask.rhs) & 63 == 63) mask.lhs else id;
 }
 
-const low_half = std.math.maxInt(u32);
+const low_half = math.maxInt(u32);
 
-fn turnHalves(scratch: std.mem.Allocator, f: *F) !bool {
+fn turnHalves(scratch: mem.Allocator, f: *F) !bool {
     var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
     const order = tree.rpo_order;
@@ -148,7 +157,7 @@ fn turnHalves(scratch: std.mem.Allocator, f: *F) !bool {
 
 /// For each value, whether its high half is zero. A phi is when all that comes in is, and may be one of them itself: so
 /// this starts with yes for all, and takes back until nothing changes.
-fn shorts(scratch: std.mem.Allocator, f: *const F, order: []const ssa.BlockId) ![]const bool {
+fn shorts(scratch: mem.Allocator, f: *const F, order: []const ssa.BlockId) ![]const bool {
     const short = try scratch.alloc(bool, f.insts.len);
     @memset(short, true);
     // Each turn follows one more loop into the next. After this many, nothing is known.
@@ -233,7 +242,14 @@ fn strip(f: *const F, id: Id) Id {
 test "two shifts become a rotation only when their counts fit" {
     const t = std.testing;
     const a = t.allocator;
-    const Case = struct { join: ssa.Op = .bit_or, up: u64 = 13, down: u64 = 51, other: bool = false, kept: bool = false, turned: bool };
+    const Case = struct {
+        join: ssa.Op = .bit_or,
+        up: u64 = 13,
+        down: u64 = 51,
+        other: bool = false,
+        kept: bool = false,
+        turned: bool,
+    };
     for ([_]Case{
         .{ .turned = true },
         .{ .join = .bit_xor, .turned = true },
@@ -259,37 +275,44 @@ test "two shifts become a rotation only when their counts fit" {
         defer before.deinit(a);
         var f = try turned(&before);
         defer f.deinit(a);
-        try t.expectEqual(@intFromBool(case.turned), std.mem.countScalar(ssa.Op, f.insts.items(.op), .ror));
-        try t.expectEqual(@as(usize, if (!case.turned or case.kept) 1 else 0), std.mem.countScalar(ssa.Op, f.insts.items(.op), .shl));
-        try same(&before, &f, &.{ 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, std.math.maxInt(u64), 0 });
+        try t.expectEqual(@intFromBool(case.turned), mem.countScalar(ssa.Op, f.insts.items(.op), .ror));
+        try t.expectEqual(
+            @as(usize, if (!case.turned or case.kept) 1 else 0),
+            mem.countScalar(ssa.Op, f.insts.items(.op), .shl),
+        );
+        try same(&before, &f, &.{ 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, math.maxInt(u64), 0 });
     }
 }
 
 test "a rotation by a word is one for every count, zero too" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]ssa.Op{ .bit_or, .bit_xor }) |join| for ([_]u64{ 0, 64, 32 }) |whole| for ([_]bool{ true, false }) |leftwards| {
-        var b = try ssa.SsaBuilder.init(a, "f", &.{ .u64, .u64 }, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const x = try b.param(0);
-        const by = try b.bitAnd(try b.param(1), try b.constU64(63));
-        const rest = try b.sub(try b.constU64(whole), by);
-        const up = try b.shl(x, if (leftwards) by else rest);
-        const down = try b.lsr(x, if (leftwards) rest else by);
-        try b.ret(try b.binop(join, .u64, up, down));
-        var before = try b.finish();
-        defer before.deinit(a);
-        var f = try turned(&before);
-        defer f.deinit(a);
-        const fits = join == .bit_or and whole % 64 == 0;
-        try t.expectEqual(@intFromBool(fits), std.mem.countScalar(ssa.Op, f.insts.items(.op), .ror));
-        // The count is taken modulo 64 anyway, so its mask goes too.
-        if (fits and !leftwards) try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .bit_and));
-        var counts: [70]u64 = undefined;
-        for (&counts, 0..) |*k, n| k.* = n;
-        try same(&before, &f, &counts);
-    };
+    for ([_]ssa.Op{ .bit_or, .bit_xor }) |join| {
+        for ([_]u64{ 0, 64, 32 }) |whole| {
+            for ([_]bool{ true, false }) |leftwards| {
+                var b = try ssa.SsaBuilder.init(a, "f", &.{ .u64, .u64 }, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const x = try b.param(0);
+                const by = try b.bitAnd(try b.param(1), try b.constU64(63));
+                const rest = try b.sub(try b.constU64(whole), by);
+                const up = try b.shl(x, if (leftwards) by else rest);
+                const down = try b.lsr(x, if (leftwards) rest else by);
+                try b.ret(try b.binop(join, .u64, up, down));
+                var before = try b.finish();
+                defer before.deinit(a);
+                var f = try turned(&before);
+                defer f.deinit(a);
+                const fits = join == .bit_or and whole % 64 == 0;
+                try t.expectEqual(@intFromBool(fits), mem.countScalar(ssa.Op, f.insts.items(.op), .ror));
+                // The count is taken modulo 64 anyway, so its mask goes too.
+                if (fits and !leftwards) try t.expectEqual(null, mem.findScalar(ssa.Op, f.insts.items(.op), .bit_and));
+                var counts: [70]u64 = undefined;
+                for (&counts, 0..) |*k, n| k.* = n;
+                try same(&before, &f, &counts);
+            }
+        }
+    }
 }
 
 test "two shifts of a word of 32 bits become a rotation when nobody sees the high half" {
@@ -341,7 +364,10 @@ test "two shifts of a word of 32 bits become a rotation when nobody sees the hig
             .left_arm, .no => joined,
             .rotated_again => again: {
                 const sum = try b.bitAnd(try b.add(joined, y), mask);
-                break :again try b.bitAnd(try b.bitOr(try b.shl(sum, try b.constU64(7)), try b.lsr(sum, try b.constU64(25))), mask);
+                break :again try b.bitAnd(
+                    try b.bitOr(try b.shl(sum, try b.constU64(7)), try b.lsr(sum, try b.constU64(25))),
+                    mask,
+                );
             },
         });
         var before = try b.finish();
@@ -350,43 +376,50 @@ test "two shifts of a word of 32 bits become a rotation when nobody sees the hig
         defer f.deinit(a);
         const ops = f.insts.items(.op);
         const count: usize = if (!case.turned) 0 else if (case.output == .rotated_again) 2 else 1;
-        try t.expectEqual(count, std.mem.countScalar(ssa.Op, ops, .ror32));
+        try t.expectEqual(count, mem.countScalar(ssa.Op, ops, .ror32));
         // The rotation is the mask.
-        if (case.turned) for ([_]ssa.Op{ .bit_and, .shl, .lsr }) |op| try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, op));
-        try same(&before, &f, &.{ 0, 1, 1 << 32, 0x8000_0000_8000_0001, 0xfeed_face_8123_4567, std.math.maxInt(u64) });
+        if (case.turned) {
+            for ([_]ssa.Op{ .bit_and, .shl, .lsr }) |op| try t.expectEqual(null, mem.findScalar(ssa.Op, ops, op));
+        }
+        try same(&before, &f, &.{ 0, 1, 1 << 32, 0x8000_0000_8000_0001, 0xfeed_face_8123_4567, math.maxInt(u64) });
     }
 }
 
 test "the high half of a word that goes round a loop is zero when it was and stays so" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ true, false }) |starts_short| for ([_]bool{ true, false }) |stays_short| {
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        var b = try ssa.SsaBuilder.init(arena.allocator(), "f", &.{ .u64, .u64 }, .u64);
-        const entry = try b.createBlock();
-        const loop = try b.createBlock();
-        const end = try b.createBlock();
-        b.switchToBlock(entry);
-        const mask = try b.constU64(low_half);
-        const x = try b.param(0);
-        try b.declareVar(0, .u64);
-        try b.writeVar(0, entry, if (starts_short) try b.bitAnd(x, mask) else x);
-        try b.jump(loop);
-        b.switchToBlock(loop);
-        const word = try b.readVar(0, loop);
-        const up = try b.shl(word, try b.constU64(25));
-        const down = try b.lsr(word, try b.constU64(7));
-        const next = try b.bitOr(if (stays_short) try b.bitAnd(up, mask) else up, down);
-        try b.writeVar(0, loop, next);
-        try b.branch(try b.cmp(.cmp_ult, next, try b.param(1)), loop, end);
-        b.switchToBlock(end);
-        try b.ret(next);
-        var before = try b.finish();
-        var f = try turned(&before);
-        defer f.deinit(a);
-        try t.expectEqual(@intFromBool(starts_short and stays_short), std.mem.countScalar(ssa.Op, f.insts.items(.op), .ror32));
-    };
+    for ([_]bool{ true, false }) |starts_short| {
+        for ([_]bool{ true, false }) |stays_short| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var b = try ssa.SsaBuilder.init(arena.allocator(), "f", &.{ .u64, .u64 }, .u64);
+            const entry = try b.createBlock();
+            const loop = try b.createBlock();
+            const end = try b.createBlock();
+            b.switchToBlock(entry);
+            const mask = try b.constU64(low_half);
+            const x = try b.param(0);
+            try b.declareVar(0, .u64);
+            try b.writeVar(0, entry, if (starts_short) try b.bitAnd(x, mask) else x);
+            try b.jump(loop);
+            b.switchToBlock(loop);
+            const word = try b.readVar(0, loop);
+            const up = try b.shl(word, try b.constU64(25));
+            const down = try b.lsr(word, try b.constU64(7));
+            const next = try b.bitOr(if (stays_short) try b.bitAnd(up, mask) else up, down);
+            try b.writeVar(0, loop, next);
+            try b.branch(try b.cmp(.cmp_ult, next, try b.param(1)), loop, end);
+            b.switchToBlock(end);
+            try b.ret(next);
+            var before = try b.finish();
+            var f = try turned(&before);
+            defer f.deinit(a);
+            try t.expectEqual(
+                @intFromBool(starts_short and stays_short),
+                mem.countScalar(ssa.Op, f.insts.items(.op), .ror32),
+            );
+        }
+    }
 }
 
 test "a rotated word is an operand of the logical operation that uses it" {
@@ -434,12 +467,17 @@ test "a rotated word is an operand of the logical operation that uses it" {
         } else if (jit.arm_host) try jit.JitArena.load(a, &arm) else continue;
         defer arena.deinit();
         // On x86-64 `.native` is the convention of System V, on Windows too.
-        const c: std.lang.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .c;
+        const c: std.lang.CallingConvention = if (@import("builtin").cpu.arch == .x86_64)
+            .{ .x86_64_sysv = .{} }
+        else
+            .c;
         for (m.functions.items, 0..) |*f, id| {
             const machine = try arena.getFn(*const fn (u64, u64) callconv(c) u64, @intCast(id));
-            for ([_]u64{ 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, std.math.maxInt(u64) }) |x| for (0..70) |y| {
-                try t.expectEqual(value(f, .{ x, y }), machine(x, y));
-            };
+            for ([_]u64{ 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, math.maxInt(u64) }) |x| {
+                for (0..70) |y| {
+                    try t.expectEqual(value(f, .{ x, y }), machine(x, y));
+                }
+            }
         }
     }
 }
@@ -458,10 +496,15 @@ fn turned(f: *const F) !F {
 
 /// Both functions of two words give the same for every pair of these.
 fn same(x: *const F, y: *const F, words: []const u64) !void {
-    for (words) |p| for (words) |q| {
-        try std.testing.expectEqual(value(x, .{ p, q }), value(y, .{ p, q }));
-        try std.testing.expectEqual(value(x, .{ p *% 0x9e37_79b9_7f4a_7c15, q }), value(y, .{ p *% 0x9e37_79b9_7f4a_7c15, q }));
-    };
+    for (words) |p| {
+        for (words) |q| {
+            try std.testing.expectEqual(value(x, .{ p, q }), value(y, .{ p, q }));
+            try std.testing.expectEqual(
+                value(x, .{ p *% 0x9e37_79b9_7f4a_7c15, q }),
+                value(y, .{ p *% 0x9e37_79b9_7f4a_7c15, q }),
+            );
+        }
+    }
 }
 
 /// Of a function with one block.

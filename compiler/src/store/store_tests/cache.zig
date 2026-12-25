@@ -5,11 +5,17 @@ const gpa = std.testing.allocator;
 const extents = @import("../extents.zig");
 const journal = @import("../journal.zig");
 const artifact_cache = @import("../artifact_cache.zig");
+const mem = std.mem;
 
 const fixtures = blk: {
     @setEvalBranchQuota(500000);
     var entries: [100]struct { item_name: []const u8, value: []const u8 } = undefined;
-    for (&entries, 0..) |*e, i| e.* = .{ .item_name = std.fmt.comptimePrint("item_{d}", .{i}), .value = std.fmt.comptimePrint("value_{d}", .{i}) };
+    for (&entries, 0..) |*e, i| {
+        e.* = .{
+            .item_name = std.fmt.comptimePrint("item_{d}", .{i}),
+            .value = std.fmt.comptimePrint("value_{d}", .{i}),
+        };
+    }
     break :blk entries;
 };
 
@@ -45,10 +51,12 @@ pub fn checkExtents(comptime benchmark: bool) !void {
     var best: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
         const start = support.now();
-        for (0..100) |_| for (&ids) |id| {
-            const hit = pack.lookup(id) orelse return error.MissingCode;
-            std.mem.doNotOptimizeAway(hit.ptr);
-        };
+        for (0..100) |_| {
+            for (&ids) |id| {
+                const hit = pack.lookup(id) orelse return error.MissingCode;
+                mem.doNotOptimizeAway(hit.ptr);
+            }
+        }
         best = @min(best, support.elapsed(start));
     }
     std.debug.print("[bench:store] extents warm lookup {d} ns (100 keys)\n", .{best / 10000});
@@ -64,7 +72,7 @@ test "store extents block codec ratio, throughput, overlap and invalid offsets" 
         instruction[14] = @intCast(48 + i / 10 % 10);
         instruction[17] = @intCast(48 + i / 100);
     }
-    const ir = std.mem.asBytes(&lines);
+    const ir = mem.asBytes(&lines);
     inline for (.{ @embedFile("../extents.zig"), ir }) |src| {
         var out: [src.len + src.len / 255 + 16]u8 = undefined;
         var restored: [src.len]u8 = undefined;
@@ -72,12 +80,18 @@ test "store extents block codec ratio, throughput, overlap and invalid offsets" 
         var n: usize = 0;
         for (0..32) |_| {
             n = extents.compress(src, &out) orelse return error.NoSpace;
-            std.mem.doNotOptimizeAway(out[0..n]);
+            mem.doNotOptimizeAway(out[0..n]);
         }
         const ns = support.elapsed(start);
         try extents.decompress(out[0..n], &restored);
         try t.expectEqualStrings(src, &restored);
-        std.debug.print("[bench:store] {s} {d}->{d} bytes, {d:.2}x, {d} MB/s\n", .{ if (src.len == ir.len) "IR" else "source", src.len, n, @as(f64, @floatFromInt(src.len)) / @as(f64, @floatFromInt(n)), src.len * 32000 / @max(ns, 1) });
+        std.debug.print("[bench:store] {s} {d}->{d} bytes, {d:.2}x, {d} MB/s\n", .{
+            if (src.len == ir.len) "IR" else "source",
+            src.len,
+            n,
+            @as(f64, @floatFromInt(src.len)) / @as(f64, @floatFromInt(n)),
+            src.len * 32000 / @max(ns, 1),
+        });
         if (src.len == ir.len) try t.expect(src.len * 2 > n * 5);
     }
     var buf: [16]u8 = undefined;
@@ -94,7 +108,7 @@ test "store extents rejects torn tails and flipped header, directory and payload
     try extents.write(gpa, t.io, tmp.dir, "good", &.{.{ .bytes = body }});
     const data = try tmp.dir.readFileAlloc(t.io, "good", gpa, .limited(1024 * 1024));
     defer gpa.free(data);
-    const offset = std.mem.indexOf(u8, data, body) orelse return error.NoPayload;
+    const offset = mem.indexOf(u8, data, body) orelse return error.NoPayload;
     for ([_]usize{ 0, 5, offset, offset + body.len - 1, data.len - 1 }) |end| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = data[0..end] });
         try t.expectError(error.Corrupt, extents.open(gpa, t.io, tmp.dir, "bad"));
@@ -153,7 +167,12 @@ test "store ArtifactCache immutable shard round trip and independent key invalid
     const dir = try artifact_cache.ArtifactCache.openDir(t.io, tmp.dir);
     defer dir.close(t.io);
     const cache = artifact_cache.ArtifactCache{ .a = gpa, .io = t.io, .dir = dir };
-    const key = artifact_cache.Key{ .crate_name = "ab", .ver = "1", .content_blake3 = extents.hash("src"), .features_hash = extents.hash("std") };
+    const key = artifact_cache.Key{
+        .crate_name = "ab",
+        .ver = "1",
+        .content_blake3 = extents.hash("src"),
+        .features_hash = extents.hash("std"),
+    };
     try t.expect(try cache.get(key) == null);
     const artifact = @embedFile("../extents.zig");
     try cache.put(key, artifact, true);

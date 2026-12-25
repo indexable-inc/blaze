@@ -83,6 +83,8 @@ test "rust.code throughput graph to machine code" {
     };
     const rate = @as(f64, @floatFromInt(count)) * 1e9 / @as(f64, @floatFromInt(elapsed));
     std.debug.print("rust.code {s} warm 1 core {d} statements/body {d} bytes emitted/body {d} statements {d:.0} statements/s {d:.2} MB/s\n", .{
-        @tagName(builtin.cpu.arch), statements.len, size, count, rate, rate * @sizeOf(graph.Statement) / 1e6,
+        @tagName(builtin.cpu.arch), statements.len,
+        size,                       count,
+        rate,                       rate * @sizeOf(graph.Statement) / 1e6,
     });
 }

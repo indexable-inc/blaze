@@ -1,8 +1,8 @@
 //! An address as a sum: one value, `scale` times another one, and a number.
 //!
-//! The same address is written in several orders, `(p + 8) + i` and `(p + i) + 8`, and which one a pass meets depends on
-//! the rules that ran before it. So whoever asks what an address is made of asks here and not for the form of its sum.
-//! All sums wrap as words do, so the order never matters to what they are.
+//! The same address is written in several orders, `(p + 8) + i` and `(p + i) + 8`, and which one a pass meets depends
+//! on the rules that ran before it. So whoever asks what an address is made of asks here and not for the form of its
+//! sum. All sums wrap as words do, so the order never matters to what they are.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Place = @import("memory_ssa.zig").Place;
@@ -22,7 +22,11 @@ pub fn of(f: *const F, id: Id) ?Address {
     if (x.op != .add and x.op != .gep or !word(f, outer.from)) return null;
     const scale: u32 = if (x.op == .add) 1 else x.aux;
     const parts = [2]Place{ known(f, x.lhs), known(f, x.rhs) };
-    var sum: Address = .{ .parts = .{ parts[0].from, parts[1].from }, .scale = scale, .at = outer.at +% parts[0].at +% parts[1].at *% scale };
+    var sum: Address = .{
+        .parts = .{ parts[0].from, parts[1].from },
+        .scale = scale,
+        .at = outer.at +% parts[0].at +% parts[1].at *% scale,
+    };
     if (scale == 1 and sum.parts[1] < sum.parts[0]) std.mem.swap(Id, &sum.parts[0], &sum.parts[1]);
     return sum;
 }
@@ -50,10 +54,15 @@ pub fn known(f: *const F, id: Id) Place {
 /// `base + index * scale + at`.
 pub const Element = struct { index: Id, scale: u64, at: u64 };
 
-/// The sum as an element behind `base`, which is one of `parts`. A shift, a product and a number inside of the index are
-/// counted in `scale` and `at`: `base + ((i + 2) << 3)` is `i`, 8 and 16.
+/// The sum as an element behind `base`, which is one of `parts`. A shift, a product and a number inside of the index
+/// are counted in `scale` and `at`: `base + ((i + 2) << 3)` is `i`, 8 and 16.
 pub fn over(s: Address, f: *const F, base: Id) ?Element {
-    const index = if (s.parts[0] == base) s.parts[1] else if (s.scale == 1 and s.parts[1] == base) s.parts[0] else return null;
+    const index = if (s.parts[0] == base)
+        s.parts[1]
+    else if (s.scale == 1 and s.parts[1] == base)
+        s.parts[0]
+    else
+        return null;
     var e: Element = .{ .index = index, .scale = s.scale, .at = s.at };
     for (0..4) |_| {
         const inner = known(f, e.index);
@@ -80,7 +89,9 @@ pub fn between(f: *const F, start: Id, end: Id) ?struct { index: Id, scale: u32 
     for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }, 0..) |side, turned| {
         if (turned == 1 and x.op == .gep) break;
         const base = known(f, side[0]);
-        if (base.from == from.from and base.at +% whole.at == from.at and f.insts.items(.ty)[side[1]] == .u64) return .{ .index = side[1], .scale = scale };
+        if (base.from == from.from and base.at +% whole.at == from.at and f.insts.items(.ty)[side[1]] == .u64) {
+            return .{ .index = side[1], .scale = scale };
+        }
     }
     return null;
 }
@@ -133,10 +144,12 @@ test "an address is the same sum in every order" {
     defer f.deinit(t.allocator);
     var ids: [5 + bytes + words]Id = undefined;
     var count: usize = 0;
-    for (f.insts.items(.op), f.insts.items(.rhs)) |op, value| if (op == .store64) {
-        ids[count] = value;
-        count += 1;
-    };
+    for (f.insts.items(.op), f.insts.items(.rhs)) |op, value| {
+        if (op == .store64) {
+            ids[count] = value;
+            count += 1;
+        }
+    }
     try t.expectEqual(ids.len, count);
     const p = ids[0];
     const i = ids[1];

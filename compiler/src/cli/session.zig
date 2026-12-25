@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const S = []const u8;
 const commands = @import("../project/commands.zig");
+const testing = std.testing;
 const Request = struct { id: u64, question: S, args: []const S = &.{} };
 
 pub const help =
@@ -42,7 +43,16 @@ pub fn run(io: Io, ci: bool, out: *Io.Writer, execute: anytype) !u8 {
         };
         var stdout: Io.Writer.Allocating = .init(a);
         var stderr: Io.Writer.Allocating = .init(a);
-        const status = execute(a, io, ci, req.question, req.args, &stdout.writer, &stderr.writer, &state) catch |err| blk: {
+        const status = execute(
+            a,
+            io,
+            ci,
+            req.question,
+            req.args,
+            &stdout.writer,
+            &stderr.writer,
+            &state,
+        ) catch |err| blk: {
             // Do not reuse a project interrupted while building its answer.
             if (err == error.OutOfMemory) return err;
             if (err != error.Diagnosed) try stderr.writer.print("blaze: {t}\n", .{err});
@@ -53,7 +63,15 @@ pub fn run(io: Io, ci: bool, out: *Io.Writer, execute: anytype) !u8 {
 }
 
 pub fn answer(a: std.mem.Allocator, out: *Io.Writer, id: ?u64, status: u8, stdout: S, stderr: S) !void {
-    const header = try std.json.Stringify.valueAlloc(a, .{ .id = id, .status = status, .parts = .{ .{ .kind = "stdout", .length = stdout.len }, .{ .kind = "stderr", .length = stderr.len } } }, .{});
+    const header = try std.json.Stringify.valueAlloc(
+        a,
+        .{
+            .id = id,
+            .status = status,
+            .parts = .{ .{ .kind = "stdout", .length = stdout.len }, .{ .kind = "stderr", .length = stderr.len } },
+        },
+        .{},
+    );
     defer a.free(header);
     try out.writeInt(u32, @intCast(header.len), .little);
     try out.writeAll(header);
@@ -68,17 +86,17 @@ test "session emits no frame before the header is complete" {
             var buffer: [256]u8 = undefined;
             var writer = Io.Writer.fixed(&buffer);
             answer(a, &writer, 1, 0, "out", "err") catch |err| {
-                try std.testing.expectEqual(0, writer.end);
+                try testing.expectEqual(0, writer.end);
                 return err;
             };
-            try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "outerr"));
+            try testing.expect(std.mem.endsWith(u8, writer.buffered(), "outerr"));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, Fixture.run, .{});
 }
 
 test "session header counts arbitrary bytes and leaves the next frame intact" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

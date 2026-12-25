@@ -5,8 +5,8 @@
 //! program, so whatever comes after it runs only when it did fit.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
-const g = @import("../graph.zig");
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 
 /// Holds the product of two 129-bit values.
 pub const N = i264;
@@ -68,13 +68,18 @@ pub const Hole = struct { t: Id, v: N };
 /// Facts beyond the terms' own ranges. More than `limit` are dropped, which is
 /// always sound.
 pub const Facts = struct {
-    bounds: std.ArrayList(Bound) = .empty,
-    gaps: std.ArrayList(Gap) = .empty,
-    holes: std.ArrayList(Hole) = .empty,
+    bounds: ArrayList(Bound) = .empty,
+    gaps: ArrayList(Gap) = .empty,
+    holes: ArrayList(Hole) = .empty,
     const limit = 48;
 
     pub fn same(f: Facts, o: Facts) bool {
-        if (f.bounds.items.len != o.bounds.items.len or f.gaps.items.len != o.gaps.items.len or f.holes.items.len != o.holes.items.len) return false;
+        if (f.bounds.items.len != o.bounds.items.len or
+            f.gaps.items.len != o.gaps.items.len or
+            f.holes.items.len != o.holes.items.len)
+        {
+            return false;
+        }
         for (f.holes.items, o.holes.items) |x, y| if (!std.meta.eql(x, y)) return false;
         for (f.bounds.items, o.bounds.items) |x, y| if (!std.meta.eql(x, y)) return false;
         for (f.gaps.items, o.gaps.items) |x, y| if (!std.meta.eql(x, y)) return false;
@@ -90,7 +95,7 @@ pub const Range = struct { lo: N, hi: N };
 
 pub const Terms = struct {
     a: A,
-    rows: std.ArrayList(Term) = .empty,
+    rows: ArrayList(Term) = .empty,
     index: IdMap(Key, Id) = .empty,
     /// Steps left for one question. Running out answers "unknown".
     fuel: u32 = 0,
@@ -148,7 +153,28 @@ pub const Terms = struct {
 
     fn binary(k: Kind) bool {
         return switch (k) {
-            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .bit_xor, .lt, .le, .eq, .both, .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr, .open, .closed => true,
+            .add,
+            .sub,
+            .mul,
+            .div,
+            .rem,
+            .shl,
+            .shr,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .lt,
+            .le,
+            .eq,
+            .both,
+            .overflow_add,
+            .overflow_sub,
+            .overflow_mul,
+            .overflow_shl,
+            .overflow_shr,
+            .open,
+            .closed,
+            => true,
             .int, .free, .phi, .constant, .len, .fat, .not, .next, .next_tag, .next_item => false,
         };
     }
@@ -207,10 +233,12 @@ pub const Terms = struct {
             s.left -= previous.steps;
             return previous.value;
         }
-        for (q.facts.bounds.items) |b| if (b.t == id) {
-            r.lo = @max(r.lo, b.lo);
-            r.hi = @min(r.hi, b.hi);
-        };
+        for (q.facts.bounds.items) |b| {
+            if (b.t == id) {
+                r.lo = @max(r.lo, b.lo);
+                r.hi = @min(r.hi, b.hi);
+            }
+        }
         for (q.facts.gaps.items) |x| {
             if (x.a == id) r.hi = @min(r.hi, s.interval(q, x.b, depth - 1).hi + x.k);
             if (x.b == id) r.lo = @max(r.lo, s.interval(q, x.a, depth - 1).lo - x.k);
@@ -252,11 +280,35 @@ pub const Terms = struct {
                 .hi = @min(a.hi - b.lo, s.distance(q, x, y, depth - 1)),
             },
             .mul => corners(.{ a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi }),
-            .div => if (b.lo <= 0) null else corners(.{ @divTrunc(a.lo, b.lo), @divTrunc(a.lo, b.hi), @divTrunc(a.hi, b.lo), @divTrunc(a.hi, b.hi) }),
-            .rem => if (b.lo <= 0) null else .{ .lo = if (a.lo >= 0) 0 else @max(a.lo, 1 - b.hi), .hi = if (a.hi <= 0) 0 else @min(a.hi, b.hi - 1) },
-            .shr => if (b.lo < 0 or b.hi > 127) null else corners(.{ shift(a.lo, b.lo), shift(a.lo, b.hi), shift(a.hi, b.lo), shift(a.hi, b.hi) }),
-            .shl => if (b.lo < 0 or b.hi > 127) null else corners(.{ a.lo * power(b.lo), a.lo * power(b.hi), a.hi * power(b.lo), a.hi * power(b.hi) }),
-            .bit_and => if (a.lo >= 0 and b.lo >= 0) .{ .lo = 0, .hi = @min(a.hi, b.hi) } else if (b.lo >= 0) .{ .lo = 0, .hi = b.hi } else if (a.lo >= 0) .{ .lo = 0, .hi = a.hi } else null,
+            .div => if (b.lo <= 0)
+                null
+            else
+                corners(.{
+                    @divTrunc(a.lo, b.lo),
+                    @divTrunc(a.lo, b.hi),
+                    @divTrunc(a.hi, b.lo),
+                    @divTrunc(a.hi, b.hi),
+                }),
+            .rem => if (b.lo <= 0)
+                null
+            else
+                .{ .lo = if (a.lo >= 0) 0 else @max(a.lo, 1 - b.hi), .hi = if (a.hi <= 0) 0 else @min(a.hi, b.hi - 1) },
+            .shr => if (b.lo < 0 or b.hi > 127)
+                null
+            else
+                corners(.{ shift(a.lo, b.lo), shift(a.lo, b.hi), shift(a.hi, b.lo), shift(a.hi, b.hi) }),
+            .shl => if (b.lo < 0 or b.hi > 127)
+                null
+            else
+                corners(.{ a.lo * power(b.lo), a.lo * power(b.hi), a.hi * power(b.lo), a.hi * power(b.hi) }),
+            .bit_and => if (a.lo >= 0 and b.lo >= 0)
+                .{ .lo = 0, .hi = @min(a.hi, b.hi) }
+            else if (b.lo >= 0)
+                .{ .lo = 0, .hi = b.hi }
+            else if (a.lo >= 0)
+                .{ .lo = 0, .hi = a.hi }
+            else
+                null,
             .bit_or => if (a.lo < 0 or b.lo < 0) null else .{ .lo = @max(a.lo, b.lo), .hi = ones(@max(a.hi, b.hi)) },
             .bit_xor => if (a.lo < 0 or b.lo < 0) null else .{ .lo = 0, .hi = ones(@max(a.hi, b.hi)) },
             else => null,
@@ -266,14 +318,17 @@ pub const Terms = struct {
     fn power(n: N) N {
         return @as(N, 1) << @intCast(n);
     }
+
     fn shift(v: N, n: N) N {
         return v >> @intCast(n);
     }
+
     fn ones(v: N) N {
         var r: N = 0;
         while (r < v) r = r * 2 + 1;
         return r;
     }
+
     fn corners(v: [4]N) Range {
         return .{ .lo = @min(v[0], v[1], v[2], v[3]), .hi = @max(v[0], v[1], v[2], v[3]) };
     }
@@ -311,9 +366,11 @@ pub const Terms = struct {
         const ry = s.interval(q, y, @min(depth, 2));
         var k = rx.hi - ry.lo;
         if (depth == 0 or !s.step()) return k;
-        for (q.facts.gaps.items) |e| if (e.a == x) {
-            k = @min(k, e.k + s.distance(q, e.b, y, depth - 1));
-        };
+        for (q.facts.gaps.items) |e| {
+            if (e.a == x) {
+                k = @min(k, e.k + s.distance(q, e.b, y, depth - 1));
+            }
+        }
         const a = s.get(x);
         const al: Id = @fromBackingInt(a.a);
         const ar: Id = @fromBackingInt(a.b);
@@ -330,7 +387,11 @@ pub const Terms = struct {
                 if (s.interval(q, al, depth - 1).lo >= 0) k = @min(k, s.distance(q, al, y, depth - 1));
             },
             .div => if (s.interval(q, al, depth - 1).lo >= 0 and s.interval(q, ar, depth - 1).lo >= 1) {
-                k = @min(k, s.distance(q, al, y, depth - 1) - @intFromBool(s.interval(q, al, depth - 1).lo >= 1 and s.interval(q, ar, depth - 1).lo >= 2));
+                k = @min(
+                    k,
+                    s.distance(q, al, y, depth - 1) - @intFromBool(s.interval(q, al, depth - 1).lo >= 1 and
+                        s.interval(q, ar, depth - 1).lo >= 2),
+                );
             },
             .shr => if (s.interval(q, al, depth - 1).lo >= 0) {
                 k = @min(k, s.distance(q, al, y, depth - 1));
@@ -397,7 +458,8 @@ pub const Terms = struct {
                 if (x == false or y == false) return false;
                 return if (x == true and y == true) true else null;
             },
-            .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr => return !(s.fits(f, t) orelse return null),
+            .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr => return !(s.fits(f, t) orelse
+                return null),
             .lt, .le => {
                 const strict = @intFromBool(t.kind == .lt);
                 if (s.gap(f, a, b, deep) <= -@as(N, strict)) return true;
@@ -435,11 +497,13 @@ pub const Terms = struct {
 
     pub fn bound(s: *Terms, f: *Facts, id: Id, lo: N, hi: N) !void {
         if (s.get(id).kind == .int) return;
-        for (f.bounds.items) |*b| if (b.t == id) {
-            b.lo = @max(b.lo, lo);
-            b.hi = @min(b.hi, hi);
-            return;
-        };
+        for (f.bounds.items) |*b| {
+            if (b.t == id) {
+                b.lo = @max(b.lo, lo);
+                b.hi = @min(b.hi, hi);
+                return;
+            }
+        }
         if (f.bounds.items.len == Facts.limit) _ = f.bounds.orderedRemove(0);
         try f.bounds.append(s.a, .{ .t = id, .lo = lo, .hi = hi });
     }
@@ -451,10 +515,12 @@ pub const Terms = struct {
         if (x.kind == .int and y.kind == .int) return;
         if (y.kind == .int) return s.bound(f, a, x.lo, y.lo + k);
         if (x.kind == .int) return s.bound(f, b, x.lo - k, y.hi);
-        for (f.gaps.items) |*g_| if (g_.a == a and g_.b == b) {
-            g_.k = @min(g_.k, k);
-            return;
-        };
+        for (f.gaps.items) |*g_| {
+            if (g_.a == a and g_.b == b) {
+                g_.k = @min(g_.k, k);
+                return;
+            }
+        }
         if (f.gaps.items.len == Facts.limit) _ = f.gaps.orderedRemove(0);
         try f.gaps.append(s.a, .{ .a = a, .b = b, .k = k });
     }
@@ -500,7 +566,11 @@ pub const Terms = struct {
             } else {
                 if (s.get(b).kind == .int) return s.differs(f, a, s.get(b).lo);
                 if (s.get(a).kind == .int) return s.differs(f, b, s.get(a).lo);
-                if (s.gap(f, a, b, 2) == 0) try s.apart(f, a, b, -1) else if (s.gap(f, b, a, 2) == 0) try s.apart(f, b, a, -1);
+                if (s.gap(f, a, b, 2) == 0) {
+                    try s.apart(f, a, b, -1);
+                } else if (s.gap(f, b, a, 2) == 0) {
+                    try s.apart(f, b, a, -1);
+                }
             },
             .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr => return true,
             .next_tag => if (yes and (value == 1 or !same)) {
@@ -535,7 +605,11 @@ pub const Terms = struct {
     fn differs(s: *Terms, f: *Facts, id: Id, value: N) !bool {
         const r = s.range(f, id, 3);
         if (r.lo == value and r.hi == value) return false;
-        if (r.lo == value) try s.bound(f, id, value + 1, r.hi) else if (r.hi == value) try s.bound(f, id, r.lo, value - 1) else if (!s.misses(f, id, value)) {
+        if (r.lo == value) {
+            try s.bound(f, id, value + 1, r.hi);
+        } else if (r.hi == value) {
+            try s.bound(f, id, r.lo, value - 1);
+        } else if (!s.misses(f, id, value)) {
             if (f.holes.items.len == Facts.limit) _ = f.holes.orderedRemove(0);
             try f.holes.append(s.a, .{ .t = id, .v = value });
         }

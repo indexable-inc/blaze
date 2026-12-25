@@ -1,5 +1,7 @@
 //! MIL model export. Field numbers follow Apple's Model, FeatureTypes and MIL.proto.
 const std = @import("std");
+const math = std.math;
+const Allocator = std.mem.Allocator;
 pub const Node = struct {
     op: enum { input, add, sub, mul, real_div, relu, maximum, matmul, reduce_sum, cast, constant, identity },
     x: usize = 0,
@@ -10,33 +12,39 @@ pub const Node = struct {
 };
 const Bytes = []const u8;
 const Proto = struct {
-    a: std.mem.Allocator,
+    a: Allocator,
     data: std.ArrayList(u8) = .empty,
+
     fn vi(p: *Proto, n: usize) !void {
         var v = n;
         while (v >= 128) : (v >>= 7) try p.data.append(p.a, @truncate(v | 128));
         try p.data.append(p.a, @intCast(v));
     }
+
     fn num(p: *Proto, field: usize, v: usize) !void {
         try p.vi(field << 3);
         try p.vi(v);
     }
+
     fn put(p: *Proto, field: usize, s: Bytes) !void {
         try p.vi(field << 3 | 2);
         try p.vi(s.len);
         try p.data.appendSlice(p.a, s);
     }
+
     fn wrap(p: Proto, field: usize, s: Bytes) !Bytes {
         var q = Proto{ .a = p.a };
         try q.put(field, s);
         return q.data.items;
     }
+
     fn pair(p: Proto, k: Bytes, v: Bytes) !Bytes {
         var q = Proto{ .a = p.a };
         try q.put(1, k);
         try q.put(2, v);
         return q.data.items;
     }
+
     fn ty(p: Proto, kind: usize, shape: []const u32) !Bytes {
         var t = Proto{ .a = p.a };
         try t.num(1, kind);
@@ -48,12 +56,14 @@ const Proto = struct {
         }
         return p.wrap(1, t.data.items);
     }
+
     fn immediate(p: Proto, typ: Bytes, variant: usize, raw: Bytes) !Bytes {
         var v = Proto{ .a = p.a };
         try v.put(2, typ);
         try v.put(3, try p.wrap(1, try p.wrap(variant, try p.wrap(1, raw))));
         return v.data.items;
     }
+
     fn start(p: Proto, name: Bytes, op: Bytes, typ: Bytes) !Proto {
         var o = Proto{ .a = p.a };
         try o.put(1, op);
@@ -61,9 +71,11 @@ const Proto = struct {
         try o.put(5, try p.pair("name", try p.immediate(try p.ty(2, &.{}), 4, name)));
         return o;
     }
+
     fn bindName(o: *Proto, key: Bytes, name: Bytes) !void {
         try o.put(2, try o.pair(key, try o.wrap(1, try o.wrap(1, name))));
     }
+
     fn param(block: *Proto, o: *Proto, key: Bytes, i: usize, raw: Bytes, boolean: bool) !void {
         const name = try std.fmt.allocPrint(o.a, "{s}{d}", .{ key, i });
         const typ = try o.ty(if (boolean) 1 else 2, &.{});
@@ -72,13 +84,14 @@ const Proto = struct {
         try block.put(3, c.data.items);
         try o.bindName(key, name);
     }
+
     fn ref(p: Proto, i: usize) !Bytes {
         return std.fmt.allocPrint(p.a, "v{d}", .{i});
     }
 };
 
 /// Spec 7 (iOS 16) uses the CoreML6 opset. All tensor payloads are inline.
-pub fn encode(a: std.mem.Allocator, nodes: []const Node) ![]u8 {
+pub fn encode(a: Allocator, nodes: []const Node) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const empty = Proto{ .a = arena.allocator() };
@@ -109,8 +122,15 @@ pub fn encode(a: std.mem.Allocator, nodes: []const Node) ![]u8 {
             .input => unreachable,
             .constant => {
                 var buf: [4]u8 = undefined;
-                if (half) std.mem.writeInt(u16, buf[0..2], @bitCast(@as(f16, @floatCast(n.value))), .little) else std.mem.writeInt(u32, &buf, @bitCast(n.value), .little);
-                try o.put(5, try o.pair("val", try empty.immediate(typ, if (half) 7 else 1, if (half) buf[0..2] else &buf)));
+                if (half) {
+                    std.mem.writeInt(u16, buf[0..2], @bitCast(@as(f16, @floatCast(n.value))), .little);
+                } else {
+                    std.mem.writeInt(u32, &buf, @bitCast(n.value), .little);
+                }
+                try o.put(
+                    5,
+                    try o.pair("val", try empty.immediate(typ, if (half) 7 else 1, if (half) buf[0..2] else &buf)),
+                );
             },
             .relu, .identity => {},
             .cast => try block.param(&o, "dtype", i, @tagName(n.dtype), false),
@@ -147,20 +167,26 @@ pub const Tensor = struct { shape: [2]u32, dtype: Dtype = .fp32 };
 pub const Binding = struct { callee: ssa.FnId, op: enum { matmul, maximum, relu, reduce_sum, fp16, fp32 } };
 
 fn refId(ids: []const usize, id: ssa.ValueId) !usize {
-    if (id >= ids.len or ids[id] == std.math.maxInt(usize)) return error.InvalidTensorReference;
+    if (id >= ids.len or ids[id] == math.maxInt(usize)) return error.InvalidTensorReference;
     return ids[id];
 }
 
-pub fn lower(a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
+pub fn lower(a: Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
     return lowerScalar(f64, a, f, inputs, bindings);
 }
 
 // Rust passes f32 bits in the low word of a u64 at each call boundary.
-pub fn lowerRust(a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
+pub fn lowerRust(a: Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
     return lowerScalar(f32, a, f, inputs, bindings);
 }
 
-fn lowerScalar(comptime Scalar: type, a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
+fn lowerScalar(
+    comptime Scalar: type,
+    a: Allocator,
+    f: *const ssa.Function,
+    inputs: []const Tensor,
+    bindings: []const Binding,
+) ![]Node {
     if (inputs.len == 0 or inputs.len != f.param_count) return error.InvalidInputs;
     var nodes: std.ArrayList(Node) = .empty;
     errdefer nodes.deinit(a);
@@ -170,7 +196,7 @@ fn lowerScalar(comptime Scalar: type, a: std.mem.Allocator, f: *const ssa.Functi
     }
     const ids = try a.alloc(usize, f.insts.len);
     defer a.free(ids);
-    @memset(ids, std.math.maxInt(usize));
+    @memset(ids, math.maxInt(usize));
     for (0..f.insts.len) |i| {
         const inst = f.insts.get(i);
         const prev = ids[0..i];
@@ -178,7 +204,9 @@ fn lowerScalar(comptime Scalar: type, a: std.mem.Allocator, f: *const ssa.Functi
         switch (inst.op) {
             .nop, .block => continue,
             .jump => {
-                if (inst.aux >= f.blocks.items.len or f.blocks.items[inst.aux].inst_start != i + 1) return error.UnsupportedControlFlow;
+                if (inst.aux >= f.blocks.items.len or f.blocks.items[inst.aux].inst_start != i + 1) {
+                    return error.UnsupportedControlFlow;
+                }
                 continue;
             },
             .param => {
@@ -193,27 +221,41 @@ fn lowerScalar(comptime Scalar: type, a: std.mem.Allocator, f: *const ssa.Functi
             .reinterpret => {
                 if (Scalar != f32 or inst.lhs >= i) return error.UnsupportedTensorOp;
                 const from = f.insts.items(.ty)[inst.lhs];
-                if (!(from == .u64 and inst.ty == .f32) and !(from == .f32 and inst.ty == .u64)) return error.UnsupportedTensorOp;
+                if (!(from == .u64 and inst.ty == .f32) and !(from == .f32 and inst.ty == .u64)) {
+                    return error.UnsupportedTensorOp;
+                }
                 ids[i] = try refId(prev, inst.lhs);
                 continue;
             },
             .const_u64 => {
-                const bits = std.math.cast(if (Scalar == f32) u32 else u64, inst.constVal()) orelse return error.InvalidConstant;
+                const bits = math.cast(if (Scalar == f32) u32 else u64, inst.constVal()) orelse
+                    return error.InvalidConstant;
                 const v: Scalar = @bitCast(bits);
                 n.op = .constant;
                 n.value = @floatCast(v);
-                if (!std.math.isFinite(n.value) or (n.dtype == .fp16 and !std.math.isFinite(@as(f16, @floatCast(v))))) return error.InvalidConstant;
+                if (!math.isFinite(n.value) or (n.dtype == .fp16 and !math.isFinite(@as(f16, @floatCast(v))))) {
+                    return error.InvalidConstant;
+                }
             },
             .fadd, .fsub, .fmul, .fdiv => {
                 n.x = try refId(prev, inst.lhs);
                 n.y = try refId(prev, inst.rhs);
-                n.op = if (inst.op == .fadd) .add else if (inst.op == .fsub) .sub else if (inst.op == .fmul) .mul else .real_div;
+                n.op = if (inst.op == .fadd)
+                    .add
+                else if (inst.op == .fsub)
+                    .sub
+                else if (inst.op == .fmul)
+                    .mul
+                else
+                    .real_div;
             },
             .call => {
                 const op = for (bindings) |b| {
                     if (b.callee == inst.aux) break b.op;
                 } else return error.UnboundTensorCall;
-                if (inst.lhs > f.call_args.items.len or inst.rhs > f.call_args.items.len - inst.lhs) return error.InvalidTensorReference;
+                if (inst.lhs > f.call_args.items.len or inst.rhs > f.call_args.items.len - inst.lhs) {
+                    return error.InvalidTensorReference;
+                }
                 const args = f.callArgsOf(i);
                 const binary = op == .matmul or op == .maximum;
                 if (args.len != @as(usize, if (binary) 2 else 1)) return error.InvalidArity;
@@ -267,12 +309,14 @@ fn decl(w: *std.Io.Writer, n: Node, i: usize) !void {
     try w.print("tensor<{s}, [{d}, {d}]> v{d}", .{ @tagName(n.dtype), n.shape[0], n.shape[1], i });
 }
 
-pub fn emit(a: std.mem.Allocator, nodes: []const Node) ![]u8 {
+pub fn emit(a: Allocator, nodes: []const Node) ![]u8 {
     if (nodes.len == 0) return error.EmptyProgram;
     var buf: std.Io.Writer.Allocating = .init(a);
     defer buf.deinit();
     const w = &buf.writer;
-    try w.writeAll("program(1.3)\n[buildInfo = dict<string, string>({{\"source\", \"Blaze\"}})]\n{\n    func main<ios16>(");
+    try w.writeAll(
+        "program(1.3)\n[buildInfo = dict<string, string>({{\"source\", \"Blaze\"}})]\n{\n    func main<ios16>(",
+    );
     for (nodes, 0..) |n, i| {
         if (n.op == .input) {
             if (i != 0) try w.writeAll(", ");
@@ -280,13 +324,30 @@ pub fn emit(a: std.mem.Allocator, nodes: []const Node) ![]u8 {
             continue;
         }
         if (i != 0 and nodes[i - 1].op == .input) try w.writeAll(") {\n");
-        if (n.op == .matmul) try w.print("        bool noTranspose{d} = const()[name = string(\"noTranspose{d}\"), val = bool(false)];\n", .{ i, i });
-        if (n.op == .reduce_sum) try w.print("        bool keep{d} = const()[name = string(\"keep{d}\"), val = bool(true)];\n", .{ i, i });
-        if (n.op == .cast) try w.print("        string dtype{d} = const()[name = string(\"dtype{d}\"), val = string(\"{s}\")];\n", .{ i, i, @tagName(n.dtype) });
+        if (n.op == .matmul) {
+            try w.print(
+                "        bool noTranspose{d} = const()[name = string(\"noTranspose{d}\"), val = bool(false)];\n",
+                .{ i, i },
+            );
+        }
+        if (n.op == .reduce_sum) {
+            try w.print("        bool keep{d} = const()[name = string(\"keep{d}\"), val = bool(true)];\n", .{ i, i });
+        }
+        if (n.op == .cast) {
+            try w.print("        string dtype{d} = const()[name = string(\"dtype{d}\"), val = string(\"{s}\")];\n", .{
+                i,
+                i,
+                @tagName(n.dtype),
+            });
+        }
         try w.writeAll("        ");
         try decl(w, n, i);
         if (n.op == .constant) {
-            try w.print(" = const()[name = string(\"v{d}\"), val = tensor<{s}, [1, 1]>([{d}])];\n", .{ i, @tagName(n.dtype), n.value });
+            try w.print(" = const()[name = string(\"v{d}\"), val = tensor<{s}, [1, 1]>([{d}])];\n", .{
+                i,
+                @tagName(n.dtype),
+                n.value,
+            });
             continue;
         }
         try w.print(" = {s}(x = v{d}", .{ @tagName(n.op), n.x });
@@ -295,7 +356,11 @@ pub fn emit(a: std.mem.Allocator, nodes: []const Node) ![]u8 {
             .identity, .relu => {},
             .cast => try w.print(", dtype = dtype{d}", .{i}),
             .reduce_sum => try w.print(", keep_dims = keep{d}", .{i}),
-            .matmul => try w.print(", y = v{d}, transpose_x = noTranspose{d}, transpose_y = noTranspose{d}", .{ n.y, i, i }),
+            .matmul => try w.print(", y = v{d}, transpose_x = noTranspose{d}, transpose_y = noTranspose{d}", .{
+                n.y,
+                i,
+                i,
+            }),
             .maximum, .add, .sub, .mul, .real_div => try w.print(", y = v{d}", .{n.y}),
         }
         try w.print(")[name = string(\"v{d}\")];\n", .{i});

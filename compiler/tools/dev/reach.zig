@@ -5,6 +5,12 @@ const Dev = r.Dev;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Ast = std.zig.Ast;
+const ArrayList = std.ArrayList;
+const fs = std.fs;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
+const zig = std.zig;
 
 pub const usage =
     \\dev reach [ROOT.zig...]       compiler/src files outside the import closure. Defaults to build roots and test suites.
@@ -13,33 +19,33 @@ pub const usage =
 ;
 
 fn localPath(a: A, parent: S, name: S) !S {
-    const path = try std.fs.path.resolveAlloc(a, &.{ parent, name });
+    const path = try fs.path.resolveAlloc(a, &.{ parent, name });
     errdefer a.free(path);
-    const first = std.mem.indexOfScalar(u8, path, std.fs.path.sep) orelse path.len;
-    if (std.fs.path.isAbsolute(path) or r.eql(path[0..first], "..")) return error.OutsideSourceTree;
+    const first = mem.indexOfScalar(u8, path, fs.path.sep) orelse path.len;
+    if (fs.path.isAbsolute(path) or r.eql(path[0..first], "..")) return error.OutsideSourceTree;
     return path;
 }
 
 // build.zig constructs suite paths from names. Other entry points are literal src paths,
 // including host tools, dynamically loaded libraries and modules of the release program.
-fn roots(a: A, build: [:0]const u8, todo: *std.ArrayList(S)) !void {
+fn roots(a: A, build: [:0]const u8, todo: *ArrayList(S)) !void {
     try todo.appendSlice(a, &.{ "all_tests.zig", "bench_tests.zig" });
-    var lex = std.zig.Tokenizer.init(build);
+    var lex = zig.Tokenizer.init(build);
     while (true) {
         const token = lex.next();
         if (token.tag == .eof) break;
         if (token.tag != .string_literal) continue;
         const quoted = build[token.loc.start..token.loc.end];
-        if (!std.mem.startsWith(u8, quoted, "\"src/") or !std.mem.endsWith(u8, quoted, ".zig\"")) continue;
-        if (std.mem.indexOfScalar(u8, quoted, '{') != null) continue;
-        const path = try std.zig.string_literal.parseAlloc(a, quoted);
+        if (!mem.startsWith(u8, quoted, "\"src/") or !mem.endsWith(u8, quoted, ".zig\"")) continue;
+        if (mem.indexOfScalar(u8, quoted, '{') != null) continue;
+        const path = try zig.string_literal.parseAlloc(a, quoted);
         defer a.free(path);
         try todo.append(a, try localPath(a, ".", path["src/".len..]));
     }
 }
 
-fn imports(a: A, file: S, source: [:0]const u8, todo: *std.ArrayList(S)) !void {
-    const tmp = std.heap.page_allocator;
+fn imports(a: A, file: S, source: [:0]const u8, todo: *ArrayList(S)) !void {
+    const tmp = heap.page_allocator;
     var tree = try Ast.parse(tmp, source, .{ .recover = false });
     defer tree.deinit(tmp);
     if (tree.errors.len != 0) return error.InvalidZig;
@@ -50,10 +56,10 @@ fn imports(a: A, file: S, source: [:0]const u8, todo: *std.ArrayList(S)) !void {
         if (!r.eql(tree.tokenSlice(tree.nodeMainToken(node)), "@import")) continue;
         if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) return error.ExpectedLiteralImport;
         const literal = tree.tokenSlice(tree.nodeMainToken(params[0]));
-        const name = try std.zig.string_literal.parseAlloc(a, literal);
+        const name = try zig.string_literal.parseAlloc(a, literal);
         defer a.free(name);
-        if (std.mem.endsWith(u8, name, ".zig")) {
-            try todo.append(a, try localPath(a, std.fs.path.dirname(file) orelse ".", name));
+        if (mem.endsWith(u8, name, ".zig")) {
+            try todo.append(a, try localPath(a, fs.path.dirname(file) orelse ".", name));
         }
     }
 }
@@ -62,12 +68,16 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const src = try d.path(&.{ d.compiler, "src" });
     var dir = try std.Io.Dir.cwd().openDir(d.io, src, .{ .iterate = true });
     defer dir.close(d.io);
-    var files: std.ArrayList(S) = .empty;
+    var files: ArrayList(S) = .empty;
     var walk = try dir.walk(d.a);
     defer walk.deinit();
-    while (try walk.next(d.io)) |entry| if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".zig")) try files.append(d.a, try d.a.dupe(u8, entry.path));
+    while (try walk.next(d.io)) |entry| {
+        if (entry.kind == .file and mem.endsWith(u8, entry.path, ".zig")) {
+            try files.append(d.a, try d.a.dupe(u8, entry.path));
+        }
+    }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var todo: std.ArrayList(S) = .empty;
+    var todo: ArrayList(S) = .empty;
     if (args.len == 0) {
         const build = try dir.readFileAllocOptions(d.io, "../build.zig", d.a, .unlimited, .of(u8), 0);
         try roots(d.a, build, &todo);
@@ -76,11 +86,11 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     }
     while (todo.pop()) |file| {
         if ((try seen.getOrPut(d.a, file)).found_existing) continue;
-        const text = dir.readFileAllocOptions(d.io, file, std.heap.page_allocator, .unlimited, .of(u8), 0) catch |err| {
+        const text = dir.readFileAllocOptions(d.io, file, heap.page_allocator, .unlimited, .of(u8), 0) catch |err| {
             try d.note("reach: {s}: {t}\n", .{ file, err });
             return .fail;
         };
-        defer std.heap.page_allocator.free(text);
+        defer heap.page_allocator.free(text);
         const start = todo.items.len;
         imports(d.a, file, text, &todo) catch |err| {
             try d.note("reach: {s}: {t}\n", .{ file, err });
@@ -98,9 +108,9 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 }
 
 test "reach ignores comments and embedded code but follows multiline and escaped imports" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var todo: std.ArrayList(S) = .empty;
+    var todo: ArrayList(S) = .empty;
     try imports(arena.allocator(), "child/root.zig",
         \\// @import("comment.zig")
         \\const std = @import("std");
@@ -113,20 +123,20 @@ test "reach ignores comments and embedded code but follows multiline and escaped
         \\    "../sibl\x69ng.zig",
         \\);
     , &todo);
-    try std.testing.expectEqual(1, todo.items.len);
-    try std.testing.expectEqualStrings("sibling.zig", todo.items[0]);
+    try testing.expectEqual(1, todo.items.len);
+    try testing.expectEqualStrings("sibling.zig", todo.items[0]);
 }
 
 test "reach picks up standalone tools and ignores build comments and templates" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var todo: std.ArrayList(S) = .empty;
+    var todo: ArrayList(S) = .empty;
     try roots(arena.allocator(),
         \\// b.path("src/stale.zig")
         \\b.path("src/worker.zig");
         \\b.fmt("src/{s}.zig", .{root});
     , &todo);
-    try std.testing.expectEqual(3, todo.items.len);
-    try std.testing.expectEqualStrings("worker.zig", todo.items[2]);
-    try std.testing.expectError(error.OutsideSourceTree, localPath(arena.allocator(), ".", "../outside.zig"));
+    try testing.expectEqual(3, todo.items.len);
+    try testing.expectEqualStrings("worker.zig", todo.items[2]);
+    try testing.expectError(error.OutsideSourceTree, localPath(arena.allocator(), ".", "../outside.zig"));
 }

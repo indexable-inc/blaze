@@ -7,6 +7,11 @@ const Tool = tool.Tool;
 const S = tool.S;
 const Error = tool.Error;
 const eql = tool.eql;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const mem = std.mem;
+
+const no_option = "the option -{c}";
 
 fn fault(t: *Tool, file: S) u8 {
     t.say("{s}: {s}", .{ file, tool.reason() });
@@ -14,10 +19,16 @@ fn fault(t: *Tool, file: S) u8 {
 }
 
 fn base(file: S) S {
-    return std.fs.path.basenamePosix(std.mem.trimEnd(u8, file, "/"));
+    return std.fs.path.basenamePosix(mem.trimEnd(u8, file, "/"));
 }
 
-const Copy = struct { deep: bool = false, times: bool = false, force: bool = false, links: bool = false, mode: ?c.mode_t = null };
+const Copy = struct {
+    deep: bool = false,
+    times: bool = false,
+    force: bool = false,
+    links: bool = false,
+    mode: ?c.mode_t = null,
+};
 
 /// Its own files, or a directory that takes them all.
 fn into(t: *Tool, names: []const S, one: anytype, context: anytype) Error!u8 {
@@ -30,7 +41,12 @@ fn into(t: *Tool, names: []const S, one: anytype, context: anytype) Error!u8 {
     }
     var code: u8 = 0;
     for (names[0 .. names.len - 1]) |from| {
-        const at = if (!dir) to else if (std.mem.endsWith(u8, from, "/.") or eql(from, ".")) to else try tool.join(t.a, to, base(from));
+        const at = if (!dir)
+            to
+        else if (mem.endsWith(u8, from, "/.") or eql(from, "."))
+            to
+        else
+            try tool.join(t.a, to, base(from));
         code |= try one(t, context, from, at);
     }
     return code;
@@ -47,10 +63,12 @@ fn copy(t: *Tool, o: Copy, from: S, to: S) Error!u8 {
         return if (c.symlink(tool.z(a, buffer[0..@intCast(n)]), tool.z(a, to)) == 0) 0 else fault(t, to);
     }
     const there = tool.stat(a, to);
-    if (there) |d| if (d.same(s)) {
-        t.say("{s} and {s} are identical (not copied).", .{ to, from });
-        return 1;
-    };
+    if (there) |d| {
+        if (d.same(s)) {
+            t.say("{s} and {s} are identical (not copied).", .{ to, from });
+            return 1;
+        }
+    }
     if (s.kind == .dir) {
         if (!o.deep) {
             t.say("{s} is a directory (not copied).", .{from});
@@ -58,7 +76,9 @@ fn copy(t: *Tool, o: Copy, from: S, to: S) Error!u8 {
         }
         if (there == null and c.mkdir(tool.z(a, to), 0o700) != 0) return fault(t, to);
         var code: u8 = 0;
-        for (tool.list(a, from) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else fault(t, from)) |name| {
+        for (tool.list(a, from) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else fault(t, from)) |name|
+        {
             code |= try copy(t, o, try tool.join(a, from, name), try tool.join(a, to, name));
         }
         if (there == null) _ = c.chmod(tool.z(a, to), (s.mode & 0o777) | 0o200);
@@ -103,7 +123,7 @@ pub fn cp(t: *Tool) Error!u8 {
         'P', 'd' => o.links = true,
         'L', 'H' => o.links = false,
         'X', 'c' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (o.deep) o.links = !hasLetter(t.args, 'L');
     return into(t, l.left(), copy, o);
@@ -122,7 +142,7 @@ fn move(t: *Tool, _: void, from: S, to: S) Error!u8 {
 
 pub fn mv(t: *Tool) Error!u8 {
     var l: tool.Letters = .{ .args = t.args };
-    while (l.next()) |x| if (x != 'f') return t.unsupported("the option -{c}", .{x});
+    while (l.next()) |x| if (x != 'f') return t.unsupported(no_option, .{x});
     return into(t, l.left(), move, {});
 }
 
@@ -133,7 +153,9 @@ pub fn remove(a: tool.A, file: S, deep: bool) bool {
         c._errno().* = @backingInt(c.E.ISDIR);
         return false;
     }
-    for (tool.list(a, file) catch return false) |name| if (!remove(a, tool.join(a, file, name) catch return false, true)) return false;
+    for (tool.list(a, file) catch return false) |name| {
+        if (!remove(a, tool.join(a, file, name) catch return false, true)) return false;
+    }
     return c.rmdir(tool.z(a, file)) == 0;
 }
 
@@ -145,7 +167,7 @@ pub fn rm(t: *Tool) Error!u8 {
         'r', 'R' => deep = true,
         'f' => force = true,
         'd' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (l.left().len == 0 and !force) return error.Usage;
     var code: u8 = 0;
@@ -172,7 +194,7 @@ pub fn mkdir(t: *Tool) Error!u8 {
     while (l.next()) |x| switch (x) {
         'p' => all = true,
         'm' => mode = changed(try l.value(), 0o777) orelse return error.Usage,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (l.left().len == 0) return error.Usage;
     var code: u8 = 0;
@@ -185,19 +207,21 @@ pub fn mkdir(t: *Tool) Error!u8 {
 
 pub fn rmdir(t: *Tool) Error!u8 {
     var l: tool.Letters = .{ .args = t.args };
-    while (l.next()) |x| return t.unsupported("the option -{c}", .{x});
+    while (l.next()) |x| return t.unsupported(no_option, .{x});
     var code: u8 = 0;
-    for (l.left()) |dir| if (c.rmdir(tool.z(t.a, dir)) != 0) {
-        code = fault(t, dir);
-    };
+    for (l.left()) |dir| {
+        if (c.rmdir(tool.z(t.a, dir)) != 0) {
+            code = fault(t, dir);
+        }
+    }
     return code;
 }
 
 /// `755`, `+x`, `u+w,go-w`, `a=r`. `X` counts as `x` only where one is.
 fn changed(how: S, old: c.mode_t) ?c.mode_t {
-    if (std.fmt.parseInt(c.mode_t, how, 8)) |m| return m else |_| {}
+    if (fmt.parseInt(c.mode_t, how, 8)) |m| return m else |_| {}
     var mode = old & 0o7777;
-    var parts = std.mem.splitScalar(u8, how, ',');
+    var parts = mem.splitScalar(u8, how, ',');
     while (parts.next()) |part| {
         var who: c.mode_t = 0;
         var i: usize = 0;
@@ -236,7 +260,9 @@ fn changed(how: S, old: c.mode_t) ?c.mode_t {
 pub fn chmod(t: *Tool) Error!u8 {
     var args = t.args;
     var deep = false;
-    while (args.len != 0 and (eql(args[0], "-R") or eql(args[0], "-f"))) : (args = args[1..]) deep = deep or eql(args[0], "-R");
+    while (args.len != 0 and (eql(args[0], "-R") or eql(args[0], "-f"))) : (args = args[1..]) {
+        deep = deep or eql(args[0], "-R");
+    }
     if (args.len < 2) return error.Usage;
     var code: u8 = 0;
     for (args[1..]) |file| code |= try chmodAll(t, args[0], file, deep);
@@ -248,9 +274,11 @@ fn chmodAll(t: *Tool, how: S, file: S, deep: bool) Error!u8 {
     const mode = changed(how, s.mode) orelse return error.Usage;
     if (c.chmod(tool.z(t.a, file), mode) != 0) return fault(t, file);
     var code: u8 = 0;
-    if (deep and s.kind == .dir) for (tool.list(t.a, file) catch return fault(t, file)) |name| {
-        code |= try chmodAll(t, how, try tool.join(t.a, file, name), true);
-    };
+    if (deep and s.kind == .dir) {
+        for (tool.list(t.a, file) catch return fault(t, file)) |name| {
+            code |= try chmodAll(t, how, try tool.join(t.a, file, name), true);
+        }
+    }
     return code;
 }
 
@@ -261,13 +289,16 @@ pub fn ln(t: *Tool) Error!u8 {
         's' => o.soft = true,
         'f' => o.force = true,
         'n', 'h' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
-    const names = if (l.left().len == 1) try std.mem.concat(t.a, S, &.{ l.left(), &.{"."} }) else l.left();
+    const names = if (l.left().len == 1) try mem.concat(t.a, S, &.{ l.left(), &.{"."} }) else l.left();
     return into(t, names, struct {
         fn one(tt: *Tool, oo: @TypeOf(o), from: S, to: S) Error!u8 {
             if (oo.force) _ = c.unlink(tool.z(tt.a, to));
-            const code = if (oo.soft) c.symlink(tool.z(tt.a, from), tool.z(tt.a, to)) else c.link(tool.z(tt.a, from), tool.z(tt.a, to));
+            const code = if (oo.soft)
+                c.symlink(tool.z(tt.a, from), tool.z(tt.a, to))
+            else
+                c.link(tool.z(tt.a, from), tool.z(tt.a, to));
             return if (code == 0) 0 else fault(tt, to);
         }
     }.one, o);
@@ -288,7 +319,7 @@ pub fn touch(t: *Tool) Error!u8 {
             const word = try l.value();
             when = moment(word) orelse return t.unsupported("the time {s}", .{word});
         },
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
     for (l.left()) |file| {
@@ -312,13 +343,18 @@ fn moment(word: S) ?c.timespec {
     if (word.len != 12 and !(word.len == 15 and word[12] == '.')) return null;
     var n: [6]i64 = @splat(0);
     for (&n, [_][2]usize{ .{ 0, 4 }, .{ 4, 6 }, .{ 6, 8 }, .{ 8, 10 }, .{ 10, 12 }, .{ 13, 15 } }) |*to, at| {
-        if (at[1] <= word.len) to.* = std.fmt.parseInt(u16, word[at[0]..at[1]], 10) catch return null;
+        if (at[1] <= word.len) to.* = fmt.parseInt(u16, word[at[0]..at[1]], 10) catch return null;
     }
-    if (n[0] < 1970 or n[1] < 1 or n[1] > 12 or n[2] < 1 or n[2] > 31 or n[3] > 23 or n[4] > 59 or n[5] > 60) return null;
+    if (n[0] < 1970 or n[1] < 1 or n[1] > 12 or n[2] < 1 or n[2] > 31 or n[3] > 23 or n[4] > 59 or n[5] > 60) {
+        return null;
+    }
     // Years from March, so that a leap day is the last one.
     const year = if (n[1] <= 2) n[0] - 1 else n[0];
     const month = @mod(n[1] + 9, 12);
-    const days = 365 * year + @divFloor(year, 4) - @divFloor(year, 100) + @divFloor(year, 400) + @divFloor(153 * month + 2, 5) + n[2] - 1 - 719468;
+    const days = 365 * year + @divFloor(year, 4) - @divFloor(year, 100) + @divFloor(year, 400) + @divFloor(
+        153 * month + 2,
+        5,
+    ) + n[2] - 1 - 719468;
     return .{ .sec = @intCast(days * 86400 + n[3] * 3600 + n[4] * 60 + n[5]), .nsec = 0 };
 }
 
@@ -338,15 +374,17 @@ pub fn install(t: *Tool) Error!u8 {
         'd' => dirs = true,
         'p' => o.times = true,
         'm' => o.mode = changed(try l.value(), 0) orelse return error.Usage,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (!dirs) return into(t, l.left(), copy, o);
     var code: u8 = 0;
-    for (l.left()) |dir| if (!makeAll(t.a, dir, 0o777)) {
-        code = fault(t, dir);
-    } else if (o.mode) |m| {
-        _ = c.chmod(tool.z(t.a, dir), m);
-    };
+    for (l.left()) |dir| {
+        if (!makeAll(t.a, dir, 0o777)) {
+            code = fault(t, dir);
+        } else if (o.mode) |m| {
+            _ = c.chmod(tool.z(t.a, dir), m);
+        }
+    }
     return code;
 }
 
@@ -356,14 +394,22 @@ pub fn mktemp(t: *Tool) Error!u8 {
     while (l.next()) |x| switch (x) {
         'd' => dir = true,
         'q' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
-    const pattern = if (l.left().len != 0) l.left()[0] else try tool.join(t.a, t.env.get("TMPDIR") orelse "/tmp", "tmp.XXXXXX");
-    const stem = std.mem.trimEnd(u8, pattern, "X");
+    const pattern = if (l.left().len != 0)
+        l.left()[0]
+    else
+        try tool.join(t.a, t.env.get("TMPDIR") orelse "/tmp", "tmp.XXXXXX");
+    const stem = mem.trimEnd(u8, pattern, "X");
     // The first free one, so that two runs give the same names.
     for (0..100_000) |i| {
-        const name = try std.fmt.allocPrint(t.a, "{s}{d:0>6}", .{ stem, i });
-        const made = if (dir) c.mkdir(tool.z(t.a, name), 0o700) == 0 else if (tool.open(t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true })) |fd| c.close(fd) == 0 else false;
+        const name = try fmt.allocPrint(t.a, "{s}{d:0>6}", .{ stem, i });
+        const made = if (dir)
+            c.mkdir(tool.z(t.a, name), 0o700) == 0
+        else if (tool.open(t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true })) |fd|
+            c.close(fd) == 0
+        else
+            false;
         if (made) {
             try t.out.print(t.a, "{s}\n", .{name});
             return 0;
@@ -390,7 +436,7 @@ pub fn readlink(t: *Tool) Error!u8 {
 pub fn resolved(a: tool.A, file: S) ?S {
     var buffer: [4096]u8 = undefined;
     const p = @import("../fast/os_fast.zig").realpath(tool.z(a, file), &buffer) orelse return null;
-    return a.dupe(u8, std.mem.span(p)) catch null;
+    return a.dupe(u8, mem.span(p)) catch null;
 }
 
 const Seen = struct { name: S, s: tool.Status };
@@ -399,9 +445,11 @@ const Seen = struct { name: S, s: tool.Status };
 fn row(t: *Tool, dir: S, f: anytype) Error!void {
     const m = f.s.mode;
     var bits: [9]u8 = "rwxrwxrwx".*;
-    for (&bits, 0..) |*b, i| if (m >> @intCast(8 - i) & 1 == 0) {
-        b.* = '-';
-    };
+    for (&bits, 0..) |*b, i| {
+        if (m >> @intCast(8 - i) & 1 == 0) {
+            b.* = '-';
+        }
+    }
     const kind: u8 = switch (f.s.kind) {
         .dir => 'd',
         .link => 'l',
@@ -414,7 +462,11 @@ fn row(t: *Tool, dir: S, f: anytype) Error!void {
     try t.out.print(t.a, "{c}{s} {d} 501 20 {d} Jan  1  1970 {s}", .{ kind, bits, f.s.links, f.s.size, f.name });
     if (kind == 'l') {
         var buffer: [4096]u8 = undefined;
-        const n = c.readlink(tool.z(t.a, if (dir.len == 0) f.name else try tool.join(t.a, dir, f.name)), &buffer, buffer.len);
+        const n = c.readlink(
+            tool.z(t.a, if (dir.len == 0) f.name else try tool.join(t.a, dir, f.name)),
+            &buffer,
+            buffer.len,
+        );
         if (n >= 0) try t.out.print(t.a, " -> {s}", .{buffer[0..@intCast(n)]});
     }
     try t.out.add(t.a, "\n");
@@ -443,11 +495,11 @@ pub fn ls(t: *Tool) Error!u8 {
         'R' => deep = true,
         'L' => follow = true,
         '1', 'C' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
-    var files: std.ArrayList(Seen) = .empty;
-    var queue: std.ArrayList(Seen) = .empty;
+    var files: ArrayList(Seen) = .empty;
+    var queue: ArrayList(Seen) = .empty;
     const names: []const S = if (l.left().len == 0) &.{"."} else l.left();
     for (names) |name| {
         const s = (if (long and !follow) null else tool.stat(a, name)) orelse tool.lstat(a, name) orelse {
@@ -459,11 +511,12 @@ pub fn ls(t: *Tool) Error!u8 {
     const Order = struct {
         fn less(newer: bool, x: Seen, y: Seen) bool {
             if (newer and x.s.mtime != y.s.mtime) return x.s.mtime > y.s.mtime;
-            return std.mem.lessThan(u8, x.name, y.name);
+            return mem.lessThan(u8, x.name, y.name);
         }
+
         fn show(tt: *Tool, list: []Seen, with: bool, dir: ?S, newer: bool, reverse: bool) Error!void {
-            std.mem.sortUnstable(Seen, list, newer, less);
-            if (reverse) std.mem.reverse(Seen, list);
+            mem.sortUnstable(Seen, list, newer, less);
+            if (reverse) mem.reverse(Seen, list);
             for (list) |f| {
                 if (with) try tt.out.print(tt.a, "{d} ", .{f.s.ino});
                 if (dir) |in| try row(tt, in, f) else try tt.out.print(tt.a, "{s}\n", .{f.name});
@@ -471,14 +524,20 @@ pub fn ls(t: *Tool) Error!u8 {
         }
     };
     try Order.show(t, files.items, ids, if (long) "" else null, newest, back);
-    std.mem.sortUnstable(Seen, queue.items, newest, Order.less);
+    mem.sortUnstable(Seen, queue.items, newest, Order.less);
     const titles = names.len > 1;
     var at: usize = 0;
     while (at < queue.items.len) : (at += 1) {
         const dir = queue.items[at].name;
-        if (titles or at != 0) try t.out.print(a, "{s}{s}:\n", .{ if (at != 0 or files.items.len != 0) "\n" else "", dir });
-        var list: std.ArrayList(Seen) = .empty;
-        if (all) for ([_]S{ ".", ".." }) |name| try list.append(a, .{ .name = name, .s = tool.stat(a, try tool.join(a, dir, name)) orelse continue });
+        if (titles or at != 0) {
+            try t.out.print(a, "{s}{s}:\n", .{ if (at != 0 or files.items.len != 0) "\n" else "", dir });
+        }
+        var list: ArrayList(Seen) = .empty;
+        if (all) {
+            for ([_]S{ ".", ".." }) |name| {
+                try list.append(a, .{ .name = name, .s = tool.stat(a, try tool.join(a, dir, name)) orelse continue });
+            }
+        }
         for (tool.list(a, dir) catch {
             code = fault(t, dir);
             continue;
@@ -492,10 +551,12 @@ pub fn ls(t: *Tool) Error!u8 {
         try Order.show(t, list.items, ids, if (long) dir else null, newest, back);
         if (deep) {
             var put = at + 1;
-            for (list.items) |f| if (f.s.kind == .dir and !eql(f.name, ".") and !eql(f.name, "..")) {
-                try queue.insert(a, put, .{ .name = try tool.join(a, dir, f.name), .s = f.s });
-                put += 1;
-            };
+            for (list.items) |f| {
+                if (f.s.kind == .dir and !eql(f.name, ".") and !eql(f.name, "..")) {
+                    try queue.insert(a, put, .{ .name = try tool.join(a, dir, f.name), .s = f.s });
+                    put += 1;
+                }
+            }
         }
     }
     return code;
@@ -512,7 +573,7 @@ const Find = union(enum) {
     prune,
     delete,
     yes,
-    exec: struct { words: []const S, many: bool, files: *std.ArrayList(S) },
+    exec: struct { words: []const S, many: bool, files: *ArrayList(S) },
     not: *const Find,
     both: [2]*const Find,
     either: [2]*const Find,
@@ -543,7 +604,11 @@ const Find = union(enum) {
 
         fn all(p: *Parser) Error!*const Find {
             var l = try p.one();
-            while (p.at < p.args.len and !eql(p.args[p.at], "-o") and !eql(p.args[p.at], "-or") and !eql(p.args[p.at], ")")) {
+            while (p.at < p.args.len and
+                !eql(p.args[p.at], "-o") and
+                !eql(p.args[p.at], "-or") and
+                !eql(p.args[p.at], ")"))
+            {
                 if (eql(p.args[p.at], "-a") or eql(p.args[p.at], "-and")) p.at += 1;
                 l = try p.new(.{ .both = .{ l, try p.one() } });
             }
@@ -574,7 +639,7 @@ const Find = union(enum) {
                 return p.new(.yes);
             }
             if (eql(w, "-maxdepth") or eql(w, "-mindepth")) {
-                const n = std.fmt.parseInt(usize, try p.value(), 10) catch return error.Usage;
+                const n = fmt.parseInt(usize, try p.value(), 10) catch return error.Usage;
                 if (w[2] == 'a') p.most = n else p.least = n;
                 return p.new(.yes);
             }
@@ -596,9 +661,13 @@ const Find = union(enum) {
                 while (true) {
                     const x = try p.value();
                     if (!eql(x, ";") and !(eql(x, "+") and eql(p.args[p.at - 2], "{}"))) continue;
-                    const list = try p.t.a.create(std.ArrayList(S));
+                    const list = try p.t.a.create(ArrayList(S));
                     list.* = .empty;
-                    return p.new(.{ .exec = .{ .words = p.args[start .. p.at - 1], .many = eql(x, "+"), .files = list } });
+                    return p.new(.{ .exec = .{
+                        .words = p.args[start .. p.at - 1],
+                        .many = eql(x, "+"),
+                        .files = list,
+                    } });
                 }
             }
             return p.t.unsupported("{s}", .{w});
@@ -620,7 +689,10 @@ const Find = union(enum) {
                 else => t.unsupported("-type {c}", .{x}),
             },
             .newer => |s| return at.s.mtime > s.mtime,
-            .empty => return if (at.s.kind == .dir) (tool.list(t.a, at.file) catch return false).len == 0 else at.s.size == 0,
+            .empty => return if (at.s.kind == .dir)
+                (tool.list(t.a, at.file) catch return false).len == 0
+            else
+                at.s.size == 0,
             .print => try t.out.print(t.a, "{s}\n", .{at.file}),
             .print0 => try t.out.print(t.a, "{s}\x00", .{at.file}),
             .prune => at.prune.* = true,
@@ -633,7 +705,7 @@ const Find = union(enum) {
                     return true;
                 }
                 const words = try t.a.alloc(S, e.words.len);
-                for (words, e.words) |*to, w| to.* = try std.mem.replaceOwned(u8, t.a, w, "{}", at.file);
+                for (words, e.words) |*to, w| to.* = try mem.replaceOwned(u8, t.a, w, "{}", at.file);
                 return try command(t, words) == 0;
             },
             .not => |x| return !try x.is(at),
@@ -646,7 +718,9 @@ const Find = union(enum) {
     fn ends(f: *const Find, t: *Tool, code: *u8) Error!void {
         switch (f.*) {
             .exec => |e| if (e.many and e.files.items.len != 0) {
-                if (try command(t, try std.mem.concat(t.a, S, &.{ e.words[0 .. e.words.len - 1], e.files.items })) != 0) code.* = 1;
+                if (try command(t, try mem.concat(t.a, S, &.{ e.words[0 .. e.words.len - 1], e.files.items })) != 0) {
+                    code.* = 1;
+                }
             },
             .not => |x| try x.ends(t, code),
             .both, .either => |x| for (x) |one| try one.ends(t, code),
@@ -677,7 +751,14 @@ const Find = union(enum) {
 
 pub fn find(t: *Tool) Error!u8 {
     var n: usize = 0;
-    while (n < t.args.len and t.args[n].len != 0 and t.args[n][0] != '-' and t.args[n][0] != '!' and t.args[n][0] != '(') n += 1;
+    while (n < t.args.len and
+        t.args[n].len != 0 and
+        t.args[n][0] != '-' and
+        t.args[n][0] != '!' and
+        t.args[n][0] != '(')
+    {
+        n += 1;
+    }
     var p: Find.Parser = .{ .t = t, .args = t.args[n..] };
     const f = if (p.args.len == 0) try p.new(.yes) else try p.any();
     if (p.at != p.args.len) return error.Usage;
@@ -689,10 +770,10 @@ pub fn find(t: *Tool) Error!u8 {
 }
 
 pub fn quoted(a: tool.A, words: []const S) Error!S {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     for (words) |w| {
         try out.append(a, '\'');
-        try out.appendSlice(a, try std.mem.replaceOwned(u8, a, w, "'", "'\\''"));
+        try out.appendSlice(a, try mem.replaceOwned(u8, a, w, "'", "'\\''"));
         try out.appendSlice(a, "' ");
     }
     return out.items;
@@ -711,23 +792,23 @@ pub fn xargs(t: *Tool) Error!u8 {
     var empty = true;
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| switch (x) {
-        'n' => most = std.fmt.parseInt(usize, try l.value(), 10) catch return error.Usage,
+        'n' => most = fmt.parseInt(usize, try l.value(), 10) catch return error.Usage,
         '0' => zero = true,
         'r' => empty = false,
         'I' => put = try l.value(),
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     const text = try t.read("-") orelse return 1;
-    var words: std.ArrayList(S) = .empty;
+    var words: ArrayList(S) = .empty;
     if (zero or put != null) {
-        var it = std.mem.tokenizeScalar(u8, text, if (zero) 0 else '\n');
+        var it = mem.tokenizeScalar(u8, text, if (zero) 0 else '\n');
         while (it.next()) |w| try words.append(t.a, w);
     } else {
         var i: usize = 0;
         while (true) {
             while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
             if (i == text.len) break;
-            var w: std.ArrayList(u8) = .empty;
+            var w: ArrayList(u8) = .empty;
             var quote: u8 = 0;
             while (i < text.len and (quote != 0 or !std.ascii.isWhitespace(text[i]))) : (i += 1) {
                 const x = text[i];
@@ -748,14 +829,19 @@ pub fn xargs(t: *Tool) Error!u8 {
     if (put) |mark| {
         for (words.items) |w| {
             const line = try t.a.alloc(S, words_.len);
-            for (line, words_) |*to, x| to.* = try std.mem.replaceOwned(u8, t.a, x, mark, w);
+            for (line, words_) |*to, x| to.* = try mem.replaceOwned(u8, t.a, x, mark, w);
             if (try command(t, line) != 0) code = 123;
         }
         return code;
     }
     var at: usize = 0;
     while (at < words.items.len) : (at += most) {
-        if (try command(t, try std.mem.concat(t.a, S, &.{ words_, words.items[at..@min(at + most, words.items.len)] })) != 0) code = 123;
+        if (try command(
+            t,
+            try mem.concat(t.a, S, &.{ words_, words.items[at..@min(at + most, words.items.len)] }),
+        ) != 0) {
+            code = 123;
+        }
     }
     return code;
 }

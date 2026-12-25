@@ -14,31 +14,34 @@ const T = ty.Term;
 const E = h.Expr;
 const List = std.ArrayList;
 const Str = []const u8;
+const fmt = std.fmt;
+
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
+
 const Reader = struct {
-    text: []const u8,
+    text: Str,
     pos: usize = 0,
     a: std.mem.Allocator,
-    why: []const u8 = "",
+    why: Str = "",
 
-    fn fail(r: *Reader, why: []const u8) anyerror {
+    fn fail(r: *Reader, why: Str) anyerror {
         r.why = why;
         return error.BadCode;
     }
 
-    fn take(r: *Reader, s: []const u8) bool {
+    fn take(r: *Reader, s: Str) bool {
         if (!std.mem.startsWith(u8, r.text[r.pos..], s)) return false;
         r.pos += s.len;
         return true;
     }
 
-    fn expect(r: *Reader, s: []const u8) !void {
-        if (!r.take(s)) return r.fail(try std.fmt.allocPrint(r.a, "expected '{s}'", .{s}));
+    fn expect(r: *Reader, s: Str) !void {
+        if (!r.take(s)) return r.fail(try fmt.allocPrint(r.a, "expected '{s}'", .{s}));
     }
 
-    fn atom(r: *Reader) ![]const u8 {
+    fn atom(r: *Reader) !Str {
         const start = r.pos;
         while (r.pos < r.text.len) : (r.pos += 1) {
             const c = r.text[r.pos];
@@ -52,15 +55,15 @@ const Reader = struct {
         const start = r.pos;
         while (r.pos < r.text.len and std.ascii.isDigit(r.text[r.pos])) r.pos += 1;
         if (start == r.pos) return r.fail("expected decimal digits");
-        return std.fmt.parseInt(u128, r.text[start..r.pos], 10) catch {
+        return fmt.parseInt(u128, r.text[start..r.pos], 10) catch {
             r.pos = start;
             return r.fail("number too large");
         };
     }
 
-    fn quoted(r: *Reader) ![]const u8 {
+    fn quoted(r: *Reader) !Str {
         try r.expect("\"");
-        var out: std.ArrayList(u8) = .empty;
+        var out: List(u8) = .empty;
         var start = r.pos;
         while (r.pos < r.text.len) {
             const c = r.text[r.pos];
@@ -77,7 +80,7 @@ const Reader = struct {
                 try r.expect("u{");
                 const at = r.pos;
                 while (r.pos < r.text.len and std.ascii.isHex(r.text[r.pos])) r.pos += 1;
-                const cp = std.fmt.parseInt(u21, r.text[at..r.pos], 16) catch {
+                const cp = fmt.parseInt(u21, r.text[at..r.pos], 16) catch {
                     r.pos = at;
                     return r.fail("invalid Unicode escape");
                 };
@@ -135,10 +138,12 @@ const Builder = struct {
     terms: List(T) = .empty,
     resolutions: List(typed.Resolution) = .empty,
     extra: List(u32) = .empty,
+
     fn bad(b: *Builder, pos: usize, why: Str) anyerror {
         b.r.pos = pos;
         return b.r.fail(why);
     }
+
     fn node(b: *Builder, pos: usize, n: h.Node, t: T, res: typed.Resolution) !Value {
         const a = b.r.a;
         const i = std.math.cast(u32, b.nodes.items.len) orelse return b.bad(pos, "too many expressions");
@@ -147,6 +152,7 @@ const Builder = struct {
         try b.resolutions.append(a, res);
         return .{ .e = @fromBackingInt(i), .t = t, .pos = pos };
     }
+
     fn capture(b: *Builder, pos: usize) !Value {
         if (b.captures == null) {
             if (b.ts.tag(b.f) != .closure) return b.bad(pos, "capture needs a closure");
@@ -174,12 +180,15 @@ const Builder = struct {
         const held = b.held[i];
         if (by_ref and b.ts.tag(held) != .ref) return b.bad(pos, "missing capture reference");
         const value_type = if (by_ref) b.ts.get(held).ref.ty else held;
-        if (!eq(try b.r.quoted(), try @import("type_name.zig").of(b.queue, value_type))) return b.bad(pos, "wrong capture type");
+        if (!eq(try b.r.quoted(), try @import("type_name.zig").of(b.queue, value_type))) {
+            return b.bad(pos, "wrong capture type");
+        }
 
         const closure = try b.deref(try b.local(pos, 0, try b.reference(b.f)));
         const slot = try b.field(closure, .empty, i, held, pos);
         return if (by_ref) try b.deref(slot) else slot;
     }
+
     fn literal(b: *Builder, pos: usize, op: Str) !Value {
         if (eq(op, "bool")) {
             const truth = try b.r.atom();
@@ -201,7 +210,7 @@ const Builder = struct {
             try b.r.expect(" ");
             const p = std.meta.stringToEnum(ty.Prim, try b.r.atom()) orelse return b.bad(pos, "unknown float type");
             if (p != .f16 and p != .f32 and p != .f64 and p != .f128) return b.bad(pos, "expected float type");
-            _ = std.fmt.parseFloat(f64, text) catch return b.bad(pos, "invalid float");
+            _ = fmt.parseFloat(f64, text) catch return b.bad(pos, "invalid float");
             const sym = try b.queue.q.symbol(text);
             return b.node(pos, .{ .lit = .{ .float = .{ .text = sym, .suffix = p } } }, T.prim(p), .builtin);
         }
@@ -213,7 +222,8 @@ const Builder = struct {
         const suffix = std.meta.stringToEnum(ty.Prim, spelling);
         var lit: h.Lit = .{ .int = .{ .value = magnitude, .suffix = suffix, .negated = negative } };
         const t = if (suffix) |p| T.prim(p) else blk: {
-            const res = @import("../names/defs.zig").integerName(spelling) orelse return b.bad(pos, "unknown integer type");
+            const res = @import("../names/defs.zig").integerName(spelling) orelse
+                return b.bad(pos, "unknown integer type");
             const w = res.arbitrary_int;
             lit.int.width = w;
             break :blk try b.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } });
@@ -229,61 +239,85 @@ const Builder = struct {
         if (!negative) return v;
         return b.node(pos, .{ .unary = .{ .op = .neg, .value = v.e } }, t, .builtin);
     }
+
     fn of(queue: *Queue, g: []const ty.Arg) Builder {
-        return .{ .queue = queue, .ts = queue.ts, .f = g[0].term(), .args = g[2].term(), .r = .{ .text = "", .a = queue.scratch } };
+        return .{
+            .queue = queue,
+            .ts = queue.ts,
+            .f = g[0].term(),
+            .args = g[2].term(),
+            .r = .{ .text = "", .a = queue.scratch },
+        };
     }
+
     fn local(b: *Builder, pos: usize, i: u32, t: T) !Value {
         const l: h.Local = @fromBackingInt(i);
         var v = try b.node(pos, .{ .local = l }, t, .{ .local = l });
         v.place = true;
         return v;
     }
+
     fn field(b: *Builder, v: Value, name: ids.Symbol, i: u32, t: T, pos: usize) !Value {
         var out = try b.node(pos, .{ .field = .{ .value = v.e, .name = name } }, t, .{ .field = i });
         out.place = true;
         return out;
     }
+
     fn deref(b: *Builder, v: Value) !Value {
         var out = try b.node(v.pos, .{ .unary = .{ .op = .deref, .value = v.e } }, b.ts.get(v.t).ref.ty, .builtin);
         out.place = true;
         return out;
     }
+
     fn base(b: *Builder, x: Value) !Value {
         var v = x;
         while (b.ts.tag(v.t) == .ref) v = try b.deref(v);
         return v;
     }
+
     fn read(b: *Builder, v: Value) !Value {
         if (!v.place) return v;
         var table = types.infer.Table.codegen(b.r.a, b.ts);
         defer table.deinit();
         var solver = types.solve.Solver(@TypeOf(b.queue.q)).init(b.queue.q, &table, &b.queue.solve_cache, T.no_args);
         const copy = b.queue.q.lang(.copy) orelse return error.GapCopyTrait;
-        if ((try solver.prove(try solver.traitGoal(copy, try b.ts.list(&.{.of(.ty, v.t)})))).status != .yes) return b.bad(v.pos, "place is not Copy");
+        if ((try solver.prove(try solver.traitGoal(copy, try b.ts.list(&.{.of(.ty, v.t)})))).status != .yes) {
+            return b.bad(v.pos, "place is not Copy");
+        }
         return v;
     }
+
     fn fit(b: *Builder, x: Value, want: T) !Value {
         var v = x;
         while (v.t != want) {
             if (b.ts.tag(want) == .ref and b.ts.get(want).ref.mutability == .not and b.ts.get(want).ref.ty == v.t)
-                return b.node(v.pos, .{ .borrow = .{ .raw = false, .mutability = .not, .value = v.e } }, want, .builtin);
+                return b.node(
+                    v.pos,
+                    .{ .borrow = .{ .raw = false, .mutability = .not, .value = v.e } },
+                    want,
+                    .builtin,
+                );
             if (b.ts.tag(v.t) != .ref) return b.bad(x.pos, "type mismatch");
             v = try b.deref(v);
         }
         return b.read(v);
     }
+
     fn tuple(b: *Builder, t: T, pos: usize) ![]const ty.Arg {
         if (b.ts.tag(t) != .tuple) return b.bad(pos, "expected tuple");
         return b.ts.items(b.ts.get(t).tuple.elems);
     }
+
     fn index(b: *Builder, pos: usize, len: usize) !u32 {
         const n = try b.r.number();
         if (n >= len) return b.bad(pos, "index out of range");
         return @intCast(n);
     }
+
     fn reference(b: *Builder, t: T) !T {
         return b.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = .not, .ty = t } });
     }
+
     fn project(b: *Builder, pos: usize, depth: usize) !Value {
         const v = try b.base(try b.expr(depth));
         try b.r.expect(" ");
@@ -294,7 +328,7 @@ const Builder = struct {
             const fields = try b.tuple(v.t, pos);
             const i = try b.index(pos, fields.len);
             var buf: [10]u8 = undefined;
-            if (!eq(name, try std.fmt.bufPrint(&buf, "{d}", .{i}))) return b.bad(pos, "tuple field mismatch");
+            if (!eq(name, try fmt.bufPrint(&buf, "{d}", .{i}))) return b.bad(pos, "tuple field mismatch");
             return b.field(v, try q.symbol(name), i, fields[i].term(), pos);
         }
         if (b.ts.tag(v.t) != .adt) return b.bad(pos, "expected struct");
@@ -307,6 +341,7 @@ const Builder = struct {
         if (!eq(q.text(q.name(d)), name)) return b.bad(pos, "field name mismatch");
         return b.field(v, q.name(d), i, try b.queue.normalized(try q.typeOf(d), adt.args), pos);
     }
+
     fn call(b: *Builder, pos: usize, depth: usize, word: bool) anyerror!Value {
         const q = b.queue.q;
         var res: typed.Resolution = undefined;
@@ -325,7 +360,12 @@ const Builder = struct {
                 receiver = if (cl.kind == .fn_once) value else blk: {
                     const mutability: ty.Mutability = if (cl.kind == .fn_mut) .mut else .not;
                     const ref = try b.ts.make(.{ .ref = .{ .ty = t, .mutability = mutability, .region = .re_erased } });
-                    break :blk try b.node(pos, .{ .borrow = .{ .raw = false, .mutability = mutability, .value = value.e } }, ref, .builtin);
+                    break :blk try b.node(
+                        pos,
+                        .{ .borrow = .{ .raw = false, .mutability = mutability, .value = value.e } },
+                        ref,
+                        .builtin,
+                    );
                 };
             } else if (b.ts.tag(t) == .fn_def) {
                 target = t;
@@ -358,16 +398,25 @@ const Builder = struct {
             b.extra.items[start + i] = @backingInt(v.e);
         }
         if (b.r.take(" ")) return b.bad(pos, "extra argument");
-        const callee = receiver orelse try b.node(pos, .{ .path = &.{ .base = .expected, .args = &.{}, .rest = &.{} } }, target, res);
-        return b.node(pos, .{ .call = .{ .callee = callee.e, .args = .{ .start = @intCast(start), .len = @intCast(n) } } }, params[n].term(), res);
+        const callee = receiver orelse
+            try b.node(pos, .{ .path = &.{ .base = .expected, .args = &.{}, .rest = &.{} } }, target, res);
+        return b.node(
+            pos,
+            .{ .call = .{ .callee = callee.e, .args = .{ .start = @intCast(start), .len = @intCast(n) } } },
+            params[n].term(),
+            res,
+        );
     }
+
     fn integer(t: T) bool {
         const p = ty.primOf(t) orelse return false;
         return @backingInt(p) >= @backingInt(ty.Prim.i8) and @backingInt(p) <= @backingInt(ty.Prim.usize);
     }
+
     fn floating(t: T) bool {
         return t == T.prim(.f16) or t == T.prim(.f32) or t == T.prim(.f64) or t == T.prim(.f128);
     }
+
     fn binary(b: *Builder, pos: usize, depth: usize, op: h.Op) anyerror!Value {
         const x = try b.read(try b.base(try b.expr(depth)));
         try b.r.expect(" ");
@@ -390,6 +439,7 @@ const Builder = struct {
         };
         return b.node(pos, .{ .binary = .{ .op = op, .lhs = x.e, .rhs = y.e } }, result, .builtin);
     }
+
     fn expr(b: *Builder, depth: usize) anyerror!Value {
         const pos = b.r.pos;
         if (depth > 200) return b.r.fail("nesting exceeds 200");
@@ -400,6 +450,7 @@ const Builder = struct {
         try b.r.expect(")");
         return v;
     }
+
     fn parse(b: *Builder, pos: usize, depth: usize, op: Str) anyerror!Value {
         if (eq(op, "arg")) {
             const fields = try b.tuple(b.args, pos);
@@ -426,7 +477,9 @@ const Builder = struct {
                 if (!int and x.t != T.bool) return b.bad(pos, "invalid not");
                 return b.node(pos, .{ .unary = .{ .op = .not, .value = x.e } }, x.t, .builtin);
             }
-            if (!floating(x.t) and (!int or !(try @import("bits.zig").int(b.ts, x.t)).signed)) return b.bad(pos, "invalid negation");
+            if (!floating(x.t) and (!int or !(try @import("bits.zig").int(b.ts, x.t)).signed)) {
+                return b.bad(pos, "invalid negation");
+            }
             return b.node(pos, .{ .unary = .{ .op = .neg, .value = x.e } }, x.t, .builtin);
         }
         inline for (comptime std.enums.values(h.Op)) |kind| {
@@ -442,10 +495,15 @@ const Builder = struct {
         }
         return b.literal(pos, op);
     }
+
     fn programText(b: *Builder, def: ids.Def, p: T) anyerror!Str {
         const q = b.queue.q;
-        const d = try reach.programItem(q, b.ts, def, .assoc_const, "TEXT") orelse return b.r.fail("missing Program::TEXT");
-        const item_key: @FieldType(@FieldType(@import("../flow/graph.zig").Constant, "value"), "item") = .{ .def = d, .args = try b.ts.list(&.{.of(.ty, p)}) };
+        const d = try reach.programItem(q, b.ts, def, .assoc_const, "TEXT") orelse
+            return b.r.fail("missing Program::TEXT");
+        const item_key: @FieldType(
+            @FieldType(@import("../flow/graph.zig").Constant, "value"),
+            "item",
+        ) = .{ .def = d, .args = try b.ts.list(&.{.of(.ty, p)}) };
         try b.queue.evaluate(item_key);
         const value = b.queue.pool.items.get(item_key).?;
         if (value.t != try b.reference(T.prim(.str))) return b.r.fail("TEXT must be &str");
@@ -454,9 +512,12 @@ const Builder = struct {
         if (len == 0) return "";
         const data = b.queue.pool.image(image.link(0) orelse return b.r.fail("missing TEXT data"));
         const start = try image.word(0);
-        if (start > data.bytes.len or len > data.bytes.len - start or !data.whole(start, len)) return b.r.fail("invalid TEXT slice");
+        if (start > data.bytes.len or len > data.bytes.len - start or !data.whole(start, len)) {
+            return b.r.fail("invalid TEXT slice");
+        }
         return data.bytes[start..][0..len];
     }
+
     fn generate(b: *Builder, key: T, result: T, signature: ty.FnShape) anyerror!void {
         const a = b.r.a;
         const q = b.queue.q;
@@ -483,11 +544,52 @@ const Builder = struct {
         }
         const origins = try a.alloc(h.Origin, b.nodes.items.len);
         @memset(origins, origin);
-        const body: h.Body = .{ .owner = d, .params = &params, .value = root.e, .locals = &locals, .pats = &pats, .pat_origins = &.{ origin, origin }, .exprs = b.nodes.items, .expr_origins = origins, .extra = b.extra.items, .ty_nodes = &.{}, .arms = &.{}, .stmts = &.{}, .field_inits = &.{}, .field_pats = &.{}, .edition = home.options.edition };
+        const body: h.Body = .{
+            .owner = d,
+            .params = &params,
+            .value = root.e,
+            .locals = &locals,
+            .pats = &pats,
+            .pat_origins = &.{ origin, origin },
+            .exprs = b.nodes.items,
+            .expr_origins = origins,
+            .extra = b.extra.items,
+            .ty_nodes = &.{},
+            .arms = &.{},
+            .stmts = &.{},
+            .field_inits = &.{},
+            .field_pats = &.{},
+            .edition = home.options.edition,
+        };
         const at = try a.alloc(u32, origins.len + 1);
         @memset(at, 0);
-        const t: typed.Typed = .{ .args = b.ts.get(key).fn_def.args, .expr_ty = b.terms.items, .resolution = b.resolutions.items, .adjust_at = at, .adjusts = &.{}, .local_ty = &inputs, .pat_ty = &inputs, .pat_derefs = &.{ &.{}, &.{} }, .pat_resolution = &.{ .builtin, .builtin }, .pat_mode = &.{ .move, .move }, .ty_nodes = &.{}, .closures = &.{}, .annotations = &.{}, .faults = &.{} };
-        const flow = try flows.runWithItems(a, b.ts, q, &b.queue.proof_cache, &body, &t, result, home.options.edition, false);
+        const t: typed.Typed = .{
+            .args = b.ts.get(key).fn_def.args,
+            .expr_ty = b.terms.items,
+            .resolution = b.resolutions.items,
+            .adjust_at = at,
+            .adjusts = &.{},
+            .local_ty = &inputs,
+            .pat_ty = &inputs,
+            .pat_derefs = &.{ &.{}, &.{} },
+            .pat_resolution = &.{ .builtin, .builtin },
+            .pat_mode = &.{ .move, .move },
+            .ty_nodes = &.{},
+            .closures = &.{},
+            .annotations = &.{},
+            .faults = &.{},
+        };
+        const flow = try flows.runWithItems(
+            a,
+            b.ts,
+            q,
+            &b.queue.proof_cache,
+            &body,
+            &t,
+            result,
+            home.options.edition,
+            false,
+        );
         if (flow == .fault) return b.bad(root.pos, @tagName(flow.fault.code));
         const family = try flows.stored.keep(b.queue.a, .stays, a, b.ts, q, flow.body, &.{});
         const stored = try b.queue.a.create(flows.stored.Stored);
@@ -495,6 +597,7 @@ const Builder = struct {
         try b.queue.made.put(b.queue.a, key, .{ .body = stored, .signature = signature });
         b.queue.origins.made.made(q.reads, key);
     }
+
     fn instance(b: *Builder, d: ids.Def, g: []const ty.Arg) anyerror!T {
         const p = g[1].term();
         const result = g[3].term();
@@ -506,9 +609,20 @@ const Builder = struct {
         if (b.queue.madeOf(key) != null) return key;
         const sig = try b.queue.fnShape((try q.signature(d)).sig, try b.ts.list(g));
         const params = sig.items(b.ts);
-        if (params.len != 3 or params[0].term() != try b.reference(b.f) or params[1].term() != b.args or params[2].term() != result) return b.r.fail("invalid blaze_code_run signature");
-        const words = try reach.programItem(q, b.ts, d, .assoc_type, "Words") orelse return b.r.fail("missing Program::Words");
-        const projection = try b.ts.make(.{ .alias = .{ .kind = .projection, .def = words, .args = try b.ts.list(&.{g[1]}) } });
+        if (params.len != 3 or
+            params[0].term() != try b.reference(b.f) or
+            params[1].term() != b.args or
+            params[2].term() != result)
+        {
+            return b.r.fail("invalid blaze_code_run signature");
+        }
+        const words = try reach.programItem(q, b.ts, d, .assoc_type, "Words") orelse
+            return b.r.fail("missing Program::Words");
+        const projection = try b.ts.make(.{ .alias = .{
+            .kind = .projection,
+            .def = words,
+            .args = try b.ts.list(&.{g[1]}),
+        } });
         b.words = try b.tuple(try b.queue.normalized(projection, T.no_args), 0);
         try b.generate(key, result, sig);
         return key;

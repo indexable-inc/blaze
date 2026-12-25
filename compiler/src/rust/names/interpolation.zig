@@ -7,12 +7,13 @@ const Place = @import("defs.zig").Place;
 const Str = []const u8;
 const A = std.mem.Allocator;
 const Near = @import("../../store/near.zig").Near;
+const mem = std.mem;
 const Hole = struct { start: usize, end: usize, generated: usize = 0 };
 const Call = struct { bytes: Str, holes: []Hole, template: Str };
 
 fn escapeEnd(raw: Str, i: usize) !usize {
-    if (std.mem.startsWith(u8, raw[i..], "\\u{"))
-        return (std.mem.findScalarPos(u8, raw, i + 3, '}') orelse return error.BadEscape) + 1;
+    if (mem.startsWith(u8, raw[i..], "\\u{"))
+        return (mem.findScalarPos(u8, raw, i + 3, '}') orelse return error.BadEscape) + 1;
     if (i + 1 >= raw.len) return error.BadEscape;
     if (raw[i + 1] == 'x') {
         if (i + 4 >= raw.len) return error.BadEscape;
@@ -74,7 +75,7 @@ fn split(a: A, raw: Str) !Call {
                     if (raw[i] == '}') return error.Unbalanced;
                     try bytes.append(a, '{');
                     const end = try expressionEnd(raw, i + 1);
-                    if (std.mem.trim(u8, raw[i + 1 .. end], " \t\n\r").len == 0) return error.EmptyHole;
+                    if (mem.trim(u8, raw[i + 1 .. end], " \t\n\r").len == 0) return error.EmptyHole;
                     try holes.append(a, .{ .start = i + 1, .end = end });
                     i = end;
                     while (i < raw.len and raw[i] != '}') {
@@ -109,7 +110,9 @@ fn provider(c: *Crate) !?ids.Def {
     for (c.foreign.items) |maybe| {
         const lib = maybe orelse continue;
         if (!c.loads(lib.options.id)) continue;
-        for (lib.diagnosticItems()) |item| if (item.name == key and lib.column(item.def, .kind) == .macro) return item.def;
+        for (lib.diagnosticItems()) |item| {
+            if (item.name == key and lib.column(item.def, .kind) == .macro) return item.def;
+        }
     }
     return null;
 }
@@ -128,7 +131,12 @@ fn valid(c: *Crate, p: Place, args: @import("../syntax/tree.zig").Range) !bool {
         defer c.scratch.rewind(mark);
         const parsed = try @import("../syntax/parse.zig").parse(c.scratch.allocator(), &v.tokens, .expr, first);
         if (parsed.tree.faults().len != 0 or parsed.end != close or parsed.remainder != null) {
-            try c.issues.append(c.a, .{ .place = p, .token = @fromBackingInt(first), .code = .syntax, .text = "write one complete expression inside the braces" });
+            try c.issues.append(c.a, .{
+                .place = p,
+                .token = @fromBackingInt(first),
+                .code = .syntax,
+                .text = "write one complete expression inside the braces",
+            });
             return false;
         }
         comma = close + 1;
@@ -148,9 +156,10 @@ pub fn expand(c: *Crate, owner: ids.Def, p: Place) !void {
     };
     const d = try provider(c) orelse return c.fault(p, .unresolved_macro, "format");
     // Put the marker last so the byte offsets of the arguments stay relative to format!.
-    const bytes = try std.mem.concat(c.work, u8, &.{ "(", call.bytes, ",||", call.template, ")" });
+    const bytes = try mem.concat(c.work, u8, &.{ "(", call.bytes, ",||", call.template, ")" });
     for (call.holes) |*hole| hole.generated += 1;
-    const pair = try parseCall(c, p, token, .{ .bytes = bytes, .holes = call.holes, .template = call.template }) orelse return;
+    const pair = try parseCall(c, p, token, .{ .bytes = bytes, .holes = call.holes, .template = call.template }) orelse
+        return;
     const tr = c.ast(pair.buffer);
     const invocation: Place = .{ .buffer = pair.buffer, .node = tr.list(tr.as(.expr_tuple, pair.node).elems)[0] };
     const tree = c.ast(invocation.buffer);
@@ -216,7 +225,7 @@ test "rust.names text holes preserve expressions and leave escapes for format_ar
 test "rust.names text expands at the literal through the library macro and builtin" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "lib")) return
+            if (mem.eql(u8, file, "lib")) return
             \\#![no_core] pub mod pre { pub mod rust_2024 {} }
             \\#[prelude_import] use crate::pre::rust_2024::*;
             \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
@@ -234,9 +243,22 @@ test "rust.names text expands at the literal through the library macro and built
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     const front = @import("crate.zig");
-    const lib = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "std", .file = "lib", .read = fixture.read, .edition = .rust2024 });
+    const lib = try front.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "std",
+        .file = "lib",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
     try t.expectEqual(0, lib.faults().len);
-    const Case = struct { source: Str, edition: ids.Edition = .blaze2027, code: ?@import("defs.zig").Code = null, message: ?Str = null, library: bool = true };
+    const Case = struct {
+        source: Str,
+        edition: ids.Edition = .blaze2027,
+        code: ?@import("defs.zig").Code = null,
+        message: ?Str = null,
+        library: bool = true,
+    };
     for ([_]Case{
         .{ .source =
         \\use std::shadow as format;
@@ -245,12 +267,24 @@ test "rust.names text expands at the literal through the library macro and built
         },
         .{ .source = "fn f(n:u8){f\"{n} {n + missing:>4}\";}", .code = .unresolved_path, .message = "missing" },
         .{ .source = "fn f(){f\"{}\";}", .code = .syntax, .message = "write the value inside the braces" },
-        .{ .source = "fn f(){f\"{1 +}\";}", .code = .syntax, .message = "write one complete expression inside the braces" },
+        .{
+            .source = "fn f(){f\"{1 +}\";}",
+            .code = .syntax,
+            .message = "write one complete expression inside the braces",
+        },
         .{ .source = "fn f(){f\"x\";}", .library = false, .code = .unresolved_macro, .message = "format" },
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .rust2024, .code = .syntax },
         .{ .source = "fn f(){f\"x\";}", .library = false, .edition = .blaze, .code = .syntax },
     }) |case| {
-        const c = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "client", .file = case.source, .read = fixture.read, .edition = case.edition, .libraries = if (case.library) &.{&lib} else &.{} });
+        const c = try front.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "client",
+            .file = case.source,
+            .read = fixture.read,
+            .edition = case.edition,
+            .libraries = if (case.library) &.{&lib} else &.{},
+        });
         errdefer std.debug.print("{s}\n", .{case.source});
         if (case.code) |code| {
             try t.expect(c.faults().len != 0);
@@ -259,7 +293,7 @@ test "rust.names text expands at the literal through the library macro and built
             if (case.message) |message| try t.expectEqualStrings(message, fault.text);
             if (code == .unresolved_path) {
                 const spot = try c.find(fault.place, @backingInt(fault.token)) orelse return error.NoHoleSpan;
-                try t.expectEqual(std.mem.indexOf(u8, case.source, "missing").?, spot.offset);
+                try t.expectEqual(mem.indexOf(u8, case.source, "missing").?, spot.offset);
                 try t.expectEqual("missing".len, spot.len);
             }
         } else {

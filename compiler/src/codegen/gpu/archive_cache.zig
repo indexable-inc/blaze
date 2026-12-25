@@ -11,6 +11,8 @@ const Runtime = msl.Runtime;
 const Io = std.Io;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
+const fmt = std.fmt;
+const testing = std.testing;
 const apple = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
 /// Canonical input is the deterministic lowering of the verified SSA,
@@ -44,13 +46,20 @@ fn new(r: Runtime, cls: msl.Str) !Obj {
 }
 
 fn url(r: Runtime, path: msl.Str) !Obj {
-    return r.send(?Obj, r.class("NSURL") orelse return error.MissingNSURL, "fileURLWithPath:", .{try r.string(path)}) orelse error.InvalidURL;
+    return r.send(
+        ?Obj,
+        r.class("NSURL") orelse return error.MissingNSURL,
+        "fileURLWithPath:",
+        .{try r.string(path)},
+    ) orelse error.InvalidURL;
 }
 
 const Loaded = struct { state: Obj, hit: bool };
 
 fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, root: Bytes) !Loaded {
-    if (std.mem.indexOfScalar(u8, source, 0) != null or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidMetalSource;
+    if (std.mem.indexOfScalar(u8, source, 0) != null or std.mem.indexOfScalar(u8, name, 0) != null) {
+        return error.InvalidMetalSource;
+    }
     const pool = r.push();
     defer r.pop(pool);
     var err: ?Obj = null;
@@ -60,15 +69,21 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
     defer a.free(src);
     const entry = try a.dupeSentinel(u8, name, 0);
     defer a.free(entry);
-    const lib = r.send(?Obj, dev, "newLibraryWithSource:options:error:", .{ try r.string(src.ptr), @as(?Obj, null), &err }) orelse return r.failure(err);
+    const lib = r.send(?Obj, dev, "newLibraryWithSource:options:error:", .{
+        try r.string(src.ptr),
+        @as(?Obj, null),
+        &err,
+    }) orelse return r.failure(err);
     defer r.release(lib);
-    const func = r.send(?Obj, lib, "newFunctionWithName:", .{try r.string(entry.ptr)}) orelse return error.MissingFunction;
+    const func = r.send(?Obj, lib, "newFunctionWithName:", .{try r.string(entry.ptr)}) orelse
+        return error.MissingFunction;
     defer r.release(func);
     const compute = try new(r, "MTLComputePipelineDescriptor");
     defer r.release(compute);
     r.send(void, compute, "setComputeFunction:", .{func});
     if (!supportsArchives(r, dev)) {
-        const state = r.send(?Obj, dev, "newComputePipelineStateWithFunction:error:", .{ func, &err }) orelse return r.failure(err);
+        const state = r.send(?Obj, dev, "newComputePipelineStateWithFunction:error:", .{ func, &err }) orelse
+            return r.failure(err);
         return .{ .state = state, .hit = false };
     }
     const device = r.utf8(r.send(Obj, dev, "name", .{}));
@@ -76,7 +91,7 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
     const version = r.utf8(r.send(Obj, info, "operatingSystemVersionString", .{}));
     const target = hash(&(hash("metal-aarch64") ++ hash(version)));
     const key = blobKey(source, name, &target, device);
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}.metallib", .{ root, std.fmt.bytesToHex(key.valId(), .lower) }, 0);
+    const path = try fmt.allocPrintSentinel(a, "{s}/{s}.metallib", .{ root, fmt.bytesToHex(key.valId(), .lower) }, 0);
     defer a.free(path);
     const hit = if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| blk: {
         if (stat.kind != .file or stat.size == 0) return error.InvalidArchive;
@@ -88,14 +103,17 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
     const descriptor = try new(r, "MTLBinaryArchiveDescriptor");
     defer r.release(descriptor);
     if (hit) r.send(void, descriptor, "setUrl:", .{try url(r, path.ptr)});
-    const archive = r.send(?Obj, dev, "newBinaryArchiveWithDescriptor:error:", .{ descriptor, &err }) orelse return r.failure(err);
+    const archive = r.send(?Obj, dev, "newBinaryArchiveWithDescriptor:error:", .{ descriptor, &err }) orelse
+        return r.failure(err);
     defer r.release(archive);
 
     if (!hit) {
-        if (!r.send(bool, archive, "addComputePipelineFunctionsWithDescriptor:error:", .{ compute, &err })) return r.failure(err);
+        if (!r.send(bool, archive, "addComputePipelineFunctionsWithDescriptor:error:", .{ compute, &err })) {
+            return r.failure(err);
+        }
         var nonce: [16]u8 = undefined;
         io.random(&nonce);
-        const tmp = try std.fmt.allocPrintSentinel(a, "{s}/{s}.tmp", .{ root, std.fmt.bytesToHex(nonce, .lower) }, 0);
+        const tmp = try fmt.allocPrintSentinel(a, "{s}/{s}.tmp", .{ root, fmt.bytesToHex(nonce, .lower) }, 0);
         defer a.free(tmp);
         errdefer Io.Dir.cwd().deleteFile(io, tmp) catch |e| std.log.warn("archive cleanup: {s}", .{@errorName(e)});
         if (!r.send(bool, archive, "serializeToURL:error:", .{ try url(r, tmp.ptr), &err })) return r.failure(err);
@@ -104,22 +122,34 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
     const list = r.send(Obj, r.class("NSArray") orelse return error.NoNSArray, "arrayWithObject:", .{archive});
     r.send(void, compute, "setBinaryArchives:", .{list});
     // MTLPipelineOptionFailOnBinaryArchiveMiss prevents a hidden recompile.
-    const state = r.send(?Obj, dev, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ compute, @as(usize, 4), @as(?Obj, null), &err }) orelse return r.failure(err);
+    const state = r.send(?Obj, dev, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{
+        compute,
+        @as(usize, 4),
+        @as(?Obj, null),
+        &err,
+    }) orelse return r.failure(err);
     return .{ .state = state, .hit = hit };
 }
 
 pub fn benchmark() !void {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cache: artifacts.ArtifactCache = .{ .a = a, .io = io, .dir = tmp.dir };
     const k = blobKey("source", "f", "sm_80", "device");
     try cache.put(k, "blob", false);
     var hit = (try cache.get(k)) orelse return error.MissingBlob;
     defer hit.deinit();
-    try std.testing.expectEqualStrings("blob", hit.bytes);
-    for ([_]artifacts.Key{ blobKey("other", "f", "sm_80", "device"), blobKey("source", "g", "sm_80", "device"), blobKey("source", "f", "sm_90", "device"), blobKey("source", "f", "sm_80", "other") }) |miss| try std.testing.expect(try cache.get(miss) == null);
+    try testing.expectEqualStrings("blob", hit.bytes);
+    for ([_]artifacts.Key{
+        blobKey("other", "f", "sm_80", "device"),
+        blobKey("source", "g", "sm_80", "device"),
+        blobKey("source", "f", "sm_90", "device"),
+        blobKey("source", "f", "sm_80", "other"),
+    }) |miss| {
+        try testing.expect(try cache.get(miss) == null);
+    }
     if (!apple) return;
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
@@ -134,19 +164,24 @@ pub fn benchmark() !void {
     // Fresh entry point avoids accidentally timing Metal's system cache twice.
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
-    const entry = "probe" ++ std.fmt.bytesToHex(nonce, .lower);
-    const source = "#include <metal_stdlib>\nusing namespace metal; kernel void " ++ entry ++ "(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = 3u*i; }";
+    const entry = "probe" ++ fmt.bytesToHex(nonce, .lower);
+    const source = "#include <metal_stdlib>\nusing namespace metal; kernel void " ++
+        entry ++
+        "(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = 3u*i; }";
     const start = Io.Clock.awake.now(io);
     const cold = try load(a, io, r, dev, source, entry, root);
     const mid = Io.Clock.awake.now(io);
     r.release(cold.state);
-    try std.testing.expect(!cold.hit);
+    try testing.expect(!cold.hit);
     const restart = Io.Clock.awake.now(io);
     const warm = try load(a, io, r, dev, source, entry, root);
     const end = Io.Clock.awake.now(io);
     defer r.release(warm.state);
-    try std.testing.expect(warm.hit);
-    std.debug.print("Metal cold_compile_us={d} warm_archive_us={d}\n", .{ start.durationTo(mid).toMicroseconds(), restart.durationTo(end).toMicroseconds() });
+    try testing.expect(warm.hit);
+    std.debug.print("Metal cold_compile_us={d} warm_archive_us={d}\n", .{
+        start.durationTo(mid).toMicroseconds(),
+        restart.durationTo(end).toMicroseconds(),
+    });
 }
 
 const gpu = @import("mod.zig");

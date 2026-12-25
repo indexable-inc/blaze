@@ -11,7 +11,10 @@ const T = ty.Term;
 const E = h.Expr;
 const pattern = @import("pattern.zig").pattern;
 const reference = @import("ops.zig").reference;
-const Step = std.meta.Child(@FieldType(t.Capture, "path"));
+const operator = @import("operator.zig");
+const ArrayList = std.ArrayList;
+const meta = std.meta;
+const Step = meta.Child(@FieldType(t.Capture, "path"));
 
 const Use = struct {
     local: h.Local,
@@ -34,17 +37,17 @@ const Open = struct {
     /// What its place asked for. Goals took this for the kind.
     asked: ?ty.ClosureKind,
     /// How these borrow the closure depends on its kind.
-    calls: std.ArrayList(struct { at: E, callee: E, ty: T }) = .empty,
+    calls: ArrayList(struct { at: E, callee: E, ty: T }) = .empty,
 };
 
 pub const State = struct {
-    closures: std.ArrayList(t.Closure) = .empty,
+    closures: ArrayList(t.Closure) = .empty,
     index: IdMap(ids.Def, usize) = .empty,
     scope: ?*Scope = null,
     mentioned: IdMap(ids.Def, void) = .empty,
     copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
     /// An inner closure is before the one around it, and each before those that can hold it.
-    open: std.ArrayList(Open) = .empty,
+    open: ArrayList(Open) = .empty,
     waiting: IdMap(ids.Def, usize) = .empty,
     /// The body is checked: a type without a name now never gets one, and `finish` reports it.
     ended: bool = false,
@@ -79,12 +82,12 @@ pub const Scope = struct {
     /// The patterns that take a place apart, by its expression. They, not the place, decide what moves.
     patterns: IdMap(E, []const h.Pat) = .empty,
     locals: IdMap(h.Local, void) = .empty,
-    uses: std.ArrayList(Use) = .empty,
+    uses: ArrayList(Use) = .empty,
 
     outer: ?*Scope,
-    chain: std.ArrayList(E) = .empty,
+    chain: ArrayList(E) = .empty,
     changes: Changes,
-    given: std.ArrayList(Use) = .empty,
+    given: ArrayList(Use) = .empty,
     /// The first use that asks for more than a shared call may do, and how rustc names it.
     exceeds: ?struct { at: E, code: t.Code } = null,
 
@@ -123,7 +126,12 @@ pub const Scope = struct {
         }
         const start = s.chain.items.len;
         try s.chain.appendSlice(c.a, c.stack[i..c.depth]);
-        try s.uses.append(c.a, .{ .local = l, .start = start, .end = s.chain.items.len, .parent = if (i > 0) c.stack[i - 1] else null });
+        try s.uses.append(c.a, .{
+            .local = l,
+            .start = start,
+            .end = s.chain.items.len,
+            .parent = if (i > 0) c.stack[i - 1] else null,
+        });
     }
 };
 
@@ -135,13 +143,21 @@ fn references(c: anytype, whole: T) usize {
     return n;
 }
 
-fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure, around: ?*std.ArrayList(Use)) anyerror!void {
+fn capture(
+    c: anytype,
+    e: E,
+    s: *Scope,
+    changes: *Changes,
+    x: *const h.Closure,
+    out: *t.Closure,
+    around: ?*ArrayList(Use),
+) anyerror!void {
     if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
     var places: Places = .{};
     try changes.read(c);
-    var path: std.ArrayList(usize) = .empty;
-    var uses: std.ArrayList(Use) = .empty;
+    var path: ArrayList(usize) = .empty;
+    var uses: ArrayList(Use) = .empty;
     for (s.uses.items) |use| if (use.later) |inner| {
         if (!c.lambda.ended) return error.UnresolvedCapture;
         try uses.appendSlice(c.a, inner.given.items);
@@ -149,9 +165,15 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
     const started = out.kind;
     for (uses.items) |use| {
         defer if (out.kind != started and s.exceeds == null) {
-            s.exceeds = .{ .at = if (use.nested == null) s.chain.items[use.end - 1] else e, .code = if (out.kind == .fn_once)
-                (if (x.kind == .async_closure) .closure_kind else .moved_capture)
-            else if (use.nested == null and assigns(c, use, s.chain.items[use.start])) .fixed_assignment else .fixed_borrow };
+            s.exceeds = .{
+                .at = if (use.nested == null) s.chain.items[use.end - 1] else e,
+                .code = if (out.kind == .fn_once)
+                    (if (x.kind == .async_closure) .closure_kind else .moved_capture)
+                else if (use.nested == null and assigns(c, use, s.chain.items[use.start]))
+                    .fixed_assignment
+                else
+                    .fixed_borrow,
+            };
         };
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
@@ -189,9 +211,9 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             const op = c.b.exprs[idx];
             const steps = changes.derefs.get(s.chain.items[i + 1]);
             var left = if (steps) |d| d.n else 0;
-            while (c.ts.tag(base) == .ref or (op != .unary and left != 0 and @import("operator.zig").contents(c, base) != null)) {
+            while (c.ts.tag(base) == .ref or (op != .unary and left != 0 and operator.contents(c, base) != null)) {
                 left -|= 1;
-                const boxed = @import("operator.zig").contents(c, base);
+                const boxed = operator.contents(c, base);
                 const target = boxed orelse c.table.shallow(c.ts.field(base, .ref, .ty));
                 if (precise and !x.by_move) {
                     id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, target);
@@ -202,7 +224,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
                 base = target;
                 if (op == .unary) break;
             } else if (op == .unary) {
-                if (@import("operator.zig").contents(c, base)) |target| {
+                if (operator.contents(c, base)) |target| {
                     if (precise and !x.by_move) {
                         id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, target);
                     } else precise = false;
@@ -218,10 +240,12 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
                 raw = true;
                 break;
             }
-            if (steps) |d| if (!d.open) {
-                precise = false;
-                called = true;
-            };
+            if (steps) |d| {
+                if (!d.open) {
+                    precise = false;
+                    called = true;
+                }
+            }
             if (op == .index) {
                 precise = false;
                 measured = true;
@@ -235,7 +259,13 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
                     const adt = try c.q.adt(c.ts.field(base, .adt, .def));
                     precise = adt.kind == .struct_ and adt.repr.pack == null;
                 }
-                if (precise) id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = c.resolution[idx].field }, value);
+                if (precise) {
+                    id = try places.intern(
+                        c.a,
+                        .{ .local = use.local, .parent = id, .field = c.resolution[idx].field },
+                        value,
+                    );
+                }
             }
             base = value;
         }
@@ -246,24 +276,29 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const last = s.chain.items[use.start];
         var borrow = changes.borrows.get(last);
         var follows: usize = if (changes.derefs.get(last)) |d| d.n else 0;
-        if (changes.derefs.get(last)) |d| if (!d.open) {
-            called = true;
-        };
-        // A cast from a reference lends what the reference points at. `lateCasts` writes the steps, and has not run yet.
-        if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
-            .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
-                .ptr => |to| if (as.value == last) {
-                    follows = 1;
-                    borrow = to.mutability;
-                },
-                .ref => |to| if (as.value == last) {
-                    follows = 1 + (references(c, base) -| references(c, c.expr_ty[@backingInt(parent)]));
-                    borrow = to.mutability;
+        if (changes.derefs.get(last)) |d| {
+            if (!d.open) {
+                called = true;
+            }
+        }
+        // A cast from a reference lends what the reference points at. `lateCasts` writes the steps, and has not run
+        // yet.
+        if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) {
+            if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
+                .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
+                    .ptr => |to| if (as.value == last) {
+                        follows = 1;
+                        borrow = to.mutability;
+                    },
+                    .ref => |to| if (as.value == last) {
+                        follows = 1 + (references(c, base) -| references(c, c.expr_ty[@backingInt(parent)]));
+                        borrow = to.mutability;
+                    },
+                    else => {},
                 },
                 else => {},
-            },
-            else => {},
-        };
+            };
+        }
         for (0..follows) |_| {
             // A pointer is followed, not borrowed, and no place behind it is captured.
             if (c.ts.tag(base) == .ptr) indirect = true;
@@ -326,7 +361,7 @@ fn suspend_(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure,
         if (pat != .bind) return error.AsyncParameterPattern;
         cap.* = .{ .local = pat.bind.local, .mode = .by_value, .ty = input.term(), .path = &.{} };
     }
-    const Taken = std.meta.Child(@TypeOf(out.taken));
+    const Taken = meta.Child(@TypeOf(out.taken));
     const taken = try c.a.alloc(Taken, inside.captures.len);
     out.moved = null;
     for (captures[x.params.len..], taken, inside.captures, 0..) |*cap, *from, own, i| {
@@ -343,12 +378,13 @@ fn suspend_(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure,
     out.task = task;
     out.taken = taken;
 }
+
 /// The way to `place` from the captures of the closure that `out` describes.
-fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture) !std.meta.Child(@TypeOf(out.taken)) {
+fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture) !meta.Child(@TypeOf(out.taken)) {
     for (out.captures, 0..) |cap, i| {
         if (cap.local != place.local or cap.path.len > place.path.len) continue;
         if (for (cap.path, place.path[0..cap.path.len]) |x, y| {
-            if (std.meta.activeTag(x) != std.meta.activeTag(y) or x == .field and x.field.index != y.field.index) break true;
+            if (meta.activeTag(x) != meta.activeTag(y) or x == .field and x.field.index != y.field.index) break true;
         } else false) continue;
         const rest = place.path[cap.path.len..];
         const by_ref = cap.mode == .by_ref;
@@ -364,7 +400,7 @@ fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture
                 if (c.ts.tag(at) == .ref) {
                     shared = shared or c.ts.field(at, .ref, .mutability) == .not;
                     at = c.table.shallow(c.ts.field(at, .ref, .ty));
-                } else at = c.table.shallow(@import("operator.zig").contents(c, at) orelse return error.CapturedPlace);
+                } else at = c.table.shallow(operator.contents(c, at) orelse return error.CapturedPlace);
             },
             .field => |f| {
                 if (f.variant != 0) return error.CapturedPlace;
@@ -383,10 +419,16 @@ fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture
 /// In `bound` each lifetime left out has a place in the closure's binder, so that an alias that names one twice
 /// has one: the first `late` places are those of the function around, and `next` is the first free one.
 const Said = struct { value: T, raw: T, bound: T };
+
 fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), late: usize, next: *u32) !Said {
     const bound_ = try c.lowered(node, next);
     const known = try c.a.alloc(ty.Arg, next.*);
-    for (known, 0..) |*arg, i| arg.* = .of(.region, if (i < late) try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } }) else .re_erased);
+    for (known, 0..) |*arg, i| {
+        arg.* = .of(
+            .region,
+            if (i < late) try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } }) else .re_erased,
+        );
+    }
     const raw = try fold.open(c.ts, bound_, try c.ts.list(known));
     return .{ .value = try c.noted(node, raw, on), .raw = raw, .bound = bound_ };
 }
@@ -404,8 +446,7 @@ fn futureResult(c: anytype, hint: T) ?T {
         if (p.def != output or p.regions != 0 or p.term.sort != .ty) continue;
         const args = c.ts.items(p.args);
         if (args.len != 1 or c.table.shallow(args[0].term()) != subject) continue;
-        const value = c.table.shallow(p.term.term());
-        return value;
+        return c.table.shallow(p.term.term());
     }
     return null;
 }
@@ -425,7 +466,9 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
             regions = p.regions;
-            if (regions != 0) named = c.ts.field(c.ts.field(try fold.eraseFree(c.ts, c.table.shallow(v)), .fn_ptr, .sig), .sig, .tys);
+            if (regions != 0) {
+                named = c.ts.field(c.ts.field(try fold.eraseFree(c.ts, c.table.shallow(v)), .fn_ptr, .sig), .sig, .tys);
+            }
             break :blk c.ts.items(c.ts.field(try fold.erase(c.ts, p.sig), .sig, .tys));
         },
         .infer => try expectations(c, e, x.kind == .async_closure, c.table.shallow(v), &regions, &asked, &named),
@@ -439,7 +482,10 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
     // What the function around the closure binds is one lifetime here. `'static` stands for it until all are erased.
     const around: []ty.Arg = switch (c.q.kind(c.b.owner)) {
-        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try @import("../../types/query.zig").outline(c.q, c.b.owner)).regions),
+        .fn_, .assoc_fn => try c.a.alloc(
+            ty.Arg,
+            (try @import("../../types/query.zig").outline(c.q, c.b.owner)).regions,
+        ),
         else => &.{},
     };
     @memset(around, .of(.region, .re_static));
@@ -456,7 +502,12 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         args[i] = .of(.ty, v);
         quantified[i] = if (said) |w| blk: {
             const places = try c.a.alloc(ty.Arg, next);
-            for (places, 0..) |*arg, k| arg.* = if (k < late) around[k] else .of(.region, try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(k - late) } }));
+            for (places, 0..) |*arg, k| {
+                arg.* = if (k < late)
+                    around[k]
+                else
+                    .of(.region, try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(k - late) } }));
+            }
             // An object without a lifetime keeps none here: that is one for all calls, and the body around infers it.
             break :blk .of(.ty, try fold.eraseFree(c.ts, try fold.open(c.ts, w.bound, try c.ts.list(places))));
         } else args[i];
@@ -471,7 +522,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         result_raw = try c.lowered(node, null);
         try c.closure_results.append(c.a, node);
         const said = c.ty_nodes[@backingInt(node)];
-        // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
+        // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported
+        // where the closure is passed.
         if (expected.len != 0) _ = try eq(&c.table, said, expected[x.params.len].term());
         break :blk said;
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
@@ -490,7 +542,11 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         c.success_body = enclosing;
     };
     if (tracks_success) c.success_body = if (x.ret != .none or x.kind == .async_block) x.body else null;
-    if (tracks_success and x.kind == .async_block and hint != null and @import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[@backingInt(e)]))) {
+    if (tracks_success and
+        x.kind == .async_block and
+        hint != null and
+        @import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[@backingInt(e)])))
+    {
         c.output = futureResult(c, hint.?) orelse c.output;
     }
     _ = try c.expr(x.body, c.output);
@@ -503,19 +559,39 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     // Only the body around the closure knows the lifetimes that it names.
     if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = asked orelse .fn_, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
+    var out: t.Closure = .{
+        .def = x.def,
+        .kind = asked orelse .fn_,
+        .signature = .{
+            .regions = if (regions != 0) regions else any,
+            .sig = sig,
+            .constness = if (x.is_const) .const_ else .not,
+            .bound = named,
+        },
+        .captures = &.{},
+    };
     // Whether a place moves needs its type, which `v[i] as u32` leaves to a goal.
     try @import("calls.zig").solve(c, false);
     // What a closure uses is read from its patterns and places, which a refused body can lack.
     const refused = c.failures.items.len != 0;
-    if (!refused) capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
-        if (err != error.UnresolvedCapture) return err;
-        out.kind = asked orelse .fn_;
-        out.known = if (asked == null) .signature else .kind;
-        if (scope.outer) |outer| if (scope.reaches(outer)) try outer.uses.append(c.a, .{ .local = undefined, .later = scope });
-        try c.lambda.waiting.put(c.a, x.def, c.lambda.open.items.len);
-        try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
-    };
+    if (!refused) {
+        capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
+            if (err != error.UnresolvedCapture) return err;
+            out.kind = asked orelse .fn_;
+            out.known = if (asked == null) .signature else .kind;
+            if (scope.outer) |outer| {
+                if (scope.reaches(outer)) try outer.uses.append(c.a, .{ .local = undefined, .later = scope });
+            }
+            try c.lambda.waiting.put(c.a, x.def, c.lambda.open.items.len);
+            try c.lambda.open.append(c.a, .{
+                .scope = scope,
+                .at = e,
+                .x = x,
+                .index = c.lambda.closures.items.len,
+                .asked = asked,
+            });
+        };
+    }
     if (out.known == .all and !refused) try permitted(c, scope, asked, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     if (out.known == .all and !refused) try suspend_(c, e, scope, &scope.changes, x, &out);
@@ -525,8 +601,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     return result;
 }
 
-/// The type of a closure stands for its signature and captures without showing them, so inference finds no circle through
-/// it: `g(|_| {})` with `F: FnOnce(Option<F>)`. Whoever reads the body's types goes round without end.
+/// The type of a closure stands for its signature and captures without showing them, so inference finds no circle
+/// through it: `g(|_| {})` with `F: FnOnce(Option<F>)`. Whoever reads the body's types goes round without end.
 pub fn finite(c: anytype) !void {
     if (c.lambda.closures.items.len == 0) return;
     var w: Circles(@TypeOf(c)) = .{ .c = c };
@@ -551,17 +627,23 @@ fn Circles(comptime C: type) type {
             w.now.?.code = .mismatched_types;
             for (cl.captures) |cap| _ = try w.visit(cap.ty);
         }
+
         pub fn visit(w: *W, x: T) anyerror!T {
             const seen = try w.met.getOrPut(w.c.a, x);
             if (seen.found_existing) {
                 if (!seen.value_ptr.*) return x;
                 const now = w.now.?;
-                for (w.c.b.exprs, 0..) |node, e| if (node == .closure and node.closure.def == now.cl.def) return w.c.fault(@fromBackingInt(@as(u32, @intCast(e))), now.code, x, .err);
+                for (w.c.b.exprs, 0..) |node, e| {
+                    if (node == .closure and node.closure.def == now.cl.def) {
+                        return w.c.fault(@fromBackingInt(@as(u32, @intCast(e))), now.code, x, .err);
+                    }
+                }
                 return error.UnknownClosure;
             }
             seen.value_ptr.* = true;
             switch (w.c.ts.get(x)) {
-                inline .closure, .coroutine_closure => |of| if (w.c.lambda.index.get(of.def)) |i| try w.inside(&w.c.lambda.closures.items[i]),
+                inline .closure, .coroutine_closure => |of| if (w.c.lambda.index.get(of.def)) |i|
+                    try w.inside(&w.c.lambda.closures.items[i]),
                 // The future of an async closure has the closure's name.
                 .coroutine => |of| if (w.c.lambda.index.get(of.def)) |i| {
                     const cl = &w.c.lambda.closures.items[i];
@@ -615,7 +697,13 @@ pub fn close(c: anytype) anyerror!void {
         try out.record(&c.table);
         for (o.calls.items) |call| {
             if (out.kind == .fn_once) continue;
-            try @import("calls.zig").borrowCallee(c, call.at, call.callee, call.ty, if (out.kind == .fn_mut) .mut else .not);
+            try @import("calls.zig").borrowCallee(
+                c,
+                call.at,
+                call.callee,
+                call.ty,
+                if (out.kind == .fn_mut) .mut else .not,
+            );
             // `fs[0]()` makes a borrow below the callee mutable, which was read before.
             if (out.kind == .fn_mut) changes = .{ .start = 0 };
         }
@@ -638,7 +726,7 @@ pub fn useBound(c: anytype, pred: T) !?Bound {
         else => return null,
     };
     if (n == 0) return null;
-    const inst = try @import("../../types/solve/root.zig").instantiate(c, pred, false);
+    const inst = try solve.instantiate(c, pred, false);
     return bound(c, try fold.eraseFree(c.ts, inst));
 }
 
@@ -669,17 +757,27 @@ fn bound(c: anytype, pred: T) ?Bound {
         },
         .is_projection => |g| blk: {
             if (g.regions != 0) return null;
-            if (g.def == c.q.lang(.async_fn_once_output)) is_async = true else if (g.def != c.q.lang(.fn_once_output)) return null;
+            if (g.def == c.q.lang(.async_fn_once_output)) {
+                is_async = true;
+            } else if (g.def != c.q.lang(.fn_once_output)) {
+                return null;
+            }
             output = g.term.term();
             break :blk g.args;
         },
         else => return null,
     });
     if (args.len != 2) return null;
-    return .{ .self = c.table.shallow(args[0].term()), .input = c.table.shallow(args[1].term()), .output = output, .kind = kind, .is_async = is_async };
+    return .{
+        .self = c.table.shallow(args[0].term()),
+        .input = c.table.shallow(args[1].term()),
+        .output = output,
+        .kind = kind,
+        .is_async = is_async,
+    };
 }
 
-const Result = @import("../../types/solve/root.zig").Result;
+const Result = solve.Result;
 const solve = @import("../../types/solve/root.zig");
 const bounds = @import("../../types/solve/bounds.zig");
 
@@ -735,6 +833,7 @@ fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
 const Elided = struct {
     ts: ty.Types,
     n: u32 = 0,
+
     pub fn visit(w: *Elided, x: T) anyerror!T {
         switch (w.ts.get(x)) {
             .prim, .infer, .param, .fn_ptr, .dynamic, .err => {},
@@ -744,6 +843,7 @@ const Elided = struct {
         return x;
     }
 };
+
 pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
     var w: Elided = .{ .ts = ts };
     _ = try w.visit(v);
@@ -752,7 +852,7 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
 
 /// What a bound says about calls, itself or through its supertraits: `trait Filter: Fn(&str) -> bool`.
 const Callable = struct {
-    list: std.ArrayList(T) = .empty,
+    list: ArrayList(T) = .empty,
     next: usize = 0,
     seen: IdMap(T, void) = .empty,
 
@@ -762,10 +862,12 @@ const Callable = struct {
         w.next = 0;
         try w.list.append(c.a, pred);
     }
+
     fn deinit(w: *Callable, a: std.mem.Allocator) void {
         w.list.deinit(a);
         w.seen.deinit(a);
     }
+
     fn callable(c: anytype, pred: T) bool {
         return switch (c.ts.get(pred)) {
             .is_trait => |p| switch (c.q.langOf(p.trait) orelse return false) {
@@ -776,6 +878,7 @@ const Callable = struct {
             else => false,
         };
     }
+
     fn step(w: *Callable, c: anytype) !?T {
         while (w.next < w.list.items.len) {
             const pred = w.list.items[w.next];
@@ -785,9 +888,14 @@ const Callable = struct {
             const k = c.ts.get(pred);
             if (k != .is_trait or k.is_trait.polarity != .positive) continue;
             if ((try w.seen.getOrPut(c.a, pred)).found_existing) continue;
-            if (w.seen.count() == bounds.long and try bounds.endless(c.a, c.ts, c.q, w.list.items[0..1])) return error.BoundOverflow;
+            if (w.seen.count() == bounds.long and try bounds.endless(c.a, c.ts, c.q, w.list.items[0..1])) {
+                return error.BoundOverflow;
+            }
             for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.tag(sup)) {
-                .is_trait, .is_projection => try w.list.append(c.a, try fold.eraseFree(c.ts, try bounds.implied(c.ts, k.is_trait, sup))),
+                .is_trait, .is_projection => try w.list.append(
+                    c.a,
+                    try fold.eraseFree(c.ts, try bounds.implied(c.ts, k.is_trait, sup)),
+                ),
                 else => {},
             };
         }
@@ -812,14 +920,18 @@ fn objectSignature(c: anytype, e: E, object: T, regions: *u32, named: *ty.List) 
             @memset(erased, .of(.region, .re_erased));
             const said = try c.ts.list(erased);
             const args = c.ts.items(try fold.open(c.ts, p.args, said));
-            if (args.len != 2 or c.ts.tag(args[1].term()) != .tuple or p.term.sort != .ty) return error.CallableObjectSignature;
+            if (args.len != 2 or c.ts.tag(args[1].term()) != .tuple or p.term.sort != .ty) {
+                return error.CallableObjectSignature;
+            }
             const inputs = c.ts.items(c.ts.field(args[1].term(), .tuple, .elems));
             const values = try c.a.alloc(ty.Arg, inputs.len + 1);
             @memcpy(values[0..inputs.len], inputs);
             values[inputs.len] = .of(.ty, try fold.open(c.ts, p.term.term(), said));
-            for (values) |*v| if (c.ts.flags(v.term()).has_alias) {
-                v.* = .of(.ty, try @import("calls.zig").deferProjections(c, e, v.term()));
-            };
+            for (values) |*v| {
+                if (c.ts.flags(v.term()).has_alias) {
+                    v.* = .of(.ty, try @import("calls.zig").deferProjections(c, e, v.term()));
+                }
+            }
             regions.* = p.regions;
             if (p.regions != 0) named.* = try bySelf(c, pred);
             return values;
@@ -845,7 +957,15 @@ fn bySelf(c: anytype, pred: T) !ty.List {
 
 /// `kind`: what the bounds ask at most. `F: FnOnce()` makes a closure that one call uses up,
 /// whatever its body does.
-fn expectations(c: anytype, e: E, is_async: bool, self: T, regions: *u32, kind: *?ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
+fn expectations(
+    c: anytype,
+    e: E,
+    is_async: bool,
+    self: T,
+    regions: *u32,
+    kind: *?ty.ClosureKind,
+    named: *ty.List,
+) ![]const ty.Arg {
     var found: ?Bound = null;
     var asked: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
@@ -857,12 +977,15 @@ fn expectations(c: anytype, e: E, is_async: bool, self: T, regions: *u32, kind: 
         try walk.start(c, goal.pred);
         while (try walk.step(c)) |pred| {
             var b = try useBound(c, pred) orelse continue;
-            // As in rustc, `AsyncFn` says nothing of a plain closure. `Fn() -> F` says what an async one returns, not what its body gives.
+            // As in rustc, `AsyncFn` says nothing of a plain closure. `Fn() -> F` says what an async one returns, not
+            // what its body gives.
             if (b.is_async and !is_async) continue;
             if (b.is_async != is_async) b.output = null;
             if (self != b.self) continue;
             // `F: FnOnce<A>` asks for its kind before it knows `A`.
-            if (c.ts.tag(pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
+            if (c.ts.tag(pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) {
+                asked = b.kind;
+            }
             if (c.ts.tag(b.input) != .tuple) continue;
             if (found != null and found.?.output != null) continue;
             found = b;
@@ -905,7 +1028,9 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
                 .yes => true,
                 .no => false,
             };
-            if (c.lambda.closures.items[c.lambda.index.get(cl.def) orelse return error.UnknownClosure].known != .all) return error.UnresolvedCapture;
+            if (c.lambda.closures.items[c.lambda.index.get(cl.def) orelse return error.UnknownClosure].known != .all) {
+                return error.UnresolvedCapture;
+            }
             try c.lambda.copy_status.put(c.a, cl.def, .active);
             errdefer _ = c.lambda.copy_status.remove(cl.def);
             const ok = for ((try c.lambda.get(cl.def)).captures) |cap| {
@@ -920,7 +1045,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
         else => {},
     }
     if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return error.CaptureCopyFacts;
-    const solver = @import("../../types/solve/root.zig");
+    const solver = solve;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     const tr = c.q.lang(.copy) orelse return error.CaptureCopyFacts;
     const args = try c.ts.list(&.{.of(.ty, value)});
@@ -950,7 +1075,7 @@ fn ends(c: anytype, raw: T) !bool {
 
 const Places = struct {
     index: IdMap(Prefix, usize) = .empty,
-    nodes: std.ArrayList(Place) = .empty,
+    nodes: ArrayList(Place) = .empty,
 
     fn intern(p: *Places, a: std.mem.Allocator, key: Prefix, v: T) !usize {
         const entry = try p.index.getOrPut(a, key);
@@ -968,34 +1093,62 @@ const Places = struct {
         // Nothing moves out through a pointer: the pointer moves in whole.
         if (mode == .value) {
             var i = id;
-            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (p.nodes.items[i].key.field == null) {
-                at = parent;
-            };
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) {
+                if (p.nodes.items[i].key.field == null) {
+                    at = parent;
+                }
+            }
             // Nor out of a value with a destructor: that moves in whole.
             const taken = p.nodes.items[at].ty;
             var whole: ?usize = null;
             i = at;
-            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (try ends(c, p.nodes.items[parent].ty)) {
-                whole = parent;
-            };
-            if (whole) |parent| if (!try copied(c, taken)) {
-                at = parent;
-            };
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) {
+                if (try ends(c, p.nodes.items[parent].ty)) {
+                    whole = parent;
+                }
+            }
+            if (whole) |parent| {
+                if (!try copied(c, taken)) {
+                    at = parent;
+                }
+            }
         }
         const node = &p.nodes.items[at];
         node.direct = true;
         if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
     }
 
-    fn field(p: *Places, c: anytype, base: usize, child: h.Pat, index: u32, precise: bool, indirect: bool, by_move: bool, out: *t.Closure) anyerror!void {
+    fn field(
+        p: *Places,
+        c: anytype,
+        base: usize,
+        child: h.Pat,
+        index: u32,
+        precise: bool,
+        indirect: bool,
+        by_move: bool,
+        out: *t.Closure,
+    ) anyerror!void {
         const i = @backingInt(child);
         if (c.b.pats[i] == .wild or c.b.pats[i] == .rest) return;
         const value = if (c.pat_derefs[i].len != 0) c.pat_derefs[i][0] else c.pat_ty[i];
-        const id = if (precise) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = index }, value) else base;
+        const id = if (precise)
+            try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = index }, value)
+        else
+            base;
         try p.destructure(c, id, child, precise, indirect, by_move, out);
     }
 
-    fn update(p: *Places, c: anytype, base: usize, r: @FieldType(h.Node, "struct_"), whole: T, precise: bool, by_move: bool, out: *t.Closure) anyerror!void {
+    fn update(
+        p: *Places,
+        c: anytype,
+        base: usize,
+        r: @FieldType(h.Node, "struct_"),
+        whole: T,
+        precise: bool,
+        by_move: bool,
+        out: *t.Closure,
+    ) anyerror!void {
         const k = c.ts.get(whole);
         if (k != .adt) return error.CaptureUpdateType;
         const adt = try c.q.adt(k.adt.def);
@@ -1003,19 +1156,38 @@ const Places = struct {
         const named = try c.a.alloc(bool, variant.fields.len);
         @memset(named, false);
         for (c.b.list(r.fields)) |f|
-            named[try @import("mod.zig").fieldIndex(c, variant.def, variant.fields, f.name) orelse return error.UnknownPatternField] = true;
+            named[
+                try @import("mod.zig").fieldIndex(c, variant.def, variant.fields, f.name) orelse
+                    return error.UnknownPatternField
+            ] = true;
         const split = precise and adt.repr.pack == null;
         for (variant.fields, named, 0..) |f, skip, i| {
             if (skip) continue;
             const value = c.table.shallow(try @import("mod.zig").fieldType(c, f, k.adt.args));
-            const id = if (split) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = @intCast(i) }, value) else base;
+            const id = if (split)
+                try p.intern(
+                    c.a,
+                    .{ .local = p.nodes.items[base].key.local, .parent = base, .field = @intCast(i) },
+                    value,
+                )
+            else
+                base;
             try p.record(c, id, out, if (try copied(c, value)) .shared else .value, by_move);
         }
     }
 
     // Pattern checking has already aligned rests and chosen binding modes.
     // A wildcard never consumes the field, even in a move closure.
-    fn destructure(p: *Places, c: anytype, start: usize, pat: h.Pat, split: bool, through_ref: bool, by_move: bool, out: *t.Closure) anyerror!void {
+    fn destructure(
+        p: *Places,
+        c: anytype,
+        start: usize,
+        pat: h.Pat,
+        split: bool,
+        through_ref: bool,
+        by_move: bool,
+        out: *t.Closure,
+    ) anyerror!void {
         const i = @backingInt(pat);
         const node = c.b.pats[i];
         var precise = split;
@@ -1047,7 +1219,13 @@ const Places = struct {
             },
             .ref => |r| {
                 const follow = precise and !by_move;
-                if (follow) id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.field(value, .ref, .ty));
+                if (follow) {
+                    id = try p.intern(
+                        c.a,
+                        .{ .local = local, .parent = id, .field = null },
+                        c.ts.field(value, .ref, .ty),
+                    );
+                }
                 try p.destructure(c, id, r.pat, follow, indirect or !follow, by_move, out);
             },
             .tuple, .tuple_struct, .struct_ => {
@@ -1063,7 +1241,12 @@ const Places = struct {
                     count = variant.fields.len;
                     if (node == .struct_) {
                         for (c.b.list(node.struct_.fields)) |f| {
-                            const index = try @import("mod.zig").fieldIndex(c, variant.def, variant.fields, f.name) orelse return error.UnknownPatternField;
+                            const index = try @import("mod.zig").fieldIndex(
+                                c,
+                                variant.def,
+                                variant.fields,
+                                f.name,
+                            ) orelse return error.UnknownPatternField;
                             try p.field(c, id, f.pat, index, precise, indirect, by_move, out);
                         }
                         return;
@@ -1080,7 +1263,8 @@ const Places = struct {
                     index += 1;
                 }
             },
-            .or_ => |children| for (c.b.list(children)) |child| try p.destructure(c, id, child, precise, indirect, by_move, out),
+            .or_ => |children| for (c.b.list(children)) |child|
+                try p.destructure(c, id, child, precise, indirect, by_move, out),
             .slice => |children| {
                 try p.record(c, id, out, .shared, by_move);
                 for (c.b.list(children)) |child| try p.destructure(c, id, child, false, indirect, by_move, out);
@@ -1091,20 +1275,25 @@ const Places = struct {
         }
     }
 
-    fn emit(p: *Places, c: anytype, outer: ?*Scope, to: ?*std.ArrayList(Use)) ![]const t.Capture {
+    fn emit(p: *Places, c: anytype, outer: ?*Scope, to: ?*ArrayList(Use)) ![]const t.Capture {
         // Capturing beyond a shared dereference can tie the environment to
         // the shorter lifetime of a field borrow. Keep the rightmost such
         // dereference and merge siblings before propagating capture modes.
         for (p.nodes.items, 0..) |*node, i| {
             const parent = p.nodes.items[node.key.parent orelse continue];
             const base = c.ts.get(c.table.shallow(parent.ty));
-            node.shared_deref = if (node.key.field == null and base == .ref and base.ref.mutability == .not) i else parent.shared_deref;
-            if (node.direct and node.mode == .shared) if (node.shared_deref) |target| {
-                if (target != i) {
-                    p.nodes.items[target].direct = true;
-                    node.direct = false;
+            node.shared_deref = if (node.key.field == null and base == .ref and base.ref.mutability == .not)
+                i
+            else
+                parent.shared_deref;
+            if (node.direct and node.mode == .shared) {
+                if (node.shared_deref) |target| {
+                    if (target != i) {
+                        p.nodes.items[target].direct = true;
+                        node.direct = false;
+                    }
                 }
-            };
+            }
         }
         // Parents precede children. Strengthen overlapping captures bottom-up,
         // then suppress every descendant of a directly captured prefix.
@@ -1116,7 +1305,7 @@ const Places = struct {
             const mode: Mode = if (child.key.field == null and child.mode == .mutable) .unique else child.mode;
             if (@backingInt(mode) > @backingInt(parent.mode)) parent.mode = mode;
         }
-        var captures: std.ArrayList(t.Capture) = .empty;
+        var captures: ArrayList(t.Capture) = .empty;
         // Surviving paths share prefixes, so reserve an upper bound before storing slices.
         var count: usize = 0;
         for (p.nodes.items) |node| {
@@ -1127,20 +1316,27 @@ const Places = struct {
                 count += 1;
             }
         }
-        var steps = try std.ArrayList(Step).initCapacity(c.a, count);
+        var steps = try ArrayList(Step).initCapacity(c.a, count);
         for (p.nodes.items, 0..) |*node, id| {
-            if (node.key.parent) |i| if (p.nodes.items[i].direct) {
-                node.direct = true;
-                continue;
-            };
+            if (node.key.parent) |i| {
+                if (p.nodes.items[i].direct) {
+                    node.direct = true;
+                    continue;
+                }
+            }
             if (!node.direct) continue;
-            if (outer) |s| if (!s.locals.contains(node.key.local)) {
-                try to.?.append(c.a, .{ .local = node.key.local, .nested = .{ .nodes = p.nodes.items, .id = id } });
-            };
+            if (outer) |s| {
+                if (!s.locals.contains(node.key.local)) {
+                    try to.?.append(c.a, .{ .local = node.key.local, .nested = .{ .nodes = p.nodes.items, .id = id } });
+                }
+            }
             const start = steps.items.len;
             var key = node.key;
             while (key.parent) |i| : (key = p.nodes.items[i].key)
-                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0, .ty = p.nodes.items[p.index.get(key).?].ty } } else .deref);
+                steps.appendAssumeCapacity(if (key.field) |idx|
+                    .{ .field = .{ .index = idx, .variant = 0, .ty = p.nodes.items[p.index.get(key).?].ty } }
+                else
+                    .deref);
             std.mem.reverse(Step, steps.items[start..]);
             const mode: t.CaptureMode = switch (node.mode) {
                 .value => .by_value,
@@ -1148,8 +1344,16 @@ const Places = struct {
                 .shared => .{ .by_ref = .shared },
                 .unique => .{ .by_ref = .unique_immutable },
             };
-            const captured = if (node.mode == .value) node.ty else try reference(c.ts, node.ty, if (node.mode == .shared) .not else .mut);
-            try captures.append(c.a, .{ .local = key.local, .path = steps.items[start..], .mode = mode, .ty = captured });
+            const captured = if (node.mode == .value)
+                node.ty
+            else
+                try reference(c.ts, node.ty, if (node.mode == .shared) .not else .mut);
+            try captures.append(c.a, .{
+                .local = key.local,
+                .path = steps.items[start..],
+                .mode = mode,
+                .ty = captured,
+            });
         }
         return captures.items;
     }

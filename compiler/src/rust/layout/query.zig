@@ -10,6 +10,7 @@ const layout = @import("mod.zig");
 const Layout = layout.Layout;
 const Arena = @import("../../fast/arena.zig");
 const shapes = layout.shapes;
+const Allocator = std.mem.Allocator;
 const Metadata = @FieldType(Layout, "metadata");
 
 pub fn length(types: ty.Types, term: ty.Const) !u64 {
@@ -45,6 +46,7 @@ pub const Normalizer = struct {
 fn integer(n: anytype) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
+
 pub fn signedInteger(ts: ty.Types, n: anytype) !i128 {
     const shift: u7 = switch (if (ty.primOf(n.ty)) |p| ty.Ty.prim(ts.fixed(p)) else n.ty) {
         ty.Ty.prim(.i8) => 120,
@@ -59,7 +61,7 @@ pub fn signedInteger(ts: ty.Types, n: anytype) !i128 {
 
 pub fn Cache(comptime Q: type) type {
     return struct {
-        arena: std.mem.Allocator,
+        arena: Allocator,
         types: ty.Types,
         items: Q,
         answers: IdMap(ty.Ty, shapes.Id) = .empty,
@@ -76,11 +78,12 @@ pub fn Cache(comptime Q: type) type {
         const Self = @This();
         const Sub = struct { term: ty.Term, args: ty.List };
 
-        fn enter(self: *Self) std.mem.Allocator {
+        fn enter(self: *Self) Allocator {
             self.depth += 1;
             if (self.scratch == null) self.scratch = .init(self.arena);
             return self.scratch.?.allocator();
         }
+
         fn leave(self: *Self) void {
             self.depth -= 1;
             if (self.depth == 0) self.scratch.?.reset(Arena.scratch_kept);
@@ -120,7 +123,7 @@ pub fn Cache(comptime Q: type) type {
             return self.shapes.at(try self.shapes.intern(self.arena, out));
         }
 
-        fn compute(self: *Self, scratch: std.mem.Allocator, t: ty.Ty) anyerror!Layout {
+        fn compute(self: *Self, scratch: Allocator, t: ty.Ty) anyerror!Layout {
             const ts = self.types;
             switch (ts.get(t)) {
                 .prim => |p| return layout.primitive(p, ts.word()),
@@ -163,7 +166,14 @@ pub fn Cache(comptime Q: type) type {
                         }
                     }
                     var out = try layout.record(scratch, fields, .{});
-                    if (kind == .coroutine) out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = frame_info.states - 1 };
+                    if (kind == .coroutine) {
+                        out.niche = .{
+                            .offset = out.offsets[0],
+                            .width = @intCast(fields[0].size),
+                            .start = 0,
+                            .end = frame_info.states - 1,
+                        };
+                    }
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,
@@ -171,11 +181,35 @@ pub fn Cache(comptime Q: type) type {
                 .pattern => return self.pattern(t),
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
-                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .re_infer,
+                .re_static,
+                .re_erased,
+                .re_param,
+                .re_bound,
+                .re_placeholder,
+                .ct_param,
+                .ct_int,
+                .ct_tree,
+                .ct_str,
+                .ct_unevaluated,
+                .ct_infer,
+                .list,
+                .sig,
+                .is_trait,
+                .is_projection,
+                .outlives_region,
+                .outlives_ty,
+                .const_has_type,
+                .each_field,
+                .const_holds,
+                .exists_trait,
+                .exists_projection,
+                .exists_auto,
+                => return error.NotAType,
             }
         }
 
-        fn adtLayout(self: *Self, scratch: std.mem.Allocator, id: Def, args: ty.List) anyerror!Layout {
+        fn adtLayout(self: *Self, scratch: Allocator, id: Def, args: ty.List) anyerror!Layout {
             const def = try self.items.adt(id);
             const repr = def.repr;
             if (repr.scalable) return error.GapScalableVector;
@@ -185,7 +219,11 @@ pub fn Cache(comptime Q: type) type {
                 const field = try self.fieldType(def.variants[0].fields[0], args);
                 if (self.types.tag(field) != .array) return error.InvalidVector;
                 const lanes = self.types.get(field).array;
-                return layout.vector((try self.get(lanes.elem)).*, try length(self.types, lanes.len), repr.pack != null);
+                return layout.vector(
+                    (try self.get(lanes.elem)).*,
+                    try length(self.types, lanes.len),
+                    repr.pack != null,
+                );
             }
             if (def.kind == .enum_) {
                 var own = repr;
@@ -194,17 +232,22 @@ pub fn Cache(comptime Q: type) type {
             }
             const fields = try self.fieldLayouts(scratch, def.variants[0].fields, args);
             if (def.kind == .union_) return layout.unionLayout(fields, repr);
-            var result = try (if (fields.len > 1 and try self.items.unsizedTail(id)) layout.unsizable(scratch, fields, repr) else layout.record(scratch, fields, repr));
+            var result = try (if (fields.len > 1 and try self.items.unsizedTail(id))
+                layout.unsizable(scratch, fields, repr)
+            else
+                layout.record(scratch, fields, repr));
             if (def.flags.unsafe_cell) result.niche = .{};
             return result;
         }
 
-        fn fieldLayouts(self: *Self, scratch: std.mem.Allocator, ids: []const Def, args: ty.List) ![]const Layout {
+        fn fieldLayouts(self: *Self, scratch: Allocator, ids: []const Def, args: ty.List) ![]const Layout {
             const fields = try scratch.alloc(Layout, ids.len);
             for (ids, fields) |id, *out| {
                 const t = try self.fieldType(id, args);
                 const l = self.get(t) catch |err| {
-                    if (comptime @hasDecl(@typeInfo(Q).pointer.child, "explain")) if (err == error.Reported and self.types.flags(t).has_err) self.items.explain(id);
+                    if (comptime @hasDecl(@typeInfo(Q).pointer.child, "explain")) {
+                        if (err == error.Reported and self.types.flags(t).has_err) self.items.explain(id);
+                    }
                     return err;
                 };
                 out.* = l.*;
@@ -220,7 +263,12 @@ pub fn Cache(comptime Q: type) type {
             const scratch = self.enter();
             defer self.leave();
             const whole = try self.get(t);
-            return layout.gap(scratch, whole.*, try self.fieldLayouts(scratch, def.variants[0].fields, a.args), def.kind == .union_);
+            return layout.gap(
+                scratch,
+                whole.*,
+                try self.fieldLayouts(scratch, def.variants[0].fields, a.args),
+                def.kind == .union_,
+            );
         }
 
         /// The variant of an enum that zero bytes spell; see `atZero`.
@@ -233,7 +281,12 @@ pub fn Cache(comptime Q: type) type {
             return layout.variants_api.atZero((try self.get(t)).*, try self.variantsOf(scratch, def, a.args));
         }
 
-        fn variantsOf(self: *Self, scratch: std.mem.Allocator, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
+        fn variantsOf(
+            self: *Self,
+            scratch: Allocator,
+            def: *const Adt,
+            args: ty.List,
+        ) anyerror![]const layout.variants_api.Variant {
             const variants = try scratch.alloc(layout.variants_api.Variant, def.variants.len);
             for (def.variants, try self.discriminants(scratch, def), variants) |variant, value, *out| {
                 out.* = .{ .fields = try self.fieldLayouts(scratch, variant.fields, args), .discriminant = value };
@@ -242,12 +295,15 @@ pub fn Cache(comptime Q: type) type {
         }
 
         /// The declared value of each variant.
-        pub fn discriminants(self: *Self, a: std.mem.Allocator, def: *const Adt) anyerror![]const i128 {
+        pub fn discriminants(self: *Self, a: Allocator, def: *const Adt) anyerror![]const i128 {
             const values = try a.alloc(i128, def.variants.len);
             var next: i128 = 0;
             for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
-                    const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
+                    const term = try self.types.make(.{ .ct_unevaluated = .{
+                        .def = variant.discriminant.explicit,
+                        .args = .no_args,
+                    } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
                     next = try signedInteger(self.types, self.types.get(value).ct_int);
@@ -267,7 +323,10 @@ pub fn Cache(comptime Q: type) type {
                 return layout.pointer(true, try self.metadata(base.ptr.ty), self.types.word());
             }
             if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
-            const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);
+            const range = if (p.kind == .alternatives)
+                try self.widest(p.alternatives, out)
+            else
+                try self.interval(t, out);
             out.niche = .{ .width = @intCast(out.size), .start = range.start, .end = range.end };
             return out;
         }
@@ -370,7 +429,31 @@ pub fn Cache(comptime Q: type) type {
                     return error.GapUnknownMetadata;
                 },
                 .err => return error.Reported,
-                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .re_infer,
+                .re_static,
+                .re_erased,
+                .re_param,
+                .re_bound,
+                .re_placeholder,
+                .ct_param,
+                .ct_int,
+                .ct_tree,
+                .ct_str,
+                .ct_unevaluated,
+                .ct_infer,
+                .list,
+                .sig,
+                .is_trait,
+                .is_projection,
+                .outlives_region,
+                .outlives_ty,
+                .const_has_type,
+                .each_field,
+                .const_holds,
+                .exists_trait,
+                .exists_projection,
+                .exists_auto,
+                => return error.NotAType,
             }
         }
 
@@ -426,15 +509,23 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
         definition: Adt,
         fields: [2]ty.Ty,
         captures: ty.List = .no_args,
+
         fn callable(self: *const @This(), _: Def) !items_api.Callable {
-            return .{ .kind = .fn_, .signature = .{ .regions = 0, .sig = .no_args, .constness = .not, .has_self = false }, .captures = self.captures };
+            return .{
+                .kind = .fn_,
+                .signature = .{ .regions = 0, .sig = .no_args, .constness = .not, .has_self = false },
+                .captures = self.captures,
+            };
         }
+
         fn adt(self: *const @This(), _: Def) !*const Adt {
             return &self.definition;
         }
+
         fn unsizedTail(_: *const @This(), _: Def) !bool {
             return false;
         }
+
         fn typeOf(self: *const @This(), id: Def) !ty.Ty {
             return self.fields[id.index];
         }
@@ -550,12 +641,15 @@ test "rust.layout pattern types leave the values outside their ranges free" {
         fn unsizedTail(_: *const @This(), _: Def) !bool {
             return false;
         }
+
         fn callable(_: *const @This(), _: Def) !items_api.Callable {
             return error.NotCallable;
         }
+
         fn adt(_: *const @This(), _: Def) !*const Adt {
             return error.NotAnAdt;
         }
+
         fn typeOf(_: *const @This(), _: Def) !ty.Ty {
             return error.NoType;
         }
@@ -569,6 +663,7 @@ test "rust.layout pattern types leave the values outside their ranges free" {
             const high: u32 = if (v < 0) 0xffffffff else 0;
             return types.make(.{ .ct_int = .{ .ty = .prim(p), .w0 = low, .w1 = high, .w2 = high, .w3 = high } });
         }
+
         fn range(types: ty.Types, p: ty.Prim, start: ?i32, end: ?i32, closed: bool) !ty.Ty {
             return types.make(.{ .pattern = .{
                 .ty = .prim(p),
@@ -587,7 +682,12 @@ test "rust.layout pattern types leave the values outside their ranges free" {
     for ([_]Case{
         .{ .t = signed, .size = 4, .free = 1, .none = 0 },
         .{ .t = try make.range(ts, .u128, 1, null, true), .size = 16, .free = 1, .none = 0 },
-        .{ .t = try make.range(ts, .u32, 0, 1_000_000_000, false), .size = 4, .free = (1 << 32) - 1_000_000_000, .none = 0xffffffff },
+        .{
+            .t = try make.range(ts, .u32, 0, 1_000_000_000, false),
+            .size = 4,
+            .free = (1 << 32) - 1_000_000_000,
+            .none = 0xffffffff,
+        },
         .{ .t = try make.range(ts, .char, 1, null, true), .size = 4, .free = 0xffef0001, .none = 0 },
         .{ .t = try ts.make(.{ .pattern = .{ .ty = address, .kind = .non_null } }), .size = 8, .free = 1, .none = 0 },
     }) |c| {

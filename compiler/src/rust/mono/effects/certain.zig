@@ -104,10 +104,12 @@ pub const Certain = struct {
 
     /// Another name can write to `local`.
     fn shared(c: Certain, local: g.Local) bool {
-        for (c.body.statements) |*s| if (s.* == .assign) switch (s.assign.value) {
-            inline .ref, .raw_ref => |y| if (y.place.local == local) return true,
-            else => {},
-        };
+        for (c.body.statements) |*s| {
+            if (s.* == .assign) switch (s.assign.value) {
+                inline .ref, .raw_ref => |y| if (y.place.local == local) return true,
+                else => {},
+            };
+        }
         return false;
     }
 
@@ -132,7 +134,9 @@ pub const Certain = struct {
         var i = rows.len;
         while (i > 0) {
             i -= 1;
-            if (rows[i] == .assign and rows[i].assign.place.local == local) return if (rows[i].assign.place.path.len == 0) rows[i].assign.value else null;
+            if (rows[i] == .assign and rows[i].assign.place.local == local) {
+                return if (rows[i].assign.place.path.len == 0) rows[i].assign.value else null;
+            }
         }
         return c.onlyConstant(local);
     }
@@ -247,7 +251,9 @@ pub const Certain = struct {
 };
 
 fn isSigned(t: T) bool {
-    for ([_]T{ .prim(.i8), .prim(.i16), .prim(.i32), .prim(.i64), .prim(.i128), .prim(.isize) }) |s| if (t == s) return true;
+    for ([_]T{ .prim(.i8), .prim(.i16), .prim(.i32), .prim(.i64), .prim(.i128), .prim(.isize) }) |s| {
+        if (t == s) return true;
+    }
     return false;
 }
 

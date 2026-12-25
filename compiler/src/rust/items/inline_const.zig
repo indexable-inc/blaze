@@ -71,7 +71,12 @@ fn infer(q: anytype, d: Def, tail: Index) Error!?ty.Ty {
             if (q.kind(d) == .const_ and (tag == .int_lit or tag == .float_lit)) {
                 const number = @import("../names/defs.zig").number(q.text(tokens.text.at(at)), tag);
                 if (number.primitive) |p| return .prim(p);
-                if (number.width) |w| return try q.types.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } });
+                if (number.width) |w| {
+                    return try q.types.make(.{ .arbitrary_int = .{ .value = .{
+                        .bits = w.bits,
+                        .signed = w.signed,
+                    } } });
+                }
             }
             return switch (tag) {
                 .kw_true, .kw_false => .bool,
@@ -246,7 +251,9 @@ pub fn named(q: anytype, d: Def) Error!ty.Ty {
         if (fault.path.len == 0) return err;
         var first = fault.path[0].def;
         for (fault.path) |step| {
-            if (step.topic != .typeOf or q.kind(step.def) != .const_ or q.node(step.def).item_const.ty != .none) return err;
+            if (step.topic != .typeOf or q.kind(step.def) != .const_ or q.node(step.def).item_const.ty != .none) {
+                return err;
+            }
             if (step.def.raw() < first.raw()) first = step.def;
         }
         q.forget(before);
@@ -265,7 +272,8 @@ pub fn inlineConstant(q: anytype, d: Def) Error!?ty.Ty {
 
 fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     if (depth >= 128) return q.gap(d, "inline constant expansion depth");
-    const out = q.fact(d, .body).output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.gap(d, "inline constant macro tail");
+    const out = q.fact(d, .body).output(.{ .buffer = q.bufferOf(d), .node = n }) orelse
+        return q.gap(d, "inline constant macro tail");
     const saved = q.expansion;
     defer q.expansion = saved;
     q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -278,8 +286,18 @@ fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     if (stmts.len == 0) return .unit;
     const last = stmts[stmts.len - 1];
     const tail = switch (tr.get(last)) {
-        .stmt_expr => |s| if (s.attrs.len != 0) return q.gap(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
-        .stmt_macro => |s| if (s.attrs.len != 0) return q.gap(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else return expandedType(q, d, last, depth),
+        .stmt_expr => |s| if (s.attrs.len != 0)
+            return q.gap(d, "conditional inline constant tail")
+        else if (s.semi == .yes)
+            return .unit
+        else
+            unparen(tr, s.value),
+        .stmt_macro => |s| if (s.attrs.len != 0)
+            return q.gap(d, "conditional inline constant tail")
+        else if (s.semi == .yes)
+            return .unit
+        else
+            return expandedType(q, d, last, depth),
         .stmt_empty, .stmt_let => return .unit,
         else => return null,
     };

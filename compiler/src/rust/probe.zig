@@ -14,6 +14,10 @@ const tree = @import("syntax/tree.zig");
 const system_libraries = @import("../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const ascii = std.ascii;
+const fmt = std.fmt;
+const heap = std.heap;
 const release = @import("names/cfg.zig").release ++ "-nightly";
 const commit = "5f4effd579500175af844241eb179e756190f1e7";
 const date = "2026-11-13";
@@ -32,7 +36,10 @@ pub const Context = struct {
     elsewhere: ?Elsewhere = null,
 
     /// Says whether the library's source has a feature of this name for any target.
-    pub const Elsewhere = struct { context: *const anyopaque, declares: *const fn (*const anyopaque, A, S) anyerror!bool };
+    pub const Elsewhere = struct {
+        context: *const anyopaque,
+        declares: *const fn (*const anyopaque, A, S) anyerror!bool,
+    };
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
@@ -56,7 +63,12 @@ const Verdict = struct {
         const crate = v.crates[d.crate];
         const row = crate.row(d);
         const site = place(crate, at orelse row.place, if (at == null) null else token);
-        slot.* = try std.fmt.allocPrint(v.a, "{s} in {t} {s}::{s} at {s}:{d}: {s}", .{ reason, row.kind, crate.options.name, crate.options.symbols.get(row.name), site.file, site.line, site.text });
+        slot.* = try fmt.allocPrint(v.a, "{s} in {t} {s}::{s} at {s}:{d}: {s}", .{
+            reason,             row.kind,
+            crate.options.name, crate.options.symbols.get(row.name),
+            site.file,          site.line,
+            site.text,
+        });
     }
 
     fn itemFaults(v: *Verdict, faults: anytype) !void {
@@ -76,7 +88,7 @@ const Verdict = struct {
 /// Item queries name a real error by rustc's code and anything else in words.
 fn coded(reason: S) bool {
     if (reason.len != 5 or reason[0] != 'E') return false;
-    for (reason[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    for (reason[1..]) |c| if (!ascii.isDigit(c)) return false;
     return true;
 }
 
@@ -96,7 +108,11 @@ fn place(c: *const names.Crate, start: defs.Place, first: ?u32) struct { file: S
     const at = starts.at(index);
     const begin = if (std.mem.findScalarLast(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
     const end = std.mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
-    return .{ .file = src.from.file, .line = 1 + std.mem.countScalar(u8, bytes[0..at], '\n'), .text = std.mem.trim(u8, bytes[begin..@min(end, begin + 180)], " \t\r") };
+    return .{
+        .file = src.from.file,
+        .line = 1 + std.mem.countScalar(u8, bytes[0..at], '\n'),
+        .text = std.mem.trim(u8, bytes[begin..@min(end, begin + 180)], " \t\r"),
+    };
 }
 
 fn eql(a: S, b: S) bool {
@@ -110,9 +126,9 @@ const Options = struct {
     input: ?S = null,
     /// Something that is written has machine code, so rustc assembles the text of each `asm!` that it reaches.
     assembles: bool = true,
-    flags: std.ArrayList(S) = .empty,
+    flags: ArrayList(S) = .empty,
     /// The rows of the libraries that a program is linked with.
-    linked: std.ArrayList(*const system_libraries.Library) = .empty,
+    linked: ArrayList(*const system_libraries.Library) = .empty,
     /// One that this target does not have.
     absent: ?S = null,
 };
@@ -123,7 +139,9 @@ fn allowedOutput(base: S, path: S) bool {
     if (!std.fs.path.isSep(path[base.len])) return false;
     var parts = std.mem.splitAny(u8, path[base.len + 1 ..], "/\\");
     while (parts.next()) |part| {
-        if (part.len == 0 or eql(part, ".") or eql(part, "..") or std.mem.findAny(u8, part, ":\x00") != null) return false;
+        if (part.len == 0 or eql(part, ".") or eql(part, "..") or std.mem.findAny(u8, part, ":\x00") != null) {
+            return false;
+        }
     }
     return true;
 }
@@ -148,14 +166,20 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             i += 1;
             if (i == args.len) return error.MissingProbeOptionValue;
             // Nothing is written, to standard output neither: the caller reads only the status.
-            if (!eql(args[i], "-") and !eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
+            if (!eql(args[i], "-") and
+                !eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and
+                !allowedOutput(ctx.out_dir, args[i]))
+            {
+                return error.UndeclaredProbeOutput;
+            }
             continue;
         }
         if (std.mem.startsWith(u8, arg, "-l")) {
             if (arg.len == 2) i += 1;
             if (i == args.len) return error.MissingProbeOptionValue;
             const value = if (arg.len == 2) args[i] else arg[2..];
-            const l = system_libraries.linked(std.mem.cutPrefix(u8, value, "dylib=") orelse value) orelse return error.UnansweredProbeLibrary;
+            const l = system_libraries.linked(std.mem.cutPrefix(u8, value, "dylib=") orelse value) orelse
+                return error.UnansweredProbeLibrary;
             // The rows are of Linux, and no confined script sees what somebody installed on another system.
             if (std.mem.endsWith(u8, ctx.target, "-linux-gnu")) try opts.linked.append(a, l) else opts.absent = l.link;
             continue;
@@ -178,7 +202,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             },
             .@"crate-name" => {
                 if (value.len == 0) return error.InvalidProbeName;
-                for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidProbeName;
+                for (value) |c| if (!ascii.isAlphanumeric(c) and c != '_') return error.InvalidProbeName;
                 opts.name = value;
             },
             .edition => {
@@ -193,15 +217,21 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
                 if (!allowedOutput(ctx.out_dir, value)) return error.UndeclaredProbeOutput;
             },
             .emit => {
-                if (!eql(value, "llvm-ir") and !eql(value, "obj") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
+                if (!eql(value, "llvm-ir") and
+                    !eql(value, "obj") and
+                    !eql(value, "metadata") and
+                    !eql(value, "dep-info,metadata"))
+                {
+                    return error.UnsupportedProbeEmission;
+                }
                 opts.assembles = eql(value, "obj");
             },
             .@"cap-lints" => {
                 if (!eql(value, "allow")) return error.UnsupportedProbeLintLevel;
             },
             .cfg => {
-                if (value.len == 0 or std.ascii.isDigit(value[0]) or eql(value, "_")) return error.UnsupportedProbeCfg;
-                for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.UnsupportedProbeCfg;
+                if (value.len == 0 or ascii.isDigit(value[0]) or eql(value, "_")) return error.UnsupportedProbeCfg;
+                for (value) |c| if (!ascii.isAlphanumeric(c) and c != '_') return error.UnsupportedProbeCfg;
                 try opts.flags.append(a, value);
             },
         }
@@ -222,7 +252,14 @@ fn targetFeatures(triple: S) !S {
 /// Every other request is answered without source or libraries.
 pub fn compiles(args: []const S) bool {
     for (args) |arg| {
-        if (eql(arg, "--version") or eql(arg, "-V") or eql(arg, "-vV") or eql(arg, "-Vv") or std.mem.startsWith(u8, arg, "--print")) return false;
+        if (eql(arg, "--version") or
+            eql(arg, "-V") or
+            eql(arg, "-vV") or
+            eql(arg, "-Vv") or
+            std.mem.startsWith(u8, arg, "--print"))
+        {
+            return false;
+        }
     }
     return true;
 }
@@ -232,7 +269,9 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         (args.len == 2 and eql(args[0], "--print") and eql(args[1], "sysroot")))
     {
         const root = context.sysroot orelse return error.UndeclaredProbeSysroot;
-        if (!std.fs.path.isAbsolute(root) or std.mem.findAny(u8, root, "\x00\r\n") != null) return error.InvalidProbeSysroot;
+        if (!std.fs.path.isAbsolute(root) or std.mem.findAny(u8, root, "\x00\r\n") != null) {
+            return error.InvalidProbeSysroot;
+        }
         return .{ .stdout = try std.mem.concat(a, u8, &.{ root, "\n" }) };
     }
     if (args.len == 4 and eql(args[0], "--print") and eql(args[1], "target-features") and eql(args[2], "--target"))
@@ -253,12 +292,33 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         }
     }
     if (show_version) {
-        for (args) |arg| if (!eql(arg, "--version") and !eql(arg, "-V") and !eql(arg, "-v") and !eql(arg, "--verbose") and !eql(arg, "-vV") and !eql(arg, "-Vv")) return error.UnsupportedProbeArgument;
+        for (args) |arg| {
+            if (!eql(arg, "--version") and
+                !eql(arg, "-V") and
+                !eql(arg, "-v") and
+                !eql(arg, "--verbose") and
+                !eql(arg, "-vV") and
+                !eql(arg, "-Vv"))
+            {
+                return error.UnsupportedProbeArgument;
+            }
+        }
         if (!verbose) return .{ .stdout = version };
         if (context.host.len == 0) return error.MissingProbeHost;
-        return .{ .stdout = try std.fmt.allocPrint(a, version ++ "binary: rustc\ncommit-hash: " ++ commit ++ "\ncommit-date: " ++ date ++ "\nhost: {s}\nrelease: " ++ release ++ "\nLLVM version: 23.1.5\n", .{context.host}) };
+        return .{ .stdout = try fmt.allocPrint(
+            a,
+            version ++
+                "binary: rustc\ncommit-hash: " ++
+                commit ++
+                "\ncommit-date: " ++
+                date ++
+                "\nhost: {s}\nrelease: " ++
+                release ++
+                "\nLLVM version: 23.1.5\n",
+            .{context.host},
+        ) };
     }
-    var arena = std.heap.ArenaAllocator.init(a);
+    var arena = heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const mem = arena.allocator();
     const opts = try parse(mem, args, context);
@@ -280,7 +340,18 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     });
     var verdict: Verdict = .{ .a = mem, .crates = session.crates.items, .root = root.options.id };
     const top = try ids.Def.init(root.options.id, 0);
-    for (root.faults()) |fault| try verdict.note(fault.code != .gap, if (fault.code == .feature_gate) try std.fmt.allocPrint(mem, "E0658 {s}", .{fault.text}) else try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }), top, fault.place, @backingInt(fault.token));
+    for (root.faults()) |fault| {
+        try verdict.note(
+            fault.code != .gap,
+            if (fault.code == .feature_gate)
+                try fmt.allocPrint(mem, "E0658 {s}", .{fault.text})
+            else
+                try fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }),
+            top,
+            fault.place,
+            @backingInt(fault.token),
+        );
+    }
     if (root.faults().len != 0) return verdict.result(a);
     var db = try session.queries(1);
     var q = db.worker(mem, 0);
@@ -292,24 +363,40 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     // declares nor enables may be a language feature or an error (E0635).
     var unknown: data.FeatureSet = .empty;
     try data.enabledFeatures(&q, mem, top, &unknown);
-    if (unknown.count() != 0) for (context.libraries) |lib| {
-        var used: data.FeatureSet = .empty;
-        try data.enabledFeatures(&q, mem, try .init(lib.options.id, 0), &used);
-        for (used.keys()) |name| _ = unknown.swapRemove(name);
-        for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
-    };
+    if (unknown.count() != 0) {
+        for (context.libraries) |lib| {
+            var used: data.FeatureSet = .empty;
+            try data.enabledFeatures(&q, mem, try .init(lib.options.id, 0), &used);
+            for (used.keys()) |name| _ = unknown.swapRemove(name);
+            for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
+        }
+    }
     for (unknown.keys()) |name| {
         // A library feature that this target's library leaves out. Any other name can be a language feature.
         const real = if (context.elsewhere) |e| try e.declares(e.context, mem, name) else false;
-        try verdict.note(real, try std.fmt.allocPrint(mem, "{s}unknown feature {s}", .{ if (real) "E0635 " else "", name }), top, null, null);
+        try verdict.note(
+            real,
+            try fmt.allocPrint(mem, "{s}unknown feature {s}", .{ if (real) "E0635 " else "", name }),
+            top,
+            null,
+            null,
+        );
     }
-    var named: std.ArrayList(stability.Use) = .empty;
+    var named: ArrayList(stability.Use) = .empty;
     try stability.uses(mem, root, &named);
-    for (named.items) |use| try verdict.note(true, try std.fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}), top, use.place, null);
-    var written: std.ArrayList(gates.Use) = .empty;
+    for (named.items) |use| {
+        try verdict.note(
+            true,
+            try fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}),
+            top,
+            use.place,
+            null,
+        );
+    }
+    var written: ArrayList(gates.Use) = .empty;
     try gates.uses(mem, root, &written);
     for (written.items) |use| {
-        const text = try std.fmt.allocPrint(mem, "{s} {s}", .{ if (use.feature) "E0658" else "unjudged", use.what });
+        const text = try fmt.allocPrint(mem, "{s} {s}", .{ if (use.feature) "E0658" else "unjudged", use.what });
         try verdict.note(use.feature, text, top, use.place, null);
     }
     const local = try a.create(ty.Types.Local);
@@ -323,7 +410,18 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     for (root.rows.items(.kind), 0..) |kind, i| {
         const d = try ids.Def.init(root.options.id, @intCast(i));
         const faulted = q.faults.items.len;
-        judge(mem, types, &q, cache, root, d, kind, opts.edition, if (opts.assembles) context.target else null, &verdict) catch |err| switch (err) {
+        judge(
+            mem,
+            types,
+            &q,
+            cache,
+            root,
+            d,
+            kind,
+            opts.edition,
+            if (opts.assembles) context.target else null,
+            &verdict,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // The query recorded why. Every other error names a construct.
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
@@ -331,16 +429,31 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     }
     // rustc links a library only with the program that uses it.
     if (!opts.library) {
-        if (opts.absent) |name| try verdict.note(true, try std.fmt.allocPrint(mem, "no library {s} for this target", .{name}), top, null, null);
-        if (opts.linked.items.len != 0) for (root.rows.items(.kind), 0..) |kind, i| {
-            const d = try ids.Def.init(root.options.id, @intCast(i));
-            if (kind != .fn_ and kind != .static or q.kind(q.parent(d) orelse continue) != .foreign_mod) continue;
-            const name = q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
-            const known = for (opts.linked.items) |l| {
-                if (l.has(name)) |is| break is;
-            } else null;
-            if (known != true) try verdict.note(known != null, try std.fmt.allocPrint(mem, "{s} {s}", .{ if (known == null) "GapProbeLibrary: nothing says where to find" else "no library has", name }), d, null, null);
-        };
+        if (opts.absent) |name| {
+            try verdict.note(true, try fmt.allocPrint(mem, "no library {s} for this target", .{name}), top, null, null);
+        }
+        if (opts.linked.items.len != 0) {
+            for (root.rows.items(.kind), 0..) |kind, i| {
+                const d = try ids.Def.init(root.options.id, @intCast(i));
+                if (kind != .fn_ and kind != .static or q.kind(q.parent(d) orelse continue) != .foreign_mod) continue;
+                const name = q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
+                const known = for (opts.linked.items) |l| {
+                    if (l.has(name)) |is| break is;
+                } else null;
+                if (known != true) {
+                    try verdict.note(
+                        known != null,
+                        try fmt.allocPrint(mem, "{s} {s}", .{
+                            if (known == null) "GapProbeLibrary: nothing says where to find" else "no library has",
+                            name,
+                        }),
+                        d,
+                        null,
+                        null,
+                    );
+                }
+            }
+        }
     }
     @import("items/entry.zig").check(&q, top) catch |err| if (err != error.Reported) return err;
     try verdict.itemFaults(q.faults.items);
@@ -350,9 +463,22 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
 const gates = @import("names/gates.zig");
 const stability = @import("names/stability.zig");
 
-fn unstable(verdict: *Verdict, root: *const names.Crate, d: ids.Def, at: defs.Place, token: tree.Token, feature: ids.Symbol) !void {
+fn unstable(
+    verdict: *Verdict,
+    root: *const names.Crate,
+    d: ids.Def,
+    at: defs.Place,
+    token: tree.Token,
+    feature: ids.Symbol,
+) !void {
     if (stability.allowed(root, at, token, feature)) return;
-    try verdict.note(true, try std.fmt.allocPrint(verdict.a, "E0658 {s}", .{root.symbols.get(feature)}), d, at, @backingInt(token));
+    try verdict.note(
+        true,
+        try fmt.allocPrint(verdict.a, "E0658 {s}", .{root.symbols.get(feature)}),
+        d,
+        at,
+        @backingInt(token),
+    );
 }
 
 /// Giving a trait's unstable item a value uses that item. A trait without the item is an error.
@@ -378,7 +504,15 @@ fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdic
 }
 
 /// The uses that only types reveal. `stability.uses` has those a path names.
-fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *const body.hir.Body, typed: *const @import("body/typed.zig").Typed, verdict: *Verdict) !void {
+fn features(
+    mem: A,
+    types: ty.Types,
+    q: anytype,
+    root: *const names.Crate,
+    h: *const body.hir.Body,
+    typed: *const @import("body/typed.zig").Typed,
+    verdict: *Verdict,
+) !void {
     const constant = switch (q.kind(h.owner)) {
         .fn_, .assoc_fn => try @import("types/solve/builtin.zig").constBody(q, h.owner),
         else => true,
@@ -396,7 +530,9 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
             .field => |x| try typed.fieldDef(types, q, i, x.value),
             else => null,
         };
-        if (used) |def| if (root.needs(def)) |feature| try unstable(verdict, root, h.owner, origin.place, origin.token, feature);
+        if (used) |def| {
+            if (root.needs(def)) |feature| try unstable(verdict, root, h.owner, origin.place, origin.token, feature);
+        }
         const callee = switch (node) {
             // Naming a function is no call.
             .path => continue,
@@ -407,7 +543,15 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
             else => item orelse continue,
         };
         if (parts == null or !parts.?[i]) {
-            if (stability.attribute(root, callee, "rustc_comptime") != null) try verdict.note(false, "compile-time function at run time", h.owner, origin.place, @backingInt(origin.token));
+            if (stability.attribute(root, callee, "rustc_comptime") != null) {
+                try verdict.note(
+                    false,
+                    "compile-time function at run time",
+                    h.owner,
+                    origin.place,
+                    @backingInt(origin.token),
+                );
+            }
             continue;
         }
         // A trait or an impl states it for all its items.
@@ -420,7 +564,18 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
     }
 }
 
-fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const names.Crate, d: ids.Def, kind: defs.Kind, edition: ids.Edition, assembled: ?S, verdict: *Verdict) !void {
+fn judge(
+    mem: A,
+    types: ty.Types,
+    q: anytype,
+    cache: *flow.Cache,
+    root: *const names.Crate,
+    d: ids.Def,
+    kind: defs.Kind,
+    edition: ids.Edition,
+    assembled: ?S,
+    verdict: *Verdict,
+) !void {
     try q.answer(d);
     try implements(q, root, d, verdict);
     const output = switch (kind) {
@@ -442,7 +597,28 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         // The body around it holds its body: `checked`, `features` and `flow` below see both at once.
         .closure => return,
         // Its items are judged one by one.
-        .foreign_mod, .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
+        .foreign_mod,
+        .module,
+        .struct_,
+        .union_,
+        .enum_,
+        .variant,
+        .constructor,
+        .trait,
+        .trait_alias,
+        .type_alias,
+        .impl,
+        .assoc_type,
+        .field,
+        .param_type,
+        .param_const,
+        .param_lifetime,
+        .opaque_type,
+        .param_impl,
+        .use,
+        .extern_crate,
+        .macro,
+        => return,
     };
     if (!check.hasBody(root, d, kind)) {
         const parent = q.parent(d) orelse return error.MissingBody;
@@ -459,8 +635,14 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
                 else => true,
             };
             const word = if (fault.name == .empty) "" else root.symbols.get(fault.name);
-            const reason = try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, word });
-            try verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
+            const reason = try fmt.allocPrint(mem, "{t} {s}", .{ fault.code, word });
+            try verdict.note(
+                real,
+                std.mem.trimEnd(u8, reason, " "),
+                d,
+                fault.origin.place,
+                @backingInt(fault.origin.token),
+            );
         } else return,
         .refused => |r| {
             try r.list(q);
@@ -472,11 +654,15 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     try features(mem, types, q, root, &checked.h, &checked.t, verdict);
     if (assembled) |triple| try assembly(mem, q, root, &checked.h, triple, verdict);
     const erased = try @import("types/mod.zig").fold.erase(types, output);
-    const fault = if (try check.evaluated(q, d)) try check.graphed(q, d) else switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
+    const fault = if (try check.evaluated(q, d))
+        try check.graphed(q, d)
+    else switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
         .body => null,
         .fault => |f| f,
     };
-    if (fault) |f| try verdict.note(@backingInt(f.code) < 9000, @tagName(f.code), d, f.origin.place, @backingInt(f.origin.token));
+    if (fault) |f| {
+        try verdict.note(@backingInt(f.code) < 9000, @tagName(f.code), d, f.origin.place, @backingInt(f.origin.token));
+    }
 }
 
 /// Whether the assembler of the target takes each `asm!` of a body. What ours refuses is an error only if rustc says so
@@ -488,7 +674,17 @@ fn assembly(mem: A, q: anytype, root: *const names.Crate, h: *const body.hir.Bod
         if (node != .asm_) continue;
         const reason = try refusal(mem, root, node.asm_, triple) orelse continue;
         const real = certain and !node.asm_.options.att_syntax and try foreign(triple, reason.name);
-        try verdict.note(real, try std.fmt.allocPrint(mem, "{s} {s}: {s}", .{ if (real) "no instruction of this processor" else "GapProbeAssembly", reason.why, reason.name }), h.owner, origin.place, @backingInt(origin.token));
+        try verdict.note(
+            real,
+            try fmt.allocPrint(mem, "{s} {s}: {s}", .{
+                if (real) "no instruction of this processor" else "GapProbeAssembly",
+                reason.why,
+                reason.name,
+            }),
+            h.owner,
+            origin.place,
+            @backingInt(origin.token),
+        );
     }
 }
 
@@ -505,9 +701,19 @@ fn refusal(mem: A, root: *const names.Crate, x: *const body.hir.Asm, triple: S) 
         .operand => return .{ .why = "operands" },
     };
     var o: @import("../codegen/assembler.zig").Output = .{ .a = mem };
-    inline_asm.assembleText(&o, system.convention(), .{ .template = template, .operands = &.{}, .att = x.options.att_syntax }) catch |err| {
+    inline_asm.assembleText(&o, system.convention(), .{
+        .template = template,
+        .operands = &.{},
+        .att = x.options.att_syntax,
+    }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .why = @errorName(err), .name = if (err == error.UnknownInstruction) o.fault[0 .. std.mem.findAny(u8, o.fault, " \t") orelse o.fault.len] else "" };
+        return .{
+            .why = @errorName(err),
+            .name = if (err == error.UnknownInstruction)
+                o.fault[0 .. std.mem.findAny(u8, o.fault, " \t") orelse o.fault.len]
+            else
+                "",
+        };
     };
     return null;
 }
@@ -521,7 +727,7 @@ fn foreign(triple: S, name: S) !bool {
     else
         return false;
     var lines = std.mem.tokenizeScalar(u8, list, '\n');
-    while (lines.next()) |line| if (std.ascii.eqlIgnoreCase(line, name)) return true;
+    while (lines.next()) |line| if (ascii.eqlIgnoreCase(line, name)) return true;
     return false;
 }
 
@@ -529,6 +735,7 @@ test "rust.host a probe that writes machine code assembles it" {
     const t = std.testing;
     const Files = struct {
         threadlocal var text: S = "";
+
         fn library(_: A, _: S) !S {
             return
             \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, prelude_import)] #![no_core] #[lang = "sized"] pub trait Sized {} #[lang = "copy"] pub trait Copy {}
@@ -536,15 +743,23 @@ test "rust.host a probe that writes machine code assembles it" {
             \\pub mod arch { #[rustc_builtin_macro] pub macro asm("assembly template", $(operands,)* $(options($(option),*))?) {} }
             ;
         }
+
         fn read(_: A, _: S) !S {
             return text;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try Session.init(a, &.{});
-    const library = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "core", .file = "lib.rs", .read = Files.library, .edition = .rust2021 });
+    const library = try session.add(.{
+        .symbols = session.symbols,
+        .id = @fromBackingInt(0),
+        .name = "core",
+        .file = "lib.rs",
+        .read = Files.library,
+        .edition = .rust2021,
+    });
     try t.expectEqual(0, library.faults().len);
     const linux = "x86_64-unknown-linux-gnu";
     const arm = "aarch64-unknown-linux-gnu";
@@ -566,8 +781,18 @@ test "rust.host a probe that writes machine code assembles it" {
         .{ linux, "#[no_mangle] unsafe fn f() { loop {} core::arch::asm!(\"clrex\"); }", &.{}, .gap },
     }) |case| {
         Files.text = try std.mem.concat(a, u8, &.{ "#![no_std] ", case[1] });
-        const args = try std.mem.concat(a, S, &.{ &.{ "--crate-type=lib", "--edition=2021", "--target", case[0], "-" }, case[2] });
-        const answer = try run(a, args, .{ .host = "host", .target = case[0], .out_dir = "/out", .read = Files.read, .libraries = session.crates.items });
+        const args = try std.mem.concat(
+            a,
+            S,
+            &.{ &.{ "--crate-type=lib", "--edition=2021", "--target", case[0], "-" }, case[2] },
+        );
+        const answer = try run(a, args, .{
+            .host = "host",
+            .target = case[0],
+            .out_dir = "/out",
+            .read = Files.read,
+            .libraries = session.crates.items,
+        });
         errdefer std.debug.print("{s} {s} {t} {s}\n", .{ case[0], case[1], answer, switch (answer) {
             inline else => |text| text,
         } });
@@ -582,6 +807,7 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
             if (!eql(path, "-")) return error.UndeclaredProbePath;
             return "pub fn identity(x: u8) -> u8 { x }";
         }
+
         fn invalid(_: A, path: S) !S {
             if (!eql(path, "-")) return error.UndeclaredProbePath;
             return "pub fn wrong() -> bool { 42u8 }";
@@ -597,21 +823,30 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
         try t.expectEqualStrings(ctx.sysroot.?, answer[0 .. answer.len - 1]);
         try t.expectEqual('\n', answer[answer.len - 1]);
     }
-    if (@import("builtin").os.tag == .macos) if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
-        const path = try std.fs.path.join(a, &.{ root, "version" });
-        defer a.free(path);
-        const expected = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(4096));
-        defer a.free(expected);
-        var native = ctx;
-        native.host = "aarch64-apple-darwin";
-        const actual = (try run(a, &.{ "--verbose", "--version" }, native)).stdout;
-        defer a.free(actual);
-        try t.expectEqualStrings(expected, actual);
-    };
-    const listed = (try run(a, &.{ "--print", "target-features", "--target", "aarch64-unknown-linux-gnu" }, ctx)).stdout;
+    if (@import("builtin").os.tag == .macos) {
+        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+            const path = try std.fs.path.join(a, &.{ root, "version" });
+            defer a.free(path);
+            const expected = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(4096));
+            defer a.free(expected);
+            var native = ctx;
+            native.host = "aarch64-apple-darwin";
+            const actual = (try run(a, &.{ "--verbose", "--version" }, native)).stdout;
+            defer a.free(actual);
+            try t.expectEqualStrings(expected, actual);
+        }
+    }
+    const listed = (try run(
+        a,
+        &.{ "--print", "target-features", "--target", "aarch64-unknown-linux-gnu" },
+        ctx,
+    )).stdout;
     defer a.free(listed);
     try t.expect(std.mem.startsWith(u8, listed, "Features supported by rustc for this target:\n    aes "));
-    try t.expectError(error.UnsupportedProbeTarget, run(a, &.{ "--print", "target-features", "--target", "riscv64gc-unknown-linux-gnu" }, ctx));
+    try t.expectError(
+        error.UnsupportedProbeTarget,
+        run(a, &.{ "--print", "target-features", "--target", "riscv64gc-unknown-linux-gnu" }, ctx),
+    );
     const oldest = (try run(a, &.{ "--print=deployment-target", "--target", "aarch64-apple-darwin" }, ctx)).stdout;
     defer a.free(oldest);
     try t.expectEqualStrings("MACOSX_DEPLOYMENT_TARGET=11.0\n", oldest);
@@ -619,7 +854,10 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     defer a.free(verbose);
     try t.expect(std.mem.find(u8, verbose, "host: host\n") != null);
     try t.expectEqualStrings(version, (try run(a, &.{"--version"}, ctx)).stdout);
-    const args: []const S = &.{ "--crate-name", "p", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", "target", "--edition=2021", "-" };
+    const args: []const S = &.{
+        "--crate-name",   "p",        "--crate-type=lib", "--out-dir",      "/out",
+        "--emit=llvm-ir", "--target", "target",           "--edition=2021", "-",
+    };
     try t.expect((try run(a, args, ctx)) == .stdout);
     const headless = (try run(a, &.{ "--emit=obj", "-" }, ctx)).rejected;
     defer a.free(headless);
@@ -642,32 +880,48 @@ test "rust.host a compiler probe with a gap anywhere is never rejected" {
         fn wrong(_: A, _: S) !S {
             return "pub fn wrong() -> bool { 42u8 }";
         }
+
         fn both(_: A, _: S) !S {
             return "pub fn wrong() -> bool { 42u8 }\npub async fn later() {}";
         }
     };
     const args: []const S = &.{ "--crate-type=lib", "--edition=2021", "-" };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.wrong };
-    try t.expectEqualStrings("mismatched_types in fn_ probe::wrong at -:1: pub fn wrong() -> bool { 42u8 }", (try run(a, args, ctx)).rejected);
+    try t.expectEqualStrings(
+        "mismatched_types in fn_ probe::wrong at -:1: pub fn wrong() -> bool { 42u8 }",
+        (try run(a, args, ctx)).rejected,
+    );
     ctx.read = Input.both;
-    try t.expectEqualStrings("GapAsyncProbe in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
+    try t.expectEqualStrings(
+        "GapAsyncProbe in fn_ probe::later at -:2: pub async fn later() {}",
+        (try run(a, args, ctx)).gap,
+    );
     // A feature is known when a library declares or enables it.
     const Library = struct {
         fn read(_: A, _: S) !S {
             return "#![feature(enabled)] #[stable(feature = \"declared\", since = \"1\")] pub struct A; #[cfg(feature = \"absent\")] pub struct B;";
         }
+
         fn known(_: A, _: S) !S {
             return "#![allow(stable_features)] #![feature(enabled, declared)]";
         }
+
         fn unknown(_: A, _: S) !S {
             return "#![feature(declared, absent)]";
         }
     };
     var session = try Session.init(a, &.{});
-    _ = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "library", .file = "lib.rs", .read = Library.read, .edition = .rust2021 });
+    _ = try session.add(.{
+        .symbols = session.symbols,
+        .id = @fromBackingInt(0),
+        .name = "library",
+        .file = "lib.rs",
+        .read = Library.read,
+        .edition = .rust2021,
+    });
     ctx.libraries = session.crates.items;
     ctx.read = Library.known;
     try t.expect((try run(a, args, ctx)) == .stdout);
@@ -682,25 +936,36 @@ test "rust.host a compiler probe finds a function in a library of the system" {
         fn present(_: A, _: S) !S {
             return "extern \"C\" { fn udev_hwdb_new(); } fn main() { unsafe { udev_hwdb_new(); } }";
         }
+
         fn never(_: A, _: S) !S {
             return "extern \"C\" { #[link_name = \"udev_never\"] fn udev_new(); } fn main() { unsafe { udev_new(); } }";
         }
+
         fn elsewhere(_: A, _: S) !S {
             return "extern \"C\" { fn unheard_of(); } fn main() { unsafe { unheard_of(); } }";
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const args: []const S = &.{ "-", "--out-dir", "/out", "-l", "udev" };
-    var ctx = Context{ .host = "host", .target = "aarch64-unknown-linux-gnu", .out_dir = "/out", .read = Input.present };
+    var ctx = Context{
+        .host = "host",
+        .target = "aarch64-unknown-linux-gnu",
+        .out_dir = "/out",
+        .read = Input.present,
+    };
     try t.expect((try run(a, args, ctx)) == .stdout);
     try t.expect((try run(a, &.{ "-", "-ldylib=udev" }, ctx)) == .stdout);
     try t.expectError(error.UnansweredProbeLibrary, run(a, &.{ "-", "-lz" }, ctx));
     ctx.read = Input.never;
     try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).rejected, "no library has udev_never"));
     ctx.read = Input.elsewhere;
-    try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).gap, "GapProbeLibrary: nothing says where to find unheard_of"));
+    try t.expect(std.mem.startsWith(
+        u8,
+        (try run(a, args, ctx)).gap,
+        "GapProbeLibrary: nothing says where to find unheard_of",
+    ));
     // A script that runs on a Mac for Linux asks about the Mac, unless it says a target.
     ctx.read = Input.present;
     ctx.target = "aarch64-apple-darwin";
@@ -718,13 +983,24 @@ test "rust.host 3361 status probes select declared files and cfg branches" {
             ;
         }
     };
-    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Fixture.read, .cfg = .{ .flags = &.{"target_fact"} } };
+    const ctx = Context{
+        .host = "host",
+        .target = "target",
+        .out_dir = "/out",
+        .read = Fixture.read,
+        .cfg = .{ .flags = &.{"target_fact"} },
+    };
     const cases = [_]struct { S, bool }{
         .{ "--cfg=fixture", true },
         .{ "--cfg=unrelated", false },
     };
     for (cases) |case| {
-        const args: []const S = &.{ case[0], "--edition=2021", "--crate-name=check", "--crate-type=lib", "--cap-lints=allow", "--emit=dep-info,metadata", "--out-dir", "/out/probe", "src/check.rs", "--target", "target" };
+        const args: []const S = &.{
+            case[0],            "--edition=2021",    "--crate-name=check",
+            "--crate-type=lib", "--cap-lints=allow", "--emit=dep-info,metadata",
+            "--out-dir",        "/out/probe",        "src/check.rs",
+            "--target",         "target",
+        };
         const answer = try run(t.allocator, args, ctx);
         defer if (answer == .rejected) t.allocator.free(answer.rejected);
         try t.expectEqual(case[1], answer == .stdout);
@@ -737,8 +1013,11 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     const t = std.testing;
     const Files = struct {
         threadlocal var text: S = "";
+
         fn library(_: A, path: S) !S {
-            if (std.mem.endsWith(u8, path, "outer.rs")) return "#![unstable(feature = \"m\", issue = \"none\")] pub mod leaf {}";
+            if (std.mem.endsWith(u8, path, "outer.rs")) {
+                return "#![unstable(feature = \"m\", issue = \"none\")] pub mod leaf {}";
+            }
             if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
             \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, m)] #![no_core] #![stable(feature = "s", since = "1")]
@@ -755,17 +1034,31 @@ test "rust.host a compiler probe needs the feature of what it uses" {
             \\#[stable(feature = "s", since = "1")] #[macro_export] macro_rules! shut { () => { $crate::hidden::inner() } }
             ;
         }
+
         fn read(_: A, _: S) !S {
             return text;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try Session.init(a, &.{});
-    const library = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "core", .file = "lib.rs", .read = Files.library, .edition = .rust2021 });
+    const library = try session.add(.{
+        .symbols = session.symbols,
+        .id = @fromBackingInt(0),
+        .name = "core",
+        .file = "lib.rs",
+        .read = Files.library,
+        .edition = .rust2021,
+    });
     try t.expectEqual(0, library.faults().len);
-    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Files.read, .libraries = session.crates.items };
+    const ctx = Context{
+        .host = "host",
+        .target = "target",
+        .out_dir = "/out",
+        .read = Files.read,
+        .libraries = session.crates.items,
+    };
     for ([_]struct { S, ?S }{
         .{ "pub fn f() { core::hidden::inner() }", "m" },
         .{ "pub use core::hidden::inner;", "m" },
@@ -789,18 +1082,23 @@ test "rust.host a compiler probe needs the feature of what it uses" {
         .{ "pub fn f() { core::shut!() }", "m" },
         .{ "pub const F: fn(u8) -> u8 = |x| x;", null },
         .{ "pub const F: fn(&core::A) -> u8 = |a| a.get();", "f" },
-    }) |case| for ([_]bool{ false, true }) |enabled| {
-        Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
-        errdefer std.debug.print("{s}\n", .{Files.text});
-        const result = try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx);
-        const feature = if (enabled) null else case[1];
-        switch (result) {
-            .stdout => try t.expectEqual(null, feature),
-            .gap => |text| {
-                std.debug.print("{s}\n", .{text});
-                return error.UnexpectedProbeGap;
-            },
-            .rejected => |text| try t.expectStringStartsWith(text, try std.mem.concat(a, u8, &.{ "E0658 ", feature orelse "nothing", " in " })),
+    }) |case| {
+        for ([_]bool{ false, true }) |enabled| {
+            Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
+            errdefer std.debug.print("{s}\n", .{Files.text});
+            const result = try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx);
+            const feature = if (enabled) null else case[1];
+            switch (result) {
+                .stdout => try t.expectEqual(null, feature),
+                .gap => |text| {
+                    std.debug.print("{s}\n", .{text});
+                    return error.UnexpectedProbeGap;
+                },
+                .rejected => |text| try t.expectStringStartsWith(
+                    text,
+                    try std.mem.concat(a, u8, &.{ "E0658 ", feature orelse "nothing", " in " }),
+                ),
+            }
         }
-    };
+    }
 }

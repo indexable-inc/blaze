@@ -10,9 +10,12 @@ const code = @import("../code/lower.zig");
 const g = @import("../flow/graph.zig");
 const T = ty.Term;
 const Worker = items.CrateDatabase.Worker;
+const virtual = @import("../code/virtual.zig");
+const fmt = std.fmt;
+const mem = std.mem;
 const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
-const Interface = @import("../code/virtual.zig").Interface;
+const Interface = virtual.Interface;
 const callable = @import("callable.zig");
 const linked = @import("linked.zig");
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
@@ -32,9 +35,9 @@ pub fn linkage(q: *Worker, d: Def) Linkage {
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
     const text = (attributeText(fixed.allocator(), q, d, "linkage") catch null) orelse return .other;
-    if (std.mem.eql(u8, text, "weak")) return .weak;
-    if (std.mem.eql(u8, text, "extern_weak")) return .extern_weak;
-    return if (std.mem.eql(u8, text, "external")) .external else .other;
+    if (mem.eql(u8, text, "weak")) return .weak;
+    if (mem.eql(u8, text, "extern_weak")) return .extern_weak;
+    return if (mem.eql(u8, text, "external")) .external else .other;
 }
 
 /// The symbol that a function with a body defines for declarations elsewhere.
@@ -68,7 +71,7 @@ pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
 }
 
 pub const Dispatch = struct {
-    vtables: @import("../code/virtual.zig").Registry = .{},
+    vtables: virtual.Registry = .{},
     resolved: IdMap(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
@@ -91,7 +94,7 @@ pub const Dispatch = struct {
         trackers: reads.Origins(Def) = .{},
         /// Of `vtables`.
         interfaces: reads.Origins(T) = .{},
-        tables: reads.Origins(@import("../code/virtual.zig").Key) = .{},
+        tables: reads.Origins(virtual.Key) = .{},
     } = .{},
 
     /// What attributes say about every instance of a function.
@@ -106,7 +109,10 @@ pub const Dispatch = struct {
         }
         if (r) |x| x.open();
         defer self.origins.marks.close(r, d);
-        slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, .naked) };
+        slot.value_ptr.* = .{
+            .linkage = linkage(queue.q, d),
+            .naked = queue.q.kind(d) != .closure and has(queue.q, d, .naked),
+        };
         return slot.value_ptr.*;
     }
 
@@ -127,8 +133,11 @@ pub const Dispatch = struct {
     fn fallback(queue: anytype, wanted: Symbol) !Symbol {
         const name = queue.q.text(wanted.name);
         const start = "__rust_";
-        if (wanted.kind != .internal or !std.mem.startsWith(u8, name, start)) return wanted;
-        return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
+        if (wanted.kind != .internal or !mem.startsWith(u8, name, start)) return wanted;
+        return .{
+            .name = try queue.q.symbol(try mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })),
+            .kind = .internal,
+        };
     }
 
     /// Std links one runtime for each thing a panic can do, and both define the same symbols.
@@ -137,7 +146,7 @@ pub const Dispatch = struct {
         const root = crate.rootModule() orelse return .none;
         if (!has(q, root, .panic_runtime)) return .none;
         const feature = items_data.feature(q, root, .unstable) orelse return error.GapPanicRuntime;
-        return if (std.mem.eql(u8, feature, switch (panic) {
+        return if (mem.eql(u8, feature, switch (panic) {
             .abort => "panic_abort",
             .unwind => "panic_unwind",
         })) .chosen else .other;
@@ -157,7 +166,9 @@ pub const Dispatch = struct {
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.column(item.def, .parent);
-                if (parent != Def.none and crate.column(parent, .kind) == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+                if (parent != Def.none and crate.column(parent, .kind) == .foreign_mod) {
+                    try self.hooks.put(queue.a, item.def, item.name);
+                }
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .fn_ and kind != .static) continue;
@@ -172,7 +183,10 @@ pub const Dispatch = struct {
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
                 // The program says what a panic does. What a library says is for programs that do not.
-                if (slot.found_existing and found.kind == .hook and queue.root != null and slot.value_ptr.def != Def.none and
+                if (slot.found_existing and
+                    found.kind == .hook and
+                    queue.root != null and
+                    slot.value_ptr.def != Def.none and
                     slot.value_ptr.def.crate == @backingInt(queue.root.?.options.id)) continue;
                 if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
                     slot.value_ptr.* = .{ .def = d, .weak = weak };
@@ -225,41 +239,56 @@ pub const Dispatch = struct {
             if (q.kind(owner) != .foreign_mod or has(q, owner, .link) or has(q, f.def, .link_ordinal)) return key;
         }
         try self.index(queue);
-        const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
-            .name = if (has(q, f.def, .link_name)) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
-            .kind = if (has(q, f.def, .rustc_std_internal_symbol)) .internal else .exported,
-        };
+        const wanted: Symbol = replaceable orelse
+            if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
+                .name = if (has(q, f.def, .link_name)) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
+                .kind = if (has(q, f.def, .rustc_std_internal_symbol)) .internal else .exported,
+            };
         errdefer queue.outside = true;
-        if (queue.out.loads != null and wanted.kind != .exported and @import("module.zig").isGiven(q.text(wanted.name))) {
-            const library = if (self.providers.get(wanted)) |own| own.def != Def.none and for ([_]?Def{ q.lang(.global_alloc_ty), q.lang(.start) }) |known| {
-                if (known != null and known.?.crate == own.def.crate) break true;
-            } else false else true;
+        if (queue.out.loads != null and
+            wanted.kind != .exported and
+            @import("module.zig").isGiven(q.text(wanted.name)))
+        {
+            const library = if (self.providers.get(wanted)) |own|
+                own.def != Def.none and for ([_]?Def{ q.lang(.global_alloc_ty), q.lang(.start) }) |known| {
+                    if (known != null and known.?.crate == own.def.crate) break true;
+                } else false
+            else
+                true;
             if (!library) {
-                queue.out.fault = try std.fmt.allocPrint(queue.a, "a module allocates and panics as the program does, so it cannot define `{s}` itself", .{q.text(wanted.name)});
+                queue.out.fault = try fmt.allocPrint(
+                    queue.a,
+                    "a module allocates and panics as the program does, so it cannot define `{s}` itself",
+                    .{q.text(wanted.name)},
+                );
                 return error.ModuleRuntime;
             }
             queue.outside = true;
             return key;
         }
         const direct = self.providers.get(wanted);
-        const provider = direct orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
-            .hook => open(queue, key) orelse error.GapRuntimeHook,
-            .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
-                // The library calls it to show that the compiler supplies the allocator symbols.
-                try self.forwards.put(queue.a, key, null);
-                return key;
-            } else open(queue, key) orelse error.GapInternalSymbol,
-            .exported => key,
-        };
+        const provider = direct orelse
+            self.providers.get(try fallback(queue, wanted)) orelse
+            return switch (wanted.kind) {
+                .hook => open(queue, key) orelse error.GapRuntimeHook,
+                .internal => if (mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
+                    // The library calls it to show that the compiler supplies the allocator symbols.
+                    try self.forwards.put(queue.a, key, null);
+                    return key;
+                } else open(queue, key) orelse error.GapInternalSymbol,
+                .exported => key,
+            };
         const d = provider.def;
         if (d == Def.none) return error.DuplicateInternalSymbol;
         if (q.kind(d) != .fn_) return error.GapInternalSymbolAbi;
         if (d == f.def) return key;
         if (direct == null and wanted.kind == .internal and !queue.open) {
-            if (q.lang(.start)) |start| if (d.crate == start.crate) {
-                if (has(q, f.def, .rustc_allocator)) self.system_allocate = d;
-                if (has(q, f.def, .rustc_deallocator)) self.system_release = d;
-            };
+            if (q.lang(.start)) |start| {
+                if (d.crate == start.crate) {
+                    if (has(q, f.def, .rustc_allocator)) self.system_allocate = d;
+                    if (has(q, f.def, .rustc_deallocator)) self.system_release = d;
+                }
+            }
         }
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
@@ -305,7 +334,9 @@ pub const Dispatch = struct {
         defer self.origins.rules.close(r, d);
         errdefer _ = self.rules.remove(d);
         slot.value_ptr.* = intrinsics.find(queue.q, d) catch |err| {
-            if (err == error.GapIntrinsic) queue.out.fault = try std.fmt.allocPrint(queue.a, "GapIntrinsic {s}", .{queue.q.text(queue.q.name(d))});
+            if (err == error.GapIntrinsic) {
+                queue.out.fault = try fmt.allocPrint(queue.a, "GapIntrinsic {s}", .{queue.q.text(queue.q.name(d))});
+            }
             return err;
         };
         return slot.value_ptr.*;
@@ -383,14 +414,18 @@ pub const Dispatch = struct {
         var methods: std.ArrayList(solving.select.Instance) = .empty;
         defer methods.deinit(queue.scratch);
         // The glue of an object is a method that runs the glue of the value behind it.
-        if (queue.q.lang(.drop_glue)) |glue| try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) });
+        if (queue.q.lang(.drop_glue)) |glue| {
+            try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) });
+        }
         const shared: u32 = @intCast(methods.items.len);
         const traits = try queue.scratch.alloc(T, found.shapes.len);
         for (found.shapes, traits) |shape, *trait| {
             const args = ts.items(try queue.concrete(shape.trait.args, T.no_args));
             trait.* = try ts.make(.{ .exists_trait = .{ .trait = shape.trait.def, .args = try ts.list(args[1..]) } });
         }
-        if (found.shapes.len != 0) for (found.shapes[found.shapes.len - 1].methods) |m| try methods.append(queue.scratch, found.methods[m]);
+        if (found.shapes.len != 0) {
+            for (found.shapes[found.shapes.len - 1].methods) |m| try methods.append(queue.scratch, found.methods[m]);
+        }
         if (methods.items.len == 0) return error.GapEmptyVtable;
         const keys = try queue.a.alloc(T, methods.items.len);
         for (methods.items, keys, 0..) |method, *key, i| {
@@ -402,21 +437,32 @@ pub const Dispatch = struct {
             const taken = if (owned) by: {
                 const types = try queue.scratch.dupe(ty.Arg, ts.items(declared.tys));
                 types[0] = .of(.ty, try ts.make(.{ .ptr = .{ .ty = object, .mutability = .mut } }));
-                break :by try ty.FnShape.of(ts, .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi });
+                break :by try ty.FnShape.of(ts, .{
+                    .tys = try ts.list(types),
+                    .flags = declared.flags,
+                    .abi = declared.abi,
+                });
             } else signature;
             try receiver(queue, ts.items(declared.tys)[0].term());
-            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, .track_caller) });
+            try registry.methods.put(queue.a, key.*, .{
+                .interface = object,
+                .index = @intCast(i),
+                .signature = taken,
+                .owned = owned,
+                .location = has(queue.q, method.def, .track_caller),
+            });
         }
         const shape: Interface = try .arrange(queue.a, keys, shared, found.shapes, traits);
         try registry.interfaces.put(queue.a, object, shape);
         return shape;
     }
 
-    /// The layouts that lead from a method's receiver to the object or the value: `Rc<Self>` has a struct on each side of its pointer.
+    /// The layouts that lead from a method's receiver to the object or the value: `Rc<Self>` has a struct on each side
+    /// of its pointer.
     fn receiver(queue: anytype, t: T) !void {
         if (!code.records_api.nominal(queue.ts, t)) return;
         try code.records_api.remember(&queue.records, queue.a, &queue.layout, t);
-        const pointer = @import("../code/abi.zig").unwrapped(queue.ts, &queue.records, t) catch |err| switch (err) {
+        const pointer = abi.unwrapped(queue.ts, &queue.records, t) catch |err| switch (err) {
             // `self` by value.
             error.GapWrappedPointer => return,
             else => return err,
@@ -444,7 +490,7 @@ pub const Dispatch = struct {
         }
         if (queue.asks) |asks| try asks.add(.{ .table = .{ .source = source, .interface = object } });
         const r = queue.q.reads;
-        const table: @import("../code/virtual.zig").Key = .{ .interface = object, .source = source };
+        const table: virtual.Key = .{ .interface = object, .source = source };
         if (self.vtables.tables.contains(table)) return self.origins.tables.met(r, table);
         if (r) |x| x.open();
         defer self.origins.tables.close(r, table);
@@ -462,13 +508,28 @@ pub const Dispatch = struct {
             const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(args) } });
             const method = self.vtables.methods.get(key).?;
             if (method.owned and method.location) return error.GapOwnedCallerLocation;
-            entry.* = if (method.owned) try @import("callable.zig").byValue(queue, item, source) else try self.resolve(queue, item);
-            try receiver(queue, (try queue.fnShape((try queue.q.signature(f.def)).sig, try ts.list(args))).items(ts)[0].term());
+            entry.* = if (method.owned) try callable.byValue(queue, item, source) else try self.resolve(queue, item);
+            try receiver(
+                queue,
+                (try queue.fnShape((try queue.q.signature(f.def)).sig, try ts.list(args))).items(ts)[0].term(),
+            );
             try queue.demand(entry.*, depth + 1);
             if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
         const info = try queue.layout.get(source);
-        try self.vtables.bind(queue.a, ts, &queue.out.module, queue.jobs.items.len, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
+        try self.vtables.bind(
+            queue.a,
+            ts,
+            &queue.out.module,
+            queue.jobs.items.len,
+            &queue.ids,
+            &queue.records,
+            source,
+            .{ .size = info.size, .alignment = info.alignment },
+            object,
+            shape,
+            entries,
+        );
     }
 };
 
@@ -476,6 +537,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 pub const Assertions = @import("../code/dispatch.zig").Assertions;
 
 const LangItem = @import("../types/query.zig").LangItem;
+
 /// The function that a failed assertion calls.
 pub fn failed(q: *Worker, message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !Def {
     return switch (message) {
@@ -486,8 +548,22 @@ pub fn failed(q: *Worker, message: @FieldType(@FieldType(g.Terminator, "assert")
         .rem_by_zero => q.lang(.panic_const_rem_by_zero),
         .overflow_neg => q.lang(.panic_const_neg_overflow),
         .overflow => |op| switch (op) {
-            inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| q.lang(@field(LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
-            .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
+            inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| q.lang(@field(
+                LangItem,
+                "panic_const_" ++ @tagName(known) ++ "_overflow",
+            )),
+            .bit_xor,
+            .bit_and,
+            .bit_or,
+            .eq,
+            .lt,
+            .le,
+            .ne,
+            .ge,
+            .gt,
+            .cmp,
+            .offset,
+            => return error.InvalidOverflowCheck,
         },
         .invalid_enum => return error.GapInvalidValuePanic,
         .resumed => |ended| switch (ended) {
@@ -540,7 +616,7 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     return key;
 }
 
-pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Function {
+pub fn bounds(a: A, target: ssa.FnId, location: bool) !ssa.Function {
     const n = 2 + @as(usize, @intFromBool(location));
     var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .void);
     defer b.deinit();
@@ -557,7 +633,13 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.
-pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.FnShape, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
+pub fn forward(
+    a: A,
+    ts: ty.Types,
+    declared: ty.FnShape,
+    target: ?code.calls.Instance,
+    opts: code.calls.Options,
+) !ssa.Function {
     const outer = try registers(a, ts, declared, opts);
     var b = try ssa.SsaBuilder.define(a, "", outer);
     defer b.deinit();
@@ -568,7 +650,9 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.FnShape, target:
         return b.finish();
     };
     const inner = try registers(a, ts, to.signature, opts);
-    if (to.location() or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
+    if (to.location() or !mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) {
+        return error.GapInternalSymbolAbi;
+    }
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);
@@ -577,7 +661,7 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.FnShape, target:
     return b.finish();
 }
 
-fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.FnShape, opts: code.calls.Options) !ssa.Signature {
+fn registers(a: A, ts: ty.Types, signature: ty.FnShape, opts: code.calls.Options) !ssa.Signature {
     const sig = signature.get(ts);
     const types = ts.items(sig.tys);
     const foreign = try opts.follows(sig.abi);
@@ -589,8 +673,14 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.FnShape, opts: co
     }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
-    if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
-    return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
+    if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) {
+        return error.GapInternalSymbolAbi;
+    }
+    return .{
+        .params = try a.dupe(ssa.IrType, result.params),
+        .result = result.result,
+        .convention = result.convention,
+    };
 }
 
 /// The body that a trait's method has for `args`.
@@ -604,7 +694,10 @@ pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !
 pub fn unwritten(queue: anytype, method: ids.Def, args: T, comptime err: anytype) anyerror {
     const ts = queue.ts;
     const tr = queue.q.parent(method) orelse return err;
-    const goal = ts.traitGoal(tr, @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e) catch |e| return e;
+    const goal = ts.traitGoal(
+        tr,
+        @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e,
+    ) catch |e| return e;
     return missing(queue, goal, ts.make(.{ .fn_def = .{ .def = method, .args = args } }) catch |e| return e, err);
 }
 
@@ -613,13 +706,16 @@ pub fn unwritten(queue: anytype, method: ids.Def, args: T, comptime err: anytype
 pub fn missing(queue: anytype, goal: T, what: T, comptime err: anytype) anyerror {
     const waits = @import("../items/wf.zig").unexpanded(queue.q, queue.ts, goal) catch |e| return e;
     const name = if (waits) "GapUnexpandedMacro" else @errorName(err);
-    queue.out.fault = std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, intrinsics.typeName(queue, what) catch |e| return e }) catch |e| return e;
+    queue.out.fault = fmt.allocPrint(queue.a, "{s} {s}", .{
+        name,
+        intrinsics.typeName(queue, what) catch |e| return e,
+    }) catch |e| return e;
     if (!waits) return err;
     queue.out.step = .items;
     return error.GapUnexpandedMacro;
 }
 
-pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.FnShape, symbol: u32, opts: code.calls.Options) !ssa.Function {
+pub fn thunk(a: A, ts: ty.Types, signature: ty.FnShape, symbol: u32, opts: code.calls.Options) !ssa.Function {
     const sig = signature.get(ts);
     const foreign = try opts.follows(sig.abi) orelse return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
@@ -641,7 +737,7 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.FnShape, symbol: 
     for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     // The callee owns its argument area, so it gets a copy and not the caller's.
     if (plan.bytes() != 0) {
-        const size = std.mem.alignForward(u32, plan.bytes(), 8);
+        const size = mem.alignForward(u32, plan.bytes(), 8);
         const in = try b.argumentArea(.incoming, size, physical.convention);
         const out = try b.argumentArea(.outgoing, size, physical.convention);
         var at: u32 = 0;
@@ -663,13 +759,19 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
     const q = queue.q;
     const name = linkName(q, d) catch |err| {
         // `#[link_name = env!("X")]`, where X comes from a build script.
-        if (err != error.GapForeignName or q.fact(d, .shell).metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
+        if (err != error.GapForeignName or
+            q.fact(d, .shell).metadata.items[d.index].link_name != null or
+            !@import("../items/wf.zig").waits(q, d))
+        {
+            return err;
+        }
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
     if (name[name.len - 1] == '?') return error.GapForeignName;
-    const library = try linked.library(a, q, block, queue.out.target) orelse return if (std.mem.findScalar(u8, name, '!') == null) name else std.mem.concat(a, u8, &.{ "!", name });
-    return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
+    const library = try linked.library(a, q, block, queue.out.target) orelse
+        return if (mem.findScalar(u8, name, '!') == null) name else mem.concat(a, u8, &.{ "!", name });
+    return fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
 /// As the source has it.
@@ -679,14 +781,16 @@ pub fn symbolName(q: *Worker, d: ids.Def) []const u8 {
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
     // An attribute without a string has no name to give.
-    if (q.fact(d, .shell).metadata.items[d.index].link_name == null and has(q, d, .link_name)) return error.GapForeignName;
+    if (q.fact(d, .shell).metadata.items[d.index].link_name == null and has(q, d, .link_name)) {
+        return error.GapForeignName;
+    }
     const text = symbolName(q, d);
-    if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
+    if (text.len == 0 or text[0] == 1 or mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
     return text;
 }
 
 /// The string of `#[key = "..."]`.
-fn attributeText(a: std.mem.Allocator, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
+fn attributeText(a: A, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(d)) |place| {
         const home = q.fact(d, .shell);
@@ -696,11 +800,13 @@ fn attributeText(a: std.mem.Allocator, q: *Worker, d: ids.Def, key: []const u8) 
         const segments = tree.list(tree.as(.path, attr.path).segments);
         if (segments.len != 1) continue;
         const v = home.view(place.buffer);
-        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), key)) continue;
+        if (!mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), key)) continue;
         const i = @backingInt(attr.args.start);
-        if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) return error.GapForeignName;
+        if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) {
+            return error.GapForeignName;
+        }
         const name = try @import("../names/builtin.zig").decode(a, v, i + 1);
-        if (name.len == 0 or name[0] == 1 or std.mem.indexOfScalar(u8, name, 0) != null) return error.GapForeignName;
+        if (name.len == 0 or name[0] == 1 or mem.indexOfScalar(u8, name, 0) != null) return error.GapForeignName;
         result = name;
     }
     return result;

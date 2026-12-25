@@ -15,6 +15,10 @@ const Arg = ty.Arg;
 const Kind = ty.Kind;
 const A = std.mem.Allocator;
 pub const Sum = std.hash.Wyhash;
+const ArrayList = std.ArrayList;
+const atomic = std.atomic;
+const math = std.math;
+const mem = std.mem;
 
 fn numbered(comptime T: type) bool {
     return T == Term or T == Arg or T == Def or T == Symbol;
@@ -27,7 +31,7 @@ pub const Records = [std.enums.values(Part).len]?*Record;
 pub const Topic = enum(u32) { checked, graph, graph_in_const, asked, instance, names, contracts };
 /// Stands for all of a program's own crates, where definitions go by names that an edit elsewhere leaves alone.
 pub const own_key: Key = @splat(0xff);
-const own_crate = std.math.maxInt(u11);
+const own_crate = math.maxInt(u11);
 /// The definitions of a program's own crates, which are those from `below` on, with a name for each.
 pub const Own = struct {
     offsets: []const usize,
@@ -54,9 +58,10 @@ pub const Row = extern struct {
     fn before(_: void, x: Row, y: Row) bool {
         return order(.{ x.item, x.topic }, y) == .lt;
     }
-    fn order(key: struct { u32, Topic }, y: Row) std.math.Order {
-        const items = std.math.order(key[0], y.item);
-        return if (items != .eq) items else std.math.order(@backingInt(key[1]), @backingInt(y.topic));
+
+    fn order(key: struct { u32, Topic }, y: Row) math.Order {
+        const items = math.order(key[0], y.item);
+        return if (items != .eq) items else math.order(@backingInt(key[1]), @backingInt(y.topic));
     }
 };
 
@@ -79,11 +84,16 @@ pub const Header = extern struct {
     bodies: u64,
 
     pub fn plan(h: *const Header) [7]usize {
-        // The keys, the ends of the symbols and their text, the ends of the terms and their bytes, the rows, the bodies.
-        const sizes = [_]usize{ @as(usize, h.crates) * @sizeOf(Key), @as(usize, h.symbols) * 4, h.text, @as(usize, h.terms) * 4, h.term_bytes, @as(usize, h.rows) * @sizeOf(Row) };
+        // The keys, the ends of the symbols and their text, the ends of the terms and their bytes, the rows, the
+        // bodies.
+        const sizes = [_]usize{
+            @as(usize, h.crates) * @sizeOf(Key), @as(usize, h.symbols) * 4,
+            h.text,                              @as(usize, h.terms) * 4,
+            h.term_bytes,                        @as(usize, h.rows) * @sizeOf(Row),
+        };
         var at: [7]usize = undefined;
         at[0] = @sizeOf(Header);
-        for (sizes, 0..) |size, i| at[i + 1] = std.mem.alignForward(usize, at[i] + size, 8);
+        for (sizes, 0..) |size, i| at[i + 1] = mem.alignForward(usize, at[i] + size, 8);
         return at;
     }
 };
@@ -93,25 +103,26 @@ pub const Writer = struct {
     a: A,
     ts: ty.Types,
     text: *const Symbols,
-    crates: std.ArrayList(u11) = .empty,
+    crates: ArrayList(u11) = .empty,
     crate_of: IdMap(u32, u32) = .empty,
-    symbols: std.ArrayList(Symbol) = .empty,
+    symbols: ArrayList(Symbol) = .empty,
     symbol_of: IdMap(Symbol, u32) = .empty,
-    term_ends: std.ArrayList(u32) = .empty,
-    term_bytes: std.ArrayList(u8) = .empty,
+    term_ends: ArrayList(u32) = .empty,
+    term_bytes: ArrayList(u8) = .empty,
     term_of: IdMap(Term, u32) = .empty,
-    rows: std.ArrayList(Row) = .empty,
-    bodies: std.ArrayList(u8) = .empty,
+    rows: ArrayList(Row) = .empty,
+    bodies: ArrayList(u8) = .empty,
     above: Key = @splat(0),
     /// Names the definitions of the program's own crates. The caller writes `own_names` as a row.
     own: ?Own = null,
-    own_names: std.ArrayList(u128) = .empty,
+    own_names: ArrayList(u128) = .empty,
     own_of: IdMap(u32, u32) = .empty,
     /// `squeeze` asks for numbers where nothing can fail.
     failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions } = null,
 
     const Bytes = squeeze.WriterBy(*Writer);
     pub const Error = error{ OutOfMemory, GapMadeItem, TooManyDefinitions, GapBodySize, TornRecord };
+
     pub fn moves(comptime V: type) bool {
         return numbered(V);
     }
@@ -141,7 +152,10 @@ pub const Writer = struct {
                     known.value_ptr.* = @intCast(w.own_names.items.len);
                     try w.own_names.append(w.a, w.own.?.names[at]);
                 }
-                return .init(@fromBackingInt(slot.value_ptr.*), std.math.cast(@FieldType(Def, "index"), known.value_ptr.*) orelse return error.TooManyDefinitions);
+                return .init(
+                    @fromBackingInt(slot.value_ptr.*),
+                    math.cast(@FieldType(Def, "index"), known.value_ptr.*) orelse return error.TooManyDefinitions,
+                );
             }
             return .init(@fromBackingInt(slot.value_ptr.*), v.index);
         }
@@ -164,11 +178,12 @@ pub const Writer = struct {
             .list => |items| for (items) |x| {
                 _ = try w.term(x.term());
             },
-            inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct") inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
-                const F = @FieldType(@TypeOf(x), name);
-                if (F == Term) _ = try w.term(@field(x, name));
-                if (F == Arg) _ = try w.term(@field(x, name).term());
-            },
+            inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct")
+                inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
+                    const F = @FieldType(@TypeOf(x), name);
+                    if (F == Term) _ = try w.term(@field(x, name));
+                    if (F == Arg) _ = try w.term(@field(x, name).term());
+                },
         }
         var b: Bytes = .{ .by = w, .a = w.a, .bytes = w.term_bytes };
         const at = b.bytes.items.len;
@@ -179,7 +194,7 @@ pub const Writer = struct {
             w.term_bytes.shrinkRetainingCapacity(at);
             return err;
         }
-        try w.term_ends.append(w.a, std.math.cast(u32, w.term_bytes.items.len) orelse return error.OutOfMemory);
+        try w.term_ends.append(w.a, math.cast(u32, w.term_bytes.items.len) orelse return error.OutOfMemory);
         const n: u32 = @intCast(ty.known_terms + w.term_ends.items.len - 1);
         try w.term_of.put(w.a, t, n);
         const mine: Term = @fromBackingInt(n);
@@ -198,19 +213,26 @@ pub const Writer = struct {
         const at = w.bodies.items.len;
         for (parts) |x| try w.bodies.appendSlice(w.a, x);
         const all = w.bodies.items[at..];
-        try w.rows.append(w.a, .{ .item = item, .topic = topic, .at = at, .len = std.math.cast(u32, all.len) orelse return error.GapBodySize, .front = @intCast(parts[0].len), .sum = Sum.hash(at, all) });
+        try w.rows.append(w.a, .{
+            .item = item,
+            .topic = topic,
+            .at = at,
+            .len = math.cast(u32, all.len) orelse return error.GapBodySize,
+            .front = @intCast(parts[0].len),
+            .sum = Sum.hash(at, all),
+        });
     }
 
     /// The whole file. `keys` names each crate of the program, by its number there.
     pub fn finish(w: *Writer, key: Key, keys: []const Key) ![]align(8) const u8 {
-        std.mem.sortUnstable(Row, w.rows.items, {}, Row.before);
+        mem.sortUnstable(Row, w.rows.items, {}, Row.before);
         const crates = try w.a.alloc(Key, w.crates.items.len);
         for (w.crates.items, crates) |n, *to| to.* = if (w.own != null and n == own_crate) own_key else keys[n];
-        var text: std.ArrayList(u8) = .empty;
+        var text: ArrayList(u8) = .empty;
         const ends = try w.a.alloc(u32, w.symbols.items.len);
         for (w.symbols.items, ends) |x, *end| {
             try text.appendSlice(w.a, w.text.get(x));
-            end.* = std.math.cast(u32, text.items.len) orelse return error.GapBodySize;
+            end.* = math.cast(u32, text.items.len) orelse return error.GapBodySize;
         }
         var head: Header = .{
             .key = key,
@@ -226,11 +248,16 @@ pub const Writer = struct {
         const at = head.plan();
         const all = try w.a.alignedAlloc(u8, .@"8", at[6] + w.bodies.items.len);
         @memset(all[0..at[6]], 0);
-        const parts = [_][]const u8{ std.mem.sliceAsBytes(crates), std.mem.sliceAsBytes(ends), text.items, std.mem.sliceAsBytes(w.term_ends.items), w.term_bytes.items, std.mem.sliceAsBytes(w.rows.items), w.bodies.items };
+        const parts = [_][]const u8{
+            mem.sliceAsBytes(crates), mem.sliceAsBytes(ends),
+            text.items,               mem.sliceAsBytes(w.term_ends.items),
+            w.term_bytes.items,       mem.sliceAsBytes(w.rows.items),
+            w.bodies.items,
+        };
         for (parts, at) |x, start| @memcpy(all[start..][0..x.len], x);
-        @memcpy(all[0..@sizeOf(Header)], std.mem.asBytes(&head));
+        @memcpy(all[0..@sizeOf(Header)], mem.asBytes(&head));
         head.sum = Sum.hash(0, all[8..at[6]]);
-        @memcpy(all[0..8], std.mem.asBytes(&head.sum));
+        @memcpy(all[0..8], mem.asBytes(&head.sum));
         return all;
     }
 };
@@ -248,12 +275,12 @@ pub const Record = struct {
     rows: []const Row,
     bodies: []const u8,
     /// The numbers in the program, one more, or 0 where nobody asked. Threads that ask at once find the same.
-    symbols: []std.atomic.Value(u32),
-    terms: []std.atomic.Value(u32),
+    symbols: []atomic.Value(u32),
+    terms: []atomic.Value(u32),
     /// What `own_names` of the writer are in this program. A name that is gone is `Def.none`.
     own: ?[]const Def = null,
     /// Answers that could not be read and were made again.
-    missed: std.atomic.Value(u32) = .init(0),
+    missed: atomic.Value(u32) = .init(0),
 
     pub const Error = ty.Error || error{ TornRecord, OutOfStep };
     /// One reader of a record. Nobody else learns that it failed.
@@ -263,6 +290,7 @@ pub const Record = struct {
         failed: ?Error = null,
 
         const Bytes = squeeze.ReaderBy(*Reading);
+
         pub fn moves(comptime V: type) bool {
             return numbered(V);
         }
@@ -285,17 +313,26 @@ pub const Record = struct {
     };
 
     /// `of` finds the crate with a key in the program. `bytes` outlives the record.
-    pub fn open(a: A, bytes: []align(8) const u8, key: Key, ts: ty.Types, text: *Symbols, of: *const std.AutoHashMapUnmanaged(Key, u11)) (Error || error{ OtherRecord, MissingCrate })!*Record {
+    pub fn open(
+        a: A,
+        bytes: []align(8) const u8,
+        key: Key,
+        ts: ty.Types,
+        text: *Symbols,
+        of: *const std.AutoHashMapUnmanaged(Key, u11),
+    ) (Error || error{ OtherRecord, MissingCrate })!*Record {
         if (bytes.len < @sizeOf(Header)) return error.TornRecord;
         const head: *const Header = @ptrCast(bytes.ptr);
         if (head.magic != magic) return error.TornRecord;
         const at = head.plan();
-        if (at[6] > bytes.len or bytes.len - at[6] != head.bodies or head.sum != Sum.hash(0, bytes[8..at[6]])) return error.TornRecord;
-        if (!std.mem.eql(u8, &head.key, &key)) return error.OtherRecord;
+        if (at[6] > bytes.len or bytes.len - at[6] != head.bodies or head.sum != Sum.hash(0, bytes[8..at[6]])) {
+            return error.TornRecord;
+        }
+        if (!mem.eql(u8, &head.key, &key)) return error.OtherRecord;
         const crates = try a.alloc(u11, head.crates);
         for (crates, 0..) |*to, i| {
             const name = bytes[at[0] + i * @sizeOf(Key) ..][0..@sizeOf(Key)];
-            to.* = if (std.mem.eql(u8, name, &own_key)) own_crate else of.get(name.*) orelse return error.MissingCrate;
+            to.* = if (mem.eql(u8, name, &own_key)) own_crate else of.get(name.*) orelse return error.MissingCrate;
         }
         const r = try a.create(Record);
         r.* = .{
@@ -309,8 +346,8 @@ pub const Record = struct {
             .term_bytes = bytes[at[4]..][0..head.term_bytes],
             .rows = @ptrCast(@alignCast(bytes[at[5]..][0 .. @as(usize, head.rows) * @sizeOf(Row)])),
             .bodies = bytes[at[6]..],
-            .symbols = try a.alloc(std.atomic.Value(u32), head.symbols),
-            .terms = try a.alloc(std.atomic.Value(u32), head.terms),
+            .symbols = try a.alloc(atomic.Value(u32), head.symbols),
+            .terms = try a.alloc(atomic.Value(u32), head.terms),
         };
         @memset(r.symbols, .init(0));
         @memset(r.terms, .init(0));
@@ -323,10 +360,12 @@ pub const Record = struct {
         if (V == Def) {
             if (v == Def.none) return v;
             if (v.crate >= r.crates.len) return error.TornRecord;
-            if (r.own) |own| if (r.crates[v.crate] == own_crate) {
-                if (v.index >= own.len or own[v.index] == Def.none) return error.TornRecord;
-                return own[v.index];
-            };
+            if (r.own) |own| {
+                if (r.crates[v.crate] == own_crate) {
+                    if (v.index >= own.len or own[v.index] == Def.none) return error.TornRecord;
+                    return own[v.index];
+                }
+            }
             return .{ .index = v.index, .crate = r.crates[v.crate] };
         }
         if (v == .empty) return v;
@@ -372,7 +411,7 @@ pub const Record = struct {
         const from = for (items, 0..) |x, i| {
             if (r.ts.tag(x.term()) == .exists_auto) break i;
         } else return list;
-        std.mem.sortUnstable(Arg, items[from..], r.ts, struct {
+        mem.sortUnstable(Arg, items[from..], r.ts, struct {
             fn less(ts: ty.Types, x: Arg, y: Arg) bool {
                 return ts.get(x.term()).exists_auto.trait.raw() < ts.get(y.term()).exists_auto.trait.raw();
             }
@@ -401,6 +440,7 @@ pub const Record = struct {
     }
 
     pub const Found = struct { front: []const u8, rest: []const u8 };
+
     /// The bytes of an answer as `Writer.row` got them, or null where the file has none or a damaged one.
     pub fn find(r: *const Record, item: u32, topic: Topic) ?Found {
         const x = &r.rows[std.sort.binarySearch(Row, r.rows, .{ item, topic }, Row.order) orelse return null];

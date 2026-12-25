@@ -10,6 +10,8 @@ const pipeline = @import("pipeline.zig");
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
 const inlineActive = @import("inliner.zig").inlineActive;
+const heap = std.heap;
+const mem = std.mem;
 /// Specialized functions and at most one shared byte comparison.
 pub const max_clones = @import("specialize.zig").max_clones + 1;
 const choices = @import("choices.zig");
@@ -55,7 +57,14 @@ const Round = struct {
 const Goal = enum { dev, release, compact };
 
 /// One round over the functions that `modified` marks, each by itself.
-fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[]const bool, team: ?*ssa.jobs.Team, round: Round) !OptStats {
+fn each(
+    comptime goal: Goal,
+    allocator: Allocator,
+    module: *Module,
+    modified: ?[]const bool,
+    team: ?*ssa.jobs.Team,
+    round: Round,
+) !OptStats {
     const Batch = struct {
         module: *Module,
         callees: ssa.CalleeFacts,
@@ -77,7 +86,21 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
             if (self.round.borrowed) f.* = try f.clone(output);
             const level = if (goal == .dev) .dev else .release;
-            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, .{ .layout = self.round.layout, .last = self.round.last, .vectors = self.round.vectors, .settled = if (self.round.settled) |s| s[i] else false, .module = self.module }, trace));
+            self.stats[lane].merge(try pipeline.optimize(
+                level,
+                output,
+                f,
+                scratch,
+                self.callees,
+                .{
+                    .layout = self.round.layout,
+                    .last = self.round.last,
+                    .vectors = self.round.vectors,
+                    .settled = if (self.round.settled) |s| s[i] else false,
+                    .module = self.module,
+                },
+                trace,
+            ));
         }
     };
     const order = try allocator.alloc(usize, module.functions.items.len);
@@ -96,10 +119,13 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
     const stats = try allocator.alloc(OptStats, ssa.jobs.lanes(workers));
     defer allocator.free(stats);
     @memset(stats, .{});
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
     // Before any worker replaces a function.
-    const callees: ssa.CalleeFacts = if (goal == .compact) &.{} else try @import("effects.zig").infer(arena.allocator(), module);
+    const callees: ssa.CalleeFacts = if (goal == .compact)
+        &.{}
+    else
+        try @import("effects.zig").infer(arena.allocator(), module);
     if (round.kept) |kept| try kept.calls.open(kept.context, round.round, module, callees, round.layout);
     var batch: Batch = .{
         .module = module,
@@ -118,7 +144,13 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
 }
 
 /// The last cleanup of a function that `rounds` left pending.
-pub fn finish(allocator: Allocator, module: *const Module, func: *Function, scratch: *ssa.jobs.Scratch, trace: ?*Trace) !void {
+pub fn finish(
+    allocator: Allocator,
+    module: *const Module,
+    func: *Function,
+    scratch: *ssa.jobs.Scratch,
+    trace: ?*Trace,
+) !void {
     _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{ .module = module }, trace);
     scratch.reset();
 }
@@ -138,7 +170,10 @@ pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: Op
     if (opts.level == .release) return rounds(allocator, module, opts, null);
     const lease = try ssa.jobs.lease(module.functions.items.len, opts.jobs);
     defer if (lease) |owned| owned.release();
-    return each(.dev, allocator, module, null, if (lease) |owned| owned.pool else null, .{ .layout = opts.hot_cold_layout, .borrowed = opts.borrowed });
+    return each(.dev, allocator, module, null, if (lease) |owned| owned.pool else null, .{
+        .layout = opts.hot_cold_layout,
+        .borrowed = opts.borrowed,
+    });
 }
 
 /// `pending` gets a mark for each function that still wants `finish`, and is the caller's to free.
@@ -151,7 +186,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     defer if (pending == null) allocator.free(changes);
     if (pending) |p| p.* = changes;
     @memset(changes, true);
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
     const team = if (lease) |owned| owned.pool else null;
@@ -165,13 +200,25 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             // Once all calls are gone, the emitter can own the final cleanup.
             for (funcs) |*f| {
                 const ops = f.insts.items(.op);
-                if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
+                if (mem.findScalar(ssa.Op, ops, .call) != null or mem.findScalar(ssa.Op, ops, .call_indirect) != null) {
+                    break;
+                }
             } else break;
         }
-        total.merge(try each(.release, allocator, module, modified, team, .{ .kept = opts.kept, .round = round, .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed, .last = false, .vectors = opts.vectors }));
+        total.merge(try each(.release, allocator, module, modified, team, .{
+            .kept = opts.kept,
+            .round = round,
+            .layout = opts.hot_cold_layout,
+            .borrowed = round == 0 and opts.borrowed,
+            .last = false,
+            .vectors = opts.vectors,
+        }));
         const peval_mod = try scratch.alloc(bool, funcs.len);
         @memcpy(peval_mod, modified);
-        const peval_hits = if (runs(.evaluation)) try @import("peval.zig").runModule(allocator, module, peval_mod) else 0;
+        const peval_hits = if (runs(.evaluation))
+            try @import("peval.zig").runModule(allocator, module, peval_mod)
+        else
+            0;
         if (peval_hits != 0) {
             for (modified, peval_mod) |*m, p| m.* = m.* or p;
         }
@@ -181,7 +228,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             work = try Work.init(scratch, changes.len);
         }
         const before = funcs.len;
-        const inlined = if (runs(.inlining)) try inlineActive(allocator, module, choices.limits.leaf, modified, round == 0, team, &work.?) else 0;
+        const inlined = if (runs(.inlining))
+            try inlineActive(allocator, module, choices.limits.leaf, modified, round == 0, team, &work.?)
+        else
+            0;
         if (peval_hits != 0) {
             for (modified[0..peval_mod.len], peval_mod) |*m, p| m.* = m.* or p;
         }
@@ -202,7 +252,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     var copies: @import("short_copies.zig") = .{};
     for (module.functions.items, 0..) |*f, i| {
         _ = pipeline.forget(f, .words);
-        var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var local = heap.ArenaAllocator.init(heap.smp_allocator);
         defer local.deinit();
         const claimed: Before = .of(f);
         const trusted = runs(.proofs) and try cfg.trust(allocator, f);
@@ -214,14 +264,24 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         const called: Before = .of(f);
         const written = runs(.short_copies) and try copies.run(allocator, module, i, local.allocator());
         try called.check(f, "short_copies", written);
-        const divides = std.mem.findAny(ssa.Op, f.insts.items(.op), &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul }) != null;
+        const divides = mem.findAny(
+            ssa.Op,
+            f.insts.items(.op),
+            &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
+        ) != null;
         if (trusted or gathered or written or divides) changes[i] = true;
         if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
             changes[i] = true;
             settled[i] = true;
         }
     }
-    const again = std.mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
-    if (pending == null and again) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .settled = settled, .layout = opts.hot_cold_layout, .vectors = opts.vectors }));
+    const again = mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
+    if (pending == null and again) {
+        total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{
+            .settled = settled,
+            .layout = opts.hot_cold_layout,
+            .vectors = opts.vectors,
+        }));
+    }
     return total;
 }

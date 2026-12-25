@@ -9,6 +9,8 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 const Symbol = ids.Symbol;
 const Str = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 pub const Found = struct {
     def: Def,
@@ -16,7 +18,7 @@ pub const Found = struct {
     root: Def,
 
     fn before(_: void, x: Found, y: Found) bool {
-        return std.mem.lessThan(u8, x.path, y.path);
+        return mem.lessThan(u8, x.path, y.path);
     }
 };
 const Entry = struct {
@@ -27,11 +29,12 @@ const Entry = struct {
     fn root(d: Def, path: Str) Entry {
         return .{ .item = .{ .def = d, .root = d, .path = path }, .ns = .types, .vis = .public };
     }
+
     fn before(_: void, x: Entry, y: Entry) bool {
         return Found.before({}, x.item, y.item);
     }
 };
-const Bucket = std.ArrayList(Entry);
+const Bucket = ArrayList(Entry);
 
 // A binding points at the definition, so its attributes do not include
 // attributes of the re-export. Read those separately, only on discovery.
@@ -103,14 +106,14 @@ const Index = struct {
         try queue.append(a, .root(c.table.root, "crate"));
         for (c.options.deps) |dep| try queue.append(a, .root(dep.crate.table.root, dep.name));
         if (c.table.macro_prelude) |lib| {
-            if (std.mem.eql(u8, c.home(lib).options.name, "std")) try queue.append(a, .root(lib, "std"));
+            if (mem.eql(u8, c.home(lib).options.name, "std")) try queue.append(a, .root(lib, "std"));
         }
         // Shortest routes first. A public alias may open a module reached
         // earlier through a private path. Cycles add no new visibility.
         var start: usize = 0;
         while (start < queue.items.len) {
             const end = queue.items.len;
-            std.mem.sort(Entry, queue.items[start..end], {}, Entry.before);
+            mem.sort(Entry, queue.items[start..end], {}, Entry.before);
             for (start..end) |i| {
                 const parent = queue.items[i];
                 const module = parent.item.def;
@@ -123,16 +126,25 @@ const Index = struct {
                     if (b.problem != null or b.primitive != null or b.def.isMade()) continue;
                     if (module.owner() != c.options.id and b.vis != .public) continue;
                     if (key.name == .empty or key.name == c.table.underscore) continue;
-                    if (std.mem.startsWith(u8, c.text(key.name), "_#")) continue;
+                    if (mem.startsWith(u8, c.text(key.name), "_#")) continue;
                     if (h.procedural and key.ns != .macros) continue;
                     const kind = c.column(b.def, .kind);
                     if (kind == .impl) continue;
                     const target = if (kind == .constructor) c.column(b.def, .parent) else b.def;
                     if (exports.excluded.contains(.{ .module = module, .name = key.name, .target = target })) continue;
                     if (!c.canFind(b.def)) continue;
-                    const vis = if (c.table.wider(parent.vis, b.vis)) b.vis else if (c.table.wider(b.vis, parent.vis)) parent.vis else continue;
+                    const vis = if (c.table.wider(parent.vis, b.vis))
+                        b.vis
+                    else if (c.table.wider(b.vis, parent.vis))
+                        parent.vis
+                    else
+                        continue;
                     const entry: Entry = .{
-                        .item = .{ .def = b.def, .root = parent.item.root, .path = try std.mem.concat(a, u8, &.{ parent.item.path, "::", c.text(key.name) }) },
+                        .item = .{
+                            .def = b.def,
+                            .root = parent.item.root,
+                            .path = try mem.concat(a, u8, &.{ parent.item.path, "::", c.text(key.name) }),
+                        },
                         .vis = vis,
                         .ns = key.ns,
                     };
@@ -172,22 +184,24 @@ pub fn eligible(c: *const Crate, item: Def) bool {
         const path = t.list(t.as(.path, attr.path).segments);
         if (path.len != 1) continue;
         const word = h.text(h.symbol(p, t.token(path[0])));
-        if (std.mem.eql(u8, word, "deprecated")) return false;
-        if (!std.mem.eql(u8, word, "doc")) continue;
+        if (mem.eql(u8, word, "deprecated")) return false;
+        if (!mem.eql(u8, word, "doc")) continue;
         const view = h.view(p.buffer);
         var i = @backingInt(attr.args.start);
         while (i < @backingInt(attr.args.end)) : (i += 1) {
-            if (std.mem.eql(u8, view.word(i), "hidden")) return false;
+            if (mem.eql(u8, view.word(i), "hidden")) return false;
         }
     }
     return true;
 }
 
-fn include(a: A, list: *std.ArrayList(Found), x: Found) !void {
-    for (list.items) |*old| if (old.def == x.def) {
-        if (x.path.len < old.path.len or (x.path.len == old.path.len and Found.before({}, x, old.*))) old.* = x;
-        return;
-    };
+fn include(a: A, list: *ArrayList(Found), x: Found) !void {
+    for (list.items) |*old| {
+        if (old.def == x.def) {
+            if (x.path.len < old.path.len or (x.path.len == old.path.len and Found.before({}, x, old.*))) old.* = x;
+            return;
+        }
+    }
     try list.append(a, x);
 }
 
@@ -195,49 +209,58 @@ pub fn candidates(c: *const Crate, scope: Def, name: Symbol, ns: defs.Namespace,
     const cache = c.discovery orelse return &.{};
     const index = try cache.get(c);
     const bucket = index.names.get(name) orelse return &.{};
-    var result: std.ArrayList(Found) = .empty;
+    var result: ArrayList(Found) = .empty;
     for (bucket.items) |entry| {
         if (entry.ns != ns or !c.table.visible(entry.vis, scope)) continue;
         if (!prefix and c.column(entry.item.def, .kind) == .module) continue;
         try include(a, &result, entry.item);
     }
-    std.mem.sort(Found, result.items, {}, Found.before);
+    mem.sort(Found, result.items, {}, Found.before);
     return result.items;
 }
 
 pub fn traits(c: *const Crate, parents: []const Def, scope: Def, a: A) ![]const Found {
     const cache = c.discovery orelse return &.{};
     const index = try cache.get(c);
-    var result: std.ArrayList(Found) = .empty;
+    var result: ArrayList(Found) = .empty;
     for (parents) |parent| {
         const bucket = index.traits.get(parent) orelse continue;
         for (bucket.items) |entry| {
             if (c.table.visible(entry.vis, scope)) try include(a, &result, entry.item);
         }
     }
-    std.mem.sort(Found, result.items, {}, Found.before);
+    mem.sort(Found, result.items, {}, Found.before);
     return result.items;
 }
 
-pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p: defs.Place, sort: ?imports.Sort) A.Error!?defs.Partial {
+pub fn resolve(
+    c: *Crate,
+    scope: Def,
+    seg: []const Symbol,
+    ns: defs.Namespace,
+    p: defs.Place,
+    sort: ?imports.Sort,
+) A.Error!?defs.Partial {
     if (seg.len == 0 or c.discovery == null or scope.owner() != c.options.id) return null;
     if (sort != null and c.table.problem(scope, ns, seg, .scope) != null) return null;
     const first = if (seg.len == 1) ns else defs.Namespace.types;
     if (seg.len > 1 and c.table.resolve(scope, first, seg[0..1], .scope) != null) return null;
     const all = try candidates(c, scope, seg[0], first, seg.len > 1, c.work);
-    var matches: std.ArrayList(Str) = .empty;
+    var matches: ArrayList(Str) = .empty;
     var selected: Found = undefined;
     for (all) |x| {
-        if (sort) |want| if (seg.len == 1) {
-            const kind = c.home(x.def).table.sorts.get(x.def) orelse continue;
-            if (kind != .both and kind != want) continue;
-        };
+        if (sort) |want| {
+            if (seg.len == 1) {
+                const kind = c.home(x.def).table.sorts.get(x.def) orelse continue;
+                if (kind != .both and kind != want) continue;
+            }
+        }
         selected = x;
         try matches.append(c.work, x.path);
     }
     // Keep the answer at the exact use site. The body digest also names the
     // definition, so changing the target behind an alias changes the read.
-    const paths = if (matches.items.len == 1) selected.path else try std.mem.join(c.a, ", ", matches.items);
+    const paths = if (matches.items.len == 1) selected.path else try mem.join(c.a, ", ", matches.items);
     try c.found_paths.put(c.a, p, paths);
     if (matches.items.len == 0) return null;
     if (matches.items.len > 1) {
@@ -263,7 +286,11 @@ pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p
         const parts = try c.work.alloc(Str, seg.len);
         parts[0] = selected.path;
         for (parts[1..], seg[1..]) |*part, name| part.* = c.text(name);
-        try c.fault(p, answer.problem orelse if (ns == .macros) .unresolved_macro else .unresolved_path, try std.mem.join(c.a, "::", parts));
+        try c.fault(
+            p,
+            answer.problem orelse if (ns == .macros) .unresolved_macro else .unresolved_path,
+            try mem.join(c.a, "::", parts),
+        );
         return .{ .res = .err };
     }
     return .{ .res = .{ .def = d }, .unresolved = @intCast(seg.len - 1) };

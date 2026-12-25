@@ -2,6 +2,9 @@
 const std = @import("std");
 const runs = @import("../syntax/lex_runs.zig");
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const ascii = std.ascii;
+const math = std.math;
 
 pub const Format = struct {
     /// One more literal than fields, including empty literals.
@@ -62,7 +65,7 @@ const Parser = struct {
     }
 
     fn next(p: *Parser) !Ref {
-        if (p.implicit == std.math.maxInt(u32)) return error.TooManyFormatArguments;
+        if (p.implicit == math.maxInt(u32)) return error.TooManyFormatArguments;
         p.implicit += 1;
         return .{ .index = p.implicit - 1 };
     }
@@ -70,9 +73,9 @@ const Parser = struct {
     fn number(p: *Parser) !?u16 {
         const start = p.i;
         var n: u32 = 0;
-        while (std.ascii.isDigit(p.peek())) : (p.i += 1) {
+        while (ascii.isDigit(p.peek())) : (p.i += 1) {
             n = n * 10 + (p.peek() - '0');
-            if (n > std.math.maxInt(u16)) return error.FormatNumberOverflow;
+            if (n > math.maxInt(u16)) return error.FormatNumberOverflow;
         }
         return if (start == p.i) null else @intCast(n);
     }
@@ -82,8 +85,8 @@ const Parser = struct {
         while (p.i < p.text.len) {
             const c = p.peek();
             if (c < 128) {
-                if (c != '_' and !std.ascii.isAlphabetic(c) and
-                    (start == p.i or !std.ascii.isDigit(c))) break;
+                if (c != '_' and !ascii.isAlphabetic(c) and
+                    (start == p.i or !ascii.isDigit(c))) break;
                 p.i += 1;
             } else {
                 const r = runs.rune(p.text[p.i..]);
@@ -165,7 +168,7 @@ const Parser = struct {
     fn whitespace(p: *Parser) !void {
         while (p.i < p.text.len) {
             if (p.peek() < 128) {
-                if (!std.ascii.isWhitespace(p.peek()) and p.peek() != 11) return;
+                if (!ascii.isWhitespace(p.peek()) and p.peek() != 11) return;
                 p.i += 1;
                 continue;
             }
@@ -201,9 +204,9 @@ const Parser = struct {
 pub fn parse(a: A, text: []const u8) !Format {
     if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidFormatUtf8;
     var p: Parser = .{ .text = text };
-    var pieces: std.ArrayList([]const u8) = .empty;
-    var fields: std.ArrayList(Field) = .empty;
-    var escaped: std.ArrayList(u8) = .empty;
+    var pieces: ArrayList([]const u8) = .empty;
+    var fields: ArrayList(Field) = .empty;
+    var escaped: ArrayList(u8) = .empty;
     var piece_start: usize = 0;
     var start: usize = 0;
     while (true) {
@@ -237,7 +240,13 @@ pub fn parse(a: A, text: []const u8) !Format {
 }
 
 /// Named arguments also have positional indices. Implicit captures do not.
-pub fn validate(a: A, fmt: Format, positional: u32, named: []const []const u8, allow_captures: bool) ![]const []const u8 {
+pub fn validate(
+    a: A,
+    fmt: Format,
+    positional: u32,
+    named: []const []const u8,
+    allow_captures: bool,
+) ![]const []const u8 {
     return (try bind(a, fmt, positional, named, allow_captures)).captures;
 }
 
@@ -263,9 +272,9 @@ const Bindings = struct {
 
 fn bind(a: A, fmt: Format, positional: u32, named: []const []const u8, allow_captures: bool) !Bindings {
     var names: std.StringHashMapUnmanaged(u32) = .empty;
-    var captures: std.ArrayList([]const u8) = .empty;
-    const total = std.math.add(usize, positional, named.len) catch return error.TooManyFormatArguments;
-    if (total > std.math.maxInt(u32)) return error.TooManyFormatArguments;
+    var captures: ArrayList([]const u8) = .empty;
+    const total = math.add(usize, positional, named.len) catch return error.TooManyFormatArguments;
+    if (total > math.maxInt(u32)) return error.TooManyFormatArguments;
     if (total > fmt.fields.len *| 3) return error.UnusedFormatArgument;
     const used = try a.alloc(bool, total);
     @memset(used, false);
@@ -290,7 +299,7 @@ fn bind(a: A, fmt: Format, positional: u32, named: []const []const u8, allow_cap
                     const slot = try names.getOrPut(a, name);
                     if (!slot.found_existing) {
                         if (!allow_captures) return error.MissingFormatArgument;
-                        if (captures.items.len >= std.math.maxInt(u32) - total) return error.TooManyFormatArguments;
+                        if (captures.items.len >= math.maxInt(u32) - total) return error.TooManyFormatArguments;
                         slot.value_ptr.* = @intCast(total + captures.items.len);
                         try captures.append(a, name);
                     } else if (slot.value_ptr.* < total) {
@@ -399,8 +408,8 @@ pub const Input = struct {
         const args = try a.alloc(ids.Expr, self.args.len);
         for (args, self.args, 0..) |*dest, arg, i| dest.* = try callbacks.expression(@as(u32, @intCast(i)), arg);
         const Piece = std.meta.Elem(@FieldType(Lowered, "pieces"));
-        const n = try std.math.mul(usize, 2, self.fields.len);
-        const pieces = try a.alloc(Piece, try std.math.add(usize, n, 1));
+        const n = try math.mul(usize, 2, self.fields.len);
+        const pieces = try a.alloc(Piece, try math.add(usize, n, 1));
         for (self.fields, 0..) |f, i| {
             pieces[i * 2] = .{ .text = self.texts[i] };
             const style: Style = switch (f.style) {
@@ -421,7 +430,12 @@ pub const Input = struct {
                     .minus = f.sign == .minus,
                     .alternate = f.alternate,
                     .zero = f.zero_pad,
-                    .debug_hex = if (f.style == .lower_hex_debug) .lower else if (f.style == .upper_hex_debug) .upper else .none,
+                    .debug_hex = if (f.style == .lower_hex_debug)
+                        .lower
+                    else if (f.style == .upper_hex_debug)
+                        .upper
+                    else
+                        .none,
                     .width = self.bindings.count(f.width),
                     .precision = self.bindings.count(f.precision),
                 },
@@ -443,16 +457,29 @@ pub fn arguments(a: A, v: tt.View, start: u32, end: u32, newline: bool) !Input {
         if (i >= end or tags[i] != .close_none) return error.ExpectedFormatLiteral;
         i += 1;
     }
-    const text = try @import("../syntax/lexer.zig").unescapeStringLit(a, v.word(lit), @fromBackingInt(@backingInt(tags[lit])));
+    const text = try @import("../syntax/lexer.zig").unescapeStringLit(
+        a,
+        v.word(lit),
+        @fromBackingInt(@backingInt(tags[lit])),
+    );
     return decoded(a, v, lit, i, end, text, newline, true);
 }
 
-pub fn decoded(a: A, v: tt.View, lit: u32, first: u32, end: u32, text: []const u8, newline: bool, captures: bool) !Input {
+pub fn decoded(
+    a: A,
+    v: tt.View,
+    lit: u32,
+    first: u32,
+    end: u32,
+    text: []const u8,
+    newline: bool,
+    captures: bool,
+) !Input {
     const tags = v.tokens.tags;
     var i = first;
     const fmt = try parse(a, text);
-    var args: std.ArrayList(Arg) = .empty;
-    var named: std.ArrayList([]const u8) = .empty;
+    var args: ArrayList(Arg) = .empty;
+    var named: ArrayList([]const u8) = .empty;
     while (i < end) {
         if (tags[i] != .comma) return error.ExpectedFormatComma;
         i += 1;
@@ -472,7 +499,10 @@ pub fn decoded(a: A, v: tt.View, lit: u32, first: u32, end: u32, text: []const u
     for (bindings.captures) |name| try args.append(a, .{ .capture = try v.symbols.intern(name) });
     const texts = try a.alloc(ids.Symbol, fmt.pieces.len);
     for (texts, fmt.pieces, 0..) |*sym, piece, j| {
-        sym.* = try v.symbols.intern(if (newline and j == fmt.fields.len) try std.mem.concat(a, u8, &.{ piece, "\n" }) else piece);
+        sym.* = try v.symbols.intern(if (newline and j == fmt.fields.len)
+            try std.mem.concat(a, u8, &.{ piece, "\n" })
+        else
+            piece);
     }
     return .{ .args = args.items, .literal = lit, .texts = texts, .fields = fmt.fields, .bindings = bindings };
 }
@@ -493,6 +523,7 @@ test "rust.builtin format expression boundaries, captures, indices and options" 
         fn expression(_: @This(), i: u32, _: Arg) !ids.Expr {
             return @fromBackingInt(i);
         }
+
         fn formatConstructor(_: @This(), style: Style) !ids.Symbol {
             try t.expectEqual(Style.debug, style);
             return @fromBackingInt(17);
@@ -524,10 +555,23 @@ test "rust.builtin format expression boundaries, captures, indices and options" 
 /// What a body keeps of it.
 pub const Lowered = struct {
     /// Decoded text and placeholders in order.
-    pieces: []const union(enum) { text: ids.Symbol, arg: struct { index: u32, constructor: ids.Symbol, options: Options } },
+    pieces: []const union(enum) {
+        text: ids.Symbol,
+        arg: struct { index: u32, constructor: ids.Symbol, options: Options },
+    },
     args: []const ids.Expr,
     /// The source has arguments, even if folding left none. A constant may not format those.
     written: bool,
     pub const Amount = union(enum) { none, literal: u32, arg: u32 };
-    pub const Options = struct { fill: u21 = ' ', alignment: enum { none, left, right, center } = .none, plus: bool = false, minus: bool = false, alternate: bool = false, zero: bool = false, debug_hex: enum { none, lower, upper } = .none, width: Amount = .none, precision: Amount = .none };
+    pub const Options = struct {
+        fill: u21 = ' ',
+        alignment: enum { none, left, right, center } = .none,
+        plus: bool = false,
+        minus: bool = false,
+        alternate: bool = false,
+        zero: bool = false,
+        debug_hex: enum { none, lower, upper } = .none,
+        width: Amount = .none,
+        precision: Amount = .none,
+    };
 };

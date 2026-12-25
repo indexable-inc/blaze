@@ -8,6 +8,7 @@ const tables = @import("../unwind_tables.zig");
 pub const AtomicWidth = ssa.IrType.AtomicWidth;
 /// What the machine that runs the code may execute. Emitters never ask the host.
 pub const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 
 pub const CodegenMode = enum {
     native,
@@ -129,12 +130,12 @@ pub const ExternPatch = common.ExternPatch;
 
 pub const CompiledModule = struct {
     /// Machine code words followed by aligned embedded rodata words.
-    words: std.ArrayListUnmanaged(u32) = .empty,
+    words: ArrayListUnmanaged(u32) = .empty,
     /// Word count strictly belonging to executable code (rodata starts at `code_words * 4`).
     code_words: u32 = 0,
     /// Byte offset of each function in the flat image (always 4-byte aligned).
-    fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
-    fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
+    fn_byte_offsets: ArrayListUnmanaged(u32) = .empty,
+    fn_frame_sizes: ArrayListUnmanaged(u32) = .empty,
     /// One for each function, or none at all. The caller keeps them.
     names: []const []const u8 = &.{},
     /// What the image loads besides what its imports name: paths for macOS, and for Linux files of
@@ -150,9 +151,9 @@ pub const CompiledModule = struct {
     data_pointers: []const common.DataPointer = &.{},
 
     /// Patch sites for `.global_addr` and `.thread_addr`, each of `GlobalPatch.words` reserved words.
-    global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
-    extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
-    extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
+    global_patches: ArrayListUnmanaged(GlobalPatch) = .empty,
+    extern_syms: ArrayListUnmanaged([]u8) = .empty,
+    extern_patches: ArrayListUnmanaged(ExternPatch) = .empty,
     /// Behind the literals in `words`, if a panic of the module unwinds.
     unwind: tables.Tables = .{},
 
@@ -172,7 +173,12 @@ pub const CompiledModule = struct {
             .rodata => |offset| .{ .image = @intCast(rodata_at + offset) },
             .global => |offset| .{ .global = offset },
             .external => |place| .{ .external = place },
-            .function => |id| .{ .image = if (id < self.fn_byte_offsets.items.len) self.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
+            .function => |id| .{
+                .image = if (id < self.fn_byte_offsets.items.len)
+                    self.fn_byte_offsets.items[id]
+                else
+                    return error.InvalidFunctionReference,
+            },
         } };
     }
 
@@ -210,7 +216,7 @@ pub const Landing = common.Landing;
 
 /// What the unwinder has to know about one function.
 pub const Unwind = struct {
-    landings: std.ArrayListUnmanaged(Landing) = .empty,
+    landings: ArrayListUnmanaged(Landing) = .empty,
     /// None if the function makes no call.
     frame: ?tables.Frame = null,
     /// How many of the function's last words are constants, not instructions. Only a new compilation says so.

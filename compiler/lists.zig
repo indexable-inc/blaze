@@ -12,6 +12,9 @@
 //! And nothing starts rustup, whose `rustc` loads a missing toolchain from the network: `toolchain` in
 //! `src/rust/rustc.zig` and `dev rustc` give the pinned one by path.
 const std = @import("std");
+const debug = std.debug;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 const Names = std.array_hash_map.String(void);
 
 const arm_stubs = std.StaticStringMap(void).initComptime(.{
@@ -34,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
     if (args.len < 2) return error.MissingSourceDirectory;
-    const write = args.len > 2 and std.mem.eql(u8, args[2], "--write");
+    const write = args.len > 2 and mem.eql(u8, args[2], "--write");
     var dir = try std.Io.Dir.cwd().openDir(io, args[1], .{ .iterate = true });
     defer dir.close(io);
     var tests: [suites.len]Names = @splat(.empty);
@@ -44,21 +47,25 @@ pub fn main(init: std.process.Init) !void {
     var walk = try dir.walk(a);
     while (try walk.next(io)) |file| {
         if (file.kind != .file) continue;
-        if (!std.mem.endsWith(u8, file.basename, ".zig")) continue;
+        if (!mem.endsWith(u8, file.basename, ".zig")) continue;
         const path = try a.dupe(u8, file.path);
-        std.mem.replaceScalar(u8, path, '\\', '/');
+        mem.replaceScalar(u8, path, '\\', '/');
         const text = try dir.readFileAlloc(io, file.path, a, .unlimited);
         misplaced = try externs(a, path, text) or misplaced;
         // It keeps the words for the keys of its answers, and starts the program by path.
-        if (!std.mem.eql(u8, path, "rust/rustc.zig")) misplaced = rustup(path, text) or misplaced;
-        if (std.mem.startsWith(u8, path, "rust/")) try raised(a, &gaps, text);
-        if (!std.mem.endsWith(u8, path, "test.zig") and (std.mem.startsWith(u8, path, "rust/code/") or std.mem.eql(u8, path, "rust/mono/mod.zig"))) misplaced = unclassed(path, text, refusals) or misplaced;
+        if (!mem.eql(u8, path, "rust/rustc.zig")) misplaced = rustup(path, text) or misplaced;
+        if (mem.startsWith(u8, path, "rust/")) try raised(a, &gaps, text);
+        if (!mem.endsWith(u8, path, "test.zig") and
+            (mem.startsWith(u8, path, "rust/code/") or mem.eql(u8, path, "rust/mono/mod.zig")))
+        {
+            misplaced = unclassed(path, text, refusals) or misplaced;
+        }
         const bench = for (benches) |prefix| {
-            if (std.mem.startsWith(u8, path, prefix)) break true;
+            if (mem.startsWith(u8, path, prefix)) break true;
         } else false;
         if (bench or !named(text)) continue;
         const suite = for (suites, 0..) |suite, i| {
-            if (std.mem.startsWith(u8, path, suite.holds)) break i;
+            if (mem.startsWith(u8, path, suite.holds)) break i;
         } else unreachable;
         try tests[suite].put(a, try line(a, path), {});
     }
@@ -69,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     }
     stale = try list(a, io, dir, write, "rust/state.zig", "Gap = error{\n", &gaps) or stale;
     if (stale and !write) {
-        std.debug.print("lists: run `zig run lists.zig -- src --write` in compiler/\n", .{});
+        debug.print("lists: run `zig run lists.zig -- src --write` in compiler/\n", .{});
         std.process.exit(1);
     }
     if (misplaced) std.process.exit(1);
@@ -77,9 +84,9 @@ pub fn main(init: std.process.Init) !void {
 
 /// True when the file has a test with a name, which is a string or what it documents.
 fn named(text: []const u8) bool {
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = mem.splitScalar(u8, text, '\n');
     while (lines.next()) |row| {
-        if (std.mem.startsWith(u8, row, "test ") and !std.mem.startsWith(u8, row, "test {")) return true;
+        if (mem.startsWith(u8, row, "test ") and !mem.startsWith(u8, row, "test {")) return true;
     }
     return false;
 }
@@ -92,23 +99,29 @@ test named {
     try t.expect(!named("    test \"in a string or a body\""));
 }
 
-fn line(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+fn line(a: Allocator, path: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "    _ = @import(\"{s}\");\n", .{path});
 }
 
 /// True when a command in the file starts with a name that is rustup's.
 fn rustup(path: []const u8, text: []const u8) bool {
-    for ([_][]const u8{ "&.{ \"rustc\"", "[\"rustc\"", "rustc +nightly", "&.{ \"rustdoc\"", "[\"rustdoc\"", "&.{ \"cargo\"", "[\"cargo\"", "&.{ \"rustup\"", "[\"rustup\"" }) |start| {
-        if (std.mem.find(u8, text, start) == null) continue;
-        std.debug.print("lists: src/{s} starts rustup with `{s}`: use `dev rustc`, or `toolchain` of rust/rustc.zig\n", .{ path, start });
+    for ([_][]const u8{
+        "&.{ \"rustc\"", "[\"rustc\"", "rustc +nightly", "&.{ \"rustdoc\"", "[\"rustdoc\"",
+        "&.{ \"cargo\"", "[\"cargo\"", "&.{ \"rustup\"", "[\"rustup\"",
+    }) |start| {
+        if (mem.find(u8, text, start) == null) continue;
+        debug.print("lists: src/{s} starts rustup with `{s}`: use `dev rustc`, or `toolchain` of rust/rustc.zig\n", .{
+            path,
+            start,
+        });
         return true;
     }
     return false;
 }
 
 /// True when the file declares an `extern` function or variable that belongs elsewhere.
-fn externs(a: std.mem.Allocator, path: []const u8, text: []const u8) !bool {
-    if (std.mem.eql(u8, path, "fast/os_fast.zig") or std.mem.find(u8, text, "extern") == null) return false;
+fn externs(a: Allocator, path: []const u8, text: []const u8) !bool {
+    if (mem.eql(u8, path, "fast/os_fast.zig") or mem.find(u8, text, "extern") == null) return false;
     var bad = false;
     var tokens = std.zig.Tokenizer.init(try a.dupeSentinel(u8, text, 0));
     while (true) {
@@ -122,8 +135,11 @@ fn externs(a: std.mem.Allocator, path: []const u8, text: []const u8) !bool {
         const name = text[loc.start..loc.end];
         if (arm_stubs.has(name)) continue;
         bad = true;
-        const cure = if (std.mem.startsWith(u8, name, "blaze_")) "write it as a callconv(.naked) function" else "move it to fast/os_fast.zig";
-        std.debug.print("lists: src/{s} declares extern {s}: {s}\n", .{ path, name, cure });
+        const cure = if (mem.startsWith(u8, name, "blaze_"))
+            "write it as a callconv(.naked) function"
+        else
+            "move it to fast/os_fast.zig";
+        debug.print("lists: src/{s} declares extern {s}: {s}\n", .{ path, name, cure });
     }
 }
 
@@ -132,22 +148,31 @@ fn unclassed(path: []const u8, text: []const u8, table: []const u8) bool {
     var bad = false;
     var rest = text;
     while (nextError(&rest)) |name| {
-        if (name.len == 0 or !std.ascii.isUpper(name[0]) or std.mem.startsWith(u8, name, "Gap") or std.mem.eql(u8, name, "OutOfMemory")) continue;
+        if (name.len == 0 or
+            !std.ascii.isUpper(name[0]) or
+            mem.startsWith(u8, name, "Gap") or
+            mem.eql(u8, name, "OutOfMemory"))
+        {
+            continue;
+        }
         var from: usize = 0;
-        const known = while (std.mem.findPos(u8, table, from, name)) |at| {
+        const known = while (mem.findPos(u8, table, from, name)) |at| {
             from = at + name.len;
             if (table[at - 1] == ' ' and table[from] == ',') break true;
         } else false;
         if (known) continue;
         bad = true;
-        std.debug.print("lists: src/{s} raises error.{s}: list it in `Program` or `Ours` of rust/mono/refusals.zig\n", .{ path, name });
+        debug.print("lists: src/{s} raises error.{s}: list it in `Program` or `Ours` of rust/mono/refusals.zig\n", .{
+            path,
+            name,
+        });
     }
     return bad;
 }
 
 /// The next `error.Name` of the text, which then starts behind it.
 fn nextError(rest: *[]const u8) ?[]const u8 {
-    const at = std.mem.find(u8, rest.*, "error.") orelse return null;
+    const at = mem.find(u8, rest.*, "error.") orelse return null;
     const text = rest.*[at + "error.".len ..];
     const end = for (text, 0..) |c, i| {
         if (!std.ascii.isAlphanumeric(c)) break i;
@@ -156,34 +181,51 @@ fn nextError(rest: *[]const u8) ?[]const u8 {
     return text[0..end];
 }
 
-fn raised(a: std.mem.Allocator, gaps: *Names, text: []const u8) !void {
+fn raised(a: Allocator, gaps: *Names, text: []const u8) !void {
     var rest = text;
     while (nextError(&rest)) |name| {
-        if (!std.mem.startsWith(u8, name, "Gap") and !std.mem.startsWith(u8, name, "Unsupported")) continue;
+        if (!mem.startsWith(u8, name, "Gap") and !mem.startsWith(u8, name, "Unsupported")) continue;
         try gaps.put(a, try std.fmt.allocPrint(a, "    {s},\n", .{name}), {});
     }
 }
 
 /// The lines between `open` and the next line that starts with `}`, sorted. True when they differ.
-fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, write: bool, path: []const u8, open: []const u8, want: *Names) !bool {
+fn list(
+    a: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    write: bool,
+    path: []const u8,
+    open: []const u8,
+    want: *Names,
+) !bool {
     const text = try dir.readFileAlloc(io, path, a, .unlimited);
-    const from = (std.mem.find(u8, text, open) orelse return error.ListNotFound) + open.len;
-    const to = (std.mem.findPos(u8, text, from, "\n}") orelse return error.ListNotFound) + 1;
-    std.mem.sortUnstable([]const u8, want.keys(), {}, struct {
+    const from = (mem.find(u8, text, open) orelse return error.ListNotFound) + open.len;
+    const to = (mem.findPos(u8, text, from, "\n}") orelse return error.ListNotFound) + 1;
+    mem.sortUnstable([]const u8, want.keys(), {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
+            return mem.lessThan(u8, x, y);
         }
     }.less);
     try want.reIndex(a);
     const now = text[from..to];
-    const lines = try std.mem.concat(a, u8, want.keys());
-    if (std.mem.eql(u8, now, lines)) return false;
+    const lines = try mem.concat(a, u8, want.keys());
+    if (mem.eql(u8, now, lines)) return false;
     if (write) {
-        try dir.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(a, u8, &.{ text[0..from], lines, text[to..] }) });
+        try dir.writeFile(io, .{
+            .sub_path = path,
+            .data = try mem.concat(a, u8, &.{ text[0..from], lines, text[to..] }),
+        });
         return true;
     }
-    for (want.keys()) |wanted| if (std.mem.find(u8, now, wanted) == null) std.debug.print("lists: src/{s} lacks {s}", .{ path, wanted[4..] });
-    var it = std.mem.splitScalar(u8, now, '\n');
-    while (it.next()) |held| if (held.len > 4 and std.mem.find(u8, lines, held) == null) std.debug.print("lists: src/{s} has a stale {s}\n", .{ path, held[4..] });
+    for (want.keys()) |wanted| {
+        if (mem.find(u8, now, wanted) == null) debug.print("lists: src/{s} lacks {s}", .{ path, wanted[4..] });
+    }
+    var it = mem.splitScalar(u8, now, '\n');
+    while (it.next()) |held| {
+        if (held.len > 4 and mem.find(u8, lines, held) == null) {
+            debug.print("lists: src/{s} has a stale {s}\n", .{ path, held[4..] });
+        }
+    }
     return true;
 }

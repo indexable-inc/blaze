@@ -3,6 +3,7 @@ const t = std.testing;
 const rust = @import("../../mod.zig");
 const solve = @import("../solve.zig");
 const programs = @import("../programs.zig");
+const debug = std.debug;
 
 const parts =
     \\ #[lang="sized"] trait Sized {}
@@ -29,7 +30,7 @@ test "rust.body literal only converts tokens with a known expectation" {
         "fn f(){let x:Tag<u8> =\"src\";} type Tag<T>{Text(&'static str) | Other(T)} impl<T> Tag<T>{#[blaze::literal] const fn tag(s:&'static str)->Self{Tag::Text(s)}}",
         "fn f(){let p:&'static Name=\"src\";} type Name() impl Name {#[blaze::literal] const fn name(_: &'static str)->&'static Self{&Name()}}",
     }) |source| {
-        errdefer std.debug.print("{s}\n", .{source});
+        errdefer debug.print("{s}\n", .{source});
         try t.expectEqual(null, try solve.checkIn(.blaze2027, source ++ defs));
     }
     try t.expectEqual(null, try solve.withStd(
@@ -48,7 +49,7 @@ test "rust.body literal only converts tokens with a known expectation" {
         "fn f(){let p:&mut Path=\"src\";}",
         "fn f(){let p:Plain=\"src\";} type Plain()",
     }) |source| {
-        errdefer std.debug.print("{s}\n", .{source});
+        errdefer debug.print("{s}\n", .{source});
         try t.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027, source ++ defs));
     }
     for ([_]rust.ids.Edition{ .rust2024, .blaze }) |ed| {
@@ -70,20 +71,30 @@ test "rust.body literal constructs a value and promotes a borrowed return" {
 
 test "rust.items literal requires a unique inherent constructor per kind" {
     const method = "requires an inherent fn";
-    const signature = "requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
+    const signature =
+        "requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
     inline for (.{
-        .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->Self{P()}} impl P{#[blaze::literal] const fn b(_: &'static str)->Self{P()}}", "duplicate #[blaze::literal] for type" },
+        .{
+            "impl P{#[blaze::literal] const fn a(_: &'static str)->Self{P()}} impl P{#[blaze::literal] const fn b(_: &'static str)->Self{P()}}",
+            "duplicate #[blaze::literal] for type",
+        },
         .{ "#[blaze::literal] const fn a(_: &'static str)->P{P()}", "#[blaze::literal] " ++ method },
         .{ "impl P{#[blaze::literal] unsafe(ptr) fn a(_: &'static str)->Self{P()}}", "#[blaze::literal] " ++ method },
         .{ "impl P{#[blaze::literal] fn a(_: f32)->Self{P()}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] fn a(move x:[u8;2])->Self{P()}}", "#[blaze::literal] " ++ signature },
-        .{ "impl P{#[blaze::literal] fn a(_:u8)->Self{P()} #[blaze::literal] fn b(_:i32)->Self{P()}}", "duplicate #[blaze::literal] for type" },
+        .{
+            "impl P{#[blaze::literal] fn a(_:u8)->Self{P()} #[blaze::literal] fn b(_:i32)->Self{P()}}",
+            "duplicate #[blaze::literal] for type",
+        },
         .{ "impl P{#[blaze::literal] const fn a(_: &str)->Self{P()}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->u8{0}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] const fn a()->Self{P()}}", "#[blaze::literal] " ++ signature },
     }) |row| {
-        errdefer std.debug.print("{s}\n", .{row[0]});
-        try t.expectEqualStrings(row[1], (try solve.itemsIn(.blaze2027, programs.items ++ "type P()" ++ row[0])) orelse return error.Accepted);
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqualStrings(
+            row[1],
+            (try solve.itemsIn(.blaze2027, programs.items ++ "type P()" ++ row[0])) orelse return error.Accepted,
+        );
     }
 }
 
@@ -104,7 +115,7 @@ test "rust.body literal reports a constant panic on the literal in an unused fun
     const c = try rust.compile.add(&session, source, &product, .blaze2027, &.{});
     var db = try session.queries(1);
     const report = try rust.check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
-    errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+    errdefer for (report.faults) |fault| debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
     var found = false;
     for (report.faults) |fault| {
         if (fault.cause == .cut) continue;
@@ -137,7 +148,7 @@ test "rust.body literal two panics and a wrong type in one body are each told" {
     const c = try rust.compile.add(&session, source, &product, .blaze2027, &.{});
     var db = try session.queries(1);
     const report = try rust.check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
-    errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+    errdefer for (report.faults) |fault| debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
     var n: usize = 0;
     const said = [_]struct { u16, []const u8 }{ .{ 80, "no path" }, .{ 308, "mismatched_types" }, .{ 80, "no name" } };
     for (report.faults) |fault| {
@@ -199,11 +210,14 @@ test "rust.body literal selects by kind and passes the element expectation" {
         "fn f()->Small<u8>{[]}",
         "fn f(){read(\"text\")} fn read(x:Label){}",
     }) |src| {
-        errdefer std.debug.print("{s}\n", .{src});
+        errdefer debug.print("{s}\n", .{src});
         try t.expectEqual(null, try solve.checkIn(.blaze2027, src ++ defs ++ forms));
     }
     inline for (.{ "128", "-129" }) |number|
-        try t.expectEqual(.integer_out_of_range, try solve.checkIn(.blaze2027, "fn f()->Label{" ++ number ++ "}" ++ defs ++ forms));
+        try t.expectEqual(
+            .integer_out_of_range,
+            try solve.checkIn(.blaze2027, "fn f()->Label{" ++ number ++ "}" ++ defs ++ forms),
+        );
     try t.expectEqual(.not_const, try solve.checkIn(.blaze2027, "const fn f()->Label{1}" ++ defs ++ forms));
     try t.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027, "fn f()->Label{let a=[1];a}" ++ defs ++ forms));
 }
@@ -211,9 +225,18 @@ test "rust.body literal selects by kind and passes the element expectation" {
 test "rust.body literal integer limits include the sign and the full u128 range" {
     const bytes = "type Byte() impl Byte { #[blaze::literal] fn byte(_:u8)->Self {Byte()} }";
     inline for (.{ "-1", "256" }) |number|
-        try t.expectEqual(.integer_out_of_range, try solve.checkIn(.blaze2027, "fn f()->Byte{" ++ number ++ "}" ++ defs ++ bytes));
+        try t.expectEqual(
+            .integer_out_of_range,
+            try solve.checkIn(.blaze2027, "fn f()->Byte{" ++ number ++ "}" ++ defs ++ bytes),
+        );
     try t.expectEqual(null, try solve.checkIn(.blaze2027, "fn f()->Byte{255}" ++ defs ++ bytes));
-    try t.expectEqual(null, try solve.checkIn(.blaze2027, "fn f()->Wide{340282366920938463463374607431768211455} type Wide() impl Wide { #[blaze::literal] fn wide(_:u128)->Self {Wide()} }" ++ defs));
+    try t.expectEqual(
+        null,
+        try solve.checkIn(
+            .blaze2027,
+            "fn f()->Wide{340282366920938463463374607431768211455} type Wide() impl Wide { #[blaze::literal] fn wide(_:u128)->Self {Wide()} }" ++ defs,
+        ),
+    );
 }
 
 test "rust.body literal evaluates elements before the list in source order" {
@@ -243,7 +266,8 @@ test "rust.body literal promotes numbers and lists with their inferred length" {
         \\ }
         \\ fn f()->i32 { let n:Score=32; let a:Score=[1,2,3,4]; let b:Score=[4;1]; n.0 ^ a.0 ^ b.0 }
     , 37);
-    const known = "type Size() impl Size { #[blaze::literal] const fn count<const N:usize>(move xs:[u8;N])->Self {Size()} }";
+    const known =
+        "type Size() impl Size { #[blaze::literal] const fn count<const N:usize>(move xs:[u8;N])->Self {Size()} }";
     try t.expectEqual(.not_const, try solve.checkIn(.blaze2027, "fn f(n:u8)->Size{[n]}" ++ defs ++ known));
 }
 

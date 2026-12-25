@@ -53,6 +53,7 @@ pub const Routine = enum {
     memset,
 
     pub const Signature = struct { args: []const ty.Prim, result: ty.Prim };
+
     /// A comparison returns an integer whose sign is the answer. The library may make it wider than `i32`.
     pub fn signature(r: Routine) Signature {
         return switch (r) {
@@ -65,7 +66,10 @@ pub const Routine = enum {
             .__trunctfsf2 => .{ .args = &.{.f128}, .result = .f32 },
             .__trunctfdf2 => .{ .args = &.{.f128}, .result = .f64 },
             .__addtf3, .__subtf3, .__multf3, .__divtf3, .fmodf128 => .{ .args = &.{ .f128, .f128 }, .result = .f128 },
-            .__eqtf2, .__netf2, .__lttf2, .__letf2, .__gttf2, .__getf2 => .{ .args = &.{ .f128, .f128 }, .result = .i32 },
+            .__eqtf2, .__netf2, .__lttf2, .__letf2, .__gttf2, .__getf2 => .{
+                .args = &.{ .f128, .f128 },
+                .result = .i32,
+            },
             .__floatditf => .{ .args = &.{.i64}, .result = .f128 },
             .__floatunditf => .{ .args = &.{.u64}, .result = .f128 },
             .__floattitf => .{ .args = &.{.i128}, .result = .f128 },
@@ -79,6 +83,7 @@ pub const Routine = enum {
             .memset => .{ .args = &.{ .usize, .i32, .usize }, .result = .usize },
         };
     }
+
     pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol) !ty.FnShape {
         const s = r.signature();
         var tys: [4]ty.Arg = undefined;
@@ -86,6 +91,7 @@ pub const Routine = enum {
         tys[s.args.len] = .of(.ty, .prim(s.result));
         return .of(ts, .{ .tys = try ts.list(tys[0 .. s.args.len + 1]), .abi = c_abi, .flags = .{} });
     }
+
     pub fn compares(r: Routine) bool {
         return switch (r) {
             .__eqtf2, .__netf2, .__lttf2, .__letf2, .__gttf2, .__getf2 => true,
@@ -109,6 +115,7 @@ const Format = enum {
         if (t == T.prim(.f128)) return .quad;
         return null;
     }
+
     fn soft(f: Format) bool {
         return f == .half or f == .quad;
     }
@@ -132,6 +139,7 @@ pub fn within(ts: ty.Types, table: ?*const records.Table, t: T) bool {
 
 /// How a value changes format, one step after another. A null routine is an instruction.
 const Hop = struct { to: Format, routine: ?Routine = null };
+
 fn path(row: *const Row, from: Format, to: Format, buf: *[2]Hop) []const Hop {
     const machine = row.half == .instruction;
     if (from == to) return buf[0..0];
@@ -177,12 +185,14 @@ fn fromInteger(wide: bool, signed: bool) Routine {
     if (wide) return if (signed) .__floattitf else .__floatuntitf;
     return if (signed) .__floatditf else .__floatunditf;
 }
+
 fn toInteger(wide: bool, signed: bool) Routine {
     if (wide) return if (signed) .__fixtfti else .__fixunstfti;
     return if (signed) .__fixtfdi else .__fixunstfdi;
 }
 
 const Shape = struct { wide: bool, int: lower.Integer };
+
 fn integer(ts: ty.Types, t: T) !Shape {
     if (t == T.bool or t == T.prim(.char)) return error.InvalidCastTarget;
     return .{ .wide = lower.wideInteger(ts, t), .int = try .any(ts, t) };
@@ -203,7 +213,10 @@ pub fn needs(ts: ty.Types, row: *const Row, source: T, r: g.Rvalue, set: *Set) !
         },
         .cast => |x| switch (x.kind) {
             .float_to_float => {
-                ends[0] = .{ from orelse return error.InvalidFloatType, Format.of(x.ty) orelse return error.InvalidFloatType };
+                ends[0] = .{
+                    from orelse return error.InvalidFloatType,
+                    Format.of(x.ty) orelse return error.InvalidFloatType,
+                };
                 n = 1;
             },
             .int_to_float => {
@@ -254,10 +267,12 @@ pub fn root(c: *lower.Context, v: V) !V {
     const single = (try convert(c, .{ .word = v }, .half, .single)).word;
     return (try convert(c, .{ .word = try c.b.fsqrt(single) }, .single, .half)).word;
 }
+
 pub fn rooted(row: *const Row, set: *Set) void {
     step(row, .half, .single, set);
     step(row, .single, .half, set);
 }
+
 fn step(row: *const Row, from: Format, to: Format, set: *Set) void {
     var buf: [2]Hop = undefined;
     for (path(row, from, to, &buf)) |hop| if (hop.routine) |routine| set.insert(routine);
@@ -266,7 +281,10 @@ fn step(row: *const Row, from: Format, to: Format, set: *Set) void {
 fn resize(b: *ssa.SsaBuilder, v: V, from: Format, to: Format) !V {
     if (to == .half) return floats.bits(b, try b.resizeHalf(v, .u16), .u64);
     const ssa_type: ssa.IrType = if (to == .single) .f32 else .f64;
-    return if (from == .half) b.resizeHalf(try floats.bits(b, v, .u16), ssa_type) else b.convertFloat(v, ssa_type, false);
+    return if (from == .half)
+        b.resizeHalf(try floats.bits(b, v, .u16), ssa_type)
+    else
+        b.convertFloat(v, ssa_type, false);
 }
 
 /// Whether the statement computes with one of these floats. Copies are left to the integers of their size.
@@ -293,9 +311,24 @@ pub fn assign(c: *lower.Context, dest: places.Slot, r: g.Rvalue) !bool {
             const from = Format.of(source);
             if ((to == null or !to.?.soft()) and (from == null or !from.?.soft())) return false;
             break :blk switch (x.kind) {
-                .float_to_float => try convert(c, try values.read(c, x.value), from orelse return error.InvalidFloatType, to orelse return error.InvalidFloatType),
-                .int_to_float => try fromInt(c, source, try values.read(c, x.value), to orelse return error.InvalidFloatType),
-                .float_to_int => try toInt(c, try values.read(c, x.value), from orelse return error.InvalidFloatType, dest.t),
+                .float_to_float => try convert(
+                    c,
+                    try values.read(c, x.value),
+                    from orelse return error.InvalidFloatType,
+                    to orelse return error.InvalidFloatType,
+                ),
+                .int_to_float => try fromInt(
+                    c,
+                    source,
+                    try values.read(c, x.value),
+                    to orelse return error.InvalidFloatType,
+                ),
+                .float_to_int => try toInt(
+                    c,
+                    try values.read(c, x.value),
+                    from orelse return error.InvalidFloatType,
+                    dest.t,
+                ),
                 else => return error.GapFloatCast,
             };
         },
@@ -310,7 +343,12 @@ fn binary(c: *lower.Context, format: Format, op: g.BinaryOp, x: Value, y: Value)
     const b = c.b;
     if (format == .half) {
         // A single has more than twice the bits of a half, so rounding twice gives what rounding once would.
-        const v = try floats.binary(c, op, (try convert(c, x, .half, .single)).word, (try convert(c, y, .half, .single)).word);
+        const v = try floats.binary(
+            c,
+            op,
+            (try convert(c, x, .half, .single)).word,
+            (try convert(c, y, .half, .single)).word,
+        );
         return if (b.insts.items(.ty)[v] == .f32) convert(c, .{ .word = v }, .single, .half) else .{ .word = v };
     }
     const routine = try arithmetic(op);
@@ -346,7 +384,15 @@ fn toInt(c: *lower.Context, v: Value, from: Format, dest: T) !Value {
     const top = try b.bitAnd(v.pair.hi, try b.constU64(std.math.maxInt(i64)));
     const inf = try b.constU64(0x7fff << 48);
     const zero = try b.constU64(0);
-    const nan = try b.bitOr(try b.cmp(.cmp_ult, inf, top), try b.bitAnd(try b.cmp(.cmp_eq, inf, top), try b.cmp(.cmp_ne, v.pair.lo, zero)));
-    if (shape.wide) return .{ .pair = try limbs.clamp(b, shape.int, .{ .lo = try b.select(.u64, nan, zero, whole.pair.lo), .hi = try b.select(.u64, nan, zero, whole.pair.hi) }) };
+    const nan = try b.bitOr(
+        try b.cmp(.cmp_ult, inf, top),
+        try b.bitAnd(try b.cmp(.cmp_eq, inf, top), try b.cmp(.cmp_ne, v.pair.lo, zero)),
+    );
+    if (shape.wide) {
+        return .{ .pair = try limbs.clamp(b, shape.int, .{
+            .lo = try b.select(.u64, nan, zero, whole.pair.lo),
+            .hi = try b.select(.u64, nan, zero, whole.pair.hi),
+        }) };
+    }
     return .{ .word = try b.select(.u64, nan, zero, try floats.clamp(b, shape.int, whole.word)) };
 }

@@ -38,7 +38,9 @@ pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
     if (queue.q.reads) |r| r.touch(.faulty);
     const kind = queue.ts.get(t);
     if (form == .function_digest) {
-        if (kind != .fn_def or queue.q.kind(kind.fn_def.def) != .fn_ or queue.ts.items(kind.fn_def.args).len != 0) return "";
+        if (kind != .fn_def or queue.q.kind(kind.fn_def.def) != .fn_ or queue.ts.items(kind.fn_def.args).len != 0) {
+            return "";
+        }
         return queue.scratch.dupe(u8, &try functionDigest(queue, kind.fn_def.def));
     }
     if (kind != .closure) return error.InvalidIntrinsic;
@@ -194,7 +196,17 @@ const Encoder = struct {
             const i = @backingInt(e);
             try origins.put(a, b.expr_origins[i], {});
             switch (b.exprs[i]) {
-                .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized, .closure, .task_context, .suspend_ => {},
+                .lit,
+                .path,
+                .local,
+                .continue_,
+                .const_block,
+                .offset_of,
+                .zero_sized,
+                .closure,
+                .task_context,
+                .suspend_,
+                => {},
                 .block => |x| {
                     for (b.list(x.stmts)) |s| switch (s) {
                         .item => {},
@@ -263,7 +275,12 @@ const Encoder = struct {
 
     fn path(p: *Encoder, d: Def) anyerror![]const u8 {
         var text: Writer.Allocating = .init(p.queue.scratch);
-        var printer: names.Printer(*Queue) = .{ .queue = p.queue, .ts = p.queue.ts, .w = &text.writer, .omit_arguments = true };
+        var printer: names.Printer(*Queue) = .{
+            .queue = p.queue,
+            .ts = p.queue.ts,
+            .w = &text.writer,
+            .omit_arguments = true,
+        };
         try printer.path(d, &.{});
         return text.written();
     }
@@ -359,6 +376,7 @@ const Encoder = struct {
         try p.node(e, depth + n + 1);
         for (0..n) |_| try p.w.writeByte(')');
     }
+
     fn node(p: *Encoder, e: E, depth: usize) anyerror!void {
         const i = @backingInt(e);
         const res = p.info.resolution[i];
@@ -368,11 +386,21 @@ const Encoder = struct {
             .lit => |x| return p.literal(x, try p.queue.normalized(p.info.expr_ty[i], p.args)),
             .path, .local => {
                 if (res == .item) return p.constant(res.item);
-                if (res == .const_param) return p.scalar(try p.queue.normalized(res.const_param, p.args), "const parameter");
-                const local = if (value == .local) value.local else if (res == .local) res.local else return p.refuse("path");
+                if (res == .const_param) {
+                    return p.scalar(try p.queue.normalized(res.const_param, p.args), "const parameter");
+                }
+                const local = if (value == .local)
+                    value.local
+                else if (res == .local)
+                    res.local
+                else
+                    return p.refuse("path");
                 for (p.params, 0..) |param, index| {
                     const pat = p.body.pats[@backingInt(param.pat)];
-                    if (pat == .bind and pat.bind.local == local and pat.bind.sub.unwrap() == null and !pat.bind.mode.by_ref)
+                    if (pat == .bind and
+                        pat.bind.local == local and
+                        pat.bind.sub.unwrap() == null and
+                        !pat.bind.mode.by_ref)
                         return w.print("(arg {d})", .{index});
                 }
                 if (!try p.capture(e)) return p.refuse("parameter pattern");
@@ -396,7 +424,10 @@ const Encoder = struct {
                     const operand = p.body.exprs[@backingInt(x.value)];
                     if (operand == .lit and operand.lit == .int and operand.lit.int.negated) {
                         const t = try p.queue.normalized(p.info.expr_ty[i], p.args);
-                        return w.print("(int {d} {s})", .{ try written(p, t, operand.lit.int.value, true), try names.of(p.queue, t) });
+                        return w.print("(int {d} {s})", .{
+                            try written(p, t, operand.lit.int.value, true),
+                            try names.of(p.queue, t),
+                        });
                     }
                 }
                 try w.print("({s}", .{@tagName(x.op)});
@@ -440,7 +471,36 @@ const Encoder = struct {
             },
             .method => |x| return p.call(res, x.receiver, p.body.list(x.args), depth),
             .index => |x| return if (res == .item) p.call(res, x.value, &.{x.index}, depth) else p.refuse("index"),
-            .assign, .assign_op, .assign_pat, .cast, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .inline_for, .member, .downcast, .zero_sized, .err => return p.refuse(@tagName(value)),
+            .assign,
+            .assign_op,
+            .assign_pat,
+            .cast,
+            .let_,
+            .match,
+            .loop,
+            .const_block,
+            .break_,
+            .continue_,
+            .return_,
+            .become_,
+            .pin_mut,
+            .task_context,
+            .suspend_,
+            .yield_,
+            .closure,
+            .tuple,
+            .array,
+            .repeat,
+            .struct_,
+            .offset_of,
+            .format,
+            .asm_,
+            .inline_for,
+            .member,
+            .downcast,
+            .zero_sized,
+            .err,
+            => return p.refuse(@tagName(value)),
         }
         try w.writeByte(')');
     }
@@ -459,7 +519,12 @@ const Encoder = struct {
                 at = n.unary.value;
                 continue;
             }
-            if (left == 0) return if (n == .local) n.local == cap.local else n == .path and res == .local and res.local == cap.local;
+            if (left == 0) {
+                return if (n == .local)
+                    n.local == cap.local
+                else
+                    n == .path and res == .local and res.local == cap.local;
+            }
             if (n != .field or res != .field or res.field != cap.path[left - 1].field.index) return false;
             left -= 1;
             at = n.field.value;
@@ -485,7 +550,10 @@ const Encoder = struct {
 
     /// The number that a written one stands for.
     fn written(p: *Encoder, t: T, magnitude: u128, negated: bool) !i130 {
-        return (@import("../types/numbers.zig").integer(p.queue.ts, t) orelse return error.InvalidLiteralType).wrapped(magnitude, negated);
+        return (@import("../types/numbers.zig").integer(p.queue.ts, t) orelse return error.InvalidLiteralType).wrapped(
+            magnitude,
+            negated,
+        );
     }
 
     fn literal(p: *Encoder, lit: h.Lit, t: T) anyerror!void {

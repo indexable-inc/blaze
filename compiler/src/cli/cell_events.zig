@@ -94,7 +94,11 @@ pub const Batch = struct {
     }
 
     pub fn value(b: *Batch, ty: S, sample: e.Sample) !void {
-        try b.add(.{ .Value = .{ .name = try std.fmt.allocPrint(b.a, "r{d}", .{b.id}), .ty = try b.a.dupe(u8, ty), .sample = sample } });
+        try b.add(.{ .Value = .{
+            .name = try std.fmt.allocPrint(b.a, "r{d}", .{b.id}),
+            .ty = try b.a.dupe(u8, ty),
+            .sample = sample,
+        } });
     }
 
     pub fn callValue(b: *Batch, report: S) !void {
@@ -115,33 +119,72 @@ pub const Batch = struct {
     pub fn reply(b: *Batch, r: @import("../project/live_wire.zig").Reply, ty: S, probe: bool) !void {
         try b.output(.Out, r.output);
         try b.output(.Err, r.stderr);
-        const payload = if (r.shown.len == 0) "" else try @import("effects.zig").decode(b.a, try b.a.dupe(u8, r.shown), &b.parts);
-        if (r.exit_status) |status| try b.add(.{ .Problem = .{ .code = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "exit status {d}", .{status}), .at = place(b.id, "", 0, 0) } });
+        const payload = if (r.shown.len == 0)
+            ""
+        else
+            try @import("effects.zig").decode(b.a, try b.a.dupe(u8, r.shown), &b.parts);
+        if (r.exit_status) |status| {
+            try b.add(.{ .Problem = .{
+                .code = "ProcessExit",
+                .message = try std.fmt.allocPrint(b.a, "exit status {d}", .{status}),
+                .at = place(b.id, "", 0, 0),
+            } });
+        }
         b.ending = switch (r.status) {
             .ok => .Done,
-            .panic_cell => if (probe and r.code == 3) .Done else if (r.code == 2) .{ .Failed = .{ .ty = "Error", .message = payload } } else .{ .Panicked = .{ .message = payload } },
+            .panic_cell => if (probe and r.code == 3)
+                .Done
+            else if (r.code == 2)
+                .{ .Failed = .{ .ty = "Error", .message = payload } }
+            else
+                .{ .Panicked = .{ .message = payload } },
             .cpu => .{ .Stopped = .{ .limit = .Time } },
             .memory => .{ .Stopped = .{ .limit = .Memory } },
             .cancelled => .{ .Stopped = .{ .limit = .Asked } },
             .output_limit => .{ .Stopped = .{ .limit = .Output } },
             .crash => .{ .Crashed = .{ .signal = r.signal } },
-            .piece, .prepared, .empty, .module, .slots, .threads, .system, .broken_frame => .{ .Failed = .{ .ty = "Host", .message = @tagName(r.status) } },
+            .piece, .prepared, .empty, .module, .slots, .threads, .system, .broken_frame => .{ .Failed = .{
+                .ty = "Host",
+                .message = @tagName(r.status),
+            } },
         };
         if (b.ending == .Done and payload.len != 0) {
             const sample = try e.sample(b.a, payload);
-            const name = if (std.mem.find(u8, ty, "::") == null) ty else if (sample == .Record) sample.Record.name else @tagName(sample);
+            const name = if (std.mem.find(u8, ty, "::") == null)
+                ty
+            else if (sample == .Record)
+                sample.Record.name
+            else
+                @tagName(sample);
             try b.value(name, sample);
         }
     }
 
     pub fn edited(b: *Batch, did: []const behavior.Did) !void {
         b.did = did;
-        for (did) |action| for (action.changes) |change| try b.add(.{ .Edited = .{ .behavior = action.name, .edit = .{ .at = .{ .source = .{ .Cell = b.id }, .start = change.start, .end = change.end, .line = change.line }, .new = change.new } } });
+        for (did) |action| {
+            for (action.changes) |change| {
+                try b.add(.{ .Edited = .{
+                    .behavior = action.name,
+                    .edit = .{
+                        .at = .{
+                            .source = .{ .Cell = b.id },
+                            .start = change.start,
+                            .end = change.end,
+                            .line = change.line,
+                        },
+                        .new = change.new,
+                    },
+                } });
+            }
+        }
     }
 
     fn fix(b: *Batch, f: check.Fix, edits: []const check.Edit) !e.Fix {
         const out = try b.a.alloc(e.Edit, edits.len);
-        for (out, edits) |*dest, edit| dest.* = .{ .at = place(b.id, edit.original, edit.start, edit.end), .new = edit.text };
+        for (out, edits) |*dest, edit| {
+            dest.* = .{ .at = place(b.id, edit.original, edit.start, edit.end), .new = edit.text };
+        }
         return .{ .edits = out, .says = f.name, .adds = f.adds, .leaves = f.leaves };
     }
 
@@ -168,24 +211,44 @@ pub const Batch = struct {
         }
     }
 
-    pub fn refused(b: *Batch, compiler: *const live.Session, faults: []const live.Fault, plan: behavior.Plan, rows: []const @import("../project/rows.zig").Row) !void {
+    pub fn refused(
+        b: *Batch,
+        compiler: *const live.Session,
+        faults: []const live.Fault,
+        plan: behavior.Plan,
+        rows: []const @import("../project/rows.zig").Row,
+    ) !void {
         b.ending = .Refused;
         try b.edited(plan.did.items);
         for (faults, 0..) |fault, i| {
             if (fault.generated) |at| {
                 try b.add(.{ .Problem = .{
                     .message = try b.a.dupe(u8, fault.message),
-                    .at = .{ .source = .{ .File = try b.a.dupe(u8, at.file) }, .line = @intCast(at.line), .start = 0, .end = 0 },
+                    .at = .{
+                        .source = .{ .File = try b.a.dupe(u8, at.file) },
+                        .line = @intCast(at.line),
+                        .start = 0,
+                        .end = 0,
+                    },
                 } });
                 continue;
             }
             const start = fault.offset orelse 0;
-            var p: e.Problem = .{ .message = try b.a.dupe(u8, fault.message), .code = if (fault.code) |code| try b.a.dupe(u8, code) else null, .at = b.location(compiler, plan.body, fault.cell, start, fault.end orelse start) };
+            var p: e.Problem = .{
+                .message = try b.a.dupe(u8, fault.message),
+                .code = if (fault.code) |code| try b.a.dupe(u8, code) else null,
+                .at = b.location(compiler, plan.body, fault.cell, start, fault.end orelse start),
+            };
             if (fault.related) |other| {
                 const offset = fault.related_offset orelse 0;
                 const notes = try b.a.alloc(e.Note, if (fault.earlier != null) 2 else 1);
                 notes[0] = .{ .at = b.location(compiler, plan.body, other, offset, offset), .text = "related" };
-                if (fault.earlier) |prev| notes[1] = .{ .at = b.location(compiler, plan.body, prev.cell, prev.offset, prev.offset), .text = "earlier site" };
+                if (fault.earlier) |prev| {
+                    notes[1] = .{
+                        .at = b.location(compiler, plan.body, prev.cell, prev.offset, prev.offset),
+                        .text = "earlier site",
+                    };
+                }
                 p.also = notes;
             }
             if (i < rows.len) {
@@ -202,7 +265,10 @@ pub const Batch = struct {
         if (plan.offered.len != 0) {
             const options = try b.a.alloc(e.Fix, plan.offered.len);
             for (options, plan.offered) |*dest, f| dest.* = try b.fix(f, f.edits);
-            try b.add(.{ .Choice = .{ .behavior = if (options.len == 1) @tagName(plan.offered[0].producer) else "fix", .options = options } });
+            try b.add(.{ .Choice = .{
+                .behavior = if (options.len == 1) @tagName(plan.offered[0].producer) else "fix",
+                .options = options,
+            } });
         }
     }
 
@@ -214,7 +280,12 @@ pub const Batch = struct {
 
 fn place(id: u32, source: S, start: usize, end: usize) e.Place {
     const from = @min(start, source.len);
-    return .{ .source = .{ .Cell = id }, .start = @intCast(from), .end = @intCast(@max(from, @min(source.len, end))), .line = @intCast(1 + std.mem.countScalar(u8, source[0..from], '\n')) };
+    return .{
+        .source = .{ .Cell = id },
+        .start = @intCast(from),
+        .end = @intCast(@max(from, @min(source.len, end))),
+        .line = @intCast(1 + std.mem.countScalar(u8, source[0..from], '\n')),
+    };
 }
 
 test "a session warns about missing replay evidence before output" {
@@ -222,7 +293,15 @@ test "a session warns about missing replay evidence before output" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var batch: Batch = .{ .a = arena.allocator(), .id = 1 };
-    var ready: live.Ready = .{ .layout = undefined, .path = "", .new_slots = &.{}, .bindings = &.{}, .shown = null, .type_name = null, .size = null };
+    var ready: live.Ready = .{
+        .layout = undefined,
+        .path = "",
+        .new_slots = &.{},
+        .bindings = &.{},
+        .shown = null,
+        .type_name = null,
+        .size = null,
+    };
     try batch.beforeRun(ready);
     ready.replay_audit = .{};
     try batch.beforeRun(ready);

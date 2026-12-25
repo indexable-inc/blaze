@@ -4,11 +4,11 @@ const front = @import("front.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Crate = @import("names/crate.zig").Crate;
-const Global = @import("types/ty.zig").Global;
+const Global = ty.Global;
 const Unit = @import("package/mod.zig").Unit;
-pub const Database = @import("items/mod.zig").CrateDatabase;
+pub const Database = items.CrateDatabase;
 pub const Common = @import("mono/record.zig").Common;
-pub const most_crates = @import("items/mod.zig").most_crates;
+pub const most_crates = items.most_crates;
 pub const Key = front.Key;
 pub const Def = @import("ids.zig").Def;
 pub const Plan = front.Plan;
@@ -16,12 +16,16 @@ pub const pinned = front.pinned;
 const ScriptFacts = front.ScriptFacts;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 pub const mainUnits = front.mainUnits;
+const ty = @import("types/ty.zig");
+const items = @import("items/mod.zig");
+const heap = std.heap;
+const mem = std.mem;
 pub const Session = front.Front(struct {
-    pub const Database = @import("items/mod.zig").CrateDatabase;
-    pub const Global = @import("types/ty.zig").Global;
+    pub const Database = items.CrateDatabase;
+    pub const Global = ty.Global;
     /// Terms and instances for the crates that keep their numbers. `own` are the numbers of the others.
-    pub const Shared = struct { of: *Common, own: @import("types/ty.zig").Global.Numbers };
-    pub const Above = @import("items/mod.zig").CrateDatabase.Above;
+    pub const Shared = struct { of: *Common, own: ty.Global.Numbers };
+    pub const Above = items.CrateDatabase.Above;
     pub const queries = ask;
 });
 
@@ -44,34 +48,66 @@ fn ask(s: *Session, lanes: u32) !Database {
         }
         s.global = g;
     }
-    var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, s.above orelse &@import("mono/mod.zig").above);
+    var db = try Database.initWithBase(
+        s.a,
+        s.lane.scratch.child,
+        s.symbols,
+        s.global.?,
+        s.crates.items,
+        counts,
+        lanes,
+        s.base,
+        s.above orelse &@import("mono/mod.zig").above,
+    );
     if (s.common) |c| db.common = c.of;
     return db;
 }
 
 test "rust.session plans host macros, skips unrelated targets and shares item queries" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const Fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "input")) return "#![blaze::arbitrary_ints] pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); } impl u24 {}";
-            if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} macro_rules! ident { ($t:ty)=>{$t} } fn typed(_:ident!(u8)) {}";
-            if (std.mem.eql(u8, file, "dir/script")) return "abc";
-            if (std.mem.eql(u8, file, "dir/changed")) return "abcd";
-            if (std.mem.eql(u8, file, "shared/include")) return "included";
+            if (mem.eql(u8, file, "input")) {
+                return "#![blaze::arbitrary_ints] pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); } impl u24 {}";
+            }
+            if (mem.eql(u8, file, "host")) {
+                return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} macro_rules! ident { ($t:ty)=>{$t} } fn typed(_:ident!(u8)) {}";
+            }
+            if (mem.eql(u8, file, "dir/script")) return "abc";
+            if (mem.eql(u8, file, "dir/changed")) return "abcd";
+            if (mem.eql(u8, file, "shared/include")) return "included";
             return error.FileNotFound;
         }
+
         fn unit(name: Str) Unit {
-            return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = name }, .crate_name = name, .root = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+            return .{
+                .package = .{ .name = name, .version = "1.0.0" },
+                .target = .{ .kind = .lib, .name = name, .path = name },
+                .crate_name = name,
+                .root = name,
+                .edition = .rust2021,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = true,
+                .harness = false,
+            };
         }
     };
     var units = [_]Unit{ Fixture.unit("unrelated"), Fixture.unit("input"), Fixture.unit("host") };
     units[0].target.kind = .build;
     const facts: ScriptFacts = .{
         .digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".*,
-        .includes = &.{.{ .path = "../shared/include", .digest = "7f0f70e643bcb02dfc5f7e678cc06d692e53875ee9ead594e50bae7d3354b305".* }},
+        .includes = &.{.{
+            .path = "../shared/include",
+            .digest = "7f0f70e643bcb02dfc5f7e678cc06d692e53875ee9ead594e50bae7d3354b305".*,
+        }},
         .archs = &.{"known"},
         .cfgs = &.{"enabled"},
         .when = &.{ .{ .input = "X", .cfg = "has_x" }, .{ .input = "Z", .cfg = "has_z" } },
@@ -86,7 +122,10 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try t.expectEqual(0, example.cfgs.len);
     units[0].run_env = &.{.{ .name = "CARGO_CFG_TARGET_ARCH", .value = "known" }};
     try t.expectError(error.MissingBuildScriptInput, facts.apply(a, &example, units[0], Fixture.read));
-    units[0].run_env = &.{ .{ .name = "CARGO_CFG_TARGET_ARCH", .value = "known" }, .{ .name = "X", .value = "supplied" } };
+    units[0].run_env = &.{
+        .{ .name = "CARGO_CFG_TARGET_ARCH", .value = "known" },
+        .{ .name = "X", .value = "supplied" },
+    };
     try facts.apply(a, &example, units[0], Fixture.read);
     try t.expectEqual(2, example.cfgs.len);
     try t.expectEqualStrings("enabled", example.cfgs[0]);
@@ -127,7 +166,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try q.answer(root.children(root.table.root)[0]);
     try q.answer(root.children(root.table.root)[3]);
     const len = root.children(root.children(root.table.root)[0])[0];
-    try t.expectEqual(@import("types/ty.zig").Term.prim(.usize), try q.typeOf(len));
+    try t.expectEqual(ty.Term.prim(.usize), try q.typeOf(len));
     const sig = try q.signature(root.children(root.table.root)[0]);
     const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
     try t.expectEqual(dep.children(dep.table.root)[0], q.types.get(input).adt.def);
@@ -137,7 +176,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
 
 test "rust.session sibling closures share an inferred parent signature table" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s = try Session.init(a, &.{});
@@ -146,7 +185,14 @@ test "rust.session sibling closures share an inferred parent signature table" {
             return "fn run(y:i32)->i32 { let a=|x:i32| x+y; let b=|x:i32| x+1; b(a(2)) }";
         }
     };
-    const cr = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "client", .file = "file", .read = fixture.read, .edition = .rust2021 });
+    const cr = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "client",
+        .file = "file",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
     const owner = cr.children(cr.table.root)[0];
     const defs = cr.children(owner);
     try t.expectEqual(2, defs.len);
@@ -160,7 +206,7 @@ test "rust.session sibling closures share an inferred parent signature table" {
         const sig = try q.signature(d);
         const types = q.types.items(q.types.get(sig.sig).sig.tys);
         try t.expectEqual(2, types.len);
-        for (types) |arg| try t.expectEqual(@import("types/ty.zig").Term.prim(.i32), arg.term());
+        for (types) |arg| try t.expectEqual(ty.Term.prim(.i32), arg.term());
         try t.expectEqual(1 - i, q.types.items((try q.callable(d)).captures).len);
     }
     try t.expectEqual((try q.closures(owner)).ptr, (try q.closures(owner)).ptr);
@@ -170,7 +216,10 @@ test "rust.session threads build the same crates in the plan's order" {
     const t = std.testing;
     const Source = struct {
         const text = std.StaticStringMap(Str).initComptime(.{
-            .{ "/s/core/lib.rs", "#![no_core] #[macro_use] mod m; pub mod prelude { pub mod rust_2021 { pub use crate::a::Shared; } } #[prelude_import] use prelude::rust_2021::*; pub mod a; pub mod b; #[cfg(off)] mod absent; #[path=\"odd/place.rs\"] pub mod c; #[path=\"odd/place.rs\"] pub mod again; mod missing; mod twice;" },
+            .{
+                "/s/core/lib.rs",
+                "#![no_core] #[macro_use] mod m; pub mod prelude { pub mod rust_2021 { pub use crate::a::Shared; } } #[prelude_import] use prelude::rust_2021::*; pub mod a; pub mod b; #[cfg(off)] mod absent; #[path=\"odd/place.rs\"] pub mod c; #[path=\"odd/place.rs\"] pub mod again; mod missing; mod twice;",
+            },
             .{ "/s/core/m.rs", "macro_rules! make { ($x:ident) => { pub struct $x; mod late; } }" },
             .{ "/s/core/a.rs", "pub struct Shared; make!(Made); pub mod deep { pub mod er; }" },
             .{ "/s/core/a/late.rs", "pub struct Late;" },
@@ -189,12 +238,29 @@ test "rust.session threads build the same crates in the plan's order" {
         });
         pub fn enter(_: @This(), _: usize) void {}
         pub fn leave(_: @This()) void {}
+
         fn read(_: A, file: Str) !Str {
             return text.get(file) orelse error.FileNotFound;
         }
+
         fn unit(name: Str, root: Str, dependencies: []const @import("package/units.zig").Dependency) Unit {
-            return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = root }, .crate_name = name, .root = root, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = dependencies, .build_script = null, .host = false, .harness = false };
+            return .{
+                .package = .{ .name = name, .version = "1.0.0" },
+                .target = .{ .kind = .lib, .name = name, .path = root },
+                .crate_name = name,
+                .root = root,
+                .edition = .rust2021,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = dependencies,
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            };
         }
+
         fn describe(a: A, s: *const Session) !Str {
             var out: std.Io.Writer.Allocating = .init(a);
             const w = &out.writer;
@@ -202,7 +268,9 @@ test "rust.session threads build the same crates in the plan's order" {
                 try t.expectEqual(i, @backingInt(c.options.id));
                 try w.print("{s} {d}/{d}\n", .{ c.options.name, c.resolved, c.total });
                 for (c.options.libraries) |lib| try w.print(" sees {s}\n", .{lib.options.name});
-                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.len() });
+                for (c.sources()) |x| {
+                    try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.len() });
+                }
                 for (0..c.rows.len) |n| {
                     const r = c.rows.get(n);
                     try w.print(" {s} {t} {any} {any}\n", .{ c.text(r.name), r.kind, r.parent, r.place });
@@ -217,15 +285,19 @@ test "rust.session threads build the same crates in the plan's order" {
         Source.unit("other", "/s/other/lib.rs", &.{}),
         Source.unit("left", "/s/left/lib.rs", &.{.{ .extern_name = "core", .unit = 0 }}),
         Source.unit("unused", "/s/unused/lib.rs", &.{}),
-        Source.unit("top", "/s/top/lib.rs", &.{ .{ .extern_name = "left", .unit = 2 }, .{ .extern_name = "other", .unit = 1 } }),
+        Source.unit(
+            "top",
+            "/s/top/lib.rs",
+            &.{ .{ .extern_name = "left", .unit = 2 }, .{ .extern_name = "other", .unit = 1 } },
+        ),
     };
     const pool = try WorkPool.init(t.allocator, t.io, 4);
     defer pool.deinit();
     var want: ?Str = null;
-    var kept = std.heap.ArenaAllocator.init(t.allocator);
+    var kept = heap.ArenaAllocator.init(t.allocator);
     defer kept.deinit();
     for (0..40) |round| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var s = try Session.init(a, &.{});
@@ -238,27 +310,51 @@ test "rust.session threads build the same crates in the plan's order" {
         if (want) |x| try t.expectEqualStrings(x, got) else want = try kept.allocator().dupe(u8, got);
     }
     // `other` depends on nothing, so no prelude reaches it. `top` gets the one of `left`.
-    try t.expect(std.mem.find(u8, want.?, "other 0/1\n") != null);
-    try t.expect(std.mem.find(u8, want.?, " sees core") != null);
+    try t.expect(mem.find(u8, want.?, "other 0/1\n") != null);
+    try t.expect(mem.find(u8, want.?, " sees core") != null);
 }
 
 test "rust.session a procedural macro crate sees the proc_macro library, another crate does not" {
     const t = std.testing;
     const Source = struct {
         fn read(_: A, file: Str) !Str {
-            return if (std.mem.eql(u8, file, "library")) "#![feature(no_core)] #![no_core] pub struct TokenStream;" else "#![feature(no_core)] #![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
+            return if (mem.eql(u8, file, "library"))
+                "#![feature(no_core)] #![no_core] pub struct TokenStream;"
+            else
+                "#![feature(no_core)] #![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
         }
     };
     for ([_]bool{ true, false }) |macros| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var first = try Session.init(a, &.{});
         defer first.lane.deinit();
-        const library = try first.add(.{ .symbols = first.symbols, .id = @fromBackingInt(0), .name = "proc_macro", .file = "library", .read = Source.read, .edition = .rust2021 });
+        const library = try first.add(.{
+            .symbols = first.symbols,
+            .id = @fromBackingInt(0),
+            .name = "proc_macro",
+            .file = "library",
+            .read = Source.read,
+            .edition = .rust2021,
+        });
         var s = try Session.init(a, &.{library});
         defer s.lane.deinit();
-        const units = [_]Unit{.{ .package = .{ .name = "m", .version = "1.0.0" }, .target = .{ .kind = if (macros) .proc_macro else .lib, .name = "m", .path = "m" }, .crate_name = "m", .root = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
+        const units = [_]Unit{.{
+            .package = .{ .name = "m", .version = "1.0.0" },
+            .target = .{ .kind = if (macros) .proc_macro else .lib, .name = "m", .path = "m" },
+            .crate_name = "m",
+            .root = "m",
+            .edition = .rust2018,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = true,
+            .harness = false,
+        }};
         var p = try Plan.init(a, &units, &.{0});
         const c = (try p.next(&s, Source.read)).?;
         try t.expectEqual(macros, c.faults().len == 0);
@@ -273,7 +369,7 @@ test "rust.session allocation failure never registers an incomplete crate" {
         }
 
         fn run(backing: A) !void {
-            var arena = std.heap.ArenaAllocator.init(backing);
+            var arena = heap.ArenaAllocator.init(backing);
             defer arena.deinit();
             var session = try Session.init(arena.allocator(), &.{});
             const crate = session.add(.{
@@ -294,12 +390,12 @@ test "rust.session allocation failure never registers an incomplete crate" {
             const item = crate.children(crate.table.root)[0];
             // Force the query to request its own storage. After a failure a
             // fresh worker must be able to fill the same slot in the same DB.
-            var answers = std.heap.ArenaAllocator.init(backing);
+            var answers = heap.ArenaAllocator.init(backing);
             defer answers.deinit();
             var q = db.worker(answers.allocator(), 0);
             const result = q.generics(item) catch |err| {
                 try t.expect(db.memo.clean(.generics, db.position(item)) == null);
-                var recovery = std.heap.ArenaAllocator.init(t.allocator);
+                var recovery = heap.ArenaAllocator.init(t.allocator);
                 defer recovery.deinit();
                 var retry = db.worker(recovery.allocator(), 0);
                 try t.expectEqual(1, (try retry.generics(item)).own.len);

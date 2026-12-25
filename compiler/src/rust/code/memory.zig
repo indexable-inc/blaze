@@ -2,6 +2,8 @@
 //! only its offset. Its allocation identity must never become an integer.
 const std = @import("std");
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const math = std.math;
 
 pub const Error = A.Error || error{
     AllocationTooLarge,
@@ -57,7 +59,7 @@ const Allocation = struct {
 // Tag each byte so that copying a packed pointer in pieces preserves it.
 // Reading a pointer assembled from permuted bytes must still fail.
 const plain: u32 = 0;
-const uninitialized = std.math.maxInt(u32);
+const uninitialized = math.maxInt(u32);
 const max_id = (uninitialized >> 4) - 1;
 
 fn pointerTag(p: Pointer, index: usize) u32 {
@@ -69,13 +71,13 @@ fn checkAlignment(alignment: u32) Error!void {
 }
 
 pub const Memory = struct {
-    allocations: std.ArrayList(Allocation) = .empty,
-    bytes: std.ArrayList(u8) = .empty,
-    tags: std.ArrayList(u32) = .empty,
+    allocations: ArrayList(Allocation) = .empty,
+    bytes: ArrayList(u8) = .empty,
+    tags: ArrayList(u32) = .empty,
     /// The last allocation whose bytes are kept, or zero.
     top: u32 = 0,
     /// Places that only the running statement needs.
-    temporaries: std.ArrayList(Pointer) = .empty,
+    temporaries: ArrayList(Pointer) = .empty,
     /// Where a number is built whose own local has no place.
     desk: Pointer = .{},
     /// Bytes of a pointer on the machine that the program is for.
@@ -92,7 +94,7 @@ pub const Memory = struct {
     pub fn alloc(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
         try checkAlignment(alignment);
         if (self.allocations.items.len >= max_id) return error.TooManyAllocations;
-        const bound = std.math.maxInt(usize) / @sizeOf(u32);
+        const bound = math.maxInt(usize) / @sizeOf(u32);
         if (size > bound - self.bytes.items.len) return error.AllocationTooLarge;
         const len: usize = @intCast(size);
         try self.allocations.ensureUnusedCapacity(a, 1);
@@ -123,6 +125,7 @@ pub const Memory = struct {
         self.temporaries.appendAssumeCapacity(p);
         return p;
     }
+
     /// The statement is over.
     pub fn sweep(self: *Memory) Error!void {
         while (self.temporaries.pop()) |p| try self.free(p);
@@ -131,7 +134,11 @@ pub const Memory = struct {
     /// Room for any number, without a value. The next call takes it away. One at the bottom, made by the first
     /// call, keeps nothing above it from going.
     pub fn number(self: *Memory, a: A) Error!Pointer {
-        if (self.desk.id == 0) self.desk = try self.alloc(a, 16, 16) else @memset(self.tags.items[self.allocations.items[self.desk.id - 1].start..][0..16], uninitialized);
+        if (self.desk.id == 0) {
+            self.desk = try self.alloc(a, 16, 16);
+        } else {
+            @memset(self.tags.items[self.allocations.items[self.desk.id - 1].start..][0..16], uninitialized);
+        }
         return self.desk;
     }
 
@@ -174,15 +181,18 @@ pub const Memory = struct {
         self.allocations.items[p.id - 1].heap = .own;
         return p;
     }
+
     pub fn origin(self: *const Memory, id: u32) Error!@FieldType(Allocation, "heap") {
         return (try self.allocation(.{ .id = id })).heap;
     }
+
     pub fn unheap(self: *Memory, p: Pointer, size: u64, alignment: u32) Error!void {
         const info = try self.allocation(p);
         if (p.offset != 0 or info.heap != .own) return error.NotOnTheHeap;
         if (info.size != size or info.alignment != alignment) return error.InvalidHeapLayout;
         try self.free(p);
     }
+
     /// Nothing writes to it from here on, and the constant may keep it.
     pub fn publish(self: *Memory, p: Pointer) Error!void {
         const info = try self.allocation(p);
@@ -199,7 +209,10 @@ pub const Memory = struct {
 
     /// Whether some pointer may still write there.
     pub fn writable(self: *const Memory, p: Pointer) bool {
-        return !p.shared and p.id != 0 and p.id <= self.allocations.items.len and !self.allocations.items[p.id - 1].frozen;
+        return !p.shared and
+            p.id != 0 and
+            p.id <= self.allocations.items.len and
+            !self.allocations.items[p.id - 1].frozen;
     }
 
     /// Both ends of an in-bounds offset may point one byte past the allocation.
@@ -297,7 +310,9 @@ pub const Memory = struct {
     /// Borrowed until the next write or allocation.
     pub fn plainBytes(self: *const Memory, p: Pointer, size: u64, alignment: u32) Error![]const u8 {
         const pos = try self.access(p, size, alignment, false);
-        for (self.tags.items[pos..][0..@intCast(size)]) |tag| if (tag != plain) return if (tag == uninitialized) error.Uninitialized else error.PointerAsInteger;
+        for (self.tags.items[pos..][0..@intCast(size)]) |tag| {
+            if (tag != plain) return if (tag == uninitialized) error.Uninitialized else error.PointerAsInteger;
+        }
         return self.bytes.items[pos..][0..@intCast(size)];
     }
 
@@ -344,14 +359,14 @@ pub const Memory = struct {
         pub const Link = struct { offset: u32, target: u32 };
     };
 
-    /// The bytes are borrowed until the next allocation. The two lists belong to the caller.
-    /// Bytes without a value become zero: a program holds them, and what this process had there would change with each run.
+    /// The bytes are borrowed until the next allocation. The two lists belong to the caller. Bytes without a value
+    /// become zero: a program holds them, and what this process had there would change with each run.
     pub fn contents(self: *Memory, a: A, id: u32) Error!Contents {
         const info = try self.allocation(.{ .id = id });
-        if (info.size > std.math.maxInt(u32)) return error.AllocationTooLarge;
-        var undef: std.ArrayList(Contents.Span) = .empty;
+        if (info.size > math.maxInt(u32)) return error.AllocationTooLarge;
+        var undef: ArrayList(Contents.Span) = .empty;
         errdefer undef.deinit(a);
-        var pointers: std.ArrayList(Contents.Link) = .empty;
+        var pointers: ArrayList(Contents.Link) = .empty;
         errdefer pointers.deinit(a);
         const tags = self.tags.items[info.start..][0..info.size];
         var i: usize = 0;
@@ -374,7 +389,12 @@ pub const Memory = struct {
         }
         const spans = try undef.toOwnedSlice(a);
         errdefer a.free(spans);
-        return .{ .bytes = self.bytes.items[info.start..][0..info.size], .alignment = info.alignment, .undef = spans, .pointers = try pointers.toOwnedSlice(a) };
+        return .{
+            .bytes = self.bytes.items[info.start..][0..info.size],
+            .alignment = info.alignment,
+            .undef = spans,
+            .pointers = try pointers.toOwnedSlice(a),
+        };
     }
 
     pub fn fill(self: *Memory, dest: Pointer, size: u64, alignment: u32, byte: u8) Error!void {
@@ -384,7 +404,14 @@ pub const Memory = struct {
     }
 
     /// Untyped copies include padding, uninitialized bytes and relocations.
-    pub fn copy(self: *Memory, dest: Pointer, src: Pointer, size: u64, alignment: u32, nonoverlapping: bool) Error!void {
+    pub fn copy(
+        self: *Memory,
+        dest: Pointer,
+        src: Pointer,
+        size: u64,
+        alignment: u32,
+        nonoverlapping: bool,
+    ) Error!void {
         const from = try self.access(src, size, alignment, false);
         const to = try self.access(dest, size, alignment, true);
         const len: usize = @intCast(size);
@@ -400,13 +427,13 @@ test "rust.code memory integer widths, bounds, lifetime and immutable data" {
     defer mem.deinit(t.allocator);
     try t.expectError(error.InvalidAlignment, mem.alloc(t.allocator, 8, 0));
     try t.expectError(error.InvalidAlignment, mem.alloc(t.allocator, 8, 3));
-    try t.expectError(error.AllocationTooLarge, mem.alloc(t.allocator, std.math.maxInt(u64), 1));
+    try t.expectError(error.AllocationTooLarge, mem.alloc(t.allocator, math.maxInt(u64), 1));
     const base = try mem.alloc(t.allocator, 16, 16);
     const end = try mem.offset(base, 16);
     try t.expectEqual(base, try mem.offset(end, -16));
     try t.expectError(error.OutOfBounds, mem.offset(end, 1));
-    try t.expectError(error.OutOfBounds, mem.offset(base, std.math.minInt(i64)));
-    try t.expectError(error.OutOfBounds, mem.uninit(end, std.math.maxInt(u64)));
+    try t.expectError(error.OutOfBounds, mem.offset(base, math.minInt(i64)));
+    try t.expectError(error.OutOfBounds, mem.uninit(end, math.maxInt(u64)));
     try t.expectError(error.OutOfBounds, mem.read(end, 1, 1));
     try t.expectError(error.InvalidScalarWidth, mem.read(base, 17, 1));
     try t.expectError(error.InvalidScalarWidth, mem.write(base, 17, 1, 0));
@@ -418,7 +445,7 @@ test "rust.code memory integer widths, bounds, lifetime and immutable data" {
         try mem.uninit(base, 16);
         try t.expectError(error.Uninitialized, mem.read(base, size, size));
         try mem.write(base, size, size, bits);
-        try t.expectEqual(bits & std.math.maxInt(@Int(.unsigned, size * 8)), try mem.read(base, size, size));
+        try t.expectEqual(bits & math.maxInt(@Int(.unsigned, size * 8)), try mem.read(base, size, size));
         try t.expectEqual(0xef, try mem.read(base, 1, 1));
         try t.expectEqual(bits >> (8 * (size - 1)) & 255, try mem.read(try mem.offset(base, size - 1), 1, 1));
     }
@@ -515,7 +542,7 @@ test "rust.code memory failed reservations never publish an allocation" {
         try t.expectEqual(0, mem.allocations.items.len);
         try t.expectEqual(0, mem.bytes.items.len);
         try t.expectEqual(0, mem.tags.items.len);
-        failing.fail_index = std.math.maxInt(usize);
+        failing.fail_index = math.maxInt(usize);
         const p = try mem.alloc(a, 64, 8);
         try t.expectEqual(1, p.id);
         try t.expectError(error.Uninitialized, mem.read(p, 8, 8));

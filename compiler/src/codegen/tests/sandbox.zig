@@ -38,7 +38,10 @@ test "SFI rejects stack access outside the allocation and wrapping offsets" {
             }
             _ = try mod.addFunction(a, try b.finish());
             for ([_]aarch64.CodegenMode{ .sfi_aarch64_v1, .sc_sfi_guard4g }) |mode| {
-                try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(a, &mod, mode, .native()));
+                try testing.expectError(
+                    error.UnconfinedMemForbiddenInSfi,
+                    aarch64.compileModule(a, &mod, mode, .native()),
+                );
             }
         }
     }
@@ -251,7 +254,10 @@ test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses
         try b.ret(r);
         _ = try mod.addFunction(allocator, try b.finish());
 
-        try testing.expectError(error.SyscallForbiddenInSfi, aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native()));
+        try testing.expectError(
+            error.SyscallForbiddenInSfi,
+            aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native()),
+        );
     }
 
     // 5c. Arbitrary pointer load must be refused loudly in SFI mode.
@@ -269,7 +275,10 @@ test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses
         try b.ret(v);
         _ = try mod.addFunction(allocator, try b.finish());
 
-        try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native()));
+        try testing.expectError(
+            error.UnconfinedMemForbiddenInSfi,
+            aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native()),
+        );
     }
 }
 
@@ -412,9 +421,7 @@ pub fn verifyScSfiGuard4gWords(words: []const u32) !struct { frame_bytes: u32, b
                     if (!saved) return error.MissingLrSave;
                 } else if (is_load) {
                     if (isReserved(rd) or rd == 31) return error.ReservedRegisterWrite;
-                } else {
-                    if ((saved and off < 8) or isReserved(rd)) return error.StackOutOfBounds;
-                }
+                } else if ((saved and off < 8) or isReserved(rd)) return error.StackOutOfBounds;
             } else {
                 return error.UnmaskedMemoryAccess;
             }
@@ -425,9 +432,7 @@ pub fn verifyScSfiGuard4gWords(words: []const u32) !struct { frame_bytes: u32, b
             if (isReserved(rm)) return error.ReservedRegisterRead;
             if (is_load) {
                 if (isReserved(rd) or rd == 31) return error.ReservedRegisterWrite;
-            } else {
-                if (isReserved(rd)) return error.ReservedRegisterRead;
-            }
+            } else if (isReserved(rd)) return error.ReservedRegisterRead;
         } else if (direct(w) or conditional(w) or compare(w)) {
             if (direct(w) and sf != 0 and !saved) return error.MissingLrSave;
             if (compare(w) and isReserved(rd)) return error.ReservedRegisterRead;
@@ -441,7 +446,9 @@ pub fn verifyScSfiGuard4gWords(words: []const u32) !struct { frame_bytes: u32, b
                         at(words, et) == RET
                     else blk: {
                         const a = et + @as(i64, if (saved) 1 else 0);
-                        break :blk (!saved or at(words, et) == RESTORE) and isAdjust(at(words, a), frame) and at(words, a + 1) == RET;
+                        break :blk (!saved or at(words, et) == RESTORE) and
+                            isAdjust(at(words, a), frame) and
+                            at(words, a + 1) == RET;
                     };
                     if (!exit_ok) return error.InvalidFuelGuardTarget;
                 }
@@ -484,7 +491,10 @@ fn auditSfiWord(w: u32) !void {
                 try check(rn); // BR, BLR, RET
             } else if (w & 0xffc0_0000 == 0xd500_0000) {
                 try check(rd); // system Rt, including XZR for hints
-            } else if (w & 0x7c00_0000 != 0x1400_0000 and w & 0xff00_0000 != 0x5400_0000 and w & 0xff00_0000 != 0xd400_0000) {
+            } else if (w & 0x7c00_0000 != 0x1400_0000 and
+                w & 0xff00_0000 != 0x5400_0000 and
+                w & 0xff00_0000 != 0xd400_0000)
+            {
                 return error.UnknownSfiInstruction;
             }
         },
