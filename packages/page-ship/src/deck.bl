@@ -136,6 +136,12 @@ impl Path {
     }
 
     fn route_to(mut self, end: usize, spot: Option<u8>) -> Option<()> {
+        self.route_if(end,spot,|_,_|true)
+    }
+
+    // A temporary restriction applies to both the graph edge and any
+    // shortcut that would otherwise cut straight through it.
+    fn route_if(mut self,end:usize,spot:Option<u8>,move allowed:impl Fn(usize,Leg)->bool) -> Option<()> {
         let next = self.next();
         let start = next.map(|leg| leg.n).unwrap_or(self.n);
         let mut far = [1e9;N];
@@ -161,8 +167,10 @@ impl Path {
                 let m = short(e);
                 let cost = *far.get(n)?+real(e+4);
                 if cost >= *far.get(m)?-1e-9 { continue; }
+                let mode = short(e+2) as u8;
+                if !allowed(n,Leg(n:m,mode:mode,spot:None)) { continue; }
                 *far.get_mut(m)? = cost;
-                *back.get_mut(m)? = Leg(n:n,mode:short(e+2) as u8,spot:None);
+                *back.get_mut(m)? = Leg(n:n,mode:mode,spot:None);
                 *open.get_mut(count)? = (cost+distance(node(m),dest),m);
                 count += 1;
             }
@@ -197,7 +205,7 @@ impl Path {
                 // The baked sight line starts at a node. A worker leaves a
                 // specific station, and the finished fittings can be wider.
                 let from = if path.left==0 { self.at } else { path.legs.get(path.left-1)?.point() };
-                if !crate::obstacles::unobstructed(from,after.point()) { break; }
+                if !crate::obstacles::unobstructed(from,after.point()) || !allowed(at,after) { break; }
                 leg = after;
                 len -= 1;
             }
@@ -210,6 +218,36 @@ impl Path {
         self.left = path.left;
         self.legs = path.legs;
         self.legs[..self.left].reverse();
+        Some(())
+    }
+
+    // Rejoin the blocked link at its far end. The shoulder may have
+    // backed away from the original start, so enter at the nearest
+    // reachable node. Leave the reserved job and later links intact.
+    fn detour(mut self,at:Point,move open:impl Fn(Point,Point)->bool) -> Option<()> {
+        let end = self.next()?;
+        if end.mode!=0 || end.spot.is_some() || !deck(end.n) { return None; }
+        let mut start = None;
+        let mut best = f64::INFINITY;
+        for n in 0..N {
+            if n==end.n || !deck(n) { continue; }
+            let leg = Leg(n:n,mode:0,spot:None);
+            let d = distance(at,node(n));
+            if d<best && open(at,leg.point()) {
+                start = Some(leg);
+                best = d;
+            }
+        }
+        let mut path = Path::default();
+        path.at = at;
+        path.push(start?)?;
+        path.route_if(end.n,None,|n,leg|leg.mode==0 && deck(leg.n)
+            && open(crate::obstacles::waypoint(node(n)),leg.point()))?;
+        let keep = self.left.checked_sub(1)?;
+        let left = keep+path.left;
+        self.legs.get_mut(keep..left)?.copy_from_slice(path.legs.get(..path.left)?);
+        self.left = left;
+        self.at = at;
         Some(())
     }
 

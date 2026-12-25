@@ -211,6 +211,31 @@ impl Watch {
         }
         if dt>0.0 { self.separate(previous,dt); }
     }
+
+    // Only a settled worker or a loaded line can close an edge. The
+    // normal swept solver handles passing traffic, including anyone who
+    // moves into this route after the search.
+    fn occupied(self,index:usize,from:deck::Point,to:deck::Point) -> bool {
+        let walker = Footing { at:to,old:Some(from),..Footing::default() };
+        self.hands.iter().enumerate().any(|(j,o)| {
+            if j==index || o.away || o.hidden || o.path.left!=0 { return false; }
+            let at = [o.path.at[0]+o.offset[0],o.path.at[1]+o.offset[1],o.path.at[2]];
+            let other = Footing { at,old:Some(at),..Footing::default() };
+            walker.sweep(other,CORE).is_some() || o.slot==13
+                && line(*o).crossing(Vec3::from_array(from),Vec3::from_array(to),0.35).is_some()
+        })
+    }
+
+    fn around_workers(self,mut q:Sailor,index:usize) {
+        if q.passage.is_some() || q.hidden || q.away { return; }
+        let Some(leg) = q.path.next() else { return; };
+        if leg.mode!=0 || !deck::deck(q.path.n) || leg.spot.is_some() { return; }
+        let at = [q.path.at[0]+q.offset[0],q.path.at[1]+q.offset[1],q.path.at[2]];
+        if !self.occupied(index,at,leg.point()) { return; }
+        let open = |a:deck::Point,b:deck::Point| (a[2]-b[2]).abs()<0.20
+            && crate::obstacles::unobstructed(a,b) && !self.occupied(index,a,b);
+        if q.path.detour(at,open).is_some() { q.offset = [0.0;2]; }
+    }
     fn advance(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64,
         mut started:[Option<Step>;40]) {
         let n = size.clamp(4,40) as usize;
@@ -805,6 +830,7 @@ impl Watch {
                 }
             }
         }
+        let mut stalled = 0u64;
         for (i,((q,p),old)) in self.hands.iter_mut().zip(visible).zip(previous).enumerate() {
             let Some(p) = p else { q.queued=0.0; continue; };
             if let Some(step) = old && waiting & (1<<i)!=0 { step.wait(mut *q); }
@@ -818,9 +844,49 @@ impl Watch {
                 q.path.at[1] += q.offset[1];
                 q.offset = [0.0;2];
             }
-            q.queued = if q.path.left>0 && q.path.speed==0.0 { q.queued+dt } else { 0.0 };
+            let before = q.queued;
+            q.queued = if q.path.left>0 && q.path.speed==0.0 { before+dt } else { 0.0 };
+            // Search once on entering the same long wait that permits
+            // probing the queue, never during the collision iterations.
+            if before<=1.0 && q.queued>1.0 { stalled |= 1<<i; }
+        }
+        while stalled!=0 {
+            let i = stalled.trailing_zeros() as usize;
+            stalled &= stalled-1;
+            if let Some(q) = self.hands.get(i) {
+                let mut hand = *q;
+                self.around_workers(mut hand,i);
+                if let Some(slot) = self.hands.get_mut(i) { *slot = hand; }
+            }
         }
     }
+}
+
+test a_worker_closing_the_hatch_lane_can_be_walked_around {
+    let mut crew = Watch::default();
+    for q in &mut crew.hands { q.away = true; }
+    let mut walker = Sailor::default();
+    walker.path.n = 171;
+    walker.path.at = [2.54,1.19,2.18];
+    walker.offset = [0.188,0.140001];
+    walker.path.push(deck::Leg(n:164,mode:0,spot:None)).unwrap();
+    walker.path.push(deck::Leg(n:165,mode:0,spot:None)).unwrap();
+    let mut worker = Sailor::default();
+    worker.path.at = [2.45,1.75,2.18];
+    crew.hands[1] = worker;
+    let start = Step::new(walker).point();
+    assert!(crew.occupied(0,start,deck::node(165)));
+    crew.around_workers(mut walker,0);
+    assert_eq!(Step::new(walker).point(),start);
+    assert!(walker.path.left>2);
+    assert_eq!(walker.path.legs[0].n,164);
+    let mut at = start;
+    for leg in walker.path.legs[1..walker.path.left].iter().rev() {
+        let end = leg.point();
+        assert!(!crew.occupied(0,at,end) && crate::obstacles::unobstructed(at,end));
+        at = end;
+    }
+    assert_eq!(at,deck::node(165));
 }
 
 #[test]
