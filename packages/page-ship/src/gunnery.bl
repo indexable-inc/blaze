@@ -22,11 +22,11 @@ const ELM: Color = [0.32,0.141,0.048];
 // reinforce just behind the pivots, then back inside the muzzle. Turn
 // the brighter shoulders into the light on opposite sides of each ring.
 const BARREL: &[Section] = &[
-    (-0.084,0.0,BAND),(-0.056,0.061,STEEL),(-0.014,0.039,IRON),
-    (0.034,0.179,BAND),(0.054,0.217,STEEL),(0.086,0.204,IRON),
+    (BUTTON,0.0,BAND),(-0.056,0.061,STEEL),(-0.014,0.039,IRON),
+    (0.034,0.179,BAND),(0.054,BASE_RADIUS,STEEL),(0.086,0.204,IRON),
     (0.691,0.185,STEEL),(0.711,0.202,BAND),(0.747,0.184,IRON),
     (1.984,0.126,BAND),(2.047,0.158,IRON),(2.166,0.151,STEEL),
-    (2.201,0.086,BORE),
+    (MUZZLE,0.086,BORE),
     (1.955,0.081,BORE),(1.955,0.0,BORE),
 ];
 const LIP: &[Section] = &[
@@ -34,9 +34,17 @@ const LIP: &[Section] = &[
     (0.048,0.082,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
 ];
 const TREAD: f64 = 0.107;
+// The collision solids share the turned profile and the axle stations.
+const HUB_END: f64 = 0.142;
+const HALF_AXLE: f64 = 0.286;
+const BED_HALF: f64 = 0.562;
+const BED_AT: f64 = 0.72;
+const BASE_RADIUS: f64 = 0.217;
+const BUTTON: f64 = -0.084;
+const MUZZLE: f64 = 2.201;
 const fn wheel(r: f64) -> [Section;5] {
     [(0.0,0.0,ELM),(0.0,r,[0.148,0.064,0.024]),(TREAD,r,ELM),
-     (TREAD,0.052,IRON),(0.142,0.0,IRON)]
+     (TREAD,0.052,IRON),(HUB_END,0.0,IRON)]
 }
 const TRUNNION: &[Section] = &[
     (0.147,0.066,IRON),(0.313,0.066,STEEL),(0.313,0.0,STEEL),
@@ -153,7 +161,7 @@ fn seated(mut mesh: Mesh<'_>, center:Vec3, half:Vec3, tint:Color) {
 }
 
 fn axletree(mut mesh: Mesh<'_>, center:Vec3) {
-    let half = Vec3::new(0.286,0.073,0.058);
+    let half = Vec3::new(HALF_AXLE,0.073,0.058);
     let [_,_,a,b,bottom,_] = math::Aabb3::new(center-half,center+half).faces();
     for face in [a,b,bottom] { panel(mut mesh,face,face[0]-center,PAINT); }
 }
@@ -161,19 +169,19 @@ fn axletree(mut mesh: Mesh<'_>, center:Vec3) {
 fn carriage(mut mesh: Mesh<'_>, i: usize) {
     let (breech,direction) = axis(i);
     let out = Y*direction.y.signum();
-    let center = breech+out*0.72;
+    let center = breech+out*BED_AT;
     ironwork(mut mesh,breech,direction,X,12,BARREL);
     // The axle trees carry the bed and its elevation block. Preserve
     // the level axles on the cambered deck by fitting the wooden trucks
     // to the higher edge of each tread. The forward pair is larger.
-    mesh.board(center-Z*0.393,Vec3::new(0.286,0.562,0.055),PAINT);
+    mesh.board(center-Z*0.393,Vec3::new(HALF_AXLE,BED_HALF,0.055),PAINT);
     mesh.board(center-out*0.390-Z*0.258,Vec3::new(0.103,0.122,0.082),ELM);
     for y in [-0.38,0.38] {
         let axle = center+out*y-Z*0.495;
         axletree(mut mesh,axle);
         for sign in [-1.0,1.0] {
             let side = X*sign;
-            let hub = axle+side*0.286;
+            let hub = axle+side*HALF_AXLE;
             let floor = |x:f64| crate::planks::waist(x,hub.y);
             let radius = hub.z-floor(hub.x).max(floor(hub.x+sign*TREAD));
             mesh.turn(hub,side,Z,8,&wheel(radius));

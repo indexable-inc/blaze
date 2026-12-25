@@ -1,0 +1,94 @@
+//! The same fitting bounds feed point recovery and continuous sweeps.
+//! The hull is immutable. Read only the defining corners, never the whole
+//! mesh, and reject rows outside the swept rectangle before reading them.
+use super::{Block,CASK,CASKS,FITTINGS,RADIUS};
+use crate::{gunnery,helm};
+use math::Vec3;
+
+const GRATING: usize = 45060;
+
+// Opposite corners of the upper face of a 36-vertex hull board.
+fn board(first:usize) -> Block {
+    let mut bounds = blaze_cad_mesh::Aabb::EMPTY;
+    for i in [first,first+4] {
+        bounds.include(gunnery::point(i).to_array().map(|v:f64| v as f32));
+    }
+    let b = bounds.as_box();
+    let p = (b.lo+b.hi)*0.5;
+    let half = (b.hi-b.lo)*0.5;
+    Block(x:p.x,y:p.y,half:half.x+RADIUS,beam:half.y+RADIUS)
+}
+
+#[test]
+fn hatch_corners_bound_the_entire_drawn_board() {
+    for first in [GRATING,helm::END] {
+        let points:[[f32;3];36] = core::array::from_fn(|i:usize|
+            gunnery::point(first+i).to_array().map(|v:f64| v as f32));
+        let b = blaze_cad_mesh::Aabb::vertices(&points).unwrap();
+        let shape = board(first);
+        assert!((shape.x-shape.half+RADIUS-b.lo.x).abs()<1e-6);
+        assert!((shape.x+shape.half-RADIUS-b.hi.x).abs()<1e-6);
+        assert!((shape.y-shape.beam+RADIUS-b.lo.y).abs()<1e-6);
+        assert!((shape.y+shape.beam-RADIUS-b.hi.y).abs()<1e-6);
+    }
+}
+
+// The base ring projects inboard. The trucks run only under the bed,
+// leaving room to pass between guns and to approach the rail.
+fn gun(back:Vec3) -> [Block;2] {
+    let side = back.y.signum();
+    let low = gunnery::BUTTON;
+    let high = gunnery::MUZZLE;
+    [Block(x:back.x,y:back.y+side*(high+low)*0.5,
+           half:gunnery::BASE_RADIUS+RADIUS,beam:(high-low)*0.5+RADIUS),
+     Block(x:back.x,y:back.y+side*gunnery::BED_AT,
+           half:gunnery::HALF_AXLE+gunnery::HUB_END+RADIUS,beam:gunnery::BED_HALF+RADIUS)]
+}
+
+#[test]
+fn collision_cells_enclose_each_generated_gun_and_carriage() {
+    let mut vertices = [[0.0;14];gunnery::GUN];
+    for i in 0..gunnery::DECK {
+        let mut mesh = helm::Mesh { vertices:&mut vertices,cursor:0,material:7.0 };
+        gunnery::carriage(mut mesh,i);
+        let split = helm::turn_count(12,gunnery::BARREL);
+        let [tube,stock] = gun(gunnery::breech(i));
+        for (shape,rows) in [(tube,&vertices[..split]),(stock,&vertices[split..gunnery::GUN-24])] {
+            let b = blaze_cad_mesh::Aabb::vertices(rows).unwrap();
+            for p in [b.lo,b.hi] {
+                assert!((p.x-shape.x).abs()<=shape.half-RADIUS+1e-5);
+                // A tilted lip projects a few millimetres farther along the beam.
+                assert!((p.y-shape.y).abs()<=shape.beam-RADIUS+0.004);
+            }
+        }
+    }
+}
+
+fn visit(x:f64,y:f64,dx:f64,dy:f64,mut take:impl FnMut(Block)) {
+    let mut offer = |b:Block| {
+        if (x-b.x).abs()<=b.half+dx && (y-b.y).abs()<=b.beam+dy { take(b); }
+    };
+    for &[a,b,w,h] in FITTINGS { offer(Block(x:a,y:b,half:w,beam:h)); }
+    if (x+15.9).abs()<=1.2+dx { offer(board(helm::END)); }
+    if x.abs()>8.0+dx { return; }
+    if y.abs()<=1.85+dy {
+        if (x+3.6).abs()<=1.2+dx { offer(board(GRATING)); }
+        for i in 0..5 {
+            let start = CASKS+i*CASK;
+            let a = gunnery::point(start);
+            if (a.x-x).abs()>0.80+dx { continue; }
+            let p = (a+gunnery::point(start+5*6))*0.5;
+            offer(Block(x:p.x,y:p.y,half:0.49,beam:0.49));
+        }
+    }
+    if y.abs()+dy>=1.8 {
+        for i in 0..gunnery::DECK/2 {
+            let p = gunnery::breech(2*i);
+            if (p.x-x).abs()>dx+gunnery::HALF_AXLE+gunnery::HUB_END+RADIUS { continue; }
+            for side in [-1.0,1.0] {
+                if y*side+dy<1.8 { continue; }
+                for b in gun(Vec3::new(p.x,p.y*side,p.z)) { offer(b); }
+            }
+        }
+    }
+}
