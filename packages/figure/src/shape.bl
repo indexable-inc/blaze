@@ -341,10 +341,12 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(cap,cap+crown*0.032-look*0.022,HEAD*0.097,HEAD*0.086,o.cap,look,1.08,Material::Fold);
             self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,HEAD*0.026,HEAD*0.014,o.cap);
         } else if o.hat == Hat::None {
-            // Cover the temples even where two locks part. The close
-            // crown sits lower, leaving the silhouette to the loose tips.
+            // Keep the close crown parallel to the skull. Tilting the
+            // lower ring forward exposed patches above both temples.
+            // Sink the hairline behind the brows and allow for the
+            // inradius of the ten-sided sections between vertices.
             let (root,tip,r,s) = if self.close {
-                (head+crown*0.054-look*0.006,head+crown*0.071-look*0.015,0.090,0.077)
+                (head+crown*0.049-look*0.009,head+crown*0.074-look*0.009,0.097,0.087)
             } else {
                 (head+crown*0.067,head+crown*0.083-look*0.030,0.083,0.078)
             };

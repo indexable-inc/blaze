@@ -684,26 +684,30 @@ fn placeMan(limb: LimbVertex) -> Model {
                    * (1.-smoothstep(.8,1.1,limb.side.w));
         }
         if kind == -5. && limb.side.w<.8 && max(limb.a.w,limb.b.w)>.016 {
-            // Run the existing ten rings along a swept lock. The centreline
-            // bows out from the scalp and the cross section tapers at both
-            // ends. Blend the two joined ends into one curl.
-            let t = .5+.5*latitude;
+            // Lay the lock along a bowed guide. Broad locks sweep across
+            // their roots while short tufts hug the contour of the jaw.
+            let t = saturate(.5+.5*latitude/.97);
             let a = limb.a.w;
             let b = limb.b.w;
-            let lengthwise = len+.74*(a+b);
+            let lengthwise = len+.76*(a+b);
             let unit = 4.*t*(1.-t);
-            let arch = .14*max(a,b);
-            let falloff = sqrt(sqrt(max(0.,1.-pow(abs(latitude/.97),3.))));
-            let reach = mix(a,b,smoothstep(.22,.94,t))*falloff;
+            let sweep = 1.-smoothstep(.55,.68,limb.side.w);
+            let arch = s*((.10+.18*sweep)*max(a,b))+e*(.24*sweep*(a-b));
+            let falloff = sqrt(max(0.,unit*(2.-unit)));
+            let width = mix(a,b,smoothstep(.19,.96,t));
             let pole = abs(axial)>.999;
-            let tip = select(reach,0.,pole);
-            r.l = limb.a.xyz + d*(t*lengthwise-.74*a) + s*unit*arch
-                + (s*c.x*limb.side.w+e*c.y)*tip;
-            let slope = (a-b-4.*arch*(1.-2.*t)*c.x)/lengthwise;
+            let tip = select(width*falloff,0.,pole);
+            // Two shallow ridges travel down the broad outer face. A
+            // smoothed normal follows the undercut between them.
+            let ridge = max(0.,c.x)*(4.*c.y*c.y-1.);
+            let outward = s*(c.x*limb.side.w+.078*ridge)+e*c.y;
+            let combNormal = s*(c.x/limb.side.w)+e*(c.y*(1.-.55*max(0.,c.x)));
+            r.l = limb.a.xyz+d*(t*lengthwise-.76*a)+arch*unit+outward*tip;
+            let slope = (a-b-4.*dot(arch,combNormal)*(1.-2.*t))/lengthwise;
             let roll = slope+latitude*smoothstep(.52,.97,abs(latitude))*1.9;
             // The last ring collapses to one point. All its vertices
             // need one normal too, or each triangle catches a separate glint.
-            let normal = normalize(s*c.x/limb.side.w+e*c.y+d*roll);
+            let normal = normalize(combNormal+d*roll);
             r.n = u.body*select(normal,d*sign(latitude),pole);
             r.w = u.body*r.l+vec3f(0,0,u.lift);
         }

@@ -105,42 +105,43 @@ impl<F:FnMut(Part)> Cut<'_,F> {
             // Brows, temple, hair behind the ear and two overlapping
             // tufts at the nape. Keep the cheek clear above the beard.
             self.lock([98,16*s,22+s],[81,52*s,23],4.9,1.3,0.84);
-            self.lock([37,72*s,39],[27,69*s,-27],29.0,13.0,0.89);
-            self.lock([-32,62*s,34],[-56,59*s,-51],46.0,21.0,1.08);
-            self.lock([-82,37*s,35],[-85,32*s,-69],47.0,22.0,0.86);
+            self.lock([38,76*s,48],[26,71*s,-24],31.0,10.0,0.92);
+            self.lock([-31,69*s,48],[-48,62*s,-47],39.0,17.0,1.14);
+            self.lock([-79,41*s,44],[-83,33*s,-65],44.0,16.0,0.86);
 
             if beard!=Beard::None {
-                self.lock([88,7*s,-33],[74,41*s,-43],8.3,2.8,0.94);
+                self.lock([89,5*s,-32],[74,41*s,-38],7.3,2.6,1.02);
             }
             if beard==Beard::Moustache {
-                self.lock([75,34*s,-40],[76,59*s,-28],4.0,1.2,1.05);
+                self.lock([75,34*s,-37],[76,59*s,-27],3.8,1.2,1.10);
             } else if beard!=Beard::None {
-                // A continuous dark jaw under the brighter cheek tufts.
-                self.lock([9,62*s,-25],[23,49*s,-65],22.0,25.0,0.81);
-                self.lock([29,65*s,-20],[47,44*s,-68],19.0,25.0,0.97);
-                self.lock([32,43*s,-63],[49,8*s,-84],30.0,28.0,0.76);
-                let end = if pointed { [53,15*s,-123] } else { [54,12*s,-89] };
-                self.lock([60,42*s,-55],end,18.0,20.0,1.02);
+                // The sideburn fans across the cheek and rolls under
+                // the jaw. Its inner edge grows into the chin tuft.
+                self.lock([20,70*s,-13],[32,55*s,-65],17.0,21.0,0.87);
+                self.lock([38,65*s,-27],[59,38*s,-72],21.0,22.0,1.05);
+                self.lock([31,47*s,-59],[40,8*s,-85],30.0,25.0,0.81);
+                let end = if pointed { [50,11*s,-121] } else { [60,13*s,-87] };
+                self.lock([68,39*s,-43],end,14.0,19.0,1.12);
             }
         }
         if pointed {
-            self.lock([66,0,-87],[67,-4,-145],28.0,8.0,0.94);
+            self.lock([73,0,-71],[63,-4,-143],21.0,6.0,1.06);
         } else if beard==Beard::Short {
-            self.lock([68,-11,-82],[68,11,-82],23.0,23.0,0.98);
+            self.lock([76,0,-68],[55,0,-92],16.0,17.0,1.09);
         }
     }
 
     // Overlapping diagonal rows fan out from the part and tuck back
     // above the ears. Keep the grain running across the whole crown.
     fn swept(mut self) {
-        self.lock([61,36,66],[28,88,38],36.0,10.0,0.89);
-        self.lock([48,61,99],[-93,68,52],38.0,15.0,1.09);
-        self.lock([87,23,77],[74,-52,38],22.0,5.0,1.21);
-        self.lock([78,24,91],[53,-77,47],35.0,11.0,1.06);
-        self.lock([54,44,114],[2,-84,61],43.0,15.0,1.24);
-        self.lock([20,48,130],[-36,-81,84],47.0,17.0,1.11);
-        self.lock([-17,46,137],[-72,-74,81],43.0,15.0,1.24);
-        self.lock([-48,38,127],[-106,-47,56],41.0,15.0,1.07);
+        self.lock([67,41,71],[9,96,28],33.0,8.0,1.02);
+        self.lock([44,67,91],[-95,70,28],37.0,10.0,1.17);
+        self.lock([91,20,73],[78,-54,40],20.0,4.0,1.31);
+        self.lock([73,32,96],[63,-73,38],31.0,7.0,1.09);
+        self.lock([54,47,111],[19,-91,48],42.0,13.0,1.34);
+        self.lock([22,50,128],[-41,-91,69],45.0,12.0,1.12);
+        self.lock([-18,42,136],[-79,-69,66],42.0,13.0,1.27);
+        self.lock([-47,35,127],[-105,-43,37],40.0,14.0,1.10);
         self.lock([-72,19,102],[-116,41,23],36.0,10.0,1.16);
         self.lock([32,-70,60],[-86,-60,7],39.0,11.0,1.03);
         self.lock([22,70,60],[-87,60,12],38.0,12.0,0.98);
@@ -162,10 +163,10 @@ impl<F:FnMut(Part)> Cut<'_,F> {
         self.wave([35,-10,132],[86,-32,99],[99,-58,37],21.0,1.31);
         self.wave([18,6,136],[86,22,96],[109,4,28],22.0,1.13);
         self.wave([0,19,131],[62,70,91],[46,104,17],23.0,1.38);
-        self.wave([12,-33,125],[28,-85,91],[-28,-126,78],24.0,1.04);
-        self.lock([-7,-21,132],[-130,-73,114],28.0,10.0,1.37);
-        self.lock([-13,31,126],[-101,106,72],28.0,9.0,0.96);
-        self.lock([-56,9,100],[-147,-14,31],34.0,8.0,1.16);
+        self.wave([12,-33,125],[28,-85,91],[1,-110,37],24.0,1.04);
+        self.lock([-7,-21,132],[-98,-81,59],28.0,11.0,1.37);
+        self.lock([-13,31,126],[-63,94,19],28.0,9.0,0.96);
+        self.lock([-56,9,100],[-124,-14,6],34.0,9.0,1.16);
     }
 
     fn gather(mut self) {
@@ -201,7 +202,7 @@ fn the_hair_beneath_the_locks_covers_both_sides_of_the_crown() {
     // from the rooted base, even when a gust parts the loose tips.
     for yaw in [0.0,1.2] {
         let pose = crate::Pose { yaw, lean:0.24, ..crate::Pose::default() };
-        let [_,side,up] = pose.axes();
+        let [front,side,up] = pose.axes();
         let mut face = Part::default();
         let mut scalp = Part::default();
         crate::parts(Body::default(),crate::Clothing::default(),pose,true,|p| {
@@ -209,14 +210,49 @@ fn the_hair_beneath_the_locks_covers_both_sides_of_the_crown() {
             if p.kind==Material::Hair && scalp.r==0.0 { scalp=p; }
         });
         let axis = scalp.b-scalp.a;
+        let inside = math::cos(core::f64::consts::PI/10.0);
         for sign in [-1.0,1.0] {
-            for h in [0.32,0.5,0.68,0.86] {
-                let ray = up*h + side*(sign*math::sqrt(1.0-h*h));
-                let delta = face.b+ray*face.s-scalp.a;
-                let along = (delta.dot(axis)/axis.dot(axis)).clamp(0.0,1.0);
-                let radius = scalp.r+(scalp.s-scalp.r)*along;
-                assert!((delta-axis*along).length() < radius);
+            for azimuth in [-0.42,0.0,0.42] {
+                // The cheek widens the face by up to 3% at the temples.
+                // Use the inradius of the faceted cap, not its vertices.
+                let horizontal = front*(azimuth*face.flat)
+                    +side*(sign*1.03*math::sqrt(1.0-azimuth*azimuth));
+                for h in [0.22,0.32,0.48,0.68,0.86] {
+                    let ray = up*h+horizontal*math::sqrt(1.0-h*h);
+                    let delta = face.b+ray*face.s-scalp.a;
+                    let along = (delta.dot(axis)/axis.dot(axis)).clamp(0.0,1.0);
+                    let radius = scalp.r+(scalp.s-scalp.r)*along;
+                    let normal = delta-axis*along;
+                    let local = Vec3::new(normal.dot(front)/scalp.flat,normal.dot(side),normal.dot(up));
+                    assert!(local.length()<radius*inside);
+                }
             }
+        }
+    }
+}
+
+test the_chin_grows_down_from_the_jaw_and_meets_both_cheeks {
+    for beard in [Beard::Short,Beard::Pointed] {
+        let mut locks = [Part::default();MAX];
+        let mut count = 0;
+        let mut model = Model { scale:1.0,close:true,emit:|part:Part| {
+            *locks.get_mut(count).unwrap() = part;
+            count += 1;
+        }};
+        let mut cut = Cut { model: &mut model,head:Vec3::ZERO,
+            front:Vec3::new(0.001,0.0,0.0),side:Vec3::new(0.0,0.001,0.0),
+            up:Vec3::new(0.0,0.0,0.001),color:[0.1;3],scale:0.001,
+            pose:HairPose::default(),free:false };
+        cut.frame(beard);
+        let chin = *locks.get(count-1).unwrap();
+        assert!(chin.a.z>chin.b.z+0.02 && chin.a.z> -0.075);
+        for sign in [-1.0,1.0] {
+            assert!(locks.iter().any(|p| {
+                if p.a.y*sign<=0.0 { return false; }
+                let d = p.b-p.a;
+                let t = ((chin.a-p.a).dot(d)/d.dot(d)).clamp(0.0,1.0);
+                (chin.a-p.a-d*t).length()<chin.r+p.r+(p.s-p.r)*t
+            }));
         }
     }
 }

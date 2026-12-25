@@ -139,20 +139,29 @@ fn hairLight(i: Model, pixel: Footprint, n: vec3f, h: vec3f, sun: vec3f, diffuse
     let body = 1.-smoothstep(.52,.92,abs(t));
     // Longitude follows each lock as it moves. Break up broad clumps
     // with finer fibres, filtering each scale before it reaches a pixel.
-    let angle = i.x.x+.12*sin(2.1*t+i.x.x);
-    let bundles = (val(vec2f(6.*angle,.73*t))-.5)*(1.-smoothstep(.07,.24,width));
-    let comb = angle+.05*bundles;
-    let grain = (val(vec2f(26.*comb,1.32*t))-.5)*(1.-smoothstep(.021,.063,width));
-    let fine = (val(vec2f(61.*comb,1.7*t))-.5)*(1.-smoothstep(.009,.029,width));
+    let turn = 2.1*t+i.x.x;
+    let angle = i.x.x+.19*sin(turn);
+    let bundles = (val(vec2f(4.*angle,.73*t))-.5)*(1.-smoothstep(.12,.34,width));
+    let comb = angle+.066*bundles;
+    let grain = (val(vec2f(12.*comb,1.32*t))-.5)*(1.-smoothstep(.042,.115,width));
+    let fine = (val(vec2f(31.*comb,1.7*t))-.5)*(1.-smoothstep(.016,.052,width));
     // Longitude converges at both tips. Fade the grain before the pole.
-    let tone = .71+body*(.21+.29*bundles+.59*grain+.51*fine);
+    let tone = .68+body*(.32+.46*bundles+.58*grain+.47*fine);
     let crosswise = cross(n,pixel.weft);
-    let tangent = unitFibre(crosswise);
-    let lobes = hairLobes(tangent,n,h,.16*bundles+.24*grain+.22*fine);
+    let tangent = unitFibre(crosswise-pixel.weft*(.15*cos(turn)+.13*bundles));
+    let lobes = hairLobes(tangent,n,h,.18*bundles+.24*grain+.22*fine);
     let pigment = sqrt(max(i.tint,vec3f(0.)));
-    let reflection = .014*lobes.x+.073*lobes.y*pigment*(1.+grain+fine);
-    let light = i.furl*body*saturate(dot(crosswise,crosswise))*saturate(dot(n,h))*saturate(dot(n,u.S));
-    return diffuse*tone+sun*reflection*light;
+    let reflection = .019*lobes.x+.096*lobes.y*pigment*(1.+grain+fine);
+    let light = i.furl*body*saturate(dot(crosswise,crosswise));
+    let direct = sun*saturate(dot(n,h))*saturate(dot(n,u.S));
+    // The broad upper hemisphere is visible even when canvas shades the
+    // sun. Follow the fibre tangent and limit it to the local fill light.
+    let view = 2.*dot(h,u.S)*h-u.S;
+    let skyline = smoothstep(-.24,.64,reflect(-view,n).z);
+    let shine = (.19+.48*skyline)*(1.-.74*tangent.z*tangent.z);
+    let sky = min(vec3f(.19,.27,.39),diffuse/(i.tint+.012));
+    let glint = sky*(.018+.14*pigment)*shine*(1.+bundles+grain);
+    return diffuse*tone+(direct*reflection+glint)*light;
 }
 
 fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Finish {
