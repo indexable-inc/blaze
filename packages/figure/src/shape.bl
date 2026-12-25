@@ -327,9 +327,9 @@ impl<F:FnMut(Part)> Model<F> {
                 self.limb(shoulder+front*0.014,hem+front*0.004,0.004,0.002,edge,LEFT,1.0,Material::Plain);
                 // Bind the whole armhole at the sleeve root. Both layers
                 // meet inside the facing, including when the arm lifts.
-                let seat = chest(0.440,0.0)+side*p.armhole();
-                self.limb(seat-side*0.023,seat-side*0.002,
-                    0.099,0.097,face,front,1.16,Material::Band);
+                let seat = chest(0.429,0.0)+side*p.armhole();
+                self.limb(seat-side*0.018,seat-side*0.003,
+                    0.098,0.097,face,front,1.03,Material::Band);
                 for j in 0..2 {
                     let button = chest(0.192+0.062*j as f64,0.108+0.30*ease)+side*(0.067+0.022*j as f64);
                     self.limb(button,button+front*0.008,0.011,0.010,BRASS,LEFT,1.0,Material::Metal);
@@ -357,7 +357,10 @@ impl<F:FnMut(Part)> Model<F> {
         let neck = spine(0.50);
         let [head,look,ear,crown] = z.skull(neck);
         let nape = head-look*0.019-crown*0.045;
-        self.limb(spine(-0.010),spine(0.086),0.155,0.140,o.legs,front,0.75,Material::Fold);
+        // Tuck the fork up between the rounded tops of the trouser
+        // legs. Widen the cloth at the hips while the belt stays fitted.
+        let seat = 0.165+0.06*(p.hips-1.0);
+        self.limb(spine(0.035),spine(0.081),seat,0.151,o.legs,front,0.73,Material::Fold);
         let outer = o.vest.unwrap_or(o.shirt);
         self.limb(spine(0.070),spine(0.393),0.145,0.208*p.shoulders,outer,front,0.66,Material::Shirt(o.pattern));
         self.flesh(spine(0.406),nape,0.062,0.052,body.skin);
@@ -417,11 +420,14 @@ impl<F:FnMut(Part)> Model<F> {
             hand.opening = (z.opening[i] as f64).clamp(0.0,1.0);
             let wrist = palm-hand.arm*0.043;
             let leg = seam(hip,knee,ankle,self.close,KNEE,0.066,0.93);
-            self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
+            // The inner seams overlap at the back. The bones still
+            // pivot at the hip sockets, independent of the cut.
+            let inseam = hip-AHEAD*0.016-LEFT*(sign*0.012*p.hips);
+            self.limb(inseam,leg.a,0.099,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
             self.limb(leg.b,ankle,leg.s,0.046,o.legs,leg.side,leg.flat,Material::Trousers);
             self.shoe(ankle,SHOE[0]);
             let sleeve = seam(armhole(sign),elbow,wrist,self.close,0.066,0.058,0.97);
-            self.limb(armhole(sign),sleeve.a,0.092,sleeve.r,o.shirt,sleeve.side,sleeve.flat,Material::Sleeve(o.pattern));
+            self.limb(armhole(sign),sleeve.a,0.084,sleeve.r,o.shirt,sleeve.side,sleeve.flat,Material::Sleeve(o.pattern));
             self.limb(sleeve.b,wrist,if o.coat {sleeve.s} else {0.053},if o.coat {0.039} else {0.038},
                 if o.coat { o.shirt } else { body.skin },sleeve.side,sleeve.flat,
                 if o.coat { Material::Plain } else { Material::Skin });
@@ -450,10 +456,13 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
             let buckle = spine(0.099)+front*0.125;
             self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
+            // Hide the centre seam under the domed back. Carry the
+            // outer end into the armhole just below the sleeve crown.
+            let yoke = spine(0.414+0.060*(p.shoulders-1.0));
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
-                self.limb(spine(0.464)+LEFT*(0.012*side),armhole(side)-LEFT*(0.022*side),
-                    0.079,0.087,outer,front,1.26,Material::Fold);
+                self.limb(yoke+LEFT*(0.008*side),spine(0.425)+LEFT*((p.armhole()-0.014)*side),
+                    0.080,0.076,outer,front,1.14,Material::Fold);
                 self.join(knees[i],o.legs,Material::Trousers);
                 self.join(elbows[i],o.shirt,Material::Fold);
                 if o.coat {
@@ -475,7 +484,7 @@ impl<F:FnMut(Part)> Model<F> {
                     0.025,0.014,scarf,front,0.31,Material::Fold);
                 let ankle = ankles[i];
                 let shaft = unit(knees[i].b-ankle);
-                self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,Material::Fold);
+                self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.060,0.063,LEATHER,LEFT,1.0,Material::Fold);
                 self.shoe(ankle,SHOE[1]);
                 let elbow = elbows[i];
                 let reach = hands[i].arm;
@@ -483,7 +492,7 @@ impl<F:FnMut(Part)> Model<F> {
                     let wrist = hands[i].palm-reach*0.043;
                     self.limb(wrist-reach*0.024,wrist-reach*0.012,0.052,0.051,BRASS,LEFT,1.0,Material::Band);
                 } else {
-                    self.limb(elbow.b-reach*0.018,elbow.b+reach*0.021,0.067,0.060,o.shirt,elbow.side,1.0,Material::Band);
+                    self.limb(elbow.b-reach*0.018,elbow.b+reach*0.021,0.064,0.057,o.shirt,elbow.side,elbow.flat,Material::Band);
                 }
                 self.fingers(hands[i],side,body.skin);
             }
@@ -527,6 +536,38 @@ test both_shoe_layers_follow_the_solved_ankle_at_every_scale {
     }
 }
 
+test the_seat_tucks_between_both_thighs_below_the_belt {
+    for lean in [0.0,0.23,0.42] {
+        let mut pose = Pose { hip:0.81,lean,..Pose::default() };
+        pose.feet[0].x = 0.18;
+        pose.feet[1].x = -0.16;
+        let (sn,cs) = math::sin_cos(lean);
+        let up = Vec3::new(sn,0.0,cs);
+        let front = Vec3::new(cs,0.0,-sn);
+        let clothes = Clothing::default();
+        for detail in [false,true] {
+            let mut seat = Part::default();
+            let mut thighs = 0;
+            parts(Body::default(),clothes,pose,detail,|part| {
+                if part.kind==Material::Fold && part.color==clothes.legs { seat=part; }
+                if part.kind!=Material::Trousers || part.r<0.09 { return; }
+                thighs += 1;
+                let root = part.a-seat.a;
+                // Fold caps extend 38% of their radius along the axis.
+                // At the fork the centre panel must be behind both
+                // thigh surfaces, even on the short axis of the ellipse.
+                let h = -root.dot(up)/(seat.r*0.38);
+                let back = seat.flat*seat.r*math::sqrt((1.0-h*h).max(0.0));
+                let r = part.r*part.flat;
+                let thigh = math::sqrt(r*r-root.y*root.y)-root.dot(front);
+                assert!(h>0.0 && back<=thigh);
+                assert!(seat.r>root.y.abs() && seat.r<root.y.abs()+part.r);
+            });
+            assert_eq!(thighs,2);
+        }
+    }
+}
+
 test the_yoke_covers_the_back_of_the_scarf_and_binds_each_sleeve {
     let vest = [0.13,0.21,0.36];
     let clothes = Clothing { vest:Some(vest), ..Clothing::default() };
@@ -536,9 +577,15 @@ test the_yoke_covers_the_back_of_the_scarf_and_binds_each_sleeve {
         let mut bindings = 0;
         let mut roll = Part::default();
         let mut yoke = Part::default();
+        let mut crown = 0.0;
         parts(body,clothes,Pose::default(),true,|p| {
+            if let Material::Shirt(_) = p.kind { crown=p.b.z+0.52*p.s; }
             if p.color==clothes.scarf && p.r>0.08 { roll=p; }
-            if p.color==vest && p.kind==Material::Fold { yoke=p; }
+            if p.color==vest && p.kind==Material::Fold {
+                yoke=p;
+                // The two panels meet under the continuous shirt dome.
+                assert!(p.a.z+p.r<=crown);
+            }
             if p.kind==Material::Band && p.flat>1.0 {
                 assert!(p.a.y.abs()<p.b.y.abs());
                 assert!((p.b.y.abs()-proportions.armhole()).abs()<0.005);
