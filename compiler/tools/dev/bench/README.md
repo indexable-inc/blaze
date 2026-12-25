@@ -26,6 +26,21 @@ several rows use one program. Check `same_work` and `fault` before comparing the
 counters. A failed row records the reason and has no TSV. A missing program has no executable.
 Use the listings for instruction selection and the measured counters for work done at run time.
 
+For each comparable native pair, `row-NNN.code.tsv` puts the two ARM64 listings side by side.
+The first data row counts all the four-byte words in the two text sections. The rows that follow
+count each mnemonic in the listings, including padding and undecoded words such as `.long`.
+The last column subtracts Blood from Blaze. The files are sorted by mnemonic, so a diff across
+builds can show whether a selection change survives in the final program. For example, to see
+the largest increases in the first workload, run
+
+```sh
+tail -n +3 image-run/row-040.code.tsv | sort -k4,4nr | head
+```
+
+Every workload that shares a binary sees the same static counts, including code outside
+the hot loop. Do not sum them across workloads. Use the ordinary row TSV for retired
+instructions and cycles. Missing, failed, unequal-work and WebAssembly rows have no ARM64 table.
+
 Each run creates a private Blood workspace on the first build cache miss. Concurrent runs
 can use different workspace members and job sources. They share the pinned release and
 completed binaries. Run a failed suite again with a new artifacts directory and keep its
