@@ -604,8 +604,12 @@ pub extern "C" fn sea(t: f32, width: u32, height: u32, dark: u32, still: u32, po
             viewport, pointer, dark: dark != 0, still: still != 0 };
         let result = surface.draw(mut *out, mut s.voyage, t as f64, s.wind, s.crew,
             steer, flash, aboard, s.mask, print);
-        if let Some(hit) = s.voyage.next_effect() {
-            if s.fx.gate(1,t as f64) > 0.05 { s.fx.send(hit); }
+        let gate = s.fx.gate(1,t as f64);
+        while let Some(mut hit) = s.voyage.next_effect() {
+            if gate > 0.05 {
+                hit.1 *= gate;
+                s.fx.send(hit);
+            }
         }
         out.finish(result)
     })

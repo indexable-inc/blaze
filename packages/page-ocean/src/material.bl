@@ -29,7 +29,8 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
     let scale = max(15. * px.x, px.y);
     let board = mix(.5, cut, 1. - smoothstep(.32, 1., px.y));
     let caulk = repeating_stripe(uv.y, .016, px.y);
-    let joint = repeating_stripe(run, .00165, px.x);
+    // Positive longitudinal curvature opens the plank ends at deck level.
+    let joint = repeating_stripe(run, .00165 + .0006 * clamp(u.strain.x,-1.,1.), px.x);
     let bevel = repeating_stripe(uv.y - .031, .013, px.y);
     let edge = repeating_stripe(uv.y, .059, px.y) - caulk;
     var tone = (.82 + .36 * board) * (1. - .78 * max(caulk, joint) - .15 * edge + .32 * bevel);

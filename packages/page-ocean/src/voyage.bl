@@ -53,6 +53,8 @@ type Voyage(
     watch: page_ship::Watch,
     rig: crate::rig::Rig,
     mooring: crate::mooring::Mooring,
+    flex: physics::Motion, joint: f64, strain_at: f64, bend:f64,
+    timber:Option<f64>, chain:Option<f64>,
     wheel: f64, wheel_speed: f64, side_load: f64, leeway: f64,
     started: bool, last: f64, seconds: f64, pose: f64, wind: f64,
     lift: physics::Motion, pitch: physics::Motion, roll: physics::Motion, heading: f64, rate: f64,
@@ -83,7 +85,25 @@ impl Voyage {
     }
 
     pub fn next_effect(mut self) -> Option<(u32,f64,f64,f64,f64)> {
-        self.splash.take().map(|level| (8,level,-0.2,0.0,0.0))
+        if let Some(level) = self.splash.take() { return Some((8,level,-0.2,0.0,0.0)); }
+        if let Some(level) = self.chain.take() { return Some((4,level,0.7,-0.2,0.0)); }
+        self.timber.take().map(|level| (3,level,0.7,0.0,0.0))
+    }
+
+    /// The first bending mode responds to unequal support at the ends and
+    /// amidships. The normalized strain opens seams and loads the fastenings.
+    /// Reuse the page's wood impact when the joint slips, once per release.
+    fn stress(mut self, dt:f64) {
+        let wave = self.bend*self.freshness();
+        let pull = self.mooring.pull/920000.0;
+        let load = (wave*0.44+pull*0.65+0.16*self.side_load).clamp(-1.0,1.0);
+        self.flex.spring(load,85.0,10.0,dt);
+        let slip = self.flex.x-self.joint;
+        if slip.abs()>0.22 && self.seconds>=self.strain_at {
+            self.joint = self.flex.x;
+            self.strain_at = self.seconds+0.48;
+            self.timber = Some((0.08+0.075*self.flex.v.abs()).min(0.23));
+        }
     }
 
     /// Heights in metres. Two fore, two aft, three each to port and starboard,
@@ -93,6 +113,7 @@ impl Voyage {
             if !h.is_finite() || h.abs() > 100.0 { return; }
         }
         let next = waterline(samples);
+        self.bend = (0.5*(samples[0]+samples[2])-samples[4]*0.5-samples[7]*0.5) as f64;
         let elapsed = self.seconds-self.sampled_at;
         if self.sampled && elapsed > 0.0 && elapsed <= 0.25 {
             // Readback is asynchronous. Differentiate once per completed
@@ -213,7 +234,12 @@ impl Voyage {
 
         let (drive,load) = forces(self.speed,self.leeway,self.heading,self.wind,area);
         self.side_load = load;
+        let paid = self.mooring.length;
         let tow = self.mooring_force(dt);
+        // One existing metal impact per metre passing over the windlass.
+        if paid>0.0 && self.mooring.length>0.0 && paid as u32 != self.mooring.length as u32 {
+            self.chain = Some(0.07+0.1*self.mooring.pull/920000.0);
+        }
         self.speed = surge(self.speed,drive+tow.x,rudder,dt);
         // Rudder authority falls with headway. The keel resists sliding
         // sideways as wind and the rotation of the hull change the drift.
@@ -255,6 +281,8 @@ impl Voyage {
         }
         self.fixed_hull = !physics;
         if !physics {
+            self.flex = physics::Motion::default();
+            self.joint = 0.0;
             self.lift = physics::Motion::default();
             self.pitch = physics::Motion::default();
             self.roll = physics::Motion::default();
@@ -265,11 +293,34 @@ impl Voyage {
             let interval = dt/steps as f64;
             for _ in 0..steps {
                 self.navigate(steer,area,interval);
-                if physics { self.float_on_sea(interval); }
+                if physics {
+                    self.float_on_sea(interval);
+                    self.stress(interval);
+                }
             }
         }
         dt
     }
+}
+
+#[test]
+fn timber_follows_differential_support_and_stops_at_constant_load() {
+    let mut ship = Voyage::default();
+    ship.soundings([1.0;11]);
+    for _ in 0..120 { ship.stress(1.0/120.0); }
+    assert_eq!(ship.next_effect(),None);
+    let mut wave = [1.0;11];
+    wave[0] = 3.0;
+    wave[2] = 3.0;
+    for _ in 0..240 {
+        ship.seconds += 1.0/120.0;
+        ship.soundings(wave);
+        ship.stress(1.0/120.0);
+        let _ = ship.next_effect();
+    }
+    assert!(ship.joint > 0.5);
+    assert!(ship.strain_at < ship.seconds);
+    assert_eq!(ship.next_effect(),None);
 }
 
 #[test]

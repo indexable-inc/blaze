@@ -4,7 +4,7 @@
 use math::{sin,sin_cos};
 
 #[derive(Default)]
-type Rig(panels: [physics::Panel;11], settled: bool)
+type Rig(panels: [physics::Panel;11], air:[[f32;2];11], settled: bool)
 
 // The spars of page_ship::hull, in metres. Fore and main carry four sails
 // apiece. The mizzen starts one yard higher, with no lower course.
@@ -29,13 +29,15 @@ impl crate::Voyage {
         let (side,fore) = sin_cos(0.42);
         let along = self.speed;
         let port = self.leeway;
-        for ((t,panel),[x,z]) in trim.iter_mut().zip(self.rig.panels.iter_mut()).zip(yards()) {
+        for (((t,panel),flow),[x,z]) in trim.iter_mut().zip(self.rig.panels.iter_mut())
+            .zip(self.rig.air.iter_mut()).zip(yards()) {
             // A gust crosses the ship from aft, with a smaller disturbance
             // following it. The different heights feel it at different times.
             let front = self.seconds-0.12*x+0.055*z;
             let wind = self.wind*(1.0+0.085*sin(1.52*front)+0.038*sin(3.3*front+0.18*z));
             let yard = [along-z*self.pitch.v,port+x*self.rate-z*self.roll.v];
             let air = physics::Airflow::relative([c*wind,s*wind],yard,[fore,side]);
+            *flow = [air.normal as f32,air.tangent as f32];
             // Shorter panels aloft carry more tension per metre of drop.
             let tension = 26.0+0.42*z;
             if still || !self.rig.settled {

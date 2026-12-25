@@ -29,17 +29,13 @@ struct RopePixel {
     @builtin(frag_depth) depth: f32,
 }
 
-// The trim sample at the head of each line already includes the apparent
-// wind from vessel speed, yaw and sweep aloft. Recover the velocity across
-// the sail and the damped forward speed from the pressure fractions in Rig.
+// Share the yard's signed apparent wind. A slack sail can backwind and a
+// line can still carry drag while the cloth is catching up with a gust.
 fn lineLoad(head: vec3f, direction: vec3f, span: f32, radius: f32, rung: bool) -> vec3f {
     let first = select(select(8u,4u,head.x> -5.),0u,head.x>5.);
     let i = nearestYard(first,min(first+3u,10u),head.z);
-    let trim = u.trim[i];
-    let fill = min(trim.x,.98);
-    let normal = sqrt(52.*fill/(1.-fill));
-    let across = 10.*trim.y/max(.05,1.-abs(trim.y));
-    let air = u.body*(ahead*normal+spar*across);
+    let fill = clamp(u.trim[i].x,0.,1.);
+    let air = u.body*(ahead*u.flow[i].x+spar*u.flow[i].y);
     let flow = air-direction*dot(air,direction);
 
     // Newtons per metre. Drag on a cylinder varies with relative speed
