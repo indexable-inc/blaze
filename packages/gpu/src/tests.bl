@@ -1494,8 +1494,10 @@ fn to_i32(value: u32) -> i32 {
     i32::from_ne_bytes(value.to_ne_bytes())
 }
 
+type Sample = f32;
+
 #[crate::kernel(threads = 64, ir)]
-fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
+fn scale_ir_cs(t: Thread, src: &[Sample], out: &RawOut<Sample>) {
     let idx: u32 = t.global().x;
     if idx < to_u32(out.len()) {
         let v: f32 = at(src, idx) * 2.0 + 1.0;
@@ -1521,7 +1523,7 @@ fn barrier_ir_cs(t: Thread, group_out: &RawOut<u32>) {
 
 #[test]
 fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() -> Result<(), crate::LaunchError> {
-    use crate::emit::{IrEntry, IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
+    use crate::emit::{IrTy, ShaderModule, StackWriter, emit_msl, emit_wgsl};
 
     // 1. Verify the Rust compute kernel executes identically on CPU.
     let src = [1.0f32, 2.5, -3.0, 4.0, 5.0];
@@ -1538,24 +1540,15 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() -> Result<(), cr
     // 2. Verify `IR_BODY` was auto-generated for both `(threads = 64, ir)` and `(ir, threads = (8, 8))`.
     assert!(!scale_ir_cs::IR_BODY.is_empty());
     assert!(!barrier_ir_cs::IR_BODY.is_empty());
+    assert_eq!(scale_ir_cs::IR.param_types, &[IrTy::Void, IrTy::F32, IrTy::F32]);
+    assert_eq!(barrier_ir_cs::IR.param_types, &[IrTy::Void, IrTy::U32]);
     assert_eq!(scale_ir_cs::ENTRY.threads(), Some([64, 1, 1]));
     assert_eq!(barrier_ir_cs::ENTRY.threads(), Some([8, 8, 1]));
 
     let module = ShaderModule {
         structs: &[],
         helpers: &[],
-        entries: &[
-            IrEntry {
-                desc: &scale_ir_cs::ENTRY,
-                param_types: &[IrTy::Void, IrTy::F32, IrTy::F32],
-                body: scale_ir_cs::IR_BODY,
-            },
-            IrEntry {
-                desc: &barrier_ir_cs::ENTRY,
-                param_types: &[IrTy::Void, IrTy::U32],
-                body: barrier_ir_cs::IR_BODY,
-            },
-        ],
+        entries: &[scale_ir_cs::IR, barrier_ir_cs::IR],
     };
 
     let mut msl = StackWriter::<4096>::new();

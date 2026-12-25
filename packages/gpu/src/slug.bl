@@ -17,7 +17,7 @@
 use core::fmt;
 
 use crate as gpu;
-use crate::emit::{IrEntry, IrTy, ShaderModule, emit_msl, emit_wgsl_pipeline};
+use crate::emit::{ShaderModule, emit_msl, emit_wgsl_pipeline};
 use crate::prelude::{
     Flat, InstanceIndex, Position, Sampler, Texture2d, UVec4, Vec2, Vec3, Vec4, VertexIndex, abs,
     at, floor, length, mix, pow, saturate, smoothstep, sqrt, to_f32, to_u32, vec2, vec4,
@@ -406,25 +406,7 @@ pub fn slug_site_fs(
 const SLUG_SITE_MODULE: ShaderModule<'static> = ShaderModule {
     structs: &[SiteUniform::IR, SiteInst::IR],
     helpers: &[slug_root_code::IR, slug_solve_horiz::IR, slug_solve_vert::IR],
-    entries: &[
-        IrEntry {
-            desc: &slug_site_vs::ENTRY,
-            param_types: &[IrTy::Void, IrTy::Void, IrTy::Struct("SiteUniform"), IrTy::Struct("SiteInst")],
-            body: slug_site_vs::IR_BODY,
-        },
-        IrEntry {
-            desc: &slug_site_fs::ENTRY,
-            param_types: &[
-                IrTy::Void,
-                IrTy::Struct("SiteUniform"),
-                IrTy::Vec4,
-                IrTy::U32,
-                IrTy::Void,
-                IrTy::Void,
-            ],
-            body: slug_site_fs::IR_BODY,
-        },
-    ],
+    entries: &[slug_site_vs::IR, slug_site_fs::IR],
 };
 
 /// Emit linked WebGPU WGSL directly from the Rust `#[gpu::vertex(ir)]`/`#[gpu::fragment(ir)]` functions above.
@@ -435,4 +417,15 @@ pub fn emit_slug_site_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
 /// Emit Metal Shading Language 2.4 directly from the Rust `#[gpu::vertex(ir)]`/`#[gpu::fragment(ir)]` functions above.
 pub fn emit_slug_site_msl(out: &mut dyn fmt::Write) -> fmt::Result {
     emit_msl(&SLUG_SITE_MODULE, out)
+}
+
+#[test]
+fn raster_entries_follow_buffer_element_types() {
+    use crate::emit::IrTy;
+    assert_eq!(slug_site_vs::IR.param_types, &[
+        IrTy::Void, IrTy::Void, IrTy::Struct(SiteUniform::IR.name), IrTy::Struct(SiteInst::IR.name),
+    ]);
+    assert_eq!(slug_site_fs::IR.param_types, &[
+        IrTy::Void, IrTy::Struct(SiteUniform::IR.name), IrTy::Vec4, IrTy::U32, IrTy::Void, IrTy::Void,
+    ]);
 }
