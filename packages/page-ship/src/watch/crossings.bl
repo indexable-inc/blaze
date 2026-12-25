@@ -1,0 +1,83 @@
+//! Check swept distance independently of the solver. The closest points
+//! on two upright 1.1 m segments are either at a common height or a pair
+//! of opposite ends. Minimise each quadratic over the frame.
+use crate::watch::{Footing,Sailor,Watch};
+use math::Vec3;
+
+fn gap(a:Vec3,b:Vec3) -> f64 {
+    let v = b-a;
+    let xy = v.x*v.x+v.y*v.y;
+    let dot = a.x*v.x+a.y*v.y;
+    let mut closest = f64::INFINITY;
+    for t in [-dot/xy.max(1e-12),(-dot-(a.z-1.10)*v.z)/v.dot(v).max(1e-12),
+        (-dot-(a.z+1.10)*v.z)/v.dot(v).max(1e-12)] {
+        let p = a+v*t.clamp(0.0,1.0);
+        let dz = (p.z.abs()-1.10).max(0.0);
+        closest = closest.min(p.x*p.x+p.y*p.y+dz*dz);
+    }
+    math::sqrt(closest)
+}
+
+#[test]
+fn a_crossing_inside_one_frame_is_not_a_clear_path() {
+    let foot = |x:f64| Footing(at:[x,1.8,2.18],offset:[0.0;2],moving:true,stair:false,
+        aloft:false,old:Some([-x,1.8,2.18]),reach:0.72);
+    let mut a = foot(0.4);
+    let mut b = foot(-0.4);
+    assert!(a.separate(mut b));
+    let p = |q:Footing| Vec3::new(q.at[0]+q.offset[0],q.at[1]+q.offset[1],q.at[2]);
+    assert!(gap(Vec3::new(-0.8,0.0,0.0),p(a)-p(b))>0.61);
+    assert!((a.offset[1]+b.offset[1]).abs()<1e-8);
+    let mut above = foot(0.4);
+    above.at[2] += 2.0;
+    above.old = Some([-0.4,1.8,4.18]);
+    assert!(!above.separate(mut b));
+}
+
+fn place(q:Sailor) -> Option<Vec3> {
+    if q.hidden || q.away { return None; }
+    Some(Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0))
+}
+
+#[test]
+fn a_recall_and_a_lightning_strike_keep_everyone_clear() {
+    let mut crew = Watch::default();
+    let mut fire = crate::fire::Fire::default();
+    crew.step(0.0,24,18.0,0.60,0.0,0.0);
+    let mut closest = [10.0_f64;5];
+    let mut moment = [(0,0,0);5];
+    let mut emergency = false;
+    let mut previous:[Option<Vec3>;40] = [None;40];
+    for tick in 0..1500 {
+        let dt = if tick%37==0 { 0.10 } else { 1.0/30.0 };
+        let size = if tick<40 { 24 } else if tick<900 { 40 } else { 12 };
+        let (wind,gale) = if (75..700).contains(&tick) { (32.0,1.0) } else { (18.0,0.6) };
+        if tick==105 { fire.ignite([-16.0,1.0,4.7],0.0); }
+        crew.step(dt,size,wind,gale,0.0,if tick==105 { 1.0 } else { 0.0 });
+        fire.advance(mut crew,0.0,dt);
+        emergency |= fire.splash>0.0;
+        for (i,q) in crew.hands.iter().enumerate() {
+            let Some(a) = place(*q) else { continue; };
+            for (j,o) in crew.hands[..i].iter().enumerate() {
+                let Some(b) = place(*o) else { continue; };
+                let end = a-b;
+                let start = match (*previous.get(i).unwrap(),*previous.get(j).unwrap()) {
+                    (Some(x),Some(y)) => x-y,
+                    _ => end,
+                };
+                let mode = |q:Sailor| q.path.next().map_or(0,|l|l.mode);
+                let k = if q.path.left==0 && o.path.left==0 { 4 }
+                    else { mode(*q).max(mode(*o)) as usize };
+                assert!(k<5);
+                let d = gap(start,end);
+                if d<closest[k] {
+                    moment[k] = (tick,i,j);
+                    closest[k] = d;
+                }
+            }
+        }
+        for (p,q) in previous.iter_mut().zip(crew.hands.iter()) { *p = place(*q); }
+    }
+    assert!(emergency);
+    assert!(closest.iter().all(|&d| d>=0.489 && d<10.0),"{closest:?} {moment:?}");
+}
