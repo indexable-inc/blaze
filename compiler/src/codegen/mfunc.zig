@@ -44,6 +44,7 @@ pub const Op = enum(u8) {
     neon,
     adds_flags, // a sum or a difference, whose carry stays in the flags for every reader
     subs_flags,
+    signed_value, // a signed sum or difference with its overflow test saved as a boolean
     adds_adc,
     subs_sbc,
 };

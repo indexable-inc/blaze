@@ -223,16 +223,36 @@ pub extern "C" fn draw(h: usize) -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn vertex_count(h: usize) -> usize { surface(h, |s| s.picture.len()) }
 
+/// Read the seven passes after draw, before the next call to the module.
 #[unsafe(no_mangle)]
-pub extern "C" fn vertex_shader() -> usize { display::VERTEX.as_ptr() as usize }
+pub extern "C" fn cloth_passes(h: usize, dark: u32) -> usize {
+    surface(h, |s| {
+        s.margin.draws = display::layout::passes(s.margin.projection, s.sheet.corners.len()*3, s.picture.len(), dark!=0);
+        s.margin.draws.as_ptr() as usize
+    })
+}
+
+fn cloth_program(stage: display::shader::Stage) -> usize {
+    app::browser(|s| {
+        s.frame.len = 0;
+        let result = display::shader::emit(mut s.frame, stage);
+        s.frame.finish(result)
+    })
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vertex_length() -> usize { display::VERTEX.len() }
+pub extern "C" fn cloth_wgsl() -> usize { cloth_program(display::shader::Stage::WebGpu) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fragment_shader() -> usize { display::FRAGMENT.as_ptr() as usize }
+pub extern "C" fn vertex_shader() -> usize { cloth_program(display::shader::Stage::Vertex) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fragment_length() -> usize { display::FRAGMENT.len() }
+pub extern "C" fn vertex_length() -> usize { app::length() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fragment_shader() -> usize { cloth_program(display::shader::Stage::Fragment) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fragment_length() -> usize { app::length() }
 
 mod app;

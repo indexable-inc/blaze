@@ -19,6 +19,7 @@ type Scene(
     from: u32, to: u32, closed: Closures, next: bool,
     held: u32, grip: Point, tip: Point, changed: f64, before: Closures, revision: u32,
     plan: district::Plan, responsive: bool,
+    release_x: f64, tick_seed: u32, effect: Option<(u32,f64,f64,f64,f64)>,
 )
 
 impl Scene {
@@ -27,7 +28,17 @@ impl Scene {
         // The fixed-size vector plate has a wider first pavement.
         plan.points[..N].copy_from_slice(&PLAN);
         Scene(from: 10, to: 48, closed: [false; 128], next: false, plan: plan, responsive: false,
+            release_x: 0.0, tick_seed: 0, effect: None,
             held: 0, grip: (0,0), tip: (0,0), changed: -1.0, before: [false; 128], revision: 1)
+    }
+
+    /// Drain after each pointer event or control change, independently of paints.
+    pub fn next_effect(mut self) -> Option<(u32,f64,f64,f64,f64)> { self.effect.take() }
+
+    fn tick(mut self, pan: f64) {
+        // Vary successive junctions without advancing the city's traffic samples.
+        let size = 1.0 + district::sample(mut self.tick_seed)*0.2;
+        self.effect = Some((6,0.16,size,pan,0.0));
     }
 
     /// Rebuild only when the shape changes appreciably. Street identifiers
@@ -44,6 +55,7 @@ impl Scene {
         self.from=self.plan.near(480.0-0.8*a*562.5,418.75);
         self.to=self.plan.near(480.0+0.74*a*562.5,if a>0.7 {137.5} else {261.25});
         self.held=0;
+        self.release_x=0.0;
         self.next=false;
         self.closed.fill(false);
         self.before.fill(false);
@@ -71,17 +83,25 @@ impl Scene {
     }
 
     fn control(mut self, id: u32, n: u32, t: f64) {
+        // The browser delivers a street click after the pointer release.
+        let pan = core::mem::take(mut self.release_x);
         match id {
             6 if n < 128 && self.plan.links[n as usize].width != 0 => {
                 self.remember(t);
+                let strength = if self.closed[n as usize] { 0.3 } else { 0.6 };
+                self.effect = Some((2,strength,0.8,pan,0.0));
                 self.closed[n as usize] ^= true;
             }
             7 if n < district::CAP as u32 && n != self.from && n != self.to && self.plan.degree[n as usize] > 1 => {
                 self.remember(t);
                 if self.next { self.to = n; } else { self.from = n; }
                 self.next = !self.next;
+                self.tick(pan);
             }
-            8 if self.closed.contains(&true) => { self.remember(t); self.closed = [false; 128]; }
+            8 => {
+                self.effect = Some((2,0.4,0.6,0.0,0.0));
+                if self.closed.contains(&true) { self.remember(t); self.closed = [false; 128]; }
+            }
             _ => return,
         }
     }
@@ -89,6 +109,7 @@ impl Scene {
     /// Coordinates are in the local view. Keep the offset of the grab from
     /// the base of the pin, so grabbing the bead does not move the junction.
     fn pointer(mut self, kind: u32, x: f64, y: f64, pin: u32, t: f64) {
+        let pan = (x-480.0)/480.0;
         let x = (480.0+(x.clamp(0.0,960.0)-480.0)*self.plan.a/district::HOME) as i32;
         let y = y.clamp(0.0,500.0) as i32;
         if kind == 1 && (pin == 1 || pin == 2) {
@@ -97,8 +118,17 @@ impl Scene {
             self.held = pin;
             self.grip = (x-p.0,y-p.1);
             self.tip = p;
+            self.effect = Some((6,0.3,1.5,0.0,0.0));
         }
-        if kind == 2 { self.held = 0; }
+        if kind == 2 {
+            if self.held != 0 {
+                self.effect = Some((3,0.6,0.8,pan,0.0));
+                self.release_x = 0.0;
+            } else {
+                self.release_x = pan;
+            }
+            self.held = 0;
+        }
         if kind != 0 || self.held == 0 { return; }
         let half=(self.plan.a*562.5) as i32-14;
         self.tip = ((x-self.grip.0).clamp(480-half,480+half),(y-self.grip.1).clamp(50,482));
@@ -106,6 +136,7 @@ impl Scene {
         if k == self.from || k == self.to { return; }
         self.remember(t);
         if self.held == 1 { self.from = k; } else { self.to = k; }
+        self.tick(pan);
     }
 
     fn map(self, out: &mut impl core::fmt::Write, t: f64) -> core::fmt::Result {
@@ -226,6 +257,36 @@ fn every_selectable_pin_can_reach_the_park() {
         assert_eq!(near(x as f64, y as f64), k as u32);
         assert!(route::fastest(city, k, 16).is_some());
     }
+}
+
+#[test]
+fn route_effects_follow_actual_pin_and_street_changes() {
+    let mut scene = Scene::new();
+    assert_eq!(scene.next_effect(),None);
+    scene.pointer(1,67.0,360.0,1,1.0);
+    assert_eq!(scene.next_effect(), Some((6,0.3,1.5,0.0,0.0)));
+    scene.pointer(0,135.0,363.0,0,1.5);
+    let (kind,v,size,x,delay) = scene.next_effect().unwrap();
+    assert_eq!((kind,v,x,delay), (6,0.16,-345.0/480.0,0.0));
+    assert!((1.0..1.2).contains(&size));
+    scene.pointer(0,134.0,364.0,0,1.6);
+    assert_eq!(scene.next_effect(),None);
+    scene.pointer(2,720.0,123.0,0,2.0);
+    assert_eq!(scene.next_effect(),Some((3,0.6,0.8,0.5,0.0)));
+    scene.pointer(2,240.0,123.0,0,2.0);
+    assert_eq!(scene.next_effect(),None);
+    scene.control(6,88,2.1);
+    assert_eq!(scene.next_effect(),Some((2,0.6,0.8,-0.5,0.0)));
+    scene.control(6,88,2.2);
+    assert_eq!(scene.next_effect(),Some((2,0.3,0.8,0.0,0.0)));
+    scene.control(8,0,2.3);
+    assert_eq!(scene.next_effect(),Some((2,0.4,0.6,0.0,0.0)));
+    scene.control(6,128,2.4);
+    assert_eq!(scene.next_effect(),None);
+    scene.control(7,1,2.5);
+    assert_eq!(scene.next_effect().unwrap().0,6);
+    scene.control(7,1,2.6);
+    assert_eq!(scene.next_effect(),None);
 }
 
 #[test]

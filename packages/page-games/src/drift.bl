@@ -100,7 +100,7 @@ impl Track {
         }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first { self.open(mut s); }
         let dt = f.dt;
         self.elapsed += dt;
@@ -126,6 +126,7 @@ impl Track {
             }
             self.elapsed = 0.0;
             self.take.clear();
+            effects.beep(660.0,0.2,0.2);
         }
         self.near = k;
         let frame = (self.elapsed*20.0) as usize;
@@ -158,6 +159,9 @@ impl Track {
             if s.random() < 0.5 {
                 self.smoke[self.plume%32] = Smoke(x:self.car.x-c,y:self.car.y-sn,life:1.0,radius:0.2+s.random()*0.3);
                 self.plume = (self.plume+1)%32;
+            }
+            if effects.active && s.effect_random()<dt*9.0 {
+                effects.beep(220.0+40.0*s.effect_random(),0.03,0.06);
             }
         }
         for q in &mut self.smoke {

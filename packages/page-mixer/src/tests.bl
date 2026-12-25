@@ -102,3 +102,107 @@ fn tempo_is_bounded_and_a_drag_cancels_the_fade() {
     panel.update(mut html, 399, 0.0, 3.0).unwrap();
     assert_eq!(panel.cross, 23);
 }
+
+fn plan(panel: &mut Mixer, now: f64, ready: bool) -> std::string::String {
+    let mut json = std::string::String::new();
+    panel.plan(mut json, now, ready).unwrap();
+    json
+}
+
+#[test]
+fn the_output_clock_starts_once_and_never_catches_up_after_a_stall() {
+    let mut panel = Mixer::default();
+    click(mut panel, 200);
+    assert!(plan(mut panel, 20.0, false).contains(r#""events":[]"#));
+    let first = plan(mut panel, 21.0, true);
+    assert_eq!(first.matches("\"drum\"").count(), 2);
+    assert!(first.contains("\"duck\""));
+    assert_eq!(panel.clock.head, 0);
+    assert!(plan(mut panel, 21.03, true).contains(r#""events":[]"#));
+    assert_eq!(panel.clock.head, 0);
+    plan(mut panel, 21.046, true);
+    assert_eq!(panel.clock.head, 1);
+    assert!(!click(mut panel, 399).contains("data-col='1'"));
+    plan(mut panel, 30.0, true);
+    assert_eq!(panel.clock.head, 1);
+    plan(mut panel, 30.03, true);
+    assert_eq!(panel.clock.head, 1);
+    plan(mut panel, 30.04, true);
+    assert_eq!(panel.clock.head, 2);
+    click(mut panel, 397);
+    assert_eq!(panel.clock.head, 0);
+    assert!(!panel.active());
+    assert!(plan(mut panel, 30.05, true).contains(r#""events":[]"#));
+}
+
+#[test]
+fn loading_a_file_replaces_only_its_deck_and_preserves_the_other_clock() {
+    let mut panel = Mixer::default();
+    let mut out = std::string::String::new();
+    panel.update(mut out, 215, 100.0, 0.0).unwrap();
+    assert!(out.contains("deck deck-A loaded"));
+    click(mut panel, 200);
+    let mixed = plan(mut panel, 1.0, true);
+    assert_eq!(mixed.matches("\"drum\"").count(), 1);
+    assert!(!mixed.contains("\"duck\""));
+    assert!(mixed.contains(r#""files":[{"play":true"#));
+    out.clear();
+    panel.update(mut out, 225, 120.0, 0.0).unwrap();
+    assert!(out.contains("file-A file-B songs"));
+    click(mut panel, 200);
+    click(mut panel, 200);
+    assert_eq!(panel.running, [true, false]);
+    assert_eq!(panel.cross, 0);
+    assert!(plan(mut panel, 2.0, true).contains(r#""events":[]"#));
+    click(mut panel, 204);
+    assert_eq!(panel.running, [true; 2]);
+    panel.update(mut out, 396, 0.0, 4.0).unwrap();
+    assert_eq!(panel.cross, 50);
+    panel.update(mut out, 396, 0.0, 7.0).unwrap();
+    assert_eq!(panel.cross, 100);
+    assert_eq!(panel.running, [false, true]);
+    assert!(click(mut panel, 216).contains("Drums"));
+    assert!(!panel.files[0].loaded());
+}
+
+#[test]
+fn a_painted_row_uses_one_gesture_and_reset_restores_levels_and_clock() {
+    let mut panel = Mixer::default();
+    let mut out = std::string::String::new();
+    panel.update(mut out, 241, 1.0, 1.0).unwrap();
+    assert!(panel.active());
+    for _ in 0..2 { panel.update(mut out, 242, 2.0, 1.0).unwrap(); }
+    assert_eq!(panel.pads[0] & 7, 7);
+    panel.update(mut out, 222, -50.0, 1.0).unwrap();
+    panel.update(mut out, 211, 23.0, 1.0).unwrap();
+    let p = plan(mut panel, 1.0, true);
+    assert!(p.contains(r#""lp":1416"#));
+    click(mut panel, 207);
+    assert_eq!(panel.level, [85; 2]);
+    assert_eq!(panel.eq, [[0; 3]; 2]);
+    assert_eq!(panel.pads, PRESSED);
+    assert!(plan(mut panel, 2.0, true).contains(r#""reset":true"#));
+    assert!(plan(mut panel, 2.0, true).contains(r#""reset":false"#));
+    click(mut panel, 204);
+    assert!(click(mut panel, 398).contains("Playback unavailable"));
+    assert!(!panel.active());
+    assert_eq!(panel.fade, 0);
+}
+
+#[test]
+fn the_scope_tracks_real_analyser_readings_and_clears_each_plane() {
+    let mut panel = Mixer::default();
+    panel.scope.observe(1, 0, [-0.1; 8]);
+    panel.scope.observe(1, 8, [0.0; 8]);
+    panel.scope.observe(2, 0, [1.0; 8]);
+    assert_eq!(panel.scope.meter(0), 45);
+    assert_eq!(panel.scope.meter(1), 100);
+    panel.scope.observe(1, 0, [0.0; 8]);
+    assert_eq!(panel.scope.meter(0), 0);
+    panel.scope.observe(0, usize::MAX, [0.0; 8]);
+    let html = click(mut panel, 200);
+    assert!(html.contains("--meter:100%"));
+    assert!(html.len() < page::FRAME_BYTES);
+    assert_eq!(drive(0), -drive(2048));
+    assert_eq!(drive(1024), 0.0);
+}

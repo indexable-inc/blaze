@@ -32,7 +32,7 @@ impl Box {
         self.world.pour((x+0.5) as i32, (y+0.5) as i32, radius, MATERIALS[brush as usize], density, || s.random());
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         let t = s.t%46.0;
         if f.first || (f.demo && t < f.dt) {
             self.world.clear();
@@ -63,7 +63,12 @@ impl Box {
             if s.brush > 0 { self.brush = s.brush; }
             if s.hit && (y-f.y).abs() < 4.0 {
                 for k in 1..7 {
-                    if (f.x-(k as f64-3.5)*(w+1.0)).abs() < w*0.5 { self.brush = k; self.taken = true; self.drawing = false; }
+                    if (f.x-(k as f64-3.5)*(w+1.0)).abs() < w*0.5 {
+                        self.brush = k;
+                        self.taken = true;
+                        self.drawing = false;
+                        effects.beep(300.0+k as f64*60.0,0.15,0.05);
+                    }
                 }
             }
             if (s.held || s.hit) && !self.taken {

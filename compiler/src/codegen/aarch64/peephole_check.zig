@@ -599,9 +599,10 @@ const Check = struct {
             if (x.b != check.NO) s.memory = try c.store(s.memory, try c.plus(at, x.width), try c.transferred(x.b, x.width, v[1], .from_double), x.width);
             return;
         }
-        const plain = try c.load(s, at, x.width);
+        const spill = x.base == check.SP and x.index == check.NO and x.width == 16;
+        const plain = try c.load(s, at, x.width, spill);
         const first = if (x.signed) try c.term(.{ .tag = .extend, .a = plain, .k = x.width }) else plain;
-        const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width) else NONE;
+        const second = if (x.rd2 != check.NO) try c.load(s, try c.plus(at, x.width), x.width, spill) else NONE;
         set(s, x.rd, try c.transferred(x.rd, x.width, first, .to_double));
         set(s, x.rd2, try c.transferred(x.rd2, x.width, second, .to_double));
     }
@@ -640,21 +641,23 @@ const Check = struct {
         }
         return id;
     }
-    fn load(c: *Check, s: *Side, at: u32, width: u8) Error!u32 {
+    fn load(c: *Check, s: *Side, at: u32, width: u8, spill: bool) Error!u32 {
         // The store of this very word, over stores that are apart from it.
         var top = c.terms.items[s.memory];
         while (top.tag == .store and c.apart(top, at, width)) top = c.terms.items[top.a];
         if (top.tag == .store and top.b == at and top.k == 8 and width == 8) return top.c;
         const v = try c.term(.{ .tag = .load, .a = s.memory, .b = at, .k = width });
-        s.loads = try c.seen(s.loads, s.memory, v);
+        s.loads = try c.seen(s.loads, s.memory, v, spill);
         return v;
     }
     /// Loads with nothing written between them have one order here, whatever that in the code is: the processor does not
     /// keep it either. What needs one is an acquire load, and `memory` counts that as a write.
-    fn seen(c: *Check, loads: u32, memory_in: u32, v: u32) Error!u32 {
+    fn seen(c: *Check, loads: u32, memory_in: u32, v: u32, spill: bool) Error!u32 {
         const last = c.terms.items[loads];
+        // Re-reading a stack vector is one observation. The term includes memory, address and width.
+        if (spill and last.tag == .seen_load and last.b == v) return loads;
         if (last.tag == .seen_load and last.b > v and c.terms.items[last.b].a == memory_in)
-            return c.term(.{ .tag = .seen_load, .a = try c.seen(last.a, memory_in, v), .b = last.b });
+            return c.term(.{ .tag = .seen_load, .a = try c.seen(last.a, memory_in, v, spill), .b = last.b });
         return c.term(.{ .tag = .seen_load, .a = loads, .b = v });
     }
 
