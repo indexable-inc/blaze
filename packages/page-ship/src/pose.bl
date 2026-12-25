@@ -204,12 +204,14 @@ impl Pose {
                     weight = travel/distance;
                     to.frame.tangent[j] = Vec3::ZERO;
                     to.frame.grip_radius[j] = 0.0;
+                    to.frame.opening[j] = 0.0;
                 }
             }
             self.frame.hands[j] = self.frame.hands[j]+delta*weight;
         }
         self.frame.tangent = to.frame.tangent;
         self.frame.grip_radius = to.frame.grip_radius;
+        self.frame.opening = to.frame.opening;
         self.ready = true;
     }
 }

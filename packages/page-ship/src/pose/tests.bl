@@ -313,6 +313,8 @@ fn reversals_keep_one_grip_and_do_not_teleport_the_released_hand() {
         let mut pose = Pose::default();
         let mut previous = [Vec3::ZERO;2];
         let mut released = [false;2];
+        let mut partial = [false;2];
+        let mut extended = [false;2];
         for frame in 0..600 {
             q.time = frame as f64/60.0;
             let helm = 2.61*math::sin(q.time*1.52);
@@ -321,19 +323,23 @@ fn reversals_keep_one_grip_and_do_not_teleport_the_released_hand() {
             let mut holding = 0;
             for i in 0..2 {
                 let at = rig.origin+rig.direction(pose.frame.hands[i])*rig.size;
-                let tangent = pose.frame.tangent[i];
+                let tangent = rig.direction(pose.frame.tangent[i]);
+                let opening = pose.frame.opening[i];
+                assert_eq!(pose.frame.grip_radius[i],0.0);
+                assert!((tangent.length()-1.0).abs()<1e-8);
+                assert!((tangent.y*at.y+tangent.z*(at.z-5.390)).abs()<1e-8);
                 let loaded = pose.frame.holds(i,pose.frame.hands[i]);
                 if (at.x+13.13).abs()<0.00001 {
                     holding += 1;
-                    assert!((tangent.length()-1.0).abs()<1e-8);
+                    assert_eq!(opening,0.0);
                     assert!(loaded);
                 } else {
                     released[i] = true;
                     assert!(at.x< -13.13 && at.x>= -13.23501);
                     assert!(!loaded);
-                    assert_eq!(pose.frame.grip_radius[i],figure::Pose::OPEN_HAND);
-                    let fingers = rig.direction(tangent);
-                    assert!(fingers.x<0.0 && fingers.y*at.y+fingers.z*(at.z-5.390)< -0.57);
+                    assert!(opening>0.0 && opening<=1.0);
+                    if opening>0.15 && opening<0.85 { partial[i] = true; }
+                    if opening==1.0 { extended[i] = true; }
                 }
                 if frame>0 { assert!((at-previous[i]).length()<0.105); }
                 assert!(reach(pose,i)<0.63);
@@ -342,9 +348,12 @@ fn reversals_keep_one_grip_and_do_not_teleport_the_released_hand() {
             assert!(holding>=1);
         }
         assert_eq!(released,[true;2]);
+        assert_eq!(partial,[true;2]);
+        assert_eq!(extended,[true;2]);
         // Damping may leave a nonzero velocity long after motion stops.
         let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),scale);
         for _ in 0..60 { pose.advance(q,1,0.0,1.0/60.0,rig); }
+        assert_eq!(pose.frame.opening,[0.0;2]);
         for tangent in pose.frame.tangent { assert!((tangent.length()-1.0).abs()<1e-8); }
     }
 }

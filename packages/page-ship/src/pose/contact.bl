@@ -43,14 +43,10 @@ impl Pose {
             let away = if lift_off<0.0005 { 0.0 } else { lift_off };
             let grip = Vec3::new(-13.13-away,c*0.575,5.390+s*0.575);
             self.frame.hands[i] = rig.local_offset(grip-rig.origin);
-            if away==0.0 {
-                self.frame.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
-            } else {
-                // Uncurl toward the centre of the wheel, with the tips
-                // drawn aft so they pass over the rim and the next spoke.
-                self.frame.tangent[i] = rig.local_axis(Vec3::new(-0.55,-c,-s));
-                self.frame.grip_radius[i] = figure::Pose::OPEN_HAND;
-            }
+            // Unroll over one finger length of return travel. Reversing
+            // the wheel retraces the same curl without changing the wrist.
+            self.frame.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
+            self.frame.opening[i] = ease((away/(0.065*rig.size)).min(1.0)) as f32;
         }
     }
 }

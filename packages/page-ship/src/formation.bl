@@ -36,6 +36,7 @@ impl Station {
                 pose.frame.hands[j] = from+step*(travel/distance);
                 pose.frame.tangent[j] = math::Vec3::ZERO;
                 pose.frame.grip_radius[j] = 0.0;
+                pose.frame.opening[j] = 0.0;
             }
         }
     }
@@ -245,7 +246,7 @@ impl Formation {
                 loaded[j] = pose.holds(j,rig.local_offset(solved[j]-rig.origin));
                 // A released hand still has an orientation. Only drop
                 // the grip axis when a requested grasp was out of reach.
-                if !loaded[j] && pose.grip_radius[j]!=figure::Pose::OPEN_HAND {
+                if !loaded[j] && pose.opening[j]==0.0 {
                     self.poses[i].frame.tangent[j] = math::Vec3::ZERO;
                     self.poses[i].frame.grip_radius[j] = 0.0;
                 }
@@ -567,16 +568,10 @@ fn hands_follow_the_helm_and_the_lookout() {
                 if scale==1.0 {
                     let half = if n==12 {sailor.end-10} else {sailor.end};
                     let thumb = half-5;
-                    if !planted {
-                        // Test the actual mesh after solving the arm. All
-                        // fingertips should pass aft of the wheel face.
-                        assert_eq!(p[15],-3.25);
-                        assert!((p[11]-0.76).abs()<0.00001);
-                        for digit in frame.instances.get(thumb+1..thumb+5).unwrap() {
-                            assert!(digit[4]+digit[7]< -13.13);
-                        }
-                        continue;
-                    }
+                    let opening = frame.poses[1].frame.opening[if n==12 {0} else {1}];
+                    assert_eq!(planted,opening==0.0);
+                    assert_eq!(p[15],-3.25);
+                    assert!((p[11]-0.76).abs()<0.00001);
                     // Four fingers curl past the inside bevel. The opposing
                     // thumb rests beyond the outside edge of the rim.
                     let radial = |v:Limb| {
@@ -587,7 +582,10 @@ fn hands_follow_the_helm_and_the_lookout() {
                     assert!(radial(*frame.instances.get(thumb).unwrap()) > 0.612);
                     for digit in frame.instances.get(thumb+1..thumb+5).unwrap() {
                         assert!(radial(*digit) < 0.538);
-                        assert!(digit[4] > p[0]+0.055);
+                        if planted { assert!(digit[4] > p[0]+0.055); }
+                        // During the curl they pass through the opening,
+                        // then clear the wheel face before the next spoke.
+                        if opening>=0.75 { assert!(digit[4]+digit[7]< -13.13); }
                         let sideways = (digit[5] as f64*z-(digit[6] as f64-5.390)*y)/0.575;
                         assert!(sideways.abs() > 0.037+digit[7] as f64);
                     }
