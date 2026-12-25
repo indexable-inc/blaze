@@ -35,11 +35,6 @@ struct SprayVertex {
     @location(2) mist: f32,
 }
 
-const sprayCorners = array<vec2f, 6>(
-    vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1),
-    vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1)
-);
-
 @vertex fn drops(@builtin(vertex_index) id: u32) -> SprayVertex {
     // A launch records the heading, instant, waterline and relative entry
     // speed. Each pair of drops leaves opposite faces of the same bow.
@@ -82,7 +77,7 @@ const sprayCorners = array<vec2f, 6>(
     let velocity = drift + decay * transient;
     let motion = vec2f(dot(velocity, u.Q), dot(velocity, u.U));
     let axis = motion / max(length(motion), .001);
-    let corner = sprayCorners[id % 6u];
+    let corner = quadCorners[id % 6u];
     let meters = 2. * u.T * f / u.view.y;
     let radius = max(.77 * meters, mix(.045 + .055 * waveRandom(seed + 7u), .20 + .45 * age, mist));
     let offset = radius * vec2f(-axis.y, axis.x) * corner.x

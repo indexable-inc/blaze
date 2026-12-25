@@ -63,7 +63,11 @@ fn inside(l: vec2f) -> f32 {
   return 1.0 - smoothstep(0.85,1.25,max(abs(l.y)/max(wide(l.x),0.05),abs(l.x+0.2)/19.4));
 }
 
-@fragment fn veil() -> @location(0) vec4f { return vec4f(1); }
+const quadCorners = array<vec2f, 6>(
+    vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1),
+    vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1)
+);
+@fragment fn veil() -> @location(0) vec4f { return vec4f(1,0,0,1); }
 @group(0) @binding(18) var mipImage: texture_2d<f32>;
 @fragment fn mip(q: Quad) -> @location(0) vec4f {
   return textureSampleLevel(mipImage, smoothSampler, q.v, 0.0);

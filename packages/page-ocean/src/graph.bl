@@ -44,6 +44,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],
   "crew":["capsule",0,{limb}],
+  "soles":["capsule",0,"footprints"],
   "grid":[null,0,"strip","triangle-strip"],
   "mist":[null,0,"points","triangle-list",6]
 }},"#)?;
@@ -117,6 +118,7 @@ const SETUP: &str = r#"
   "probe":["full","probe",[0,7,13]],
   "churn":["full","churn",[0,4,6,7,13]],
   "veil":["veilShip","veil",[0],"solid"],
+  "soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}],
   "dome":["full","dome",[0]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
@@ -130,10 +132,10 @@ const SETUP: &str = r#"
   "water":["grid","water",[0,6,7,8,9,10,11,12,13,14],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
-  "room":["lookShip","front",[0,16,17],"room"],
-  "frontship":["lookShip","front",[0,16,17],"solid",{"blend":["one","one-minus-src-alpha"]}],
+  "room":["lookShip","front",[0,6,15,16,17],"room"],
+  "frontship":["lookShip","front",[0,6,15,16,17],"solid",{"blend":["one","one-minus-src-alpha"]}],
   "rope":["ropeVertex","ropeFragment",[0],"rope",{"blend":["one","one-minus-src-alpha"]}],
-  "frontman":["lookMan","front",[0,16,17],"crew"],
+  "frontman":["lookMan","front",[0,6,15,16,17],"crew"],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
 },
 "mip":["full","mip",[6,18]],"samples":4,
@@ -159,7 +161,7 @@ const PASSES: &str = r#"],
   ["draw","under",[["probe"]]],
   ["read","under","soundings",11],
   ["draw","wake",[["churn"]]],
-  ["draw","ghost",[["veil"]]],
+  ["draw","ghost",[["veil"],["soles"]]],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
@@ -170,3 +172,20 @@ const PASSES: &str = r#"],
   ["swap","trail","wake"]
 ]
 }"#;
+
+#[test]
+fn deck_contacts_share_the_quarter_size_silhouette() {
+    // Veil writes red first. The additive pass preserves it and reuses
+    // the crew instances. A distant frame supplies zero footprint vertices.
+    let mut out = std::string::String::new();
+    write(mut out).unwrap();
+    assert!(out.contains(r#""soles":["capsule",0,"footprints"]"#));
+    assert!(out.contains(r#"["draw","ghost",[["veil"],["soles"]]]"#));
+    assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
+    out.clear();
+    resized(mut out,1340,742).unwrap();
+    assert!(out.contains(r#""ghost":[335,185,"rgba8unorm"]"#));
+    out.clear();
+    resized(mut out,76,48).unwrap();
+    assert!(out.contains(r#""ghost":[32,32,"rgba8unorm"]"#));
+}
