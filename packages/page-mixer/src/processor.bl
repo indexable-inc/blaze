@@ -1,0 +1,529 @@
+//! One drum-machine channel from the original mixer, including its room and lookahead.
+
+const PI: f64 = core::f64::consts::PI;
+const TAU: f64 = core::f64::consts::TAU;
+const VOICES: usize = 31;
+const AHEAD: usize = 128;
+const DELAYS: [usize; 8] = [1187, 1423, 1721, 1973, 2281, 2617, 2939, 3331];
+const MAX_RATE: usize = 192000;
+
+const fn storage() -> usize {
+    let mut total = 0;
+    let mut i = 0;
+    while i < DELAYS.len() {
+        total += DELAYS[i] * MAX_RATE / 48000;
+        i += 1;
+    }
+    total
+}
+
+type Noise(state: u32)
+
+impl Noise {
+    fn next(mut self) -> f64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 17;
+        self.state ^= self.state << 5;
+        (self.state as i32) as f64 / 2147483648.0
+    }
+
+    fn chance(mut self) -> f64 { (self.next() + 1.0) / 2.0 }
+}
+
+// The two integrators retain their state while the cutoff moves.
+#[derive(Clone, Copy)]
+type Band(a: f64, b: f64, g: f64, k: f64, c: f64)
+
+impl Band {
+    const ZERO: Self = Self { a: 0.0, b: 0.0, g: 0.0, k: 0.0, c: 0.0 };
+
+    fn set(mut self, hz: f64, q: f64, sr: f64) {
+        self.g = math::tan(PI * hz.min(sr * 0.45) / sr);
+        self.k = 1.0 / q;
+        self.c = 1.0 / (1.0 + self.g * (self.g + self.k));
+    }
+
+    fn go(mut self, x: f64) -> (f64, f64, f64) {
+        let high = (-self.b + x - self.a * (self.g + self.k)) * self.c;
+        let band = self.g * high + self.a;
+        let low = self.g * band + self.b;
+        self.a = self.g * high + band;
+        self.b = self.g * band + low;
+        (low, band * self.k, high)
+    }
+}
+
+fn tanh(x: f64) -> f64 {
+    let a = math::abs(x);
+    if a < 1e-8 { return x; }
+    let e = math::exp(-2.0 * a);
+    math::copysign((1.0 - e) / (1.0 + e), x)
+}
+
+fn blep(p: f64, w: f64) -> f64 {
+    if p < w {
+        let x = p / w;
+        x + x - x * x - 1.0
+    } else if p > 1.0 - w {
+        let x = (p - 1.0) / w;
+        x * x + x + x + 1.0
+    } else { 0.0 }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+type Drum { Kick | Snare | Hat | Clap | Bass | Bell }
+
+#[derive(Clone, Copy)]
+type Voice(
+    kind: Drum, wait: u32, age: u32, end: u32, level: f64, hz: f64,
+    left: f64, right: f64, room: f64, phase: [f64; 6], f: Band, g: Band,
+)
+
+impl Voice {
+    const ZERO: Self = Self {
+        kind: Drum::Kick, wait: 0, age: 0, end: 0, level: 0.0, hz: 0.0,
+        left: 0.0, right: 0.0, room: 0.0, phase: [0.0; 6], f: Band::ZERO, g: Band::ZERO,
+    };
+
+    fn init(mut self, sr: f64, mut noise: Noise) {
+        match self.kind {
+            .Kick => self.f.set(3800.0, 0.7, sr),
+            .Snare => {
+                self.f.set(3300.0, 0.55, sr);
+                self.g.set(900.0, 0.7, sr);
+            },
+            .Hat => {
+                for p in self.phase.iter_mut() { *p = noise.chance(); }
+                self.f.set(9400.0, 0.9, sr);
+                self.g.set(7200.0, 0.7, sr);
+            },
+            .Clap => {
+                self.f.set(1250.0, 1.5, sr);
+                self.g.set(2500.0, 1.0, sr);
+            },
+            .Bass => self.f.set(400.0, 1.5, sr),
+            .Bell => {}
+        }
+    }
+
+    fn sample(mut self, sr: f64, hat: [f64; 6], mut noise: Noise) -> f64 {
+        let t = f64::from(self.age) / sr;
+        let v = self.level;
+        let p = &mut self.phase;
+        match self.kind {
+            .Kick => {
+                p[0] += TAU * (46.0 + 62.0 * math::exp(-t / 0.032) + 210.0 * math::exp(-t / 0.0055)) / sr;
+                let (_, bp, _) = self.f.go(noise.next());
+                (tanh(math::sin(p[0]) * 1.9 * math::exp(-t / 0.19)) * 0.80
+                    + bp * math::exp(-t / 0.0024) * 0.30) * v * (t * 2500.0).min(1.0)
+            },
+            .Snare => {
+                let e = math::exp(-t / 0.008);
+                p[0] += TAU * (182.0 + 90.0 * e) / sr;
+                p[1] += TAU * (331.0 + 60.0 * e) / sr;
+                let (_, bp, hp) = self.f.go(noise.next());
+                let (_, _, h) = self.g.go(bp + hp * 0.35);
+                (math::sin(p[0]) * 0.42 * math::exp(-t / 0.075)
+                    + math::sin(p[1]) * 0.24 * math::exp(-t / 0.045)
+                    + h * 0.62 * (math::exp(-t / 0.095) * 0.8 + math::exp(-t / 0.012) * 0.5)) * v * 0.9
+            },
+            .Hat => {
+                let mut s = 0.0;
+                for i in 0..6 {
+                    p[i] = (p[i] + hat[i]) % 1.0;
+                    s += math::sin(TAU * p[i] + 2.2 * math::sin(TAU * p[(i + 1) % 6]));
+                }
+                let (_, bp, hp) = self.f.go(s * 0.17 + noise.next() * 0.45);
+                let (_, _, h) = self.g.go(bp + hp * 0.3);
+                h * math::exp(-t / 0.034) * v * 0.62
+            },
+            .Clap => {
+                let mut e = 0.0f64;
+                for d in [0.0, 0.0105, 0.0205] {
+                    if t >= d { e = e.max(math::exp(-(t - d) / 0.0042)); }
+                }
+                if t > 0.030 { e = e.max(math::exp(-(t - 0.030) / 0.085) * 0.85); }
+                let n = noise.next();
+                let (_, a, _) = self.f.go(n);
+                let (_, b, _) = self.g.go(n);
+                (a * 1.25 + b * 0.4) * e * v * 0.85
+            },
+            .Bass => {
+                let w = self.hz / sr;
+                p[0] = (p[0] + w) % 1.0;
+                p[1] += TAU * self.hz / sr;
+                let saw = 2.0 * p[0] - 1.0 - blep(p[0], w);
+                self.f.set(130.0 + 1500.0 * math::exp(-t / 0.075), 1.7, sr);
+                let (low, _, _) = self.f.go(saw);
+                let tail = if t > 0.4 { (0.5 - t) * 10.0 } else { 1.0 };
+                tanh(low * 0.85 + math::sin(p[1]) * 0.55) * (t * 400.0).min(1.0)
+                    * math::exp(-t / 0.17) * tail * v * 0.55
+            },
+            .Bell => {
+                p[0] += TAU * self.hz / sr;
+                p[1] += TAU * self.hz * 3.503 / sr;
+                p[2] += TAU * self.hz * 1.0021 / sr;
+                (math::sin(p[0] + 1.5 * math::exp(-t / 0.10) * math::sin(p[1])) * math::exp(-t / 0.42)
+                    + 0.4 * math::sin(p[2]) * math::exp(-t / 0.8)) * (t * 1500.0).min(1.0) * v * 0.15
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+type Line(start: usize, at: usize, end: usize, low: f64, gain: f64)
+
+impl Line {
+    const ZERO: Self = Self { start: 0, at: 0, end: 0, low: 0.0, gain: 0.0 };
+}
+
+// Like the source Float32Arrays, only the delay buffers round to single precision.
+type Room(
+    data: [f32; storage()], lines: [Line; 8],
+    pre: [f32; MAX_RATE * 14 / 1000], at: usize, length: usize, low: f64,
+)
+
+impl Room {
+    const ZERO: Self = Self {
+        data: [0.0; storage()], lines: [Line::ZERO; 8],
+        pre: [0.0; MAX_RATE * 14 / 1000], at: 0, length: 0, low: 0.0,
+    };
+
+    fn setup(mut self, sr: f64) {
+        self.data.fill(0.0);
+        self.pre.fill(0.0);
+        self.at = 0;
+        self.length = math::round(sr * 0.014) as usize;
+        self.low = 0.0;
+        let mut start = 0;
+        for (line, n) in self.lines.iter_mut().zip(DELAYS) {
+            let len = math::round(n as f64 * sr / 48000.0);
+            let end = start + len as usize;
+            let gain = math::pow(10.0, -3.0 * len / sr / 1.35);
+            *line = Line { start, at: start, end, gain, low: 0.0 };
+            start = end;
+        }
+    }
+
+    fn reflect(mut self, send: f64) -> (f64, f64) {
+        let Some(tap) = self.pre.get_mut(self.at) else { return (0.0, 0.0) };
+        let input = f64::from(*tap);
+        self.low += (send - self.low) * 0.012;
+        *tap = (send - self.low) as f32;
+        self.at += 1;
+        if self.at == self.length { self.at = 0; }
+        let mut o = [0.0; 8];
+        let mut sum = 0.0;
+        for (line, tap) in self.lines.iter_mut().zip(o.iter_mut()) {
+            let Some(value) = self.data.get(line.at) else { return (0.0, 0.0) };
+            line.low += (f64::from(*value) - line.low) * 0.46;
+            *tap = line.low * line.gain;
+            sum += *tap;
+        }
+        sum *= 0.25;
+        for (i, (line, value)) in self.lines.iter_mut().zip(o).enumerate() {
+            let polarity = if i & 1 == 0 { 0.5 } else { -0.5 };
+            let Some(tap) = self.data.get_mut(line.at) else { return (0.0, 0.0) };
+            *tap = (value - sum + input * polarity) as f32;
+            line.at += 1;
+            if line.at == line.end { line.at = line.start; }
+        }
+        ((o[0] + o[2] - o[5] + o[7]) * 0.9, (o[1] - o[3] + o[4] + o[6]) * 0.9)
+    }
+}
+
+#[derive(Clone, Copy)]
+type Dc(input: f64, output: f64)
+
+impl Dc {
+    const ZERO: Self = Self { input: 0.0, output: 0.0 };
+
+    fn remove(mut self, x: f64) -> f64 {
+        self.output = x - self.input + 0.9985 * self.output;
+        self.input = x;
+        self.output
+    }
+}
+
+// Clip after the same single-precision store as the worklet's output buffer.
+fn clip(sample: f32) -> f32 {
+    let x = f64::from(sample);
+    let a = math::abs(x);
+    if a <= 0.9 { return sample; }
+    math::copysign(0.9 + 0.1 * tanh((a - 0.9) * 10.0), x) as f32
+}
+
+type Limiter(
+    dc: [Dc; 2], ahead: [[f32; 2]; AHEAD], at: usize,
+    gain: f64, need: f64, volume: f64, target: f64,
+)
+
+impl Limiter {
+    const ZERO: Self = Self {
+        dc: [Dc::ZERO; 2], ahead: [[0.0; 2]; AHEAD], at: 0,
+        gain: 0.0, need: 0.0, volume: 0.0, target: 0.0,
+    };
+
+    fn push(mut self, left: f64, right: f64) -> (f32, f32, f64) {
+        self.volume += (self.target - self.volume) * 0.0012;
+        let l = self.dc[0].remove(left * self.volume);
+        let r = self.dc[1].remove(right * self.volume);
+        let peak = math::abs(l).max(math::abs(r));
+        let want = if peak > 0.82 { 0.82 / peak } else { 1.0 };
+        self.need = if want < self.need { want } else { self.need + (1.0 - self.need) * 0.00022 };
+        let speed = if self.need < self.gain { 0.045 } else { 0.002 };
+        self.gain += (self.need - self.gain) * speed;
+        let at = self.at % AHEAD;
+        let delayed = self.ahead[at];
+        self.ahead[at] = [l as f32, r as f32];
+        self.at = (at + 1) % AHEAD;
+        (clip((f64::from(delayed[0]) * self.gain) as f32), clip((f64::from(delayed[1]) * self.gain) as f32), peak)
+    }
+}
+
+pub type Processor(
+    rate: f64, noise: Noise, voices: [Voice; VOICES], count: usize,
+    hat: [f64; 6], lap: f64, target: f64, quiet: usize,
+    room: Room, limiter: Limiter,
+)
+
+impl Processor {
+    pub const ZERO: Self = Self {
+        rate: 0.0, noise: Noise { state: 0 }, voices: [Voice::ZERO; VOICES], count: 0,
+        hat: [0.0; 6], lap: 0.0, target: 0.0, quiet: 0,
+        room: Room::ZERO, limiter: Limiter::ZERO,
+    };
+
+    /// Initialize or reset a channel for a sample rate between 8 and 192 kHz.
+    pub fn setup(mut self, sample_rate: f64) -> bool {
+        if !(8000.0..=MAX_RATE as f64).contains(&sample_rate) { return false; }
+        self.rate = sample_rate;
+        self.noise.state = 0x2545_f491;
+        self.count = 0;
+        self.lap = 0.0;
+        self.target = 0.5;
+        self.quiet = 0;
+        for (w, h) in self.hat.iter_mut().zip([205.3, 304.4, 369.6, 522.7, 540.0, 800.0]) {
+            *w = h * 1.92 / sample_rate;
+        }
+        self.room.setup(sample_rate);
+        self.limiter = Limiter { gain: 1.0, need: 1.0, volume: 1.0, target: 1.0, ..Limiter::ZERO };
+        true
+    }
+
+    pub fn volume(mut self, level: f64) {
+        if !level.is_finite() { return; }
+        self.limiter.target = level;
+        self.quiet = 0;
+    }
+
+    /// Wait is relative to the next frame, in seconds. Kinds 0 through 5 are
+    /// kick, snare, hat, clap, bass and bell. The last two take a frequency.
+    pub fn drum(mut self, kind: u32, wait: f64, level: f64, hz: f64) -> bool {
+        if self.rate == 0.0 || !wait.is_finite() || !level.is_finite() || !hz.is_finite() { return false; }
+        let (sound, duration, room, x) = match kind {
+            0 => (Drum::Kick, 0.6, 0.035, 0.0),
+            1 => (Drum::Snare, 0.5, 0.20, 0.0),
+            2 => (Drum::Hat, 0.22, 0.06, 0.22),
+            3 => (Drum::Clap, 0.5, 0.30, -0.16),
+            4 => (Drum::Bass, 0.5, 0.02, 0.0),
+            5 => (Drum::Bell, 2.2, 0.42, if hz > 800.0 { 0.3 } else { -0.3 }),
+            _ => return false,
+        };
+        let delay = math::round(wait.max(0.0) * self.rate);
+        if delay > f64::from(u32::MAX) { return false; }
+        if self.count == VOICES {
+            self.voices.copy_within(1.., 0);
+            self.count -= 1;
+        }
+        let angle = (x * 0.7 + 1.0) * PI / 4.0;
+        let (right, left) = math::sin_cos(angle);
+        let mut voice = Voice {
+            kind: sound, wait: delay as u32, end: math::round(duration * self.rate) as u32,
+            level, hz, left, right, room, ..Voice::ZERO
+        };
+        voice.init(self.rate, mut self.noise);
+        let Some(slot) = self.voices.get_mut(self.count) else { return false };
+        *slot = voice;
+        self.count += 1;
+        self.quiet = 0;
+        true
+    }
+
+    fn frame(mut self) -> (f32, f32, f64) {
+        let (mut left, mut right, mut send) = (0.0, 0.0, 0.0);
+        let mut i = 0;
+        while i < self.count && i < self.voices.len() {
+            let v = &mut self.voices[i];
+            if v.wait > 0 {
+                v.wait -= 1;
+                i += 1;
+                continue;
+            }
+            let s = v.sample(self.rate, self.hat, mut self.noise);
+            v.age += 1;
+            left += s * v.left * 1.2;
+            right += s * v.right * 1.2;
+            send += s * v.room;
+            if v.age == v.end {
+                // The shared generator makes the order of surviving voices observable.
+                self.voices.copy_within(i + 1..self.count, i);
+                self.count -= 1;
+            } else { i += 1; }
+        }
+        let (l, r) = self.room.reflect(send);
+        self.limiter.push(left + l, right + r)
+    }
+
+    /// Write one worklet block to two planes. Silence any unmatched tail.
+    pub fn render(mut self, mut left: [f32], mut right: [f32]) {
+        let n = left.len().min(right.len());
+        if self.rate == 0.0 || self.quiet as f64 > self.rate * 4.0 {
+            left.fill(0.0);
+            right.fill(0.0);
+            return;
+        }
+        left[n..].fill(0.0);
+        right[n..].fill(0.0);
+        let mut loud = 0.0f64;
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            // The original room's slow update consumes randomness even with the beds off.
+            if i % 32 == 0 {
+                if math::abs(self.target - self.lap) < 0.04 { self.target = self.noise.chance(); }
+                self.lap += (self.target - self.lap) * (32.0 / self.rate) * 1.3;
+            }
+            let (a, b, peak) = self.frame();
+            *l = a;
+            *r = b;
+            loud = loud.max(peak);
+        }
+        self.quiet = if loud > 1e-5 { 0 } else { self.quiet.saturating_add(n) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) {
+        assert!(math::abs(a - b) < 1e-12, "{a} != {b}");
+    }
+
+    #[test]
+    fn the_rate_scales_every_delay_and_a_reset_clears_it() {
+        let mut p = Processor::ZERO;
+        assert!(p.setup(192000.0));
+        assert_eq!(p.room.lines[7].end, p.room.data.len());
+        assert_eq!(p.room.length, p.room.pre.len());
+        p.room.data[100] = 0.75;
+        p.room.pre[100] = 0.5;
+        assert!(p.setup(44100.0));
+        assert_eq!(p.room.length, 617);
+        for (line, n) in p.room.lines.iter().zip([1091, 1307, 1581, 1813, 2096, 2404, 2700, 3060]) {
+            assert_eq!(line.start, line.at);
+            assert_eq!(line.end - line.start, n);
+        }
+        assert_eq!(p.room.data[100], 0.0);
+        assert_eq!(p.room.pre[100], 0.0);
+        assert!(p.setup(48000.0));
+        close(p.room.lines[0].gain, 0.8811427988476153);
+        close(p.room.lines[7].gain, 0.7011114133728918);
+        assert!(!p.setup(192001.0));
+        assert_eq!(p.rate, 48000.0);
+    }
+
+    #[test]
+    fn silent_hits_wait_for_the_exact_frame_and_expire_in_order() {
+        let mut p = Processor::ZERO;
+        let (mut l, mut r) = ([0.0; 128], [0.0; 128]);
+        for (id, duration) in [28800, 24000, 10560, 24000, 24000, 105600].iter().enumerate() {
+            assert!(p.setup(48000.0));
+            assert!(p.drum(id as u32, 2.5 / 48000.0, 0.0, 0.0));
+            assert_eq!(p.voices[0].wait, 3);
+            assert_eq!(p.voices[0].end, *duration);
+            p.render(mut l, mut r);
+            assert_eq!(p.voices[0].age, 125);
+            assert_eq!(l, [0.0; 128]);
+            assert_eq!(r, [0.0; 128]);
+            p.voices[0].age = *duration - 1;
+            assert!(p.drum(0, 1.0, 0.0, 0.0));
+            p.render(mut l, mut r);
+            assert_eq!(p.count, 1);
+            assert_eq!(p.voices[0].wait, 48000 - 128);
+        }
+    }
+
+    #[test]
+    fn overflow_evicts_only_the_oldest_and_sleep_preserves_the_clock() {
+        let mut p = Processor::ZERO;
+        assert!(p.setup(8000.0));
+        for i in 0..32 { assert!(p.drum(0, i as f64, 0.0, 0.0)); }
+        assert_eq!(p.count, 31);
+        assert_eq!(p.voices[0].wait, 8000);
+        assert_eq!(p.voices[30].wait, 31 * 8000);
+        p.quiet = 32001;
+        let mut l = [1.0; 64];
+        let mut r = [1.0; 32];
+        p.render(mut l, mut r);
+        assert_eq!(p.voices[0].wait, 8000);
+        p.volume(0.5);
+        p.render(mut l, mut r);
+        assert_eq!(p.voices[0].wait, 8000 - 32);
+        assert_eq!(l, [0.0; 64]);
+        assert_eq!(r, [0.0; 32]);
+    }
+
+    #[test]
+    fn hats_and_the_slow_room_update_share_one_resettable_generator() {
+        let mut p = Processor::ZERO;
+        assert!(p.setup(48000.0));
+        assert!(p.drum(2, 0.0, 0.0, 0.0));
+        assert_eq!(p.noise.state, 0xfed7_5123);
+        p.target = 0.0;
+        let (mut l, mut r) = ([0.0; 1], [0.0; 1]);
+        p.render(mut l, mut r);
+        assert_eq!(p.noise.state, 0x1275_1a71);
+        assert!(p.setup(48000.0));
+        assert_eq!(p.noise.state, 0x2545_f491);
+        assert_eq!(p.count, 0);
+    }
+
+    #[test]
+    fn the_limiter_links_both_planes_and_delays_by_128_frames() {
+        let mut limit = Limiter { gain: 1.0, need: 1.0, volume: 1.0, target: 1.0, ..Limiter::ZERO };
+        assert_eq!(limit.push(1.0, -2.0), (0.0, 0.0, 2.0));
+        close(limit.need, 0.41);
+        close(limit.gain, 0.97345);
+        assert_eq!(limit.ahead[0], [1.0, -2.0]);
+        for _ in 1..128 {
+            let (l, r, _) = limit.push(0.0, 0.0);
+            assert_eq!((l, r), (0.0, 0.0));
+        }
+        assert_eq!(limit.at, 0);
+        let (l, r, _) = limit.push(0.0, 0.0);
+        assert_eq!(l, limit.gain as f32);
+        assert_eq!(r, clip((-2.0 * limit.gain) as f32));
+        close(tanh(1.0), 0.7615941559557649);
+        assert_eq!(clip(-2.0), -clip(2.0));
+        assert!(clip(2.0) <= 1.0);
+    }
+
+    #[test]
+    fn silence_before_setup_and_when_idle() {
+        let mut p = Processor::ZERO;
+        let mut l = [1.0; 128];
+        let mut r = [1.0; 128];
+        p.render(mut l, mut r);
+        assert_eq!(l, [0.0; 128]);
+        assert_eq!(r, [0.0; 128]);
+        assert!(!p.setup(f64::NAN));
+        assert!(p.setup(48000.0));
+        assert!(!p.drum(6, 0.0, 0.0, 0.0));
+        assert!(!p.drum(0, f64::INFINITY, 0.0, 0.0));
+        p.render(mut l, mut r);
+        assert_eq!(p.quiet, 128);
+        assert_eq!(l, [0.0; 128]);
+        assert_eq!(r, [0.0; 128]);
+    }
+}
