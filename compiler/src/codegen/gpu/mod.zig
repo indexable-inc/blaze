@@ -77,7 +77,9 @@ pub fn verifyGpuSafe(func: *const ssa.Function) !void {
         else => return error.UnsupportedGpuOp,
     };
     const n = func.param_count;
-    if (n == 0 or n > ssa.MAX_PARAMS or func.param_types[n - 1] != .u32 or func.ret_type != .void) return error.InvalidGpuSignature;
+    if (n == 0 or n > ssa.MAX_PARAMS or func.param_types[n - 1] != .u32 or func.ret_type != .void) {
+        return error.InvalidGpuSignature;
+    }
     for (func.param_types[0 .. n - 1]) |ty| if (ty != .ptr) return error.InvalidGpuSignature;
     if (func.name.len == 0 or !std.ascii.isAlphabetic(func.name[0])) return error.InvalidGpuName;
     for (func.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidGpuName;
@@ -94,7 +96,23 @@ pub fn validateKernel(a: std.mem.Allocator, func: *const ssa.Function) !void {
             else => return error.UnsupportedGpuOp,
         };
         switch (inst.op) {
-            .gep, .load8, .load32, .load64, .store8, .store32, .store64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_rmw_xchg, .atomic_cas => if (inst.lhs >= func.insts.len or func.insts.items(.ty)[inst.lhs] != .ptr) return error.UnsupportedGpuOp,
+            .gep,
+            .load8,
+            .load32,
+            .load64,
+            .store8,
+            .store32,
+            .store64,
+            .atomic_load,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_rmw_xchg,
+            .atomic_cas,
+            => if (inst.lhs >= func.insts.len or func.insts.items(.ty)[inst.lhs] != .ptr) return error.UnsupportedGpuOp,
             else => {},
         }
     }

@@ -17,6 +17,8 @@ const Op = ssa.Op;
 const Loc = @import("common.zig").Loc;
 pub const Landing = @import("common.zig").Landing;
 const NONE = ssa.NONE;
+const debug = std.debug;
+const math = std.math;
 
 /// Locations: 0..31 general, 32..63 vector, 64 flags, then tracked slots.
 pub const FP = 32;
@@ -28,7 +30,29 @@ pub const NO: u8 = 255;
 
 pub const Order = enum { none, arith, compare, choose };
 pub const Step = struct {
-    kind: enum { nop, move, imm, insert, add, op, load, store, push, pop, mask, sp_set, sp_align, jump, jump_reg, cond, call, call_reg, ret, trap, syscall },
+    kind: enum {
+        nop,
+        move,
+        imm,
+        insert,
+        add,
+        op,
+        load,
+        store,
+        push,
+        pop,
+        mask,
+        sp_set,
+        sp_align,
+        jump,
+        jump_reg,
+        cond,
+        call,
+        call_reg,
+        ret,
+        trap,
+        syscall,
+    },
     /// Successor position in code units (words or bytes).
     next: u32 = 0,
     rd: u8 = NO,
@@ -65,7 +89,14 @@ pub const Step = struct {
 pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE, own: ?u64 = null, flags: bool = false };
 pub const Jump = struct { pos: u32, target: u32 };
 pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
-pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{}, thread_addr: []const Patch = &.{} };
+pub const Patches = struct {
+    call: []const Patch = &.{},
+    fn_ptr: []const Patch = &.{},
+    str_ptr: []const Patch = &.{},
+    global_addr: []const Patch = &.{},
+    extern_addr: []const Patch = &.{},
+    thread_addr: []const Patch = &.{},
+};
 
 /// The calling convention, stated again on purpose instead of shared.
 pub const Abi = struct {
@@ -133,7 +164,10 @@ pub const Input = struct {
         const abi = in.choice(in.f.callConvention(i));
         const callee = in.f.insts.items(.aux)[i];
         switch (in.f.insts.items(.op)[i]) {
-            .syscall => return if (abi.link == NO) abi.volatiles else abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
+            .syscall => return if (abi.link == NO)
+                abi.volatiles
+            else
+                abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
             // The mask describes a return. Unwinding restores only what the convention preserves.
             .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) {
                 // The result is the call's, also where the callee never returns and so writes none.
@@ -153,6 +187,7 @@ pub const Cursor = struct {
     gp: usize = 0,
     fp: usize = 0,
     stack: u32 = 0,
+
     pub fn next(k: *Cursor, ty: ssa.IrType) Place {
         if (ty == .arm_result) return .{ .reg = k.abi.sret };
         if (ty == .quad_hi) return .{ .high = @intCast(FP + k.fp - 1) };
@@ -207,7 +242,15 @@ pub const Fault = struct {
     have: Cell = .junk,
 
     pub fn format(self: Fault, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{t} at code {d}, value %{d}, location {d}, wants %{d}, holds {t} {d}", .{ self.kind, self.pos, self.inst, self.loc, self.want, self.have.tag, self.have.val });
+        try w.print("{t} at code {d}, value %{d}, location {d}, wants %{d}, holds {t} {d}", .{
+            self.kind,
+            self.pos,
+            self.inst,
+            self.loc,
+            self.want,
+            self.have.tag,
+            self.have.val,
+        });
     }
 };
 /// Stored code must carry the same allocation proof as a fresh build.
@@ -217,16 +260,21 @@ const clock = @import("../accel/platform.zig");
 var elapsed: std.atomic.Value(u64) = .init(0);
 
 pub fn reportTime() void {
-    if (clock.timing()) std.debug.print("us register proof workers {d}\n", .{elapsed.swap(0, .monotonic) / 1000});
+    if (clock.timing()) debug.print("us register proof workers {d}\n", .{elapsed.swap(0, .monotonic) / 1000});
 }
 
 fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
-    std.debug.print("register allocation check: {f}\n", .{fault});
+    debug.print("register allocation check: {f}\n", .{fault});
     if (fault.inst >= f.insts.len) return;
     const from = fault.inst -| 12;
     for (from..@min(from + 24, f.insts.len)) |i| {
         const x = f.insts.get(i);
-        std.debug.print("  %{d} {t} {t} {d} {d} {d} home {t} {d}\n", .{ i, x.op, x.ty, @as(i64, @as(i32, @bitCast(x.lhs))), @as(i64, @as(i32, @bitCast(x.rhs))), @as(i64, @as(i32, @bitCast(x.aux))), in.locs[i].tag, in.locs[i].val });
+        debug.print("  %{d} {t} {t} {d} {d} {d} home {t} {d}\n", .{
+            i,                                   x.op,
+            x.ty,                                @as(i64, @as(i32, @bitCast(x.lhs))),
+            @as(i64, @as(i32, @bitCast(x.rhs))), @as(i64, @as(i32, @bitCast(x.aux))),
+            in.locs[i].tag,                      in.locs[i].val,
+        });
     }
 }
 
@@ -236,7 +284,7 @@ pub const Error = error{ WrongAllocation, OutOfMemory };
 /// a word that the caller leaves in a general register is not read from a vector one.
 /// Every build asks, as it costs one look at each argument and a program that fails it computes with other values.
 pub fn signatures(m: *const ssa.Module) Error!void {
-    const timer = @import("../accel/platform.zig").Timer.start();
+    const timer = clock.Timer.start();
     defer timer.report("call signatures");
     for (m.functions.items, 0..) |*f, caller| {
         const types = f.insts.items(.ty);
@@ -247,8 +295,22 @@ pub fn signatures(m: *const ssa.Module) Error!void {
             const args = f.callArgsOf(@intCast(i))[@intFromBool(ty.isPair())..];
             const wrong: usize = for (args, 0..) |v, k| {
                 if (k >= callee.param_count or !types[v].sameRegister(callee.param_types[k])) break k;
-            } else if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type))) args.len else continue;
-            std.debug.print("function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n", .{ caller, aux, i, wrong, args.len, if (wrong < args.len) types[args[wrong]] else ty, if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type });
+            } else if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type)))
+                args.len
+            else
+                continue;
+            debug.print(
+                "function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n",
+                .{
+                    caller,
+                    aux,
+                    i,
+                    wrong,
+                    args.len,
+                    if (wrong < args.len) types[args[wrong]] else ty,
+                    if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type,
+                },
+            );
             return error.WrongAllocation;
         }
     }
@@ -262,6 +324,7 @@ pub const Cell = packed struct(u64) {
     deps: u28 = 0,
     val: u32 = 0,
     const junk: Cell = .{ .tag = .junk };
+
     fn same(a: Cell, b: Cell) bool {
         return a.tag == b.tag and a.val == b.val;
     }
@@ -278,12 +341,14 @@ const entry_regs = blk: {
     r[FLAGS] = .junk;
     break :blk r;
 };
+
 /// State at the start of a block, before anything is known.
 fn unknown(in: Input) State {
     var s = State{ .regs = entry_regs, .written = 0, .sp = 0, .guard = 0, .live = true };
     if (in.abi.frame != NO) s.regs[in.abi.frame] = .{ .tag = .addr, .val = in.frame };
     return s;
 }
+
 const State = struct { regs: Regs, written: u64, sp: i64, guard: u28, live: bool };
 
 /// Whether the machine code of a block's last instruction leaves for other blocks.
@@ -416,7 +481,9 @@ pub fn For(comptime Isa: type) type {
             try c.prologue();
             var mark: usize = 0;
             for (0..in.f.blocks.items.len) |b| try c.walkBlock(@intCast(b), &mark);
-            if (mark != in.marks.len or c.jump != in.jumps.len or c.landing != in.landings.len) return c.fail(.wrong_edge, NONE, NONE, .junk);
+            if (mark != in.marks.len or c.jump != in.jumps.len or c.landing != in.landings.len) {
+                return c.fail(.wrong_edge, NONE, NONE, .junk);
+            }
             inline for (@typeInfo(Patches).@"struct".field_names, 0..) |name, k| {
                 if (c.used[k] != @field(in.patches, name).len) return c.fail(.wrong_patch, NONE, NONE, .junk);
             }
@@ -432,24 +499,31 @@ pub fn For(comptime Isa: type) type {
 
         fn layout(c: *Self) Error!void {
             var objects: List([2]u32) = .empty;
-            for (c.ops, 0..) |op, i| if (op == .stack_alloc) {
-                const loc = c.in.locs[i];
-                // One that is in a register all the time needs no place, and then no access to memory is one to it.
-                if (loc.tag == .none and i < c.in.vectors.len and c.in.vectors[i] != 0) continue;
-                if (loc.tag != .stack_obj) return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
-                const stop = std.math.add(u32, loc.val, @max(c.lhs[i], 1)) catch return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
-                try objects.append(c.a, .{ loc.val, stop });
-            };
+            for (c.ops, 0..) |op, i| {
+                if (op == .stack_alloc) {
+                    const loc = c.in.locs[i];
+                    // One that is in a register all the time needs no place, and then no access to memory is one to it.
+                    if (loc.tag == .none and i < c.in.vectors.len and c.in.vectors[i] != 0) continue;
+                    if (loc.tag != .stack_obj) return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
+                    const stop = math.add(u32, loc.val, @max(c.lhs[i], 1)) catch
+                        return c.fail(.frame_overlap, NONE, @intCast(i), .junk);
+                    try objects.append(c.a, .{ loc.val, stop });
+                }
+            }
             const list = objects.items;
-            for (1..@max(1, list.len)) |i| if (list[i][0] < list[i - 1][0]) {
-                std.mem.sort([2]u32, list, {}, struct {
-                    fn less(_: void, x: [2]u32, y: [2]u32) bool {
-                        return x[0] < y[0];
-                    }
-                }.less);
-                break;
-            };
-            for (1..@max(1, list.len)) |i| if (list[i][0] < list[i - 1][1]) return c.fail(.frame_overlap, list[i][0], NONE, .junk);
+            for (1..@max(1, list.len)) |i| {
+                if (list[i][0] < list[i - 1][0]) {
+                    std.mem.sort([2]u32, list, {}, struct {
+                        fn less(_: void, x: [2]u32, y: [2]u32) bool {
+                            return x[0] < y[0];
+                        }
+                    }.less);
+                    break;
+                }
+            }
+            for (1..@max(1, list.len)) |i| {
+                if (list[i][0] < list[i - 1][1]) return c.fail(.frame_overlap, list[i][0], NONE, .junk);
+            }
             if (list.len != 0) {
                 c.lo = list[0][0] & ~@as(u32, 7);
                 c.hi = std.mem.alignForward(u32, list[list.len - 1][1], 8);
@@ -470,7 +544,12 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn slot(c: *const Self, k: u32) Cell {
-            return if (c.slot_epoch[k] == c.epoch) c.slots[k] else if (c.block == NONE) .junk else .{ .tag = .in, .val = SLOTS + k };
+            return if (c.slot_epoch[k] == c.epoch)
+                c.slots[k]
+            else if (c.block == NONE)
+                .junk
+            else
+                .{ .tag = .in, .val = SLOTS + k };
         }
 
         fn setSlot(c: *Self, k: u32, cell: Cell) Error!void {
@@ -515,7 +594,13 @@ pub fn For(comptime Isa: type) type {
 
         fn need(c: *Self, block: u32, loc: u32, want: Cell) Error!void {
             const key = c.keyOf(want);
-            try c.needs.append(c.a, .{ .block = block, .loc = loc, .next = c.heads[key], .inst = c.first, .pos = c.pos });
+            try c.needs.append(c.a, .{
+                .block = block,
+                .loc = loc,
+                .next = c.heads[key],
+                .inst = c.first,
+                .pos = c.pos,
+            });
             c.heads[key] = @intCast(c.needs.items.len - 1);
         }
 
@@ -585,13 +670,18 @@ pub fn For(comptime Isa: type) type {
 
         fn raw(c: *Self, r: u8) Error!Cell {
             if (r == ZERO) return c.constant(0);
-            if (r == SP) return .{ .tag = .addr, .val = std.math.cast(u32, c.s.sp) orelse return c.fail(.stack_pointer, r, NONE, .junk) };
+            if (r == SP) {
+                return .{
+                    .tag = .addr,
+                    .val = math.cast(u32, c.s.sp) orelse return c.fail(.stack_pointer, r, NONE, .junk),
+                };
+            }
             return c.s.regs[r];
         }
 
-        /// Like `raw`, for a reader. A value that comes back from where it was saved arrives from a slot that is the home of
-        /// nobody, and a constant is made again. In the home of an operand that is taken for the operand: the constant if
-        /// it is equal, and the value as a guess that the need has proved.
+        /// Like `raw`, for a reader. A value that comes back from where it was saved arrives from a slot that is the
+        /// home of nobody, and a constant is made again. In the home of an operand that is taken for the operand: the
+        /// constant if it is equal, and the value as a guess that the need has proved.
         fn settled(c: *Self, r: u8) Error!Cell {
             const cell = try c.raw(r);
             // What this operation wrote there is not what came back before it.
@@ -644,19 +734,33 @@ pub fn For(comptime Isa: type) type {
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .object => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
-                .temp, .mem => if (cell.tag == .temp and cell.val < c.begin * 2) return c.fail(.stale_scratch, r, NONE, cell) else cell.deps,
+                .temp, .mem => if (cell.tag == .temp and cell.val < c.begin * 2)
+                    return c.fail(.stale_scratch, r, NONE, cell)
+                else
+                    cell.deps,
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) {
-                        // A repeated floating input can stay in a spare register.
-                        // Only its first, fresh read proves the literal's bits.
-                        // Later reads must still name this operand.
-                        if (r >= FP and r < FLAGS and c.in.locs[v].tag == .remat and c.in.f.insts.items(.ty)[v].isFloat())
-                            c.s.regs[r] = id(v);
-                        break :blk @as(u28, 1) << @intCast(k);
-                    };
-                    if (!c.own_consts and c.own != c.consts.items[cell.val] and c.farOffset() != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
+                    for (c.ids[0..c.n], 0..) |v, k| {
+                        if (c.holds(cell, id(v)) == true) {
+                            // A repeated floating input can stay in a spare register.
+                            // Only its first, fresh read proves the literal's bits.
+                            // Later reads must still name this operand.
+                            if (r >= FP and
+                                r < FLAGS and
+                                c.in.locs[v].tag == .remat and
+                                c.in.f.insts.items(.ty)[v].isFloat())
+                                c.s.regs[r] = id(v);
+                            break :blk @as(u28, 1) << @intCast(k);
+                        }
+                    }
+                    if (!c.own_consts and
+                        c.own != c.consts.items[cell.val] and
+                        c.farOffset() != c.consts.items[cell.val] and
+                        !c.reductionConstant(r, c.consts.items[cell.val]))
+                    {
+                        return c.fail(.wrong_constant, r, NONE, cell);
+                    }
                     break :blk 0;
                 },
                 .addr => blk: {
@@ -690,7 +794,11 @@ pub fn For(comptime Isa: type) type {
         fn leaf(c: *const Self, v: u32) ?u28 {
             const literal = c.ops[v] == .const_u64;
             for (c.ids[0..c.n], 0..) |x, k| {
-                if (x == v or (literal and c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v))) return @as(u28, 1) << @intCast(k);
+                if (x == v or
+                    (literal and c.ops[x] == .const_u64 and c.in.f.constValueAt(x) == c.in.f.constValueAt(v)))
+                {
+                    return @as(u28, 1) << @intCast(k);
+                }
             }
             return null;
         }
@@ -745,10 +853,12 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn shiftOperand(c: *const Self, v: u32) bool {
-            return (c.deferred[v] or (v >= c.first and v < c.last)) and (c.ops[v] == .shl or c.ops[v] == .lsr or c.ops[v] == .ror);
+            return (c.deferred[v] or (v >= c.first and v < c.last)) and
+                (c.ops[v] == .shl or c.ops[v] == .lsr or c.ops[v] == .ror);
         }
 
-        /// The inverse or the negative of a value that its user makes: one of the two registers of that, and not any one.
+        /// The inverse or the negative of a value that its user makes: one of the two registers of that, and not any
+        /// one.
         fn changedOperand(c: *const Self, v: u32) bool {
             return c.deferred[v] and (c.ops[v] == .bit_xor or c.ops[v] == .sub);
         }
@@ -761,7 +871,12 @@ pub fn For(comptime Isa: type) type {
                 .arguments => {
                     if (op == .call or !c.inlineCall(i)) return;
                     const args = c.in.f.callArgsOf(i);
-                    if (op == .vector and c.vectorOp(i) == .vmul_f64x2 and args.len == 3 and c.deferred[args[1]] and c.ops[args[1]] == .stack_alloc) {
+                    if (op == .vector and
+                        c.vectorOp(i) == .vmul_f64x2 and
+                        args.len == 3 and
+                        c.deferred[args[1]] and
+                        c.ops[args[1]] == .stack_alloc)
+                    {
                         const scalar = c.in.f.callArgsOf(args[1] + 1)[0];
                         const l = try c.operand(args[0]);
                         const r = try c.operand(scalar);
@@ -772,14 +887,23 @@ pub fn For(comptime Isa: type) type {
                     }
                     for (args) |v| c.group_deps[i] |= try c.operand(v);
                     c.must |= c.group_deps[i];
-                    if (op == .encoded and args.len > 1) try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
-                    if (c.vectorOp(i)) |v| if (v.ordered()) {
-                        const l = try c.operand(args[0]);
-                        const r = try c.operand(args[1]);
-                        if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
-                        // Without a register that both other inputs share, a pick takes the second one by the mask first.
-                        if (v == .cas128) c.shared = r else try c.pair(.arith, if (v == .vpick128) l | try c.operand(args[2]) else l, r);
-                    };
+                    if (op == .encoded and args.len > 1) {
+                        try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                    }
+                    if (c.vectorOp(i)) |v| {
+                        if (v.ordered()) {
+                            const l = try c.operand(args[0]);
+                            const r = try c.operand(args[1]);
+                            if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
+                            // Without a register that both other inputs share, a pick takes the second one by the mask
+                            // first.
+                            if (v == .cas128) {
+                                c.shared = r;
+                            } else {
+                                try c.pair(.arith, if (v == .vpick128) l | try c.operand(args[2]) else l, r);
+                            }
+                        }
+                    }
                     return;
                 },
                 .lhs, .pair, .triple => {},
@@ -800,7 +924,11 @@ pub fn For(comptime Isa: type) type {
         /// Records which operands may not trade places.
         fn describe(c: *Self, i: u32, l: u28, r: u28, x: u28) Error!void {
             switch (c.ops[i]) {
-                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fsub, .fdiv => try c.pair(.arith, l, r),
+                .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .ror, .ror32, .fsub, .fdiv => try c.pair(
+                    .arith,
+                    l,
+                    r,
+                ),
                 .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try c.pair(.compare, l, r),
                 // Beside comparisons that do have an order.
                 .cmp_eq, .cmp_ne => {
@@ -815,18 +943,35 @@ pub fn For(comptime Isa: type) type {
                 .add, .bit_and, .bit_or, .bit_xor => {
                     const ls = c.shiftOperand(c.lhs[i]);
                     const rs = c.shiftOperand(c.rhs[i]);
-                    if (ls and (!rs or c.ops[c.rhs[i]] == .shl)) try c.pair(.arith, r, l) else if (rs) try c.pair(.arith, l, r);
-                    if (c.changedOperand(c.lhs[i])) try c.pair(.arith, r, l) else if (c.changedOperand(c.rhs[i])) try c.pair(.arith, l, r);
+                    if (ls and (!rs or c.ops[c.rhs[i]] == .shl)) {
+                        try c.pair(.arith, r, l);
+                    } else if (rs) {
+                        try c.pair(.arith, l, r);
+                    }
+                    if (c.changedOperand(c.lhs[i])) {
+                        try c.pair(.arith, r, l);
+                    } else if (c.changedOperand(c.rhs[i])) {
+                        try c.pair(.arith, l, r);
+                    }
                 },
                 .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => try c.addStore(l, r),
-                .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => try c.addStore(l, l | r | x),
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .atomic_cas,
+                => try c.addStore(l, l | r | x),
                 else => {},
             }
         }
 
         /// Reserved syscall numbers lower to instructions, not to a trap.
         fn inlineCall(c: *const Self, i: u32) bool {
-            return c.ops[i] == .vector or c.ops[i] == .encoded or c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
+            return c.ops[i] == .vector or
+                c.ops[i] == .encoded or
+                c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
         }
 
         /// Null for an instruction on words too: what it holds may look like one of these.
@@ -836,17 +981,22 @@ pub fn For(comptime Isa: type) type {
 
         /// The instruction of the processor that the group stands for, and how many registers it reads.
         fn given(c: *const Self) ?struct { ssa.Encoded, u8 } {
-            const args = if (c.ops[c.first] == .encoded or c.ops[c.first] == .vector) c.in.f.callArgsOf(c.first) else return null;
+            const args = if (c.ops[c.first] == .encoded or c.ops[c.first] == .vector)
+                c.in.f.callArgsOf(c.first)
+            else
+                return null;
             if (c.ops[c.first] == .encoded) {
                 const code: ssa.Encoded = @bitCast(c.aux[c.first]);
                 return .{ code, @intCast(args.len - @intFromBool(code.onto)) };
             }
             const n = (ssa.VectorOp.decode(c.aux[c.first]) orelse return null).sources() orelse return null;
-            return .{ @bitCast(std.math.cast(u32, c.in.f.constValueAt(args[n])) orelse return null), n };
+            return .{ @bitCast(math.cast(u32, c.in.f.constValueAt(args[n])) orelse return null), n };
         }
 
         fn addressed(c: *Self, s: Step, where: u28) Error!void {
-            if (s.shared and c.shared != 0 and where & ~c.shared != 0) return c.fail(.operands_swapped, s.base, NONE, .junk);
+            if (s.shared and c.shared != 0 and where & ~c.shared != 0) {
+                return c.fail(.operands_swapped, s.base, NONE, .junk);
+            }
         }
 
         fn ordered(c: *Self, order: Order, d0: u28, d1: u28) Error!void {
@@ -864,7 +1014,10 @@ pub fn For(comptime Isa: type) type {
 
         fn next(c: *Self) Error!Step {
             // Only the group says what a word means that no other operation has.
-            const own: ?Step = if (@hasDecl(@TypeOf(c.isa), "given")) (if (c.given()) |x| c.isa.given(c.pos, x[0], x[1], c.ops[c.first] == .encoded) else null) else null;
+            const own: ?Step = if (@hasDecl(@TypeOf(c.isa), "given"))
+                (if (c.given()) |x| c.isa.given(c.pos, x[0], x[1], c.ops[c.first] == .encoded) else null)
+            else
+                null;
             var s: Step = own orelse c.isa.decode(c.pos) orelse return c.fail(.undecodable, NONE, NONE, .junk);
             const calls = c.in.patches.call;
             if (s.kind == .nop and c.used[0] < calls.len and calls[c.used[0]].pos == c.pos) s.kind = .call;
@@ -907,7 +1060,10 @@ pub fn For(comptime Isa: type) type {
         fn objectAt(c: *const Self, v: u32) ?i64 {
             return switch (c.ops[v]) {
                 .stack_alloc => if (c.in.locs[v].tag == .stack_obj) c.in.locs[v].val else null,
-                .argument_area => if (c.aux[v] == @backingInt(ssa.Area.incoming)) c.in.incoming else c.in.choice(@fromBackingInt(@intCast(c.rhs[v]))).shadow,
+                .argument_area => if (c.aux[v] == @backingInt(ssa.Area.incoming))
+                    c.in.incoming
+                else
+                    c.in.choice(@fromBackingInt(@intCast(c.rhs[v]))).shadow,
                 else => null,
             };
         }
@@ -932,7 +1088,17 @@ pub fn For(comptime Isa: type) type {
             }
             switch (s.kind) {
                 .nop, .jump, .jump_reg, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
-                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.settled(s.a) else try c.settled(s.a)),
+                .move => c.write(
+                    s.rd,
+                    if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr)
+                        c.temp(0, 0)
+                    else if (s.rd < FP and c.holdsSlot(s.a))
+                        c.temp(try c.read(s.a), 0)
+                    else if (s.rd < FP)
+                        c.word(s.a, 0) orelse try c.settled(s.a)
+                    else
+                        try c.settled(s.a),
+                ),
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
@@ -948,12 +1114,17 @@ pub fn For(comptime Isa: type) type {
                     break :blk @as(i64, cell.val) + s.disp;
                 },
                 .sp_align => {
-                    if (c.block != NONE or c.s.sp != c.in.gap or c.in.gap == 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+                    if (c.block != NONE or c.s.sp != c.in.gap or c.in.gap == 0) {
+                        return c.fail(.stack_pointer, SP, NONE, .junk);
+                    }
                     c.s.sp = 0;
                 },
                 .push => {
                     c.s.sp -= 8;
-                    try c.setSlot(c.slotOf(c.s.sp) orelse return c.fail(.frame_overlap, SP, NONE, .junk), try c.raw(s.a));
+                    try c.setSlot(
+                        c.slotOf(c.s.sp) orelse return c.fail(.frame_overlap, SP, NONE, .junk),
+                        try c.raw(s.a),
+                    );
                 },
                 .pop => {
                     c.write(s.rd, c.slot(c.slotOf(c.s.sp) orelse return c.fail(.frame_overlap, SP, NONE, .junk)));
@@ -968,10 +1139,13 @@ pub fn For(comptime Isa: type) type {
                 .add => {
                     const cell = try c.raw(s.a);
                     if (cell.tag == .addr) {
-                        const sum = std.math.cast(u32, @as(i64, cell.val) + s.disp) orelse return c.fail(.stack_pointer, s.a, NONE, cell);
-                        for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) {
-                            c.seen |= @as(u28, 1) << @intCast(k);
-                        };
+                        const sum = math.cast(u32, @as(i64, cell.val) + s.disp) orelse
+                            return c.fail(.stack_pointer, s.a, NONE, cell);
+                        for (c.ids[0..c.n], 0..) |v, k| {
+                            if (c.holds(cell, id(v)) == true) {
+                                c.seen |= @as(u28, 1) << @intCast(k);
+                            }
+                        }
                         return c.write(s.rd, .{ .tag = .addr, .val = sum });
                     }
                     const d = try c.read(s.a);
@@ -981,7 +1155,10 @@ pub fn For(comptime Isa: type) type {
                 .op => {
                     if (s.upper) if (c.word(s.a, 1)) |cell| return c.write(s.rd, cell);
                     if (s.joins and c.block != NONE) switch (c.ops[c.last - 1]) {
-                        .call, .call_indirect, .ret => return c.write(s.rd, try c.join(.{ try c.raw(s.a), try c.raw(s.b) })),
+                        .call, .call_indirect, .ret => return c.write(
+                            s.rd,
+                            try c.join(.{ try c.raw(s.a), try c.raw(s.b) }),
+                        ),
                         else => {},
                     };
                     if (c.block == NONE) return c.convertArgument(s);
@@ -1033,17 +1210,26 @@ pub fn For(comptime Isa: type) type {
                 if (c.object(o, s.width)) |bit| {
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old, @intCast(k));
-                    if (s.width == 8 and c.ops[c.last - 1] == .ret) cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
+                    if (s.width == 8 and c.ops[c.last - 1] == .ret) {
+                        cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
+                    }
                     c.write(rd, cell);
                 } else {
                     const at_slot = c.slotOf(o) orelse return c.fail(.wrong_value, @intCast(@max(o, 0)), NONE, .junk);
                     const cell = c.slot(at_slot);
                     if (s.width == 16 and rd < 64 and c.in.abi.preserved >> @intCast(rd) & 1 != 0) {
-                        const upper = c.slotOf(o + 8) orelse return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk);
+                        const upper = c.slotOf(o + 8) orelse
+                            return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk);
                         const want = Cell{ .tag = .entry, .val = rd };
                         const high = c.slot(upper);
-                        if (high.tag == .in) try c.need(c.block, high.val, want) else if (!Cell.same(high, want)) return c.fail(.callee_register_lost, rd, NONE, high);
-                    } else if (s.width != 8 and cell.tag != .arg) return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
+                        if (high.tag == .in) {
+                            try c.need(c.block, high.val, want);
+                        } else if (!Cell.same(high, want)) {
+                            return c.fail(.callee_register_lost, rd, NONE, high);
+                        }
+                    } else if (s.width != 8 and cell.tag != .arg) {
+                        return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
+                    }
                     c.write(rd, cell);
                 }
             }
@@ -1059,11 +1245,15 @@ pub fn For(comptime Isa: type) type {
                     const o = base + @as(i64, @intCast(k)) * s.width;
                     where = c.object(o, s.width) orelse {
                         if (c.block == NONE and o >= c.lo and o < c.hi) continue; // va_list register save
-                        const at_slot = c.slotOf(o) orelse return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
+                        const at_slot = c.slotOf(o) orelse
+                            return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
                         const cell = try c.raw(r);
                         // Entry code puts a whole vector register that the caller keeps into two slots.
                         if (s.width == 16 and c.block == NONE and Cell.same(cell, .{ .tag = .entry, .val = r })) {
-                            try c.setSlot(c.slotOf(o + 8) orelse return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk), cell);
+                            try c.setSlot(
+                                c.slotOf(o + 8) orelse return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk),
+                                cell,
+                            );
                         } else if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
                         try c.setSlot(at_slot, cell);
                         continue;
@@ -1083,15 +1273,21 @@ pub fn For(comptime Isa: type) type {
                 try c.addressed(s, where);
                 const data = try c.read(r);
                 all |= where | data;
-                if (c.words) |w| if (s.width == 8) {
-                    if (k != 0 or s.disp != 0 and s.disp != 8) return c.fail(.unsupported, r, NONE, .junk);
-                    try c.expect(s.base, id(w.to), .wrong_value);
-                    if (data != w.data[@intCast(@divExact(s.disp, 8))]) return c.fail(.operands_swapped, r, NONE, c.s.regs[r]);
-                };
+                if (c.words) |w| {
+                    if (s.width == 8) {
+                        if (k != 0 or s.disp != 0 and s.disp != 8) return c.fail(.unsupported, r, NONE, .junk);
+                        try c.expect(s.base, id(w.to), .wrong_value);
+                        if (data != w.data[@intCast(@divExact(s.disp, 8))]) {
+                            return c.fail(.operands_swapped, r, NONE, c.s.regs[r]);
+                        }
+                    }
+                }
                 for (c.stores[0..c.n_stores], 0..) |m, j| {
                     if (s.b != NO and j != k) continue;
                     if (where & ~(m.l | c.extra) == 0 and data & ~m.r == 0) break;
-                } else if (c.n_stores != 0) return c.fail(.operands_swapped, r, NONE, if (r < 64) c.s.regs[r] else .junk);
+                } else if (c.n_stores != 0) {
+                    return c.fail(.operands_swapped, r, NONE, if (r < 64) c.s.regs[r] else .junk);
+                }
             }
             c.stored += 1;
             if (s.rd != NO) c.write(s.rd, c.temp(all, 0));
@@ -1113,7 +1309,13 @@ pub fn For(comptime Isa: type) type {
                     const r = c.in.abi.syscall_args[k];
                     // Linux spells MAP_PRIVATE | MAP_ANONYMOUS differently.
                     const cell = c.s.regs[r];
-                    if (k == 3 and c.ops[v] == .const_u64 and cell.tag == .constant and c.consts.items[cell.val] == 0x22) continue;
+                    if (k == 3 and
+                        c.ops[v] == .const_u64 and
+                        cell.tag == .constant and
+                        c.consts.items[cell.val] == 0x22)
+                    {
+                        continue;
+                    }
                     try c.expect(r, id(v), .wrong_argument);
                 }
                 c.clobber(c.in.lost(i));
@@ -1121,23 +1323,41 @@ pub fn For(comptime Isa: type) type {
                 c.s.regs[FLAGS] = c.res(2);
                 return;
             }
-            if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) return c.fail(.unsupported, NONE, NONE, .junk);
+            if ((s.kind == .call) != (c.ops[i] == .call) or (s.kind == .call_reg and c.ops[i] != .call_indirect)) {
+                return c.fail(.unsupported, NONE, NONE, .junk);
+            }
             if (s.kind == .call) try c.patched("call", c.aux[i]) else try c.expect(s.a, id(c.aux[i]), .wrong_argument);
             const abi = c.in.choice(c.in.f.callConvention(i));
             var cursor = Cursor{ .abi = abi, .stack = abi.shadow };
             for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
                 .reg => |r| if (tys[v] == .quad_lo and !c.in.sfi)
-                    try c.expectCell(r, c.word(r, 0) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]), id(v), .wrong_argument)
+                    try c.expectCell(
+                        r,
+                        c.word(r, 0) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]),
+                        id(v),
+                        .wrong_argument,
+                    )
                 else
                     try c.expect(r, id(v), .wrong_argument),
-                .high => |r| try c.expectCell(r, c.word(r, 1) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]), id(v), .wrong_argument),
-                .stack => |o| try c.expect(SLOTS + (c.slotOf(o) orelse return c.fail(.wrong_argument, o, v, .junk)), id(v), .wrong_argument),
+                .high => |r| try c.expectCell(
+                    r,
+                    c.word(r, 1) orelse return c.fail(.wrong_argument, r, v, c.s.regs[r]),
+                    id(v),
+                    .wrong_argument,
+                ),
+                .stack => |o| try c.expect(
+                    SLOTS + (c.slotOf(o) orelse return c.fail(.wrong_argument, o, v, .junk)),
+                    id(v),
+                    .wrong_argument,
+                ),
             };
             const lost = c.in.lost(i);
             c.clobber(lost);
             // The callee owns its argument area.
             var o: u32 = 0;
-            while (o < cursor.stack) : (o += 8) try c.setSlot(c.slotOf(o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .junk);
+            while (o < cursor.stack) : (o += 8) {
+                try c.setSlot(c.slotOf(o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .junk);
+            }
             if (c.in.f.unwinds(i)) try c.land(c.rhs[i + 1], s.next);
             for (abi.result, 0..) |r, k| {
                 // Win64 returns nothing in RDX.
@@ -1145,7 +1365,9 @@ pub fn For(comptime Isa: type) type {
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
                 c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
-            for (abi.result.len..@max(abi.result.len, tys[i].parts())) |k| c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+            for (abi.result.len..@max(abi.result.len, tys[i].parts())) |k| {
+                c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
+            }
         }
 
         /// The edge from a call to its landing pad: what the call left, before its result.
@@ -1153,7 +1375,9 @@ pub fn For(comptime Isa: type) type {
             if (c.landing == c.in.landings.len) return c.fail(.wrong_edge, NONE, pad, .junk);
             const l = c.in.landings[c.landing];
             c.landing += 1;
-            if (l.returns != returns or pad >= c.in.starts.len or l.pad != c.in.starts[pad]) return c.fail(.wrong_edge, NONE, pad, .junk);
+            if (l.returns != returns or pad >= c.in.starts.len or l.pad != c.in.starts[pad]) {
+                return c.fail(.wrong_edge, NONE, pad, .junk);
+            }
             if (c.forks.items.len != 0 or !c.s.live) return c.fail(.unsupported, NONE, NONE, .junk);
             try c.framed();
             c.body = try c.changed();
@@ -1184,8 +1408,17 @@ pub fn For(comptime Isa: type) type {
             const base: i64 = c.in.locs[c.in.f.callArgsOf(c.first)[0]].val;
             const half = @divFloor(offset - base, 8);
             const cell = c.s.regs[r];
-            if (half < 0 or half >= ty.parts() or (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
-                (cell.tag == .res and cell.val & 15 != if (c.in.choice(c.in.f.callConvention(c.first)).shared and half == 0) 8 else halfRegister(ty, @intCast(half)))) return c.fail(.wrong_argument, r, NONE, cell);
+            if (half < 0 or
+                half >= ty.parts() or
+                (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
+                (cell.tag == .res and
+                    cell.val & 15 != if (c.in.choice(c.in.f.callConvention(c.first)).shared and half == 0)
+                        8
+                    else
+                        halfRegister(ty, @intCast(half))))
+            {
+                return c.fail(.wrong_argument, r, NONE, cell);
+            }
             if (ty == .pair_quad and half == 0 and cell.tag != .res) return c.fail(.wrong_argument, r, NONE, cell);
             _ = try c.read(r);
             c.halves |= @as(u4, 1) << @intCast(half);
@@ -1201,8 +1434,11 @@ pub fn For(comptime Isa: type) type {
                 // Win64 packs both words in one vector register, and so does every 128-bit float.
                 if (c.in.abi.shared or ty == .pair_quad) {
                     for (0..2) |half| {
-                        const cell = c.word(FP, @intCast(half)) orelse return c.fail(.wrong_return, FP, NONE, c.s.regs[FP]);
-                        if (cell.tag != .mem or cell.val != base + 8 * half) return c.fail(.wrong_return, FP, NONE, cell);
+                        const cell = c.word(FP, @intCast(half)) orelse
+                            return c.fail(.wrong_return, FP, NONE, c.s.regs[FP]);
+                        if (cell.tag != .mem or cell.val != base + 8 * half) {
+                            return c.fail(.wrong_return, FP, NONE, cell);
+                        }
                     }
                 } else for (0..ty.parts()) |half| {
                     const k = halfRegister(ty, @intCast(half));
@@ -1228,7 +1464,10 @@ pub fn For(comptime Isa: type) type {
             const abi = c.in.choice(c.in.f.callConvention(i));
             var cursor = Cursor{ .abi = abi, .stack = abi.shadow };
             for (c.in.f.physicalArgs(i)) |v| switch (cursor.next(if (c.in.sfi) .u64 else tys[v])) {
-                .reg => |r| if (tys[v] == .quad_lo and !c.in.sfi) return c.fail(.wrong_argument, r, v, c.s.regs[r]) else try c.expect(r, id(v), .wrong_argument),
+                .reg => |r| if (tys[v] == .quad_lo and !c.in.sfi)
+                    return c.fail(.wrong_argument, r, v, c.s.regs[r])
+                else
+                    try c.expect(r, id(v), .wrong_argument),
                 .high => |r| return c.fail(.wrong_argument, r, v, c.s.regs[r]),
                 .stack => |o| return c.fail(.wrong_argument, o, v, .junk),
             };
@@ -1277,7 +1516,10 @@ pub fn For(comptime Isa: type) type {
                 }
                 const l = try c.known(x.*);
                 const m = try c.known(y);
-                x.* = if (l == null or m == null) .junk else .{ .tag = .temp, .deps = l.? | m.? | guard, .val = c.pos * 2 };
+                x.* = if (l == null or m == null)
+                    .junk
+                else
+                    .{ .tag = .temp, .deps = l.? | m.? | guard, .val = c.pos * 2 };
                 if (r < 64) c.s.written |= @as(u64, 1) << @intCast(r);
             }
             c.s.written |= other.written;
@@ -1309,14 +1551,18 @@ pub fn For(comptime Isa: type) type {
                 // One that only this code uses, such as the base of a table, belongs to no operand.
                 .addr => c.addressOf(cell) orelse 0,
                 .in => blk: {
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.home(v) == cell.val and c.entered(v)) {
-                        try c.need(c.block, cell.val, id(v));
-                        break :blk @as(u28, 1) << @intCast(k);
-                    };
-                    if (c.twin(cell.val)) |t| if (c.entered(t.v)) {
-                        try c.need(c.block, cell.val, id(t.v));
-                        break :blk t.bit;
-                    };
+                    for (c.ids[0..c.n], 0..) |v, k| {
+                        if (c.home(v) == cell.val and c.entered(v)) {
+                            try c.need(c.block, cell.val, id(v));
+                            break :blk @as(u28, 1) << @intCast(k);
+                        }
+                    }
+                    if (c.twin(cell.val)) |t| {
+                        if (c.entered(t.v)) {
+                            try c.need(c.block, cell.val, id(t.v));
+                            break :blk t.bit;
+                        }
+                    }
                     break :blk null;
                 },
                 .junk, .joined, .entry, .arg, .undef, .low => null,
@@ -1339,14 +1585,19 @@ pub fn For(comptime Isa: type) type {
                 }
                 try c.meet(other.s);
             }
-            for (c.loops.items) |l| if (l.head == c.pos) {
-                var m = l.writes;
-                while (m != 0) : (m &= m - 1) {
-                    const r = @ctz(m);
-                    c.s.regs[r] = if (try c.known(c.s.regs[r])) |d| .{ .tag = .temp, .deps = d, .val = c.pos * 2 } else .junk;
+            for (c.loops.items) |l| {
+                if (l.head == c.pos) {
+                    var m = l.writes;
+                    while (m != 0) : (m &= m - 1) {
+                        const r = @ctz(m);
+                        c.s.regs[r] = if (try c.known(c.s.regs[r])) |d|
+                            .{ .tag = .temp, .deps = d, .val = c.pos * 2 }
+                        else
+                            .junk;
+                    }
+                    if (l.flags) c.s.regs[FLAGS] = .junk;
                 }
-                if (l.flags) c.s.regs[FLAGS] = .junk;
-            };
+            }
         }
 
         fn unwind(c: *Self) void {
@@ -1359,18 +1610,27 @@ pub fn For(comptime Isa: type) type {
             while (c.pos < stop) {
                 const s = try c.next();
                 if ((s.kind == .jump or s.kind == .cond) and s.target >= start and s.target <= c.pos)
-                    try c.loops.append(c.a, .{ .head = @intCast(s.target), .tail = c.pos, .writes = 0, .flags = false });
+                    try c.loops.append(c.a, .{
+                        .head = @intCast(s.target),
+                        .tail = c.pos,
+                        .writes = 0,
+                        .flags = false,
+                    });
                 c.pos = s.next;
             }
             c.pos = start;
             while (c.pos < stop) {
                 const s = try c.next();
-                for (c.loops.items) |*l| if (c.pos >= l.head and c.pos <= l.tail) {
-                    for ([_]u8{ s.rd, s.rd2 }) |r| if (r < 64) {
-                        l.writes |= @as(u64, 1) << @intCast(r);
-                    };
-                    l.flags = l.flags or s.flags_out;
-                };
+                for (c.loops.items) |*l| {
+                    if (c.pos >= l.head and c.pos <= l.tail) {
+                        for ([_]u8{ s.rd, s.rd2 }) |r| {
+                            if (r < 64) {
+                                l.writes |= @as(u64, 1) << @intCast(r);
+                            }
+                        }
+                        l.flags = l.flags or s.flags_out;
+                    }
+                }
                 c.pos = s.next;
             }
         }
@@ -1394,7 +1654,9 @@ pub fn For(comptime Isa: type) type {
                 if (listed) {
                     const j = c.in.jumps[c.jump];
                     c.jump += 1;
-                    if (j.target >= c.in.starts.len or c.in.starts[j.target] != s.target) return c.fail(.wrong_edge, NONE, j.target, .junk);
+                    if (j.target >= c.in.starts.len or c.in.starts[j.target] != s.target) {
+                        return c.fail(.wrong_edge, NONE, j.target, .junk);
+                    }
                     return c.leave(j.target);
                 }
             } else if (s.target == stop) {
@@ -1432,7 +1694,9 @@ pub fn For(comptime Isa: type) type {
 
         fn framed(c: *Self) Error!void {
             const r = c.in.abi.frame;
-            if (r != NO and !Cell.same(c.s.regs[r], .{ .tag = .addr, .val = c.in.frame })) return c.fail(.stack_pointer, r, NONE, c.s.regs[r]);
+            if (r != NO and !Cell.same(c.s.regs[r], .{ .tag = .addr, .val = c.in.frame })) {
+                return c.fail(.stack_pointer, r, NONE, c.s.regs[r]);
+            }
         }
 
         fn record(c: *Self, target: u32) Error!void {
@@ -1447,7 +1711,14 @@ pub fn For(comptime Isa: type) type {
                 if (cell.tag != .low or cell.val != @ctz(m)) c.ever |= m & (~m + 1);
                 try c.cells.append(c.a, cell);
             }
-            try c.exits.append(c.a, .{ .block = c.block, .target = target, .mask = c.s.written, .cells = start, .body = c.body, .edge = .{ edge, @intCast(c.finals.items.len) } });
+            try c.exits.append(c.a, .{
+                .block = c.block,
+                .target = target,
+                .mask = c.s.written,
+                .cells = start,
+                .body = c.body,
+                .edge = .{ edge, @intCast(c.finals.items.len) },
+            });
         }
 
         /// Slots that this block has changed so far, sorted for lookup.
@@ -1478,29 +1749,43 @@ pub fn For(comptime Isa: type) type {
             var m = c.in.abi.preserved | c.in.abi.pinned;
             while (m != 0) : (m &= m - 1) c.s.regs[@ctz(m)] = .{ .tag = .entry, .val = @ctz(m) };
             var cursor = Cursor{ .abi = &c.in.abi };
-            for (c.in.f.param_types[0..c.in.f.param_count], 0..) |ty, i| switch (cursor.next(if (c.in.sfi) .u64 else ty)) {
-                .reg => |r| {
-                    const cell = Cell{ .tag = .arg, .val = @intCast(i) };
-                    c.s.regs[r] = if (ty == .quad_lo and !c.in.sfi) try c.join(.{ cell, .junk }) else cell;
-                },
-                .high => |r| c.joined.items[c.s.regs[r].val][1] = .{ .tag = .arg, .val = @intCast(i) },
-                .stack => |o| try c.setSlot(c.slotOf(c.in.incoming + o) orelse return c.fail(.frame_overlap, o, NONE, .junk), .{ .tag = .arg, .val = @intCast(i) }),
-            };
+            for (c.in.f.param_types[0..c.in.f.param_count], 0..) |ty, i| {
+                switch (cursor.next(if (c.in.sfi) .u64 else ty)) {
+                    .reg => |r| {
+                        const cell = Cell{ .tag = .arg, .val = @intCast(i) };
+                        c.s.regs[r] = if (ty == .quad_lo and !c.in.sfi) try c.join(.{ cell, .junk }) else cell;
+                    },
+                    .high => |r| c.joined.items[c.s.regs[r].val][1] = .{ .tag = .arg, .val = @intCast(i) },
+                    .stack => |o| try c.setSlot(
+                        c.slotOf(c.in.incoming + o) orelse return c.fail(.frame_overlap, o, NONE, .junk),
+                        .{ .tag = .arg, .val = @intCast(i) },
+                    ),
+                }
+            }
             while (c.pos < c.in.starts[0]) {
                 const s = try c.next();
                 try c.step(s);
                 switch (s.kind) {
-                    .jump, .jump_reg, .cond, .ret, .call, .call_reg, .syscall => return c.fail(.unsupported, NONE, NONE, .junk),
+                    .jump, .jump_reg, .cond, .ret, .call, .call_reg, .syscall => return c.fail(
+                        .unsupported,
+                        NONE,
+                        NONE,
+                        .junk,
+                    ),
                     else => {},
                 }
                 c.pos = s.next;
             }
-            for (c.ops, 0..) |op, i| if (op == .param) {
-                const loc = c.home(@intCast(i)) orelse continue;
-                const cell = c.at(loc);
-                if (!Cell.same(cell, .{ .tag = .arg, .val = c.aux[i] })) return c.fail(.wrong_value, loc, @intCast(i), cell);
-                try c.put(loc, id(@intCast(i)));
-            };
+            for (c.ops, 0..) |op, i| {
+                if (op == .param) {
+                    const loc = c.home(@intCast(i)) orelse continue;
+                    const cell = c.at(loc);
+                    if (!Cell.same(cell, .{ .tag = .arg, .val = c.aux[i] })) {
+                        return c.fail(.wrong_value, loc, @intCast(i), cell);
+                    }
+                    try c.put(loc, id(@intCast(i)));
+                }
+            }
             if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
             try c.framed();
             // Save slots must not alias a home; that shows as a lost value.
@@ -1541,10 +1826,14 @@ pub fn For(comptime Isa: type) type {
             if (c.pos != c.in.starts[b]) return c.fail(.wrong_edge, NONE, b, .junk);
             var i = blk.inst_start + 1;
             while (i < blk.inst_end) {
-                if (mark.* == c.in.marks.len or c.in.marks[mark.*].inst != i or c.in.marks[mark.*].pos != c.pos) return c.fail(.unsupported, NONE, i, .junk);
+                if (mark.* == c.in.marks.len or c.in.marks[mark.*].inst != i or c.in.marks[mark.*].pos != c.pos) {
+                    return c.fail(.unsupported, NONE, i, .junk);
+                }
                 const m = c.in.marks[mark.*];
                 mark.* += 1;
-                const more = mark.* < c.in.marks.len and c.in.marks[mark.*].inst > i and c.in.marks[mark.*].inst < blk.inst_end;
+                const more = mark.* < c.in.marks.len and
+                    c.in.marks[mark.*].inst > i and
+                    c.in.marks[mark.*].inst < blk.inst_end;
                 const last = if (more) c.in.marks[mark.*].inst else blk.inst_end;
                 const until = if (more) c.in.marks[mark.*].pos else stop;
                 c.own = m.own;
@@ -1562,7 +1851,8 @@ pub fn For(comptime Isa: type) type {
             if (until == c.pos) switch (op) {
                 // No code: either nothing to do or folded into a later user.
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
-                .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler }))) c.fail(.operand_not_read, NONE, first, .junk),
+                .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
+                    c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
                 else => {
                     // A private broadcast may fold into the product. Defer the
@@ -1570,17 +1860,25 @@ pub fn For(comptime Isa: type) type {
                     if (op == .vector and last == first + 1 and c.vectorOp(first) == .vsplat64) {
                         const args = c.in.f.callArgsOf(first);
                         if (args.len == 2 and first != 0 and args[1] == first - 1 and c.ops[args[1]] == .stack_alloc and
-                            args[1] < c.in.vectors.len and c.in.vectors[args[1]] != 0 and c.in.f.insts.items(.ty)[args[0]] == .f64)
+                            args[1] <
+                                c.in.vectors.len and c.in.vectors[args[1]] != 0 and c.in.f.insts.items(.ty)[args[0]] ==
+                            .f64)
                         {
                             c.deferred[args[1]] = true;
                             return;
                         }
                     }
                     // A copy between two slots of one register: the register is the other slot from now on.
-                    if (last == first + 1) if (c.copied()) |slots| {
-                        try c.expect(FP + @as(u32, c.in.vectors[slots[0]]), .{ .tag = .object, .val = slots[0] }, .wrong_value);
-                        return c.write(FP + @as(u8, c.in.vectors[slots[1]]), .{ .tag = .object, .val = slots[1] });
-                    };
+                    if (last == first + 1) {
+                        if (c.copied()) |slots| {
+                            try c.expect(
+                                FP + @as(u32, c.in.vectors[slots[0]]),
+                                .{ .tag = .object, .val = slots[0] },
+                                .wrong_value,
+                            );
+                            return c.write(FP + @as(u8, c.in.vectors[slots[1]]), .{ .tag = .object, .val = slots[1] });
+                        }
+                    }
                     if (op.isSideEffecting() or last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
                     c.deferred[first] = true;
                     return;
@@ -1607,7 +1905,22 @@ pub fn For(comptime Isa: type) type {
             c.must |= c.extra;
             c.own_consts = extra != NONE or switch (op) {
                 .gep, .memchr => true,
-                .sdiv, .udiv, .urem, .fneg, .f64_to_u64, .f64_to_i64, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8 => c.in.abi.x86,
+                .sdiv,
+                .udiv,
+                .urem,
+                .fneg,
+                .f64_to_u64,
+                .f64_to_i64,
+                .load8,
+                .load16,
+                .load32,
+                .load64,
+                .store8,
+                .store16,
+                .store32,
+                .store64,
+                .sfi_load8,
+                => c.in.abi.x86,
                 else => false,
             };
             const pair_call = (op == .call or op == .call_indirect) and c.in.f.insts.items(.ty)[first].isPair();
@@ -1615,9 +1928,24 @@ pub fn For(comptime Isa: type) type {
 
             const end_op = c.ops[last - 1];
             if (closes(end_op)) try c.closeBody();
-            if (extra != NONE or op == .memchr or c.inlineCall(first) or (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue())) try c.findLoops(until);
+            if (extra != NONE or
+                op == .memchr or
+                c.inlineCall(first) or
+                (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue()))
+            {
+                try c.findLoops(until);
+            }
             const atomic = c.n_stores != 0 and op.isSideEffecting() and op.producesValue();
-            var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (op == .select or op == .gep) c.in.abi.staged else if (op == .atomic_cas and c.in.abi.x86) c.in.abi.cas else if (atomic) c.in.abi.atomic else null;
+            var fixed: ?[3]u8 = if (op == .memchr)
+                c.in.abi.memchr
+            else if (op == .select or op == .gep)
+                c.in.abi.staged
+            else if (op == .atomic_cas and c.in.abi.x86)
+                c.in.abi.cas
+            else if (atomic)
+                c.in.abi.atomic
+            else
+                null;
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
                 .thread_addr => {
@@ -1640,20 +1968,30 @@ pub fn For(comptime Isa: type) type {
                 if (c.forks.items.len != 0 or c.loops.items.len != 0) try c.arrive();
                 if (!c.s.live) return c.fail(.unsupported, NONE, NONE, .junk);
                 const s = try c.next();
-                if (fixed) |regs| if (s.kind == .op or (atomic and (s.kind == .load or s.kind == .store) and s.base == regs[0])) {
-                    fixed = null;
-                    const args = [_]u32{ c.lhs[first], c.rhs[first], c.aux[first] };
-                    for (regs, args, 0..) |r, v, k| if (k < 2 or op.operands() == .triple) try c.expect(r, id(v), .wrong_argument);
-                };
+                if (fixed) |regs| {
+                    if (s.kind == .op or (atomic and (s.kind == .load or s.kind == .store) and s.base == regs[0])) {
+                        fixed = null;
+                        const args = [_]u32{ c.lhs[first], c.rhs[first], c.aux[first] };
+                        for (regs, args, 0..) |r, v, k| {
+                            if (k < 2 or op.operands() == .triple) try c.expect(r, id(v), .wrong_argument);
+                        }
+                    }
+                }
                 // A tail call's jump ends the function, as its `ret` would.
                 const tail_jump = (op == .call or op == .call_indirect) and c.in.f.tailCall(first);
                 switch (s.kind) {
                     .jump, .jump_reg => if (tail_jump) {
                         try c.tail(s);
                         c.s.live = false;
-                    } else if (s.kind == .jump) try c.branchTo(s, until) else return c.fail(.unsupported, NONE, NONE, .junk),
+                    } else if (s.kind == .jump)
+                        try c.branchTo(s, until)
+                    else
+                        return c.fail(.unsupported, NONE, NONE, .junk),
                     .cond => try c.branchTo(s, until),
-                    .call, .call_reg, .syscall => if (tail_jump) return c.fail(.unsupported, NONE, NONE, .junk) else try c.call(s),
+                    .call, .call_reg, .syscall => if (tail_jump)
+                        return c.fail(.unsupported, NONE, NONE, .junk)
+                    else
+                        try c.call(s),
                     .ret => {
                         try c.ret();
                         c.s.live = false;
@@ -1668,7 +2006,9 @@ pub fn For(comptime Isa: type) type {
             c.loops.clearRetainingCapacity();
             if (c.forks.items.len != 0) {
                 // Only the not-taken edge of a branch may start at its end.
-                if (!c.in_edge or c.forks.items.len != 1 or c.forks.items[0].pos != until or c.s.live) return c.fail(.wrong_edge, NONE, NONE, .junk);
+                if (!c.in_edge or c.forks.items.len != 1 or c.forks.items[0].pos != until or c.s.live) {
+                    return c.fail(.wrong_edge, NONE, NONE, .junk);
+                }
                 c.unwind();
                 c.s = c.forks.pop().?.s;
             }
@@ -1682,11 +2022,19 @@ pub fn For(comptime Isa: type) type {
             switch (c.ops[end]) {
                 .jump, .branch, .unwind => {
                     if (c.s.live) {
-                        const targets = if (c.ops[end] == .branch) [2]u32{ c.rhs[end], c.aux[end] } else [2]u32{ c.aux[end], c.aux[end] };
+                        const targets = if (c.ops[end] == .branch)
+                            [2]u32{ c.rhs[end], c.aux[end] }
+                        else
+                            [2]u32{ c.aux[end], c.aux[end] };
                         const mine = c.exits.items.len;
-                        const taken = if (mine != 0 and c.exits.items[mine - 1].block == c.block) c.exits.items[mine - 1].target else NONE;
+                        const taken = if (mine != 0 and c.exits.items[mine - 1].block == c.block)
+                            c.exits.items[mine - 1].target
+                        else
+                            NONE;
                         const rest = if (taken == targets[0]) targets[1] else targets[0];
-                        if (rest >= c.in.starts.len or c.in.starts[rest] != c.pos) return c.fail(.wrong_edge, NONE, rest, .junk);
+                        if (rest >= c.in.starts.len or c.in.starts[rest] != c.pos) {
+                            return c.fail(.wrong_edge, NONE, rest, .junk);
+                        }
                         try c.leave(rest);
                     }
                     if (c.ops[end] != .jump) {
@@ -1707,18 +2055,23 @@ pub fn For(comptime Isa: type) type {
                 else => {},
             }
             if (!c.s.live or c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
-            if (pair_call) return if (@popCount(c.halves) != c.in.f.insts.items(.ty)[c.first].parts()) c.fail(.result_not_in_home, NONE, c.first, .junk);
+            if (pair_call) {
+                return if (@popCount(c.halves) != c.in.f.insts.items(.ty)[c.first].parts())
+                    c.fail(.result_not_in_home, NONE, c.first, .junk);
+            }
 
             // Promoted vector slots written by this group.
             var written: u28 = 0;
-            if (c.in.vectors.len != 0) for (c.ids[0..c.n], 0..) |v, k| {
-                if (c.in.vectors[v] == 0 or !c.fills(v)) continue;
-                const r = FP + @as(u8, c.in.vectors[v]);
-                const cell = c.s.regs[r];
-                if (cell.tag != .temp or cell.val < c.begin * 2) continue;
-                c.write(r, .{ .tag = .object, .val = v });
-                written |= @as(u28, 1) << @intCast(k);
-            };
+            if (c.in.vectors.len != 0) {
+                for (c.ids[0..c.n], 0..) |v, k| {
+                    if (c.in.vectors[v] == 0 or !c.fills(v)) continue;
+                    const r = FP + @as(u8, c.in.vectors[v]);
+                    const cell = c.s.regs[r];
+                    if (cell.tag != .temp or cell.val < c.begin * 2) continue;
+                    c.write(r, .{ .tag = .object, .val = v });
+                    written |= @as(u28, 1) << @intCast(k);
+                }
+            }
 
             const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
             const flags = c.s.regs[FLAGS];
@@ -1739,24 +2092,52 @@ pub fn For(comptime Isa: type) type {
                     const result = if (cell.val > flags.val) c.last - 1 else c.first;
                     if (i != result) continue;
                 }
-                if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
+                if (try c.isResult(i, cell, loads)) {
+                    try c.put(loc, id(i));
+                } else if (c.last == c.first + 1 and !(compared and op != .select)) {
+                    return c.fail(.result_not_in_home, loc, i, cell);
+                }
                 if (op == .load64) loads += 1;
             }
-            const plain = c.last != c.first + 1 or !c.ops[c.first].producesValue() or c.ops[c.first].operands() == .arguments or c.ops[c.first].isSideEffecting();
-            if (plain and missing & ~written != 0 and c.n_stores == 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing & ~written)], .junk);
-            if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) return c.fail(.operand_not_read, NONE, c.first, .junk);
+            const plain = c.last != c.first + 1 or
+                !c.ops[c.first].producesValue() or
+                c.ops[c.first].operands() == .arguments or
+                c.ops[c.first].isSideEffecting();
+            if (plain and missing & ~written != 0 and c.n_stores == 0) {
+                return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing & ~written)], .junk);
+            }
+            if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) {
+                return c.fail(.operand_not_read, NONE, c.first, .junk);
+            }
         }
 
-        /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on they are
-        /// a place of that value.
+        /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on
+        /// they are a place of that value.
         fn answers(c: *Self, overflow: bool) bool {
             const i = c.last - 1;
             // Arithmetic can produce its carry or its signed overflow flag alongside its result.
-            if (c.first != i and !overflow and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub))) return false;
+            if (c.first != i and
+                !overflow and
+                !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub)))
+            {
+                return false;
+            }
             const v = switch (c.ops[i]) {
                 .adds_c, .subs_b => i,
                 .select => c.lhs[i],
-                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .bit_and, .bit_or => i,
+                .cmp_eq,
+                .cmp_ne,
+                .cmp_lt,
+                .cmp_le,
+                .cmp_ult,
+                .cmp_ule,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
+                .bit_and,
+                .bit_or,
+                => i,
                 else => return false,
             };
             const cell = c.s.regs[FLAGS];
@@ -1795,7 +2176,9 @@ pub fn For(comptime Isa: type) type {
                 // Untouched since the pad began, which only the unwinder enters.
                 .caught => return cell.tag == .in and cell.val == c.in.abi.result[0],
                 .copy, .reinterpret => if (try c.isCopy(cell, c.lhs[i])) return true,
-                .shl, .lsr, .asr, .ror => if (c.ops[c.rhs[i]] == .const_u64 and c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0) {
+                .shl, .lsr, .asr, .ror => if (c.ops[c.rhs[i]] == .const_u64 and
+                    c.in.f.constValueAt(c.rhs[i]) & (if (c.in.f.insts.items(.ty)[i] == .u16) @as(u64, 15) else 63) == 0)
+                {
                     if (try c.isCopy(cell, c.lhs[i])) return true;
                 },
                 .select => if (c.leaf(c.rhs[i]) == c.leaf(c.aux[i]) and try c.isCopy(cell, c.rhs[i])) return true,
@@ -1804,7 +2187,9 @@ pub fn For(comptime Isa: type) type {
                 .call, .call_indirect, .syscall => if (!c.inlineCall(i)) {
                     if (cell.tag == .temp) return cell.val >= c.begin * 2 and cell.deps & FROM_CALL != 0;
                     const float = c.in.f.insts.items(.ty)[i].isFloat();
-                    return cell.tag == .res and cell.val >> 4 >= c.begin and cell.val & 15 == @as(u32, if (float) 8 else 0);
+                    return cell.tag == .res and
+                        cell.val >> 4 >= c.begin and
+                        cell.val & 15 == @as(u32, if (float) 8 else 0);
                 },
                 else => {},
             }
@@ -1842,8 +2227,8 @@ pub fn For(comptime Isa: type) type {
             for ([_][2]u32{ e.edge, e.body }) |range| {
                 const list = c.finals.items[range[0]..range[1]];
                 const k = std.sort.lowerBound(Slot, list, loc - SLOTS, struct {
-                    fn order(want: u32, x: Slot) std.math.Order {
-                        return std.math.order(want, x.loc);
+                    fn order(want: u32, x: Slot) math.Order {
+                        return math.order(want, x.loc);
                     }
                 }.order);
                 if (k < list.len and list[k].loc == loc - SLOTS) return list[k].cell;
@@ -1879,9 +2264,16 @@ pub fn For(comptime Isa: type) type {
             const size = c.ops.len;
             for (c.heads, 0..) |head, key| {
                 if (head == NONE) continue;
-                const want: Cell = if (key < size) id(@intCast(key)) else if (key < size + 64) .{ .tag = .entry, .val = @intCast(key - size) } else .{ .tag = .object, .val = @intCast(key - size - 64) };
+                const want: Cell = if (key < size)
+                    id(@intCast(key))
+                else if (key < size + 64)
+                    .{ .tag = .entry, .val = @intCast(key - size) }
+                else
+                    .{ .tag = .object, .val = @intCast(key - size - 64) };
                 var k = head;
-                while (k != NONE) : (k = c.needs.items[k].next) try work.append(c.a, .{ c.needs.items[k].block, c.needs.items[k].loc });
+                while (k != NONE) : (k = c.needs.items[k].next) {
+                    try work.append(c.a, .{ c.needs.items[k].block, c.needs.items[k].loc });
+                }
                 while (work.pop()) |item| {
                     const b, const loc = item;
                     if (reached[b] == key) {
@@ -1895,7 +2287,11 @@ pub fn For(comptime Isa: type) type {
                     // Blame the last reader; the location is where the walk failed.
                     c.pos = c.needs.items[head].pos;
                     c.first = c.needs.items[head].inst;
-                    if (want.tag == .id and c.ops[want.val] != .param and want.val >= blk.inst_start and want.val < blk.inst_end) {
+                    if (want.tag == .id and
+                        c.ops[want.val] != .param and
+                        want.val >= blk.inst_start and
+                        want.val < blk.inst_end)
+                    {
                         // Every edge into the block already proved its phis.
                         if (c.ops[want.val] == .phi and c.home(want.val) == loc) continue;
                         return c.fail(.value_lost_on_path, loc, want.val, .junk);

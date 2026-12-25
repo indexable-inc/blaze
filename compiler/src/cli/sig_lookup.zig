@@ -7,20 +7,28 @@ const Worker = @import("../rust/session.zig").Database.Worker;
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const S = []const u8;
+const mem = std.mem;
 const Set = std.AutoArrayHashMapUnmanaged(Def, void);
 pub const Paths = std.AutoHashMapUnmanaged(Def, S);
 
-pub fn find(a: A, q: *Worker, roots: []const *const Crate, path: S, err_out: *std.Io.Writer, paths: *Paths) ![]const Def {
+pub fn find(
+    a: A,
+    q: *Worker,
+    roots: []const *const Crate,
+    path: S,
+    err_out: *std.Io.Writer,
+    paths: *Paths,
+) ![]const Def {
     var found: Set = .empty;
     for (roots) |c| {
         q.current = c.options.id;
         const search: Search = .{ .a = a, .q = q, .c = c, .paths = paths };
-        if (std.mem.startsWith(u8, path, "<")) {
-            const split = std.mem.find(u8, path, " as ") orelse break;
-            const end = std.mem.find(u8, path, ">::") orelse break;
+        if (mem.startsWith(u8, path, "<")) {
+            const split = mem.find(u8, path, " as ") orelse break;
+            const end = mem.find(u8, path, ">::") orelse break;
             if (end <= split + 4 or end + 3 == path.len) break;
             try search.qualified(&found, path[1..split], path[split + 4 .. end], try q.symbol(path[end + 3 ..]));
-        } else if (std.mem.find(u8, path, " for ")) |split| {
+        } else if (mem.find(u8, path, " for ")) |split| {
             try search.qualified(&found, path[split + 5 ..], path[0..split], null);
         } else {
             for (try search.resolve(path)) |d| {
@@ -47,7 +55,7 @@ const Search = struct {
 
     fn resolve(s: Search, path: S) ![]const Def {
         const root = s.c.rootModule() orelse return &.{};
-        var parts = std.mem.splitSequence(u8, path, "::");
+        var parts = mem.splitSequence(u8, path, "::");
         const first = parts.first();
         if (first.len == 0) return &.{};
         const name = try s.q.symbol(first);
@@ -56,9 +64,9 @@ const Search = struct {
             try s.module(&current, root, name, true);
             try s.declarations(&current, name);
         }
-        if (std.mem.eql(u8, first, "crate") or std.mem.eql(u8, first, s.c.options.name)) try current.put(s.a, root, {});
+        if (mem.eql(u8, first, "crate") or mem.eql(u8, first, s.c.options.name)) try current.put(s.a, root, {});
         for (s.c.options.libraries) |lib| {
-            if (std.mem.eql(u8, first, lib.options.name)) try current.put(s.a, lib.rootModule() orelse continue, {});
+            if (mem.eql(u8, first, lib.options.name)) try current.put(s.a, lib.rootModule() orelse continue, {});
         }
         if (s.c.options.edition == .blaze2027 and current.count() == 0) {
             const prefix = path.len != first.len;
@@ -103,7 +111,7 @@ const Search = struct {
 
     fn remember(s: Search, d: Def, path: S) !void {
         const entry = try s.paths.getOrPut(s.a, d);
-        if (!entry.found_existing or std.mem.lessThan(u8, path, entry.value_ptr.*)) entry.value_ptr.* = path;
+        if (!entry.found_existing or mem.lessThan(u8, path, entry.value_ptr.*)) entry.value_ptr.* = path;
     }
 
     fn declarations(s: Search, to: *Set, name: ids.Symbol) !void {

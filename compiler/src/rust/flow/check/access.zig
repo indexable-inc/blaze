@@ -13,11 +13,13 @@ pub fn check(a: @import("std").mem.Allocator, ts: ty.Types, b: *const g.Body) !?
         switch (v.value) {
             .ref => |r| switch (r.kind) {
                 .shared, .fake => {},
-                .mutable, .two_phase => if (!(try reach(&s, r.place)).changes()) return .{ .origin = o, .code = .borrow_mut },
+                .mutable, .two_phase => if (!(try reach(&s, r.place)).changes())
+                    return .{ .origin = o, .code = .borrow_mut },
                 // The closure may use an undeclared binding through what it points at.
                 .unique_capture => if ((try reach(&s, r.place)).shared) return .{ .origin = o, .code = .borrow_mut },
             },
-            .raw_ref => |r| if (r.mutability == .mut and !(try reach(&s, r.place)).changes()) return .{ .origin = o, .code = .borrow_mut },
+            .raw_ref => |r| if (r.mutability == .mut and !(try reach(&s, r.place)).changes())
+                return .{ .origin = o, .code = .borrow_mut },
             else => {},
         }
         // Whether a whole local is assigned twice is a question for `init`.
@@ -36,6 +38,7 @@ const Reach = struct {
     declared: bool,
     /// Behind a shared reference or a `*const`.
     shared: bool = false,
+
     fn changes(r: Reach) bool {
         return r.declared and !r.shared;
     }

@@ -5,11 +5,18 @@ const toml = @import("toml.zig");
 const A = std.mem.Allocator;
 const S = m.S;
 const Table = toml.Table;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const testing = std.testing;
+
+const workspace_key = "workspace";
+const package_key = "package";
 const Kind = @FieldType(m.Dep, "kind");
 
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
+
 fn boolean(t: Table, key: S) !?bool {
     const field = t.field(key) orelse return null;
     if (!field.quoted and field.array == null) {
@@ -54,35 +61,57 @@ const DepError = A.Error || error{
     DependencyFeatures,
     DependencyVersionString,
 };
+
 fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep {
     const name = t.path[t.path.len - 1];
-    const from_workspace = try boolean(t, "workspace") orelse false;
-    var d: m.Dep = if (from_workspace) try (inherited orelse return error.NeedWorkspace).get(a, name) else .{ .name = name, .package = name };
+    const from_workspace = try boolean(t, workspace_key) orelse false;
+    var d: m.Dep = if (from_workspace)
+        try (inherited orelse return error.NeedWorkspace).get(a, name)
+    else
+        .{ .name = name, .package = name };
     if (t.field("git")) |url| {
-        if (from_workspace or t.field("path") != null or !url.quoted or url.value.len == 0 or std.mem.indexOfAny(u8, url.value, "?#") != null) return error.InvalidGitDependency;
-        d.git = try std.mem.concat(a, u8, &.{ "git+", url.value });
+        if (from_workspace or
+            t.field("path") != null or
+            !url.quoted or
+            url.value.len == 0 or
+            mem.indexOfAny(u8, url.value, "?#") != null)
+        {
+            return error.InvalidGitDependency;
+        }
+        d.git = try mem.concat(a, u8, &.{ "git+", url.value });
     }
-    for ([_]S{ "tag", "branch", "rev" }) |key| if (t.field(key)) |value| {
-        const source = d.git orelse return error.InvalidGitDependency;
-        if (from_workspace or !value.quoted or value.value.len == 0 or std.mem.indexOfAny(u8, value.value, "&#") != null or std.mem.indexOfScalar(u8, source, '?') != null) return error.InvalidGitDependency;
-        d.git = try std.mem.concat(a, u8, &.{ source, "?", key, "=", value.value });
-    };
+    for ([_]S{ "tag", "branch", "rev" }) |key| {
+        if (t.field(key)) |value| {
+            const source = d.git orelse return error.InvalidGitDependency;
+            if (from_workspace or
+                !value.quoted or
+                value.value.len == 0 or
+                mem.indexOfAny(u8, value.value, "&#") != null or
+                mem.indexOfScalar(u8, source, '?') != null)
+            {
+                return error.InvalidGitDependency;
+            }
+            d.git = try mem.concat(a, u8, &.{ source, "?", key, "=", value.value });
+        }
+    }
     if (t.get("registry") != null or t.get("registry-index") != null) return error.AlternateRegistry;
     if (t.field("artifact") != null) return error.ArtifactDependency;
-    if (t.get("package")) |s| {
+    if (t.get(package_key)) |s| {
         d.package = s;
         d.renamed = true;
     }
     if (t.get("version")) |s| d.req = s;
     if (t.get("path")) |s| d.path = try std.fs.path.resolveAlloc(a, &.{ dir, s });
     if (d.git != null and d.path != null) return error.InvalidGitDependency;
-    if (!from_workspace and t.get("version") == null and d.path == null and d.git == null) return error.MissingDependencySource;
+    if (!from_workspace and t.get("version") == null and d.path == null and d.git == null) {
+        return error.MissingDependencySource;
+    }
     if (try boolean(t, "optional")) |b| d.optional = b;
     const default_features = try boolean(t, "default-features") orelse try boolean(t, "default_features");
     if (default_features) |b| d.default_features = b or (from_workspace and d.default_features);
     if (t.field("features")) |f| {
         const items = f.array orelse return error.DependencyFeatures;
-        d.features = if (d.features.len == 0) items else try std.mem.concat(a, S, &.{ d.features, items });
+        d.features = if (d.features.len == 0) items else try mem.concat(a, S, &.{ d.features, items });
     }
     return d;
 }
@@ -95,7 +124,7 @@ fn shorthand(f: toml.Field) !m.Dep {
 fn defaults(a: A, tables: []const Table, dir: S) !Inherited {
     var out: Inherited = .{ .dir = dir };
     for (tables) |t| {
-        if (t.path.len < 2 or !eq(t.path[0], "workspace") or !eq(t.path[1], "dependencies")) continue;
+        if (t.path.len < 2 or !eq(t.path[0], workspace_key) or !eq(t.path[1], "dependencies")) continue;
         if (t.path.len == 2) {
             for (t.fields) |f| try out.map.put(a, f.key, .{ .short = f });
         } else if (t.path.len == 3) {
@@ -109,12 +138,16 @@ fn packageTable(a: A, tables: []const Table, workspace: []const Table) !Table {
     var base: ?Table = null;
     var inherited: Table = .{ .path = &.{} };
     for (workspace) |t| {
-        if (t.path.len == 2 and eq(t.path[0], "workspace") and eq(t.path[1], "package")) inherited = t;
+        if (t.path.len == 2 and eq(t.path[0], workspace_key) and eq(t.path[1], package_key)) inherited = t;
     }
-    var fields: std.ArrayList(toml.Field) = .empty;
+    var fields: ArrayList(toml.Field) = .empty;
     for (tables) |t| {
-        if (t.is("package") or t.is("project")) base = t;
-        if (t.path.len == 2 and eq(t.path[0], "package") and !eq(t.path[1], "metadata") and (try boolean(t, "workspace") orelse false)) {
+        if (t.is(package_key) or t.is("project")) base = t;
+        if (t.path.len == 2 and
+            eq(t.path[0], package_key) and
+            !eq(t.path[1], "metadata") and
+            (try boolean(t, workspace_key) orelse false))
+        {
             try fields.append(a, inherited.field(t.path[1]) orelse return error.MissingWorkspaceField);
         }
     }
@@ -125,37 +158,62 @@ fn packageTable(a: A, tables: []const Table, workspace: []const Table) !Table {
 }
 
 pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
-    var out: std.ArrayList(m.Env) = .empty;
+    var out: ArrayList(m.Env) = .empty;
     try out.append(a, .{ .name = "CARGO_MANIFEST_DIR", .value = p.dir });
     try out.append(a, .{ .name = "CARGO_MANIFEST_PATH", .value = try std.fs.path.join(a, &.{ p.dir, "Cargo.toml" }) });
     try out.append(a, .{ .name = "CARGO_PKG_NAME", .value = p.name });
     try out.append(a, .{ .name = "CARGO_PKG_VERSION", .value = p.version });
     const version = try @import("semver.zig").Version.parse(p.version);
-    const no_build = p.version[0 .. std.mem.indexOfScalar(u8, p.version, '+') orelse p.version.len];
-    const dash = std.mem.indexOfScalar(u8, no_build, '-');
-    var nums = std.mem.splitScalar(u8, no_build[0 .. dash orelse no_build.len], '.');
+    const no_build = p.version[0 .. mem.indexOfScalar(u8, p.version, '+') orelse p.version.len];
+    const dash = mem.indexOfScalar(u8, no_build, '-');
+    var nums = mem.splitScalar(u8, no_build[0 .. dash orelse no_build.len], '.');
     inline for (.{ "MAJOR", "MINOR", "PATCH" }) |part| {
-        try out.append(a, .{ .name = "CARGO_PKG_VERSION_" ++ part, .value = nums.next() orelse return error.ManifestVersion });
+        try out.append(a, .{
+            .name = "CARGO_PKG_VERSION_" ++ part,
+            .value = nums.next() orelse return error.ManifestVersion,
+        });
     }
     try out.append(a, .{ .name = "CARGO_PKG_VERSION_PRE", .value = version.pre });
-    try out.append(a, .{ .name = "CARGO_PKG_AUTHORS", .value = try std.mem.join(a, ":", t.list("authors") orelse &.{}) });
-    inline for (.{ "description", "homepage", "repository", "license", "license-file", "readme", "rust-version" }, .{ "DESCRIPTION", "HOMEPAGE", "REPOSITORY", "LICENSE", "LICENSE_FILE", "README", "RUST_VERSION" }) |key, suffix| {
+    try out.append(a, .{ .name = "CARGO_PKG_AUTHORS", .value = try mem.join(a, ":", t.list("authors") orelse &.{}) });
+    inline for (.{
+        "description",
+        "homepage",
+        "repository",
+        "license",
+        "license-file",
+        "readme",
+        "rust-version",
+    }, .{
+        "DESCRIPTION",
+        "HOMEPAGE",
+        "REPOSITORY",
+        "LICENSE",
+        "LICENSE_FILE",
+        "README",
+        "RUST_VERSION",
+    }) |key, suffix| {
         const f = t.field(key);
-        try out.append(a, .{ .name = "CARGO_PKG_" ++ suffix, .value = if (f != null and f.?.quoted) f.?.value else "" });
+        try out.append(a, .{
+            .name = "CARGO_PKG_" ++ suffix,
+            .value = if (f != null and f.?.quoted) f.?.value else "",
+        });
     }
     return out.items;
 }
 
 /// Whether the package has the lints of its workspace.
 fn inherits(tables: []const Table) bool {
-    for (tables) |t| if (t.is("lints")) if (t.get("workspace")) |x| return eq(x, "true");
+    for (tables) |t| if (t.is("lints")) if (t.get(workspace_key)) |x| return eq(x, "true");
     return false;
 }
 
 /// `[lints.rust]`, or `[workspace.lints.rust]`. A lint has a level or a table with one.
 fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
     for (tables) |t| {
-        const path = if (of_workspace) (if (t.path.len != 0 and eq(t.path[0], "workspace")) t.path[1..] else continue) else t.path;
+        const path = if (of_workspace)
+            (if (t.path.len != 0 and eq(t.path[0], workspace_key)) t.path[1..] else continue)
+        else
+            t.path;
         if (path.len < 2 or !eq(path[0], "lints") or !eq(path[1], "rust")) continue;
         for (t.fields) |field| {
             const name = switch (path.len) {
@@ -186,9 +244,11 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
         .rust_version = pkg.get("rust-version"),
     };
     var resolver = pkg.get("resolver");
-    for (ws) |t| if (t.is("workspace")) {
-        resolver = t.get("resolver") orelse resolver;
-    };
+    for (ws) |t| {
+        if (t.is(workspace_key)) {
+            resolver = t.get("resolver") orelse resolver;
+        }
+    }
     if (resolver) |s| {
         if (s.len != 1 or s[0] < '1' or s[0] > '3') return error.ManifestResolver;
         p.resolver = s[0] - '0';
@@ -198,16 +258,18 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
         .rust2015, .rust2018 => 1,
     };
 
-    var deps: std.ArrayList(m.Dep) = .empty;
-    var features: std.ArrayList(m.Feature) = .empty;
+    var deps: ArrayList(m.Dep) = .empty;
+    var features: ArrayList(m.Feature) = .empty;
     var inherited: ?Inherited = null;
     for (tables) |t| {
         if (t.is("features")) {
-            for (t.fields) |f| try features.append(a, .{ .name = f.key, .values = f.array orelse return error.ManifestFeatureArray });
+            for (t.fields) |f| {
+                try features.append(a, .{ .name = f.key, .values = f.array orelse return error.ManifestFeatureArray });
+            }
             continue;
         }
         if (t.is("replace")) return error.DependencyReplace;
-        if (t.path.len == 3 and eq(t.path[0], "package") and eq(t.path[1], "metadata") and eq(t.path[2], "blaze")) {
+        if (t.path.len == 3 and eq(t.path[0], package_key) and eq(t.path[1], "metadata") and eq(t.path[2], "blaze")) {
             if (t.field("build-reads")) |f| p.wanted_reads = f.array orelse return error.InvalidBuildReads;
             if (t.field("test-writes")) |f| p.wanted_test_writes = f.array orelse return error.InvalidTestWrites;
             continue;
@@ -226,7 +288,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
                 try deps.append(a, d);
             }
         } else if (t.path.len == i + 2) {
-            if (t.field("workspace") != null and inherited == null) inherited = try defaults(a, ws, workspace_dir);
+            if (t.field(workspace_key) != null and inherited == null) inherited = try defaults(a, ws, workspace_dir);
             var d = try readDep(a, t, dir, if (inherited) |*map| map else null);
             d.kind = kind;
             d.target = target;
@@ -246,7 +308,7 @@ pub fn parse(a: A, src: S, dir: S, workspace: ?S) !m.Package {
 }
 
 test "rust.package a manifest lets numbers wrap that their type cannot hold" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const package = "[package]\nname='a'\n";
@@ -263,17 +325,21 @@ test "rust.package a manifest lets numbers wrap that their type cannot hold" {
         .{ "[lints.rust]\nunused = 'allow'", null, .wrong },
         .{ "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
         .{ "[lints]\nworkspace = true", ws, .allowed },
-        .{ "[lints]\nworkspace = true", "[workspace.lints.rust]\noverflowing_literals = 'forbid'\nunsafe_code = 'forbid'\n", .forbidden },
+        .{
+            "[lints]\nworkspace = true",
+            "[workspace.lints.rust]\noverflowing_literals = 'forbid'\nunsafe_code = 'forbid'\n",
+            .forbidden,
+        },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        const parsed = try parse(a, try std.mem.concat(a, u8, &.{ package, case[0] }), "a", case[1]);
-        try std.testing.expectEqual(case[2], parsed.overflowing);
-        try std.testing.expectEqual(eq(case[0], "[lints]\nworkspace = true"), parsed.unchecked_lints);
+        const parsed = try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1]);
+        try testing.expectEqual(case[2], parsed.overflowing);
+        try testing.expectEqual(eq(case[0], "[lints]\nworkspace = true"), parsed.unchecked_lints);
     }
 }
 
 test "rust.package inherited and targeted manifest forms" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ws = try toml.parse(a,
@@ -298,7 +364,7 @@ test "rust.package inherited and targeted manifest forms" {
         \\         "alias?/more",]
     );
     const p = try parseTables(a, local, "/w/app", ws, "/w");
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(3, p.resolver);
     try t.expectEqual(3, p.deps.len);
     const alias = p.deps[1];
@@ -311,11 +377,19 @@ test "rust.package inherited and targeted manifest forms" {
 }
 
 test "rust.ext_types inherited edition and invalid versions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const pkg = "[package]\nname='sample'\n";
-    const p = try parse(arena.allocator(), pkg ++ "edition.workspace=true", ".", "[workspace.package]\nedition='blaze-2026.11'");
-    try std.testing.expectEqual(.blaze, p.edition);
-    try std.testing.expectEqual(3, p.resolver);
-    try std.testing.expectError(error.ManifestEdition, parse(arena.allocator(), pkg ++ "edition='blaze-2026.12'", ".", null));
+    const p = try parse(
+        arena.allocator(),
+        pkg ++ "edition.workspace=true",
+        ".",
+        "[workspace.package]\nedition='blaze-2026.11'",
+    );
+    try testing.expectEqual(.blaze, p.edition);
+    try testing.expectEqual(3, p.resolver);
+    try testing.expectError(
+        error.ManifestEdition,
+        parse(arena.allocator(), pkg ++ "edition='blaze-2026.12'", ".", null),
+    );
 }

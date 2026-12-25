@@ -1,6 +1,9 @@
 //! Near duplicates among distinct function bodies, by sets of five-token shingles.
 const std = @import("std");
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const testing = std.testing;
 const none = std.math.maxInt(usize);
 
 pub const Pair = struct {
@@ -33,12 +36,12 @@ fn shingles(out: []u64, tokens: []const u64) usize {
         // declaration renumbers later identifiers, but not their local equalities.
         const window = tokens[i..][0..5];
         for (window, 0..) |word, j| {
-            const local: u64 = if (word < 1 << 32) std.mem.findScalar(u64, window[0..j], word) orelse j else word;
-            std.mem.writeInt(u64, bytes[j * 8 ..][0..8], local, .little);
+            const local: u64 = if (word < 1 << 32) mem.findScalar(u64, window[0..j], word) orelse j else word;
+            mem.writeInt(u64, bytes[j * 8 ..][0..8], local, .little);
         }
         hash.* = std.hash.Wyhash.hash(0, &bytes);
     }
-    std.mem.sortUnstable(u64, out, {}, std.sort.asc(u64));
+    mem.sortUnstable(u64, out, {}, std.sort.asc(u64));
     var n: usize = 0;
     for (out) |hash| {
         if (n != 0 and out[n - 1] == hash) continue;
@@ -86,15 +89,15 @@ fn rareFirst(a: A, hashes: []u64, sets: []const Set) !void {
     for (sets) |set| {
         const keys = hashes[set.start..][0..set.len];
         for (keys) |*key| key.* = ranks.get(key.*).?;
-        std.mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
+        mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
     }
 }
 
 /// Returns pairs in input index order. The caller owns the slice.
 pub fn pairs(a: A, sequences: []const []const u64) ![]Pair {
-    var hashes: std.ArrayList(u64) = .empty;
+    var hashes: ArrayList(u64) = .empty;
     defer hashes.deinit(a);
-    var sets: std.ArrayList(Set) = .empty;
+    var sets: ArrayList(Set) = .empty;
     defer sets.deinit(a);
     for (sequences, 0..) |tokens, id| {
         if (tokens.len < 36) continue;
@@ -108,13 +111,13 @@ pub fn pairs(a: A, sequences: []const []const u64) ![]Pair {
         try sets.append(a, .{ .id = id, .start = start, .len = len });
     }
     try rareFirst(a, hashes.items, sets.items);
-    std.mem.sortUnstable(Set, sets.items, {}, Set.shorter);
+    mem.sortUnstable(Set, sets.items, {}, Set.shorter);
 
     var heads: std.AutoHashMapUnmanaged(u64, usize) = .empty;
     defer heads.deinit(a);
-    var postings: std.ArrayList(Posting) = .empty;
+    var postings: ArrayList(Posting) = .empty;
     defer postings.deinit(a);
-    var found: std.ArrayList(Pair) = .empty;
+    var found: ArrayList(Pair) = .empty;
     errdefer found.deinit(a);
     for (sets.items, 0..) |cur, row| {
         const x = hashes.items[cur.start..][0..cur.len];
@@ -135,56 +138,60 @@ pub fn pairs(a: A, sequences: []const []const u64) ![]Pair {
                 prev.seen = row;
                 const y = hashes.items[prev.start..][0..prev.len];
                 const score = percent(x, y, pos, hit.pos) orelse continue;
-                try found.append(a, .{ .left = @min(cur.id, prev.id), .right = @max(cur.id, prev.id), .percent = score });
+                try found.append(a, .{
+                    .left = @min(cur.id, prev.id),
+                    .right = @max(cur.id, prev.id),
+                    .percent = score,
+                });
             }
             head.value_ptr.* = postings.items.len;
             try postings.append(a, .{ .set = row, .pos = pos, .next = first });
         }
     }
-    std.mem.sortUnstable(Pair, found.items, {}, Pair.before);
+    mem.sortUnstable(Pair, found.items, {}, Pair.before);
     return found.toOwnedSlice(a);
 }
 
 const literal: u64 = 1 << 63;
 
 test "near pairs include exactly 70 percent once and reject a one-token larger shift" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var t: [105]u64 = undefined;
     for (&t, 0..) |*v, i| v.* = literal | i;
     const result = try pairs(a, &.{ t[0..89], t[15..104], t[16..105] });
     defer a.free(result);
     // 85 distinct shingles each. Overlaps of 70/100, 69/101 and 84/86.
-    try std.testing.expectEqualSlices(Pair, &.{
+    try testing.expectEqualSlices(Pair, &.{
         .{ .left = 0, .right = 1, .percent = 70 },
         .{ .left = 1, .right = 2, .percent = 97 },
     }, result);
 }
 
 test "near pairs ignore boilerplate and count a repeated shingle once" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var t: [144]u64 = undefined;
     for (&t, 0..) |*v, i| v.* = literal | (i % 32);
     var repeated: [144]u64 = undefined;
     for (&repeated, 0..) |*v, i| v.* = literal | (i % 31);
     const result = try pairs(a, &.{ &repeated, &t, repeated[0..90], t[0..80] });
     defer a.free(result);
-    try std.testing.expectEqualSlices(Pair, &.{.{ .left = 1, .right = 3, .percent = 100 }}, result);
+    try testing.expectEqualSlices(Pair, &.{.{ .left = 1, .right = 3, .percent = 100 }}, result);
 }
 
 test "near pairs length cutoff is inclusive and preserves input indices" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var t: [144]u64 = undefined;
     for (&t, 0..) |*v, i| v.* = literal | i;
     const result = try pairs(a, &.{ &t, t[0..101], t[0..102] });
     defer a.free(result);
-    try std.testing.expectEqualSlices(Pair, &.{
+    try testing.expectEqualSlices(Pair, &.{
         .{ .left = 0, .right = 2, .percent = 70 },
         .{ .left = 1, .right = 2, .percent = 98 },
     }, result);
 }
 
 test "near pairs preserve repeated identifiers after a new first use" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var original: [100]u64 = undefined;
     var inserted: [101]u64 = undefined;
     var distinct: [100]u64 = undefined;
@@ -197,11 +204,11 @@ test "near pairs preserve repeated identifiers after a new first use" {
     }
     const result = try pairs(a, &.{ &original, &inserted, &distinct });
     defer a.free(result);
-    try std.testing.expectEqualSlices(Pair, &.{.{ .left = 0, .right = 1, .percent = 98 }}, result);
+    try testing.expectEqualSlices(Pair, &.{.{ .left = 0, .right = 1, .percent = 98 }}, result);
 }
 
 test "near pairs agree with exhaustive Jaccard across lengths, edits and repetitions" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var bodies: [32][140]u64 = undefined;
     var sequences: [bodies.len][]const u64 = undefined;
     var scratch: [bodies.len][136]u64 = undefined;
@@ -226,14 +233,14 @@ test "near pairs agree with exhaustive Jaccard across lengths, edits and repetit
         for (sets[left + 1 ..], left + 1..) |y, right| {
             if (y.len < 32) continue;
             var shared: usize = 0;
-            for (x) |h| shared += @intFromBool(std.mem.findScalar(u64, y, h) != null);
+            for (x) |h| shared += @intFromBool(mem.findScalar(u64, y, h) != null);
             const score = 100 * shared / (x.len + y.len - shared);
             if (score < 70) continue;
-            try std.testing.expect(matches < actual.len);
-            try std.testing.expectEqual(Pair{ .left = left, .right = right, .percent = score }, actual[matches]);
+            try testing.expect(matches < actual.len);
+            try testing.expectEqual(Pair{ .left = left, .right = right, .percent = score }, actual[matches]);
             matches += 1;
         }
     }
-    try std.testing.expect(matches > 0);
-    try std.testing.expectEqual(matches, actual.len);
+    try testing.expect(matches > 0);
+    try testing.expectEqual(matches, actual.len);
 }

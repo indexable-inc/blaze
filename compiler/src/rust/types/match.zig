@@ -32,7 +32,14 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
     const gf = ts.flags(g);
     if (!pf.has_param) {
         if (p == g) return .yes;
-        if (!pf.has_alias and !pf.has_err and !gf.has_err and !gf.has_infer and !(table.erased and pf.has_region and p != Term.re_erased)) return .no;
+        if (!pf.has_alias and
+            !pf.has_err and
+            !gf.has_err and
+            !gf.has_infer and
+            !(table.erased and pf.has_region and p != Term.re_erased))
+        {
+            return .no;
+        }
     }
     // Unification accepts an error without learning from it: a parameter
     // that met only errors stays open.
@@ -115,9 +122,11 @@ pub const Shape = packed struct(u64) {
         const items = table.ts.items(args);
         var out: u64 = 0;
         for (items[0..@min(items.len, 3)], 0..) |arg, i| out |= @as(u64, head(table, arg.term())) << @intCast(16 * i);
-        if (items.len != 0) if (child(table.ts, table.shallow(items[0].term()))) |t| {
-            out |= @as(u64, head(table, t)) << 48;
-        };
+        if (items.len != 0) {
+            if (child(table.ts, table.shallow(items[0].term()))) |t| {
+                out |= @as(u64, head(table, t)) << 48;
+            }
+        }
         return .{ .lanes = out };
     }
 
@@ -184,18 +193,38 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
         r: std.Random,
         vars: []const Term,
         params: bool,
+
         fn make(g: @This(), depth: u32) anyerror!Term {
             const defs = [_]@import("../ids.zig").Def{ .fromRaw(5), .fromRaw(9) };
             return switch (g.r.uintLessThan(u8, if (depth == 0) 5 else 13)) {
                 0 => .prim(.u8),
                 1 => .prim(.f32),
-                2, 3 => if (g.params) try g.ts.make(.{ .param = .{ .index = g.r.uintLessThan(u32, 3), .name = .empty } }) else if (g.vars.len != 0) g.vars[g.r.uintLessThan(usize, g.vars.len)] else .unit,
+                2, 3 => if (g.params)
+                    try g.ts.make(.{ .param = .{ .index = g.r.uintLessThan(u32, 3), .name = .empty } })
+                else if (g.vars.len != 0)
+                    g.vars[g.r.uintLessThan(usize, g.vars.len)]
+                else
+                    .unit,
                 4 => if (g.r.uintLessThan(u8, 12) == 0) .err else .prim(.str),
-                5, 6 => try g.ts.make(.{ .ref = .{ .region = if (g.r.boolean()) .re_static else .re_erased, .ty = try g.make(depth - 1), .mutability = if (g.r.boolean()) .mut else .not } }),
+                5, 6 => try g.ts.make(.{ .ref = .{
+                    .region = if (g.r.boolean()) .re_static else .re_erased,
+                    .ty = try g.make(depth - 1),
+                    .mutability = if (g.r.boolean()) .mut else .not,
+                } }),
                 7 => try g.ts.make(.{ .slice = .{ .elem = try g.make(depth - 1) } }),
-                8, 9 => try g.ts.make(.{ .tuple = .{ .elems = try g.ts.list(&.{ .of(.ty, try g.make(depth - 1)), .of(.ty, try g.make(depth - 1)) }) } }),
-                10 => try g.ts.make(.{ .alias = .{ .kind = .projection, .def = defs[0], .args = try g.ts.list(&.{.of(.ty, try g.make(depth - 1))}) } }),
-                else => try g.ts.make(.{ .adt = .{ .def = defs[g.r.uintLessThan(usize, 2)], .args = try g.ts.list(&.{.of(.ty, try g.make(depth - 1))}) } }),
+                8, 9 => try g.ts.make(.{ .tuple = .{ .elems = try g.ts.list(&.{
+                    .of(.ty, try g.make(depth - 1)),
+                    .of(.ty, try g.make(depth - 1)),
+                }) } }),
+                10 => try g.ts.make(.{ .alias = .{
+                    .kind = .projection,
+                    .def = defs[0],
+                    .args = try g.ts.list(&.{.of(.ty, try g.make(depth - 1))}),
+                } }),
+                else => try g.ts.make(.{ .adt = .{
+                    .def = defs[g.r.uintLessThan(usize, 2)],
+                    .args = try g.ts.list(&.{.of(.ty, try g.make(depth - 1))}),
+                } }),
             };
         }
     };
@@ -208,7 +237,14 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
         const gg: Gen = .{ .ts = ts, .r = r, .vars = if (i % 2 == 0) &.{} else &vars, .params = false };
         const pattern = try ts.list(&.{ .of(.ty, try pg.make(2)), .of(.ty, try pg.make(1)) });
         // Half of the goals are instances, with a chance that one part differs.
-        const goal = if (i % 3 == 0) try ts.list(&.{ .of(.ty, try gg.make(2)), .of(.ty, try gg.make(1)) }) else try fold.subst(ts, pattern, try ts.list(&.{ .of(.ty, try gg.make(1)), .of(.ty, try gg.make(1)), .of(.ty, try gg.make(0)) }));
+        const goal = if (i % 3 == 0)
+            try ts.list(&.{ .of(.ty, try gg.make(2)), .of(.ty, try gg.make(1)) })
+        else
+            try fold.subst(
+                ts,
+                pattern,
+                try ts.list(&.{ .of(.ty, try gg.make(1)), .of(.ty, try gg.make(1)), .of(.ty, try gg.make(0)) }),
+            );
         var bound: [3]?Arg = @splat(null);
         const answer = header(&table, pattern, goal, &bound);
         seen[@backingInt(answer)] += 1;
@@ -235,7 +271,9 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
             .no => try t.expect(!real),
             .yes => {
                 try t.expect(real);
-                for (bound, fresh) |b, v| if (b) |x| try t.expectEqual(try table.resolve(x.term()), try table.resolve(v.term()));
+                for (bound, fresh) |b, v| {
+                    if (b) |x| try t.expectEqual(try table.resolve(x.term()), try table.resolve(v.term()));
+                }
             },
         }
     }

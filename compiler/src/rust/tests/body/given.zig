@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing = std.testing;
 const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
 
 const prelude = " #[lang=\"copy\"] trait Copy{} impl Copy for i32{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);}" ++
@@ -27,51 +28,63 @@ test "rust.ext_types a using parameter comes from its scope or is refused" {
         .{ "fn f()->i32{with log=Log(1){inner()}} fn inner()->i32{read(0)}", "missing_capability &Log" },
         .{ "fn f()->i32{let p:fn(i32)->i32=read; 0}", "mismatched_types" },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n{?s}\n", .{ case[0], out.fault });
-        const r = @import("../../compile.zig").singleEdition(a, try std.mem.concat(a, u8, &.{ head, case[0], prelude, main }), null, &out, .blaze);
+        const r = @import("../../compile.zig").singleEdition(
+            a,
+            try std.mem.concat(a, u8, &.{ head, case[0], prelude, main }),
+            null,
+            &out,
+            .blaze,
+        );
         if (case[1]) |want| {
             if (r) |_| return error.Accepted else |_| {}
-            try std.testing.expect(std.mem.startsWith(u8, out.fault orelse "", want));
+            try testing.expect(std.mem.startsWith(u8, out.fault orelse "", want));
         } else try r;
     }
 }
 
 test "rust.ext_types a using parameter runs with the value in scope" {
     const run = @import("../programs.zig").expectSourceIn;
-    inline for (.{ .blaze, .rust2024 }) |edition| for ([_]struct { []const u8, i32 }{
-        .{ "fn f()->i32{with log=Log(7){read(0)}}", 7 },
-        .{ "fn f()->i32{let l=Log(7); let a=with log=&l{read(0)}; l.0}", 7 },
-        .{ "fn f()->i32{with log=Log(7),net=Net(4){both(0)}}", 7 },
-        .{ "fn f()->i32{with log=Log(7){with log=Log(8){read(0)}}}", 8 },
-        .{ "fn f()->i32{with log=Log(7){with net=Net(8){both(0)}}}", 7 },
-        .{ "fn f()->i32{let mut l=Log(7); with log=&mut l{set(3); set(5)}; l.0}", 5 },
-        .{ "fn f()->i32{with mut log=Log(7){set(9); read(0)}}", 9 },
-        .{ "fn f()->i32{let s=S; with log=Log(6){s.m(1)}}", 6 },
-        .{ "fn f()->i32{let s=S; with log=Log(6){deep(&s)}}", 6 },
-        .{ "fn f()->i32{with log=Log(6){let g=|x:i32|read(x); g(1)}}", 6 },
-    }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        var buf: [4096]u8 = undefined;
-        try run(edition, try std.fmt.bufPrint(&buf, "{s}{s}", .{ case[0], prelude }), case[1]);
-    };
+    inline for (.{ .blaze, .rust2024 }) |edition| {
+        for ([_]struct { []const u8, i32 }{
+            .{ "fn f()->i32{with log=Log(7){read(0)}}", 7 },
+            .{ "fn f()->i32{let l=Log(7); let a=with log=&l{read(0)}; l.0}", 7 },
+            .{ "fn f()->i32{with log=Log(7),net=Net(4){both(0)}}", 7 },
+            .{ "fn f()->i32{with log=Log(7){with log=Log(8){read(0)}}}", 8 },
+            .{ "fn f()->i32{with log=Log(7){with net=Net(8){both(0)}}}", 7 },
+            .{ "fn f()->i32{let mut l=Log(7); with log=&mut l{set(3); set(5)}; l.0}", 5 },
+            .{ "fn f()->i32{with mut log=Log(7){set(9); read(0)}}", 9 },
+            .{ "fn f()->i32{let s=S; with log=Log(6){s.m(1)}}", 6 },
+            .{ "fn f()->i32{let s=S; with log=Log(6){deep(&s)}}", 6 },
+            .{ "fn f()->i32{with log=Log(6){let g=|x:i32|read(x); g(1)}}", 6 },
+        }) |case| {
+            errdefer std.debug.print("{s}\n", .{case[0]});
+            var buf: [4096]u8 = undefined;
+            try run(edition, try std.fmt.bufPrint(&buf, "{s}{s}", .{ case[0], prelude }), case[1]);
+        }
+    }
     try run(.rust2024, "fn f()->i32{at(read)} fn at(p:fn(i32,&Log)->i32)->i32{let l=Log(3); p(0,&l)}" ++ prelude, 3);
 }
 
 test "rust.ext_types using and with are refused by name where they have no meaning" {
     const items = @import("../solve.zig").items;
-    const log = " #[lang=\"sized\"] trait Sized{} struct S; struct Log; trait Tr{fn t(&self) using log:&Log;} impl Tr for S";
-    try std.testing.expectEqual(null, try items("fn f(){}" ++ log ++ "{fn t(&self) using log:&Log{}}"));
+    const log =
+        " #[lang=\"sized\"] trait Sized{} struct S; struct Log; trait Tr{fn t(&self) using log:&Log;} impl Tr for S";
+    try testing.expectEqual(null, try items("fn f(){}" ++ log ++ "{fn t(&self) using log:&Log{}}"));
     for ([_][]const u8{ "{fn t(&self,log:&Log){}}", "{fn t(&self){}}" }, [_][]const u8{
         "the trait and the impl hide different parameters behind `using`", "E0050",
     }) |body, want| {
         var buf: [1024]u8 = undefined;
-        try std.testing.expectEqualStrings(want, (try items(try std.fmt.bufPrint(&buf, "fn f(){{}}{s}{s}", .{ log, body }))).?);
+        try testing.expectEqualStrings(
+            want,
+            (try items(try std.fmt.bufPrint(&buf, "fn f(){{}}{s}{s}", .{ log, body }))).?,
+        );
     }
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var symbols: @import("../../symbols.zig").Symbols = undefined;
@@ -82,6 +95,6 @@ test "rust.ext_types using and with are refused by name where they have no meani
     }) |case| {
         const tokens = try @import("../../syntax/source.zig").lex(a, &symbols, case[0], .rust2024);
         const tree = (try @import("../../syntax/parse.zig").parseFull(a, &tokens)).tree;
-        try std.testing.expectEqualStrings(case[1], if (tree.faults().len == 0) "accepted" else tree.faults()[0].message);
+        try testing.expectEqualStrings(case[1], if (tree.faults().len == 0) "accepted" else tree.faults()[0].message);
     }
 }

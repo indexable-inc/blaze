@@ -11,6 +11,7 @@ const virtual = @import("virtual.zig");
 const A = std.mem.Allocator;
 const Image = constants.Image;
 const ImageId = constants.ImageId;
+const mem = std.mem;
 
 pub const Problem = enum {
     uninitialized,
@@ -98,8 +99,23 @@ pub const Known = struct {
     origins: struct { plans: reads.Origins(ty.Ty) = .{}, seen: reads.Origins(Place) = .{} } = .{},
 };
 
-pub fn check(a: A, known: *Known, cache: anytype, pool: *const constants.Pool, root: ImageId, t: ty.Ty, owner: Owner) anyerror!?Fault {
-    var walk: Walk(@TypeOf(cache)) = .{ .a = a, .known = known, .cache = cache, .pool = pool, .first = root, .owner = owner };
+pub fn check(
+    a: A,
+    known: *Known,
+    cache: anytype,
+    pool: *const constants.Pool,
+    root: ImageId,
+    t: ty.Ty,
+    owner: Owner,
+) anyerror!?Fault {
+    var walk: Walk(@TypeOf(cache)) = .{
+        .a = a,
+        .known = known,
+        .cache = cache,
+        .pool = pool,
+        .first = root,
+        .owner = owner,
+    };
     defer walk.waiting.deinit(a);
     walk.run(root, t) catch |err| {
         // Some of what is listed was not looked at.
@@ -154,7 +170,9 @@ fn Walk(comptime Cache: type) type {
         fn list(w: *Self, types: anytype, offsets: []const u64) ![]const Field {
             if (types.len != offsets.len) return error.InvalidRecord;
             const out = try w.cache.arena.alloc(Field, types.len);
-            for (types, offsets, out) |t, offset, *to| to.* = .{ .offset = offset, .t = if (@TypeOf(t) == ty.Arg) t.term() else t };
+            for (types, offsets, out) |t, offset, *to| {
+                to.* = .{ .offset = offset, .t = if (@TypeOf(t) == ty.Arg) t.term() else t };
+            }
             return out;
         }
 
@@ -186,18 +204,35 @@ fn Walk(comptime Cache: type) type {
                 },
                 .arbitrary_int => return .{ .layout = l, .what = .number, .free = l.niche.width == 0 },
                 .pattern => |p| {
-                    if (ts.tag(p.ty) == .ptr) return .{ .layout = l, .what = .{ .raw = .{ .to = ts.get(p.ty).ptr.ty, .non_null = true } } };
+                    if (ts.tag(p.ty) == .ptr) {
+                        return .{ .layout = l, .what = .{ .raw = .{ .to = ts.get(p.ty).ptr.ty, .non_null = true } } };
+                    }
                     return .{ .layout = l, .what = .number };
                 },
-                .ptr => |x| return .{ .layout = l, .what = .{ .raw = .{ .to = x.ty, .non_null = false } }, .free = l.class == .scalar },
-                .ref => |r| return .{ .layout = l, .what = .{ .safe = .{ .to = r.ty, .kind = if (r.mutability == .mut) .mutable else .shared } } },
+                .ptr => |x| return .{
+                    .layout = l,
+                    .what = .{ .raw = .{ .to = x.ty, .non_null = false } },
+                    .free = l.class == .scalar,
+                },
+                .ref => |r| return .{
+                    .layout = l,
+                    .what = .{ .safe = .{ .to = r.ty, .kind = if (r.mutability == .mut) .mutable else .shared } },
+                },
                 .fn_ptr => return .{ .layout = l, .what = .function },
                 .fn_def => return .{ .layout = l, .what = .open, .free = true },
                 .foreign, .coroutine => return .{ .layout = l, .what = .open },
                 .dynamic => return .{ .layout = l, .what = .object },
                 .array => |x| {
                     const elem = try w.plan(x.elem);
-                    return .{ .layout = l, .what = .{ .array = .{ .elem = x.elem, .len = try @import("../layout/query.zig").length(ts, x.len) } }, .free = elem.free, .cells = elem.cells };
+                    return .{
+                        .layout = l,
+                        .what = .{ .array = .{
+                            .elem = x.elem,
+                            .len = try @import("../layout/query.zig").length(ts, x.len),
+                        } },
+                        .free = elem.free,
+                        .cells = elem.cells,
+                    };
                 },
                 .slice => |x| {
                     const elem = try w.plan(x.elem);
@@ -221,7 +256,14 @@ fn Walk(comptime Cache: type) type {
                     const own = try w.declared(fields, x.args, l.offsets);
                     if (def.flags.owned_box) {
                         const to = ts.items(x.args)[0].term();
-                        return .{ .layout = l, .what = .{ .box = .{ .pointee = .{ .to = to, .kind = .box }, .at = own[0].offset, .rest = own[1..] } } };
+                        return .{
+                            .layout = l,
+                            .what = .{ .box = .{
+                                .pointee = .{ .to = to, .kind = .box },
+                                .at = own[0].offset,
+                                .rest = own[1..],
+                            } },
+                        };
                     }
                     var out = try w.record(l, own);
                     out.what.fields.cell = def.flags.unsafe_cell;
@@ -239,10 +281,16 @@ fn Walk(comptime Cache: type) type {
             var explicit = false;
             for (def.variants, variants, 0..) |v, *to, i| {
                 if (v.discriminant == .explicit) explicit = true;
-                to.* = if (v.fields.len == 0 or l.variants.len == 0) &.{} else try w.declared(v.fields, args, l.variants[i].offsets);
+                to.* = if (v.fields.len == 0 or l.variants.len == 0)
+                    &.{}
+                else
+                    try w.declared(v.fields, args, l.variants[i].offsets);
                 for (to.*) |f| out.cells = out.cells or (try w.plan(f.t)).cells;
             }
-            out.what = .{ .variants = .{ .numbers = if (explicit) try w.cache.discriminants(w.cache.arena, def) else &.{}, .fields = variants } };
+            out.what = .{ .variants = .{
+                .numbers = if (explicit) try w.cache.discriminants(w.cache.arena, def) else &.{},
+                .fields = variants,
+            } };
             return out;
         }
 
@@ -252,7 +300,9 @@ fn Walk(comptime Cache: type) type {
         /// Null when it is larger than any object.
         fn extent(w: *Self, t: ty.Ty, meta: Meta) anyerror!?Extent {
             const p = try w.plan(t);
-            if (p.layout.metadata == .none or p.layout.metadata == .foreign) return .{ .size = p.layout.size, .alignment = p.layout.alignment };
+            if (p.layout.metadata == .none or p.layout.metadata == .foreign) {
+                return .{ .size = p.layout.size, .alignment = p.layout.alignment };
+            }
             switch (p.what) {
                 .text => return if (meta.len > largest) null else .{ .size = meta.len, .alignment = 1 },
                 .slice => |elem| {
@@ -265,9 +315,9 @@ fn Walk(comptime Cache: type) type {
                     const last = f.list[f.list.len - 1];
                     const tail = (try w.extent(last.t, meta)) orelse return null;
                     const alignment = @max(p.layout.alignment, tail.alignment);
-                    const at = std.mem.alignForward(u64, last.offset, tail.alignment);
+                    const at = mem.alignForward(u64, last.offset, tail.alignment);
                     if (tail.size > largest - at) return null;
-                    const size = std.mem.alignForward(u64, at + tail.size, alignment);
+                    const size = mem.alignForward(u64, at + tail.size, alignment);
                     return if (size > largest) null else .{ .size = size, .alignment = alignment };
                 },
                 else => return error.GapConstantValidity,
@@ -280,11 +330,12 @@ fn Walk(comptime Cache: type) type {
             if (im.pointed(at, width)) return w.wrong(t, .pointer_in_number);
             var buffer: [16]u8 = @splat(0);
             @memcpy(buffer[0..width], im.bytes[@intCast(at)..][0..width]);
-            return std.mem.readInt(u128, &buffer, .little);
+            return mem.readInt(u128, &buffer, .little);
         }
 
         /// The address in a pointer's first word, and what it is inside of.
         const Address = struct { target: ?ImageId, offset: u64 };
+
         fn address(w: *Self, im: Image, at: u64, t: ty.Ty) !Address {
             if (at + im.unit > im.bytes.len) return error.InvalidConstantImage;
             if (im.missing(at, im.unit)) return w.wrong(t, .uninitialized);
@@ -337,16 +388,21 @@ fn Walk(comptime Cache: type) type {
             const target = w.pool.image(id);
             const code = target.is == .function or target.is == .vtable;
             const known = !target.static or target.bytes.len != 0;
-            if (!code and known and (to.offset % size.alignment != 0 or target.alignment < size.alignment)) return w.wrong(t, .unaligned);
+            if (!code and known and (to.offset % size.alignment != 0 or target.alignment < size.alignment)) {
+                return w.wrong(t, .unaligned);
+            }
             if (w.may_dangle) return;
             const can_write = w.writable(id, target);
             // `&mut []` points at memory without a byte.
-            if (p.kind != .shared and !can_write and (size.size != 0 or target.bytes.len != 0)) return w.wrong(t, .mutable_to_read_only);
+            if (p.kind != .shared and !can_write and (size.size != 0 or target.bytes.len != 0)) {
+                return w.wrong(t, .mutable_to_read_only);
+            }
             if (size.size == 0) return;
             if (w.reach(target)) |end| if (to.offset > end or size.size > end - to.offset) return w.wrong(t, .dangling);
             if (target.is == .external) return;
             if (target.static) {
-                // A static has its own check, but only for its own type, and only a constant looks behind the reference.
+                // A static has its own check, but only for its own type, and only a constant looks behind the
+                // reference.
                 if (w.owner != .constant or can_write) return;
                 if (target.state == .missing) return target.state.missing;
             }
@@ -362,22 +418,35 @@ fn Walk(comptime Cache: type) type {
                 .statics = w.owner == .constant,
             };
             const r = reads.from(w.cache.items);
-            if ((try w.known.seen.getOrPut(w.cache.arena, place)).found_existing) return w.known.origins.seen.met(r, place);
+            if ((try w.known.seen.getOrPut(w.cache.arena, place)).found_existing) {
+                return w.known.origins.seen.met(r, place);
+            }
             w.known.origins.seen.made(r, place);
-            try w.waiting.append(w.a, .{ .image = id, .offset = to.offset, .t = p.to, .meta = meta, .read_only = read_only });
+            try w.waiting.append(w.a, .{
+                .image = id,
+                .offset = to.offset,
+                .t = p.to,
+                .meta = meta,
+                .read_only = read_only,
+            });
         }
 
         fn elements(w: *Self, id: ImageId, at: u64, elem: ty.Ty, len: u64, read_only: bool) anyerror!void {
             const l = (try w.plan(elem)).layout;
             // Elements without bytes are all the same one.
-            for (0..@intCast(if (l.size == 0) @min(len, 1) else len)) |i| try w.value(id, at + i * l.size, elem, .none, read_only);
+            for (0..@intCast(if (l.size == 0) @min(len, 1) else len)) |i| {
+                try w.value(id, at + i * l.size, elem, .none, read_only);
+            }
         }
 
         fn fieldsOf(w: *Self, id: ImageId, at: u64, fields: []const Field, meta: Meta, read_only: bool) anyerror!void {
             for (fields, 0..) |f, i| {
                 const last = i + 1 == fields.len;
                 // Only the vtable knows where an object starts.
-                const offset = if (last and meta == .table) std.mem.alignForward(u64, f.offset, meta.table.table.info.alignment) else f.offset;
+                const offset = if (last and meta == .table)
+                    mem.alignForward(u64, f.offset, meta.table.table.info.alignment)
+                else
+                    f.offset;
                 try w.value(id, at + offset, f.t, if (last) meta else .none, read_only);
             }
         }
@@ -387,13 +456,19 @@ fn Walk(comptime Cache: type) type {
             const l = p.layout;
             const im = w.pool.image(id);
             if (l.uninhabited) return w.wrong(t, .uninhabited);
-            if (p.free and !(read_only and p.cells)) if (try w.extent(t, meta)) |size| if (im.whole(at, size.size)) return;
+            if (p.free and !(read_only and p.cells)) {
+                if (try w.extent(t, meta)) |size| if (im.whole(at, size.size)) return;
+            }
             switch (p.what) {
                 .number => {
                     if (l.size == 0) return;
                     const n = l.niche;
                     const v = try w.number(im, at, @intCast(l.size), t);
-                    if (n.width != 0 and !(if (n.start <= n.end) n.start <= v and v <= n.end else v >= n.start or v <= n.end)) return w.wrong(t, .out_of_range);
+                    if (n.width != 0 and
+                        !(if (n.start <= n.end) n.start <= v and v <= n.end else v >= n.start or v <= n.end))
+                    {
+                        return w.wrong(t, .out_of_range);
+                    }
                 },
                 .raw => |r| {
                     const to = try w.address(im, at, t);
@@ -411,7 +486,12 @@ fn Walk(comptime Cache: type) type {
                     try w.fieldsOf(id, at, b.rest, .none, read_only);
                 },
                 .fields => |f| {
-                    if (f.cell and read_only and (try w.extent(t, meta) orelse return w.wrong(t, .too_large)).size != 0) return w.wrong(t, .cell_in_read_only);
+                    if (f.cell and
+                        read_only and
+                        (try w.extent(t, meta) orelse return w.wrong(t, .too_large)).size != 0)
+                    {
+                        return w.wrong(t, .cell_in_read_only);
+                    }
                     const before = w.may_dangle;
                     defer w.may_dangle = before;
                     w.may_dangle = before or f.may_dangle;
@@ -423,14 +503,24 @@ fn Walk(comptime Cache: type) type {
                 .object => try w.value(id, at, meta.table.table.key.source, .none, read_only),
                 .variants => |v| {
                     const index = try w.variant(im, at, l, v.numbers, v.fields.len, t);
-                    if (index < l.variants.len and l.variants[index].uninhabited) return w.wrong(t, .uninhabited_variant);
+                    if (index < l.variants.len and l.variants[index].uninhabited) {
+                        return w.wrong(t, .uninhabited_variant);
+                    }
                     try w.fieldsOf(id, at, v.fields[index], .none, read_only);
                 },
                 .open => if (p.cells and read_only and l.size != 0) return w.wrong(t, .cell_in_read_only),
             }
         }
 
-        fn variant(w: *Self, im: Image, at: u64, l: *const layouts.Layout, numbers: []const i128, count: usize, t: ty.Ty) !usize {
+        fn variant(
+            w: *Self,
+            im: Image,
+            at: u64,
+            l: *const layouts.Layout,
+            numbers: []const i128,
+            count: usize,
+            t: ty.Ty,
+        ) !usize {
             switch (l.tag) {
                 .none => return if (count == 0) w.wrong(t, .uninhabited) else 0,
                 .single => |only| return only,

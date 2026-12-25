@@ -5,6 +5,9 @@ const fact = @import("fact.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 const Row = fact.Row;
+const mem = std.mem;
+const meta = std.meta;
+const testing = std.testing;
 const List = std.ArrayList(*const Row);
 const Keys = struct {
     pub fn hash(_: Keys, k: fact.Key) u64 {
@@ -12,9 +15,10 @@ const Keys = struct {
         std.hash.autoHashStrat(&h, k, .DeepRecursive);
         return h.final();
     }
+
     pub fn eql(_: Keys, x: fact.Key, y: fact.Key) bool {
-        return std.mem.eql(u8, x.definition, y.definition) and x.kind == y.kind and
-            x.ordinal == y.ordinal and std.meta.eql(x.place, y.place) and std.meta.eql(x.context, y.context);
+        return mem.eql(u8, x.definition, y.definition) and x.kind == y.kind and
+            x.ordinal == y.ordinal and meta.eql(x.place, y.place) and meta.eql(x.context, y.context);
     }
 };
 
@@ -25,15 +29,15 @@ pub const Filter = struct {
 
     fn matches(f: Filter, r: *const Row) bool {
         if (f.kind) |k| if (r.kind() != k) return false;
-        if (f.definition) |d| if (!std.mem.eql(u8, r.definition, d)) return false;
-        if (f.target) |t| if (r.kind() != .target or !std.mem.eql(u8, r.value.target.definition, t)) return false;
+        if (f.definition) |d| if (!mem.eql(u8, r.definition, d)) return false;
+        if (f.target) |t| if (r.kind() != .target or !mem.eql(u8, r.value.target.definition, t)) return false;
         return true;
     }
 };
 
 pub const Table = struct {
     all: List = .empty,
-    kinds: [std.meta.fieldNames(fact.Kind).len]List = @splat(.empty),
+    kinds: [meta.fieldNames(fact.Kind).len]List = @splat(.empty),
     definitions: std.StringHashMapUnmanaged(List) = .empty,
     callers: std.StringHashMapUnmanaged(List) = .empty,
     keys: std.HashMapUnmanaged(fact.Key, *const Row, Keys, 80) = .empty,
@@ -44,7 +48,7 @@ pub const Table = struct {
     pub fn fromWorld(a: A, bytes: S) !Table {
         if (bytes.len != 0 and bytes[bytes.len - 1] != '\n') return error.TruncatedFactStream;
         var rows: std.ArrayList(Row) = .empty;
-        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        var lines = mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) {
                 if (lines.peek() != null) return error.EmptyFactRecord;
@@ -96,9 +100,11 @@ pub const Query = struct {
             q.plan = plan;
         }
     }
+
     pub fn explain(q: Query) Plan {
         return q.plan;
     }
+
     pub fn next(q: *Query) ?*const Row {
         while (q.rows.len > 0) {
             const r = q.rows[0];
@@ -110,18 +116,18 @@ pub const Query = struct {
 };
 
 test "fact questions pick the smallest posting and check the other fields" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const call: Row = .{ .definition = "read", .place = .{}, .value = .{ .target = .{ .definition = "fetch" } } };
     const other: Row = .{ .definition = "read", .place = .{}, .value = .{ .effect = .network } };
     const table = try Table.init(arena.allocator(), &.{ call, other });
     var q = table.where(.{ .definition = "read", .target = "fetch" });
-    try std.testing.expect(q.explain() == .target);
-    try std.testing.expect(q.next().?.kind() == .target);
-    try std.testing.expect(q.next() == null);
+    try testing.expect(q.explain() == .target);
+    try testing.expect(q.next().?.kind() == .target);
+    try testing.expect(q.next() == null);
     var miss = table.where(.{ .kind = .effect, .target = "fetch" });
-    try std.testing.expect(miss.next() == null);
-    try std.testing.expectError(error.DuplicateFactKey, Table.init(arena.allocator(), &.{ call, call }));
+    try testing.expect(miss.next() == null);
+    try testing.expectError(error.DuplicateFactKey, Table.init(arena.allocator(), &.{ call, call }));
 }
 
 /// A changed key leaves and enters the answer. A changed value at the same
@@ -135,29 +141,29 @@ pub const Change = struct {
         const new = c.after orelse return false;
         return old.kind() == .check and new.kind() == .check and
             old.value.check.state == .gone and new.value.check.state == .stays and
-            std.mem.eql(u8, old.value.check.operation, new.value.check.operation);
+            mem.eql(u8, old.value.check.operation, new.value.check.operation);
     }
 };
 
 /// Compare strings by content even when the two snapshots have unrelated arenas.
 fn equal(x: anytype, y: @TypeOf(x)) bool {
     const T = @TypeOf(x);
-    if (T == S) return std.mem.eql(u8, x, y);
+    if (T == S) return mem.eql(u8, x, y);
     if (@typeInfo(T) == .@"struct") {
-        inline for (comptime std.meta.fieldNames(T)) |field| {
+        inline for (comptime meta.fieldNames(T)) |field| {
             if (!equal(@field(x, field), @field(y, field))) return false;
         }
         return true;
     }
     if (@typeInfo(T) == .@"union") {
-        const tag: std.meta.Tag(T) = x;
-        if (tag != std.meta.activeTag(y)) return false;
-        inline for (comptime std.meta.fieldNames(T)) |field| {
-            if (tag == @field(std.meta.Tag(T), field)) return equal(@field(x, field), @field(y, field));
+        const tag: meta.Tag(T) = x;
+        if (tag != meta.activeTag(y)) return false;
+        inline for (comptime meta.fieldNames(T)) |field| {
+            if (tag == @field(meta.Tag(T), field)) return equal(@field(x, field), @field(y, field));
         }
         unreachable; // Tag names exhaust both tagged unions.
     }
-    return std.meta.eql(x, y);
+    return meta.eql(x, y);
 }
 
 fn same(x: *const Row, y: *const Row) bool {
@@ -196,13 +202,17 @@ pub const Watch = struct {
 };
 
 test "fact questions track evidence, restored checks and changes of target" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const call: Row = .{ .definition = "open", .place = .{}, .value = .{ .target = .{ .definition = "local" } } };
     var changed = call;
     changed.value.target.definition = "remote";
-    const check: Row = .{ .definition = "open", .place = .{}, .value = .{ .check = .{ .operation = "bounds", .state = .gone, .reason = "range" } } };
+    const check: Row = .{
+        .definition = "open",
+        .place = .{},
+        .value = .{ .check = .{ .operation = "bounds", .state = .gone, .reason = "range" } },
+    };
     var restored = check;
     restored.value.check.state = .stays;
     var copied = call;
@@ -211,15 +221,15 @@ test "fact questions track evidence, restored checks and changes of target" {
     const branch = try Table.init(a, &.{ restored, copied });
     var watch: Watch = .{ .current = &base, .filter = .{} };
     const diff = try watch.advance(a, &branch);
-    try std.testing.expectEqual(1, diff.len);
-    try std.testing.expect(diff[0].restored());
-    try std.testing.expectEqual(0, (try watch.advance(a, &branch)).len);
+    try testing.expectEqual(1, diff.len);
+    try testing.expect(diff[0].restored());
+    try testing.expectEqual(0, (try watch.advance(a, &branch)).len);
     restored.known = .open;
     const tip = try Table.init(a, &.{ changed, restored });
-    try std.testing.expectEqual(2, (try watch.advance(a, &tip)).len);
+    try testing.expectEqual(2, (try watch.advance(a, &tip)).len);
     var local: Watch = .{ .current = &base, .filter = .{ .target = "local" } };
-    try std.testing.expect((try local.advance(a, &tip))[0].after == null);
-    try std.testing.expect((try local.advance(a, &base))[0].before == null);
+    try testing.expect((try local.advance(a, &tip))[0].after == null);
+    try testing.expect((try local.advance(a, &base))[0].before == null);
 }
 
 /// Supplied by the producer for the entire pinned state. A digest of the
@@ -251,12 +261,12 @@ pub const Review = struct {
     fn compare(before: ?Snapshot.Digest, after: ?Snapshot.Digest) Verdict {
         const left = before orelse return .unknown;
         const right = after orelse return .unknown;
-        return if (std.mem.eql(u8, &left, &right)) .unchanged else .changed;
+        return if (mem.eql(u8, &left, &right)) .unchanged else .changed;
     }
 };
 
 pub fn review(a: A, parent: Snapshot, branch: Snapshot) !Review {
-    if (!std.mem.eql(u8, &parent.configuration, &branch.configuration)) return error.DifferentConfigurations;
+    if (!mem.eql(u8, &parent.configuration, &branch.configuration)) return error.DifferentConfigurations;
     var watch: Watch = .{ .filter = .{}, .current = parent.table };
     return .{
         .meaning = Review.compare(parent.meaning, branch.meaning),
@@ -266,31 +276,31 @@ pub fn review(a: A, parent: Snapshot, branch: Snapshot) !Review {
 }
 
 test "fact questions never infer equivalence from two empty answers" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const table = try Table.init(a, &.{});
     var base: Snapshot = .{ .table = &table, .configuration = @splat(1) };
-    try std.testing.expect((try review(a, base, base)).meaning == .unknown);
+    try testing.expect((try review(a, base, base)).meaning == .unknown);
     base.meaning = @splat(2);
     base.machine_code = @splat(3);
-    try std.testing.expectEqualStrings("Neither meaning nor machine code changed.", (try review(a, base, base)).summary());
+    try testing.expectEqualStrings("Neither meaning nor machine code changed.", (try review(a, base, base)).summary());
     var branch = base;
     branch.machine_code = @splat(4);
-    try std.testing.expect((try review(a, base, branch)).machine_code == .changed);
+    try testing.expect((try review(a, base, branch)).machine_code == .changed);
     branch.configuration = @splat(5);
-    try std.testing.expectError(error.DifferentConfigurations, review(a, base, branch));
+    try testing.expectError(error.DifferentConfigurations, review(a, base, branch));
 }
 
 test "fact questions read a pinned world and reject incomplete input" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const row: Row = .{ .definition = "connect", .place = .{}, .value = .{ .effect = .network } };
     var stream = std.Io.Writer.Allocating.init(a);
     try std.json.Stringify.value(row, .{}, &stream.writer);
-    try std.testing.expectError(error.TruncatedFactStream, Table.fromWorld(a, stream.written()));
+    try testing.expectError(error.TruncatedFactStream, Table.fromWorld(a, stream.written()));
     try stream.writer.writeByte('\n');
     const table = try Table.fromWorld(a, stream.written());
     var q = table.where(.{ .definition = "connect" });
-    try std.testing.expect(q.next().?.value.effect == .network);
-    try std.testing.expectError(error.UnknownField, Table.fromWorld(a, "{\"unread\":{}}\n"));
+    try testing.expect(q.next().?.value.effect == .network);
+    try testing.expectError(error.UnknownField, Table.fromWorld(a, "{\"unread\":{}}\n"));
 }

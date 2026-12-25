@@ -1,6 +1,11 @@
 //! Compare the static instructions in the two archived ARM64 text sections.
 const std = @import("std");
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 const Counts = std.StringHashMapUnmanaged(u64);
 const Allocator = std.mem.Allocator;
 const r = @import("run.zig");
@@ -14,7 +19,7 @@ pub const Index = struct {
     fn load(index: *Index, d: *Dev, dir: S, name: S) !Counts {
         if (index.files.get(name)) |counts| return counts;
         const path = try d.path(&.{ dir, try d.fmt("{s}.s", .{name}) });
-        const tmp = std.heap.page_allocator;
+        const tmp = heap.page_allocator;
         const listing = try std.Io.Dir.cwd().readFileAlloc(d.io, path, tmp, .limited(256 << 20));
         defer tmp.free(listing);
         var edges: Backedges = .{};
@@ -27,8 +32,8 @@ pub const Index = struct {
     }
 
     pub fn write(index: *Index, d: *Dev, dir: S, base: S, ours: S, theirs: S) !void {
-        const wasm = std.mem.endsWith(u8, ours, ".wasm");
-        std.debug.assert(wasm == std.mem.endsWith(u8, theirs, ".wasm"));
+        const wasm = mem.endsWith(u8, ours, ".wasm");
+        assert(wasm == mem.endsWith(u8, theirs, ".wasm"));
         if (wasm) return;
         const left = try index.load(d, dir, ours);
         const right = try index.load(d, dir, theirs);
@@ -39,14 +44,14 @@ pub const Index = struct {
 // Keep prefix totals so nested branches cost one subtraction per range.
 // The listing limit of 256 MiB bounds the line numbers and all three totals.
 const Backedges = struct {
-    const tmp = std.heap.page_allocator;
+    const tmp = heap.page_allocator;
     const Prefix = struct { line: u32 = 0, branches: u32 = 0, calls: u32 = 0, sp_refs: u32 = 0 };
     const columns = "target_pc\tbranch_pc\tfirst_line\tlast_line\twords\tbranches\tcalls\tsp_refs\tbranch\n";
 
     base: u64 = 0,
     total: Prefix = .{},
-    before: std.ArrayList(Prefix) = .empty,
-    rows: std.ArrayList(u8) = .empty,
+    before: ArrayList(Prefix) = .empty,
+    rows: ArrayList(u8) = .empty,
 
     fn deinit(edges: *Backedges) void {
         edges.before.deinit(tmp);
@@ -61,20 +66,20 @@ const Backedges = struct {
         }
         edges.total.line = line;
         try edges.before.append(tmp, edges.total);
-        const args = std.mem.sliceTo(operands, ';');
+        const args = mem.sliceTo(operands, ';');
         if (r.has(args, "[sp")) edges.total.sp_refs += 1;
         if (r.eql(op, "bl") or r.eql(op, "blr")) edges.total.calls += 1;
         if (!directBranch(op)) return;
         edges.total.branches += 1;
-        const last = if (std.mem.cutScalarLast(u8, args, ',')) |parts| parts[1] else args;
-        const address = std.mem.trim(u8, last, " \t");
+        const last = if (mem.cutScalarLast(u8, args, ',')) |parts| parts[1] else args;
+        const address = mem.trim(u8, last, " \t");
         if (!r.starts(address, "0x")) return;
         const target = std.fmt.parseInt(u64, address[2..], 16) catch return;
         if (target < edges.base or target > pc or (target - edges.base) % 4 != 0) return;
         const first: usize = @intCast((target - edges.base) / 4);
-        std.debug.assert(first < edges.before.items.len);
+        assert(first < edges.before.items.len);
         const start = edges.before.items[first];
-        std.debug.assert(start.line <= line);
+        assert(start.line <= line);
         try edges.rows.print(tmp, "{x:0>16}\t{x:0>16}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
             target,
             pc,
@@ -97,18 +102,18 @@ const Backedges = struct {
 // otool -tvV prints an optional symbol before a word. Blood strips most
 // symbols. A mnemonic here includes any alias or data directive otool chose.
 fn count(a: Allocator, listing: S, edges: *Backedges) !Counts {
-    var lines = std.mem.splitScalar(u8, listing, '\n');
+    var lines = mem.splitScalar(u8, listing, '\n');
     _ = lines.next() orelse return error.BadListing;
     const section = lines.next() orelse return error.BadListing;
-    if (!std.mem.eql(u8, section, "(__TEXT,__text) section")) return error.BadListing;
+    if (!mem.eql(u8, section, "(__TEXT,__text) section")) return error.BadListing;
     try edges.rows.appendSlice(Backedges.tmp, Backedges.columns);
     var counts: Counts = .empty;
     var number: u32 = 2;
     while (lines.next()) |line| {
         number += 1;
         if (line.len == 0) continue;
-        if (line[line.len - 1] == ':' and std.mem.findScalar(u8, line, '\t') == null) continue;
-        var fields = std.mem.tokenizeAny(u8, line, "\t ");
+        if (line[line.len - 1] == ':' and mem.findScalar(u8, line, '\t') == null) continue;
+        var fields = mem.tokenizeAny(u8, line, "\t ");
         const pc = fields.next() orelse return error.BadListing;
         if (pc.len != 16) return error.BadListing;
         for (pc) |digit| if (!std.ascii.isHex(digit)) return error.BadListing;
@@ -126,16 +131,16 @@ fn count(a: Allocator, listing: S, edges: *Backedges) !Counts {
 }
 
 fn less(_: void, a: S, b: S) bool {
-    return std.mem.lessThan(u8, a, b);
+    return mem.lessThan(u8, a, b);
 }
 
-fn row(a: Allocator, out: *std.ArrayList(u8), op: S, left: u64, right: u64) !void {
+fn row(a: Allocator, out: *ArrayList(u8), op: S, left: u64, right: u64) !void {
     const excess = @as(i64, @intCast(left)) - @as(i64, @intCast(right));
     try out.print(a, "{s}\t{d}\t{d}\t{d}\n", .{ op, left, right, excess });
 }
 
 fn compare(a: Allocator, left: Counts, right: Counts) !S {
-    var ops: std.ArrayList(S) = .empty;
+    var ops: ArrayList(S) = .empty;
     var total = [2]u64{ 0, 0 };
     for ([_]Counts{ left, right }, 0..) |side, i| {
         var entries = side.iterator();
@@ -144,10 +149,10 @@ fn compare(a: Allocator, left: Counts, right: Counts) !S {
             if (i == 0 or !left.contains(op)) try ops.append(a, op);
             total[i] += entry.value_ptr.*;
         }
-        std.debug.assert(total[i] > 0);
+        assert(total[i] > 0);
     }
-    std.mem.sort(S, ops.items, {}, less);
-    var out: std.ArrayList(u8) = .empty;
+    mem.sort(S, ops.items, {}, less);
+    var out: ArrayList(u8) = .empty;
     try out.appendSlice(a, "mnemonic\tBlaze\tBlood\texcess\n");
     try row(a, &out, "total", total[0], total[1]);
     for (ops.items) |op| try row(a, &out, op, left.get(op) orelse 0, right.get(op) orelse 0);
@@ -155,7 +160,7 @@ fn compare(a: Allocator, left: Counts, right: Counts) !S {
 }
 
 test "compare ARM64 listings without counting symbols or discarding a one-sided instruction" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var left: Backedges = .{};
@@ -164,23 +169,33 @@ test "compare ARM64 listings without counting symbols or discarding a one-sided 
     defer right.deinit();
     const ours = try count(a, "ours:\n(__TEXT,__text) section\n_first:\n0000000100000000\tadd\tx9, x9, #1\n" ++
         "_second:\n0000000100000004\tadd\tx9, x9, #2\n0000000100000008\tret\n", &left);
-    const theirs = try count(a, "stripped:\n(__TEXT,__text) section\n0000000100000000\tb.eq\t0x1234\n0000000100000004\tret\n", &right);
-    try std.testing.expectEqualStrings("mnemonic\tBlaze\tBlood\texcess\n" ++
+    const theirs = try count(
+        a,
+        "stripped:\n(__TEXT,__text) section\n0000000100000000\tb.eq\t0x1234\n0000000100000004\tret\n",
+        &right,
+    );
+    try testing.expectEqualStrings("mnemonic\tBlaze\tBlood\texcess\n" ++
         "total\t3\t2\t1\nadd\t2\t0\t2\nb.eq\t0\t1\t-1\nret\t1\t1\t0\n", try compare(a, ours, theirs));
-    try std.testing.expectError(error.BadListing, count(a, "empty:\n(__TEXT,__text) section\n", &left));
-    try std.testing.expectError(error.BadListing, count(a, "other:\n(__TEXT,__data) section\n0000000100000000\tret\n", &left));
-    try std.testing.expectError(error.BadListing, count(a, "bad:\n(__TEXT,__text) section\n0000000100000000\tret\nbroken\n", &left));
+    try testing.expectError(error.BadListing, count(a, "empty:\n(__TEXT,__text) section\n", &left));
+    try testing.expectError(
+        error.BadListing,
+        count(a, "other:\n(__TEXT,__data) section\n0000000100000000\tret\n", &left),
+    );
+    try testing.expectError(
+        error.BadListing,
+        count(a, "bad:\n(__TEXT,__text) section\n0000000100000000\tret\nbroken\n", &left),
+    );
 }
 
 test "versus indexes nested ARM64 backedges in labeled and stripped listings once per binary" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var env = std.process.Environ.Map.init(a);
-    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
-    var d: Dev = .{ .a = a, .io = std.testing.io, .env = &env, .root = dir, .compiler = "", .home = "" };
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    var d: Dev = .{ .a = a, .io = testing.io, .env = &env, .root = dir, .compiler = "", .home = "" };
     const header = "image:\n(__TEXT,__text) section\n";
     const ours = try d.path(&.{ dir, "ours.s" });
     try d.write(ours, header ++ "_function:\n" ++
@@ -200,9 +215,12 @@ test "versus indexes nested ARM64 backedges in labeled and stripped listings onc
     const file = try d.path(&.{ dir, "ours.backedges.tsv" });
     const expected = columns ++ "0000000100000018\t000000010000001c\t7\t8\t2\t1\t0\t0\ttbnz\n" ++
         "0000000100000010\t0000000100000024\t4\t10\t6\t3\t1\t1\tb.ne\n";
-    try std.testing.expectEqualStrings(expected, try d.read(file));
-    try std.testing.expectEqualStrings(columns ++ "0000000100000010\t0000000100000014\t3\t4\t2\t1\t1\t0\tb\n", try d.read(try d.path(&.{ dir, "theirs.backedges.tsv" })));
+    try testing.expectEqualStrings(expected, try d.read(file));
+    try testing.expectEqualStrings(
+        columns ++ "0000000100000010\t0000000100000014\t3\t4\t2\t1\t1\t0\tb\n",
+        try d.read(try d.path(&.{ dir, "theirs.backedges.tsv" })),
+    );
     try d.write(ours, "the two workloads share one binary");
     try index.write(&d, dir, try d.path(&.{ dir, "second" }), "ours", "theirs");
-    try std.testing.expectEqualStrings(expected, try d.read(file));
+    try testing.expectEqualStrings(expected, try d.read(file));
 }

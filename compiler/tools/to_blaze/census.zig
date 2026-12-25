@@ -2,6 +2,7 @@
 const std = @import("std");
 const Program = @import("program.zig").Program;
 const A = std.mem.Allocator;
+const mem = std.mem;
 
 pub const Counts = struct {
     map: std.array_hash_map.String(u32) = .empty,
@@ -14,18 +15,21 @@ pub const Counts = struct {
         }
         slot.value_ptr.* += 1;
     }
+
     /// Most used first; equal counts by name, so that two runs print the same table.
     pub fn sort(self: *Counts) void {
         const Order = struct {
             keys: []const []const u8,
             values: []const u32,
+
             pub fn lessThan(s: @This(), l: usize, r: usize) bool {
                 if (s.values[l] != s.values[r]) return s.values[l] > s.values[r];
-                return std.mem.lessThan(u8, s.keys[l], s.keys[r]);
+                return mem.lessThan(u8, s.keys[l], s.keys[r]);
             }
         };
         self.map.sort(Order{ .keys = self.map.keys(), .values = self.map.values() });
     }
+
     pub fn print(self: *Counts, out: *std.Io.Writer, title: []const u8, limit: usize) !void {
         self.sort();
         try out.print("\n{s} ({d} kinds)\n", .{ title, self.map.count() });
@@ -44,26 +48,45 @@ pub fn run(a: A, program: *Program, out: *std.Io.Writer, limit: usize) !void {
     var lines: usize = 0;
     for (program.files.items) |file| {
         const tree = &file.tree;
-        lines += std.mem.count(u8, tree.source, "\n");
+        lines += mem.count(u8, tree.source, "\n");
         for (0..tree.nodes.len) |i| {
             const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
             const tag = tree.nodeTag(node);
             try nodes.add(a, @tagName(tag));
             const text = tree.tokenSlice(tree.nodeMainToken(node));
             switch (tag) {
-                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => try builtins.add(a, text),
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => try builtins.add(
+                    a,
+                    text,
+                ),
                 // Only the longest chain: `std.mem` inside `std.mem.eql` starts the same source text.
                 .field_access => {
                     const source = tree.getNodeSource(node);
                     const next = tree.lastToken(node) + 1;
-                    if (std.mem.startsWith(u8, source, "std.") and tree.tokenTag(next) != .period and
-                        std.mem.indexOfAny(u8, source, "( \n[") == null) try library.add(a, source);
+                    if (mem.startsWith(u8, source, "std.") and tree.tokenTag(next) != .period and
+                        mem.indexOfAny(u8, source, "( \n[") == null) try library.add(a, source);
                 },
                 else => {},
             }
         }
         for (tree.tokens.items(.tag)) |tag| switch (tag) {
-            .keyword_anytype, .keyword_comptime, .keyword_inline, .keyword_packed, .keyword_extern, .keyword_align, .keyword_volatile, .keyword_threadlocal, .keyword_callconv, .keyword_test, .keyword_struct, .keyword_enum, .keyword_union, .keyword_opaque, .keyword_noalias, .keyword_allowzero => try words.add(a, @tagName(tag)[8..]),
+            .keyword_anytype,
+            .keyword_comptime,
+            .keyword_inline,
+            .keyword_packed,
+            .keyword_extern,
+            .keyword_align,
+            .keyword_volatile,
+            .keyword_threadlocal,
+            .keyword_callconv,
+            .keyword_test,
+            .keyword_struct,
+            .keyword_enum,
+            .keyword_union,
+            .keyword_opaque,
+            .keyword_noalias,
+            .keyword_allowzero,
+            => try words.add(a, @tagName(tag)[8..]),
             else => {},
         };
     }

@@ -11,32 +11,37 @@ const Queue = @import("mod.zig").Queue;
 const g = @import("../flow/graph.zig");
 const symbols = @import("effects/symbols.zig");
 const adapters = @import("dispatch.zig");
-const has = @import("../items/data.zig").hasAttribute;
 const T = ty.Term;
 const S = []const u8;
 const Writer = std.Io.Writer;
+const fmt = std.fmt;
+const mem = std.mem;
 
 /// What a module takes from the program that opens it: one allocator, and the program's way to panic. A panic of std
 /// in the module would have thread-locals, and an image with those never leaves memory.
-pub const given = [_]S{ "panic_impl", "__rust_alloc", "__rust_dealloc", "__rust_realloc", "__rust_alloc_zeroed", "__rust_alloc_error_handler" };
+pub const given = [_]S{
+    "panic_impl",     "__rust_alloc",        "__rust_dealloc",
+    "__rust_realloc", "__rust_alloc_zeroed", "__rust_alloc_error_handler",
+};
 
 pub fn isGiven(name: S) bool {
-    for (given) |x| if (std.mem.eql(u8, x, name)) return true;
+    for (given) |x| if (mem.eql(u8, x, name)) return true;
     return false;
 }
 
-/// What a call of a given function counts as: what the same function of std counts as in a program. By name, because its
-/// declaration here need not carry std's marks.
+/// What a call of a given function counts as: what the same function of std counts as in a program. By name, because
+/// its declaration here need not carry std's marks.
 pub fn givenRow(name: S) ?effect.Row {
     if (!isGiven(name)) return null;
-    if (std.mem.eql(u8, name, "panic_impl")) return effect.bit(.panic);
-    return if (std.mem.eql(u8, name, "__rust_dealloc")) 0 else effect.bit(.alloc);
+    if (mem.eql(u8, name, "panic_impl")) return effect.bit(.panic);
+    return if (mem.eql(u8, name, "__rust_dealloc")) 0 else effect.bit(.alloc);
 }
 
 /// The entry of a module, and what its image exports once it is made.
 pub const Module = struct {
     entry: Def,
-    /// The first is the entry. The second gives the address of the description: its length in eight bytes, then its text.
+    /// The first is the entry. The second gives the address of the description: its length in eight bytes, then its
+    /// text.
     functions: [2]ssa.FnId = @splat(0),
 };
 
@@ -48,7 +53,7 @@ fn compiler() [32]u8 {
     for ([_]S{ &sources.code, &sources.native, @import("../../store/pins.zig").library_digest }) |part| h.update(part);
     var out: [16]u8 = undefined;
     h.final(&out);
-    return std.fmt.bytesToHex(out, .lower);
+    return fmt.bytesToHex(out, .lower);
 }
 
 const Rule = struct {
@@ -85,8 +90,15 @@ const Rule = struct {
         switch (ts.get(t)) {
             .prim, .arbitrary_int => {},
             .ref => |x| {
-                if (ts.tag(x.region) != .re_bound) return r.refuse(t, "the borrow can outlive the module. Own the value instead");
-                if (writable) return r.refuse(t, "the module could leave a pointer to its own constants there. Own the value instead");
+                if (ts.tag(x.region) != .re_bound) {
+                    return r.refuse(t, "the borrow can outlive the module. Own the value instead");
+                }
+                if (writable) {
+                    return r.refuse(
+                        t,
+                        "the module could leave a pointer to its own constants there. Own the value instead",
+                    );
+                }
                 try r.term(x.ty, x.mutability == .mut);
             },
             .ptr => return r.refuse(t, "nothing says what a raw pointer points to"),
@@ -112,13 +124,47 @@ const Rule = struct {
             .coroutine => return r.refuse(t, "the future's code goes away with the module"),
             .dynamic => return r.refuse(t, "the object's functions go away with the code that they are in"),
             .foreign => return r.refuse(t, "nobody knows what it holds"),
-            .each_field, .alias, .param, .infer, .placeholder, .err, .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.GapOpenInstance,
+            .each_field,
+            .alias,
+            .param,
+            .infer,
+            .placeholder,
+            .err,
+            .re_infer,
+            .re_static,
+            .re_erased,
+            .re_param,
+            .re_bound,
+            .re_placeholder,
+            .ct_param,
+            .ct_int,
+            .ct_tree,
+            .ct_str,
+            .ct_unevaluated,
+            .ct_infer,
+            .list,
+            .sig,
+            .is_trait,
+            .is_projection,
+            .outlives_region,
+            .outlives_ty,
+            .const_has_type,
+            .const_holds,
+            .exists_trait,
+            .exists_projection,
+            .exists_auto,
+            => return error.GapOpenInstance,
         }
     }
 
     /// The library's owners of heap memory. Their fields are raw pointers, and these are known to point to nothing but
     /// what the allocator gave. An empty `HashMap` points to a static, so it is not among them.
-    const Owner = enum { @"alloc::vec::Vec", @"alloc::string::String", @"alloc::collections::vec_deque::VecDeque", @"alloc::collections::btree::map::BTreeMap" };
+    const Owner = enum {
+        @"alloc::vec::Vec",
+        @"alloc::string::String",
+        @"alloc::collections::vec_deque::VecDeque",
+        @"alloc::collections::btree::map::BTreeMap",
+    };
 
     fn owner(r: *Rule, d: Def) !?Owner {
         const global = r.queue.q.lang(.global_alloc_ty) orelse return null;
@@ -136,7 +182,9 @@ const Rule = struct {
         if (info.flags.owned_box or try r.owner(d) != null) {
             if (args.len == 0) return;
             const allocator = ts.get(args[args.len - 1].term());
-            if (allocator != .adt or allocator.adt.def != q.lang(.global_alloc_ty).?) return r.refuse(t, "its memory is not of the program's allocator");
+            if (allocator != .adt or allocator.adt.def != q.lang(.global_alloc_ty).?) {
+                return r.refuse(t, "its memory is not of the program's allocator");
+            }
             const n = try r.at("[..]", .{});
             defer r.place.shrinkRetainingCapacity(n);
             for (args[0 .. args.len - 1]) |arg| if (arg.sort == .ty) try r.term(arg.term(), writable);
@@ -153,7 +201,10 @@ const Rule = struct {
                 .union_ => "union",
             }, layout.size, layout.alignment });
         }
-        const numbers: []const i128 = if (info.kind == .enum_) try r.queue.layout.discriminants(r.queue.scratch, info) else &.{};
+        const numbers: []const i128 = if (info.kind == .enum_)
+            try r.queue.layout.discriminants(r.queue.scratch, info)
+        else
+            &.{};
         for (info.variants, 0..) |variant, v| {
             const word = q.text(q.name(variant.def));
             if (first and info.kind == .enum_) {
@@ -162,18 +213,30 @@ const Rule = struct {
             }
             for (variant.fields, 0..) |field, i| {
                 const said_name = q.text(q.name(field));
-                const name = if (said_name.len == 0) try std.fmt.allocPrint(r.queue.scratch, "{d}", .{i}) else said_name;
+                const name = if (said_name.len == 0) try fmt.allocPrint(r.queue.scratch, "{d}", .{i}) else said_name;
                 const n = try if (info.kind == .enum_) r.at("::{s}.{s}", .{ word, name }) else r.at(".{s}", .{name});
                 defer r.place.shrinkRetainingCapacity(n);
                 // With its lifetimes: erased, one of the entry's own would look like any other.
                 const said = try fold.subst(ts, try q.typeOf(field), try ts.list(args));
                 const open = ts.flags(said);
-                const inner = if (open.has_alias or open.has_unevaluated) try r.queue.normalized(said, T.no_args) else said;
+                const inner = if (open.has_alias or open.has_unevaluated)
+                    try r.queue.normalized(said, T.no_args)
+                else
+                    said;
                 if (first) {
                     try show.writePaths(r.lines, ts, q, plain);
-                    try r.lines.print("{s}{s}.{s}: ", .{ if (info.kind == .enum_) "::" else "", if (info.kind == .enum_) word else "", name });
+                    try r.lines.print("{s}{s}.{s}: ", .{
+                        if (info.kind == .enum_) "::" else "", if (info.kind == .enum_) word else "",
+                        name,
+                    });
                     try show.writePaths(r.lines, ts, q, try fold.forCode(ts, inner));
-                    try r.lines.print(" at {d}\n", .{try @import("intrinsics.zig").fieldStart(ts, r.queue, plain, @intCast(v), @intCast(i))});
+                    try r.lines.print(" at {d}\n", .{try @import("intrinsics.zig").fieldStart(
+                        ts,
+                        r.queue,
+                        plain,
+                        @intCast(v),
+                        @intCast(i),
+                    )});
                 }
                 try r.term(inner, writable or info.flags.unsafe_cell);
             }
@@ -231,7 +294,7 @@ pub fn make(queue: *Queue, m: *Module, workers: anytype) !void {
     else
         null;
     if (why) |x| {
-        out.fault = try std.fmt.allocPrint(queue.a, "`{s}` cannot be the entry of a module: {s}", .{ name, x });
+        out.fault = try fmt.allocPrint(queue.a, "`{s}` cannot be the entry of a module: {s}", .{ name, x });
         return error.ModuleEntry;
     }
     const said = try q.signature(d);
@@ -243,7 +306,7 @@ pub fn make(queue: *Queue, m: *Module, workers: anytype) !void {
     try queue.finish(workers);
     if (queue.sections.begins()) return error.GapLinkSection;
     m.functions[0] = try queue.ids.get(key).?.pointer();
-    const bytes = try std.mem.concat(queue.a, u8, &.{ std.mem.asBytes(&std.mem.nativeToLittle(u64, text.len)), text });
+    const bytes = try mem.concat(queue.a, u8, &.{ mem.asBytes(&mem.nativeToLittle(u64, text.len)), text });
     var b = try ssa.SsaBuilder.init(queue.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -259,14 +322,18 @@ pub fn closed(queue: *Queue, starts: []const usize, edges: []const u32, names: [
     const paths: Paths = try .init(queue, starts, edges, names);
     var nearest: ?struct { at: u32, reason: S } = null;
     for (0..names.len) |i| {
-        const reason: S = if (i >= jobs.len) try foreign(queue, queue.foreign.items[i - jobs.len]) orelse continue else blk: {
+        const reason: S = if (i >= jobs.len)
+            try foreign(queue, queue.foreign.items[i - jobs.len]) orelse continue
+        else blk: {
             const job = jobs[i];
             const made = queue.howOf(job);
             if (made.machine) |m| if (m.vendor) continue else break :blk "is assembly, and nobody knows what that does";
             const d = queue.ts.get(job.key).fn_def.def;
             break :blk if (made.external != null) try foreign(queue, d) orelse continue else continue;
         };
-        if (nearest == null or paths.far[i] < paths.far[nearest.?.at]) nearest = .{ .at = @intCast(i), .reason = reason };
+        if (nearest == null or paths.far[i] < paths.far[nearest.?.at]) {
+            nearest = .{ .at = @intCast(i), .reason = reason };
+        }
     }
     if (nearest) |x| return paths.refused(x.at, x.reason);
     const pool = &queue.pool;
@@ -278,7 +345,9 @@ pub fn closed(queue: *Queue, starts: []const usize, edges: []const u32, names: [
     var threads = pool.threads.keyIterator();
     if (threads.next()) |d| return keeps(queue, paths, d.*, "a thread-local");
     var statics = pool.statics.iterator();
-    while (statics.next()) |e| if (pool.image(e.value_ptr.*).writable) return keeps(queue, paths, e.key_ptr.*, "a static that can change");
+    while (statics.next()) |e| {
+        if (pool.image(e.value_ptr.*).writable) return keeps(queue, paths, e.key_ptr.*, "a static that can change");
+    }
 }
 
 /// Why no module may call the C function that stands for `d`.
@@ -286,25 +355,44 @@ fn foreign(queue: *Queue, d: Def) !?S {
     const name = try queue.dispatch.symbol(queue, d) orelse try adapters.linkName(queue.q, d);
     if (isGiven(name)) return null;
     // It keeps a function to call when a thread ends.
-    if (std.mem.eql(u8, name, "pthread_key_create")) return "keeps something for the module";
-    // What std's personality asks the unwinder, about the frame that it was handed. It is in every image that can unwind.
-    for ([_]S{ "_Unwind_GetGR", "_Unwind_SetGR", "_Unwind_GetIP", "_Unwind_SetIP", "_Unwind_GetIPInfo", "_Unwind_GetCFA", "_Unwind_GetLanguageSpecificData", "_Unwind_GetRegionStart", "_Unwind_GetTextRelBase", "_Unwind_GetDataRelBase" }) |x| if (std.mem.eql(u8, x, name)) return null;
+    if (mem.eql(u8, name, "pthread_key_create")) return "keeps something for the module";
+    // What std's personality asks the unwinder, about the frame that it was handed. It is in every image that can
+    // unwind.
+    for ([_]S{
+        "_Unwind_GetGR",                   "_Unwind_SetGR",          "_Unwind_GetIP",
+        "_Unwind_SetIP",                   "_Unwind_GetIPInfo",      "_Unwind_GetCFA",
+        "_Unwind_GetLanguageSpecificData", "_Unwind_GetRegionStart", "_Unwind_GetTextRelBase",
+        "_Unwind_GetDataRelBase",
+    }) |x| {
+        if (mem.eql(u8, x, name)) return null;
+    }
     const known = symbols.of(name) orelse return "is not Rust, and nobody knows what it does";
     var all = known.yes;
     all.setUnion(known.perhaps);
     for ([_]symbols.Effect{ .panics, .allocates, .blocks, .abort }) |fine| all.remove(fine);
-    return if (all.count() == 0) null else "does something that others can see. The program can do that and pass the result in";
+    return if (all.count() == 0)
+        null
+    else
+        "does something that others can see. The program can do that and pass the result in";
 }
 
 fn keeps(queue: *Queue, paths: Paths, d: Def, comptime what: S) anyerror {
     for (queue.works.list.items, 0..) |work, i| {
         const body = work.body orelse continue;
         if (!takes(body, d)) continue;
-        const reason = try std.fmt.allocPrint(queue.a, "uses `{s}`, " ++ what ++ ". A module keeps nothing: put it in what the program passes in", .{try pathOf(queue, d)});
+        const reason = try fmt.allocPrint(
+            queue.a,
+            "uses `{s}`, " ++ what ++ ". A module keeps nothing: put it in what the program passes in",
+            .{try pathOf(queue, d)},
+        );
         return paths.refused(@intCast(i), reason);
     }
     queue.out.at = d;
-    queue.out.fault = try std.fmt.allocPrint(queue.a, "the module has `{s}`, " ++ what ++ ". A module keeps nothing: put it in what the program passes in", .{try pathOf(queue, d)});
+    queue.out.fault = try fmt.allocPrint(
+        queue.a,
+        "the module has `{s}`, " ++ what ++ ". A module keeps nothing: put it in what the program passes in",
+        .{try pathOf(queue, d)},
+    );
     return error.ModuleEffect;
 }
 
@@ -345,8 +433,8 @@ fn pathOf(queue: *Queue, d: Def) !S {
 const Paths = struct {
     queue: *Queue,
     names: []const S,
-    /// The caller on a shortest path. Null where a pointer or the unwinder calls first: that function comes `far` behind
-    /// all that the entry reaches.
+    /// The caller on a shortest path. Null where a pointer or the unwinder calls first: that function comes `far`
+    /// behind all that the entry reaches.
     from: []const ?u32,
     far: []const u32,
 
@@ -361,36 +449,45 @@ const Paths = struct {
         @memset(met, false);
         const called = try a.alloc(bool, n);
         @memset(called, false);
-        for (0..n) |i| for (edges[starts[i]..starts[i + 1]]) |to| {
-            called[to] = called[to] or to != i;
-        };
+        for (0..n) |i| {
+            for (edges[starts[i]..starts[i + 1]]) |to| {
+                called[to] = called[to] or to != i;
+            }
+        }
         const order = try a.alloc(u32, n);
         var count: usize = 0;
         var i: usize = 0;
-        const entry = queue.ids.get(try queue.ts.make(.{ .fn_def = .{ .def = queue.out.loads.?.entry, .args = T.no_args } })).?.id;
+        const entry = queue.ids.get(try queue.ts.make(.{ .fn_def = .{
+            .def = queue.out.loads.?.entry,
+            .args = T.no_args,
+        } })).?.id;
         // The entry, then what nobody calls, then the rest: circles that only a pointer enters.
-        for ([_]enum { entry, first, rest }{ .entry, .first, .rest }) |round| for (0..n) |k| {
-            if (met[k]) continue;
-            switch (round) {
-                .entry => if (k != entry) continue,
-                .first => if (called[k]) continue,
-                .rest => {},
+        for ([_]enum { entry, first, rest }{ .entry, .first, .rest }) |round| {
+            for (0..n) |k| {
+                if (met[k]) continue;
+                switch (round) {
+                    .entry => if (k != entry) continue,
+                    .first => if (called[k]) continue,
+                    .rest => {},
+                }
+                met[k] = true;
+                far[k] = if (count == 0) 0 else far[order[count - 1]] + 1;
+                order[count] = @intCast(k);
+                count += 1;
+                while (i < count) : (i += 1) {
+                    const at = order[i];
+                    for (edges[starts[at]..starts[at + 1]]) |to| {
+                        if (!met[to]) {
+                            met[to] = true;
+                            from[to] = at;
+                            far[to] = far[at] + 1;
+                            order[count] = to;
+                            count += 1;
+                        }
+                    }
+                }
             }
-            met[k] = true;
-            far[k] = if (count == 0) 0 else far[order[count - 1]] + 1;
-            order[count] = @intCast(k);
-            count += 1;
-            while (i < count) : (i += 1) {
-                const at = order[i];
-                for (edges[starts[at]..starts[at + 1]]) |to| if (!met[to]) {
-                    met[to] = true;
-                    from[to] = at;
-                    far[to] = far[at] + 1;
-                    order[count] = to;
-                    count += 1;
-                };
-            }
-        };
+        }
         return .{ .queue = queue, .names = names, .from = from, .far = far };
     }
 
@@ -400,13 +497,15 @@ const Paths = struct {
         const queue = p.queue;
         const jobs = queue.jobs.items;
         var library: u32 = 0;
-        if (queue.root) |root| for (root.options.libraries) |x| {
-            library = @max(library, @backingInt(x.options.id) + 1);
-        };
+        if (queue.root) |root| {
+            for (root.options.libraries) |x| {
+                library = @max(library, @backingInt(x.options.id) + 1);
+            }
+        }
         var path: std.ArrayList(u32) = .empty;
         var next: ?u32 = at;
         while (next) |v| : (next = p.from[v]) try path.append(queue.scratch, v);
-        std.mem.reverse(u32, path.items);
+        mem.reverse(u32, path.items);
         var text: std.ArrayList(u8) = .empty;
         var inside: usize = 0;
         queue.out.at = Def.none;

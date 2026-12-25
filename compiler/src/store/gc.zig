@@ -6,6 +6,13 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Path = []const u8;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const fs = std.fs;
+const math = std.math;
+const mem = std.mem;
+const os = std.os;
+const testing = std.testing;
 const GiB = 1 << 30;
 pub const Tier = enum { toolchain_pin, active_lease, main_protected, probation_1hit };
 pub const Entry = struct {
@@ -17,9 +24,11 @@ pub const Entry = struct {
     hits: u32 = 1,
     pinned: bool = false,
     tier: Tier = .probation_1hit,
+
     fn immune(e: Entry, now: u64, c: Config) bool {
         return e.pinned or e.tier == .active_lease or e.tier == .toolchain_pin or now -| e.created_sec < c.min_age_secs;
     }
+
     pub fn value(e: Entry, now: u64, c: Config) f64 {
         const age: f64 = @floatFromInt(now -| e.last_access_sec);
         const half: f64 = @floatFromInt(@max(1, c.half_life_secs));
@@ -55,9 +64,11 @@ pub const Report = struct {
     reclaimed_bytes: u64 = 0,
 };
 pub const Plan = struct { victims: []const usize, report: Report };
+
 fn pct(n: u64, p: u8) u64 {
     return @intCast(@as(u128, n) * p / 100);
 }
+
 /// Cached samples suffice for a zero-syscall idle tick.
 pub fn pressure(used: u64, disk: Volume, c: Config) Report {
     const cap = c.max_bytes orelse @min(32 * GiB, pct(disk.total, 15));
@@ -77,17 +88,20 @@ pub fn pressure(used: u64, disk: Volume, c: Config) Report {
         .triggered = c.mode == .auto and (used > high or disk.free < reserve),
     };
 }
+
 const Disk = os_fast.Disk;
 
 pub fn volume(io: Io, dir: Io.Dir) !Volume {
     if (builtin.os.tag == .windows) {
         var path: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try dir.realPath(io, &path);
-        var wide: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
-        const len = try std.os.windows.wtf8ToWtf16Le(wide[0 .. wide.len - 1], path[0..n]);
+        var wide: [os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const len = try os.windows.wtf8ToWtf16Le(wide[0 .. wide.len - 1], path[0..n]);
         wide[len] = 0;
         var result: Volume = undefined;
-        if (Disk.GetDiskFreeSpaceExW(wide[0..len :0], &result.free, &result.total, null) == .FALSE) return error.DiskSpaceQueryFailed;
+        if (Disk.GetDiskFreeSpaceExW(wide[0..len :0], &result.free, &result.total, null) == .FALSE) {
+            return error.DiskSpaceQueryFailed;
+        }
         return result;
     }
     var stat: Disk.Stat = undefined;
@@ -100,11 +114,12 @@ fn dead(pid: u32) !bool {
     if (pid == 0) return error.InvalidLeasePid;
     if (builtin.os.tag == .windows) {
         // PROCESS_QUERY_LIMITED_INFORMATION. Access denied is not proof of death.
-        const process = os_fast.Win.OpenProcess(0x1000, .FALSE, pid) orelse return std.os.windows.GetLastError() == .INVALID_PARAMETER;
-        std.os.windows.CloseHandle(process);
+        const process = os_fast.Win.OpenProcess(0x1000, .FALSE, pid) orelse
+            return os.windows.GetLastError() == .INVALID_PARAMETER;
+        os.windows.CloseHandle(process);
         return false;
     }
-    if (pid > std.math.maxInt(i32)) return error.InvalidLeasePid;
+    if (pid > math.maxInt(i32)) return error.InvalidLeasePid;
     std.posix.kill(@intCast(pid), @fromBackingInt(0)) catch |err| switch (err) {
         error.ProcessNotFound => return true,
         error.PermissionDenied => return false,
@@ -114,7 +129,7 @@ fn dead(pid: u32) !bool {
 }
 
 pub fn processId() u32 {
-    if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
+    if (builtin.os.tag == .windows) return os.windows.GetCurrentProcessId();
     return @intCast(std.c.getpid());
 }
 
@@ -135,19 +150,21 @@ fn restore(old: ?c_int) void {
 const Rank = struct {
     index: usize,
     density: f64,
+
     fn less(entries: []const Entry, a: Rank, b: Rank) bool {
         if (a.density != b.density) return a.density < b.density;
         const x = entries[a.index];
         const y = entries[b.index];
         if (x.last_access_sec != y.last_access_sec) return x.last_access_sec < y.last_access_sec;
-        return std.mem.lessThan(u8, &x.key, &y.key);
+        return mem.lessThan(u8, &x.key, &y.key);
     }
 };
+
 fn inventory(entries: []const Entry, now: u64, disk: Volume, c: Config) !Report {
     var used: u64 = 0;
     var pinned: u64 = 0;
     for (entries) |e| {
-        used = try std.math.add(u64, used, e.size_bytes);
+        used = try math.add(u64, used, e.size_bytes);
         if (e.immune(now, c)) pinned += e.size_bytes;
     }
     var r = pressure(used, disk, c);
@@ -155,19 +172,23 @@ fn inventory(entries: []const Entry, now: u64, disk: Volume, c: Config) !Report 
     r.pinned_bytes = pinned;
     return r;
 }
+
 pub fn plan(arena: Alloc, entries: []const Entry, now: u64, disk: Volume, c: Config) !Plan {
     return select(arena, entries, now, c, try inventory(entries, now, disk, c));
 }
+
 fn select(arena: Alloc, entries: []const Entry, now: u64, c: Config, initial: Report) !Plan {
     var r = initial;
     if (!r.triggered) return .{ .report = r, .victims = &.{} };
     const goal = @max(r.used_store -| r.low_water, r.reserve_free -| r.free_disk);
-    var ranks: std.ArrayList(Rank) = .empty;
+    var ranks: ArrayList(Rank) = .empty;
     for (entries, 0..) |e, i| {
-        if (!e.immune(now, c) and e.size_bytes != 0) try ranks.append(arena, .{ .index = i, .density = e.value(now, c) });
+        if (!e.immune(now, c) and e.size_bytes != 0) {
+            try ranks.append(arena, .{ .index = i, .density = e.value(now, c) });
+        }
     }
-    std.mem.sortUnstable(Rank, ranks.items, entries, Rank.less);
-    var victims: std.ArrayList(usize) = .empty;
+    mem.sortUnstable(Rank, ranks.items, entries, Rank.less);
+    var victims: ArrayList(usize) = .empty;
     for (ranks.items) |rank| {
         if (r.reclaimed_bytes >= goal) break;
         try victims.append(arena, rank.index);
@@ -182,13 +203,14 @@ var sequence = std.atomic.Value(u64).init(0);
 pub const Lease = struct {
     name: [48]u8,
     len: usize,
+
     pub fn acquire(io: Io, root: Io.Dir) !Lease {
         try root.createDirPath(io, lease_dir);
         const dir = try root.openDir(io, lease_dir, .{ .follow_symlinks = false });
         defer dir.close(io);
         while (true) {
             var l: Lease = undefined;
-            const name = try std.fmt.bufPrint(&l.name, "{d}-{d}", .{ processId(), sequence.fetchAdd(1, .monotonic) });
+            const name = try fmt.bufPrint(&l.name, "{d}-{d}", .{ processId(), sequence.fetchAdd(1, .monotonic) });
             l.len = name.len;
             const file = dir.createFile(io, name, .{ .exclusive = true }) catch |err| switch (err) {
                 error.PathAlreadyExists => continue,
@@ -198,6 +220,7 @@ pub const Lease = struct {
             return l;
         }
     }
+
     pub fn release(l: Lease, io: Io, root: Io.Dir) !void {
         const dir = try root.openDir(io, lease_dir, .{ .follow_symlinks = false });
         defer dir.close(io);
@@ -215,9 +238,9 @@ fn leased(io: Io, root: Io.Dir, reap: bool) !bool {
     var it = dir.iterate();
     while (try it.next(io)) |e| {
         if (e.kind != .file) return true;
-        const dash = std.mem.indexOfScalar(u8, e.name, '-') orelse return true;
-        const pid = std.fmt.parseInt(u31, e.name[0..dash], 10) catch return true;
-        _ = std.fmt.parseInt(u64, e.name[dash + 1 ..], 10) catch return true;
+        const dash = mem.indexOfScalar(u8, e.name, '-') orelse return true;
+        const pid = fmt.parseInt(u31, e.name[0..dash], 10) catch return true;
+        _ = fmt.parseInt(u64, e.name[dash + 1 ..], 10) catch return true;
         if (pid == 0 or !try dead(pid)) {
             active = true;
         } else if (reap) dir.deleteFile(io, e.name) catch |err| switch (err) {
@@ -229,10 +252,17 @@ fn leased(io: Io, root: Io.Dir, reap: bool) !bool {
 }
 
 const Object = struct { path: Path, inode: Io.File.INode, mtime: Io.Timestamp, ctime: Io.Timestamp };
+
 fn eligible(name: Path) bool {
     // A missing file in these caches is a miss. Images manage their own
     // readers, and host records and extents can refer to other files.
-    inline for (.{ "cache", "items", "registry", "certs", "jit", "bodies-1", "checked-bodies-1", "settled-1", "instances-1", "native-1", "opt-1" }) |tree| if (std.mem.eql(u8, name, tree)) return true;
+    inline for (.{
+        "cache",    "items",            "registry",  "certs",       "jit",
+        "bodies-1", "checked-bodies-1", "settled-1", "instances-1", "native-1",
+        "opt-1",
+    }) |tree| {
+        if (mem.eql(u8, name, tree)) return true;
+    }
     return false;
 }
 
@@ -245,6 +275,7 @@ fn journaled(io: Io, dir: Io.Dir) !bool {
     };
     return true;
 }
+
 fn seconds(ts: Io.Timestamp) u64 {
     return @intCast(@max(0, ts.toSeconds()));
 }
@@ -258,25 +289,28 @@ const Snapshot = struct {
     used: u64 = 0,
     pinned: u64 = 0,
     count: usize = 0,
-    entries: std.ArrayList(Entry) = .empty,
-    objects: std.ArrayList(Object) = .empty,
+    entries: ArrayList(Entry) = .empty,
+    objects: ArrayList(Object) = .empty,
 
     fn scan(s: *Snapshot, dir: Io.Dir, prefix: Path, allowed: bool, depth: u8) !void {
         if (depth >= 64) return error.StoreTooDeep;
         const mutable = allowed and !try journaled(s.io, dir);
         var it = dir.iterate();
         while (try it.next(s.io)) |e| {
-            if (depth == 0 and std.mem.eql(u8, e.name, lease_dir)) continue;
+            if (depth == 0 and mem.eql(u8, e.name, lease_dir)) continue;
             if (e.kind != .file and e.kind != .directory) continue;
 
             if (e.kind == .directory) {
-                const sub = dir.openDir(s.io, e.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+                const sub = dir.openDir(s.io, e.name, .{
+                    .iterate = true,
+                    .follow_symlinks = false,
+                }) catch |err| switch (err) {
                     error.FileNotFound => continue,
                     else => return err,
                 };
                 defer sub.close(s.io);
                 const descend = if (depth == 0) eligible(e.name) else mutable;
-                const path = if (descend and !s.status) try std.fs.path.join(s.a, &.{ prefix, e.name }) else "";
+                const path = if (descend and !s.status) try fs.path.join(s.a, &.{ prefix, e.name }) else "";
                 try s.scan(sub, path, descend, depth + 1);
                 continue;
             }
@@ -288,15 +322,15 @@ const Snapshot = struct {
             // Legacy stores have neither per-read counters nor measured cost. A read
             // after publication is evidence of reuse. Missing atime stays probationary.
             const created = @max(seconds(stat.mtime), seconds(stat.ctime));
-            s.used = try std.math.add(u64, s.used, stat.size);
+            s.used = try math.add(u64, s.used, stat.size);
             s.count += 1;
-            const removable = if (depth == 0) std.mem.eql(u8, e.name, "checked-crates-1") else mutable;
+            const removable = if (depth == 0) mem.eql(u8, e.name, "checked-crates-1") else mutable;
             if (!removable or stat.nlink != 1 or s.now -| created < s.config.min_age_secs) {
                 s.pinned += stat.size;
                 continue;
             }
             if (s.status) continue;
-            const path = try std.fs.path.join(s.a, &.{ prefix, e.name });
+            const path = try fs.path.join(s.a, &.{ prefix, e.name });
             const access = seconds(stat.atime orelse stat.mtime);
             const reused = access > created;
             const key = @import("../cas.zig").hashRaw(path);
@@ -317,7 +351,7 @@ const Snapshot = struct {
 /// On the way out prune empty descendants but retain namespace roots.
 fn remove(io: Io, root: Io.Dir, dir: Io.Dir, path: Path, obj: Object, size: u64, top: bool) !bool {
     if (!top and try journaled(io, dir)) return false;
-    if (std.mem.indexOfScalar(u8, path, std.fs.path.sep)) |i| {
+    if (mem.indexOfScalar(u8, path, fs.path.sep)) |i| {
         const name = path[0..i];
         if (top and !eligible(name)) return error.InvalidStoreTree;
         {
@@ -331,11 +365,20 @@ fn remove(io: Io, root: Io.Dir, dir: Io.Dir, path: Path, obj: Object, size: u64,
         };
         return true;
     }
-    if (top and !std.mem.eql(u8, path, "checked-crates-1")) return error.InvalidStoreTree;
+    if (top and !mem.eql(u8, path, "checked-crates-1")) return error.InvalidStoreTree;
     const before = try dir.statFile(io, path, .{ .follow_symlinks = false });
-    if (!matches(obj, before, size) or before.ctime.nanoseconds != obj.ctime.nanoseconds or try leased(io, root, false)) return false;
+    if (!matches(obj, before, size) or
+        before.ctime.nanoseconds != obj.ctime.nanoseconds or
+        try leased(io, root, false))
+    {
+        return false;
+    }
     var buf: [80]u8 = undefined;
-    const quarantine = try std.fmt.bufPrint(&buf, ".gc-{d}-{d}-{d}", .{ processId(), sequence.fetchAdd(1, .monotonic), obj.inode });
+    const quarantine = try fmt.bufPrint(&buf, ".gc-{d}-{d}-{d}", .{
+        processId(),
+        sequence.fetchAdd(1, .monotonic),
+        obj.inode,
+    });
     try dir.renamePreserve(path, dir, quarantine, io);
     const after = try dir.statFile(io, quarantine, .{ .follow_symlinks = false });
     if (!matches(obj, after, size) or try leased(io, root, false)) {
@@ -345,8 +388,13 @@ fn remove(io: Io, root: Io.Dir, dir: Io.Dir, path: Path, obj: Object, size: u64,
     try dir.deleteFile(io, quarantine);
     return true;
 }
+
 fn matches(obj: Object, stat: Io.File.Stat, size: u64) bool {
-    return stat.kind == .file and stat.nlink == 1 and stat.inode == obj.inode and stat.size == size and stat.mtime.nanoseconds == obj.mtime.nanoseconds;
+    return stat.kind == .file and
+        stat.nlink == 1 and
+        stat.inode == obj.inode and
+        stat.size == size and
+        stat.mtime.nanoseconds == obj.mtime.nanoseconds;
 }
 
 pub const Sweep = struct {
@@ -354,6 +402,7 @@ pub const Sweep = struct {
     root: Io.Dir,
     remaining: []const usize,
     report: Report,
+
     /// Borrow an iterable root and arena through the last step.
     pub fn prepare(a: Alloc, io: Io, root: Io.Dir, c: Config, action: Action) !Sweep {
         const old = if (action == .live) throttle() else null;
@@ -372,6 +421,7 @@ pub const Sweep = struct {
         if (action == .dry_run) sweep.report = p.report else sweep.remaining = p.victims;
         return sweep;
     }
+
     /// A slice yields between atomic file operations. A single filesystem
     /// syscall may exceed the deadline, so never invoke this on a build thread.
     pub fn step(s: *Sweep, budget_ms: ?u64) !bool {
@@ -382,7 +432,14 @@ pub const Sweep = struct {
         const io = s.snapshot.io;
         const start = Io.Timestamp.now(io, .boot);
         while (s.remaining.len != 0) {
-            if (budget_ms) |limit| if (Io.Timestamp.now(io, .boot).nanoseconds - start.nanoseconds >= @as(i128, limit) * std.time.ns_per_ms) return false;
+            if (budget_ms) |limit| {
+                if (Io.Timestamp.now(
+                    io,
+                    .boot,
+                ).nanoseconds - start.nanoseconds >= @as(i128, limit) * std.time.ns_per_ms) {
+                    return false;
+                }
+            }
             const i = s.remaining[0];
             const obj = s.snapshot.objects.items[i];
             const size = s.snapshot.entries.items[i].size_bytes;
@@ -400,12 +457,16 @@ pub const Sweep = struct {
     }
 };
 pub const Action = enum { status, dry_run, live };
+
 pub fn run(a: Alloc, io: Io, path: Path, c: Config, action: Action) !Report {
-    const root = Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+    const root = Io.Dir.cwd().openDir(io, path, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
         // A first-use status or preview must not create the store.
         error.FileNotFound => {
             var ancestor = path;
-            while (std.fs.path.dirname(ancestor)) |parent| {
+            while (fs.path.dirname(ancestor)) |parent| {
                 const dir = Io.Dir.cwd().openDir(io, parent, .{}) catch |cause| switch (cause) {
                     error.FileNotFound => {
                         ancestor = parent;
@@ -434,7 +495,7 @@ pub fn run(a: Alloc, io: Io, path: Path, c: Config, action: Action) !Report {
 /// Windows requires a synchronous writable handle. Only full allocation units
 /// can be returned to the filesystem.
 pub fn punchHole(fd: Io.File.Handle, offset: u64, len: u64) !void {
-    if (len == 0 or len > std.math.maxInt(i64) or offset > std.math.maxInt(i64) - len)
+    if (len == 0 or len > math.maxInt(i64) or offset > math.maxInt(i64) - len)
         return error.InvalidRange;
     const start: i64 = @intCast(offset);
     const size: i64 = @intCast(len);
@@ -442,11 +503,23 @@ pub fn punchHole(fd: Io.File.Handle, offset: u64, len: u64) !void {
         const api = os_fast.Win;
         const FSCTL_SET_SPARSE = 0x900c4;
         const FSCTL_SET_ZERO_DATA = 0x980c8;
-        const range = extern struct { FileOffset: i64, BeyondFinalZero: i64 }{ .FileOffset = start, .BeyondFinalZero = start + size };
+        const range = extern struct { FileOffset: i64, BeyondFinalZero: i64 }{
+            .FileOffset = start,
+            .BeyondFinalZero = start + size,
+        };
         var returned: u32 = undefined;
         if (api.DeviceIoControl(fd, FSCTL_SET_SPARSE, null, 0, null, 0, &returned, null) == .FALSE)
             return error.SetSparseFailed;
-        if (api.DeviceIoControl(fd, FSCTL_SET_ZERO_DATA, &range, @sizeOf(@TypeOf(range)), null, 0, &returned, null) == .FALSE)
+        if (api.DeviceIoControl(
+            fd,
+            FSCTL_SET_ZERO_DATA,
+            &range,
+            @sizeOf(@TypeOf(range)),
+            null,
+            0,
+            &returned,
+            null,
+        ) == .FALSE)
             return error.SetZeroDataFailed;
         return;
     }
@@ -458,8 +531,13 @@ pub fn punchHole(fd: Io.File.Handle, offset: u64, len: u64) !void {
                 break :blk std.posix.errno(std.c.fcntl(fd, std.c.F.PUNCHHOLE, &range));
             },
             .linux => blk: {
-                const linux = std.os.linux;
-                break :blk linux.errno(linux.fallocate(fd, linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE, start, size));
+                const linux = os.linux;
+                break :blk linux.errno(linux.fallocate(
+                    fd,
+                    linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE,
+                    start,
+                    size,
+                ));
             },
             else => return error.Unsupported,
         };
@@ -477,14 +555,14 @@ pub fn punchHole(fd: Io.File.Handle, offset: u64, len: u64) !void {
 
 test "store.store_tests.GC F_PUNCHHOLE releases physical blocks and preserves live bytes in place" {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "extents", .{ .read = true });
     defer file.close(io);
     const unit = 64 * 1024;
-    const bytes = try std.testing.allocator.alloc(u8, 4 * unit);
-    defer std.testing.allocator.free(bytes);
+    const bytes = try testing.allocator.alloc(u8, 4 * unit);
+    defer testing.allocator.free(bytes);
     @memset(bytes[0..unit], 0x11);
     @memset(bytes[unit .. 3 * unit], 0xdd);
     @memset(bytes[3 * unit ..], 0x77);
@@ -498,14 +576,14 @@ test "store.store_tests.GC F_PUNCHHOLE releases physical blocks and preserves li
         }
     };
     const before = if (builtin.os.tag == .macos) try blocks.count(file.handle) else 0;
-    try std.testing.expectError(error.InvalidRange, punchHole(file.handle, std.math.maxInt(i64), 1));
+    try testing.expectError(error.InvalidRange, punchHole(file.handle, math.maxInt(i64), 1));
     try punchHole(file.handle, unit, 2 * unit);
     try file.sync(io);
-    if (builtin.os.tag == .macos) try std.testing.expect(try blocks.count(file.handle) < before);
-    try std.testing.expectEqual(bytes.len, (try file.stat(io)).size);
+    if (builtin.os.tag == .macos) try testing.expect(try blocks.count(file.handle) < before);
+    try testing.expectEqual(bytes.len, (try file.stat(io)).size);
     @memset(bytes[unit .. 3 * unit], 0);
-    const actual = try std.testing.allocator.alloc(u8, bytes.len);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, actual, 0));
-    try std.testing.expectEqualSlices(u8, bytes, actual);
+    const actual = try testing.allocator.alloc(u8, bytes.len);
+    defer testing.allocator.free(actual);
+    try testing.expectEqual(bytes.len, try file.readPositionalAll(io, actual, 0));
+    try testing.expectEqualSlices(u8, bytes, actual);
 }

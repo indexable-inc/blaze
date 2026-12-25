@@ -5,6 +5,9 @@ const r = @import("run.zig");
 const lexer = @import("rust_lexer").lexer;
 const S = []const u8;
 const A = std.mem.Allocator;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 const Site = struct { path: S, line: usize, name: S };
 
 // Require a known item boundary before the qualifiers. Skip attributes,
@@ -27,7 +30,7 @@ const Index = struct {
 
     fn add(self: *Index, a: A, path: S, source: S) !void {
         if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
-        const tmp = std.heap.page_allocator;
+        const tmp = heap.page_allocator;
         var lexed = try lexer.lex(tmp, source);
         defer lexed.deinit(tmp);
         if (lexed.invalid_count != 0) return error.InvalidRust;
@@ -43,14 +46,14 @@ const Index = struct {
             }
             if (!tag.isAnyKeywordOrIdent()) continue;
             const token = lexed.slice(source, i);
-            const name = if (std.mem.startsWith(u8, token, "r#")) token[2..] else token;
+            const name = if (mem.startsWith(u8, token, "r#")) token[2..] else token;
             const entry = try self.repeated.getOrPut(a, name);
             entry.value_ptr.* = entry.found_existing;
             if (entry.found_existing) continue;
             entry.key_ptr.* = try a.dupe(u8, name);
             if (depth != 0 or !private(tags, i) or r.eql(name, "main")) continue;
             const start = lexed.tokens.items(.start)[i];
-            line += std.mem.countScalar(u8, source[offset..start], '\n');
+            line += mem.countScalar(u8, source[offset..start], '\n');
             offset = start;
             try self.sites.append(a, .{ .path = path, .line = line, .name = entry.key_ptr.* });
         }
@@ -69,15 +72,20 @@ const Index = struct {
 };
 
 pub fn report(d: *r.Dev, files: []const S, limit: usize) !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena = heap.ArenaAllocator.init(heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var index: Index = .{};
     var count: usize = 0;
     for (files) |path| {
-        if (!std.mem.endsWith(u8, path, ".rs") and !std.mem.endsWith(u8, path, ".bl")) continue;
-        const text = try std.Io.Dir.cwd().readFileAlloc(d.io, try d.path(&.{ d.root, path }), std.heap.page_allocator, .unlimited);
-        defer std.heap.page_allocator.free(text);
+        if (!mem.endsWith(u8, path, ".rs") and !mem.endsWith(u8, path, ".bl")) continue;
+        const text = try std.Io.Dir.cwd().readFileAlloc(
+            d.io,
+            try d.path(&.{ d.root, path }),
+            heap.page_allocator,
+            .unlimited,
+        );
+        defer heap.page_allocator.free(text);
         index.add(a, path, text) catch |err| {
             try d.note("jank: {s}: {t}\n", .{ path, err });
             return err;
@@ -86,13 +94,16 @@ pub fn report(d: *r.Dev, files: []const S, limit: usize) !void {
     }
     if (count == 0) return;
     const sites = index.candidates();
-    try d.say("Rust: {d} private functions named only at declaration in {d} files (before macro expansion)\n", .{ sites.len, count });
+    try d.say("Rust: {d} private functions named only at declaration in {d} files (before macro expansion)\n", .{
+        sites.len,
+        count,
+    });
     for (sites[0..@min(sites.len, limit)]) |site|
         try d.say("unused? {s}:{d} {s}\n", .{ site.path, site.line, site.name });
 }
 
 test "private Rust functions exclude exports, attributes, methods, traits and nested declarations" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var index: Index = .{};
     try index.add(arena.allocator(), "a.rs",
@@ -108,13 +119,13 @@ test "private Rust functions exclude exports, attributes, methods, traits and ne
         \\const fn forgotten() {}
     );
     const sites = index.candidates();
-    try std.testing.expectEqual(1, sites.len);
-    try std.testing.expectEqualStrings("forgotten", sites[0].name);
-    try std.testing.expectEqual(10, sites[0].line);
+    try testing.expectEqual(1, sites.len);
+    try testing.expectEqualStrings("forgotten", sites[0].name);
+    try testing.expectEqual(10, sites[0].line);
 }
 
 test "Rust test bodies, raw identifiers and macro inputs count as references across files" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var index: Index = .{};
@@ -131,6 +142,6 @@ test "Rust test bodies, raw identifiers and macro inputs count as references acr
         \\#[test] fn test_it() { before(); used(); run!(wrapped); print!("hidden"); /* hidden */ }
     );
     const sites = index.candidates();
-    try std.testing.expectEqual(1, sites.len);
-    try std.testing.expectEqualStrings("hidden", sites[0].name);
+    try testing.expectEqual(1, sites.len);
+    try testing.expectEqualStrings("hidden", sites[0].name);
 }

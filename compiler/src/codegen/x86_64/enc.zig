@@ -1,31 +1,73 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-pub const Reg = enum(u4) { rax = 0, rcx = 1, rdx = 2, rbx = 3, rsp = 4, rbp = 5, rsi = 6, rdi = 7, r8 = 8, r9 = 9, r10 = 10, r11 = 11, r12 = 12, r13 = 13, r14 = 14, r15 = 15 };
-pub const Cond = enum(u4) { o = 0x0, no = 0x1, b = 0x2, ae = 0x3, e = 0x4, ne = 0x5, be = 0x6, a = 0x7, s = 0x8, ns = 0x9, p = 0xA, np = 0xB, l = 0xC, ge = 0xD, le = 0xE, g = 0xF };
+const assert = std.debug.assert;
+pub const Reg = enum(u4) {
+    rax = 0,
+    rcx = 1,
+    rdx = 2,
+    rbx = 3,
+    rsp = 4,
+    rbp = 5,
+    rsi = 6,
+    rdi = 7,
+    r8 = 8,
+    r9 = 9,
+    r10 = 10,
+    r11 = 11,
+    r12 = 12,
+    r13 = 13,
+    r14 = 14,
+    r15 = 15,
+};
+pub const Cond = enum(u4) {
+    o = 0x0,
+    no = 0x1,
+    b = 0x2,
+    ae = 0x3,
+    e = 0x4,
+    ne = 0x5,
+    be = 0x6,
+    a = 0x7,
+    s = 0x8,
+    ns = 0x9,
+    p = 0xA,
+    np = 0xB,
+    l = 0xC,
+    ge = 0xD,
+    le = 0xE,
+    g = 0xF,
+};
 const Buf = *std.ArrayListUnmanaged(u8);
+
 fn num(r: Reg) u8 {
     return @backingInt(r);
 }
+
 fn low(r: Reg) u8 {
     return num(r) & 7;
 }
+
 fn rex(b: Buf, a: Allocator, w: bool, r: u8, x: u8, m: u8, force: bool) !void {
     const p: u8 = 0x40 | (if (w) @as(u8, 8) else 0) | ((r >> 3) << 2) | ((x >> 3) << 1) | (m >> 3);
     if (force or p != 0x40) try b.append(a, p);
 }
+
 fn imm(b: Buf, a: Allocator, v: anytype) !void {
     var bytes: [@sizeOf(@TypeOf(v))]u8 = undefined;
     std.mem.writeInt(@TypeOf(v), &bytes, v, .little);
     try b.appendSlice(a, &bytes);
 }
+
 fn rr(b: Buf, a: Allocator, w: bool, op: u8, r: u8, m: Reg) !void {
     try rex(b, a, w, r, 0, num(m), false);
     if (op == 0xaf) try b.append(a, 0x0f);
     try b.appendSlice(a, &.{ op, 0xc0 | ((r & 7) << 3) | low(m) });
 }
+
 fn fits8(d: i32) bool {
     return d >= -128 and d <= 127;
 }
+
 fn alu(b: Buf, a: Allocator, ext: u8, dst: Reg, v: i32) !void {
     if (fits8(v)) {
         try rr(b, a, true, 0x83, ext, dst);
@@ -35,11 +77,13 @@ fn alu(b: Buf, a: Allocator, ext: u8, dst: Reg, v: i32) !void {
         try imm(b, a, v);
     }
 }
+
 fn shift(b: Buf, a: Allocator, ext: u8, dst: Reg, count: u8) !void {
-    std.debug.assert(count >= 1 and count <= 63);
+    assert(count >= 1 and count <= 63);
     try rr(b, a, true, 0xc1, ext, dst);
     try b.append(a, count);
 }
+
 // mod=00 with base 5 would be RIP-relative. Force a zero disp8 there.
 fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void {
     const mode: u8 = if (d == 0 and low(base) != 5) 0 else if (fits8(d)) 1 else 2;
@@ -51,258 +95,333 @@ fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void
     if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
     if (mode == 2) try imm(b, a, d);
 }
+
 fn gp(r: Reg) bool {
     return num(r) <= 3 or (num(r) >= 6 and num(r) <= 12);
 }
+
 fn indexed(b: Buf, a: Allocator, w: bool, op: u8, r: Reg, idx: Reg) !void {
-    std.debug.assert(gp(r) and gp(idx));
+    assert(gp(r) and gp(idx));
     try movReg32(b, a, idx, idx);
     try rex(b, a, w, num(r), num(idx), 15, false);
     try b.appendSlice(a, &.{ op, (low(r) << 3) | 4, (low(idx) << 3) | 7 });
 }
+
 pub fn nop(b: Buf, a: Allocator) !void {
     try b.appendSlice(a, &.{0x90});
 }
+
 pub fn ret(b: Buf, a: Allocator) !void {
     try b.appendSlice(a, &.{0xc3});
 }
+
 pub fn syscall(b: Buf, a: Allocator) !void {
     try b.appendSlice(a, &.{ 0xf, 0x05 });
 }
+
 pub fn cqo(b: Buf, a: Allocator) !void {
     try b.appendSlice(a, &.{ 0x48, 0x99 });
 }
+
 pub fn pushReg(b: Buf, a: Allocator, r: Reg) !void {
     try rex(b, a, false, 0, 0, num(r), false);
     try b.append(a, 0x50 | low(r));
 }
+
 pub fn popReg(b: Buf, a: Allocator, r: Reg) !void {
     try rex(b, a, false, 0, 0, num(r), false);
     try b.append(a, 0x58 | low(r));
 }
+
 pub fn movReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x89, num(src), dst);
 }
+
 pub fn movReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, false, 0x89, num(src), dst);
 }
+
 pub fn addReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x01, num(src), dst);
 }
+
 pub fn subReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x29, num(src), dst);
 }
+
 pub fn andReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x21, num(src), dst);
 }
+
 pub fn orReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x09, num(src), dst);
 }
+
 pub fn xorReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x31, num(src), dst);
 }
+
 pub fn xorReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, false, 0x31, num(src), dst);
 }
+
 pub fn cmpReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x39, num(src), dst);
 }
+
 pub fn testReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x85, num(src), dst);
 }
+
 pub fn imulReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0xaf, num(dst), src);
 }
+
 pub fn movImm32(b: Buf, a: Allocator, dst: Reg, v: u32) !void {
     try rex(b, a, false, 0, 0, num(dst), false);
     try b.append(a, 0xb8 | low(dst));
     try imm(b, a, v);
 }
+
 pub fn movImm64(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
     try rex(b, a, true, 0, 0, num(dst), false);
     try b.append(a, 0xb8 | low(dst));
     try imm(b, a, v);
 }
+
 pub fn movImmAuto(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
     if (v <= 0xffff_ffff) try movImm32(b, a, dst, @intCast(v)) else try movImm64(b, a, dst, v);
 }
+
 pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 0, dst, v);
 }
+
 pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 5, dst, v);
 }
+
 pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 4, dst, v);
 }
+
 pub fn orImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 1, dst, v);
 }
+
 pub fn xorImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 6, dst, v);
 }
+
 pub fn cmpImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 7, dst, v);
 }
+
 pub fn shlImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try shift(b, a, 4, dst, count);
 }
+
 pub fn shlCl64(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, true, 0xd3, 4, dst);
 }
+
 pub fn shrImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try shift(b, a, 5, dst, count);
 }
+
 pub fn shrCl64(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, true, 0xd3, 5, dst);
 }
+
 pub fn rorImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try shift(b, a, 1, dst, count);
 }
+
 pub fn rorCl64(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, true, 0xd3, 1, dst);
 }
+
 /// The high half of `dst` becomes zero.
 pub fn rorImm32(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try rr(b, a, false, 0xc1, 1, dst);
     try b.append(a, count % 32);
 }
+
 pub fn rorCl32(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, false, 0xd3, 1, dst);
 }
+
 pub fn sarImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
     try shift(b, a, 7, dst, count);
 }
+
 pub fn sarCl64(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, true, 0xd3, 7, dst);
 }
+
 pub fn neg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 3, r);
 }
+
 pub fn mulReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 4, r);
 }
+
 pub fn imulWideReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 5, r);
 }
+
 pub fn divReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 6, r);
 }
+
 pub fn idivReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 7, r);
 }
+
 pub fn callReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 2, r);
 }
+
 pub fn jmpReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, false, 0xff, 4, r);
 }
+
 pub fn jmpRel8(b: Buf, a: Allocator, rel: i8) !void {
     try b.appendSlice(a, &.{0xeb});
     try imm(b, a, rel);
 }
+
 pub fn jmpRel32(b: Buf, a: Allocator, rel: i32) !void {
     try b.appendSlice(a, &.{0xe9});
     try imm(b, a, rel);
 }
+
 pub fn callRel32(b: Buf, a: Allocator, rel: i32) !void {
     try b.appendSlice(a, &.{0xe8});
     try imm(b, a, rel);
 }
+
 pub fn jccRel8(b: Buf, a: Allocator, cc: Cond, rel: i8) !void {
     try b.appendSlice(a, &.{0x70 | @as(u8, @backingInt(cc))});
     try imm(b, a, rel);
 }
+
 pub fn jccRel32(b: Buf, a: Allocator, cc: Cond, rel: i32) !void {
     try b.appendSlice(a, &.{ 0x0f, 0x80 | @as(u8, @backingInt(cc)) });
     try imm(b, a, rel);
 }
+
 pub fn leaRipRel32(b: Buf, a: Allocator, dst: Reg, rel: i32) !void {
     try rex(b, a, true, num(dst), 0, 0, false);
     try b.appendSlice(a, &.{ 0x8d, (low(dst) << 3) | 5 });
     try imm(b, a, rel);
 }
+
 /// mov dst, [rip + rel]
 pub fn loadRipRel32(b: Buf, a: Allocator, dst: Reg, rel: i32) !void {
     try rex(b, a, true, num(dst), 0, 0, false);
     try b.appendSlice(a, &.{ 0x8b, (low(dst) << 3) | 5 });
     try imm(b, a, rel);
 }
+
 pub fn leaBase64(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x8d, dst, base, d);
 }
+
 pub fn loadBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x8b, r, base, d);
 }
+
 pub fn loadRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
     try mem(b, a, 64, 0x8b, r, .rsp, d);
 }
+
 pub fn sfiLoad64(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
     try indexed(b, a, true, 0x8b, r, idx);
 }
+
 pub fn loadBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 32, 0x8b, r, base, d);
 }
+
 pub fn loadBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 32, 0xb7, r, base, d);
 }
+
 pub fn storeBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 16, 0x89, r, base, d);
 }
+
 pub fn loadBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 8, 0x8a, r, base, d);
 }
+
 pub fn loadRsp8(b: Buf, a: Allocator, r: Reg, d: i32) !void {
     try mem(b, a, 8, 0x8a, r, .rsp, d);
 }
+
 pub fn sfiLoad8(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
-    std.debug.assert(r != idx);
+    assert(r != idx);
     try xorReg32(b, a, r, r);
     try indexed(b, a, false, 0x8a, r, idx);
 }
+
 pub fn storeBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x89, r, base, d);
 }
+
 pub fn storeRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
     try mem(b, a, 64, 0x89, r, .rsp, d);
 }
+
 pub fn storeRspXmm(b: Buf, a: Allocator, index: u4, d: i32) !void {
     try rspXmm(b, a, index, 0x11, d);
 }
+
 pub fn loadRspXmm(b: Buf, a: Allocator, index: u4, d: i32) !void {
     try rspXmm(b, a, index, 0x10, d);
 }
+
 /// MOVUPS
 fn rspXmm(b: Buf, a: Allocator, index: u4, op: u8, d: i32) !void {
     if (index >= 8) try b.append(a, 0x44);
     try b.appendSlice(a, &.{ 0x0f, op, 0x84 | @as(u8, index & 7) << 3, 0x24 });
     try imm(b, a, d);
 }
+
 pub fn sfiStore64(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
     try indexed(b, a, true, 0x89, r, idx);
 }
+
 pub fn storeBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 32, 0x89, r, base, d);
 }
+
 pub fn storeBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 8, 0x88, r, base, d);
 }
+
 pub fn sfiStore8(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
     try indexed(b, a, false, 0x88, r, idx);
 }
+
 pub fn sfiSubFuel(b: Buf, a: Allocator, units: u16) !void {
-    std.debug.assert(units != 0);
+    assert(units != 0);
     try subImm64(b, a, .r14, units);
 }
+
 pub fn sfiHostcall(b: Buf, a: Allocator, slot: u8) !void {
-    std.debug.assert(slot == 0 or slot == 8 or slot == 16);
+    assert(slot == 0 or slot == 8 or slot == 16);
     try b.appendSlice(a, &.{ 0x41, 0xff, 0x55, slot });
 }
+
 pub fn forward(c: anytype, cc: Cond) !usize {
     try jccRel8(c.b, c.a, cc, 0);
     return c.b.items.len;
 }
+
 pub fn bind(c: anytype, end: usize) void {
-    std.debug.assert(c.b.items.len - end <= 127);
+    assert(c.b.items.len - end <= 127);
     c.b.items[end - 1] = @intCast(c.b.items.len - end);
 }

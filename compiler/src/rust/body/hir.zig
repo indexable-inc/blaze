@@ -16,6 +16,7 @@ const Def = ids.Def;
 pub const Expr = ids.Expr;
 pub const Pat = ids.Pat;
 pub const Opt = ids.Opt;
+const math = std.math;
 /// A binding, parameter or desugaring temporary.
 pub const Local = enum(u32) { _ };
 /// A type written in the body, or omitted (`_`).
@@ -44,7 +45,22 @@ pub fn reflection(n: Node) ?*const Path {
     return if (item == .blaze_fields or item == .blaze_variants) n.path else null;
 }
 
-pub const Metadata = enum { index, name, tag, value, payload, lower, snake, kebab, screaming, offset, size, @"align", ty_name, type_tag };
+pub const Metadata = enum {
+    index,
+    name,
+    tag,
+    value,
+    payload,
+    lower,
+    snake,
+    kebab,
+    screaming,
+    offset,
+    size,
+    @"align",
+    ty_name,
+    type_tag,
+};
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
@@ -176,7 +192,8 @@ pub const Node = union(enum) {
 /// `value` is a `local` that only `check` can make part of `call`.
 pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
 
-/// How a pattern takes the place it is matched with: apart, or by a shared or unique reference to each part that it names.
+/// How a pattern takes the place it is matched with: apart, or by a shared or unique reference to each part that it
+/// names.
 pub const Look = enum { moves, looks, changes };
 
 /// What the 2027 edition writes without a `&` where a call or a loop takes it. `move e` is not among them: it is `e`.
@@ -187,8 +204,8 @@ pub const Pass = struct {
     expr: Expr,
     kind: enum { argument, iterated, changed },
 
-    pub fn order(e: Expr, x: Pass) std.math.Order {
-        return std.math.order(@backingInt(e), @backingInt(x.expr));
+    pub fn order(e: Expr, x: Pass) math.Order {
+        return math.order(@backingInt(e), @backingInt(x.expr));
     }
 };
 
@@ -200,7 +217,16 @@ pub const FieldInit = struct { name: ids.Symbol, value: Expr };
 
 pub const Stmt = union(enum) {
     /// `assigned` for `(a, b) = ..`, whose pattern looks through no reference.
-    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves, short_head: bool = false, limit: Opt(Expr) = .none },
+    let: struct {
+        pat: Pat,
+        ty: Opt(TyNode),
+        init: Opt(Expr),
+        else_: Opt(Expr),
+        assigned: bool = false,
+        look: Look = .moves,
+        short_head: bool = false,
+        limit: Opt(Expr) = .none,
+    },
     /// With `;`. A block-like expression without one must be `()`.
     expr: struct { value: Expr, semi: bool },
     item: Def,
@@ -246,7 +272,12 @@ pub const Closure = struct {
 ///
 /// `through`: the local holds a reference, and its name stands for what that points to. `lower` writes each use as the
 /// `deref` of the local, so nothing after it has to know.
-pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { param, binding, self, temp }, through: bool = false };
+pub const LocalInfo = struct {
+    name: ids.Symbol,
+    origin: Origin,
+    kind: enum { param, binding, self, temp },
+    through: bool = false,
+};
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
@@ -255,7 +286,15 @@ pub const Body = struct {
     pub const Before = struct { value: Expr, local: Local, clause: u32 };
     /// `success`: an `ensures` that speaks of the value of a function that can fail. Its closure is a `match` whose
     /// first arm has the condition. `text`: the condition as it is written, for the program that stops at it.
-    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false, success: bool = false, text: ids.Symbol = .empty };
+    pub const Contract = struct {
+        condition: Expr,
+        origin: Origin,
+        ensures: bool,
+        native: bool,
+        law: bool = false,
+        success: bool = false,
+        text: ids.Symbol = .empty,
+    };
 
     owner: Def,
     exprs: []const Node,
@@ -295,16 +334,18 @@ pub const Body = struct {
         place: names.Place,
         edition: ids.Edition,
 
-        pub fn order(place: names.Place, x: Foreign) std.math.Order {
-            const buffer = std.math.order(@backingInt(place.buffer), @backingInt(x.place.buffer));
-            return if (buffer != .eq) buffer else std.math.order(@backingInt(place.node), @backingInt(x.place.node));
+        pub fn order(place: names.Place, x: Foreign) math.Order {
+            const buffer = math.order(@backingInt(place.buffer), @backingInt(x.place.buffer));
+            return if (buffer != .eq) buffer else math.order(@backingInt(place.node), @backingInt(x.place.node));
         }
+
         pub fn before(_: void, x: Foreign, y: Foreign) bool {
             return order(x.place, y) == .lt;
         }
     };
 
-    /// Whether an exit with `e` gives the value of a function that returns `T ! E`. Every other exit is an error: `fail` or `?`.
+    /// Whether an exit with `e` gives the value of a function that returns `T ! E`. Every other exit is an error: `fail`
+    /// or `?`.
     pub fn succeeds(self: *const Body, e: Opt(Expr)) bool {
         const node = self.exprs[@backingInt(e.unwrap() orelse return false)];
         return node == .call and wraps(self.exprs, node.call.callee);
@@ -343,7 +384,8 @@ pub const Body = struct {
         const node = self.exprs[@backingInt(e)];
         if (node != .match or node.match.source != .match or node.match.arms.len != 2) return false;
         const p = self.list(node.match.arms)[1].pat;
-        return self.pats[@backingInt(p)] == .wild and std.meta.eql(self.pat_origins[@backingInt(p)].place, self.expr_origins[@backingInt(e)].place);
+        return self.pats[@backingInt(p)] == .wild and
+            std.meta.eql(self.pat_origins[@backingInt(p)].place, self.expr_origins[@backingInt(e)].place);
     }
 
     pub fn passed(self: *const Body, e: Expr) ?@FieldType(Pass, "kind") {

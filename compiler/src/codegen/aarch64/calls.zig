@@ -26,15 +26,16 @@ const enc = @import("enc.zig");
 const vector_registers = @import("vector_registers.zig");
 const frame = @import("frame.zig");
 const regalloc = @import("regalloc.zig");
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
 
 const Calls = @This();
 allocator: Allocator,
-code: *std.ArrayListUnmanaged(u32),
+code: *ArrayListUnmanaged(u32),
 func: *const Function,
 mode: CodegenMode,
 locs: []const types.Loc,
 /// Calls with a landing pad, for the caller's unwind tables.
-landings: *std.ArrayListUnmanaged(types.Landing),
+landings: *ArrayListUnmanaged(types.Landing),
 landing_allocator: Allocator,
 
 // SSA uses GPR homes for the raw bits. SIMD registers are live only
@@ -44,8 +45,15 @@ pub const Cursor = struct {
     const row = ssa.convention.of(.aapcs64);
     comptime {
         const apple = ssa.convention.of(.apple_arm64);
-        if (!std.mem.eql(u5, row.gp, apple.gp) or !std.mem.eql(u5, row.fp, apple.fp) or row.indirect.register != apple.indirect.register) @compileError("the ARM conventions differ in registers");
-        for (row.gp, 0..) |r, i| if (r != i or row.fp[i] != i) @compileError("ARM argument registers are not x0.. and v0..");
+        if (!std.mem.eql(u5, row.gp, apple.gp) or
+            !std.mem.eql(u5, row.fp, apple.fp) or
+            row.indirect.register != apple.indirect.register)
+        {
+            @compileError("the ARM conventions differ in registers");
+        }
+        for (row.gp, 0..) |r, i| {
+            if (r != i or row.fp[i] != i) @compileError("ARM argument registers are not x0.. and v0..");
+        }
     }
     gp: u5 = 0,
     fp: u5 = 0,
@@ -99,15 +107,32 @@ fn result(self: Calls, i: ValueId, reg: u5) CodegenError!void {
 
 pub const Target = union(enum) { direct: u32, indirect: ValueId };
 
-pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc.Allocation, scratch: Allocator, fuel_trap_patches: *std.ArrayListUnmanaged(u32), patch_allocator: Allocator, call_patches: *std.ArrayListUnmanaged(CallPatch)) CodegenError!void {
+pub fn call(
+    self: Calls,
+    i: ValueId,
+    target: Target,
+    allocation: *const regalloc.Allocation,
+    scratch: Allocator,
+    fuel_trap_patches: *ArrayListUnmanaged(u32),
+    patch_allocator: Allocator,
+    call_patches: *ArrayListUnmanaged(CallPatch),
+) CodegenError!void {
     if (target == .indirect and self.mode.isSfi()) return error.UnsupportedOp;
     const all = self.func.callArgsOf(i);
     const pair = self.func.insts.items(.ty)[i].isPair();
     // `become`: the frame is undone, and the callee returns to this function's caller. What would lie in the frame,
     // an argument on the stack or a result in memory, refuses instead.
     const tail = self.func.tailCall(i);
-    if (tail and (self.mode.isSfi() or pair or target == .indirect and self.func.insts.items(.ty)[target.indirect] == .variadic_ptr)) return error.TailCallLost;
-    if (pair and (self.mode.isSfi() or all.len == 0 or !self.func.pairSlot(all[0], self.func.insts.items(.ty)[i]))) return error.UnsupportedOp;
+    if (tail and
+        (self.mode.isSfi() or
+            pair or
+            target == .indirect and self.func.insts.items(.ty)[target.indirect] == .variadic_ptr))
+    {
+        return error.TailCallLost;
+    }
+    if (pair and (self.mode.isSfi() or all.len == 0 or !self.func.pairSlot(all[0], self.func.insts.items(.ty)[i]))) {
+        return error.UnsupportedOp;
+    }
     const args = all[@intFromBool(pair)..];
     if (self.mode.isSfi()) {
         // Charge x27 fuel proportional to stack frame size (1 unit per 16 bytes)
@@ -160,7 +185,11 @@ pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc
         switch (target) {
             .indirect => try self.code.append(self.allocator, enc.br(SCR1)),
             .direct => |callee| {
-                try call_patches.append(patch_allocator, .{ .word_idx = @intCast(self.code.items.len), .callee = callee, .site = i });
+                try call_patches.append(patch_allocator, .{
+                    .word_idx = @intCast(self.code.items.len),
+                    .callee = callee,
+                    .site = i,
+                });
                 try self.code.append(self.allocator, enc.b(1));
             },
         }
@@ -210,7 +239,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc
 
 pub fn memchr(self: Calls, i: ValueId) CodegenError!void {
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
-    try self.arguments(&.{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] }, null);
+    try self.arguments(
+        &.{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] },
+        null,
+    );
     try emitMemchr(self.allocator, self.code);
     try self.result(i, 3);
 }
@@ -223,10 +255,18 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     const cas = op == .cas;
     const ty = self.func.insts.items(.ty)[i];
 
-    const args = [_]ValueId{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] };
+    const args = [_]ValueId{
+        self.func.insts.items(.lhs)[i],
+        self.func.insts.items(.rhs)[i],
+        self.func.insts.items(.aux)[i],
+    };
     try self.arguments(args[0..if (cas) @as(usize, 3) else 2], null);
-    if (cas and ty == .u8) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xff).?));
-    if (cas and ty == .u16) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xffff).?));
+    if (cas and ty == .u8) {
+        try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xff).?));
+    }
+    if (cas and ty == .u16) {
+        try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xffff).?));
+    }
     const retry = self.code.items.len;
     const width = ty.atomicWidth() orelse return error.UnsupportedOp;
     try self.code.append(self.allocator, enc.ldaxr(width, 3, 0));
@@ -280,7 +320,12 @@ pub fn syscall(self: Calls, i: ValueId, syscall_target: CodegenMode) CodegenErro
             runtime.DARWIN_SYS_MMAP => blk: {
                 // The only mapping primitive in the guest runtime is
                 // anonymous private memory. Linux MAP_ANONYMOUS is 0x20.
-                if (args.len != 6 or self.func.insts.items(.op)[args[3]] != .const_u64 or self.func.constValueAt(args[3]) != runtime.MAP_PRIVATE_ANON) return error.UnsupportedDarwinSyscall;
+                if (args.len != 6 or
+                    self.func.insts.items(.op)[args[3]] != .const_u64 or
+                    self.func.constValueAt(args[3]) != runtime.MAP_PRIVATE_ANON)
+                {
+                    return error.UnsupportedDarwinSyscall;
+                }
                 try emitImm64(self.allocator, self.code, 3, 0x22, self.mode);
                 break :blk .mmap;
             },
@@ -336,7 +381,9 @@ pub fn encoded(self: Calls, i: ValueId) CodegenError!void {
     var sources: [2]u5 = undefined;
     // For operands that are in memory.
     const spare: [2]u5 = .{ SCR0, SCR1 };
-    for (args, sources[0..args.len], spare[0..args.len]) |v, *r, free| r.* = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[v], free);
+    for (args, sources[0..args.len], spare[0..args.len]) |v, *r, free| {
+        r.* = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[v], free);
+    }
     const dst = self.locs[i];
     const rd = dstRegOr(dst, SCR0);
     try self.code.append(self.allocator, word.with(rd, sources[0..args.len]));
@@ -403,12 +450,22 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             const addr_v = if (inst_mir.lhs != .zero) inst_mir.lhs.id() else args[0];
             const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
             const folded: u32 = if (inst_mir.lhs != .zero) plan.lhs_off else 0;
-            try emit.emitLoadMem(self.allocator, self.code, .load64, rd, base, 16 * folded + @as(u32, if (high) 8 else 0));
+            try emit.emitLoadMem(
+                self.allocator,
+                self.code,
+                .load64,
+                rd,
+                base,
+                16 * folded + @as(u32, if (high) 8 else 0),
+            );
         }
         return emitStoreToLoc(self.allocator, self.code, dst, rd);
     }
     const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
-    const byte = if (scalar and self.func.insts.items(.op)[args[0]] == .const_u64) neon.repeated(self.func.constValueAt(args[0])) else null;
+    const byte = if (scalar and self.func.insts.items(.op)[args[0]] == .const_u64)
+        neon.repeated(self.func.constValueAt(args[0]))
+    else
+        null;
     if (byte) |b| {
         // MOVI
         try self.code.append(self.allocator, enc.moviSplat(out_reg, b, 1).?);
@@ -422,18 +479,23 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         if (scalar or slot == 0) {
             const folded_base = if (j == 0) inst_mir.lhs else inst_mir.rhs;
             const addr_v = if (!scalar and folded_base != .zero) folded_base.id() else v;
-            const imm12: u12 = if (!scalar and folded_base != .zero) (if (j == 0) plan.lhs_off else plan.rhs_off) else 0;
+            const imm12: u12 = if (!scalar and folded_base != .zero)
+                (if (j == 0) plan.lhs_off else plan.rhs_off)
+            else
+                0;
             if (!scalar) {
                 const from = try self.home(addr_v, imm12);
                 try self.code.append(self.allocator, enc.ldrQ(reg, from.base, from.at));
                 continue;
             }
             const size: u7 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
-            if (neon == .vsplat64) if (@import("arithmetic.zig").floatHome(self.locs[addr_v])) |d| {
-                // DUP Vd.2D, Vn.D[0]
-                try self.code.append(self.allocator, 0x4e080400 | (@as(u32, d) << 5) | out_reg);
-                continue;
-            };
+            if (neon == .vsplat64) {
+                if (@import("arithmetic.zig").floatHome(self.locs[addr_v])) |d| {
+                    // DUP Vd.2D, Vn.D[0]
+                    try self.code.append(self.allocator, 0x4e080400 | (@as(u32, d) << 5) | out_reg);
+                    continue;
+                }
+            }
             if (neon != .viota64 and self.locs[addr_v].tag == .remat) {
                 if (enc.moviSplat(out_reg, self.func.constValueAt(self.locs[addr_v].val), size)) |word| {
                     try self.code.append(self.allocator, word);
@@ -481,7 +543,8 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => code: {
             const given = args[neon.sources().?];
             if (self.func.insts.items(.op)[given] != .const_u64) return error.UnsupportedOp;
-            const word: ssa.Encoded = @bitCast(std.math.cast(u32, self.func.constValueAt(given)) orelse return error.UnsupportedOp);
+            const word: ssa.Encoded = @bitCast(std.math.cast(u32, self.func.constValueAt(given)) orelse
+                return error.UnsupportedOp);
             break :code word.with(out_reg, ([3]u5{ n, m, third })[0..neon.sources().?]);
         },
         .splat, .vsplat64, .vsplat32, .viota64 => null,
@@ -538,7 +601,11 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
         .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
         .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
-        .vwindow => @as(u32, 0x6e000000) | @as(u32, m) << 16 | @as(u32, ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?.by) << 11 | @as(u32, n) << 5 | out_reg, // EXT
+        .vwindow => @as(u32, 0x6e000000) |
+            @as(u32, m) << 16 |
+            @as(u32, ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?.by) << 11 |
+            @as(u32, n) << 5 |
+            out_reg, // EXT
         .vshli, .vshri, .vsari, .vroli => turn: {
             const by = ssa.VectorOp.turn(self.func.insts.items(.aux)[i]).?;
             const left = @as(u32, by.width + by.by) << 16;
@@ -557,10 +624,25 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             });
             // SHL, then SRI puts the bits that left the lane below, where the source still has to be there.
             const to: u5 = if (out_reg != n) out_reg else hands.spare;
-            try self.code.appendSlice(self.allocator, &.{ 0x4f005400 | left | from | to, 0x6f004400 | left | from | to });
+            try self.code.appendSlice(
+                self.allocator,
+                &.{ 0x4f005400 | left | from | to, 0x6f004400 | left | from | to },
+            );
             break :turn if (to == out_reg) null else enc.orr16B(out_reg, to, to);
         },
-        .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2, .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2, .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 => shift: {
+        .vshl_u8x16,
+        .vshl_u16x8,
+        .vshl_u32x4,
+        .vshl_u64x2,
+        .vshr_u8x16,
+        .vshr_u16x8,
+        .vshr_u32x4,
+        .vshr_u64x2,
+        .vshr_i8x16,
+        .vshr_i16x8,
+        .vshr_i32x4,
+        .vshr_i64x2,
+        => shift: {
             // The instruction reads the low byte of each lane as a signed number of bits to the left.
             const width = neon.shifts().?;
             const left = switch (neon) {
@@ -576,9 +658,15 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
                 0x4f00e400 | (mask >> 5) << 16 | (mask & 31) << 5 | hands.spare, // movi spare.16b, #mask
                 enc.neonBinary(0x4e201c00, hands.spare, hands.spare, m),
             });
-            if (!left) try self.code.append(self.allocator, 0x6e20b800 | @as(u32, hands.spare) << 5 | hands.spare); // neg
+            // neg
+            if (!left) try self.code.append(self.allocator, 0x6e20b800 | @as(u32, hands.spare) << 5 | hands.spare);
             const size = @as(u32, std.math.log2_int(u8, width)) << 22;
-            break :shift enc.neonBinary(size | @as(u32, if (signed) 0x4e204400 else 0x6e204400), out_reg, n, hands.spare);
+            break :shift enc.neonBinary(
+                size | @as(u32, if (signed) 0x4e204400 else 0x6e204400),
+                out_reg,
+                n,
+                hands.spare,
+            );
         },
         .vpick128 => enc.neonBinary(0x6e601c00, out_reg, n, m), // BSL
         .vmul_u64x2 => blk_mul: {

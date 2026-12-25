@@ -5,9 +5,13 @@ const Module = ssa.Module;
 const Op = ssa.Op;
 const NONE = ssa.NONE;
 const BlockId = ssa.BlockId;
+const debug = std.debug;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 test "dominator intervals separate siblings and exclude unreachable blocks" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "diamond", &.{.u64}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -30,17 +34,17 @@ test "dominator intervals separate siblings and exclude unreachable blocks" {
     defer f.deinit(a);
     var dom = try ssa.computeDominators(a, &f);
     defer dom.deinit(a);
-    try std.testing.expect(dom.dominates(entry, join));
-    try std.testing.expect(!dom.dominates(left, right));
-    try std.testing.expect(!dom.dominates(right, join));
-    try std.testing.expect(!dom.dominates(entry, dead));
-    try std.testing.expect(dom.dominates(dead, dead));
-    try std.testing.expectEqual(NONE, dom.tin[dead]);
-    try std.testing.expectEqual(NONE, dom.tout[dead]);
+    try testing.expect(dom.dominates(entry, join));
+    try testing.expect(!dom.dominates(left, right));
+    try testing.expect(!dom.dominates(right, join));
+    try testing.expect(!dom.dominates(entry, dead));
+    try testing.expect(dom.dominates(dead, dead));
+    try testing.expectEqual(NONE, dom.tin[dead]);
+    try testing.expectEqual(NONE, dom.tout[dead]);
 }
 
 test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     const panic_id = try m.addFunction(a, .{ .name = "cold_path", .attrs = .{ .cold = true } });
@@ -81,23 +85,23 @@ test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
     const facts = try @import("../effects.zig").infer(a, &m);
     defer a.free(facts);
     m.functions.items[0].attrs.cold = false;
-    try std.testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
+    try testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
     try ssa.validateFunc(a, &f, &m);
-    for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), facts));
-    try std.testing.expectEqual(99, f.insts.get(f.blocks.items[8].inst_start + 1).constVal());
+    for (0..9) |i| try testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), facts));
+    try testing.expectEqual(99, f.insts.get(f.blocks.items[8].inst_start + 1).constVal());
     const phi = f.blocks.items[5].inst_start + 1;
-    try std.testing.expectEqual(Op.phi, f.insts.items(.op)[phi]);
+    try testing.expectEqual(Op.phi, f.insts.items(.op)[phi]);
     const args = f.phiArgsOf(phi);
-    try std.testing.expectEqual(2, args.len);
+    try testing.expectEqual(2, args.len);
     for (args, f.predsOf(5), 0..) |arg, pred, i| {
-        try std.testing.expectEqual(pred, arg.block);
-        try std.testing.expectEqual(40 + i, f.insts.get(arg.value).constVal());
-        try std.testing.expectEqual(5, f.insts.items(.aux)[f.blocks.items[pred].inst_end - 1]);
+        try testing.expectEqual(pred, arg.block);
+        try testing.expectEqual(40 + i, f.insts.get(arg.value).constVal());
+        try testing.expectEqual(5, f.insts.items(.aux)[f.blocks.items[pred].inst_end - 1]);
     }
 }
 
 test "boolean comparisons collapse around unsigned nonzero and inverted order" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]bool{ false, true }) |invert| {
         var b = try ssa.SsaBuilder.init(a, "bool", &.{ .u64, .u64 }, .i1);
         defer b.deinit();
@@ -114,21 +118,21 @@ test "boolean comparisons collapse around unsigned nonzero and inverted order" {
         _ = try opt.optimizeFunc(a, &f);
         try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
-        try std.testing.expectEqual(if (invert) Op.cmp_le else Op.cmp_ne, result.op);
-        try std.testing.expectEqual(Op.param, f.insts.items(.op)[result.lhs]);
-        try std.testing.expectEqual(@intFromBool(invert), f.insts.items(.aux)[result.lhs]);
+        try testing.expectEqual(if (invert) Op.cmp_le else Op.cmp_ne, result.op);
+        try testing.expectEqual(Op.param, f.insts.items(.op)[result.lhs]);
+        try testing.expectEqual(@intFromBool(invert), f.insts.items(.aux)[result.lhs]);
         if (invert) {
-            try std.testing.expectEqual(Op.param, f.insts.items(.op)[result.rhs]);
-            try std.testing.expectEqual(0, f.insts.items(.aux)[result.rhs]);
+            try testing.expectEqual(Op.param, f.insts.items(.op)[result.rhs]);
+            try testing.expectEqual(0, f.insts.items(.aux)[result.rhs]);
         } else {
-            try std.testing.expectEqual(Op.const_u64, f.insts.items(.op)[result.rhs]);
-            try std.testing.expectEqual(0, f.insts.get(result.rhs).constVal());
+            try testing.expectEqual(Op.const_u64, f.insts.items(.op)[result.rhs]);
+            try testing.expectEqual(0, f.insts.get(result.rhs).constVal());
         }
     }
 }
 
 test "CFG folds nonzero branch and threads a chain of empty jumps" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "thread", &.{}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -148,15 +152,15 @@ test "CFG folds nonzero branch and threads a chain of empty jumps" {
     try b.ret(try b.constU64(20));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
+    try testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expectEqual(1, f.blocks.items.len);
-    try std.testing.expectEqual(20, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
-    try std.testing.expect(!try @import("../cfg.zig").simplify(a, &f, a, null));
+    try testing.expectEqual(1, f.blocks.items.len);
+    try testing.expectEqual(20, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
+    try testing.expect(!try @import("../cfg.zig").simplify(a, &f, a, null));
 }
 
 test "LICM moves a header load and dependent arithmetic only in a read-only loop" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]bool{ false, true }) |writes| {
         var b = try ssa.SsaBuilder.init(a, "invariant", &.{ .ptr, .u64 }, .u64);
         defer b.deinit();
@@ -182,14 +186,14 @@ test "LICM moves a header load and dependent arithmetic only in a read-only loop
         try ssa.validateFunc(a, &f, null);
         const blk = f.blocks.items[if (writes) header else entry];
         const ops = f.insts.items(.op)[blk.inst_start..blk.inst_end];
-        try std.testing.expect(std.mem.findScalar(Op, ops, .load64) != null);
-        try std.testing.expect(std.mem.findScalar(Op, ops, .udiv) != null);
-        try std.testing.expect(std.mem.findScalar(Op, ops, .add) != null);
+        try testing.expect(mem.findScalar(Op, ops, .load64) != null);
+        try testing.expect(mem.findScalar(Op, ops, .udiv) != null);
+        try testing.expect(mem.findScalar(Op, ops, .add) != null);
     }
 }
 
 test "CFG drops a dead incoming value when a branch becomes a jump" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "pruned_phi", &.{}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -207,17 +211,17 @@ test "CFG drops a dead incoming value when a branch becomes a jump" {
     try b.ret(try b.readVar(0, join));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
+    try testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expectEqual(0, f.phi_incomings.items.len);
-    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .phi) == null);
+    try testing.expectEqual(0, f.phi_incomings.items.len);
+    try testing.expect(mem.findScalar(Op, f.insts.items(.op), .phi) == null);
     _ = try opt.optimizeFunc(a, &f);
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expectEqual(41, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
+    try testing.expectEqual(41, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
 }
 
 test "a shift of every lane by one number, and a vector that is nothing but zeros, have the type of what they became" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const V = ssa.VectorOp;
     for ([_]struct { V, u64, V }{
         .{ .vshl_u16x8, 0x0003_0003_0003_0003, .vshli },
@@ -227,7 +231,7 @@ test "a shift of every lane by one number, and a vector that is nothing but zero
         // Twice, so that no bit is left.
         .{ .vshl_u16x8, 0x0008_0008_0008_0008, .vxor128 },
     }) |case| {
-        errdefer std.debug.print("{t}\n", .{case[0]});
+        errdefer debug.print("{t}\n", .{case[0]});
         var b = try ssa.SsaBuilder.init(a, "lanes", &.{.ptr}, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
@@ -243,33 +247,42 @@ test "a shift of every lane by one number, and a vector that is nothing but zero
         // It refuses a vector whose type is not that of its operation.
         try ssa.validateFunc(a, &f, null);
         var found = false;
-        for (f.insts.items(.op), f.insts.items(.aux), f.insts.items(.ty)) |op, aux, ty| if (op == .v128 and V.decode(aux) == case[2]) {
-            found = true;
-            try std.testing.expectEqual(case[2].valueType(), ty);
-        };
-        try std.testing.expect(found);
+        for (f.insts.items(.op), f.insts.items(.aux), f.insts.items(.ty)) |op, aux, ty| {
+            if (op == .v128 and V.decode(aux) == case[2]) {
+                found = true;
+                try testing.expectEqual(case[2].valueType(), ty);
+            }
+        }
+        try testing.expect(found);
     }
 }
 
 test "release bit identities preserve word boundaries after GVN and compaction" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const Case = enum { masks, shift, discard, rotate, sign, positive, quotient, remainder, signed };
     for (std.enums.values(Case)) |case| {
-        errdefer std.debug.print("case: {s}\n", .{@tagName(case)});
+        errdefer debug.print("case: {s}\n", .{@tagName(case)});
         var b = try ssa.SsaBuilder.init(a, "word", &.{.u64}, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const x = try b.param(0);
         const result = switch (case) {
             .masks => try b.bitAnd(try b.bitAnd(x, try b.constU64(0xff0f)), try b.constU64(0x0fff)),
-            .shift, .discard => try b.shl(try b.shl(x, try b.constU64(31)), try b.constU64(if (case == .shift) 32 else 33)),
+            .shift, .discard => try b.shl(
+                try b.shl(x, try b.constU64(31)),
+                try b.constU64(if (case == .shift) 32 else 33),
+            ),
             .rotate => blk: {
                 const k = try b.constU64(13);
                 const r = try b.constU64(51);
                 const rot = try b.bitOr(try b.shl(x, k), try b.lsr(x, r));
                 break :blk try b.bitOr(try b.lsr(rot, k), try b.shl(rot, r));
             },
-            .sign, .positive => try b.cmp(if (case == .sign) .cmp_ne else .cmp_eq, try b.bitAnd(x, try b.constU64(1 << 63)), try b.constU64(0)),
+            .sign, .positive => try b.cmp(
+                if (case == .sign) .cmp_ne else .cmp_eq,
+                try b.bitAnd(x, try b.constU64(1 << 63)),
+                try b.constU64(0),
+            ),
             .quotient => try b.udiv(x, try b.add(try b.constU64(3), try b.constU64(4))),
             .remainder => try b.binop(.urem, .u64, x, try b.constU64(100)),
             .signed => try b.sdiv(x, try b.constU64(0 -% @as(u64, 7))),
@@ -280,10 +293,14 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
         _ = try opt.optimizeFunc(a, &f);
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        try std.testing.expect(std.mem.countScalar(Op, ops, .bit_and) <= @as(usize, @intFromBool(case == .masks)));
-        try std.testing.expect(std.mem.countScalar(Op, ops, .shl) <= @as(usize, @intFromBool(case == .shift)));
-        for ([_]Op{ .sdiv, .udiv, .urem, .bit_or }) |op| try std.testing.expect(std.mem.findScalar(Op, ops, op) == null);
-        for ([_]u64{ 0, 1, 6, 7, 8, 99, 100, 101, 0x123456789abcdef0, 1 << 63, std.math.maxInt(u64) - 1, std.math.maxInt(u64) }) |word| {
+        try testing.expect(mem.countScalar(Op, ops, .bit_and) <= @as(usize, @intFromBool(case == .masks)));
+        try testing.expect(mem.countScalar(Op, ops, .shl) <= @as(usize, @intFromBool(case == .shift)));
+        for ([_]Op{ .sdiv, .udiv, .urem, .bit_or }) |op| try testing.expect(mem.findScalar(Op, ops, op) == null);
+        for ([_]u64{
+            0,                  1,       6,                    7,
+            8,                  99,      100,                  101,
+            0x123456789abcdef0, 1 << 63, math.maxInt(u64) - 1, math.maxInt(u64),
+        }) |word| {
             const expected: u64 = switch (case) {
                 .masks => word & 0xf0f,
                 .shift => word << 63,
@@ -303,10 +320,11 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
                     .param => word,
                     .const_u64 => inst.constVal(),
                     .ret => {
-                        try std.testing.expectEqual(expected, values[inst.lhs]);
+                        try testing.expectEqual(expected, values[inst.lhs]);
                         break;
                     },
-                    else => ssa.meaning.binary(op, values[inst.lhs], values[inst.rhs]) orelse return error.UnexpectedInstruction,
+                    else => ssa.meaning.binary(op, values[inst.lhs], values[inst.rhs]) orelse
+                        return error.UnexpectedInstruction,
                 };
             }
         }
@@ -314,10 +332,10 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
 }
 
 test "release converts min max and wrapping abs diamonds to a select" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const Diamond = enum { min, max, wrapping_abs };
     for (std.enums.values(Diamond)) |mode| {
-        errdefer std.debug.print("diamond: {s}\n", .{@tagName(mode)});
+        errdefer debug.print("diamond: {s}\n", .{@tagName(mode)});
         var b = try ssa.SsaBuilder.init(a, "choose", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -345,22 +363,22 @@ test "release converts min max and wrapping abs diamonds to a select" {
         _ = try opt.optimizeFunc(a, &f);
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        try std.testing.expectEqual(0, std.mem.countScalar(Op, ops, .branch));
-        try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .select));
+        try testing.expectEqual(0, mem.countScalar(Op, ops, .branch));
+        try testing.expectEqual(1, mem.countScalar(Op, ops, .select));
         const select = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
         const cmp = f.insts.get(select.lhs);
         if (mode == .wrapping_abs) {
             const neg = f.insts.get(select.rhs);
-            try std.testing.expectEqual(Op.sub, neg.op);
-            try std.testing.expectEqual(cmp.lhs, neg.rhs);
-            try std.testing.expectEqual(cmp.rhs, neg.lhs);
-        } else try std.testing.expectEqual(if (mode == .min) cmp.lhs else cmp.rhs, select.rhs);
-        try std.testing.expectEqual(if (mode == .min) cmp.rhs else cmp.lhs, select.aux);
+            try testing.expectEqual(Op.sub, neg.op);
+            try testing.expectEqual(cmp.lhs, neg.rhs);
+            try testing.expectEqual(cmp.rhs, neg.lhs);
+        } else try testing.expectEqual(if (mode == .min) cmp.lhs else cmp.rhs, select.rhs);
+        try testing.expectEqual(if (mode == .min) cmp.rhs else cmp.lhs, select.aux);
     }
 }
 
 /// caller: a call of function 1, direct or through a pointer that is one of two functions.
-fn unwinding(a: std.mem.Allocator, callee_calls: bool, guess: bool) !Module {
+fn unwinding(a: mem.Allocator, callee_calls: bool, guess: bool) !Module {
     var m: Module = .{};
     errdefer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
@@ -396,33 +414,33 @@ fn unwinding(a: std.mem.Allocator, callee_calls: bool, guess: bool) !Module {
 }
 
 test "a landing pad goes with the callee's last call, and no guess splits its call" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |row| {
-        errdefer std.debug.print("callee calls {}, through a pointer {}\n", .{ row[0], row[1] });
+        errdefer debug.print("callee calls {}, through a pointer {}\n", .{ row[0], row[1] });
         var m = try unwinding(a, row[0], row[1]);
         defer m.deinit(a);
         try ssa.validateModule(a, &m);
-        if (row[1]) try std.testing.expectEqual(0, try @import("../devirt.zig").run(a, &m, 0));
+        if (row[1]) try testing.expectEqual(0, try @import("../devirt.zig").run(a, &m, 0));
         if (!row[1]) _ = try @import("../inliner.zig").inlineSmallFunctions(a, &m, 64);
         try ssa.validateModule(a, &m);
         const ops = m.functions.items[0].insts.items(.op);
-        const pads = std.mem.countScalar(Op, ops, .caught);
-        try std.testing.expectEqual(pads, std.mem.countScalar(Op, ops, .unwind));
-        try std.testing.expectEqual(@intFromBool(row[0]), pads);
+        const pads = mem.countScalar(Op, ops, .caught);
+        try testing.expectEqual(pads, mem.countScalar(Op, ops, .unwind));
+        try testing.expectEqual(@intFromBool(row[0]), pads);
     }
 }
 
 test "a landing pad is entered by one unwinding call and nothing else" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const Bad = enum { nothing, no_call, pad_is_normal, no_caught, result_in_pad };
     for (std.enums.values(Bad)) |bad| {
-        errdefer std.debug.print("{t}\n", .{bad});
+        errdefer debug.print("{t}\n", .{bad});
         var m = try unwinding(a, true, false);
         defer m.deinit(a);
         const insts = m.functions.items[0].insts;
         const ops = insts.items(.op);
-        const call: u32 = @intCast(std.mem.findScalar(Op, ops, .call).?);
-        const caught = std.mem.findScalar(Op, ops, .caught).?;
+        const call: u32 = @intCast(mem.findScalar(Op, ops, .call).?);
+        const caught = mem.findScalar(Op, ops, .caught).?;
         switch (bad) {
             .nothing => {},
             .no_call => ops[call] = .const_u64,
@@ -433,15 +451,15 @@ test "a landing pad is entered by one unwinding call and nothing else" {
         const checked = ssa.validateFunc(a, &m.functions.items[0], null);
         switch (bad) {
             .nothing => try checked,
-            .no_call => try std.testing.expectError(error.UnwindWithoutCall, checked),
-            .pad_is_normal, .no_caught => try std.testing.expectError(error.InvalidLandingPad, checked),
-            .result_in_pad => try std.testing.expectError(error.ResultOfUnwoundCall, checked),
+            .no_call => try testing.expectError(error.UnwindWithoutCall, checked),
+            .pad_is_normal, .no_caught => try testing.expectError(error.InvalidLandingPad, checked),
+            .result_in_pad => try testing.expectError(error.ResultOfUnwoundCall, checked),
         }
     }
 }
 
 test "LICM preserves instruction storage and call arguments across dependent hoists" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "hoist", &.{.u64}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -463,21 +481,21 @@ test "LICM preserves instruction storage and call arguments across dependent hoi
     var f = try b.finish();
     defer f.deinit(a);
     const storage = f.insts.items(.op).ptr;
-    try std.testing.expect(try @import("../licm.zig").runLicm(a, &f));
-    try std.testing.expect(storage == f.insts.items(.op).ptr);
+    try testing.expect(try @import("../licm.zig").runLicm(a, &f));
+    try testing.expect(storage == f.insts.items(.op).ptr);
     try ssa.validateFunc(a, &f, null);
     const args = f.call_args.items;
-    try std.testing.expectEqual(2, args.len);
-    try std.testing.expect(args[0] < f.blocks.items[entry].inst_end);
-    try std.testing.expectEqual(ssa.Op.mul, f.insts.get(args[0]).op);
-    try std.testing.expectEqual(ssa.Op.add, f.insts.get(args[1]).op);
-    try std.testing.expectEqual(args[1], f.insts.get(args[0]).lhs);
-    try std.testing.expectEqual(args[1], f.insts.get(f.blocks.items[exit].inst_end - 1).lhs);
-    try std.testing.expect(!try @import("../licm.zig").runLicm(a, &f));
+    try testing.expectEqual(2, args.len);
+    try testing.expect(args[0] < f.blocks.items[entry].inst_end);
+    try testing.expectEqual(ssa.Op.mul, f.insts.get(args[0]).op);
+    try testing.expectEqual(ssa.Op.add, f.insts.get(args[1]).op);
+    try testing.expectEqual(args[1], f.insts.get(args[0]).lhs);
+    try testing.expectEqual(args[1], f.insts.get(f.blocks.items[exit].inst_end - 1).lhs);
+    try testing.expect(!try @import("../licm.zig").runLicm(a, &f));
 }
 
 test "hot layout keeps a shared return ahead of a cold call and its cleanup loop" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
     const slow = try m.addFunction(a, .{ .name = "slow", .attrs = .{ .cold = true } });
@@ -504,17 +522,17 @@ test "hot layout keeps a shared return ahead of a cold call and its cleanup loop
     const facts = try @import("../effects.zig").infer(a, &m);
     defer a.free(facts);
     m.functions.items[0].attrs.cold = false;
-    try std.testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
+    try testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
     try ssa.validateFunc(a, &f, &m);
-    try std.testing.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
-    try std.testing.expectEqual(Op.ret, f.terminator(1).op);
-    try std.testing.expect(f.isColdBlock(2, facts));
-    try std.testing.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
-    try std.testing.expect(!try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
+    try testing.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
+    try testing.expectEqual(Op.ret, f.terminator(1).op);
+    try testing.expect(f.isColdBlock(2, facts));
+    try testing.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
+    try testing.expect(!try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
 }
 
 test "hot layout puts the path into a trap after normal return" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "guard", &.{.u64}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -532,16 +550,16 @@ test "hot layout puts the path into a trap after normal return" {
     try b.ret(x);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, &.{}));
+    try testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, &.{}));
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expectEqual(Op.ret, f.terminator(1).op);
+    try testing.expectEqual(Op.ret, f.terminator(1).op);
     const guard = f.terminator(f.terminator(0).aux);
-    try std.testing.expectEqual(Op.jump, guard.op);
-    try std.testing.expectEqual(Op.trap, f.terminator(guard.aux).op);
+    try testing.expectEqual(Op.jump, guard.op);
+    try testing.expectEqual(Op.trap, f.terminator(guard.aux).op);
 }
 
 test "smulh is a pure commutative word operation and folds signed extremes" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var b = try ssa.SsaBuilder.init(a, "signed_high", &.{ .u64, .u64 }, .u64);
     defer b.deinit();
@@ -555,35 +573,37 @@ test "smulh is a pure commutative word operation and folds signed extremes" {
     var f = try b.finish();
     defer f.deinit(a);
     try t.expectEqual(0, f.call_args.items.len);
-    try t.expectEqual(3, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
+    try t.expectEqual(3, mem.countScalar(Op, f.insts.items(.op), .smulh));
     try ssa.validateFunc(a, &f, null);
     _ = try opt.optimizeFunc(a, &f);
     try ssa.validateFunc(a, &f, null);
-    try t.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
+    try t.expectEqual(0, mem.countScalar(Op, f.insts.items(.op), .smulh));
     const fold = ssa.meaning.binary;
-    const edges = [_]i64{ std.math.minInt(i64), -7, -1, 0, 1, 7, std.math.maxInt(i64) };
-    for (edges) |l| for (edges) |r| {
-        const high: i64 = @intCast((@as(i128, l) * r) >> 64);
-        try t.expectEqual(@as(u64, @bitCast(high)), fold(.smulh, @bitCast(l), @bitCast(r)).?);
-    };
+    const edges = [_]i64{ math.minInt(i64), -7, -1, 0, 1, 7, math.maxInt(i64) };
+    for (edges) |l| {
+        for (edges) |r| {
+            const high: i64 = @intCast((@as(i128, l) * r) >> 64);
+            try t.expectEqual(@as(u64, @bitCast(high)), fold(.smulh, @bitCast(l), @bitCast(r)).?);
+        }
+    }
 }
 
 test "ir.effects an unused result cannot separate a call from its unwind terminator" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m = try unwinding(a, false, false);
     defer m.deinit(a);
     const caller = &m.functions.items[0];
     const ops = caller.insts.items(.op);
-    caller.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?] = @intCast(std.mem.findScalar(Op, ops, .param).?);
+    caller.insts.items(.lhs)[mem.findScalar(Op, ops, .ret).?] = @intCast(mem.findScalar(Op, ops, .param).?);
     try ssa.validateModule(a, &m);
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
     try ssa.validateModule(a, &m);
-    const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
-    try std.testing.expect(caller.unwinds(call));
+    const call = mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
+    try testing.expect(caller.unwinds(call));
 }
 
 test "hot layout keeps loop body contiguous after header before post-loop exit and is idempotent" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var b = try ssa.SsaBuilder.init(a, "loop_layout", &.{.u64}, .u64);
     defer b.deinit();
@@ -617,7 +637,7 @@ test "hot layout keeps loop body contiguous after header before post-loop exit a
 }
 
 test "a branch that says a proof removes the same check after it, then itself" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]enum { proved, tested, silent }{ .proved, .tested, .silent }, [_]usize{ 0, 1, 1 }) |kind, left| {
         var m: Module = .{};
         defer m.deinit(a);
@@ -644,13 +664,13 @@ test "a branch that says a proof removes the same check after it, then itself" {
         _ = try opt.optimizeModule(a, &m);
         try ssa.validateModule(a, &m);
         const ops = m.functions.items[0].insts.items(.op);
-        try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .branch));
-        try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .trap));
+        try testing.expectEqual(left, mem.countScalar(Op, ops, .branch));
+        try testing.expectEqual(left, mem.countScalar(Op, ops, .trap));
     }
 }
 
 test "a loop body may read what its second counter is next" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -685,7 +705,7 @@ test "a loop body may read what its second counter is next" {
     try module.functions.append(a, try b.finish());
     var want: [14]u64 = undefined;
     const Run = struct {
-        fn one(m: *const ssa.Module, to: std.mem.Allocator, count: usize) !u64 {
+        fn one(m: *const ssa.Module, to: mem.Allocator, count: usize) !u64 {
             var run_: ssa.Interp = .init(to, m, .{});
             return (try run_.call(0, &.{ .{ .word = count }, .{ .word = 77 } })).bits();
         }

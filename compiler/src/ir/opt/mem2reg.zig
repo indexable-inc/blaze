@@ -6,6 +6,7 @@ const Bitset = @import("../../fast/bitset.zig").Bitset;
 const remap = ssa.remap;
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
+const mem = std.mem;
 
 const Field = struct { addr: u32, offset: u32 };
 const Slot = struct {
@@ -21,6 +22,7 @@ const Access = struct { block: u32, next: u32 };
 fn kind(ty: ssa.IrType) ssa.IrType {
     return if (ty.isVector()) .u8x16 else if (ty == .i1) .u64 else ty;
 }
+
 const State = struct {
     last: u32 = NONE,
     incoming: u32 = NONE,
@@ -208,7 +210,14 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
             fuel -= cost;
             for (tree.rpo_order) |block| {
                 const s = &state[block];
-                s.incoming = if (s.phi != NONE) s.phi else if (block == start) empty else if (block == 0) NONE else state[tree.idom[block]].outgoing;
+                s.incoming = if (s.phi != NONE)
+                    s.phi
+                else if (block == start)
+                    empty
+                else if (block == 0)
+                    NONE
+                else
+                    state[tree.idom[block]].outgoing;
                 s.outgoing = if (s.last != NONE) s.last else s.incoming;
             }
             const before = added;
@@ -240,7 +249,13 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: Bitset, scratch: 
             const idx = state[block].phi - n;
             if (idx >= headers.items.len) try headers.resize(scratch, idx + 1);
             headers.items[idx] = .{
-                .inst = .{ .op = .phi, .ty = slot.ty, .lhs = @intCast(inputs), .rhs = blocks[block].preds_len, .aux = block },
+                .inst = .{
+                    .op = .phi,
+                    .ty = slot.ty,
+                    .lhs = @intCast(inputs),
+                    .rhs = blocks[block].preds_len,
+                    .aux = block,
+                },
                 .next = heads[block],
             };
             heads[block] = @intCast(idx);
@@ -290,7 +305,14 @@ fn owner(blocks: []const ssa.BlockInfo, id: u32) u32 {
 const Nothing = struct {
     ids: [4]u32 = @splat(NONE),
 
-    fn value(x: *Nothing, ty: ssa.IrType, scratch: Allocator, headers: *std.ArrayListUnmanaged(Header), heads: []u32, n: u32) !u32 {
+    fn value(
+        x: *Nothing,
+        ty: ssa.IrType,
+        scratch: Allocator,
+        headers: *std.ArrayListUnmanaged(Header),
+        heads: []u32,
+        n: u32,
+    ) !u32 {
         const at: usize = switch (ty) {
             .f32 => 1,
             .f64 => 2,
@@ -301,7 +323,13 @@ const Nothing = struct {
         if (at == 0) return x.put(at, ssa.Inst.makeConst(.u64, 0), scratch, headers, heads, n);
         const word: u32 = n + @as(u32, @intCast(headers.items.len)) + 1;
         const made: ssa.Inst = if (at == 3)
-            .{ .op = .v128, .ty = ssa.VectorOp.vsplat64.valueType(), .lhs = word, .rhs = word, .aux = ssa.VectorOp.vsplat64.encode() }
+            .{
+                .op = .v128,
+                .ty = ssa.VectorOp.vsplat64.valueType(),
+                .lhs = word,
+                .rhs = word,
+                .aux = ssa.VectorOp.vsplat64.encode(),
+            }
         else
             .{ .op = .reinterpret, .ty = ty, .lhs = word };
         const id = try x.put(at, made, scratch, headers, heads, n);
@@ -310,7 +338,15 @@ const Nothing = struct {
         return id;
     }
 
-    fn put(x: *Nothing, at: usize, inst: ssa.Inst, scratch: Allocator, headers: *std.ArrayListUnmanaged(Header), heads: []u32, n: u32) !u32 {
+    fn put(
+        x: *Nothing,
+        at: usize,
+        inst: ssa.Inst,
+        scratch: Allocator,
+        headers: *std.ArrayListUnmanaged(Header),
+        heads: []u32,
+        n: u32,
+    ) !u32 {
         try headers.append(scratch, .{ .inst = inst, .next = heads[0] });
         heads[0] = @intCast(headers.items.len - 1);
         x.ids[at] = n + heads[0];
@@ -339,7 +375,16 @@ pub fn storeOp(width: u8) ssa.Op {
     };
 }
 
-fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: []const u32, headers: []const Header, replacement: []const u32, masks: [3]u32, writes: []const Write) !void {
+fn commit(
+    allocator: Allocator,
+    scratch: Allocator,
+    func: *ssa.Function,
+    heads: []const u32,
+    headers: []const Header,
+    replacement: []const u32,
+    masks: [3]u32,
+    writes: []const Write,
+) !void {
     const blocks = func.blocks.items;
     const n = func.insts.len;
     const extra = headers.len + writes.len;
@@ -356,8 +401,18 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
         }
         const width = func.insts.items(.op)[i].accessWidth();
         const from = if (value < n) tys[value] else headers[value - n].inst.ty;
-        const op: ssa.Op = if (width == 16 or (width == 8 and from == tys[i])) .copy else if (width == 8 or from == .f32) .reinterpret else .bit_and;
-        func.insts.set(i, .{ .op = op, .ty = tys[i], .lhs = value, .rhs = if (op == .bit_and) masks[@ctz(width)] else NONE });
+        const op: ssa.Op = if (width == 16 or (width == 8 and from == tys[i]))
+            .copy
+        else if (width == 8 or from == .f32)
+            .reinterpret
+        else
+            .bit_and;
+        func.insts.set(i, .{
+            .op = op,
+            .ty = tys[i],
+            .lhs = value,
+            .rhs = if (op == .bit_and) masks[@ctz(width)] else NONE,
+        });
     }
     if (extra == 0) return;
     var cursor: u32 = 0;
@@ -370,9 +425,11 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
             cursor += 1;
         }
         for (map[blk.inst_start + 1 .. blk.inst_end], blk.inst_start + 1..) |*dst, at| {
-            for (writes) |w| if (w.before == at) {
-                cursor += 1;
-            };
+            for (writes) |w| {
+                if (w.before == at) {
+                    cursor += 1;
+                }
+            }
             dst.* = cursor;
             cursor += 1;
         }
@@ -387,10 +444,18 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
     for (headers, 0..) |phi, idx| func.insts.set(map[n + idx], phi.inst);
     for (writes, 0..) |w, wi| {
         var offset: u32 = 1;
-        for (writes[wi + 1 ..]) |later| if (later.before == w.before) {
-            offset += 1;
-        };
-        func.insts.set(map[w.before] - offset, .{ .op = storeOp(w.width), .ty = .void, .lhs = w.addr, .rhs = w.value, .aux = 0 });
+        for (writes[wi + 1 ..]) |later| {
+            if (later.before == w.before) {
+                offset += 1;
+            }
+        }
+        func.insts.set(map[w.before] - offset, .{
+            .op = storeOp(w.width),
+            .ty = .void,
+            .lhs = w.addr,
+            .rhs = w.value,
+            .aux = 0,
+        });
     }
     for (blocks) |*blk| {
         blk.inst_start = map[blk.inst_start];
@@ -440,10 +505,14 @@ test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
         try t.expect(try alone(a, &f));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        try t.expectEqual(@as(usize, if (overlap) 1 else 3), std.mem.countScalar(ssa.Op, ops, .phi));
+        try t.expectEqual(@as(usize, if (overlap) 1 else 3), mem.countScalar(ssa.Op, ops, .phi));
         const sum = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
         const pair = f.insts.get(sum.lhs);
-        for ([_]u32{ pair.lhs, pair.rhs, sum.rhs }, [_]u64{ 0xff, 0xffff, 0xffffffff }, [_]ssa.Op{ .load8, .load16, .load32 }) |id, mask, load| {
+        for ([_]u32{
+            pair.lhs,
+            pair.rhs,
+            sum.rhs,
+        }, [_]u64{ 0xff, 0xffff, 0xffffffff }, [_]ssa.Op{ .load8, .load16, .load32 }) |id, mask, load| {
             const read = f.insts.get(id);
             if (overlap and load != .load8) {
                 try t.expectEqual(load, read.op);
@@ -529,7 +598,10 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         if (case == .publish) {
             try b.store64(dest, word, 0);
         } else {
-            const arg = if (case == .cast or case == .reenter or case == .read_after) try b.reinterpret(word, .u64) else word;
+            const arg = if (case == .cast or case == .reenter or case == .read_after)
+                try b.reinterpret(word, .u64)
+            else
+                word;
             _ = try b.call(0, .void, &.{arg});
         }
         try b.jump(tail);
@@ -547,10 +619,10 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         const ops = f.insts.items(.op);
         // What was never written may be anything, so `missing` starts from a zero.
         if (case != .publish and case != .direct and case != .cast and case != .missing) {
-            try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
+            try t.expect(mem.findScalar(ssa.Op, ops, .load64) != null);
             continue;
         }
-        try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
+        try t.expect(mem.findScalar(ssa.Op, ops, .load64) == null);
         const at = f.blocks.items[exit].inst_start + 1;
         const write = f.insts.get(at);
         try t.expectEqual(ssa.Op.store64, write.op);
@@ -561,9 +633,12 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
             try t.expectEqual(write.lhs, f.insts.items(.lhs)[at + 1]);
             try t.expectEqual(at + 1, f.callArgsOf(at + 2)[0]);
         } else {
-            try t.expectEqual(write.lhs, if (case == .publish) f.insts.items(.rhs)[at + 1] else f.callArgsOf(at + 1)[0]);
+            try t.expectEqual(
+                write.lhs,
+                if (case == .publish) f.insts.items(.rhs)[at + 1] else f.callArgsOf(at + 1)[0],
+            );
         }
-        try t.expect(std.mem.findScalar(ssa.Op, ops[0..at], .store64) == null);
+        try t.expect(mem.findScalar(ssa.Op, ops[0..at], .store64) == null);
         for (f.phiArgsOf(write.rhs)) |inc| {
             if (inc.block == entry) {
                 try t.expectEqual(@as(u64, if (case == .missing) 0 else 7), f.constValueAt(inc.value));
@@ -617,8 +692,8 @@ test "mem2reg promotes multiple loop accumulators escaping before unwinding call
     try t.expect(try @import("sroa.zig").runSroa(a, &f));
     try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
-    try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
-    try t.expectEqual(@as(usize, 2), std.mem.countScalar(ssa.Op, ops, .phi));
+    try t.expect(mem.findScalar(ssa.Op, ops, .load64) == null);
+    try t.expectEqual(@as(usize, 2), mem.countScalar(ssa.Op, ops, .phi));
     const exit_blk = f.blocks.items[exit];
     try t.expectEqual(ssa.Op.store64, ops[exit_blk.inst_start + 1]);
     try t.expectEqual(ssa.Op.store64, ops[exit_blk.inst_start + 2]);

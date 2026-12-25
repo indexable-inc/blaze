@@ -2,6 +2,7 @@
 //! so an extra binding before a copy can hide it. Prefer one lead over all pairs:
 //! a common seed's first owner can mask other copies, and right-hand hits don't overlap.
 const std = @import("std");
+const testing = std.testing;
 const k = 12;
 const minimum = 60;
 const width = minimum - k + 1;
@@ -98,25 +99,25 @@ pub fn blocks(a: std.mem.Allocator, sequences: []const []const u64) ![]const Blo
 
 test "rightmost tied minimum, once per position" {
     var w: Window = .{};
-    for (0..48) |i| try std.testing.expect(w.push(i, 1) == null);
-    try std.testing.expectEqual(48, w.push(48, 1).?.pos);
-    try std.testing.expect(w.push(49, 2) == null);
-    try std.testing.expectEqual(50, w.push(50, 1).?.pos);
+    for (0..48) |i| try testing.expect(w.push(i, 1) == null);
+    try testing.expectEqual(48, w.push(48, 1).?.pos);
+    try testing.expect(w.push(49, 2) == null);
+    try testing.expectEqual(50, w.push(50, 1).?.pos);
 }
 
 test "a shared seed alone is insufficient" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var left: [60]u64 = undefined;
     for (&left, 0..) |*word, i| word.* = i;
     var right = left;
     right[0] += 1;
     const hits = try blocks(a, &.{ &left, &right });
     defer a.free(hits);
-    try std.testing.expectEqual(0, hits.len);
+    try testing.expectEqual(0, hits.len);
 }
 
 test "unrelated surrounding tokens, exact cutoff and longest first" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var left: [256]u64 = undefined;
     for (&left, 0..) |*word, i| word.* = i;
     var right: [300]u64 = @splat(999);
@@ -125,18 +126,18 @@ test "unrelated surrounding tokens, exact cutoff and longest first" {
     @memcpy(right[200..259], left[175..234]);
     const hits = try blocks(a, &.{ &left, &right, left[0..59] });
     defer a.free(hits);
-    try std.testing.expectEqualSlices(Block, &.{
+    try testing.expectEqualSlices(Block, &.{
         .{ .left = 0, .right = 1, .x = 9, .y = 94, .len = 86 },
         .{ .left = 0, .right = 1, .x = 110, .y = 3, .len = 60 },
     }, hits);
 }
 
 test "repeated boilerplate produces one lead per later function" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const body: [8192]u64 = @splat(1);
     const hits = try blocks(a, &.{ &body, &body, &body });
     defer a.free(hits);
-    try std.testing.expectEqualSlices(Block, &.{
+    try testing.expectEqualSlices(Block, &.{
         .{ .left = 0, .right = 1, .x = 0, .y = 0, .len = body.len },
         .{ .left = 0, .right = 2, .x = 0, .y = 0, .len = body.len },
     }, hits);

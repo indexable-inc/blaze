@@ -77,10 +77,19 @@ fn prove(q: anytype, d: Def, i: *const query.Impl, plain: bool) anyerror!?Found 
         }
     }
     if (!plain) return null;
-    if (open) return if (def.repr.alignment == null and try uniform(q, &cache, fields, self.args)) null else .{ .at = d, .reason = .layout_depends_on_parameter };
+    if (open) {
+        return if (def.repr.alignment == null and try uniform(q, &cache, fields, self.args))
+            null
+        else
+            .{ .at = d, .reason = .layout_depends_on_parameter };
+    }
     const at = try cache.gap(bare) orelse return null;
     if (def.kind == .union_) {
-        for (fields) |field| if ((try cache.get(try cache.fieldType(field, self.args))).size == at) return .{ .at = field, .reason = .padding_after_field };
+        for (fields) |field| {
+            if ((try cache.get(try cache.fieldType(field, self.args))).size == at) {
+                return .{ .at = field, .reason = .padding_after_field };
+            }
+        }
     } else {
         const whole = try cache.get(bare);
         for (fields, whole.offsets) |field, start| {
@@ -100,9 +109,11 @@ fn uniform(q: anytype, cache: anytype, fields: []const Def, args: ty.List) !bool
     for (fields) |field| {
         var t = try cache.fieldType(field, args);
         if (ts.tag(t) == .adt and (try q.adt(ts.field(t, .adt, .def))).flags.phantom_data) continue;
-        if ((try q.adt(q.parent(field).?)).kind == .struct_) while (ts.tag(t) == .array) {
-            t = ts.field(t, .array, .elem);
-        };
+        if ((try q.adt(q.parent(field).?)).kind == .struct_) {
+            while (ts.tag(t) == .array) {
+                t = ts.field(t, .array, .elem);
+            }
+        }
         if (one) |known| if (known != t) return false;
         one = t;
     }

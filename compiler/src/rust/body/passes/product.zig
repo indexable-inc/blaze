@@ -11,6 +11,8 @@ const Matrix = patterns.Matrix;
 const bounds = patterns.bounds;
 const flat = patterns.flat;
 const unions = @import("../unions.zig");
+const ids = @import("../../ids.zig");
+const ArrayList = std.ArrayList;
 
 // For products, split only at endpoints tested in a projected field.
 // The same projection in different arms must share a coordinate. Fields
@@ -22,20 +24,20 @@ pub const Product = struct {
     b: *const hir.Body,
     t: *const typed.Typed,
     fields: IdMap(Key, u32) = .empty,
-    cols: std.ArrayList(Column) = .empty,
-    code: std.ArrayList(Op) = .empty,
+    cols: ArrayList(Column) = .empty,
+    code: ArrayList(Op) = .empty,
     scratch: Matrix,
     /// The arms that each open part of the search still has to ask, one list after the other.
-    live: std.ArrayList(u32) = .empty,
+    live: ArrayList(u32) = .empty,
     /// The points where `search` can split its column.
-    points: std.ArrayList(@FieldType(Span, "lo")) = .empty,
+    points: ArrayList(@FieldType(Span, "lo")) = .empty,
     arm: usize = 0,
     steps: usize = 0,
     scanning: bool = true,
     revisit: bool = false,
     expansions: u32 = 0,
     /// The variants that no value of a tested enum can have, one list after the other.
-    gone: std.ArrayList(u32) = .empty,
+    gone: ArrayList(u32) = .empty,
     /// Of `matches`. Here, as a checked build fills a new one at each call.
     stack: [258]Verdict = undefined,
 
@@ -87,7 +89,16 @@ pub const Product = struct {
         return left == 0;
     }
 
-    fn children(z: *Product, q: anytype, col: u32, variant: u32, ps: []const hir.Pat, n: usize, fields: ?[]const @import("../../ids.zig").Def, depth: u32) anyerror!void {
+    fn children(
+        z: *Product,
+        q: anytype,
+        col: u32,
+        variant: u32,
+        ps: []const hir.Pat,
+        n: usize,
+        fields: ?[]const ids.Def,
+        depth: u32,
+    ) anyerror!void {
         var i: usize = 0;
         for (ps) |p| {
             if (z.b.pats[@backingInt(p)] == .rest) {
@@ -106,7 +117,9 @@ pub const Product = struct {
         const held = unions.tested(z.b, z.ts, z.t, p);
         // A pattern can pass references that it does not write.
         const i = @backingInt(p);
-        if (i < z.t.pat_derefs.len and z.t.pat_derefs[i].len > @intFromBool(held != null)) z.cols.items[at].valid = false;
+        if (i < z.t.pat_derefs.len and z.t.pat_derefs[i].len > @intFromBool(held != null)) {
+            z.cols.items[at].valid = false;
+        }
         if (held) |m| {
             try z.testField(at, .{ .lo = 0, .end = m.count }, .{ .lo = m.index, .end = @as(i130, m.index) + 1 });
             col = try z.project(at, m.index, 0);
@@ -138,19 +151,23 @@ pub const Product = struct {
                 try z.code.append(z.a, .yes);
                 try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.field(t, .tuple, .elems)).len, null, depth);
             },
-            .path, .tuple_struct, .struct_ => if (z.t.pat_resolution[i] != .variant) return z.scalar(q, p, col, t, depth) else {
+            .path, .tuple_struct, .struct_ => if (z.t.pat_resolution[i] != .variant)
+                return z.scalar(q, p, col, t, depth)
+            else {
                 const v = z.t.pat_resolution[i].variant;
                 try z.testVariant(q, col, t, v);
                 if (n == .tuple_struct) {
                     const fields = (try q.adt(z.ts.field(t, .adt, .def))).variants[v].fields;
                     try z.children(q, col, v, z.b.list(n.tuple_struct.elems), fields.len, fields, depth);
                 }
-                if (n == .struct_) for (z.b.list(n.struct_.fields)) |f| {
-                    const field = try z.project(col, v, @backingInt(f.name));
-                    if ((try q.adt(z.ts.field(t, .adt, .def))).kind == .union_) z.cols.items[field].valid = false;
-                    try z.compile(q, f.pat, field, depth + 1);
-                    try z.code.append(z.a, .and_);
-                };
+                if (n == .struct_) {
+                    for (z.b.list(n.struct_.fields)) |f| {
+                        const field = try z.project(col, v, @backingInt(f.name));
+                        if ((try q.adt(z.ts.field(t, .adt, .def))).kind == .union_) z.cols.items[field].valid = false;
+                        try z.compile(q, f.pat, field, depth + 1);
+                        try z.code.append(z.a, .and_);
+                    }
+                }
             },
             .slice => |r| try z.sequence(q, col, t, z.b.list(r), depth),
             .value, .range => try z.scalar(q, p, col, t, depth),
@@ -184,7 +201,7 @@ pub const Product = struct {
         if (t == ty.Ty.prim(.str)) return z.code.append(z.a, .no);
         var parts = z.ts.items(z.ts.field(v, .ct_tree, .fields));
         var variant: u32 = 0;
-        var fields: ?[]const @import("../../ids.zig").Def = null;
+        var fields: ?[]const ids.Def = null;
         switch (z.ts.get(t)) {
             .tuple, .array => {},
             .ref => {
@@ -218,7 +235,7 @@ pub const Product = struct {
     }
 
     /// Record patterns name a field, tuple patterns count it.
-    fn fieldKey(q: anytype, fields: ?[]const @import("../../ids.zig").Def, i: usize) !u64 {
+    fn fieldKey(q: anytype, fields: ?[]const ids.Def, i: usize) !u64 {
         const fs = fields orelse return i;
         if (comptime !@hasDecl(@TypeOf(q.*), "name")) return error.PatternFieldFacts;
         const name = q.name(fs[i]);
@@ -243,7 +260,11 @@ pub const Product = struct {
         const array = z.ts.tag(t) == .array;
         const len = if (array) z.ts.field(z.ts.field(t, .array, .len), .ct_int, .w0) else minimum;
         const all = try bounds(z.ts, z.b, q, t);
-        if (array) try z.code.append(z.a, .yes) else try z.testField(col, all, .{ .lo = minimum, .end = if (fixed) minimum + 1 else all.end });
+        if (array) {
+            try z.code.append(z.a, .yes);
+        } else {
+            try z.testField(col, all, .{ .lo = minimum, .end = if (fixed) minimum + 1 else all.end });
+        }
         for (ps, 0..) |child, j| {
             if (j == rest or try patterns.irrefutable(z.b, child, depth + 1)) continue;
             if (array or j < rest) {
@@ -291,7 +312,12 @@ pub const Product = struct {
             switch (op.*) {
                 .test_ => |*x| {
                     const v = &z.cols.items[x.col].span;
-                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo) .no else if (x.span.lo <= v.lo and v.end <= x.span.end) .yes else @fromBackingInt(@as(u32, @intCast(at)));
+                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo)
+                        .no
+                    else if (x.span.lo <= v.lo and v.end <= x.span.end)
+                        .yes
+                    else
+                        @fromBackingInt(@as(u32, @intCast(at)));
                     n += 1;
                 },
                 .yes, .no => {
@@ -340,7 +366,9 @@ pub const Product = struct {
                     if (split == null) split = x;
                     if (x.col == split.?.col) {
                         const own = z.cols.items[x.col].span;
-                        for ([_]@FieldType(Span, "lo"){ x.span.lo, x.span.end }) |at| if (own.lo < at and at < own.end) try z.points.append(z.a, at);
+                        for ([_]@FieldType(Span, "lo"){ x.span.lo, x.span.end }) |at| {
+                            if (own.lo < at and at < own.end) try z.points.append(z.a, at);
+                        }
                     }
                     try z.live.append(z.a, i);
                 },
@@ -358,7 +386,11 @@ pub const Product = struct {
         const lo = if (middle != null) old.lo else @max(old.lo, at.span.lo);
         const end = middle orelse @min(old.end, at.span.end);
         var complete = true;
-        for ([_]Span{ .{ .lo = lo, .end = end }, .{ .lo = old.lo, .end = lo }, .{ .lo = end, .end = old.end } }) |piece| {
+        for ([_]Span{
+            .{ .lo = lo, .end = end },
+            .{ .lo = old.lo, .end = lo },
+            .{ .lo = end, .end = old.end },
+        }) |piece| {
             if (piece.lo == piece.end) continue;
             z.cols.items[at.col].span = piece;
             if (z.vacant(at.col)) continue;
@@ -456,11 +488,23 @@ test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
     };
     for ([_]Case{
         .{ .ty_ = .prim(.u8), .indices = .{ 0, 1, 2 }, .exhaustive = true, .useful = .{ true, true, false } },
-        .{ .ty_ = .prim(.u8), .indices = .{ 0, 1, 2 }, .guard_second = true, .exhaustive = false, .useful = .{ true, true, true } },
+        .{
+            .ty_ = .prim(.u8),
+            .indices = .{ 0, 1, 2 },
+            .guard_second = true,
+            .exhaustive = false,
+            .useful = .{ true, true, true },
+        },
         .{ .ty_ = .prim(.u8), .indices = .{ 2, 1, 3 }, .exhaustive = true, .useful = .{ true, true, true } },
         .{ .ty_ = .bool, .indices = .{ 4, 5, 3 }, .exhaustive = true, .useful = .{ true, true, false } },
         .{ .ty_ = .bool, .indices = .{ 6, 5, 4 }, .exhaustive = true, .useful = .{ true, false, false } },
-        .{ .ty_ = .bool, .indices = .{ 5, 6, 5 }, .guard_second = true, .exhaustive = false, .useful = .{ true, true, false } },
+        .{
+            .ty_ = .bool,
+            .indices = .{ 5, 6, 5 },
+            .guard_second = true,
+            .exhaustive = false,
+            .useful = .{ true, true, false },
+        },
     }) |case| {
         var arms: [3]hir.Arm = undefined;
         var useful: [3]bool = undefined;
@@ -472,23 +516,39 @@ test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
         try t.expectEqual(case.exhaustive, try patterns.analyze(t.allocator, ts, &b, case.ty_, &arms, &useful));
         try t.expectEqualSlices(bool, &case.useful, &useful);
     }
-    const Def = @import("../../ids.zig").Def;
+    const Def = ids.Def;
     const Adt = @import("../../types/query.zig").Adt;
     var q = struct {
         pub fn adt(_: *@This(), _: Def) !*const Adt {
             return &.{ .kind = .enum_, .repr = .{}, .variants = &.{
-                .{ .def = .none, .constructor = .none, .shape = .tuple, .fields = &.{.none}, .discriminant = .previous_plus_one },
-                .{ .def = .none, .constructor = .none, .shape = .unit, .fields = &.{}, .discriminant = .previous_plus_one },
+                .{
+                    .def = .none,
+                    .constructor = .none,
+                    .shape = .tuple,
+                    .fields = &.{.none},
+                    .discriminant = .previous_plus_one,
+                },
+                .{
+                    .def = .none,
+                    .constructor = .none,
+                    .shape = .unit,
+                    .fields = &.{},
+                    .discriminant = .previous_plus_one,
+                },
             } };
         }
-        pub fn name(_: *@This(), _: Def) @import("../../ids.zig").Symbol {
+
+        pub fn name(_: *@This(), _: Def) ids.Symbol {
             return .empty;
         }
     }{};
     const e = try ts.make(.{ .adt = .{ .def = .none, .args = .no_args } });
     const checked: typed.Typed = .{
         .pat_ty = &.{ .err, .err, .err, e, .bool, .bool, .bool, e, e, e },
-        .pat_resolution = &.{ .builtin, .builtin, .builtin, .builtin, .builtin, .builtin, .builtin, .{ .variant = 0 }, .{ .variant = 0 }, .{ .variant = 1 } },
+        .pat_resolution = &.{
+            .builtin, .builtin, .builtin,          .builtin,          .builtin,
+            .builtin, .builtin, .{ .variant = 0 }, .{ .variant = 0 }, .{ .variant = 1 },
+        },
         .pat_mode = &.{},
         .pat_derefs = &.{},
         .expr_ty = &.{},

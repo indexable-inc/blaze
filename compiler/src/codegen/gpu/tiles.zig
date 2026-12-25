@@ -259,7 +259,10 @@ pub fn benchmark() !void {
             try testing.expectEqual(@as([16]f32, ref), @as([16]f32, @bitCast(c[row * n + col ..][0..16].*)));
         }
     }
-    std.debug.print("Metal simd_sum, transpose and FP32 GEMM 512² exact, {d:.4} ms/GEMM, {d:.3} TFLOP/s\n", .{ us / 1000, 2 * n * n * n / (us * 1e6) });
+    std.debug.print("Metal simd_sum, transpose and FP32 GEMM 512² exact, {d:.4} ms/GEMM, {d:.3} TFLOP/s\n", .{
+        us / 1000,
+        2 * n * n * n / (us * 1e6),
+    });
 }
 
 fn sample(state: *u32) f32 {

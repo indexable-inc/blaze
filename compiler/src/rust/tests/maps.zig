@@ -1,4 +1,6 @@
 const std = @import("std");
+const testing = std.testing;
+
 /// Whether loops write with vectors, which they do on a target that has them in the IR.
 fn wide(f: *const @import("../../ir/ssa/mod.zig").Function) bool {
     return std.mem.findScalar(@import("../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store128) != null;
@@ -38,7 +40,7 @@ test "rust.mono adjacent byte maps keep their order in vectors" {
         \\    i=1;while i<49{if x[i]!=5{return 0;}i+=1;} 37
         \\}
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
@@ -49,11 +51,11 @@ test "rust.mono adjacent byte maps keep their order in vectors" {
         try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         maps = maps or wide(f);
     }
-    try std.testing.expectEqual(host_vectors, maps);
+    try testing.expectEqual(host_vectors, maps);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
-    try std.testing.expectEqual(37, run());
+    try testing.expectEqual(37, run());
 }
 
 test "rust.mono exclusive array output vectorizes a separate input" {
@@ -68,7 +70,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
         \\    let mut i=0usize;while i<49{if y[i]!=24{return 0;}i+=1;} 24
         \\}
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: @import("../mono/mod.zig").Product = .{};
@@ -78,14 +80,16 @@ test "rust.mono exclusive array output vectorizes a separate input" {
         try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         if (f.param_noalias_mask == 2) break i;
     } else return error.NoProof;
-    try std.testing.expectEqual(host_vectors, wide(&view.functions.items[proved]));
+    try testing.expectEqual(host_vectors, wide(&view.functions.items[proved]));
     // Without the proof the same loads may overlap the stores by one byte, so the groups have to ask first.
     for (product.module.functions.items) |*f| f.param_noalias_mask = 0;
     const unknown = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
-    try std.testing.expectEqual(host_vectors, wide(&unknown.functions.items[proved]));
-    if (host_vectors) try std.testing.expect(unknown.functions.items[proved].insts.len > view.functions.items[proved].insts.len);
+    try testing.expectEqual(host_vectors, wide(&unknown.functions.items[proved]));
+    if (host_vectors) {
+        try testing.expect(unknown.functions.items[proved].insts.len > view.functions.items[proved].insts.len);
+    }
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
-    try std.testing.expectEqual(24, run());
+    try testing.expectEqual(24, run());
 }

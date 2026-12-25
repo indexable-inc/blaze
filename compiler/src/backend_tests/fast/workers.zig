@@ -11,6 +11,7 @@ const print = std.debug.print;
 fn now() std.Io.Timestamp {
     return std.Io.Clock.awake.now(t.io);
 }
+
 fn us(start: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.durationTo(now()).nanoseconds)) / 1000;
 }
@@ -18,6 +19,7 @@ fn us(start: std.Io.Timestamp) f64 {
 const Stress = struct {
     queue: wp.ChaseLevDeque(u32, 8192) = .{},
     hits: [8192]std.atomic.Value(u32) = @splat(.init(0)),
+
     fn drain(self: *Stress, id: usize, _: *wp.WorkerCtx) void {
         while (if (id == 0) self.queue.pop() else self.queue.steal()) |item| {
             _ = self.hits[item].fetchAdd(1, .monotonic);
@@ -73,7 +75,12 @@ test "work_pool: persistent 18-core warm dispatch latency (< 50 us for 1,000 job
     }
     std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
     const median = (samples[99] + samples[100]) / 2;
-    print("[ARCH3 POOL DISPATCH] mode={s} threads={d} jobs=1000 median={d:.2}us min={d:.2}us\n", .{ mode, pool.threadCount(), median, samples[0] });
+    print("[ARCH3 POOL DISPATCH] mode={s} threads={d} jobs=1000 median={d:.2}us min={d:.2}us\n", .{
+        mode,
+        pool.threadCount(),
+        median,
+        samples[0],
+    });
     if (fast) try t.expect(samples[0] < 500);
 }
 
@@ -84,6 +91,7 @@ test "work_pool: parallelForSteal exactness" {
     var steal_out: [2048]usize = @splat(0);
     const StealCtx = struct {
         out: *[2048]usize,
+
         fn run(self: *@This(), idx: usize, _: *wp.WorkerCtx) void {
             self.out[idx] = idx * 3 + 1;
         }
@@ -164,13 +172,17 @@ test "chase_lev: 18 workers execute each dynamic DAG node once across five round
         elapsed += us(start);
         for (hits) |*hit| try t.expectEqual(1, hit.load(.monotonic));
     }
-    print("\nchase_lev ({s}) dynamic DAG, 18 workers, 5 x 50,000 jobs: {d:.0} jobs/s\n", .{ mode, 250_000e6 / elapsed });
+    print("\nchase_lev ({s}) dynamic DAG, 18 workers, 5 x 50,000 jobs: {d:.0} jobs/s\n", .{
+        mode,
+        250_000e6 / elapsed,
+    });
 }
 
 test "chase_lev: single worker drains overflow and worker errors cancel pending jobs" {
     const Fanout = struct {
         seen: [4097]std.atomic.Value(u32) = @splat(.init(0)),
         fail: bool = false,
+
         fn run(self: *@This(), id: usize, w: anytype) anyerror!void {
             if (self.seen[id].fetchAdd(1, .monotonic) != 0) return error.DuplicateJob;
             if (id == 0) {

@@ -25,6 +25,7 @@ const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const math = std.math;
 
 const numbers = numbers: {
     var all: [16]u8 = undefined;
@@ -46,10 +47,12 @@ pub fn run(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
     defer none.deinit(scratch);
     const values = try scratch.alloc(u64, ops.len);
     defer scratch.free(values);
-    for (ops, values, 0..) |op, *v, i| if (op == .const_u64) {
-        constants.set(i);
-        v.* = f.constValueAt(i);
-    };
+    for (ops, values, 0..) |op, *v, i| {
+        if (op == .const_u64) {
+            constants.set(i);
+            v.* = f.constValueAt(i);
+        }
+    }
     const known: Facts = .{
         .ops = ops,
         .tys = f.insts.items(.ty),
@@ -70,13 +73,18 @@ pub fn run(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
                 }
                 continue;
             };
-            _ = try plan.emit(.{ .op = op, .ty = .i1, .lhs = lanes, .rhs = try plan.emit(ssa.Inst.makeConst(.u64, 0)) });
+            _ = try plan.emit(.{
+                .op = op,
+                .ty = .i1,
+                .lhs = lanes,
+                .rhs = try plan.emit(ssa.Inst.makeConst(.u64, 0)),
+            });
             try plan.stage(@intCast(i), .replace);
             continue;
         }
         if (op == .bit_and) {
             const lanes = below(&known, @intCast(i)) orelse continue;
-            const not = try plan.immediate(.bit_xor, lanes, std.math.maxInt(u64));
+            const not = try plan.immediate(.bit_xor, lanes, math.maxInt(u64));
             _ = try plan.binary(.bit_and, not, try plan.immediate(.sub, lanes, 1));
             try plan.stage(@intCast(i), .replace);
             continue;
@@ -85,7 +93,13 @@ pub fn run(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
         if (known.aux[i] == low) {
             const from = halves(&known, @intCast(i)) orelse continue;
             const by = try plan.emit(ssa.Inst.makeConst(.u64, from.by));
-            _ = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = from.of, .rhs = by, .aux = ssa.VectorOp.shrn.encode() });
+            _ = try plan.emit(.{
+                .op = .v128,
+                .ty = .u64,
+                .lhs = from.of,
+                .rhs = by,
+                .aux = ssa.VectorOp.shrn.encode(),
+            });
             try plan.stage(@intCast(i), .replace);
             continue;
         }
@@ -93,8 +107,19 @@ pub fn run(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
         const found = vector_rules.outside(&known, known.lhs[i]) orelse continue;
         if (!counts(f, module, found.other)) continue;
         const four = try plan.emit(ssa.Inst.makeConst(.u64, 4));
-        const word = try plan.emit(.{ .op = .v128, .ty = .u64, .lhs = found.mask, .rhs = four, .aux = ssa.VectorOp.shrn.encode() });
-        const nowhere = try plan.emit(.{ .op = .cmp_eq, .ty = .i1, .lhs = word, .rhs = try plan.emit(ssa.Inst.makeConst(.u64, 0)) });
+        const word = try plan.emit(.{
+            .op = .v128,
+            .ty = .u64,
+            .lhs = found.mask,
+            .rhs = four,
+            .aux = ssa.VectorOp.shrn.encode(),
+        });
+        const nowhere = try plan.emit(.{
+            .op = .cmp_eq,
+            .ty = .i1,
+            .lhs = word,
+            .rhs = try plan.emit(ssa.Inst.makeConst(.u64, 0)),
+        });
         const lane = try plan.immediate(.lsr, try bit_count.trailing(&plan, word), 2);
         const all = try plan.emit(ssa.Inst.makeConst(.u64, 255));
         _ = try plan.emit(.{ .op = .select, .ty = .u64, .lhs = nowhere, .rhs = all, .aux = lane });
@@ -140,10 +165,16 @@ fn nibbles(k: *const Facts, id: Id) ?Id {
 fn below(k: *const Facts, id: Id) ?Id {
     for ([_]Id{ k.lhs[id], k.rhs[id] }, [_]Id{ k.rhs[id], k.lhs[id] }) |not, less| {
         if (not >= k.ops.len or less >= k.ops.len or k.ops[not] != .bit_xor) continue;
-        const v = if (is(k, k.rhs[not], std.math.maxInt(u64))) k.lhs[not] else if (is(k, k.lhs[not], std.math.maxInt(u64))) k.rhs[not] else continue;
+        const v = if (is(k, k.rhs[not], math.maxInt(u64)))
+            k.lhs[not]
+        else if (is(k, k.lhs[not], math.maxInt(u64)))
+            k.rhs[not]
+        else
+            continue;
         const one_less = switch (k.ops[less]) {
             .sub => k.lhs[less] == v and is(k, k.rhs[less], 1),
-            .add => k.lhs[less] == v and is(k, k.rhs[less], std.math.maxInt(u64)) or k.rhs[less] == v and is(k, k.lhs[less], std.math.maxInt(u64)),
+            .add => k.lhs[less] == v and is(k, k.rhs[less], math.maxInt(u64)) or
+                k.rhs[less] == v and is(k, k.lhs[less], math.maxInt(u64)),
             else => false,
         };
         if (one_less) return nibbles(k, v) orelse continue;
@@ -173,7 +204,7 @@ fn example(a: A, text: u32, swapped: bool, whole: bool) !F {
     const x = try b.v128(.vwords, try b.param(0), try b.param(1));
     const seven = try b.constU64(7);
     const mask = try b.v128(.veq_u8x16, x, try b.v128(.splat, seven, NONE));
-    const ones = try b.constU64(std.math.maxInt(u64));
+    const ones = try b.constU64(math.maxInt(u64));
     const outside = try b.v128(.vxor128, mask, try b.v128(.vsplat64, ones, NONE));
     const lanes = try b.load128(.u8x16, try b.strPtr(text, 16), 0);
     const each = if (swapped) try b.v128(.vor128, lanes, outside) else try b.v128(.vor128, outside, lanes);
@@ -195,7 +226,9 @@ fn checkExample(a: A, m: *const ssa.Module, f: *const F, nowhere: u64) !void {
     // No lane, then each lane alone and with all behind it.
     for (0..33) |n| {
         var bytes: [16]u8 = undefined;
-        for (&bytes, 0..) |*byte, i| byte.* = if (n != 0 and (i == (n - 1) / 2 or n % 2 == 0 and i > (n - 1) / 2)) 7 else 8;
+        for (&bytes, 0..) |*byte, i| {
+            byte.* = if (n != 0 and (i == (n - 1) / 2 or n % 2 == 0 and i > (n - 1) / 2)) 7 else 8;
+        }
         const words: [2]u64 = @bitCast(bytes);
         var machine: ssa.Interp = .init(a, m, .{});
         const got = try machine.run(f, &.{ .{ .word = words[0] }, .{ .word = words[1] } });
@@ -244,16 +277,22 @@ test "a mask that a library packs into a word is one operation, and asked for it
     const a = arena.allocator();
     const Writer = struct {
         b: *ssa.SsaBuilder,
+
         pub fn binary(w: @This(), op: ssa.Op, x: Id, y: Id) !Id {
             return w.b.binop(op, .u64, x, y);
         }
+
         pub fn immediate(w: @This(), op: ssa.Op, x: Id, value: u64) !Id {
             return w.binary(op, x, try w.b.constU64(value));
         }
     };
     const Shape = struct { by: u8 = 4, bit: u64 = 0x1111_1111_1111_1111, smear: bool = true, compared: bool = true };
     // A shift of three brings bits of two lanes together, and without a mask a lane may be anything.
-    for ([_]Shape{ .{}, .{ .smear = false }, .{ .compared = false }, .{ .by = 3 }, .{ .bit = 0x3333_3333_3333_3333 }, .{ .smear = false, .compared = false } }, 0..) |shape, kind| {
+    for ([_]Shape{
+        .{},                               .{ .smear = false },
+        .{ .compared = false },            .{ .by = 3 },
+        .{ .bit = 0x3333_3333_3333_3333 }, .{ .smear = false, .compared = false },
+    }, 0..) |shape, kind| {
         var m: ssa.Module = .{};
         for (0..2) |_| {
             var b = try ssa.SsaBuilder.init(a, "pack", &.{ .u64, .u64 }, .u64);
@@ -263,7 +302,12 @@ test "a mask that a library packs into a word is one operation, and asked for it
             if (shape.compared) v = try b.v128(.veq_u8x16, x, try b.v128(.splat, try b.constU64(7), NONE));
             if (shape.smear) v = try b.turned(.vsari, v, .{ .width = 8, .by = 7 });
             const down = try b.turned(.vshri, v, .{ .width = 16, .by = shape.by });
-            const word = try b.binop(.bit_and, .u64, try b.v128(.vword0, try b.v128(.veven_u8x16, down, down), NONE), try b.constU64(shape.bit));
+            const word = try b.binop(
+                .bit_and,
+                .u64,
+                try b.v128(.vword0, try b.v128(.veven_u8x16, down, down), NONE),
+                try b.constU64(shape.bit),
+            );
             const count = try bit_count.trailing(Writer{ .b = &b }, word);
             const none = try b.cmp(.cmp_eq, word, try b.constU64(0));
             try b.ret(try b.select(.u64, none, try b.constU64(99), try b.lsr(count, try b.constU64(2))));
@@ -282,7 +326,9 @@ test "a mask that a library packs into a word is one operation, and asked for it
         // Every mask there is.
         for (0..1 << 16) |bits| {
             var bytes: [16]u8 = undefined;
-            for (&bytes, 0..) |*byte, i| byte.* = if (bits >> @intCast(i) & 1 != 0) (if (shape.compared) 7 else 0x91) else 0x16;
+            for (&bytes, 0..) |*byte, i| {
+                byte.* = if (bits >> @intCast(i) & 1 != 0) (if (shape.compared) 7 else 0x91) else 0x16;
+            }
             const words: [2]u64 = @bitCast(bytes);
             const args = [_]ssa.Interp.Value{ .{ .word = words[0] }, .{ .word = words[1] } };
             var machine: ssa.Interp = .init(a, &m, .{});

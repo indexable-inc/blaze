@@ -10,6 +10,10 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 pub const Together = struct { features: graph.Together, id: [32]u8 };
 
@@ -21,15 +25,15 @@ pub fn load(a: A, io: Io, file: S) !Together {
 }
 
 fn parse(a: A, text: S) !Together {
-    if (!std.mem.startsWith(u8, text, head)) return error.InvalidTogether;
+    if (!mem.startsWith(u8, text, head)) return error.InvalidTogether;
     var out: Together = .{ .features = .empty, .id = undefined };
     std.crypto.hash.Blake3.hash(text, &out.id, .{});
-    var lines = std.mem.tokenizeScalar(u8, text[head.len..], '\n');
+    var lines = mem.tokenizeScalar(u8, text[head.len..], '\n');
     while (lines.next()) |line| {
-        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        var words = mem.tokenizeScalar(u8, line, ' ');
         const slot = try out.features.getOrPut(a, words.next() orelse return error.InvalidTogether);
         if (slot.found_existing) return error.InvalidTogether;
-        var list: std.ArrayList(S) = .empty;
+        var list: ArrayList(S) = .empty;
         while (words.next()) |word| try list.append(a, word);
         slot.value_ptr.* = list.items;
     }
@@ -39,8 +43,8 @@ fn parse(a: A, text: S) !Together {
 const Set = std.StringArrayHashMapUnmanaged(void);
 
 const Lane = struct {
-    keep: std.heap.ArenaAllocator,
-    scratch: std.heap.ArenaAllocator,
+    keep: heap.ArenaAllocator,
+    scratch: heap.ArenaAllocator,
     registry: graph.Cache,
     /// What its roots asked for beyond the features that all have.
     more: std.StringArrayHashMapUnmanaged(Set) = .empty,
@@ -58,12 +62,12 @@ const Lane = struct {
         };
         var packages: Set = .empty;
         for (units) |u| {
-            const name = try std.fmt.allocPrint(a, "{s}-{s}", .{ u.package.name, u.package.version });
+            const name = try fmt.allocPrint(a, "{s}-{s}", .{ u.package.name, u.package.version });
             try packages.put(a, name, {});
             const had = l.registry.together.?.get(name) orelse &.{};
             for (u.features) |feature| {
                 for (had) |old| {
-                    if (std.mem.eql(u8, old, feature)) break;
+                    if (mem.eql(u8, old, feature)) break;
                 } else {
                     const set = try l.more.getOrPut(keep, name);
                     if (!set.found_existing) {
@@ -97,7 +101,7 @@ const Wave = struct {
 };
 
 fn before(_: void, x: S, y: S) bool {
-    return std.mem.lessThan(u8, x, y);
+    return mem.lessThan(u8, x, y);
 }
 
 /// A feature of one package can bring others and turn on more of theirs, so the graphs are made again until none asks
@@ -109,18 +113,30 @@ fn unite(gpa: A, a: A, io: Io, index: S, src: S, roots: []Root, target: S, jobs:
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     for (lanes) |*l| {
         l.* = .{ .keep = .init(gpa), .scratch = .init(gpa), .registry = undefined };
-        l.registry = .{ .until = graph.corpus_date, .a = l.keep.allocator(), .io = io, .src_dir = src, .index_dir = index, .together = &all };
+        l.registry = .{
+            .until = graph.corpus_date,
+            .a = l.keep.allocator(),
+            .io = io,
+            .src_dir = src,
+            .index_dir = index,
+            .together = &all,
+        };
     }
     defer for (lanes) |*l| {
         l.scratch.deinit();
         l.keep.deinit();
     };
-    var todo: std.ArrayList(usize) = .empty;
+    var todo: ArrayList(usize) = .empty;
     for (0..roots.len) |i| try todo.append(a, i);
     var turn: usize = 1;
     while (todo.items.len != 0) : (turn += 1) {
         for (lanes) |*l| l.more = .empty;
-        const wave: Wave = .{ .lanes = lanes, .roots = roots, .todo = todo.items, .options = .{ .use_lock = false, .host = graph.machine, .target = target } };
+        const wave: Wave = .{
+            .lanes = lanes,
+            .roots = roots,
+            .todo = todo.items,
+            .options = .{ .use_lock = false, .host = graph.machine, .target = target },
+        };
         lease.pool.parallelForSteal(todo.items.len, &wave, Wave.one);
         var changed: Set = .empty;
         for (lanes) |*l| {
@@ -131,35 +147,55 @@ fn unite(gpa: A, a: A, io: Io, index: S, src: S, roots: []Root, target: S, jobs:
                 const slot = try all.getOrPut(a, try a.dupe(u8, name));
                 if (slot.found_existing) for (slot.value_ptr.*) |f| try set.put(a, f, {});
                 for (more.keys()) |f| if (!set.contains(f)) try set.put(a, try a.dupe(u8, f), {});
-                std.mem.sortUnstable(S, set.keys(), {}, before);
+                mem.sortUnstable(S, set.keys(), {}, before);
                 slot.value_ptr.* = set.keys();
             }
         }
-        try w.print("round {d}: {d} graphs, {d} packages with more features\n", .{ turn, todo.items.len, changed.count() });
+        try w.print("round {d}: {d} graphs, {d} packages with more features\n", .{
+            turn,
+            todo.items.len,
+            changed.count(),
+        });
         try w.flush();
         todo.clearRetainingCapacity();
-        for (roots, 0..) |r, i| for (r.packages) |name| if (changed.contains(name)) {
-            try todo.append(a, i);
-            break;
-        };
+        for (roots, 0..) |r, i| {
+            for (r.packages) |name| {
+                if (changed.contains(name)) {
+                    try todo.append(a, i);
+                    break;
+                }
+            }
+        }
     }
     return all;
 }
 
 pub fn run(gpa: A, io: Io, corpus: S, file: S, target: S, jobs: u32, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const dir = try Io.Dir.cwd().realPathFileAlloc(io, corpus, a);
-    var packages: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(a, io, dir, std.math.maxInt(usize), &packages) or packages.items.len == 0) return error.ExpectedOneCorpus;
+    var packages: ArrayList(names.Package) = .empty;
+    if (!try names.ranked(a, io, dir, std.math.maxInt(usize), &packages) or packages.items.len == 0) {
+        return error.ExpectedOneCorpus;
+    }
     const roots = try a.alloc(Root, packages.items.len);
     for (roots, packages.items) |*r, p| r.* = .{ .dir = p.root };
-    const all = try unite(gpa, a, io, try path.join(a, &.{ dir, "index" }), packages.items[0].base, roots, target, jobs, w);
-    var keys: std.ArrayList(S) = .empty;
+    const all = try unite(
+        gpa,
+        a,
+        io,
+        try path.join(a, &.{ dir, "index" }),
+        packages.items[0].base,
+        roots,
+        target,
+        jobs,
+        w,
+    );
+    var keys: ArrayList(S) = .empty;
     var it = all.keyIterator();
     while (it.next()) |key| try keys.append(a, key.*);
-    std.mem.sortUnstable(S, keys.items, {}, before);
+    mem.sortUnstable(S, keys.items, {}, before);
     var out = Io.Writer.Allocating.init(a);
     try out.writer.writeAll(head);
     for (keys.items) |key| {
@@ -169,36 +205,68 @@ pub fn run(gpa: A, io: Io, corpus: S, file: S, target: S, jobs: u32, w: *Io.Writ
     }
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = out.written() });
     var unplanned: usize = 0;
-    for (roots) |r| if (r.fault) |err| {
-        unplanned += 1;
-        try w.print("no graph {s}: {t}\n", .{ path.basename(r.dir), err });
-    };
-    try w.print("{d} packages with features for {d} roots, {d} roots without a graph; written to {s}\n", .{ keys.items.len, roots.len, unplanned, file });
+    for (roots) |r| {
+        if (r.fault) |err| {
+            unplanned += 1;
+            try w.print("no graph {s}: {t}\n", .{ path.basename(r.dir), err });
+        }
+    }
+    try w.print("{d} packages with features for {d} roots, {d} roots without a graph; written to {s}\n", .{
+        keys.items.len,
+        roots.len,
+        unplanned,
+        file,
+    });
     return 0;
 }
 
 test "rust.session features that all roots ask of a package reach what they turn on, and the file keeps them" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     // `one` turns on `low` in `mid`, and `two` the feature that then asks more of it: neither root alone has `low/deep`.
     const cases = [_][3]S{
-        .{ "one", "[dependencies]\nmid = { version = \"1\", features = [\"low\"] }", "{\"name\":\"mid\",\"req\":\"^1\",\"features\":[\"low\"],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}" },
-        .{ "two", "[dependencies]\nmid = { version = \"1\", features = [\"more\"] }", "{\"name\":\"mid\",\"req\":\"^1\",\"features\":[\"more\"],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}" },
-        .{ "mid", "[dependencies]\nlow = { version = \"1\", optional = true }\n[features]\nmore = [\"low?/deep\"]", "{\"name\":\"low\",\"req\":\"^1\",\"features\":[],\"optional\":true,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}" },
+        .{
+            "one",
+            "[dependencies]\nmid = { version = \"1\", features = [\"low\"] }",
+            "{\"name\":\"mid\",\"req\":\"^1\",\"features\":[\"low\"],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}",
+        },
+        .{
+            "two",
+            "[dependencies]\nmid = { version = \"1\", features = [\"more\"] }",
+            "{\"name\":\"mid\",\"req\":\"^1\",\"features\":[\"more\"],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}",
+        },
+        .{
+            "mid",
+            "[dependencies]\nlow = { version = \"1\", optional = true }\n[features]\nmore = [\"low?/deep\"]",
+            "{\"name\":\"low\",\"req\":\"^1\",\"features\":[],\"optional\":true,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}",
+        },
         .{ "low", "[features]\ndeep = []", "" },
     };
     try tmp.dir.createDirPath(t.io, "index");
     var tsv = Io.Writer.Allocating.init(a);
     for (cases, 0..) |c, i| {
-        try tmp.dir.createDirPath(t.io, try std.fmt.allocPrint(a, "src/{s}-1.0.0/src", .{c[0]}));
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "src/{s}-1.0.0/src/lib.rs", .{c[0]}), .data = "" });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "src/{s}-1.0.0/Cargo.toml", .{c[0]}), .data = try std.fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ c[0], c[1] }) });
+        try tmp.dir.createDirPath(t.io, try fmt.allocPrint(a, "src/{s}-1.0.0/src", .{c[0]}));
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "src/{s}-1.0.0/src/lib.rs", .{c[0]}),
+            .data = "",
+        });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "src/{s}-1.0.0/Cargo.toml", .{c[0]}),
+            .data = try fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ c[0], c[1] }),
+        });
         const features = if (i == 2) "\"more\":[\"low?/deep\"]" else if (i == 3) "\"deep\":[]" else "";
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "index/{s}", .{c[0]}), .data = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\",\"vers\":\"1.0.0\",\"deps\":[{s}],\"features\":{{{s}}},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}}\n", .{ c[0], c[2], features }) });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "index/{s}", .{c[0]}),
+            .data = try fmt.allocPrint(
+                a,
+                "{{\"name\":\"{s}\",\"vers\":\"1.0.0\",\"deps\":[{s}],\"features\":{{{s}}},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}}\n",
+                .{ c[0], c[2], features },
+            ),
+        });
         if (i < 2) try tsv.writer.print("{s}\t1\t1\t1.0.0\n", .{c[0]});
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = tsv.written() });
@@ -206,12 +274,26 @@ test "rust.session features that all roots ask of a package reach what they turn
     const file = try path.join(a, &.{ home, "features" });
     var said = Io.Writer.Allocating.init(a);
     try t.expectEqual(0, try run(t.allocator, t.io, home, file, @import("mod.zig").here, 1, &said.writer));
-    try t.expectEqualStrings(head ++ "low-1.0.0 deep\nmid-1.0.0 low more\n", try tmp.dir.readFileAlloc(t.io, "features", a, .unlimited));
+    try t.expectEqualStrings(
+        head ++ "low-1.0.0 deep\nmid-1.0.0 low more\n",
+        try tmp.dir.readFileAlloc(t.io, "features", a, .unlimited),
+    );
     const all = try load(a, t.io, file);
     try t.expectEqual(2, all.features.count());
     try t.expectEqualStrings("deep", all.features.get("low-1.0.0").?[0]);
-    var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }), .together = &all.features };
-    const units = try graph.plan(a, &cache, try path.join(a, &.{ home, "src", "one-1.0.0" }), .{ .use_lock = false, .host = graph.machine, .target = graph.machine });
+    var cache: graph.Cache = .{
+        .until = null,
+        .a = a,
+        .io = t.io,
+        .src_dir = try path.join(a, &.{ home, "src" }),
+        .index_dir = try path.join(a, &.{ home, "index" }),
+        .together = &all.features,
+    };
+    const units = try graph.plan(a, &cache, try path.join(a, &.{ home, "src", "one-1.0.0" }), .{
+        .use_lock = false,
+        .host = graph.machine,
+        .target = graph.machine,
+    });
     try t.expectEqual(1, units[0].features.len);
     try t.expectEqualStrings("low", units[0].package.name);
 }

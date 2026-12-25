@@ -11,8 +11,10 @@ const work = @import("../../fast/work_pool.zig");
 const prelude = @import("programs.zig").items;
 const A = std.mem.Allocator;
 const S = []const u8;
+const heap = std.heap;
 
 threadlocal var text: S = "";
+
 fn read(_: A, _: S) !S {
     return text;
 }
@@ -30,34 +32,69 @@ const Built = struct {
         return build(a, pool, source, last, verdict == .known, .instances);
     }
 
-    fn build(a: A, pool: *work.WorkPool, source: S, last: Left, known: bool, mode: enum { instances, program_only, omit_owners }) !Built {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    fn build(
+        a: A,
+        pool: *work.WorkPool,
+        source: S,
+        last: Left,
+        known: bool,
+        mode: enum { instances, program_only, omit_owners },
+    ) !Built {
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = source;
         var s: Session = try .init(mem, &.{});
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "small",
+            .file = "small.rs",
+            .read = read,
+            .edition = .rust2024,
+        });
         var db = try s.queries(@intCast(pool.threadCount()));
         var past: reuse.Past = .{ .key = @splat(7), .bytes = last.checked };
-        const found = try check.program(mem, t.allocator, &db, &.{.{ .crate = c, .known = known }}, .{ .pool = pool }, if (known) null else &past, .graph, null);
+        const found = try check.program(
+            mem,
+            t.allocator,
+            &db,
+            &.{.{ .crate = c, .known = known }},
+            .{ .pool = pool },
+            if (known) null else &past,
+            .graph,
+            null,
+        );
         for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(0, found.status());
         const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), last.instances, .{ .pool = pool });
         defer kept.close();
         const held = kept.proof != null;
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = if (mode == .instances) try kept.keeper() else null };
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = if (mode == .instances) try kept.keeper() else null,
+        };
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
         kept.watch(if (mode == .omit_owners) &.{} else product.owners);
         _ = try kept.finish(mem);
         var names: std.array_hash_map.String(void) = .empty;
         var taken: usize = 0;
-        for (kept.used.items) |x| if (x.from == .made) {
-            const d = db.types.get(x.key).fn_def.def;
-            try names.put(mem, if (c.column(d, .name) == .empty) @tagName(c.column(d, .kind)) else c.symbols.get(c.column(d, .name)), {});
-        } else {
-            taken += 1;
-        };
+        for (kept.used.items) |x| {
+            if (x.from == .made) {
+                const d = db.types.get(x.key).fn_def.def;
+                try names.put(
+                    mem,
+                    if (c.column(d, .name) == .empty)
+                        @tagName(c.column(d, .kind))
+                    else
+                        c.symbols.get(c.column(d, .name)),
+                    {},
+                );
+            } else {
+                taken += 1;
+            }
+        }
         std.mem.sort(S, names.keys(), {}, struct {
             fn before(_: void, x: S, y: S) bool {
                 return std.mem.lessThan(u8, x, y);
@@ -67,8 +104,15 @@ const Built = struct {
         var left = last;
         if (past.left) |x| left.checked = try aligned(a, &.{x});
         if (try kept.save(mem)) |parts| left.instances = try aligned(a, parts);
-        return .{ .code = try a.dupe(u8, code), .made = try std.mem.join(a, " ", names.keys()), .taken = taken, .left = left, .held = held };
+        return .{
+            .code = try a.dupe(u8, code),
+            .made = try std.mem.join(a, " ", names.keys()),
+            .taken = taken,
+            .left = left,
+            .held = held,
+        };
     }
+
     fn aligned(a: A, parts: []const S) ![]align(16) const u8 {
         var n: usize = 0;
         for (parts) |p| n += p.len;
@@ -105,7 +149,7 @@ const program = prelude ++
 test "rust.kept an edit makes the instances that read what it changed, and the program is that of a build from nothing" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const first: Built = try .of(a, lease.pool, program, .{}, .asked);
@@ -117,8 +161,8 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
     const after: Built = try .of(a, lease.pool, program, silent.left, .known);
     try t.expectEqualSlices(u8, first.code, after.code);
     try t.expectEqualStrings("", after.made);
-    // What is replaced, by what, and the functions of which an instance is made again. Whoever finds a method in an impl
-    // reads which items it has.
+    // What is replaced, by what, and the functions of which an instance is made again. Whoever finds a method in an
+    // impl reads which items it has.
     for ([_][3]S{
         .{ "fn small", "/// Said.\nfn small", "" },
         .{ "{ s.side }", "{ s.side + 1 }", "small" },
@@ -126,7 +170,11 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         .{ "i32 = 3", "i32 = 4", "area" },
         .{ "[5, 6]", "[5, 7]", "listed" },
         .{ "fn apart", "fn new() {}\nfn apart", "" },
-        .{ "impl Shape for Square { fn area(&self) -> i32 { self.side }", "impl Shape for Square { fn area(&self) -> i32 { self.side } fn twice(&self) -> i32 { 1 }", "area start total twice" },
+        .{
+            "impl Shape for Square { fn area(&self) -> i32 { self.side }",
+            "impl Shape for Square { fn area(&self) -> i32 { self.side } fn twice(&self) -> i32 { 1 }",
+            "area start total twice",
+        },
         .{ "apart(x) +", "apart(x) + apart(2) +", "start" },
     }) |case| {
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
@@ -146,11 +194,17 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
 test "rust.kept an instance that is taken still says what it does for each constant that a call passes" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = try std.mem.concat(a, u8, &.{
-        try std.mem.replaceOwned(u8, a, program, "small(&Square { side: x }) +", "small(&Square { side: x }) + near() +"),
+        try std.mem.replaceOwned(
+            u8,
+            a,
+            program,
+            "small(&Square { side: x }) +",
+            "small(&Square { side: x }) + near() +",
+        ),
         \\enum Way { Here, There }
         \\extern "C" { fn away(); }
         \\fn go(way: Way) { match way { Way::Here => {} Way::There => unsafe { away() } } }
@@ -170,7 +224,7 @@ test "rust.kept an instance that is taken still says what it does for each const
 test "rust.mono native program reads reject a reached edit and expose a missing owner" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = prelude ++
@@ -194,15 +248,31 @@ test "rust.mono native two programs share a new instance and save its original r
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
     const pool = lease.pool;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     text = program;
     var s: Session = try .init(a, &.{});
-    const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+    const c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = read,
+        .edition = .rust2024,
+    });
     var db = try s.queries(@intCast(pool.threadCount()));
     var past: reuse.Past = .{ .key = @splat(7) };
-    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c, .known = false }}, .{ .pool = pool }, &past, .graph, null);
+    const found = try check.program(
+        a,
+        t.allocator,
+        &db,
+        &.{.{ .crate = c, .known = false }},
+        .{ .pool = pool },
+        &past,
+        .graph,
+        null,
+    );
     try t.expectEqual(0, found.status());
     var shared: Kept.Shared = .{};
     var last: Left = .{};
@@ -210,7 +280,10 @@ test "rust.mono native two programs share a new instance and save its original r
         const k = try Kept.open(a, t.allocator, &db, &past, @splat(9), &.{}, .{ .pool = pool });
         defer k.close();
         shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try k.keeper() };
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
         try mono.fromDatabase(a, &db, c, pool, &product, null);
         k.watch(product.owners);
         try t.expect(k.used.items.len > 0);

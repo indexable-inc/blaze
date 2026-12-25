@@ -9,13 +9,14 @@ const Bit = @import("lanes.zig").Bit;
 const T = ty.Term;
 const Lane = recipes.Lane;
 const VectorOp = ssa.VectorOp;
+const math = std.math;
 
 pub const bytes = 16;
 
 /// The operation for lanes of 1, 2, 4 or 8 bytes.
 fn sized(width: u32, ops: [4]?VectorOp) !VectorOp {
     return switch (width) {
-        1, 2, 4, 8 => ops[std.math.log2_int(u32, width)] orelse error.NoVectorForm,
+        1, 2, 4, 8 => ops[math.log2_int(u32, width)] orelse error.NoVectorForm,
         else => error.NoVectorForm,
     };
 }
@@ -60,14 +61,14 @@ pub const Machine = struct {
     /// `n` in every lane.
     pub fn lit(m: Machine, t: T, n: u128) !V {
         const size = try m.width(t);
-        const lane = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - 8 * size);
-        const word = (@as(u64, @truncate(n)) & lane) * (std.math.maxInt(u64) / lane);
+        const lane = @as(u64, math.maxInt(u64)) >> @intCast(64 - 8 * size);
+        const word = (@as(u64, @truncate(n)) & lane) * (math.maxInt(u64) / lane);
         return m.of(if (m.b) |b| try b.v128(.vsplat64, try b.constU64(word), ssa.NONE) else 0, t);
     }
 
     fn not(m: Machine, x: V) !V {
         var out = x;
-        out.id = try m.emit(.vxor128, x.id, (try m.lit(T.prim(.u64), std.math.maxInt(u64))).id);
+        out.id = try m.emit(.vxor128, x.id, (try m.lit(T.prim(.u64), math.maxInt(u64))).id);
         return out;
     }
 
@@ -92,12 +93,45 @@ pub const Machine = struct {
             .bit_and => .vand128,
             .bit_or => .vor128,
             .bit_xor => .vxor128,
-            .add => try sized(size, if (float) .{ null, null, .vadd_f32x4, .vadd_f64x2 } else .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }),
-            .sub => try sized(size, if (float) .{ null, null, .vsub_f32x4, .vsub_f64x2 } else .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 }),
-            .mul => try sized(size, if (float) .{ null, null, .vmul_f32x4, .vmul_f64x2 } else .{ .vmul_u8x16, .vmul_u16x8, .vmul_u32x4, .vmul_u64x2 }),
-            .div => if (float) try sized(size, .{ null, null, .vdiv_f32x4, .vdiv_f64x2 }) else return error.NoVectorForm,
-            .shl => if (m.shifts) try sized(size, .{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 }) else return error.NoVectorForm,
-            .shr => if (!m.shifts) return error.NoVectorForm else try sized(size, if (x.lane.kind == .signed) .{ .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 } else .{ .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2 }),
+            .add => try sized(
+                size,
+                if (float)
+                    .{ null, null, .vadd_f32x4, .vadd_f64x2 }
+                else
+                    .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 },
+            ),
+            .sub => try sized(
+                size,
+                if (float)
+                    .{ null, null, .vsub_f32x4, .vsub_f64x2 }
+                else
+                    .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 },
+            ),
+            .mul => try sized(
+                size,
+                if (float)
+                    .{ null, null, .vmul_f32x4, .vmul_f64x2 }
+                else
+                    .{ .vmul_u8x16, .vmul_u16x8, .vmul_u32x4, .vmul_u64x2 },
+            ),
+            .div => if (float)
+                try sized(size, .{ null, null, .vdiv_f32x4, .vdiv_f64x2 })
+            else
+                return error.NoVectorForm,
+            .shl => if (m.shifts)
+                try sized(size, .{ .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 })
+            else
+                return error.NoVectorForm,
+            .shr => if (!m.shifts)
+                return error.NoVectorForm
+            else
+                try sized(
+                    size,
+                    if (x.lane.kind == .signed)
+                        .{ .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 }
+                    else
+                        .{ .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2 },
+                ),
             .rem, .eq, .ne, .lt, .le, .gt, .ge, .cmp, .offset => return error.NoVectorForm,
         };
         return .{ .id = try m.emit(found, x.id, y.id), .lane = m.typed(t, x.lane) };
@@ -122,15 +156,25 @@ pub const Machine = struct {
                 if (kind == .unsigned and size <= 2) {
                     // Nothing is left of `a - b`, held at zero, exactly if `a <= b`.
                     const left = try m.emit(try sized(size, .{ .vqsub_u8x16, .vqsub_u16x8, null, null }), a.id, b.id);
-                    out.id = try m.emit(try sized(size, .{ .veq_u8x16, .veq_u16x8, null, null }), left, (try m.lit(x.lane.t, 0)).id);
+                    out.id = try m.emit(
+                        try sized(size, .{ .veq_u8x16, .veq_u16x8, null, null }),
+                        left,
+                        (try m.lit(x.lane.t, 0)).id,
+                    );
                     return if (invert) out else m.not(out);
                 }
                 const greater = try sized(size, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, null });
                 var in = [2]ssa.ValueId{ a.id, b.id };
                 // Flipping the sign bits turns the signed order into the unsigned one.
-                if (kind == .unsigned) for (&in) |*v| {
-                    v.* = try m.emit(.vxor128, v.*, (try m.lit(x.lane.t, @as(u128, 1) << @intCast(8 * size - 1))).id);
-                };
+                if (kind == .unsigned) {
+                    for (&in) |*v| {
+                        v.* = try m.emit(
+                            .vxor128,
+                            v.*,
+                            (try m.lit(x.lane.t, @as(u128, 1) << @intCast(8 * size - 1))).id,
+                        );
+                    }
+                }
                 out.id = try m.emit(greater, in[0], in[1]);
                 return if (invert) m.not(out) else out;
             },
@@ -179,10 +223,22 @@ pub const Machine = struct {
         }
         const signed = x.lane.kind == .signed;
         const found = try sized(x.lane.width, switch (op) {
-            .saturating_add => if (signed) .{ .vqadd_i8x16, .vqadd_i16x8, null, null } else .{ .vqadd_u8x16, .vqadd_u16x8, null, null },
-            .saturating_sub => if (signed) .{ .vqsub_i8x16, .vqsub_i16x8, null, null } else .{ .vqsub_u8x16, .vqsub_u16x8, null, null },
+            .saturating_add => if (signed)
+                .{ .vqadd_i8x16, .vqadd_i16x8, null, null }
+            else
+                .{ .vqadd_u8x16, .vqadd_u16x8, null, null },
+            .saturating_sub => if (signed)
+                .{ .vqsub_i8x16, .vqsub_i16x8, null, null }
+            else
+                .{ .vqsub_u8x16, .vqsub_u16x8, null, null },
             .count_ones => .{ .vcnt128, null, null, null },
-            .leading_zeros, .trailing_zeros, .swap_bytes, .reverse_bits, .rotate_left, .rotate_right => return error.NoVectorForm,
+            .leading_zeros,
+            .trailing_zeros,
+            .swap_bytes,
+            .reverse_bits,
+            .rotate_left,
+            .rotate_right,
+            => return error.NoVectorForm,
         });
         if (try m.width(to) != x.lane.width) return error.NoVectorForm;
         return .{ .id = try m.emit(found, x.id, if (op.arity() == 2) y.id else ssa.NONE), .lane = m.typed(to, x.lane) };
@@ -193,7 +249,10 @@ pub const Machine = struct {
         if (x.lane.kind != .signed and x.lane.kind != .unsigned) return error.NoVectorForm;
         const size = x.lane.width;
         const zero = try m.lit(x.lane.t, 0);
-        const above = if (x.lane.kind == .signed) try m.emit(try sized(size, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, null }), zero.id, x.id) else zero.id;
+        const above = if (x.lane.kind == .signed)
+            try m.emit(try sized(size, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, null }), zero.id, x.id)
+        else
+            zero.id;
         const to = try recipes.integer(2 * size, x.lane.kind == .signed);
         return .{
             try m.of(try m.emit(try sized(size, .{ .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, null }), x.id, above), to),

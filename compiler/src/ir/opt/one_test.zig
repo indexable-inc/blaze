@@ -6,8 +6,8 @@
 //! runs, without them. Otherwise everything is asked as before: growth, order and panics do not change.
 //!
 //! Why the copy may leave a test out: along the way on which no test said "not enough", each left side is `d - c` with
-//! the first left side `d` and a constant `c`, modulo 2^64. From `d >= c + n` follows `c <= d`, so `d - c` does not wrap,
-//! and is at least `n`. It does not matter what `d` is made of, or whether its own subtraction wrapped.
+//! the first left side `d` and a constant `c`, modulo 2^64. From `d >= c + n` follows `c <= d`, so `d - c` does not
+//! wrap, and is at least `n`. It does not matter what `d` is made of, or whether its own subtraction wrapped.
 //!
 //! The way is a chain of blocks, so the copy is one block. Appends qualify only where growth is rare.
 //! In a loop, consecutive corrections below zero and above a bound can use a single unsigned test instead.
@@ -21,6 +21,8 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const math = std.math;
+const mem = std.mem;
 
 /// The most instructions that a copy may have for each test that it saves.
 const most = 48;
@@ -97,7 +99,13 @@ const Way = struct {
         if (!compares or f.insts.items(.ty)[x.lhs] != .u64 or f.insts.items(.ty)[x.rhs] != .u64) return null;
         const l = w.constant(x.lhs);
         const r = w.constant(x.rhs);
-        var t: Test = .{ .left = undefined, .whole = if (r != null) x.lhs else x.rhs, .needs = 1, .enough = end.aux, .short = end.rhs };
+        var t: Test = .{
+            .left = undefined,
+            .whole = if (r != null) x.lhs else x.rhs,
+            .needs = 1,
+            .enough = end.aux,
+            .short = end.rhs,
+        };
         var short_if_true = true;
         switch (x.op) {
             .cmp_ult => if (r) |n| {
@@ -122,11 +130,11 @@ const Way = struct {
         if (t.part == NONE) t.left = w.left(t.whole) else {
             t.left = w.difference(t.whole, t.part, 0);
             if (if (w.end == NONE) w.turned else t.left.plus != w.end) {
-                std.mem.swap(Id, &t.whole, &t.part);
+                mem.swap(Id, &t.whole, &t.part);
                 t.left = w.difference(t.whole, t.part, 0);
             }
         }
-        if (!short_if_true) std.mem.swap(Block, &t.enough, &t.short);
+        if (!short_if_true) mem.swap(Block, &t.enough, &t.short);
         if (t.needs == 0 or t.needs >= limit) return null;
         return if (@as(u64, w.often[t.short]) * rarer <= w.often[b]) t else null;
     }
@@ -190,7 +198,7 @@ const Way = struct {
         };
         const value = if (less) upper.lhs else upper.rhs;
         const bound = w.constant(if (less) upper.rhs else upper.lhs) orelse return null;
-        if (bound == 0 or bound > std.math.maxInt(i64)) return null;
+        if (bound == 0 or bound > math.maxInt(i64)) return null;
         const info = f.blocks.items[next];
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             if (i == second.lhs) continue;
@@ -214,7 +222,7 @@ const Way = struct {
     /// Goes from `from` to `b`, if a copy of `b` may stand behind one of the blocks before.
     fn enter(w: *Way, from: Block, b: Block, taken: []const bool) !bool {
         const f = w.f;
-        if (taken[b] or b == w.first or std.mem.findScalar(Block, w.blocks.items, b) != null) return false;
+        if (taken[b] or b == w.first or mem.findScalar(Block, w.blocks.items, b) != null) return false;
         for (f.predsOf(b)) |p| if (p >= taken.len or w.tree.dominates(b, p)) return false;
         const info = f.blocks.items[b];
         for (info.inst_start + 1..info.inst_end - 1) |i| {
@@ -265,16 +273,24 @@ pub fn run(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A) !bool {
         const first = joined.first;
         const last = w.testAt(w.blocks.getLast()).?;
         if (taken[last.enough] or taken[last.short] or !free(&w, taken)) continue;
-        for (w.blocks.items) |x| for (f.terminator(x).edges()) |to| {
-            taken[x] = true;
-            if (to != NONE) taken[to] = true;
-        };
+        for (w.blocks.items) |x| {
+            for (f.terminator(x).edges()) |to| {
+                taken[x] = true;
+                if (to != NONE) taken[to] = true;
+            }
+        }
         taken[b] = true;
         taken[first.short] = true;
-        try copy(a, &w, f, .{ .whole = first.whole, .part = first.part, .bound = joined.needs, .below = false, .behind = last.enough }, &copies);
+        try copy(
+            a,
+            &w,
+            f,
+            .{ .whole = first.whole, .part = first.part, .bound = joined.needs, .below = false, .behind = last.enough },
+            &copies,
+        );
     }
     if (f.blocks.items.len == blocks) return false;
-    std.mem.sort(repair.Copy, copies.items, {}, struct {
+    mem.sort(repair.Copy, copies.items, {}, struct {
         fn less(_: void, x: repair.Copy, y: repair.Copy) bool {
             return if (x.value != y.value) x.value < y.value else x.block < y.block;
         }
@@ -283,8 +299,8 @@ pub fn run(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A) !bool {
     return true;
 }
 
-/// Whether the short arms are nobody's yet, and no slot that is made on the way is used behind it: there it would be one
-/// of two.
+/// Whether the short arms are nobody's yet, and no slot that is made on the way is used behind it: there it would be
+/// one of two.
 fn free(w: *const Way, taken: []const bool) bool {
     const f = w.f;
     for (w.blocks.items) |b| {
@@ -293,7 +309,7 @@ fn free(w: *const Way, taken: []const bool) bool {
         for (info.inst_start + 1..info.inst_end) |slot| {
             if (f.insts.items(.op)[slot] != .stack_alloc) continue;
             for (f.blocks.items, 0..) |other, at| {
-                if (std.mem.findScalar(Block, w.blocks.items, @intCast(at)) != null or w.shorts(@intCast(at))) continue;
+                if (mem.findScalar(Block, w.blocks.items, @intCast(at)) != null or w.shorts(@intCast(at))) continue;
                 for (other.inst_start..other.inst_end) |i| {
                     var inputs = f.operands(i);
                     while (inputs.next()) |input| if (input.value == slot) return false;
@@ -314,11 +330,20 @@ fn copy(a: A, w: *const Way, f: *F, check: Bypass, copies: *std.ArrayList(repair
     const before = ask + 1;
     const fast = ask + 2;
     try open(a, f, ask, &.{b});
-    const left = if (check.part == NONE) check.whole else try add(a, f, .{ .op = .sub, .ty = .u64, .lhs = check.whole, .rhs = check.part });
+    const left = if (check.part == NONE)
+        check.whole
+    else
+        try add(a, f, .{ .op = .sub, .ty = .u64, .lhs = check.whole, .rhs = check.part });
     const need = try add(a, f, .makeConst(.u64, check.bound));
     const less = try add(a, f, .{ .op = .cmp_ult, .ty = .i1, .lhs = left, .rhs = need });
     const below = check.below;
-    _ = try add(a, f, .{ .op = .branch, .ty = .void, .lhs = less, .rhs = if (below) fast else before, .aux = if (below) before else fast });
+    _ = try add(a, f, .{
+        .op = .branch,
+        .ty = .void,
+        .lhs = less,
+        .rhs = if (below) fast else before,
+        .aux = if (below) before else fast,
+    });
     f.blocks.items[ask].inst_end = @intCast(f.insts.len);
     f.insts.set(f.blocks.items[b].inst_end - 1, .{ .op = .jump, .ty = .void, .aux = ask });
     try open(a, f, before, &.{ask});
@@ -367,7 +392,12 @@ fn open(a: A, f: *F, b: Block, preds: []const Block) !void {
     const first: u32 = @intCast(f.block_preds.items.len);
     try f.block_preds.appendSlice(a, preds);
     std.debug.assert(f.blocks.items.len == b);
-    try f.blocks.append(a, .{ .inst_start = start, .inst_end = start, .preds_start = first, .preds_len = @intCast(preds.len) });
+    try f.blocks.append(a, .{
+        .inst_start = start,
+        .inst_end = start,
+        .preds_start = first,
+        .preds_len = @intCast(preds.len),
+    });
     _ = try add(a, f, .{ .op = .block, .ty = .void, .aux = b });
 }
 
@@ -432,7 +462,11 @@ test "one unsigned bound skips both corrections in a loop" {
         for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
         try m.functions.append(a, try b.finish());
         const f = &m.functions.items[0];
-        const inputs = [_]u64{ 0, 1, 16, 17, 18, 40, std.math.maxInt(i64), 1 << 63, std.math.maxInt(u64) - 16, std.math.maxInt(u64) };
+        const inputs = [_]u64{
+            0,                     1,                16,               17,
+            18,                    40,               math.maxInt(i64), 1 << 63,
+            math.maxInt(u64) - 16, math.maxInt(u64),
+        };
         var expected: [inputs.len]u64 = undefined;
         var interp = ssa.Interp.init(a, &m, .{});
         for (inputs, &expected) |input, *out| out.* = try (try interp.call(0, &.{.{ .word = input }})).bits();
@@ -442,7 +476,9 @@ test "one unsigned bound skips both corrections in a loop" {
         };
         try t.expectEqual(joins, try run(a, f, &.{}, a));
         try ssa.validateFunc(a, f, null);
-        for (inputs, expected) |input, out| try t.expectEqual(out, try (try interp.call(0, &.{.{ .word = input }})).bits());
+        for (inputs, expected) |input, out| {
+            try t.expectEqual(out, try (try interp.call(0, &.{.{ .word = input }})).bits());
+        }
         try t.expect(!try run(a, f, &.{}, a));
     }
 }
@@ -452,7 +488,21 @@ test "tests of what is left are one test, and whoever finds too little asks them
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Case = enum { below, up_to, turned, turned_up_to, equal, equal_turned, differ, other, called, likely, slot, large, once };
+    const Case = enum {
+        below,
+        up_to,
+        turned,
+        turned_up_to,
+        equal,
+        equal_turned,
+        differ,
+        other,
+        called,
+        likely,
+        slot,
+        large,
+        once,
+    };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         var module: ssa.Module = .{};
@@ -474,7 +524,12 @@ test "tests of what is left are one test, and whoever finds too little asks them
         const tests: usize = if (case == .once) 1 else 3;
         for ([_]u64{ 1, 8, 1 }, 0..) |some, k| {
             if (k == tests) break;
-            const n = if (case == .equal or case == .equal_turned or case == .differ) 1 else if (case == .large and k == 1) 1 << 33 else some;
+            const n = if (case == .equal or case == .equal_turned or case == .differ)
+                1
+            else if (case == .large and k == 1)
+                1 << 33
+            else
+                some;
             const at = b.current_block;
             const cap = if (case == .other and k == 1) other else try b.readVar(0, at);
             const len = try b.readVar(1, at);
@@ -504,7 +559,11 @@ test "tests of what is left are one test, and whoever finds too little asks them
                 slot = try b.stackAlloc(8, 8);
                 try b.store64(slot, len, 0);
             }
-            try b.writeVar(2, enough, try b.add(try b.mul(try b.readVar(2, enough), try b.constU64(7)), try b.readVar(0, enough)));
+            try b.writeVar(
+                2,
+                enough,
+                try b.add(try b.mul(try b.readVar(2, enough), try b.constU64(7)), try b.readVar(0, enough)),
+            );
             try b.writeVar(1, enough, try b.add(len, need));
         }
         const last = b.current_block;
@@ -513,12 +572,20 @@ test "tests of what is left are one test, and whoever finds too little asks them
         try module.functions.append(a, try b.finish());
         const f = &module.functions.items[1];
 
-        const inputs = [_]u64{ 0, 1, 2, 7, 8, 9, 10, 11, 63, 1 << 33, std.math.maxInt(u64) - 9, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+        const inputs = [_]u64{
+            0,                1,       2,                    7,
+            8,                9,       10,                   11,
+            63,               1 << 33, math.maxInt(u64) - 9, math.maxInt(u64) - 1,
+            math.maxInt(u64),
+        };
         var before: [inputs.len * inputs.len]u64 = undefined;
         const Run = struct {
             fn one(of: *const ssa.Module, x: A, i: usize) !u64 {
                 var m = ssa.Interp.init(x, of, .{});
-                return (try m.call(1, &.{ .{ .word = inputs[i / inputs.len] }, .{ .word = inputs[i % inputs.len] }, .{ .word = 5 } })).bits();
+                return (try m.call(
+                    1,
+                    &.{ .{ .word = inputs[i / inputs.len] }, .{ .word = inputs[i % inputs.len] }, .{ .word = 5 } },
+                )).bits();
             }
         };
         for (&before, 0..) |*to, i| to.* = try Run.one(&module, a, i);
@@ -531,7 +598,7 @@ test "tests of what is left are one test, and whoever finds too little asks them
         try ssa.validateFunc(a, f, null);
         for (before, 0..) |old, i| try t.expectEqual(old, try Run.one(&module, a, i));
         if (!joins) continue;
-        try t.expectEqual(4, std.mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
+        try t.expectEqual(4, mem.countScalar(ssa.Op, f.insts.items(.op), .branch));
         try t.expect(!try run(a, f, &facts, a));
     }
 }

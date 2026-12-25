@@ -9,6 +9,9 @@ const ssa = @import("../ssa/mod.zig");
 const A = std.mem.Allocator;
 const Module = ssa.Module;
 const Piece = Module.Piece;
+const heap = std.heap;
+const math = std.math;
+const sort = std.sort;
 
 pub const What = enum {
     /// Bodies, and the addresses in data that nobody can read any more.
@@ -23,13 +26,15 @@ pub fn run(a: A, m: *Module, what: What) !void {
     if (!@import("../passes.zig").runs(.reach)) return;
     const entries = m.entries orelse return;
     std.debug.assert(entries.len != 0);
-    var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var temp = heap.ArenaAllocator.init(heap.smp_allocator);
     defer temp.deinit();
     var r: Reach = try .init(temp.allocator(), m);
     try r.walk(entries);
-    for (m.functions.items, r.functions) |*f, there| if (!there and !f.absent()) {
-        f.* = .{ .name = f.name };
-    };
+    for (m.functions.items, r.functions) |*f, there| {
+        if (!there and !f.absent()) {
+            f.* = .{ .name = f.name };
+        }
+    }
     if (what == .functions or r.fixed) return r.unlink(a);
     try r.close(a);
 }
@@ -79,9 +84,9 @@ const Area = struct {
 
     /// The piece that holds `at`, or else the one that ends there.
     fn find(x: Area, at: u32) ?u32 {
-        const i = std.sort.upperBound(Piece, x.pieces, at, struct {
-            fn order(place: u32, p: Piece) std.math.Order {
-                return std.math.order(place, p.at);
+        const i = sort.upperBound(Piece, x.pieces, at, struct {
+            fn order(place: u32, p: Piece) math.Order {
+                return math.order(place, p.at);
             }
         }.order);
         if (i == 0) return null;
@@ -156,10 +161,12 @@ const Reach = struct {
         if (r.imports[sym]) return;
         r.imports[sym] = true;
         // The program itself can define what it imports.
-        for (r.m.definitions.items) |d| if (d.sym == sym) switch (d.at) {
-            .code => |c| try r.function(c.function),
-            .global => |at| try r.around(true, at),
-        };
+        for (r.m.definitions.items) |d| {
+            if (d.sym == sym) switch (d.at) {
+                .code => |c| try r.function(c.function),
+                .global => |at| try r.around(true, at),
+            };
+        }
     }
 
     fn pointer(r: *Reach, p: ssa.DataPointer) !void {
@@ -184,12 +191,12 @@ const Reach = struct {
     fn pointersIn(r: *const Reach, start: usize, end: usize) []const ssa.DataPointer {
         const list = r.m.data_pointers.items;
         const order = struct {
-            fn order(at: usize, p: ssa.DataPointer) std.math.Order {
-                return std.math.order(at, p.at);
+            fn order(at: usize, p: ssa.DataPointer) math.Order {
+                return math.order(at, p.at);
             }
         }.order;
-        const first = std.sort.lowerBound(ssa.DataPointer, list, start, order);
-        return list[first..][0..std.sort.lowerBound(ssa.DataPointer, list[first..], end, order)];
+        const first = sort.lowerBound(ssa.DataPointer, list, start, order);
+        return list[first..][0..sort.lowerBound(ssa.DataPointer, list[first..], end, order)];
     }
 
     /// Whether the thread-locals' first bytes are here.
@@ -203,21 +210,25 @@ const Reach = struct {
         if (m.personality) |id| try r.function(id);
         for (r.constants.pieces, 0..) |p, i| if (p.kept) try r.data(false, r.constants.pieces[i].at);
         for (r.globals.pieces, 0..) |p, i| if (p.kept) try r.data(true, r.globals.pieces[i].at);
-        for (m.data_pointers.items) |p| if (r.globals.holds(p.at) == null and !threaded(m.threads, p.at)) {
-            r.fixed = true;
-            try r.pointer(p);
-        };
+        for (m.data_pointers.items) |p| {
+            if (r.globals.holds(p.at) == null and !threaded(m.threads, p.at)) {
+                r.fixed = true;
+                try r.pointer(p);
+            }
+        }
         // By place, as they are made.
         const slots = m.vtable_entries.items;
-        std.debug.assert(std.sort.isSorted(ssa.VtableEntry, slots, {}, struct {
+        std.debug.assert(sort.isSorted(ssa.VtableEntry, slots, {}, struct {
             fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
                 return x.rodata_offset < y.rodata_offset;
             }
         }.less));
-        for (slots) |s| if (r.constants.holds(s.rodata_offset) == null) {
-            r.fixed = true;
-            try r.function(s.callee);
-        };
+        for (slots) |s| {
+            if (r.constants.holds(s.rodata_offset) == null) {
+                r.fixed = true;
+                try r.function(s.callee);
+            }
+        }
         // Ends, as each function and each piece comes in once.
         while (r.work.pop()) |next| switch (next) {
             .function => |id| try r.body(&m.functions.items[id]),
@@ -227,9 +238,9 @@ const Reach = struct {
             },
             .constant => |i| {
                 const p = r.constants.pieces[i];
-                const first = std.sort.lowerBound(ssa.VtableEntry, slots, p.at, struct {
-                    fn order(at: u32, s: ssa.VtableEntry) std.math.Order {
-                        return std.math.order(at, s.rodata_offset);
+                const first = sort.lowerBound(ssa.VtableEntry, slots, p.at, struct {
+                    fn order(at: u32, s: ssa.VtableEntry) math.Order {
+                        return math.order(at, s.rodata_offset);
                     }
                 }.order);
                 for (slots[first..]) |s| {
@@ -311,8 +322,8 @@ const Reach = struct {
         m.data_pointers = pointers;
     }
 
-    /// What stays moves together. Neighbours that both stay keep their distance, because the end of one can be the start
-    /// of the next and an address there does not say which of them it means.
+    /// What stays moves together. Neighbours that both stay keep their distance, because the end of one can be the
+    /// start of the next and an address there does not say which of them it means.
     fn layout(r: *Reach, x: *Area) !u32 {
         x.to = try r.a.alloc(u32, x.pieces.len);
         var end: u32 = 0;
@@ -324,7 +335,9 @@ const Reach = struct {
             }
             var last = i;
             var alignment: u32 = 1;
-            while (last < x.pieces.len and x.there[last]) : (last += 1) alignment = @max(alignment, x.pieces[last].alignment);
+            while (last < x.pieces.len and x.there[last]) : (last += 1) {
+                alignment = @max(alignment, x.pieces[last].alignment);
+            }
             // The first place behind `end` that lies as the old one did.
             const start = end + ((x.pieces[i].at -% end) & (alignment - 1));
             for (x.pieces[i..last], x.to[i..last]) |p, *to| to.* = start + (p.at - x.pieces[i].at);
@@ -368,55 +381,78 @@ const Reach = struct {
         for (old.extern_syms.items, r.imports) |name, there| if (there) try m.extern_syms.append(a, name);
         const locals = try numbers(r.a, r.threads);
         var images: std.ArrayList(ssa.ThreadImage) = .empty;
-        for (old.threads.offsets, old.threads.shapes, r.threads) |offset, shape, there| if (there) {
-            const bytes = try r.a.alloc(u8, shape.len);
-            // What the globals do not hold starts as zeros.
-            const from = old.globals.items[@min(old.globals.items.len, old.threads.at + offset)..];
-            const n = @min(from.len, bytes.len);
-            @memcpy(bytes[0..n], from[0..n]);
-            @memset(bytes[n..], 0);
-            try images.append(r.a, .{ .bytes = bytes, .alignment = shape.alignment, .linked = r.pointersIn(old.threads.at + offset, old.threads.at + offset + shape.len).len != 0 });
-        };
+        for (old.threads.offsets, old.threads.shapes, r.threads) |offset, shape, there| {
+            if (there) {
+                const bytes = try r.a.alloc(u8, shape.len);
+                // What the globals do not hold starts as zeros.
+                const from = old.globals.items[@min(old.globals.items.len, old.threads.at + offset)..];
+                const n = @min(from.len, bytes.len);
+                @memcpy(bytes[0..n], from[0..n]);
+                @memset(bytes[n..], 0);
+                try images.append(r.a, .{
+                    .bytes = bytes,
+                    .alignment = shape.alignment,
+                    .linked = r.pointersIn(old.threads.at + offset, old.threads.at + offset + shape.len).len != 0,
+                });
+            }
+        }
         m.threads = .{};
         try m.placeThreads(a, images.items);
 
         m.vtable_entries = .empty;
-        for (old.vtable_entries.items) |s| if (r.slotStays(s)) try m.vtable_entries.append(a, .{ .rodata_offset = moved(r.constants, s.rodata_offset), .callee = s.callee });
+        for (old.vtable_entries.items) |s| {
+            if (r.slotStays(s)) {
+                try m.vtable_entries.append(a, .{
+                    .rodata_offset = moved(r.constants, s.rodata_offset),
+                    .callee = s.callee,
+                });
+            }
+        }
         // Only the optimizer asks what is fixed, and it is done.
         m.fixed = .empty;
         m.data_pointers = .empty;
-        for (old.data_pointers.items) |p| if (r.pointerStays(old.threads, p)) {
-            var to = p;
-            to.at = if (threaded(old.threads, p.at)) at: {
-                const number = local(old.threads, p.at).?;
-                break :at m.threads.at + m.threads.offsets[locals[number]] + (p.at - old.threads.at - old.threads.offsets[number]);
-            } else moved(r.globals, p.at);
-            switch (to.target) {
-                .function => {},
-                .external => |*x| x.sym = syms[x.sym],
-                inline .rodata, .global => |*at, tag| {
-                    const x = if (tag == .global) r.globals else r.constants;
-                    const object = if (p.object == ssa.NONE) at.* else p.object;
-                    to.object = moved(x, object);
-                    at.* = at.* -% object +% to.object;
-                },
+        for (old.data_pointers.items) |p| {
+            if (r.pointerStays(old.threads, p)) {
+                var to = p;
+                to.at = if (threaded(old.threads, p.at)) at: {
+                    const number = local(old.threads, p.at).?;
+                    break :at m.threads.at +
+                        m.threads.offsets[locals[number]] +
+                        (p.at - old.threads.at - old.threads.offsets[number]);
+                } else moved(r.globals, p.at);
+                switch (to.target) {
+                    .function => {},
+                    .external => |*x| x.sym = syms[x.sym],
+                    inline .rodata, .global => |*at, tag| {
+                        const x = if (tag == .global) r.globals else r.constants;
+                        const object = if (p.object == ssa.NONE) at.* else p.object;
+                        to.object = moved(x, object);
+                        at.* = at.* -% object +% to.object;
+                    },
+                }
+                if (p.tables.len != 0) to.tables.offset = moved(r.constants, p.tables.offset);
+                try m.data_pointers.append(a, to);
             }
-            if (p.tables.len != 0) to.tables.offset = moved(r.constants, p.tables.offset);
-            try m.data_pointers.append(a, to);
-        };
+        }
         m.definitions = .empty;
-        for (old.definitions.items) |d| if (r.imports[d.sym]) {
-            var to = d;
-            to.sym = syms[d.sym];
-            if (d.at == .global) to.at.global = moved(r.globals, d.at.global);
-            try m.definitions.append(a, to);
-        };
+        for (old.definitions.items) |d| {
+            if (r.imports[d.sym]) {
+                var to = d;
+                to.sym = syms[d.sym];
+                if (d.at == .global) to.at.global = moved(r.globals, d.at.global);
+                try m.definitions.append(a, to);
+            }
+        }
         m.pieces = .empty;
-        for ([_]Area{ r.constants, r.globals }) |x| for (x.pieces, x.there, x.to) |p, there, to| if (there) {
-            var own = p;
-            own.at = to;
-            try m.pieces.append(a, own);
-        };
+        for ([_]Area{ r.constants, r.globals }) |x| {
+            for (x.pieces, x.there, x.to) |p, there, to| {
+                if (there) {
+                    var own = p;
+                    own.at = to;
+                    try m.pieces.append(a, own);
+                }
+            }
+        }
 
         for (m.functions.items) |*f| {
             const names = for (f.insts.items(.op)) |op| switch (op) {
@@ -482,7 +518,7 @@ fn testPlace(m: *const Module, id: usize, op: ssa.Op) u32 {
 }
 
 test "reach: functions stay that calls, addresses, tables, data, imports and threads name" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: Module = .{};
@@ -493,10 +529,22 @@ test "reach: functions stay that calls, addresses, tables, data, imports and thr
     const held = try testPiece(a, &m, true, &@as([16]u8, @splat(0)), 8);
     const sym = try m.internExternSym(a, "own");
     try m.definitions.append(a, .{ .sym = sym, .at = .{ .code = .{ .function = 7, .offset = 0 } } });
-    try m.placeThreads(a, &.{ .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true }, .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true } });
+    try m.placeThreads(
+        a,
+        &.{
+            .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true },
+            .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true },
+        },
+    );
     try m.addDataPointer(a, .{ .at = lost, .target = .{ .rodata = idle }, .tables = .{ .offset = idle, .len = 12 } });
-    try m.addDataPointer(a, .{ .at = held, .target = .{ .rodata = linked }, .tables = .{ .offset = linked, .len = 12 } });
-    for ([_]u32{ 10, 8 }, m.threads.offsets) |id, offset| try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+    try m.addDataPointer(a, .{
+        .at = held,
+        .target = .{ .rodata = linked },
+        .tables = .{ .offset = linked, .len = 12 },
+    });
+    for ([_]u32{ 10, 8 }, m.threads.offsets) |id, offset| {
+        try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+    }
     try testFunction(a, &m, 0, &.{ .{ .call = 1 }, .{ .address = 3 } });
     try testFunction(a, &m, 1, &.{ .{ .constant = read + 8 }, .{ .global = held } });
     try testFunction(a, &m, 2, &.{.{ .call = 2 }});
@@ -514,7 +562,7 @@ test "reach: functions stay that calls, addresses, tables, data, imports and thr
 }
 
 test "reach: data that stays closes up, keeps its alignment and is named by its new place" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: Module = .{};
@@ -529,10 +577,25 @@ test "reach: data that stays closes up, keeps its alignment and is named by its 
     const first = try testPiece(a, &m, true, &@as([8]u8, @splat(3)), 8);
     const slot = try testPiece(a, &m, true, &@as([8]u8, @splat(0)), 64);
     for ([_][]const u8{ "unused", "used" }) |name| _ = try m.internExternSym(a, name);
-    try m.placeThreads(a, &.{ .{ .bytes = &@as([8]u8, @splat(4)), .alignment = 8 }, .{ .bytes = &@as([4]u8, @splat(0)), .alignment = 4 }, .{ .bytes = &@as([8]u8, @splat(5)), .alignment = 8 } });
+    try m.placeThreads(
+        a,
+        &.{
+            .{ .bytes = &@as([8]u8, @splat(4)), .alignment = 8 },
+            .{ .bytes = &@as([4]u8, @splat(0)), .alignment = 4 },
+            .{ .bytes = &@as([8]u8, @splat(5)), .alignment = 8 },
+        },
+    );
     // Behind the end of what it points at.
     try m.addDataPointer(a, .{ .at = slot, .target = .{ .global = first + 8 }, .object = first });
-    try testFunction(a, &m, 0, &.{ .{ .constant = x }, .{ .constant = wide }, .{ .global = slot }, .{ .import = 1 }, .{ .thread = 2 }, .{ .address = 2 } });
+    try testFunction(
+        a,
+        &m,
+        0,
+        &.{
+            .{ .constant = x }, .{ .constant = wide }, .{ .global = slot }, .{ .import = 1 },
+            .{ .thread = 2 },   .{ .address = 2 },
+        },
+    );
     try testFunction(a, &m, 1, &.{});
     try testFunction(a, &m, 2, &.{ .{ .constant = y }, .{ .constant = table } });
     m.entries = &.{0};
@@ -565,13 +628,21 @@ test "reach: data that stays closes up, keeps its alignment and is named by its 
 }
 
 test "reach: a thread-local that only C names stays with its number and its first addresses" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: Module = .{};
     const zeros: [8]u8 = @splat(0);
-    try m.placeThreads(a, &.{ .{ .bytes = &zeros, .alignment = 8, .linked = true }, .{ .bytes = &zeros, .alignment = 8, .linked = true } });
-    for ([_]u32{ 3, 2 }, m.threads.offsets) |id, offset| try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+    try m.placeThreads(
+        a,
+        &.{
+            .{ .bytes = &zeros, .alignment = 8, .linked = true },
+            .{ .bytes = &zeros, .alignment = 8, .linked = true },
+        },
+    );
+    for ([_]u32{ 3, 2 }, m.threads.offsets) |id, offset| {
+        try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+    }
     try testFunction(a, &m, 0, &.{.{ .call = 1 }});
     var refs = [_]ssa.Machine.Ref{.{ .at = 0, .kind = .{ .thread = .{ .number = 1, .offset = 0 } } }};
     const code: ssa.Machine = .{ .code = &@as([4]u8, @splat(0)), .refs = &refs, .frame = 0 };
@@ -587,15 +658,23 @@ test "reach: a thread-local that only C names stays with its number and its firs
 }
 
 test "reach: a thread-local keeps its addresses when the globals in front of it go" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]u32{ 8, 64 }) |len| {
         var m: Module = .{};
         _ = try testPiece(a, &m, true, try a.dupe(u8, @as([64]u8, @splat(1))[0..len]), 8);
         const zeros: [8]u8 = @splat(0);
-        try m.placeThreads(a, &.{ .{ .bytes = &zeros, .alignment = 8, .linked = true }, .{ .bytes = &zeros, .alignment = 8, .linked = true } });
-        for ([_]u32{ 1, 2 }, m.threads.offsets) |id, offset| try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+        try m.placeThreads(
+            a,
+            &.{
+                .{ .bytes = &zeros, .alignment = 8, .linked = true },
+                .{ .bytes = &zeros, .alignment = 8, .linked = true },
+            },
+        );
+        for ([_]u32{ 1, 2 }, m.threads.offsets) |id, offset| {
+            try m.addDataPointer(a, .{ .at = m.threads.at + offset, .target = .{ .function = id } });
+        }
         try testFunction(a, &m, 0, &.{.{ .thread = 0 }});
         for (1..3) |i| try testFunction(a, &m, @intCast(i), &.{});
         m.entries = &.{0};
@@ -608,7 +687,7 @@ test "reach: a thread-local keeps its addresses when the globals in front of it 
 }
 
 test "reach: used data, C and named sections keep every place" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: Module = .{};

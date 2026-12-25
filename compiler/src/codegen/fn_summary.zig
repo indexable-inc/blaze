@@ -7,6 +7,8 @@ const dense = @import("../store/dense.zig");
 const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
 const ssa = @import("../ir/ssa/mod.zig");
 const Blake3 = std.crypto.hash.Blake3;
+const meta = std.meta;
+const testing = std.testing;
 pub const FnValId = [32]u8;
 pub const CompiledKey = [32]u8;
 
@@ -83,7 +85,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
         ssa.digest.add(&h, machine.fields);
         for (machine.refs) |ref| {
             h.update(dense.one(&ref.at));
-            h.update(&.{ @backingInt(std.meta.activeTag(ref.kind)), ref.register, @backingInt(ref.part) });
+            h.update(&.{ @backingInt(meta.activeTag(ref.kind)), ref.register, @backingInt(ref.part) });
             switch (ref.kind) {
                 .external => |id| put(&h, m.extern_syms.items[id]),
                 .call, .function, .rodata, .global => |id| h.update(dense.one(&id)),
@@ -140,12 +142,41 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
             .extern_addr => put(&h, m.extern_syms.items[lhs]),
             .str_ptr => put(&h, m.rodata.items[lhs..][0..rhs]),
             .param, .block, .jump, .branch, .phi, .copy, .nop, .stack_alloc, .argument_area => {},
-            .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .memchr, .peek128, .trap => flags.is_pure = false,
-            .vector, .store8, .store16, .store32, .store64, .store128, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_fence, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => {
+            .load8,
+            .load16,
+            .load32,
+            .load64,
+            .load128,
+            .sfi_load8,
+            .sfi_load64,
+            .memchr,
+            .peek128,
+            .trap,
+            => flags.is_pure = false,
+            .vector,
+            .store8,
+            .store16,
+            .store32,
+            .store64,
+            .store128,
+            .sfi_store8,
+            .sfi_store64,
+            .atomic_load,
+            .atomic_store,
+            .atomic_fence,
+            .atomic_cas,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            => {
                 flags.is_pure = false;
                 flags.readonly = false;
             },
-            inline else => |other| if (comptime !other.isPureValue()) @compileError("classify effects of " ++ @tagName(other)),
+            inline else => |other| if (comptime !other.isPureValue())
+                @compileError("classify effects of " ++ @tagName(other)),
         }
     }
     const id = finish(&h);
@@ -170,7 +201,13 @@ pub fn summaryHash(s: FnSummary) [32]u8 {
 
 /// `cpu` is the feature set that the code was compiled with. The caller hands
 /// the same value to the back end; nothing in store/ asks the machine.
-pub fn compiledKey(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, cpu: CpuFeatures, tier: u8, target_tag: []const u8) CompiledKey {
+pub fn compiledKey(
+    fn_valid: FnValId,
+    callee_summary_hashes: []const [32]u8,
+    cpu: CpuFeatures,
+    tier: u8,
+    target_tag: []const u8,
+) CompiledKey {
     var h = Blake3.init(.{});
     h.update("BZCOMPILE02");
     var mask: [8]u8 = undefined;
@@ -188,13 +225,14 @@ test "store.store_tests. compiledKey separates every CPU feature that changes co
     const key = compiledKey(id, &.{}, .{}, 1, "aarch64-macos");
     for (0..64) |bit_index| {
         const cpu: CpuFeatures = @bitCast(@as(u64, 1) << @intCast(bit_index));
-        const same = std.meta.eql(key, compiledKey(id, &.{}, cpu, 1, "aarch64-macos"));
+        const same = meta.eql(key, compiledKey(id, &.{}, cpu, 1, "aarch64-macos"));
         // The upper half holds scheduling facts, which do not change code.
-        try std.testing.expectEqual(bit_index >= 32, same);
+        try testing.expectEqual(bit_index >= 32, same);
     }
 }
 
 const abi_mask = (1 << 19) - 1;
+
 fn bit(field: u32) u32 {
     return (@as(u32, 1) << @as(u5, @truncate(field))) & abi_mask;
 }
@@ -251,7 +289,7 @@ pub fn computeArm64ClobberMask(words: []const u32) u32 {
 }
 
 test "store.store_tests. fn_summary private body edits preserve caller keys, inline edits and clobbers invalidate" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const m: ssa.Module = .{};
     var f: ssa.Function = .{ .name = "callee" };
     defer f.deinit(a);
@@ -259,26 +297,26 @@ test "store.store_tests. fn_summary private body edits preserve caller keys, inl
     try f.insts.append(a, ssa.Inst.makeConst(.u64, 1));
     try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = 0 });
     const small = summarize(&m, &f, &.{});
-    try std.testing.expect(small.flags.has_const_ret and small.const_ret == 42);
+    try testing.expect(small.flags.has_const_ret and small.const_ret == 42);
     f.insts.items(.lhs)[1] = 2;
     const caller = @as(FnValId, @splat(7));
     const tag = "aarch64-macos";
     const first = compiledKey(caller, &.{summaryHash(small)}, .{}, 1, tag);
-    try std.testing.expect(!std.meta.eql(first, compiledKey(caller, &.{summaryHash(summarize(&m, &f, &.{}))}, .{}, 1, tag)));
+    try testing.expect(!meta.eql(first, compiledKey(caller, &.{summaryHash(summarize(&m, &f, &.{}))}, .{}, 1, tag)));
 
     while (f.insts.len <= 48) try f.insts.append(a, .{ .op = .nop, .ty = .void });
     const large = summarize(&m, &f, &.{});
     f.insts.items(.lhs)[1] = 3;
     const edited = summarize(&m, &f, &.{});
-    try std.testing.expect(!std.meta.eql(large.fn_valid, edited.fn_valid));
-    try std.testing.expectEqual(summaryHash(large), summaryHash(edited));
+    try testing.expect(!meta.eql(large.fn_valid, edited.fn_valid));
+    try testing.expectEqual(summaryHash(large), summaryHash(edited));
     const key = compiledKey(caller, &.{summaryHash(large)}, .{}, 1, tag);
-    try std.testing.expectEqual(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, tag));
+    try testing.expectEqual(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, tag));
     var changed = edited;
     changed.clobber_mask = 2;
-    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(changed)}, .{}, 1, tag)));
-    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 0, tag)));
-    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, "aarch64-linux")));
+    try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(changed)}, .{}, 1, tag)));
+    try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 0, tag)));
+    try testing.expect(!meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, "aarch64-linux")));
 }
 
 test "store.store_tests. fn_summary A64 destinations across ALU, loads, stores, FP, calls" {
@@ -296,15 +334,15 @@ test "store.store_tests. fn_summary A64 destinations across ALU, loads, stores, 
         enc.movReg(19, 0),
         0xd65f03c0,
     };
-    try std.testing.expectEqual(@as(u32, 0x401ff), computeArm64ClobberMask(&words));
-    try std.testing.expectEqual(@as(u32, abi_mask), computeArm64ClobberMask(&.{enc.bl(1)}));
-    try std.testing.expectEqual(@as(u32, abi_mask), computeArm64ClobberMask(&.{enc.blr(9)}));
-    try std.testing.expectEqual(3, computeArm64ClobberMask(&.{enc.brk(3)}));
-    try std.testing.expectEqual(0, computeArm64ClobberMask(&.{0xd65f03c0}));
+    try testing.expectEqual(@as(u32, 0x401ff), computeArm64ClobberMask(&words));
+    try testing.expectEqual(@as(u32, abi_mask), computeArm64ClobberMask(&.{enc.bl(1)}));
+    try testing.expectEqual(@as(u32, abi_mask), computeArm64ClobberMask(&.{enc.blr(9)}));
+    try testing.expectEqual(3, computeArm64ClobberMask(&.{enc.brk(3)}));
+    try testing.expectEqual(0, computeArm64ClobberMask(&.{0xd65f03c0}));
 }
 
 test "store.store_tests. fn_summary differing returns and effects never publish an unconditional pure constant" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var f: ssa.Function = .{ .name = "two_returns" };
     defer f.deinit(a);
     try f.insts.append(a, ssa.Inst.makeConst(.u64, 0));
@@ -312,16 +350,16 @@ test "store.store_tests. fn_summary differing returns and effects never publish 
     try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = 0 });
     try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = 1 });
     const result = summarize(&.{}, &f, &.{});
-    try std.testing.expect(result.flags.is_pure and result.flags.is_leaf and !result.flags.has_const_ret);
+    try testing.expect(result.flags.is_pure and result.flags.is_leaf and !result.flags.has_const_ret);
     f.insts.items(.rhs)[1] = 0;
     try f.insts.append(a, .{ .op = .call, .ty = .void, .lhs = 0, .rhs = 0, .aux = 0 });
     const effect = summarize(&.{}, &f, &.{});
-    try std.testing.expect(!effect.flags.is_pure and !effect.flags.is_leaf and effect.flags.has_const_ret);
-    try std.testing.expectEqual(@as(u64, 0), effect.const_ret);
+    try testing.expect(!effect.flags.is_pure and !effect.flags.is_leaf and effect.flags.has_const_ret);
+    try testing.expectEqual(@as(u64, 0), effect.const_ret);
 }
 
 test "store.store_tests. fn_summary direct calls depend on physical ABI and clobbers only" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var f: ssa.Function = .{ .name = "callee", .param_count = 32, .param_types = @splat(.ptr) };
     defer f.deinit(a);
@@ -338,11 +376,11 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
     f.param_noalias_mask = 1 << 31;
     const exclusive = summarize(&.{}, &f, &.{});
     try t.expectEqual(f.param_noalias_mask, exclusive.param_noalias_mask);
-    try t.expect(!std.meta.eql(first.fn_valid, exclusive.fn_valid));
+    try t.expect(!meta.eql(first.fn_valid, exclusive.fn_valid));
     for ([_]ssa.Attributes{ .{ .cold = true }, .{ .inlining = .never }, .{ .noreturn_ = true } }) |attrs| {
         f.attrs = attrs;
         const changed = summarize(&.{}, &f, &.{});
-        try t.expect(!std.meta.eql(exclusive.fn_valid, changed.fn_valid));
+        try t.expect(!meta.eql(exclusive.fn_valid, changed.fn_valid));
         try t.expectEqual(attrs.cold, changed.flags.cold);
         try t.expectEqual(contract, callContract(&f, 3));
     }
@@ -354,7 +392,7 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
     const large = summarize(&.{}, &f, &.{});
     try t.expect(!large.flags.is_inline_candidate and large.const_ret == 9);
     try t.expectEqual(key, compiledKey(caller, &.{callContract(&f, 3)}, .{}, 1, "aarch64-macos"));
-    try t.expect(!std.meta.eql(key, compiledKey(caller, &.{callContract(&f, 7)}, .{}, 1, "aarch64-macos")));
+    try t.expect(!meta.eql(key, compiledKey(caller, &.{callContract(&f, 7)}, .{}, 1, "aarch64-macos")));
 
     for (0..4) |change| {
         var changed = f;
@@ -365,13 +403,13 @@ test "store.store_tests. fn_summary direct calls depend on physical ABI and clob
             3 => changed.convention = .win64,
             else => unreachable,
         }
-        try t.expect(!std.meta.eql(large.fn_valid, summarize(&.{}, &changed, &.{}).fn_valid));
-        try t.expect(!std.meta.eql(contract, callContract(&changed, 3)));
+        try t.expect(!meta.eql(large.fn_valid, summarize(&.{}, &changed, &.{}).fn_valid));
+        try t.expect(!meta.eql(contract, callContract(&changed, 3)));
     }
 }
 
 test "store.store_tests. fn_summary effects are conservative for atomics, calls and opaque code" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var f: ssa.Function = .{ .name = "effects" };
     defer f.deinit(a);
@@ -382,7 +420,7 @@ test "store.store_tests. fn_summary effects are conservative for atomics, calls 
     const native = summarize(&.{}, &f, &.{});
     try t.expectEqual(unknown, native.flags);
     machine.code = "b";
-    try t.expect(!std.meta.eql(native.fn_valid, summarize(&.{}, &f, &.{}).fn_valid));
+    try t.expect(!meta.eql(native.fn_valid, summarize(&.{}, &f, &.{}).fn_valid));
     f.machine = null;
     try f.insts.append(a, .{ .op = .load32, .ty = .u32 });
     const load = summarize(&.{}, &f, &.{}).flags;

@@ -14,10 +14,13 @@ const A = std.mem.Allocator;
 const List = std.ArrayList;
 const T = ty.Ty;
 const Def = @import("../../ids.zig").Def;
+const math = std.math;
+
 /// The smallest integer that holds each state, as in rustc: programs assert the size of a future.
 fn stateType(states: u32) T {
     return .prim(if (states <= 1 << 8) .u8 else if (states <= 1 << 16) .u16 else .u32);
 }
+
 /// What a coroutine captured, in its own body.
 const captured = 1;
 /// States that no suspension owns.
@@ -30,7 +33,7 @@ fn relocated(id: g.Block) g.Block {
 }
 
 fn index(n: usize) !u32 {
-    return std.math.cast(u32, n) orelse error.CoroutineTooLarge;
+    return math.cast(u32, n) orelse error.CoroutineTooLarge;
 }
 
 /// Where a local of the body is now.
@@ -90,18 +93,25 @@ const Machine = struct {
         if (p.path.len == 0) return root;
         const steps = s.b.projection(p);
         // An index has to be a local, not a field of the frame.
-        for (steps) |step| if (step == .index) switch (s.homes[@backingInt(step.index)]) {
-            .local => {},
-            .frame => |slot| try s.write(.of(s.indices[@backingInt(step.index)]), .{ .copy = slot }, s.origin),
-        };
+        for (steps) |step| {
+            if (step == .index) switch (s.homes[@backingInt(step.index)]) {
+                .local => {},
+                .frame => |slot| try s.write(.of(s.indices[@backingInt(step.index)]), .{ .copy = slot }, s.origin),
+            };
+        }
         const start = try index(s.projections.items.len);
-        const n = try std.math.add(u32, p.path.len, root.path.len);
+        const n = try math.add(u32, p.path.len, root.path.len);
         try s.projections.ensureUnusedCapacity(s.a, n);
         s.projections.appendSliceAssumeCapacity(s.projections.items[root.path.start..][0..root.path.len]);
-        for (steps) |step| s.projections.appendAssumeCapacity(if (step != .index) step else .{ .index = switch (s.homes[@backingInt(step.index)]) {
-            .local => |l| l,
-            .frame => s.indices[@backingInt(step.index)],
-        } });
+        for (steps) |step| {
+            s.projections.appendAssumeCapacity(if (step != .index)
+                step
+            else
+                .{ .index = switch (s.homes[@backingInt(step.index)]) {
+                    .local => |l| l,
+                    .frame => s.indices[@backingInt(step.index)],
+                } });
+        }
         return .{ .local = root.local, .path = .{ .start = start, .len = n } };
     }
 
@@ -143,10 +153,23 @@ const Machine = struct {
     fn statement(s: *Machine, st: g.Statement, o: Origin) !void {
         s.origin = o;
         switch (st) {
-            .assign => |x| try s.emit(.{ .assign = .{ .place = try s.place(x.place), .value = try s.value(x.value) } }, o),
-            .set_discriminant => |x| try s.emit(.{ .set_discriminant = .{ .place = try s.place(x.place), .variant = x.variant } }, o),
+            .assign => |x| try s.emit(
+                .{ .assign = .{ .place = try s.place(x.place), .value = try s.value(x.value) } },
+                o,
+            ),
+            .set_discriminant => |x| try s.emit(
+                .{ .set_discriminant = .{ .place = try s.place(x.place), .variant = x.variant } },
+                o,
+            ),
             .assume => |op| try s.emit(.{ .assume = try s.operand(op) }, o),
-            .copy_nonoverlapping => |x| try s.emit(.{ .copy_nonoverlapping = .{ .from = try s.operand(x.from), .to = try s.operand(x.to), .count = try s.operand(x.count) } }, o),
+            .copy_nonoverlapping => |x| try s.emit(
+                .{ .copy_nonoverlapping = .{
+                    .from = try s.operand(x.from),
+                    .to = try s.operand(x.to),
+                    .count = try s.operand(x.count),
+                } },
+                o,
+            ),
             // The frame owns storage across suspensions. Drop flags already
             // encode the initialization changes at each storage boundary.
             inline .storage_live, .storage_dead => |l, tag| switch (s.homes[@backingInt(l)]) {
@@ -175,8 +198,21 @@ const Machine = struct {
         const answer = s.answer orelse return error.SuspendingCancellation;
         const at = try index(s.operands.items.len);
         if (value_) |x| try s.operands.append(s.a, x);
-        const kind: g.Aggregate = .{ .adt = .{ .def = v.def, .variant = v.index, .args = s.ts.get(answer.ty).adt.args } };
-        try s.emit(.{ .assign = .{ .place = .of(.ret), .value = .{ .aggregate = .{ .kind = kind, .fields = .{ .start = at, .len = @intFromBool(value_ != null) } } } } }, o);
+        const kind: g.Aggregate = .{ .adt = .{
+            .def = v.def,
+            .variant = v.index,
+            .args = s.ts.get(answer.ty).adt.args,
+        } };
+        try s.emit(
+            .{ .assign = .{
+                .place = .of(.ret),
+                .value = .{ .aggregate = .{
+                    .kind = kind,
+                    .fields = .{ .start = at, .len = @intFromBool(value_ != null) },
+                } },
+            } },
+            o,
+        );
     }
 
     fn relocateUnwind(u: *g.Unwind) void {
@@ -194,7 +230,10 @@ const Machine = struct {
             },
             .return_, .canceled => {
                 if (s.answer) |answer| {
-                    const value_: ?g.Operand = if (answer.carries.returned) try s.operand(.{ .move = .of(.ret) }) else null;
+                    const value_: ?g.Operand = if (answer.carries.returned)
+                        try s.operand(.{ .move = .of(.ret) })
+                    else
+                        null;
                     try s.give(answer.returns, value_, o);
                 }
                 try s.set(1, o);
@@ -245,7 +284,12 @@ const Machine = struct {
 
     fn finish(s: *Machine, start: u32, t: g.Terminator, o: Origin, cleanup: bool) !g.Block {
         const id = try index(s.blocks.items.len);
-        try s.blocks.append(s.a, .{ .statements = .{ .start = start, .len = (try index(s.statements.items.len)) - start }, .origin = o, .terminator = t, .cleanup = cleanup });
+        try s.blocks.append(s.a, .{
+            .statements = .{ .start = start, .len = (try index(s.statements.items.len)) - start },
+            .origin = o,
+            .terminator = t,
+            .cleanup = cleanup,
+        });
         return @fromBackingInt(id);
     }
 
@@ -263,7 +307,12 @@ const Machine = struct {
         const unstarted = if (!owned) done else blk: {
             start = try index(s.statements.items.len);
             try s.set(2, o);
-            break :blk try s.finish(start, .{ .drop = .{ .place = s.homes[captured].frame, .target = done, .unwind = .resume_ } }, o, false);
+            break :blk try s.finish(
+                start,
+                .{ .drop = .{ .place = s.homes[captured].frame, .target = done, .unwind = .resume_ } },
+                o,
+                false,
+            );
         };
         for (0..fixed) |n| try s.target(try index(n), if (n == 0) unstarted else done);
         for (s.b.blocks) |block| {
@@ -299,7 +348,13 @@ const Machine = struct {
             start = try index(s.statements.items.len);
             try s.set(2, block.origin);
             // The context is an argument of each call already.
-            if (s.answer.?.context == null) try s.write(try s.place(y.resume_arg), .{ .constant = .{ .ty = .unit, .value = .zero_sized } }, block.origin);
+            if (s.answer.?.context == null) {
+                try s.write(
+                    try s.place(y.resume_arg),
+                    .{ .constant = .{ .ty = .unit, .value = .zero_sized } },
+                    block.origin,
+                );
+            }
             const id = try s.finish(start, .{ .goto = relocated(y.resume_at) }, block.origin, false);
             try s.target((try index(s.targets.items.len)) - base, id);
         }
@@ -310,14 +365,34 @@ const Machine = struct {
         const o = s.answer.?.origin;
         const start = try index(s.statements.items.len);
         const trap = try s.finish(start, .unreachable_, o, false);
-        return s.finish(start, .{ .assert = .{ .cond = try s.number(.bool, 0), .expected = true, .message = message, .target = trap, .unwind = .resume_ } }, o, false);
+        return s.finish(
+            start,
+            .{ .assert = .{
+                .cond = try s.number(.bool, 0),
+                .expected = true,
+                .message = message,
+                .target = trap,
+                .unwind = .resume_,
+            } },
+            o,
+            false,
+        );
     }
 
     /// The first block goes where the state says.
     fn enter(s: *Machine, base: u32, o: Origin) !void {
         const trap = try s.finish(try index(s.statements.items.len), .unreachable_, o, false);
         const r: g.Range = .{ .start = base, .len = (try index(s.targets.items.len)) - base };
-        s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.state }, .ty = s.state_ty, .targets = r, .otherwise = trap } } };
+        s.blocks.items[0] = .{
+            .origin = o,
+            .statements = .{},
+            .terminator = .{ .switch_int = .{
+                .value = .{ .copy = s.state },
+                .ty = s.state_ty,
+                .targets = r,
+                .otherwise = trap,
+            } },
+        };
     }
 };
 
@@ -325,9 +400,11 @@ fn checkCancellation(a: A, b: *const g.Body) !void {
     const seen = try a.alloc(bool, b.blocks.len);
     @memset(seen, false);
     var work: List(g.Block) = .empty;
-    for (b.blocks) |block| if (block.terminator == .yield) {
-        if (block.terminator.yield.on_drop) |target| try work.append(a, target);
-    };
+    for (b.blocks) |block| {
+        if (block.terminator == .yield) {
+            if (block.terminator.yield.on_drop) |target| try work.append(a, target);
+        }
+    }
     while (work.pop()) |id| {
         const i = @backingInt(id);
         if (seen[i]) continue;
@@ -356,16 +433,27 @@ pub fn machine(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: Answer, ow
     try validate(b);
     try checkCancellation(a, b);
     if (b.spread) return error.GapCoroutineSpread;
-    if (b.args != @as(u32, if (answer.context == null) 1 else 2) or b.locals.len <= b.args) return error.InvalidArguments;
-    if (b.blocks.len >= std.math.maxInt(u32) - 4 or b.locals.len >= std.math.maxInt(u32) - 4) return error.CoroutineTooLarge;
+    if (b.args != @as(u32, if (answer.context == null) 1 else 2) or b.locals.len <= b.args) {
+        return error.InvalidArguments;
+    }
+    if (b.blocks.len >= math.maxInt(u32) - 4 or b.locals.len >= math.maxInt(u32) - 4) return error.CoroutineTooLarge;
     var states: u32 = fixed;
-    for (b.blocks) |block| if (block.terminator == .yield) {
-        const y = block.terminator.yield;
-        states += 1;
-        if (answer.context) |context| {
-            if (y.resume_arg.path.len != 0 or @backingInt(y.resume_arg.local) != b.args or b.locals[b.args].ty != context) return error.InconsistentSuspensionType;
-        } else if (try g.placeType(ts, b.locals, b.projections, y.resume_arg) != T.unit) return error.GapCoroutineResumeDrop;
-    };
+    for (b.blocks) |block| {
+        if (block.terminator == .yield) {
+            const y = block.terminator.yield;
+            states += 1;
+            if (answer.context) |context| {
+                if (y.resume_arg.path.len != 0 or
+                    @backingInt(y.resume_arg.local) != b.args or
+                    b.locals[b.args].ty != context)
+                {
+                    return error.InconsistentSuspensionType;
+                }
+            } else if (try g.placeType(ts, b.locals, b.projections, y.resume_arg) != T.unit) {
+                return error.GapCoroutineResumeDrop;
+            }
+        }
+    }
     var kept = try @import("../held.zig").across(a, b);
     kept.set(captured);
     // A borrow of the context itself would outlive the call that passed it.
@@ -376,31 +464,67 @@ pub fn machine(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: Answer, ow
     const shape: g.Frame = .{ .fields = try ts.list(fields.items), .states = states, .entry = .resume_ };
     return .{
         .resume_body = try lower(a, ts, b, self, answer, shape, &kept, owned),
-        .drop_body = try lower(a, ts, b, self, null, .{ .fields = shape.fields, .states = states, .entry = .drop }, &kept, owned),
+        .drop_body = try lower(
+            a,
+            ts,
+            b,
+            self,
+            null,
+            .{ .fields = shape.fields, .states = states, .entry = .drop },
+            &kept,
+            owned,
+        ),
     };
 }
 
-fn lower(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: ?Answer, shape: g.Frame, kept: *const std.DynamicBitSetUnmanaged, owned: bool) !g.Body {
+fn lower(
+    a: A,
+    ts: ty.Types,
+    b: *const g.Body,
+    self: T,
+    answer: ?Answer,
+    shape: g.Frame,
+    kept: *const std.DynamicBitSetUnmanaged,
+    owned: bool,
+) !g.Body {
     const o = b.blocks[0].origin;
     const homes = try a.alloc(Home, b.locals.len);
     const indices = try a.alloc(g.Local, b.locals.len);
-    var s = Machine{ .a = a, .ts = ts, .b = b, .homes = homes, .state = undefined, .state_ty = stateType(shape.states), .path = if (answer) |x| x.path else &.{.deref}, .indices = indices, .answer = answer, .origin = o };
+    var s = Machine{
+        .a = a,
+        .ts = ts,
+        .b = b,
+        .homes = homes,
+        .state = undefined,
+        .state_ty = stateType(shape.states),
+        .path = if (answer) |x| x.path else &.{.deref},
+        .indices = indices,
+        .answer = answer,
+        .origin = o,
+    };
     try s.operands.appendSlice(a, b.operands);
     s.state = try s.field(0, s.state_ty);
     try s.locals.append(a, .{ .ty = if (answer) |x| x.ty else .unit, .mutable = true, .origin = o });
-    const by = if (answer) |x| x.receiver else try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = .mut, .ty = self } });
+    const by = if (answer) |x|
+        x.receiver
+    else
+        try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = .mut, .ty = self } });
     try s.locals.append(a, .{ .ty = by, .mutable = false, .origin = o });
     const context: usize = if (b.args == 2) b.args else 0;
-    if (answer != null and context != 0) try s.locals.append(a, .{ .ty = b.locals[context].ty, .mutable = false, .origin = o });
+    if (answer != null and context != 0) {
+        try s.locals.append(a, .{ .ty = b.locals[context].ty, .mutable = false, .origin = o });
+    }
     const args: u32 = @intCast(s.locals.items.len - 1);
     @memset(indices, .ret);
-    for (b.projections) |step| if (step == .index) {
-        const l = @backingInt(step.index);
-        if (!kept.isSet(l) or indices[l] != .ret) continue;
-        indices[l] = @fromBackingInt(try index(s.locals.items.len));
-        try s.locals.append(a, .{ .ty = .usize, .mutable = true, .origin = o });
-    };
-    var owing: u32 = std.math.maxInt(u32);
+    for (b.projections) |step| {
+        if (step == .index) {
+            const l = @backingInt(step.index);
+            if (!kept.isSet(l) or indices[l] != .ret) continue;
+            indices[l] = @fromBackingInt(try index(s.locals.items.len));
+            try s.locals.append(a, .{ .ty = .usize, .mutable = true, .origin = o });
+        }
+    }
+    var owing: u32 = math.maxInt(u32);
     var next: usize = 2;
     for (b.locals, homes, 0..) |info, *home, i| {
         if (i == b.owing) owing = try index(s.locals.items.len);
@@ -418,7 +542,9 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: ?Answer, shape: 
     for (b.blocks) |block| {
         const start = try index(s.statements.items.len);
         const r = block.statements;
-        for (b.statements[r.start..][0..r.len], b.statement_origins[r.start..][0..r.len]) |st, origin| try s.statement(st, origin);
+        for (b.statements[r.start..][0..r.len], b.statement_origins[r.start..][0..r.len]) |st, origin| {
+            try s.statement(st, origin);
+        }
         const t = try s.term(block.terminator, block.origin, n);
         if (block.terminator == .yield) n += 1;
         _ = try s.finish(start, t, block.origin, block.cleanup);

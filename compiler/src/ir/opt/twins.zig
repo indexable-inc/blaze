@@ -5,11 +5,11 @@
 //! all values that could be equal are taken as equal first, and are told apart when their operands are. What nothing
 //! tells apart is equal.
 //!
-//! Why that is right (Alpern, Wegman, Zadeck: "Detecting equality of variables in programs"): at the end each two values
-//! of one class have the same operation and operands of one class each, place by place. Suppose that such a pair differs
-//! while both are there, and take the first time that it happens in a run. For phis of one block the operands were read
-//! on the same way in, where both were there, and differed before. For an operation without effects it is the same with
-//! its operands. So there is no first time.
+//! Why that is right (Alpern, Wegman, Zadeck: "Detecting equality of variables in programs"): at the end each two
+//! values of one class have the same operation and operands of one class each, place by place. Suppose that such a pair
+//! differs while both are there, and take the first time that it happens in a run. For phis of one block the operands
+//! were read on the same way in, where both were there, and differed before. For an operation without effects it is the
+//! same with its operands. So there is no first time.
 //!
 //! Loops get such phis when two passes keep the same word as a value, each its own.
 const std = @import("std");
@@ -57,11 +57,14 @@ const Classes = struct {
             var h = std.hash.Wyhash.init(if (e.first) 0 else c.of[i]);
             const x = c.key(i, e.first);
             h.update(std.mem.asBytes(&[_]u32{ @backingInt(x.op), x.lhs, x.rhs, x.aux }));
-            if (!e.first and x.op == .phi) for (c.f.phiArgsOf(i)) |inc| {
-                h.update(std.mem.asBytes(&[_]u32{ inc.block, c.class(inc.value) }));
-            };
+            if (!e.first and x.op == .phi) {
+                for (c.f.phiArgsOf(i)) |inc| {
+                    h.update(std.mem.asBytes(&[_]u32{ inc.block, c.class(inc.value) }));
+                }
+            }
             return h.final();
         }
+
         pub fn eql(e: Eql, a: Id, b: Id) bool {
             const c = e.c;
             if (!e.first and c.of[a] != c.of[b]) return false;
@@ -99,7 +102,10 @@ pub fn run(f: *ssa.Function, scratch: Allocator) !bool {
     var pairs = false;
     for (f.blocks.items, 0..) |block, b| {
         @memset(home[block.inst_start..block.inst_end], @intCast(b));
-        pairs = pairs or block.inst_end - block.inst_start > 3 and ops[block.inst_start + 1] == .phi and ops[block.inst_start + 2] == .phi;
+        pairs = pairs or
+            block.inst_end - block.inst_start > 3 and
+                ops[block.inst_start + 1] == .phi and
+                ops[block.inst_start + 2] == .phi;
     }
     if (!pairs) return false;
     var c: Classes = .{ .f = f, .of = try scratch.alloc(Id, f.insts.len), .home = home };

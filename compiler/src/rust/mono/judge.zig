@@ -8,6 +8,7 @@ const State = @import("../state.zig").State;
 const Def = @import("../ids.zig").Def;
 const T = @import("../types/ty.zig").Term;
 const refusals = @import("refusals.zig");
+const math = std.math;
 
 pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const kind = q.kind(d);
@@ -44,7 +45,13 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     }
     // Standalone constants get their own diagnostic. Associated constants are judged only at use.
     var at = failure.at;
-    if (at != d and at != Def.none and (q.kind(at) == .const_ or q.kind(at) == .static) and (try q.generics(at)).count() == 0) return;
+    if (at != d and
+        at != Def.none and
+        (q.kind(at) == .const_ or q.kind(at) == .static) and
+        (try q.generics(at)).count() == 0)
+    {
+        return;
+    }
     if (at == d or at == Def.none) {
         if (failure.query) |f| at = f.def;
     }
@@ -52,7 +59,11 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const reason = if (failure.query) |f| q.text(f.reason) else try refusals.words(q.a, err, failure.words);
     const state: State = if (failure.query) |f| f.state else if (refusals.program(err) == null) .gap else .wrong;
     if (at != Def.none and at != d and q.name(at) != .empty)
-        return q.report(d, state, try std.fmt.allocPrint(q.a, "{s} while evaluating `{s}`", .{ reason, q.text(q.name(at)) }));
+        return q.report(
+            d,
+            state,
+            try std.fmt.allocPrint(q.a, "{s} while evaluating `{s}`", .{ reason, q.text(q.name(at)) }),
+        );
     return q.report(d, state, reason);
 }
 
@@ -70,15 +81,15 @@ fn numbers(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!void {
     const def = try q.adt(d);
     const repr = def.repr.int orelse .isize;
     const highest: i128 = switch (q.types.fixed(repr)) {
-        .i8 => std.math.maxInt(i8),
-        .u8 => std.math.maxInt(u8),
-        .i16 => std.math.maxInt(i16),
-        .u16 => std.math.maxInt(u16),
-        .i32 => std.math.maxInt(i32),
-        .u32 => std.math.maxInt(u32),
-        .i64 => std.math.maxInt(i64),
-        .u64 => std.math.maxInt(u64),
-        else => std.math.maxInt(i128) - 1,
+        .i8 => math.maxInt(i8),
+        .u8 => math.maxInt(u8),
+        .i16 => math.maxInt(i16),
+        .u16 => math.maxInt(u16),
+        .i32 => math.maxInt(i32),
+        .u32 => math.maxInt(u32),
+        .i64 => math.maxInt(i64),
+        .u64 => math.maxInt(u64),
+        else => math.maxInt(i128) - 1,
     };
     const seen = try q.a.alloc(i128, def.variants.len);
     defer q.a.free(seen);
@@ -87,7 +98,8 @@ fn numbers(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!void {
         if (variant.discriminant == .explicit) {
             const value = try answered(q, queue, variant.discriminant.explicit);
             if (q.types.tag(value) != .ct_int) return q.gap(variant.discriminant.explicit, "GapExplicitDiscriminant");
-            next = @import("../layout/query.zig").signedInteger(q.types, q.types.get(value).ct_int) catch |err| return q.failed(variant.discriminant.explicit, err);
+            next = @import("../layout/query.zig").signedInteger(q.types, q.types.get(value).ct_int) catch |err|
+                return q.failed(variant.discriminant.explicit, err);
         } else if (next > highest) return q.fail(variant.def, "E0370");
         out.* = next;
         next += 1;

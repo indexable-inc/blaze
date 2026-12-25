@@ -5,6 +5,7 @@ const wire = @import("wire.zig");
 const protocol = @import("protocol.zig");
 const hash = @import("../cas.zig").hashRaw;
 const Bytes = []const u8;
+const mem = std.mem;
 const key: [32]u8 = @splat(11);
 const header_len = 127;
 const image = @as([header_len]u8, @splat(1)) ++ @as([wire.chunk]u8, @splat(2)) ++ @as([47]u8, @splat(3));
@@ -27,7 +28,10 @@ const Peer = struct {
     fn attempt(self: *Peer, conn: u64, bytes: Bytes) !void {
         self.sent = 0;
         self.rounds = 0;
-        self.hashes = .{ hash(bytes[0..header_len]), hash(bytes[header_len..][0..wire.chunk]), hash(bytes[header_len + wire.chunk ..]) };
+        self.hashes = .{
+            hash(bytes[0..header_len]),              hash(bytes[header_len..][0..wire.chunk]),
+            hash(bytes[header_len + wire.chunk ..]),
+        };
         self.id = hash(bytes);
         try protocol.transfer(t.allocator, self, key, conn, bytes, header_len, self.id, false);
     }
@@ -40,9 +44,9 @@ const Peer = struct {
         var hits: [3]u8 = undefined;
         const present = hits[0..self.count];
         for (self.hashes[0..self.count], self.cached[0..self.count], 0..) |digest, cached, i| {
-            present[i] = @intFromBool(if (cached) |old| std.mem.eql(u8, &digest, &old) else false);
+            present[i] = @intFromBool(if (cached) |old| mem.eql(u8, &digest, &old) else false);
         }
-        const manifest = std.mem.sliceAsBytes(self.hashes[0..self.count]);
+        const manifest = mem.sliceAsBytes(self.hashes[0..self.count]);
         switch (f.op) {
             .probe => {
                 try t.expectEqual(4, f.flags);
@@ -51,7 +55,7 @@ const Peer = struct {
             },
             .data => switch (f.flags) {
                 4 => {
-                    const missing = std.mem.findScalar(u8, present, 0) orelse return error.RedundantUpload;
+                    const missing = mem.findScalar(u8, present, 0) orelse return error.RedundantUpload;
                     try t.expectEqual(self.hashes[missing], hash(f.payload));
                     self.cached[missing] = self.hashes[missing];
                     self.sent += f.payload.len;
@@ -59,7 +63,7 @@ const Peer = struct {
                 },
                 9 => {
                     try t.expectEqualSlices(u8, manifest, f.payload);
-                    try t.expect(std.mem.allEqual(u8, present, 1));
+                    try t.expect(mem.allEqual(u8, present, 1));
                     self.admissions += 1;
                     reply.op = .settle;
                     reply.payload = &self.id;
@@ -84,7 +88,12 @@ const Peer = struct {
 };
 
 test "deploy scripted peer rejects truncation, wrong MAC, reordered and replayed replies" {
-    for ([_]Fault{ .truncate, .wrong_mac, .reorder, .replay }, [_]anyerror{ error.InvalidLength, error.InvalidMac, error.InvalidAdmission, error.InvalidAdmission }) |fault, expected| {
+    for ([_]Fault{ .truncate, .wrong_mac, .reorder, .replay }, [_]anyerror{
+        error.InvalidLength,
+        error.InvalidMac,
+        error.InvalidAdmission,
+        error.InvalidAdmission,
+    }) |fault, expected| {
         var peer: Peer = .{ .fault = fault };
         if (fault == .replay) {
             // Save a real empty-cache response from an earlier connection.

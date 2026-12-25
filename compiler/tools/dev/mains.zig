@@ -37,12 +37,17 @@ fn reason(d: *Dev, total: u64, need: u64) !?S {
     if (!d.isSet("BATTERY")) {
         const power = try d.text(.{ .argv = &.{ "/usr/bin/pmset", "-g", "batt" } });
         var lines = r.lines(power);
-        if (r.has(lines.first(), "Battery Power")) return "on battery, waiting for power before heavy work (BATTERY=1 to go on)";
+        if (r.has(lines.first(), "Battery Power")) {
+            return "on battery, waiting for power before heavy work (BATTERY=1 to go on)";
+        }
     }
     if (need == 0) return null;
     const spare = total -| (try used(try d.text(.{ .argv = &.{"/usr/bin/vm_stat"} })) >> 30);
     if (spare >= need) return null;
-    return try d.fmt("{d} GB of memory to spare, waiting for {d} before heavy work (MEMORY=0 to go on)", .{ spare, need });
+    return try d.fmt("{d} GB of memory to spare, waiting for {d} before heavy work (MEMORY=0 to go on)", .{
+        spare,
+        need,
+    });
 }
 
 /// The bytes of programs' own data, the kernel's and what is compressed; cached files give way.

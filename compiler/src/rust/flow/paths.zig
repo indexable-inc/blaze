@@ -16,7 +16,10 @@ pub const Key = extern struct {
             .field => |f| .{ .parent = parent, .index = f.index, .kind = .field },
             .downcast => |v| .{ .parent = parent, .index = v, .kind = .variant },
             .deref => if (ts.tag(t) == .adt) .{ .parent = parent, .index = 0, .kind = .box } else null,
-            .constant_index => |c| if (count(ts, t)) |n| .{ .parent = parent, .index = if (c.from_end) n - c.offset else c.offset, .kind = .element } else null,
+            .constant_index => |c| if (count(ts, t)) |n|
+                .{ .parent = parent, .index = if (c.from_end) n - c.offset else c.offset, .kind = .element }
+            else
+                null,
             .index, .subslice => null,
         };
     }

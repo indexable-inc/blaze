@@ -33,18 +33,22 @@ pub const Learned = struct {
 
     const ByRow = struct {
         of: *const Learned,
+
         pub fn hash(c: ByRow, row: u32) u64 {
             return ByWords.hash(.{ .of = c.of }, c.of.bits(row));
         }
+
         pub fn eql(_: ByRow, x: u32, y: u32) bool {
             return x == y;
         }
     };
     const ByWords = struct {
         of: *const Learned,
+
         pub fn hash(_: ByWords, w: []const u64) u64 {
             return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(w));
         }
+
         pub fn eql(c: ByWords, w: []const u64, row: u32) bool {
             return std.mem.eql(u64, w, c.of.bits(row));
         }
@@ -84,9 +88,11 @@ pub const Learned = struct {
         const n = @max(l.rows.items[p.x - 1].len, l.rows.items[p.y - 1].len);
         try l.words.appendNTimes(a, 0, n);
         const out = l.words.items[from..];
-        for ([_]u32{ p.x, p.y }) |s| for (out[0..l.rows.items[s - 1].len], l.bits(s - 1)) |*o, w| {
-            o.* |= w;
-        };
+        for ([_]u32{ p.x, p.y }) |s| {
+            for (out[0..l.rows.items[s - 1].len], l.bits(s - 1)) |*o, w| {
+                o.* |= w;
+            }
+        }
         const made = try l.set(a, from);
         try l.joined.put(a, p, made);
         return made;
@@ -124,7 +130,9 @@ pub const Learned = struct {
             row.at = l.revision;
             for (l.bits(@backingInt(s) - 1), 0..) |word, i| {
                 var left = word;
-                while (left != 0) : (left &= left - 1) row.last = @max(row.last, l.members.values()[i * 64 + @ctz(left)].changed);
+                while (left != 0) : (left &= left - 1) {
+                    row.last = @max(row.last, l.members.values()[i * 64 + @ctz(left)].changed);
+                }
             }
         }
         return row.last > at;

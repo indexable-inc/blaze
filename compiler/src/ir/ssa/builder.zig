@@ -15,6 +15,8 @@ const Inst = ssa.Inst;
 const Function = ssa.Function;
 const MAX_PARAMS = ssa.MAX_PARAMS;
 const NONE = ssa.NONE;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const assert = std.debug.assert;
 
 /// SSA builder backed by flat `MultiArrayList(Inst)`: Braun et al. (2013) for the blocks that a caller seals,
 /// `placement.zig` at the end for all others.
@@ -32,6 +34,7 @@ pub const SsaBuilder = struct {
         pub fn hash(_: DefContext, k: VarKey) u64 {
             return (@as(u64, k.block) *% 0x9e3779b97f4a7c15) ^ (@as(u64, k.var_id) *% 0xd6e8feb86659fd93);
         }
+
         pub fn eql(_: DefContext, a: VarKey, b: VarKey) bool {
             return a.block == b.block and a.var_id == b.var_id;
         }
@@ -50,10 +53,10 @@ pub const SsaBuilder = struct {
     };
 
     const BuilderBlock = struct {
-        preds: std.ArrayListUnmanaged(BlockId) = .empty,
-        phis: std.ArrayListUnmanaged(ValueId) = .empty,
-        body: std.ArrayListUnmanaged(ValueId) = .empty,
-        incomplete_phis: std.ArrayListUnmanaged(IncompletePhi) = .empty,
+        preds: ArrayListUnmanaged(BlockId) = .empty,
+        phis: ArrayListUnmanaged(ValueId) = .empty,
+        body: ArrayListUnmanaged(ValueId) = .empty,
+        incomplete_phis: ArrayListUnmanaged(IncompletePhi) = .empty,
         sealed: bool = false,
         terminated: bool = false,
 
@@ -75,24 +78,24 @@ pub const SsaBuilder = struct {
     convention: ssa.convention.Choice = .system,
 
     insts: std.MultiArrayList(Inst) = .{},
-    call_args: std.ArrayListUnmanaged(ValueId) = .empty,
-    blocks: std.ArrayListUnmanaged(BuilderBlock) = .empty,
+    call_args: ArrayListUnmanaged(ValueId) = .empty,
+    blocks: ArrayListUnmanaged(BuilderBlock) = .empty,
     current_block: BlockId = 0,
 
     pending_store: PendingStore8 = .{},
 
     // Braun SSA state
     /// By variable, whose numbers are dense: most are written and read in one block, and need no entry in `older`.
-    vars: std.ArrayListUnmanaged(Variable) = .empty,
+    vars: ArrayListUnmanaged(Variable) = .empty,
     /// What a variable is in blocks besides its latest. The entry for the latest block itself, if any, is out of date.
     older: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
-    phi_nodes: std.ArrayListUnmanaged(graph.PhiNode) = .empty,
-    inputs: std.ArrayListUnmanaged(ssa.PhiIncoming) = .empty,
-    uses: std.ArrayListUnmanaged(graph.PhiUse) = .empty,
-    redirect: std.ArrayListUnmanaged(ValueId) = .empty,
+    phi_nodes: ArrayListUnmanaged(graph.PhiNode) = .empty,
+    inputs: ArrayListUnmanaged(ssa.PhiIncoming) = .empty,
+    uses: ArrayListUnmanaged(graph.PhiUse) = .empty,
+    redirect: ArrayListUnmanaged(ValueId) = .empty,
 
     pub fn init(allocator: Allocator, name: []const u8, params: []const IrType, ret_type: IrType) !SsaBuilder {
-        std.debug.assert(params.len <= MAX_PARAMS);
+        assert(params.len <= MAX_PARAMS);
         var b: SsaBuilder = .{
             .allocator = allocator,
             .name = name,
@@ -165,7 +168,9 @@ pub const SsaBuilder = struct {
     }
 
     fn emitBody(self: *SsaBuilder, inst: Inst) !ValueId {
-        if (self.pending_store.len != 0) try self.blocks.items[self.current_block].body.ensureUnusedCapacity(self.allocator, 9);
+        if (self.pending_store.len != 0) {
+            try self.blocks.items[self.current_block].body.ensureUnusedCapacity(self.allocator, 9);
+        }
         const id = try self.appendRawInst(inst);
         try self.blocks.items[self.current_block].body.append(self.allocator, id);
         return id;
@@ -201,14 +206,18 @@ pub const SsaBuilder = struct {
     }
 
     fn variable(self: *SsaBuilder, var_id: VarId) Allocator.Error!*Variable {
-        if (var_id >= self.vars.items.len) try self.vars.appendNTimes(self.allocator, .{}, var_id + 1 - self.vars.items.len);
+        if (var_id >= self.vars.items.len) {
+            try self.vars.appendNTimes(self.allocator, .{}, var_id + 1 - self.vars.items.len);
+        }
         return &self.vars.items[var_id];
     }
 
     /// The value of a variable at the end of `blk` from now on.
     pub fn hold(self: *SsaBuilder, var_id: VarId, blk: BlockId, value: ValueId) Allocator.Error!void {
         const v = try self.variable(var_id);
-        if (v.block != blk and v.block != NONE) try self.older.put(self.allocator, .{ .block = v.block, .var_id = var_id }, v.value);
+        if (v.block != blk and v.block != NONE) {
+            try self.older.put(self.allocator, .{ .block = v.block, .var_id = var_id }, v.value);
+        }
         v.block = blk;
         v.value = value;
     }
@@ -223,7 +232,10 @@ pub const SsaBuilder = struct {
     pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
         if (var_id < self.vars.items.len) {
             const latest = &self.vars.items[var_id];
-            const known = if (latest.block == blk) &latest.value else self.older.getPtr(.{ .block = blk, .var_id = var_id });
+            const known = if (latest.block == blk)
+                &latest.value
+            else
+                self.older.getPtr(.{ .block = blk, .var_id = var_id });
             if (known) |v| {
                 if (self.redirect.items.len != 0) v.* = self.resolve(v.*);
                 return v.*;
@@ -250,7 +262,10 @@ pub const SsaBuilder = struct {
     /// Null when `val` is not known to be a constant yet.
     pub fn constantOf(self: *const SsaBuilder, val: ValueId) ?u64 {
         const v = self.resolve(val);
-        return if (v < self.insts.len and self.insts.items(.op)[v] == .const_u64) self.insts.get(v).constVal() else null;
+        return if (v < self.insts.len and self.insts.items(.op)[v] == .const_u64)
+            self.insts.get(v).constVal()
+        else
+            null;
     }
 
     pub fn constU64(self: *SsaBuilder, val: u64) !ValueId {
@@ -260,12 +275,19 @@ pub const SsaBuilder = struct {
     pub fn constTyped(self: *SsaBuilder, ty: IrType, val: u64) !ValueId {
         return self.constant(ty, val, false);
     }
-    fn constant(self: *SsaBuilder, ty: IrType, val: u64, comptime reserved: bool) (if (reserved) ValueId else Allocator.Error!ValueId) {
+
+    fn constant(
+        self: *SsaBuilder,
+        ty: IrType,
+        val: u64,
+        comptime reserved: bool,
+    ) (if (reserved) ValueId else Allocator.Error!ValueId) {
         // Emit a fresh instruction slot: lowering fixups (e.g. Vec element stride patches)
         // mutate placeholder const_u64 instructions in place before finish().
         const inst = Inst.makeConst(ty, val);
         return if (reserved) self.emitReserved(inst) else try self.emitBody(inst);
     }
+
     fn emitReserved(self: *SsaBuilder, inst: Inst) ValueId {
         const id: ValueId = @intCast(self.insts.len);
         self.insts.appendAssumeCapacity(inst);
@@ -274,7 +296,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn param(self: *SsaBuilder, idx: u8) !ValueId {
-        std.debug.assert(idx < self.param_count);
+        assert(idx < self.param_count);
         return self.emitBody(.{
             .op = .param,
             .ty = self.param_types[idx],
@@ -374,7 +396,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn cmp(self: *SsaBuilder, op: Op, lhs: ValueId, rhs: ValueId) !ValueId {
-        std.debug.assert(op.isCompare());
+        assert(op.isCompare());
         return self.binop(op, .i1, lhs, rhs);
     }
 
@@ -450,12 +472,24 @@ pub const SsaBuilder = struct {
 
     pub fn registerSave(self: *SsaBuilder, target: ssa.convention.Target) !ValueId {
         self.flushPendingStores();
-        return self.emitBody(.{ .op = .stack_alloc, .ty = .ptr, .lhs = ssa.convention.of(target).saved(), .rhs = 16, .aux = @backingInt(target) });
+        return self.emitBody(.{
+            .op = .stack_alloc,
+            .ty = .ptr,
+            .lhs = ssa.convention.of(target).saved(),
+            .rhs = 16,
+            .aux = @backingInt(target),
+        });
     }
 
     pub fn argumentArea(self: *SsaBuilder, area: ssa.Area, size: u32, follows: ssa.convention.Choice) !ValueId {
         self.flushPendingStores();
-        return self.emitBody(.{ .op = .argument_area, .ty = .ptr, .lhs = size, .rhs = @backingInt(follows), .aux = @backingInt(area) });
+        return self.emitBody(.{
+            .op = .argument_area,
+            .ty = .ptr,
+            .lhs = size,
+            .rhs = @backingInt(follows),
+            .aux = @backingInt(area),
+        });
     }
 
     pub fn stackAlloc(self: *SsaBuilder, size_bytes: u32, alignment: u32) !ValueId {
@@ -594,7 +628,9 @@ pub const SsaBuilder = struct {
         }
         const byte: u8 = @truncate(self.insts.items(.lhs)[v]);
         const pending = &self.pending_store;
-        if (pending.len != 0 and (pending.ptr != p or offset != @as(u64, pending.base_off) + pending.len)) self.flushPendingStores();
+        if (pending.len != 0 and (pending.ptr != p or offset != @as(u64, pending.base_off) + pending.len)) {
+            self.flushPendingStores();
+        }
         if (pending.len == 0) {
             // Seven bytes need at most four constant/store pairs. Raw phi
             // and body appends preserve this space until the run is flushed.
@@ -610,23 +646,44 @@ pub const SsaBuilder = struct {
 
     pub fn store16(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
         self.flushPendingStores();
-        _ = try self.emitBody(.{ .op = .store16, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
+        _ = try self.emitBody(.{
+            .op = .store16,
+            .ty = .void,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(val),
+            .aux = offset,
+        });
     }
 
     pub fn store32(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
         self.flushPendingStores();
-        _ = try self.emitBody(.{ .op = .store32, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
+        _ = try self.emitBody(.{
+            .op = .store32,
+            .ty = .void,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(val),
+            .aux = offset,
+        });
     }
 
     pub fn store64(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
         self.flushPendingStores();
-        _ = try self.emitBody(.{ .op = .store64, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
+        _ = try self.emitBody(.{
+            .op = .store64,
+            .ty = .void,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(val),
+            .aux = offset,
+        });
     }
 
     pub fn gep(self: *SsaBuilder, base: ValueId, idx: ValueId, scale: u32) !ValueId {
         const b = self.resolve(base);
         const i = self.resolve(idx);
-        if (self.insts.items(.op)[i] == .const_u64 and self.insts.items(.lhs)[i] == 0 and self.insts.items(.rhs)[i] == 0) {
+        if (self.insts.items(.op)[i] == .const_u64 and
+            self.insts.items(.lhs)[i] == 0 and
+            self.insts.items(.rhs)[i] == 0)
+        {
             return b;
         }
         return self.emitBody(.{
@@ -664,7 +721,9 @@ pub const SsaBuilder = struct {
         }
         if (args.len > MAX_PARAMS) return error.TooManyCallArgs;
         for (args[first..], sig.params) |arg, expected| {
-            if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) return error.CallArgumentType;
+            if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) {
+                return error.CallArgumentType;
+            }
         }
         const kind: IrType = switch (sig.convention) {
             .system => if (sig.variadic) .variadic_ptr else .ptr,
@@ -702,7 +761,7 @@ pub const SsaBuilder = struct {
 
     fn emitCall(self: *SsaBuilder, comptime op: Op, callee: u32, ret_type: IrType, args: []const ValueId) !ValueId {
         self.flushPendingStores();
-        std.debug.assert(args.len <= (if (op == .syscall) 6 else MAX_PARAMS));
+        assert(args.len <= (if (op == .syscall) 6 else MAX_PARAMS));
         const start: u32 = @intCast(self.call_args.items.len);
         try self.call_args.ensureUnusedCapacity(self.allocator, args.len);
         for (args) |a| self.call_args.appendAssumeCapacity(self.resolve(a));
@@ -729,13 +788,17 @@ pub const SsaBuilder = struct {
     pub fn store128(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
         self.flushPendingStores();
         const v = self.resolve(val);
-        if (self.insts.items(.ty)[v].byteWidth() != 16 or !self.insts.items(.ty)[v].isVector()) return error.InvalidNeonOperands;
+        if (self.insts.items(.ty)[v].byteWidth() != 16 or !self.insts.items(.ty)[v].isVector()) {
+            return error.InvalidNeonOperands;
+        }
         _ = try self.emitBody(.{ .op = .store128, .ty = .void, .lhs = self.resolve(ptr), .rhs = v, .aux = offset });
     }
 
     /// A vector operation on values. `rhs` is NONE where the operation has one operand.
     pub fn v128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
-        if (!op.valued() or op.immediate() or (rhs != NONE) != (op.binary() or op == .shrn)) return error.InvalidNeonOperands;
+        if (!op.valued() or op.immediate() or (rhs != NONE) != (op.binary() or op == .shrn)) {
+            return error.InvalidNeonOperands;
+        }
         const a = self.resolve(lhs);
         const b = if (rhs == NONE) a else self.resolve(rhs);
         for ([2]ValueId{ a, b }, 0..) |v, i| {
@@ -750,7 +813,9 @@ pub const SsaBuilder = struct {
         if (!x.takes(args.len) or (t.isVector() and t.byteWidth() != 16)) return error.InvalidNeonOperands;
         for (args) |v| {
             const of = self.insts.items(.ty)[self.resolve(v)];
-            if (if (t.isVector()) !of.isVector() or of.byteWidth() != 16 else !of.isInt()) return error.InvalidNeonOperands;
+            if (if (t.isVector()) !of.isVector() or of.byteWidth() != 16 else !of.isInt()) {
+                return error.InvalidNeonOperands;
+            }
         }
         return self.emitCall(.encoded, x.encode(), t, args);
     }
@@ -782,9 +847,19 @@ pub const SsaBuilder = struct {
     /// The 16 bytes from byte `by` of x on, with y behind x.
     pub fn window(self: *SsaBuilder, x: ValueId, y: ValueId, by: u4) !ValueId {
         const sides = [2]ValueId{ self.resolve(x), self.resolve(y) };
-        for (sides) |v| if (!self.insts.items(.ty)[v].isVector() or self.insts.items(.ty)[v].byteWidth() != 16) return error.InvalidNeonOperands;
+        for (sides) |v| {
+            if (!self.insts.items(.ty)[v].isVector() or self.insts.items(.ty)[v].byteWidth() != 16) {
+                return error.InvalidNeonOperands;
+            }
+        }
         const at: VectorOp.Turn = .{ .width = 16, .by = by };
-        return self.emitBody(.{ .op = .v128, .ty = .u8x16, .lhs = sides[0], .rhs = sides[1], .aux = at.encode(.vwindow) });
+        return self.emitBody(.{
+            .op = .v128,
+            .ty = .u8x16,
+            .lhs = sides[0],
+            .rhs = sides[1],
+            .aux = at.encode(.vwindow),
+        });
     }
 
     /// The same from the memory at x and y to that at `dest`.
@@ -796,8 +871,15 @@ pub const SsaBuilder = struct {
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         return self.vector(op.vectorOp(), a, b, dest);
     }
+
     pub fn vector(self: *SsaBuilder, op: VectorOp, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
-        if (a == NONE or op.immediate() or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
+        if (a == NONE or
+            op.immediate() or
+            (b != NONE) != (op.binary() or op == .shrn) or
+            (dest != NONE) != op.vectorResult())
+        {
+            return error.InvalidNeonOperands;
+        }
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;
         const count = op.arity();
@@ -843,7 +925,7 @@ pub const SsaBuilder = struct {
 
     pub fn jump(self: *SsaBuilder, target: BlockId) !void {
         self.flushPendingStores();
-        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        assert(!self.blocks.items[self.current_block].terminated);
         try self.addPred(target);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{ .op = .jump, .ty = .void, .aux = target });
@@ -851,7 +933,7 @@ pub const SsaBuilder = struct {
 
     pub fn branch(self: *SsaBuilder, cond: ValueId, true_blk: BlockId, false_blk: BlockId) !void {
         self.flushPendingStores();
-        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        assert(!self.blocks.items[self.current_block].terminated);
         try self.addPred(true_blk);
         try self.addPred(false_blk);
         self.blocks.items[self.current_block].terminated = true;
@@ -868,9 +950,9 @@ pub const SsaBuilder = struct {
     /// predecessor and start with `caught`.
     pub fn unwind(self: *SsaBuilder, normal: BlockId, pad: BlockId) !void {
         const block = &self.blocks.items[self.current_block];
-        std.debug.assert(!block.terminated and self.pending_store.len == 0);
+        assert(!block.terminated and self.pending_store.len == 0);
         const last = self.insts.items(.op)[block.body.items[block.body.items.len - 1]];
-        std.debug.assert(last == .call or last == .call_indirect);
+        assert(last == .call or last == .call_indirect);
         try self.addPred(normal);
         try self.addPred(pad);
         self.blocks.items[self.current_block].terminated = true;
@@ -878,13 +960,13 @@ pub const SsaBuilder = struct {
     }
 
     pub fn caught(self: *SsaBuilder, landing: Op.Landing) !ValueId {
-        std.debug.assert(self.blocks.items[self.current_block].body.items.len == 0);
+        assert(self.blocks.items[self.current_block].body.items.len == 0);
         return self.emitBody(.{ .op = .caught, .ty = .ptr, .aux = @backingInt(landing) });
     }
 
     pub fn trap(self: *SsaBuilder) !void {
         self.flushPendingStores();
-        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        assert(!self.blocks.items[self.current_block].terminated);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{ .op = .trap, .ty = .void });
     }
@@ -892,14 +974,14 @@ pub const SsaBuilder = struct {
     /// Ends a block that the front end proved is never entered.
     pub fn never(self: *SsaBuilder) !void {
         self.flushPendingStores();
-        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        assert(!self.blocks.items[self.current_block].terminated);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{ .op = .trap, .ty = .void, .aux = ssa.proved_away });
     }
 
     pub fn ret(self: *SsaBuilder, val: ?ValueId) !void {
         self.flushPendingStores();
-        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        assert(!self.blocks.items[self.current_block].terminated);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{
             .op = .ret,
@@ -911,7 +993,7 @@ pub const SsaBuilder = struct {
     /// `ret` of the call just emitted, as `become` asks: the function's frame is gone when the callee runs.
     pub fn tailRet(self: *SsaBuilder, val: ?ValueId) !void {
         self.flushPendingStores();
-        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        assert(!self.blocks.items[self.current_block].terminated);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{
             .op = .ret,
@@ -940,8 +1022,8 @@ pub const SsaBuilder = struct {
 
         pub fn mark(lines: *Lines, b: *SsaBuilder, start: usize, line: u32) !void {
             const end = b.boundary();
-            std.debug.assert(lines.original.items.len <= start);
-            std.debug.assert(start <= end);
+            assert(lines.original.items.len <= start);
+            assert(start <= end);
             try lines.original.appendNTimes(b.allocator, 0, start - lines.original.items.len);
             try lines.original.appendNTimes(b.allocator, line, end - start);
         }

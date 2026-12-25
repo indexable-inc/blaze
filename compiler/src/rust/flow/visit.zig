@@ -115,7 +115,12 @@ fn Visit(comptime Sink: type) type {
 }
 
 /// The blocks that control goes to from a terminator, each through `each(state, block)`.
-pub fn successors(targets: []const g.Target, t: g.Terminator, state: anytype, comptime each: fn (@TypeOf(state), g.Block) A.Error!void) !void {
+pub fn successors(
+    targets: []const g.Target,
+    t: g.Terminator,
+    state: anytype,
+    comptime each: fn (@TypeOf(state), g.Block) A.Error!void,
+) !void {
     switch (t) {
         .goto => |to| try each(state, to),
         .switch_int => |x| {

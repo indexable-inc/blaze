@@ -7,18 +7,25 @@ const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
 const T = ty.Ty;
+const ArrayList = std.ArrayList;
 
 pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origins[0])) anyerror!void {
     const ops = try s.a.alloc(g.Asm.Operand, x.operands.len);
-    var args: std.ArrayList(g.Operand) = .empty;
-    var params: std.ArrayList(ty.Arg) = .empty;
-    var fields: std.ArrayList(ty.Arg) = .empty;
-    var places: std.ArrayList(g.Place) = .empty;
-    var labels: std.ArrayList(hir.Expr) = .empty;
+    var args: ArrayList(g.Operand) = .empty;
+    var params: ArrayList(ty.Arg) = .empty;
+    var fields: ArrayList(ty.Arg) = .empty;
+    var places: ArrayList(g.Place) = .empty;
+    var labels: ArrayList(hir.Expr) = .empty;
     for (x.operands, ops) |op, *out| switch (op) {
         .in => |v| {
             const t = s.result(v.value);
-            out.* = .{ .reg = .{ .reg = v.reg, .written = false, .late = false, .input = @intCast(args.items.len), .output = null } };
+            out.* = .{ .reg = .{
+                .reg = v.reg,
+                .written = false,
+                .late = false,
+                .input = @intCast(args.items.len),
+                .output = null,
+            } };
             try args.append(s.a, try s.operand(v.value));
             try params.append(s.a, .of(.ty, t));
         },
@@ -31,7 +38,13 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
         },
         .in_out => |v| {
             const t = s.result(v.value);
-            out.* = .{ .reg = .{ .reg = v.reg, .written = true, .late = v.late, .input = @intCast(args.items.len), .output = null } };
+            out.* = .{ .reg = .{
+                .reg = v.reg,
+                .written = true,
+                .late = v.late,
+                .input = @intCast(args.items.len),
+                .output = null,
+            } };
             const to = v.place.unwrap();
             // One place that is read and written is looked up once.
             const same: ?g.Place = if (to != null and to.? == v.value) try s.place(v.value) else null;
@@ -52,18 +65,31 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
     const many = labels.items.len != 0;
     if (many) try fields.append(s.a, .of(.ty, .prim(.u64)));
     const never = x.kind != .inline_ or (x.options.noreturn and !many);
-    const output: T = if (never) .never else if (fields.items.len == 0) .unit else try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(fields.items) } });
+    const output: T = if (never)
+        .never
+    else if (fields.items.len == 0)
+        .unit
+    else
+        try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(fields.items) } });
     try params.append(s.a, .of(.ty, output));
     const sig = try s.ts.make(.{ .sig = .{ .tys = try s.ts.list(params.items), .flags = .{}, .abi = .empty } });
     const index = std.math.cast(u32, s.asms.items.len) orelse return error.TooManyOperands;
-    try s.asms.append(s.a, .{ .template = x.template, .options = x.options, .clobber_abis = x.clobber_abis, .operands = ops });
+    try s.asms.append(s.a, .{
+        .template = x.template,
+        .options = x.options,
+        .clobber_abis = x.clobber_abis,
+        .operands = ops,
+    });
 
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     try s.operands.appendSlice(s.a, args.items);
     const made = if (output == T.unit) d else try s.temp(output, o);
     const next = try s.block();
     s.finish(.{ .call = .{
-        .callee = .{ .constant = .{ .ty = try s.ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } }), .value = .{ .assembly = index } } },
+        .callee = .{ .constant = .{
+            .ty = try s.ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } }),
+            .value = .{ .assembly = index },
+        } },
         .args = .{ .start = at, .len = @intCast(args.items.len) },
         .dest = made,
         .target = if (never) null else next,
@@ -87,7 +113,15 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
     }
     const through = try s.block();
     const join = try s.block();
-    s.finish(.{ .switch_int = .{ .value = .{ .copy = from }, .ty = .prim(.u64), .targets = .{ .start = first, .len = @intCast(starts.len) }, .otherwise = through } }, o);
+    s.finish(
+        .{ .switch_int = .{
+            .value = .{ .copy = from },
+            .ty = .prim(.u64),
+            .targets = .{ .start = first, .len = @intCast(starts.len) },
+            .otherwise = through,
+        } },
+        o,
+    );
     const before = s.active.items.len;
     for (starts, labels.items) |b, e| {
         s.start(b);

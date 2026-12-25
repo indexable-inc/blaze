@@ -25,7 +25,10 @@ pub const Facts = struct {
         const outer = ts.get(on).adt;
         const wrapper = try q.adt(outer.def);
         if (wrapper.variants.len != 1 or wrapper.variants[0].fields.len != 1) return error.InvalidUnionStorage;
-        var repr = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(wrapper.variants[0].fields[0]), outer.args));
+        var repr = try types.fold.erase(
+            ts,
+            try types.fold.subst(ts, try q.typeOf(wrapper.variants[0].fields[0]), outer.args),
+        );
         if ((try solver.normalize(&repr)).status != .yes or ts.tag(repr) != .adt) return error.GapUnionStorage;
         const inner = ts.get(repr).adt;
         const info = try q.adt(inner.def);
@@ -86,7 +89,16 @@ fn remainder(s: anytype, inner: g.Place, on: ty.Ty, st: Storage, to: ty.Ty, o: h
         const ft = try s.ts.make(.{ .fn_def = .{ .def = widen, .args = try s.ts.list(&.{ arg, .of(.ty, to) }) } });
         const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
         try s.operands.append(s.a, try s.read(arg.term(), try payload(s, inner, at.index, arg.term())));
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = start, .len = 1 }, .dest = dest, .target = join, .unwind = s.unwind(s.active.items.len) } }, o);
+        s.finish(
+            .{ .call = .{
+                .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } },
+                .args = .{ .start = start, .len = 1 },
+                .dest = dest,
+                .target = join,
+                .unwind = s.unwind(s.active.items.len),
+            } },
+            o,
+        );
         s.start(next);
     }
     // The checker narrowed `to` to what the earlier arms leave.

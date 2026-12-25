@@ -37,7 +37,8 @@ pub fn fill(c: anytype, call: h.Expr, params: []const ty.Arg) !void {
     const taken = try c.a.alloc(bool, rows.len);
     @memset(taken, false);
     for (params) |param| {
-        const i = try find(c, call, param.term(), rows) orelse return c.fault(call, .missing_capability, param.term(), .err);
+        const i = try find(c, call, param.term(), rows) orelse
+            return c.fault(call, .missing_capability, param.term(), .err);
         // One value cannot stand for two parameters: the callee tells them apart.
         if (taken[i]) return c.fault(call, .ambiguous_capability, param.term(), .err);
         taken[i] = true;
@@ -52,9 +53,11 @@ pub fn fill(c: anytype, call: h.Expr, params: []const ty.Arg) !void {
         _ = try ops.coerce(c, rows[i].value, from, param.term());
     }
     // An expression that no parameter takes is never evaluated.
-    for (rows, taken) |row, used| if (!used) {
-        c.expr_ty[@backingInt(row.value)] = .unit;
-    };
+    for (rows, taken) |row, used| {
+        if (!used) {
+            c.expr_ty[@backingInt(row.value)] = .unit;
+        }
+    }
 }
 
 /// Rows go from the innermost scope out; the first scope with a match decides.

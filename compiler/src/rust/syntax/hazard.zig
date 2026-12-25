@@ -18,17 +18,30 @@ pub const Set = packed struct(u32) {
     contract: bool = false,
     _: u23 = 0,
 
-    pub const all: Set = .{ .bounds = true, .ptr = true, .ffi = true, .transmute = true, .uninit = true, .union_field = true, .inline_asm = true, .sync = true, .contract = true };
+    pub const all: Set = .{
+        .bounds = true,
+        .ptr = true,
+        .ffi = true,
+        .transmute = true,
+        .uninit = true,
+        .union_field = true,
+        .inline_asm = true,
+        .sync = true,
+        .contract = true,
+    };
 
     fn bits(s: Set) u32 {
         return @bitCast(s);
     }
+
     pub fn empty(s: Set) bool {
         return s.bits() == 0;
     }
+
     pub fn within(s: Set, outer: Set) bool {
         return s.bits() & ~outer.bits() == 0;
     }
+
     pub fn with(s: Set, other: Set) Set {
         return @bitCast(s.bits() | other.bits());
     }
@@ -36,7 +49,8 @@ pub const Set = packed struct(u32) {
 
 const names = std.meta.fieldNames(Set)[0..9];
 
-pub const unnamed = "name the hazard: unsafe(bounds | ptr | ffi | transmute | uninit | union_field | inline_asm | sync | contract)";
+pub const unnamed =
+    "name the hazard: unsafe(bounds | ptr | ffi | transmute | uninit | union_field | inline_asm | sync | contract)";
 
 /// Reads `(a | b)` after `unsafe`. Null when nothing was written.
 pub fn grant(p: *P) E!?Set {
@@ -66,9 +80,11 @@ pub fn callee(q: anytype, d: @import("../ids.zig").Def) Set {
     const node = q.node(d);
     if (node != .item_fn) return .{ .contract = true };
     var out = node.item_fn.hazards;
-    if (q.parent(d)) |p| if (q.kind(p) == .foreign_mod) {
-        out.contract = false;
-        out.ffi = true;
-    };
+    if (q.parent(d)) |p| {
+        if (q.kind(p) == .foreign_mod) {
+            out.contract = false;
+            out.ffi = true;
+        }
+    }
     return if (out.empty()) .{ .contract = true } else out;
 }

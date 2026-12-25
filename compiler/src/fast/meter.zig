@@ -2,6 +2,7 @@
 const std = @import("std");
 const os = @import("builtin").os.tag;
 const counters = @import("os_fast.zig").counters;
+const atomic = std.atomic;
 
 /// The process counts every thread, so it is right only while nothing else runs.
 pub const Scope = enum { thread, process };
@@ -49,7 +50,8 @@ pub const Meter = struct {
 };
 
 /// What a thread has done, which any thread of the process may read: the instructions it retired. Where the system does
-/// not count them it is processor time at four a nanosecond, which a loaded machine changes. It stands still on Windows.
+/// not count them it is processor time at four a nanosecond, which a loaded machine changes. It stands still on
+/// Windows.
 pub const Work = packed struct(u64) {
     thread: u64,
 
@@ -67,7 +69,10 @@ pub const Work = packed struct(u64) {
     fn info(w: Work) ?counters.ThreadInfo {
         if (os != .macos) return null;
         var i: counters.ThreadInfo = .{};
-        return if (counters.proc_pidinfo(std.c.getpid(), counters.thread_info, w.thread, &i, @sizeOf(@TypeOf(i))) <= 0) null else i;
+        return if (counters.proc_pidinfo(std.c.getpid(), counters.thread_info, w.thread, &i, @sizeOf(@TypeOf(i))) <= 0)
+            null
+        else
+            i;
     }
 
     /// Whether it waits for something other than a core. Null where the system does not say.
@@ -93,7 +98,15 @@ pub const Work = packed struct(u64) {
         switch (os) {
             .macos => {
                 var c: counters.ThreadCounts = .{};
-                if (counters.proc_pidinfo(std.c.getpid(), counters.thread_counts, w.thread, &c, @sizeOf(@TypeOf(c))) <= 0) return w.ran();
+                if (counters.proc_pidinfo(
+                    std.c.getpid(),
+                    counters.thread_counts,
+                    w.thread,
+                    &c,
+                    @sizeOf(@TypeOf(c)),
+                ) <= 0) {
+                    return w.ran();
+                }
                 var instructions: u64 = 0;
                 for (c.levels[0..@min(c.len, c.levels.len)]) |l| instructions += l.instructions;
                 // A virtual Mac answers with zeros, the times of the levels included.
@@ -103,7 +116,13 @@ pub const Work = packed struct(u64) {
                 // The kernel's number for the scheduler clock (2) of one thread (4).
                 const id: isize = (~@as(isize, @intCast(w.thread)) << 3) | 6;
                 var t: std.os.linux.timespec = undefined;
-                if (std.os.linux.errno(std.os.linux.syscall2(.clock_gettime, @bitCast(id), @intFromPtr(&t))) != .SUCCESS) return 0;
+                if (std.os.linux.errno(std.os.linux.syscall2(
+                    .clock_gettime,
+                    @bitCast(id),
+                    @intFromPtr(&t),
+                )) != .SUCCESS) {
+                    return 0;
+                }
                 return (@as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec))) * 4;
             },
             else => return 0,
@@ -115,20 +134,20 @@ test "rust.session another thread can read how much a thread did" {
     if (os != .macos and os != .linux) return error.SkipZigTest;
     const Spin = struct {
         work: Work = undefined,
-        ready: std.atomic.Value(bool) = .init(false),
-        stop: std.atomic.Value(bool) = .init(false),
+        ready: atomic.Value(bool) = .init(false),
+        stop: atomic.Value(bool) = .init(false),
 
         fn run(s: *@This()) void {
             s.work = .current();
             s.ready.store(true, .release);
-            while (!s.stop.load(.acquire)) std.atomic.spinLoopHint();
+            while (!s.stop.load(.acquire)) atomic.spinLoopHint();
         }
     };
     var spin: Spin = .{};
     const thread = try std.Thread.spawn(.{}, Spin.run, .{&spin});
     defer thread.join();
     defer spin.stop.store(true, .release);
-    while (!spin.ready.load(.acquire)) std.atomic.spinLoopHint();
+    while (!spin.ready.load(.acquire)) atomic.spinLoopHint();
     const from = spin.work.done();
     // Any amount will do, however busy the machine is; a count that stands still never ends this.
     while (spin.work.done() -| from < 1_000_000) try std.testing.io.sleep(.fromMilliseconds(1), .awake);

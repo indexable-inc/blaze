@@ -4,7 +4,8 @@ const typed = @import("../../../body/typed.zig");
 test "rust.body coverage of open domains and constants" {
     const Code = typed.Code;
     const check = @import("../../solve.zig").check;
-    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
+    const defs =
+        " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
         "const A:u8=1; const B:u8=A+1; const Z:usize=0; const M:i8=-128; const T:&str=\"t\"; const L:&[u8;2]=b\"ab\"; const Y:&u8=&3; " ++
         "struct P(u8); impl Same for P{} impl P{const Q:P=P(1); const N:u8=7;} struct R(u8); const X:R=R(1); " ++
         "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} type W=E; struct J(E); impl Same for J{} impl J{const O:J=J(E::F); const T:J=J(E::G);} struct Y1<T>(T); impl<T> Y1<T>{const O:u8=1;} trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool);";
@@ -46,19 +47,55 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f<T>(x:u8)->u8{match x{Y1::<T>::O=>1,_=>3}}", null },
         .{ "fn f<T:K>(x:u8)->u8{match x{<Y1<T> as K>::C=>1,_=>3}} impl<T:K> K for Y1<T>{const C:u8=1;}", null },
         .{ "fn f<T:K>(x:u8)->u8{match x{<Y1<T> as K>::C..=9=>1,_=>3}} impl<T:K> K for Y1<T>{const C:u8=1;}", null },
-        .{ "fn f<T:M>(x:u8)->u8{match x{<Y1<T> as K>::C=>1,_=>3}} trait M{} impl<T:M> M for Y1<T>{} impl<S:M> K for S{const C:u8=1;}", null },
-        .{ "fn f<T:M>(x:bool)->u8{match x{<Y1<T> as B2>::C=>1,false=>3}} trait M{} impl<T:M> M for Y1<T>{} trait B2{const C:bool;} impl<S:M> B2 for S{const C:bool=true;}", null },
-        .{ "fn f<T:m::M>(x:u8)->u8{match x{<Y1<T> as K>::C=>1,_=>3}} mod m{pub trait M{} impl<T:M> M for super::Y1<T>{} impl<S:M> super::K for S{const C:u8=1;}}", null },
-        .{ "fn f<T>(x:bool)->u8{match x{<Y1<T> as D>::C=>1,false=>3}} trait D{const C:bool=true;} impl<T> D for Y1<T>{}", null },
-        .{ "fn f<T>(x:u8)->u8{match x{<Y1<T> as D>::C=>1,_=>3}} trait D:K{const C:u8=<Self as K>::C;} impl<T> K for Y1<T>{const C:u8=1;} impl<T> D for Y1<T>{}", null },
-        .{ "fn f<T:K>(x:u8)->u8{match x{<Y1<T> as D>::C=>1,_=>3}} trait D:K{const C:u8=<Self as K>::C;} impl<T:K> K for Y1<T>{const C:u8=T::C;} impl<T:K> D for Y1<T>{}", .open_constant },
+        .{
+            "fn f<T:M>(x:u8)->u8{match x{<Y1<T> as K>::C=>1,_=>3}} trait M{} impl<T:M> M for Y1<T>{} impl<S:M> K for S{const C:u8=1;}",
+            null,
+        },
+        .{
+            "fn f<T:M>(x:bool)->u8{match x{<Y1<T> as B2>::C=>1,false=>3}} trait M{} impl<T:M> M for Y1<T>{} trait B2{const C:bool;} impl<S:M> B2 for S{const C:bool=true;}",
+            null,
+        },
+        .{
+            "fn f<T:m::M>(x:u8)->u8{match x{<Y1<T> as K>::C=>1,_=>3}} mod m{pub trait M{} impl<T:M> M for super::Y1<T>{} impl<S:M> super::K for S{const C:u8=1;}}",
+            null,
+        },
+        .{
+            "fn f<T>(x:bool)->u8{match x{<Y1<T> as D>::C=>1,false=>3}} trait D{const C:bool=true;} impl<T> D for Y1<T>{}",
+            null,
+        },
+        .{
+            "fn f<T>(x:u8)->u8{match x{<Y1<T> as D>::C=>1,_=>3}} trait D:K{const C:u8=<Self as K>::C;} impl<T> K for Y1<T>{const C:u8=1;} impl<T> D for Y1<T>{}",
+            null,
+        },
+        .{
+            "fn f<T:K>(x:u8)->u8{match x{<Y1<T> as D>::C=>1,_=>3}} trait D:K{const C:u8=<Self as K>::C;} impl<T:K> K for Y1<T>{const C:u8=T::C;} impl<T:K> D for Y1<T>{}",
+            .open_constant,
+        },
         .{ "fn f<T:D>(x:u8)->u8{match x{T::C=>1,_=>3}} trait D{const C:u8=1;}", .open_constant },
-        .{ "fn f<T>(x:u8)->u8 where Y1<T>:K{match x{<Y1<T> as K>::C=>1,_=>3}} impl K for Y1<u8>{const C:u8=1;}", .open_constant },
-        .{ "fn f<'a>(x:u8,_y:&'a u8)->u8{match x{<U<'a> as K>::C=>1,_=>3}} struct U<'a>(&'a u8); impl<'a> K for U<'a>{const C:u8=1;}", null },
-        .{ "fn f<'a>(x:bool,_y:&'a u8)->u8{match x{U::<'a>::O=>1,false=>3}} struct U<'a>(&'a u8); impl<'a> U<'a>{const O:bool=true;}", null },
-        .{ "fn f<'a,T:K>(x:u8,_y:&'a T)->u8{match x{<U<'a,T> as K>::C=>1,_=>3}} struct U<'a,T>(&'a T); impl<'a,T:K> K for U<'a,T>{const C:u8=T::C;}", .open_constant },
-        .{ "fn f(x:[E;24])->u8{match x{[E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F]=>1,_=>3}}", null },
-        .{ "fn f(x:&[u8])->u8{match x{[b'!',b'E',b'L',b'E',b'M',b'E',b'N',b'T',..]=>1,[b'!',b'A',b'T',b'T',b'L',b'I',b'S',b'T',..]=>2,[b'?',..]=>3,_=>4}}", null },
+        .{
+            "fn f<T>(x:u8)->u8 where Y1<T>:K{match x{<Y1<T> as K>::C=>1,_=>3}} impl K for Y1<u8>{const C:u8=1;}",
+            .open_constant,
+        },
+        .{
+            "fn f<'a>(x:u8,_y:&'a u8)->u8{match x{<U<'a> as K>::C=>1,_=>3}} struct U<'a>(&'a u8); impl<'a> K for U<'a>{const C:u8=1;}",
+            null,
+        },
+        .{
+            "fn f<'a>(x:bool,_y:&'a u8)->u8{match x{U::<'a>::O=>1,false=>3}} struct U<'a>(&'a u8); impl<'a> U<'a>{const O:bool=true;}",
+            null,
+        },
+        .{
+            "fn f<'a,T:K>(x:u8,_y:&'a T)->u8{match x{<U<'a,T> as K>::C=>1,_=>3}} struct U<'a,T>(&'a T); impl<'a,T:K> K for U<'a,T>{const C:u8=T::C;}",
+            .open_constant,
+        },
+        .{
+            "fn f(x:[E;24])->u8{match x{[E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F]=>1,_=>3}}",
+            null,
+        },
+        .{
+            "fn f(x:&[u8])->u8{match x{[b'!',b'E',b'L',b'E',b'M',b'E',b'N',b'T',..]=>1,[b'!',b'A',b'T',b'T',b'L',b'I',b'S',b'T',..]=>2,[b'?',..]=>3,_=>4}}",
+            null,
+        },
         .{ "fn f(x:Pair)->u8{match x{V=>1,(_,true)=>2,(_,false)=>3}}", null },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

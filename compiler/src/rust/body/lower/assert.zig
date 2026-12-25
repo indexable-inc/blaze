@@ -41,7 +41,12 @@ fn clause(b: anytype, arg: I, failed: ids.Def) Error!h.Expr {
         .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .or_ => return b.expr(arg),
     }
     if (failed == ids.Def.none) return error.MissingDefinition;
-    const source = @import("../../names/extent.zig").expressionText(b.a, tree, b.names.view(b.buffer), arg) catch |err| {
+    const source = @import("../../names/extent.zig").expressionText(
+        b.a,
+        tree,
+        b.names.view(b.buffer),
+        arg,
+    ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.ExpressionSyntax;
     };

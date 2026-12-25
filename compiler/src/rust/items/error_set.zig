@@ -1,9 +1,9 @@
 //! `T ! _` or `Result<T, _>` as what a function returns: the body says the errors.
 //!
 //! `Worker.outline` is the signature with `!` in the place of the errors, so it needs no body, and `Worker.errorSet` is
-//! what `errors` in `body/stored.zig` finds in the body. The signature is the one filled with the other, as if the set had been
-//! written there, and the body is checked against that. The set is an answer of its own, so an edit of the body
-//! that leaves the set as it was does not reach who calls the function.
+//! what `errors` in `body/stored.zig` finds in the body. The signature is the one filled with the other, as if the set
+//! had been written there, and the body is checked against that. The set is an answer of its own, so an edit of the
+//! body that leaves the set as it was does not reach who calls the function.
 const ty = @import("../types/ty.zig");
 const std = @import("std");
 const ids = @import("../ids.zig");
@@ -50,9 +50,17 @@ pub fn hole(q: anytype, d: Def) Error!?tree.Index {
     }
     const owner = q.parent(d);
     if (f.body == .none or owner != null and q.kind(owner.?) == .foreign_mod)
-        return q.failAt(d, arg, "E0121 this function has no body here that says its errors: write them in place of `_`");
+        return q.failAt(
+            d,
+            arg,
+            "E0121 this function has no body here that says its errors: write them in place of `_`",
+        );
     if (@import("lower.zig").ofTrait(q, d))
-        return q.failAt(d, arg, "E0121 who calls a trait's method does not know which body runs: write its errors in place of `_`");
+        return q.failAt(
+            d,
+            arg,
+            "E0121 who calls a trait's method does not know which body runs: write its errors in place of `_`",
+        );
     return arg;
 }
 
@@ -66,7 +74,7 @@ pub fn option(q: anytype) ?Def {
     return holder(q, .Some);
 }
 
-fn holder(q: anytype, comptime item: @import("../types/query.zig").LangItem) ?Def {
+fn holder(q: anytype, comptime item: query.LangItem) ?Def {
     const variant = q.lang(item) orelse return null;
     return if (q.kind(variant) == .variant) q.parent(variant) else if (q.parent(variant)) |v| q.parent(v) else null;
 }
@@ -89,10 +97,12 @@ pub fn endless(q: anytype, d: Def) Error {
     const path = if (q.why) |f| f.path else return error.Cycle;
     var first: ?Def = null;
     var asks = false;
-    for (path) |step| if (step.topic == .errorSet) {
-        asks = asks or step.def == d;
-        if (first == null or step.def.raw() < first.?.raw()) first = step.def;
-    };
+    for (path) |step| {
+        if (step.topic == .errorSet) {
+            asks = asks or step.def == d;
+            if (first == null or step.def.raw() < first.?.raw()) first = step.def;
+        }
+    }
     if (!asks) return error.Cycle;
     var text: std.Io.Writer.Allocating = .init(q.a);
     defer text.deinit();

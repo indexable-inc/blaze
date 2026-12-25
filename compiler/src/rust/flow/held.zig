@@ -1,6 +1,6 @@
-//! What a coroutine can hold while it is suspended: what it captured, and each local that has a
-//! value at a suspension and is used after it, or may be reached through a borrow. Only auto
-//! traits ask. Each capture comes first, in its order, then the types of the locals. The graph is the one that the checks start from, so drops of moved values are
+//! What a coroutine can hold while it is suspended: what it captured, and each local that has a value at a suspension
+//! and is used after it, or may be reached through a borrow. Only auto traits ask. Each capture comes first, in its
+//! order, then the types of the locals. The graph is the one that the checks start from, so drops of moved values are
 //! still in it, and a local that was moved out whole holds nothing.
 const std = @import("std");
 const g = @import("graph.zig");
@@ -40,7 +40,15 @@ fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     var out: std.ArrayList(Held) = .empty;
     for (try @import("mod.zig").suspended(a, ts, q, &b.h, &b.t)) |c| {
         const list: anyerror!ty.List = if (c.body) |body| types(a, ts, &body, c.record.captures) else |err| err;
-        try out.append(q.a, .{ .def = c.record.def, .types = if (list) |known| .{ .known = known } else |err| if (err == error.OutOfMemory) return error.OutOfMemory else .{ .refused = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } } });
+        try out.append(q.a, .{
+            .def = c.record.def,
+            .types = if (list) |known|
+                .{ .known = known }
+            else |err| if (err == error.OutOfMemory)
+                return error.OutOfMemory
+            else
+                .{ .refused = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } },
+        });
     }
     std.mem.sortUnstable(Held, out.items, {}, Held.before);
     return out.items;
@@ -52,11 +60,14 @@ fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
     // Whether a local is only a name for something else, which no thread boundary sees: the
     // address of a static, or a borrow that exists for the check of a match.
     var named: Set = try .initEmpty(a, b.locals.len);
-    for (b.statements) |st| if (st == .assign and st.assign.place.path.len == 0) switch (st.assign.value) {
-        .use => |op| if (op == .constant and op.constant.value == .static) named.set(@backingInt(st.assign.place.local)),
-        .ref => |r| if (r.kind == .fake) named.set(@backingInt(st.assign.place.local)),
-        else => {},
-    };
+    for (b.statements) |st| {
+        if (st == .assign and st.assign.place.path.len == 0) switch (st.assign.value) {
+            .use => |op| if (op == .constant and op.constant.value == .static)
+                named.set(@backingInt(st.assign.place.local)),
+            .ref => |r| if (r.kind == .fake) named.set(@backingInt(st.assign.place.local)),
+            else => {},
+        };
+    }
     var set: std.array_hash_map.Auto(ty.Ty, void) = .empty;
     const kept = try across(a, b);
     for (b.locals[b.args + 1 ..], b.args + 1..) |info, l| {
@@ -72,8 +83,14 @@ fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
 pub fn across(a: A, b: *const g.Body) !Set {
     const n = b.locals.len;
     const rows = try a.alloc(Row, b.blocks.len);
-    for (rows) |*row| row.* = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) };
-    var s: Scan = .{ .b = b, .rows = rows, .row = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) } };
+    for (rows) |*row| {
+        row.* = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) };
+    }
+    var s: Scan = .{
+        .b = b,
+        .rows = rows,
+        .row = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) },
+    };
     try s.solve(a);
     var out: Set = try .initEmpty(a, n);
     for (b.blocks, 0..) |block, i| {
@@ -123,10 +140,12 @@ const Scan = struct {
                 const j = order.at[@backingInt(to)];
                 var changed = grow(&into.stored, s.row.stored);
                 changed = grow(&into.borrowed, s.row.borrowed) or changed;
-                if (s.written(i, to)) |l| if (!into.stored.isSet(l)) {
-                    into.stored.set(l);
-                    changed = true;
-                };
+                if (s.written(i, to)) |l| {
+                    if (!into.stored.isSet(l)) {
+                        into.stored.set(l);
+                        changed = true;
+                    }
+                }
                 if (changed or !seen[j]) work.put(j);
                 seen[j] = true;
             }
@@ -278,7 +297,9 @@ const Scan = struct {
         switch (@typeInfo(V)) {
             .optional => if (v) |x| s.uses(x),
             .@"struct" => {
-                if (V == @FieldType(g.Rvalue, "aggregate")) for (s.b.operands[v.fields.start..][0..v.fields.len]) |op| s.uses(op);
+                if (V == @FieldType(g.Rvalue, "aggregate")) {
+                    for (s.b.operands[v.fields.start..][0..v.fields.len]) |op| s.uses(op);
+                }
                 inline for (comptime std.meta.fieldNames(V)) |name| s.uses(@field(v, name));
             },
             .@"union" => switch (v) {

@@ -30,7 +30,14 @@ const Test = struct {
     }
 };
 
-fn condition(allocator: Allocator, code: *Code, func: *const ssa.Function, locs: []const types.Loc, i: u32, asked: types.Asked) types.CodegenError!Test {
+fn condition(
+    allocator: Allocator,
+    code: *Code,
+    func: *const ssa.Function,
+    locs: []const types.Loc,
+    i: u32,
+    asked: types.Asked,
+) types.CodegenError!Test {
     const lhs = func.insts.items(.lhs);
     const c = switch (asked) {
         .value => return .{
@@ -58,7 +65,20 @@ fn jump(allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches
     try code.append(allocator, enc.NOP);
 }
 
-pub fn native(cold: []const bool, allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches, func: *const ssa.Function, locs: []const types.Loc, i: u32, next: u32, tm: []types.Move, fm: []types.Move, asked: types.Asked) types.CodegenError!void {
+pub fn native(
+    cold: []const bool,
+    allocator: Allocator,
+    code: *Code,
+    scratch: Allocator,
+    patches: *Patches,
+    func: *const ssa.Function,
+    locs: []const types.Loc,
+    i: u32,
+    next: u32,
+    tm: []types.Move,
+    fm: []types.Move,
+    asked: types.Asked,
+) types.CodegenError!void {
     const t = func.insts.items(.rhs)[i];
     const f = func.insts.items(.aux)[i];
     const short = func.insts.len <= 16384;
@@ -108,7 +128,12 @@ pub fn hintCold(cold: []const bool, words: []u32, patches: []const types.BranchP
 
 // Classify once, even when many guards share the same exit.
 pub fn coldBlocks(scratch: Allocator, func: *const ssa.Function, cpu: types.CpuFeatures) ![]const bool {
-    if (!cpu.hbc or func.blocks.items.len < 2 or std.mem.indexOfScalar(ssa.Op, func.insts.items(.op), .syscall) == null) return &.{};
+    if (!cpu.hbc or
+        func.blocks.items.len < 2 or
+        std.mem.indexOfScalar(ssa.Op, func.insts.items(.op), .syscall) == null)
+    {
+        return &.{};
+    }
     const cold = try scratch.alloc(bool, func.blocks.items.len);
     for (cold, 0..) |*slot, i| slot.* = func.isColdBlock(@intCast(i), &.{});
     return cold;

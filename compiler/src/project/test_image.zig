@@ -8,6 +8,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const add = ssa.digest.add;
 const publication = @import("../store/publication.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
+const mem = std.mem;
 const Key = [32]u8;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -43,7 +44,14 @@ pub const Output = struct {
 
     fn bind(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !void {
         var h = Hash.init(.{});
-        add(&h, .{ try @import("../store/artifact_cache.zig").compilerId(io), target, target.features(), o.goal, o.name, proof });
+        add(&h, .{
+            try @import("../store/artifact_cache.zig").compilerId(io),
+            target,
+            target.features(),
+            o.goal,
+            o.name,
+            proof,
+        });
         h.final(&o.key);
         try o.locate(a, home);
     }
@@ -51,24 +59,50 @@ pub const Output = struct {
     pub fn earlier(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !?[]const Test {
         try o.bind(a, io, home, target, proof);
         if (!try o.verify(a, io) or o.details.len == 0) return null;
-        const saved = std.json.parseFromSliceLeaky(Details, a, o.details, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
-        if (builtin.os.tag == .macos and target == .aarch64_macos and try @import("archives.zig").absent(a, saved.imports, &.{}) != null) return null;
-        // A second question about the same program: now all of them are read, so that there is no third.
-        for (saved.tests) |t| if (t.unread and (o.select == null or o.select.?.takes(t.path))) {
-            o.select = null;
+        const saved = std.json.parseFromSliceLeaky(Details, a, o.details, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else null;
+        if (builtin.os.tag == .macos and
+            target == .aarch64_macos and
+            try @import("archives.zig").absent(a, saved.imports, &.{}) != null)
+        {
             return null;
-        };
+        }
+        // A second question about the same program: now all of them are read, so that there is no third.
+        for (saved.tests) |t| {
+            if (t.unread and (o.select == null or o.select.?.takes(t.path))) {
+                o.select = null;
+                return null;
+            }
+        }
         return saved.tests;
     }
 
-    pub fn remember(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, tests: []const Test, m: *const ssa.Module) !void {
+    pub fn remember(
+        o: *Output,
+        a: A,
+        io: Io,
+        home: S,
+        target: executable.Target,
+        proof: Key,
+        tests: []const Test,
+        m: *const ssa.Module,
+    ) !void {
         try o.bind(a, io, home, target, proof);
         const data: Details = .{ .tests = tests, .imports = try importsOf(a, m) };
         o.details = try std.json.Stringify.valueAlloc(a, data, .{});
         if (o.details.len > limit - 64) o.receipt = null;
     }
 
-    pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32) !bool {
+    pub fn holds(
+        o: *Output,
+        a: A,
+        io: Io,
+        home: S,
+        m: *const ssa.Module,
+        names: []const S,
+        target: executable.Target,
+        entry: u32,
+    ) !bool {
         var timer = @import("../accel/platform.zig").Timer.start();
         var h = Hash.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
@@ -76,7 +110,7 @@ pub const Output = struct {
         add(&h, .{ target, target.features(), o.goal, o.name, entry, names });
         // The map is only an index into extern_syms.
         inline for (comptime std.meta.fieldNames(ssa.Module)) |field| {
-            if (comptime !std.mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));
+            if (comptime !mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));
         }
         h.final(&o.key);
         timer.lap("native module key");
@@ -93,13 +127,15 @@ pub const Output = struct {
 
     fn verify(o: *Output, a: A, io: Io) !bool {
         const dir = Io.Dir.cwd();
-        const row = dir.readFileAlloc(io, o.receipt.?, a, .limited(limit)) catch |err| return if (err == error.OutOfMemory) err else false;
-        if (row.len < 64 or !std.mem.eql(u8, &o.key, row[0..32])) return false;
+        const row = dir.readFileAlloc(io, o.receipt.?, a, .limited(limit)) catch |err|
+            return if (err == error.OutOfMemory) err else false;
+        if (row.len < 64 or !mem.eql(u8, &o.key, row[0..32])) return false;
         const stat = dir.statFile(io, o.file, .{}) catch return false;
         if (stat.kind != .file or (builtin.os.tag != .windows and stat.permissions.toMode() & 0o111 == 0)) return false;
-        const bytes = dir.readFileAlloc(io, o.file, a, .limited(1 << 30)) catch |err| return if (err == error.OutOfMemory) err else false;
+        const bytes = dir.readFileAlloc(io, o.file, a, .limited(1 << 30)) catch |err|
+            return if (err == error.OutOfMemory) err else false;
         defer a.free(bytes);
-        if (!std.mem.eql(u8, &o.sum(bytes, row[64..]), row[32..64])) return false;
+        if (!mem.eql(u8, &o.sum(bytes, row[64..]), row[32..64])) return false;
         o.details = row[64..];
         return true;
     }
@@ -114,7 +150,7 @@ pub const Output = struct {
 
     fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
         const map = try @import("commands.zig").machMap(a, o.sampler_map, image, bytes, o.owners);
-        const path = try std.mem.concat(a, u8, &.{ o.file, ".sample-map" });
+        const path = try mem.concat(a, u8, &.{ o.file, ".sample-map" });
         try publication.write(io, Io.Dir.cwd(), path, &.{map}, .{ .kind = .private });
     }
 
@@ -123,7 +159,11 @@ pub const Output = struct {
         defer a.free(bytes);
         if (o.sampler_map.len != 0) o.writeMap(a, io, image, bytes) catch {};
         const receipt = o.receipt orelse return;
-        try publication.write(io, Io.Dir.cwd(), receipt, &.{ &o.key, &o.sum(bytes, o.details), o.details }, .{ .kind = .private, .make_path = true });
+        try publication.write(io, Io.Dir.cwd(), receipt, &.{
+            &o.key,
+            &o.sum(bytes, o.details),
+            o.details,
+        }, .{ .kind = .private, .make_path = true });
     }
 };
 
@@ -143,7 +183,12 @@ test "rust.mono native test image checks all data, names and published bytes" {
     try f.ret(try f.constU64(0));
     const entry = try m.addFunction(a, try f.finish());
     const target = executable.Target.aarch64_macos;
-    const image: executable.Image = .{ .aarch64_macos = try @import("../codegen/aarch64/module.zig").compileModule(a, &m, .native, target.features()) };
+    const image: executable.Image = .{ .aarch64_macos = try @import("../codegen/aarch64/module.zig").compileModule(
+        a,
+        &m,
+        .native,
+        target.features(),
+    ) };
     try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
     try out.write(a, t.io, &image, entry);
     try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry));

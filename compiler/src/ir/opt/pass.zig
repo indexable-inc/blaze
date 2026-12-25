@@ -26,7 +26,16 @@ const DevConst = @import("scalar.zig").DevConst;
 // ============================================================================
 
 const explain = @import("../explain.zig");
-pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool, trace: ?*explain.Trace) !OptStats {
+
+pub fn optimizePass(
+    comptime level: OptLevel,
+    allocator: Allocator,
+    func: *Function,
+    scratch: Allocator,
+    callees: ssa.CalleeFacts,
+    hot_cold_layout: bool,
+    trace: ?*explain.Trace,
+) !OptStats {
     if (trace) |t| {
         try t.record(func, "untracked");
         const stats = try run(level, allocator, func, scratch, callees, hot_cold_layout, t);
@@ -36,7 +45,15 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     return run(level, allocator, func, scratch, callees, hot_cold_layout, {});
 }
 
-fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, callees: ssa.CalleeFacts, hot_cold_layout: bool, trace: anytype) !OptStats {
+fn run(
+    comptime level: OptLevel,
+    allocator: Allocator,
+    func: *Function,
+    scratch: Allocator,
+    callees: ssa.CalleeFacts,
+    hot_cold_layout: bool,
+    trace: anytype,
+) !OptStats {
     const tracing = @TypeOf(trace) != void;
     const release = level == .release;
     var stats: OptStats = .{};
@@ -46,9 +63,17 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     // Invert Euler numbering for a linear walk with scoped GVN rollback.
     var entry_order = [_]u32{0};
-    const singleton = ssa.DomInfo{ .idom = &entry_order, .tin = &entry_order, .tout = &entry_order, .rpo_order = &entry_order, .rpo_num = &entry_order };
+    const singleton = ssa.DomInfo{
+        .idom = &entry_order,
+        .tin = &entry_order,
+        .tout = &entry_order,
+        .rpo_order = &entry_order,
+        .rpo_num = &entry_order,
+    };
     const dom = if (release) (if (n_blocks == 1) singleton else try computeDominators(scratch, func)) else {};
-    const order = if (release) (if (n_blocks == 1) entry_order[0..] else try scratch.alloc(BlockId, dom.rpo_order.len)) else {};
+    const order = if (release)
+        (if (n_blocks == 1) entry_order[0..] else try scratch.alloc(BlockId, dom.rpo_order.len))
+    else {};
     if (release and n_blocks != 1) {
         for (dom.rpo_order) |block| order[dom.tin[block]] = block;
     }
@@ -93,9 +118,11 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         while (table_cap < pure_count * 2) table_cap *= 2;
     }
     const gvn_slots = if (release) try scratch.alloc(GvnSlot, table_cap) else &[_]GvnSlot{};
-    if (release) for (gvn_slots) |*slot| {
-        slot.val = NONE;
-    };
+    if (release) {
+        for (gvn_slots) |*slot| {
+            slot.val = NONE;
+        }
+    }
 
     var undo_slots: std.ArrayListUnmanaged(u32) = .empty;
     if (release) try undo_slots.ensureTotalCapacity(scratch, pure_count);
@@ -114,7 +141,9 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         .added = &added,
         .uses = &uses,
         .stats = &stats,
-        .gvn = if (release) .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .small = &small_const_ids } else {},
+        .gvn = if (release)
+            .{ .slots = gvn_slots, .undo = &undo_slots, .is_bool = is_bool, .small = &small_const_ids }
+        else {},
     };
     const canonical: []const ValueId = scalar.canonical;
     // Compute escapes before copies and derived addresses disappear.
@@ -123,10 +152,12 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
     if (has_stack_alloc) {
         // Turn constant field accesses into direct offsets before deciding
         // which values can survive unrelated calls and indirect writes.
-        if (has_gep) for (ops, lhss, 0..) |op, ptr, i| {
-            if (op.accessWidth() == 0 or ops[ptr] != .gep) continue;
-            scalar.address(@intCast(i), if (op.isStore()) &auxs[i] else &rhss[i]);
-        };
+        if (has_gep) {
+            for (ops, lhss, 0..) |op, ptr, i| {
+                if (op.accessWidth() == 0 or ops[ptr] != .gep) continue;
+                scalar.address(@intCast(i), if (op.isStore()) &auxs[i] else &rhss[i]);
+            }
+        }
         if (tracing and has_gep) try trace.record(func, "address");
         EscapeScan.direct(func, local);
     }
@@ -135,7 +166,15 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         if (tracing) try trace.record(func, "dse");
     }
     const slot_has_narrow = if (has_stack_alloc) try Bitset.init(scratch, orig_n) else empty;
-    var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
+    var stores: StoreTable = .{
+        .allocator = scratch,
+        .local = local,
+        .slot_has_narrow = slot_has_narrow,
+        .func = func,
+        .canonical = scalar.canonical,
+        .is_const = is_const,
+        .const_val = const_val,
+    };
 
     const Scope = struct { last: u32, mark: usize };
     var scopes: std.ArrayListUnmanaged(Scope) = .empty;
@@ -159,8 +198,33 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
             const ty = tys[i];
             defer if (!release and ops[i] == .const_u64) scalar.shareConst(i, ty, &dev_consts);
             switch (op) {
-                .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .trap, .jump, .unwind, .ret => try stores.flush(),
-                .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => {
+                .load8,
+                .load16,
+                .load32,
+                .load64,
+                .load128,
+                .sfi_load8,
+                .sfi_load64,
+                .udiv,
+                .sdiv,
+                .urem,
+                .branch,
+                .trap,
+                .jump,
+                .unwind,
+                .ret,
+                => try stores.flush(),
+                .atomic_load,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .atomic_cas,
+                .atomic_fence,
+                => {
                     try stores.flush();
                     stores.clear();
                 },
@@ -179,7 +243,13 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     const c = (@as(u64, rhss[i]) << 32) | @as(u64, lhss[i]);
                     is_const.set(i);
                     const_val[i] = c;
-                    const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                    const key: GvnKey = .{
+                        .op = @backingInt(op),
+                        .ty = @backingInt(ty),
+                        .lhs = lhss[i],
+                        .rhs = rhss[i],
+                        .aux = NONE,
+                    };
                     if (try scalar.intern(i, key)) {
                         if (c < 64 and ty == .u64 and block == 0 and small_const_ids[c] == NONE) {
                             small_const_ids[c] = i;
@@ -188,7 +258,13 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 },
                 .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => {
                     if (!release) continue;
-                    const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
+                    const key: GvnKey = .{
+                        .op = @backingInt(op),
+                        .ty = @backingInt(ty),
+                        .lhs = lhss[i],
+                        .rhs = rhss[i],
+                        .aux = auxs[i],
+                    };
                     _ = try scalar.intern(i, key);
                 },
                 .v128 => {
@@ -196,7 +272,15 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     rhss[i] = canonical[rhss[i]];
                     if (try scalar.vector(i)) continue;
                     // It can have the type of another operation now.
-                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(tys[i]), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
+                    if (release) {
+                        _ = try scalar.intern(i, .{
+                            .op = @backingInt(op),
+                            .ty = @backingInt(tys[i]),
+                            .lhs = lhss[i],
+                            .rhs = rhss[i],
+                            .aux = auxs[i],
+                        });
+                    }
                 },
                 .encoded => {
                     var inputs = func.operands(i);
@@ -242,7 +326,19 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 => {
                     try scalar.binary(i, op, ty);
                 },
-                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),
+                .reinterpret,
+                .float_resize,
+                .fneg,
+                .fsqrt,
+                .u64_to_f64,
+                .i64_to_f64,
+                .f64_to_u64,
+                .f64_to_i64,
+                => try scalar.unary(
+                    i,
+                    op,
+                    ty,
+                ),
                 inline .select, .gep => |o| try scalar.ternary(i, o, ty),
                 .load8, .load16, .load32, .load64, .load128 => scalar.address(i, &rhss[i]),
                 .store8, .store16, .store32, .store64, .store128 => {
@@ -273,7 +369,11 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 => {
                     var inputs = func.operands(i);
                     while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
-                    if (release and op == .call and ty != .void and ssa.Attributes.callOrder(callees, func, i) != .barrier) {
+                    if (release and
+                        op == .call and
+                        ty != .void and
+                        ssa.Attributes.callOrder(callees, func, i) != .barrier)
+                    {
                         _ = try scalar.interned(i);
                     }
                 },
@@ -284,7 +384,11 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
             const ptr = lhss[i];
             if (op.isStore()) {
                 try stores.store(i, width);
-            } else if (width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc and @as(u64, rhss[i]) + width <= lhss[ptr]) {
+            } else if (width != 0 and
+                ptr < orig_n and
+                ops[ptr] == .stack_alloc and
+                @as(u64, rhss[i]) + width <= lhss[ptr])
+            {
                 if (stores.get(ptr, rhss[i], width)) |v| try scalar.loaded(i, v, width, ty);
             }
         }
@@ -295,7 +399,20 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     if (tracing) try log.finish(trace, func, added.items, canonical);
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, added.items, canonical[0 .. orig_n + added.items.len], has_stack_alloc, callees, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
+    const removed = try compactAndDce(
+        allocator,
+        scratch,
+        func,
+        local,
+        added.items,
+        canonical[0 .. orig_n + added.items.len],
+        has_stack_alloc,
+        callees,
+        if (release) dom else null,
+        hot_cold_layout,
+        &stats,
+        if (tracing) trace else null,
+    );
 
     stats.dce_removed = removed;
     return stats;

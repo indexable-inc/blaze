@@ -7,6 +7,10 @@ const S = m.S;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Table = toml.Table;
+const fmt = std.fmt;
+const mem = std.mem;
+
+const build_name = "build";
 const Targets = std.ArrayList(m.Target);
 
 pub fn discover(a: A, io: Io, src: S, p: m.Package) ![]const m.Target {
@@ -46,7 +50,8 @@ pub fn discoverTables(a: A, io: Io, tables: []const Table, p: m.Package) ![]cons
     return out.items;
 }
 
-/// The programs of `tests/`, and those that the manifest names. Only a root's are ever built, so `discover` leaves them out.
+/// The programs of `tests/`, and those that the manifest names. Only a root's are ever built, so `discover` leaves them
+/// out.
 pub fn integration(a: A, io: Io, tables: []const Table, p: m.Package) ![]const m.Target {
     var package: ?Table = null;
     var named: usize = 0;
@@ -84,17 +89,26 @@ pub fn laid(a: A, io: Io, package: S, l: Layout) ![]const m.Target {
     defer dir.close(io);
     const source: Source = .{ .a = a, .io = io, .dir = dir, .package = .{ .name = l.library, .version = "" } };
     var out: Targets = .empty;
-    if (try source.default("build")) |path| try out.append(a, .{ .kind = .build, .name = "build-script-build", .path = path });
+    if (try source.default(build_name)) |path| {
+        try out.append(a, .{ .kind = .build, .name = "build-script-build", .path = path });
+    }
     if (l.lib) |path| try out.append(a, .{ .kind = .lib, .name = l.library, .path = path });
-    const kinds = [_]struct { bool, S, @FieldType(m.Target, "kind") }{ .{ l.programs, "src/bin", .bin }, .{ l.tests, "tests", .@"test" } };
-    inline for (comptime [_]S{ "src/bin", "tests" }, kinds) |folder, kind| if (kind[0]) {
-        const first = out.items.len;
-        if (kind[2] == .bin) if (l.main) |path| try out.append(a, .{ .kind = .bin, .name = l.program, .path = path });
-        try source.below(&out, folder, kind[2]);
-        const made = out.items[first..];
-        std.mem.sort(m.Target, made, {}, Source.less);
-        for (made, 0..) |t, i| if (i > 0 and eq(t.name, made[i - 1].name)) return error.AmbiguousBinary;
+    const kinds = [_]struct { bool, S, @FieldType(m.Target, "kind") }{
+        .{ l.programs, "src/bin", .bin },
+        .{ l.tests, "tests", .@"test" },
     };
+    inline for (comptime [_]S{ "src/bin", "tests" }, kinds) |folder, kind| {
+        if (kind[0]) {
+            const first = out.items.len;
+            if (kind[2] == .bin) {
+                if (l.main) |path| try out.append(a, .{ .kind = .bin, .name = l.program, .path = path });
+            }
+            try source.below(&out, folder, kind[2]);
+            const made = out.items[first..];
+            mem.sort(m.Target, made, {}, Source.less);
+            for (made, 0..) |t, i| if (i > 0 and eq(t.name, made[i - 1].name)) return error.AmbiguousBinary;
+        }
+    }
     return out.items;
 }
 
@@ -105,7 +119,7 @@ fn testsOf(t: Table) !m.Tests {
 }
 
 fn eq(a: S, b: S) bool {
-    return std.mem.eql(u8, a, b);
+    return mem.eql(u8, a, b);
 }
 
 fn flag(t: Table, key: S, default: bool) !bool {
@@ -130,7 +144,14 @@ fn procMacro(t: Table) !bool {
             if (types.len != 1) return error.MixedProcMacroTypes;
             return true;
         }
-        if (!eq(kind, "lib") and !eq(kind, "rlib") and !eq(kind, "dylib") and !eq(kind, "cdylib") and !eq(kind, "staticlib")) return error.InvalidLibraryType;
+        if (!eq(kind, "lib") and
+            !eq(kind, "rlib") and
+            !eq(kind, "dylib") and
+            !eq(kind, "cdylib") and
+            !eq(kind, "staticlib"))
+        {
+            return error.InvalidLibraryType;
+        }
     }
     if (proc and types.len > 0) return error.MixedProcMacroTypes;
     return proc;
@@ -161,7 +182,7 @@ const Source = struct {
     package: m.Package,
 
     fn file(self: Source, path: S) !bool {
-        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidTargetPath;
+        if (mem.indexOfScalar(u8, path, 0) != null) return error.InvalidTargetPath;
         const stat = self.dir.statFile(self.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
@@ -172,7 +193,7 @@ const Source = struct {
     /// The file that `stem` names with one of the extensions of a source file.
     fn default(self: Source, stem: S) !?S {
         for (extensions) |ext| {
-            const path = try std.mem.concat(self.a, u8, &.{ stem, ext });
+            const path = try mem.concat(self.a, u8, &.{ stem, ext });
             if (try self.file(path)) return path;
         }
         return null;
@@ -187,17 +208,17 @@ const Source = struct {
         const path: S = blk: {
             // Even build=false cannot hide a script in this edition.
             if (self.package.edition == .blaze2027) {
-                if (try self.default("build")) |found| break :blk found;
+                if (try self.default(build_name)) |found| break :blk found;
             }
-            if (pkg.field("build")) |field| {
+            if (pkg.field(build_name)) |field| {
                 if (field.quoted) break :blk try self.explicit(field.value);
-                if (!try flag(pkg, "build", true)) return null;
+                if (!try flag(pkg, build_name, true)) return null;
                 break :blk try self.explicit("build.rs");
             }
             if (!try self.file("build.rs")) return null;
             break :blk "build.rs";
         };
-        const name = try std.fmt.allocPrint(self.a, "build-script-{s}", .{std.fs.path.stem(path)});
+        const name = try fmt.allocPrint(self.a, "build-script-{s}", .{std.fs.path.stem(path)});
         return .{ .name = name, .kind = .build, .path = path };
     }
 
@@ -210,7 +231,7 @@ const Source = struct {
             if (try self.default("src/lib")) |path| break :blk path;
             const t = lib orelse return null;
             if (self.package.edition == .rust2015) {
-                const legacy = try std.fmt.allocPrint(self.a, "src/{s}.rs", .{t.get("name") orelse self.package.name});
+                const legacy = try fmt.allocPrint(self.a, "src/{s}.rs", .{t.get("name") orelse self.package.name});
                 if (try self.file(legacy)) break :blk legacy;
             }
             return error.MissingLibraryPath;
@@ -218,12 +239,12 @@ const Source = struct {
         const name: S = blk: {
             if (lib) |t| {
                 if (t.get("name")) |name| {
-                    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '-') != null) return error.InvalidLibraryName;
+                    if (name.len == 0 or mem.indexOfScalar(u8, name, '-') != null) return error.InvalidLibraryName;
                     break :blk name;
                 }
             }
             const name = try self.a.dupe(u8, self.package.name);
-            std.mem.replaceScalar(u8, name, '-', '_');
+            mem.replaceScalar(u8, name, '-', '_');
             break :blk name;
         };
         return .{
@@ -237,7 +258,9 @@ const Source = struct {
 
     fn binaries(self: Source) ![]const m.Target {
         var bins: Targets = .empty;
-        if (try self.default("src/main")) |path| try bins.append(self.a, .{ .kind = .bin, .name = self.package.name, .path = path });
+        if (try self.default("src/main")) |path| {
+            try bins.append(self.a, .{ .kind = .bin, .name = self.package.name, .path = path });
+        }
         try self.below(&bins, "src/bin", .bin);
         return bins.items;
     }
@@ -259,13 +282,17 @@ const Source = struct {
             const target: m.Target = switch (what) {
                 .file => blk: {
                     for (extensions) |ext| {
-                        if (std.mem.endsWith(u8, entry.name, ext)) break;
+                        if (mem.endsWith(u8, entry.name, ext)) break;
                     } else continue;
-                    const path = try std.fmt.allocPrint(self.a, folder ++ "/{s}", .{entry.name});
+                    const path = try fmt.allocPrint(self.a, folder ++ "/{s}", .{entry.name});
                     break :blk .{ .kind = kind, .name = std.fs.path.stem(path), .path = path };
                 },
                 .directory => blk: {
-                    const path = try self.default(try std.fmt.allocPrint(self.a, folder ++ "/{s}/main", .{entry.name})) orelse continue;
+                    const path = try self.default(try fmt.allocPrint(
+                        self.a,
+                        folder ++ "/{s}/main",
+                        .{entry.name},
+                    )) orelse continue;
                     break :blk .{ .kind = kind, .name = path[folder.len + 1 ..][0..entry.name.len], .path = path };
                 },
                 else => continue,
@@ -274,7 +301,14 @@ const Source = struct {
         }
     }
 
-    fn merge(self: Source, out: *Targets, tables: []const Table, candidates: []const m.Target, auto: bool, comptime kind: @FieldType(m.Target, "kind")) !void {
+    fn merge(
+        self: Source,
+        out: *Targets,
+        tables: []const Table,
+        candidates: []const m.Target,
+        auto: bool,
+        comptime kind: @FieldType(m.Target, "kind"),
+    ) !void {
         const first = out.items.len;
         var inferred: std.StringHashMapUnmanaged(?S) = .empty;
         for (candidates) |candidate| {
@@ -291,7 +325,9 @@ const Source = struct {
             const path: S = blk: {
                 if (t.get("path")) |path| break :blk try self.explicit(path);
                 if (inferred.get(name)) |unique| break :blk unique orelse return error.AmbiguousBinary;
-                if (kind == .bin and self.package.edition == .rust2015 and try self.file("src/main.rs")) break :blk "src/main.rs";
+                if (kind == .bin and self.package.edition == .rust2015 and try self.file("src/main.rs")) {
+                    break :blk "src/main.rs";
+                }
                 return error.MissingBinaryPath;
             };
             try paths.put(self.a, path, {});
@@ -305,19 +341,21 @@ const Source = struct {
             });
         }
         // An explicit entry can rename the inferred target or move it to another path.
-        if (auto) for (candidates) |candidate| {
-            if (names.contains(candidate.name) or paths.contains(candidate.path)) continue;
-            try out.append(self.a, candidate);
-        };
+        if (auto) {
+            for (candidates) |candidate| {
+                if (names.contains(candidate.name) or paths.contains(candidate.path)) continue;
+                try out.append(self.a, candidate);
+            }
+        }
         const bins = out.items[first..];
-        std.mem.sort(m.Target, bins, {}, less);
+        mem.sort(m.Target, bins, {}, less);
         for (bins, 0..) |bin, i| {
             if (i > 0 and eq(bin.name, bins[i - 1].name)) return error.AmbiguousBinary;
         }
     }
 
     fn less(_: void, l: m.Target, r: m.Target) bool {
-        return std.mem.lessThan(u8, l.name, r.name);
+        return mem.lessThan(u8, l.name, r.name);
     }
 };
 
@@ -330,7 +368,10 @@ test "rust.package explicit targets and file discovery by edition" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src/bin/tool");
-    for ([_]S{ "build.rs", "src/lib.rs", "src/main.rs", "src/bin/tool/main.rs", "src/bin/helper.rs", "src/bin/.hidden.rs" }) |path| {
+    for ([_]S{
+        "build.rs",          "src/lib.rs",         "src/main.rs", "src/bin/tool/main.rs",
+        "src/bin/helper.rs", "src/bin/.hidden.rs",
+    }) |path| {
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
     }
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -375,21 +416,32 @@ test "rust.package explicit targets and file discovery by edition" {
     for ([_]Failure{
         .{ .src = "[package]\nbuild='missing.rs'", .err = error.MissingTargetFile },
         .{ .src = "[package]\n[[bin]]\nname='helper'\nproc-macro=true", .err = error.BinaryProcMacro },
-        .{ .src = "[package]\n[[bin]]\nname='helper'\nrequired-features='wrong'", .err = error.InvalidRequiredFeatures },
+        .{
+            .src = "[package]\n[[bin]]\nname='helper'\nrequired-features='wrong'",
+            .err = error.InvalidRequiredFeatures,
+        },
         .{ .src = "[package]\nautobins=false\nautolib=false", .err = error.NoBuildTargets },
         .{ .src = "[package]\n[lib]\ncrate-type=['lib','proc-macro']", .err = error.MixedProcMacroTypes },
     }) |failure| {
         try testing.expectError(failure.err, discover(a, io, failure.src, pkg));
     }
     try tmp.dir.createDirPath(io, "tests/big");
-    for ([_]S{ "tests/a.rs", "tests/big/main.rs", "tests/big/part.rs", "tests/data.txt" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
-    const names = "[package]\n[lib]\ntest=false\n[[test]]\nname='x'\npath='tests/a.rs'\nharness=false\nrequired-features=['f']\n";
-    for ([_]S{ "[package]", names, "[package]\nautotests=false\n[[test]]\nname='big'" }, [_][]const S{ &.{ "a", "big" }, &.{ "big", "x" }, &.{"big"} }) |src, want| {
+    for ([_]S{ "tests/a.rs", "tests/big/main.rs", "tests/big/part.rs", "tests/data.txt" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
+    const names =
+        "[package]\n[lib]\ntest=false\n[[test]]\nname='x'\npath='tests/a.rs'\nharness=false\nrequired-features=['f']\n";
+    for ([_]S{
+        "[package]",
+        names,
+        "[package]\nautotests=false\n[[test]]\nname='big'",
+    }, [_][]const S{ &.{ "a", "big" }, &.{ "big", "x" }, &.{"big"} }) |src, want| {
         const found = try integration(a, io, try toml.parse(a, src), pkg);
         try testing.expectEqual(want.len, found.len);
         for (want, found) |name, target| {
             try testing.expectEqualStrings(name, target.name);
-            try testing.expect(target.kind == .@"test" and target.tests == @as(m.Tests, if (eq(name, "x")) .own else .harness));
+            try testing.expect(target.kind == .@"test" and
+                target.tests == @as(m.Tests, if (eq(name, "x")) .own else .harness));
         }
     }
     try testing.expectEqual(.none, (try discover(a, io, names, pkg))[1].tests);
@@ -406,16 +458,24 @@ test "rust.package a target can be a .bl file, and a .rs file of its name comes 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src/bin/tool");
-    for ([_]S{ "src/lib.bl", "src/main.rs", "src/main.bl", "src/bin/tool/main.bl", "src/bin/helper.bl", "src/bin/notes.txt" }) |path| {
+    for ([_]S{
+        "src/lib.bl",        "src/main.rs",       "src/main.bl", "src/bin/tool/main.bl",
+        "src/bin/helper.bl", "src/bin/notes.txt",
+    }) |path| {
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
     }
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const targets = try discover(a, io, "[package]\nname='x'", .{ .name = "x", .version = "1.0.0", .dir = dir, .edition = .rust2024 });
+    const targets = try discover(a, io, "[package]\nname='x'", .{
+        .name = "x",
+        .version = "1.0.0",
+        .dir = dir,
+        .edition = .rust2024,
+    });
     const wanted = [_]S{ "src/lib.bl", "src/main.rs", "src/bin/helper.bl", "src/bin/tool/main.bl" };
     try testing.expectEqual(wanted.len, targets.len);
     for (wanted) |path| {
         for (targets) |t| {
-            if (std.mem.eql(u8, t.path, path)) break;
+            if (mem.eql(u8, t.path, path)) break;
         } else return error.TargetNotFound;
     }
 }

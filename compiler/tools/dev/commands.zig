@@ -26,11 +26,30 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const ladder = try d.path(&.{ d.compiler, "zig-out", "bin", "blaze-ladder" });
     const ledger = given orelse ledger: {
         const own = try d.path(&.{ out, "ledger" });
-        try d.run(.{ .argv = &.{ ladder, "--score", "--rung=flow", ranks, try d.fmt("--ledger={s}", .{own}), try d.fmt("--jobs={s}", .{jobs}) }, .log = try d.path(&.{ out, "score" }), .tail = 5 });
+        try d.run(.{
+            .argv = &.{
+                ladder,                            "--score",
+                "--rung=flow",                     ranks,
+                try d.fmt("--ledger={s}", .{own}), try d.fmt("--jobs={s}", .{jobs}),
+            },
+            .log = try d.path(&.{ out, "score" }),
+            .tail = 5,
+        });
         break :ledger own;
     };
     const told = try d.path(&.{ out, "commands" });
-    try d.run(.{ .argv = &.{ ladder, "--commands", try d.path(&.{ d.compiler, "zig-out", "bin", "blaze-user" }), ledger, out, ranks }, .log = told, .tail = 5 });
+    try d.run(.{
+        .argv = &.{
+            ladder,
+            "--commands",
+            try d.path(&.{ d.compiler, "zig-out", "bin", "blaze-user" }),
+            ledger,
+            out,
+            ranks,
+        },
+        .log = told,
+        .tail = 5,
+    });
     try d.say("{s}", .{try d.read(told)});
     return .ok;
 }

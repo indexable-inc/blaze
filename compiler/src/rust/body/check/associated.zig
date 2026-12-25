@@ -46,14 +46,19 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
         if (tys.len < 2) return error.MissingReceiver;
         break :blk tys[0].term();
-    } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.substErase(c.ts, (try c.q.impl(cand.parent)).self, args);
+    } else if (cand.is_trait)
+        c.ts.items(args)[0].term()
+    else
+        try fold.substErase(c.ts, (try c.q.impl(cand.parent)).self, args);
     // `impl<R: Try> ControlFlow<R, R::Output>`: a goal of its own compares the associated type.
     const required = try calls.deferProjections(c, at, written);
     const goal = c.pending.items.len;
     if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
     if (!met.whole and !try eq(&c.table, target, required)) return null;
     if (cand.is_trait) {
-        if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
+        if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) {
+            return null;
+        }
         try traitBound(c, at, cand.parent, args);
     }
     if (commit and !cand.is_trait) {
@@ -64,11 +69,15 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     // `T::cmp` alone calls nothing.
     const called = dot or c.q.kind(cand.item) != .assoc_fn;
     if (commit or !cand.is_trait) try calls.demands(c, at, cand.parent, args, called);
-    // `Either::iter(&self) -> <&L as IntoIterator>::IntoIter`: rustc passes over a method of the type's own whose result
-    // cannot be, and tries what the type dereferences to. The method's other bounds are errors at the call.
-    if (!commit and !cand.is_trait) if (output) |out| if (c.ts.flags(out).has_alias) {
-        _ = try calls.deferProjections(c, at, try fold.substErase(c.ts, out, args));
-    };
+    // `Either::iter(&self) -> <&L as IntoIterator>::IntoIter`: rustc passes over a method of the type's own whose
+    // result cannot be, and tries what the type dereferences to. The method's other bounds are errors at the call.
+    if (!commit and !cand.is_trait) {
+        if (output) |out| {
+            if (c.ts.flags(out).has_alias) {
+                _ = try calls.deferProjections(c, at, try fold.substErase(c.ts, out, args));
+            }
+        }
+    }
     if (commit) {
         try calls.demands(c, at, cand.item, args, called);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
@@ -103,6 +112,7 @@ const Met = struct {
     fn found(m: *const Met) []const ?ty.Arg {
         return if (m.whole) m.bound[0..m.len] else &.{};
     }
+
     /// False if no arguments make the two equal.
     fn receiver(m: *Met, c: anytype, sig: T, item: Def, target: T) !bool {
         const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
@@ -180,7 +190,10 @@ pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
 pub fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     // Only a block with its own items answers here.
     const block = c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place);
-    const cached = try c.method_names.getOrPut(c.a, .{ .scope = if (block.len == 0) null else block.ptr, .name = name });
+    const cached = try c.method_names.getOrPut(c.a, .{
+        .scope = if (block.len == 0) null else block.ptr,
+        .name = name,
+    });
     if (cached.found_existing) return cached.value_ptr.*;
     cached.value_ptr.* = &.{};
     const parents = c.q.traitsWithMember(name);
@@ -206,10 +219,12 @@ pub fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     const result = if (count == parents.len) parents else blk: {
         const buf = try c.a.alloc(Def, count);
         var i: usize = 0;
-        for (parents) |parent| if (set.contains(parent)) {
-            buf[i] = parent;
-            i += 1;
-        };
+        for (parents) |parent| {
+            if (set.contains(parent)) {
+                buf[i] = parent;
+                i += 1;
+            }
+        }
         break :blk buf;
     };
     cached.value_ptr.* = result;
@@ -239,16 +254,23 @@ fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
             if (args.len != 0 and c.ts.tag(args[0].term()) == .alias) break true;
         } else false;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
-        for ([_]T{ env, if (aliased) try @import("../../types/solve/bounds.zig").settledBounds(&s) else .no_args }) |list| for (c.ts.items(list)) |entry| {
-            const pred = c.ts.get(entry.term());
-            if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
-            const args = c.ts.items(pred.is_trait.args);
-            if (args.len == 0) continue;
-            const subject = args[0].term();
-            // `T: Own<Owned = U>, T::Owned: Tr` bounds `U`.
-            if (subject != base and (c.ts.tag(subject) != .alias or try calls.normalized(c, subject) != base)) continue;
-            try set.put(a, pred.is_trait.trait, {});
-        };
+        for ([_]T{
+            env,
+            if (aliased) try @import("../../types/solve/bounds.zig").settledBounds(&s) else .no_args,
+        }) |list| {
+            for (c.ts.items(list)) |entry| {
+                const pred = c.ts.get(entry.term());
+                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+                const args = c.ts.items(pred.is_trait.args);
+                if (args.len == 0) continue;
+                const subject = args[0].term();
+                // `T: Own<Owned = U>, T::Owned: Tr` bounds `U`.
+                if (subject != base and (c.ts.tag(subject) != .alias or try calls.normalized(c, subject) != base)) {
+                    continue;
+                }
+                try set.put(a, pred.is_trait.trait, {});
+            }
+        }
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
         var i: usize = 0;
@@ -279,20 +301,31 @@ pub const Miss = struct {
     }
 };
 
-pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own, scope }, miss: *Miss) !?Candidate {
+pub fn probe(
+    c: anytype,
+    s: anytype,
+    at: Expr,
+    name: ids.Symbol,
+    base: T,
+    receiver: ?T,
+    from: enum { all, own, scope },
+    miss: *Miss,
+) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (kind != .param and kind != .alias and kind != .infer) for (c.q.failedInherent(name)) |parent| {
-            for (c.q.children(parent)) |item| {
-                if (c.q.name(item) != name or !isValue(c.q, item)) continue;
-                if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
-                if (!@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) continue;
-                // Its own refusal is the reason for this one.
-                _ = try c.q.impl(parent);
-                return error.Reported;
+        if (kind != .param and kind != .alias and kind != .infer) {
+            for (c.q.failedInherent(name)) |parent| {
+                for (c.q.children(parent)) |item| {
+                    if (c.q.name(item) != name or !isValue(c.q, item)) continue;
+                    if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
+                    if (!@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) continue;
+                    // Its own refusal is the reason for this one.
+                    _ = try c.q.impl(parent);
+                    return error.Reported;
+                }
             }
-        };
+        }
     }
     // Method nodes have no path resolution entry. The enclosing item
     // carries the module scope shared by its expression buffers.
@@ -308,11 +341,19 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         const parents: []const Def = switch (source) {
             // The index has these by name.
             .inherent => &.{Def.none},
-            .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
+            .scope => if (indexed)
+                try inScope(c, at, name)
+            else
+                c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => try boundTraits(c, s.env, base),
         };
         for (parents) |group| {
-            const items = if (!is_trait) c.q.inherentItems(.of(c.ts, base), name) else if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(group) else (try c.q.trait(group)).items;
+            const items = if (!is_trait)
+                c.q.inherentItems(.of(c.ts, base), name)
+            else if (comptime @hasDecl(@TypeOf(c.q.*), "children"))
+                c.q.children(group)
+            else
+                (try c.q.trait(group)).items;
             for (items) |item| {
                 if (is_trait and c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
@@ -320,8 +361,18 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                 if (is_trait and receiver != null) {
                     const tr = try c.q.trait(parent);
                     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(at)]);
-                    if (tr.flags.skip_array_method and kind == .array and (edition == .rust2015 or edition == .rust2018)) continue;
-                    if (tr.flags.skip_boxed_slice_method and kind == .adt and edition != .rust2024 and !edition.isBlaze() and c.q.lang(.owned_box) == kind.adt.def) {
+                    if (tr.flags.skip_array_method and
+                        kind == .array and
+                        (edition == .rust2015 or edition == .rust2018))
+                    {
+                        continue;
+                    }
+                    if (tr.flags.skip_boxed_slice_method and
+                        kind == .adt and
+                        edition != .rust2024 and
+                        !edition.isBlaze() and
+                        c.q.lang(.owned_box) == kind.adt.def)
+                    {
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
@@ -329,14 +380,18 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                     if (comptime @hasDecl(@TypeOf(c.q.*), "links")) if (!c.q.links(c.b.owner, item)) continue;
                     _ = try c.q.impl(parent);
                 }
-                const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait, .self = if (source == .bound) base else null };
+                const candidate: Candidate = .{
+                    .item = item,
+                    .parent = parent,
+                    .is_trait = is_trait,
+                    .self = if (source == .bound) base else null,
+                };
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
-                if (!is_trait) {
-                    if (!try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
-                        miss.private = true;
-                        continue;
-                    }
+                if (!is_trait and !try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
+                    miss.private = true;
+                    continue;
                 }
+
                 // Std may add a method that a crate's own trait already has.
                 if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) {
                     if (try c.q.newerAssociated(c.b.owner, item, c.b.expr_origins[@backingInt(at)].place)) |newer| {
@@ -344,10 +399,12 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                         continue;
                     }
                 }
-                if (comptime @hasDecl(@TypeOf(c.q.*), "gated")) if (!miss.open and c.q.gated(c.b.owner, item)) {
-                    miss.gated = true;
-                    continue;
-                };
+                if (comptime @hasDecl(@TypeOf(c.q.*), "gated")) {
+                    if (!miss.open and c.q.gated(c.b.owner, item)) {
+                        miss.gated = true;
+                        continue;
+                    }
+                }
                 if (chosen) |other| if (other.item != item) return c.fault(at, .ambiguous_method, target, .err);
                 chosen = candidate;
             }
@@ -366,14 +423,16 @@ pub fn newerItem(c: anytype, n: @import("../../names/stability.zig").Newer, name
 pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     if (p.args.len > 2) return error.ExplicitPathArguments;
     const result = try value(c, e, p);
-    if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) if (p.rest.len != 0) {
-        const resolution = c.resolution[@backingInt(e)];
-        if (resolution == .item) {
-            const item = resolution.item.def;
-            if (try c.q.newerAssociated(c.b.owner, item, c.b.expr_origins[@backingInt(e)].place)) |n|
-                return newerItem(c, n, c.q.name(item));
+    if (comptime @hasDecl(@TypeOf(c.q.*), "newerAssociated")) {
+        if (p.rest.len != 0) {
+            const resolution = c.resolution[@backingInt(e)];
+            if (resolution == .item) {
+                const item = resolution.item.def;
+                if (try c.q.newerAssociated(c.b.owner, item, c.b.expr_origins[@backingInt(e)].place)) |n|
+                    return newerItem(c, n, c.q.name(item));
+            }
         }
-    };
+    }
     for (p.args) |*syntax| {
         if (syntax.on_owner and p.rest.len != 0) continue;
         const resolution = c.resolution[@backingInt(e)];
@@ -415,7 +474,10 @@ fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
             },
             else => return error.ValueResolution,
         },
-        .lang => |item| if (comptime @hasDecl(@TypeOf(c.q.*), "lang")) try query.named(c.q, item) else return error.LanguageItemFacts,
+        .lang => |item| if (comptime @hasDecl(@TypeOf(c.q.*), "lang"))
+            try query.named(c.q, item)
+        else
+            return error.LanguageItemFacts,
         else => return error.QualifiedPath,
     };
     return direct(c, e, def, null);
@@ -473,6 +535,7 @@ pub fn selfType(c: anytype, owner: Def) !T {
 const Base = struct {
     ty: T,
     raw: T,
+
     fn both(t: T) Base {
         return .{ .ty = t, .raw = t };
     }
@@ -483,7 +546,10 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
         .ty => |node| .{ .raw = try c.lowered(node, null), .ty = c.ty_nodes[@backingInt(node)] },
         .res => |r| switch (r) {
             .prim => |prim| .both(T.prim(prim)),
-            .self_type, .self_constructor => |d| .{ .ty = try selfType(c, d), .raw = if (c.q.kind(d) == .trait) try selfType(c, d) else try c.q.typeOf(d) },
+            .self_type, .self_constructor => |d| .{
+                .ty = try selfType(c, d),
+                .raw = if (c.q.kind(d) == .trait) try selfType(c, d) else try c.q.typeOf(d),
+            },
             .def => |d| switch (c.q.kind(d)) {
                 .param_type, .param_impl => .both(try c.q.typeOf(d)),
                 .struct_, .union_, .enum_, .type_alias, .foreign_type => blk: {
@@ -492,7 +558,9 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
                     // `type G<'a, T> = Guard<'a, T>` accepts what Guard does: nothing checks an alias's own bounds.
                     if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
                     const t = try instantiate(c, d, args);
-                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.field(t, .adt, .def), c.ts.field(t, .adt, .args));
+                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) {
+                        try calls.bounds(c, e, c.ts.field(t, .adt, .def), c.ts.field(t, .adt, .args));
+                    }
                     // `Flags::<T>::f`: a parameter's default, such as `T::Bits`, is behind its variable.
                     break :blk .{ .ty = try c.table.resolve(t), .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
@@ -536,7 +604,9 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
                     }
                     const fixed = c.ts.items(try fold.erase(c.ts, try c.q.identity(parent)));
                     if (fixed.len > c.ts.items(args).len) return error.ImplArgumentCount;
-                    for (fixed, c.ts.items(args)[0..fixed.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.ImplArguments;
+                    for (fixed, c.ts.items(args)[0..fixed.len]) |a, b| {
+                        if (!try eq(&c.table, a.term(), b.term())) return error.ImplArguments;
+                    }
                 },
                 else => return error.AssociatedParent,
             }
@@ -566,7 +636,13 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
 }
 
 /// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true, .infers = false };
+const none: hir.Path.Args = .{
+    .segment = 0,
+    .on_owner = true,
+    .explicit = &.{},
+    .inferred_lifetimes = true,
+    .infers = false,
+};
 
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
@@ -574,14 +650,18 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
         const result = try direct(c, e, d, subject);
         const args = c.resolution[@backingInt(e)].item.args;
 
-        const raw = if (p.base == .qualified) try supplied(c, e, tr, args, p.base.qualified.args orelse &none, .defaults) else try explicit(c, e, tr, args, ownerArgs(p) orelse return result);
+        const raw = if (p.base == .qualified)
+            try supplied(c, e, tr, args, p.base.qualified.args orelse &none, .defaults)
+        else
+            try explicit(c, e, tr, args, ownerArgs(p) orelse return result);
         try c.annotate(raw, .{ .args = e });
         return result;
     }
     return error.TraitValueMember;
 }
 
-/// The type that `p` names through associated types, as in `Self::Reader { .. }`. Null when its last segment is a variant.
+/// The type that `p` names through associated types, as in `Self::Reader { .. }`. Null when its last segment is a
+/// variant.
 pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?Base {
     if (p.rest.len == 0) return null;
     switch (p.base) {
@@ -589,9 +669,11 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?Base {
         .res => |r| switch (r) {
             .self_type => |d| if (c.q.kind(d) == .impl) {
                 const own = c.ts.get(try selfType(c, d));
-                if (own == .adt) for ((try c.q.adt(own.adt.def)).variants) |v| {
-                    if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
-                };
+                if (own == .adt) {
+                    for ((try c.q.adt(own.adt.def)).variants) |v| {
+                        if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
+                    }
+                }
             },
             .def => |d| if (c.q.kind(d) != .param_type) return null,
             else => return null,
@@ -624,7 +706,14 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
             trait = .{ .def = q.trait, .args = args };
             // The path ends at an item of another type, whose own arguments these are not.
-            named = .{ .def = q.trait, .args = try replaced(c, try supplied(c, e, q.trait, args, q.args orelse &none, .defaults), &.{.of(.ty, self.raw)}) };
+            named = .{
+                .def = q.trait,
+                .args = try replaced(
+                    c,
+                    try supplied(c, e, q.trait, args, q.args orelse &none, .defaults),
+                    &.{.of(.ty, self.raw)},
+                ),
+            };
             break :blk self;
         },
         else => blk: {
@@ -640,19 +729,40 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
             .param => {},
             else => return c.fault(e, .ambiguous_member_type, ty_, .err),
         };
-        const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, ty_, name, self_owner);
-        const from = if (named) |r| try paths.member(c.q, c.b.owner, r, name) else if (raw == ty_) m else try paths.inferred(c.q, c.b.owner, raw, name, self_owner);
+        const m = if (trait) |r|
+            try paths.member(c.q, c.b.owner, r, name)
+        else
+            try paths.inferred(c.q, c.b.owner, ty_, name, self_owner);
+        const from = if (named) |r|
+            try paths.member(c.q, c.b.owner, r, name)
+        else if (raw == ty_)
+            m
+        else
+            try paths.inferred(c.q, c.b.owner, raw, name, self_owner);
         if (from.def != m.def) return error.TraitSubject;
         trait = null;
         named = null;
         self_owner = null;
         const args = try calls.freshArgs(c, m.def);
         const prefix = c.ts.items(try fold.erase(c.ts, m.args));
-        for (prefix, c.ts.items(args)[0..prefix.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.TraitSubject;
-        const own = if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try explicit(c, e, m.def, args, syntax) else args else args;
+        for (prefix, c.ts.items(args)[0..prefix.len]) |a, b| {
+            if (!try eq(&c.table, a.term(), b.term())) return error.TraitSubject;
+        }
+        const own = if (i + 1 == names.len)
+            if (ownerArgs(p)) |syntax| try explicit(c, e, m.def, args, syntax) else args
+        else
+            args;
         subject = .{
-            .ty = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(args) } }),
-            .raw = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(try replaced(c, own, c.ts.items(from.args))) } }),
+            .ty = try c.ts.make(.{ .alias = .{
+                .kind = .projection,
+                .def = m.def,
+                .args = try c.table.resolve(args),
+            } }),
+            .raw = try c.ts.make(.{ .alias = .{
+                .kind = .projection,
+                .def = m.def,
+                .args = try c.table.resolve(try replaced(c, own, c.ts.items(from.args))),
+            } }),
         };
     }
     return subject;
@@ -683,7 +793,10 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
             else => return error.ExplicitPathOwner,
         }
     }
-    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
+    const written: Base = if (p.rest.len == 1)
+        try typeBase(c, e, p)
+    else
+        try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
     var base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
     // `Matrix::<T, <N as Add<U1>>::Output, <A as Alloc<..>>::Buf<T>>::new`: the values choose among the impls.
     if (c.ts.flags(written.ty).has_alias and base.isLocal()) {
@@ -710,7 +823,10 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         return c.fault(e, .no_method, base, .err);
     };
     const m = try attempt(c, &s, e, base, candidate, false, true) orelse return error.AssociatedProbeChanged;
-    try if (candidate.is_trait) c.annotate(try c.ts.list(&.{.of(.ty, written.raw)}), .{ .args = e }) else c.annotate(written.raw, .{ .owner = e });
+    try if (candidate.is_trait)
+        c.annotate(try c.ts.list(&.{.of(.ty, written.raw)}), .{ .args = e })
+    else
+        c.annotate(written.raw, .{ .owner = e });
     return resolved(c, e, candidate.item, m.args);
 }
 
@@ -719,7 +835,10 @@ pub fn isValue(q: anytype, d: Def) bool {
 }
 
 fn refuse(c: anytype, at: anytype, code: @import("../typed.zig").Code, found: T, expected: T) anyerror {
-    return if (@TypeOf(at) == hir.Pat) c.report(c.b.pat_origins[@backingInt(at)], code, found, expected) else c.fault(at, code, found, expected);
+    return if (@TypeOf(at) == hir.Pat)
+        c.report(c.b.pat_origins[@backingInt(at)], code, found, expected)
+    else
+        c.fault(at, code, found, expected);
 }
 
 /// Returns the arguments with the lifetimes that the source gives. `at` is the expression or the pattern that has them.
@@ -728,7 +847,14 @@ pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.P
 }
 
 /// `omitted`: what the types get where the source gives none.
-fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.Args, omitted: enum { inferred, defaults }) anyerror!T {
+fn supplied(
+    c: anytype,
+    at: anytype,
+    def: Def,
+    args: T,
+    syntax: *const hir.Path.Args,
+    omitted: enum { inferred, defaults },
+) anyerror!T {
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
     const raw = try c.a.dupe(ty.Arg, all);
@@ -792,7 +918,13 @@ fn constant(c: anytype, def: Def, expected: T) !T {
         .anon_const => {
             // Its owner can be written in another buffer than an argument that a macro expanded to.
             var context: @import("../../items/context.zig").Context = .{};
-            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.column(def, .place).node, expected);
+            return @import("../../items/lower.zig").constant(
+                c.q,
+                def,
+                &context,
+                c.q.column(def, .place).node,
+                expected,
+            );
         },
         else => return error.ExplicitConstArgument,
     }

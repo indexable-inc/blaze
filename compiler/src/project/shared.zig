@@ -5,7 +5,7 @@ const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
-const Reader = @import("files.zig").Reader;
+const Reader = files.Reader;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
 const Budget = @import("../fast/budget.zig").Budget;
@@ -13,6 +13,7 @@ const Common = session.Common;
 const Crate = names.Crate;
 const Io = std.Io;
 const A = std.mem.Allocator;
+const files = @import("files.zig");
 
 pub const Shared = struct {
     io: Io,
@@ -63,7 +64,15 @@ pub const Shared = struct {
         none.* = try .empty(a, library.symbols);
         const budget = try a.create(Budget);
         budget.* = .init(general, std.math.maxInt(usize));
-        return .{ .io = io, .a = general, .room = rooms.crates, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = rooms.common };
+        return .{
+            .io = io,
+            .a = general,
+            .room = rooms.crates,
+            .first = library.crates.items.len,
+            .none = none,
+            .budget = budget,
+            .common_room = rooms.common,
+        };
     }
 
     pub fn deinit(s: *Shared) void {
@@ -111,6 +120,7 @@ pub const Shared = struct {
             w.from = now();
             @atomicStore(u32, &w.on, 1, .release);
         }
+
         fn end(w: *Wait) void {
             w.ns += now() - w.from;
             @atomicStore(u32, &w.on, 0, .release);
@@ -160,16 +170,23 @@ pub const Shared = struct {
     };
 
     /// Builds what `plan` needs into `front`, and what another program built is taken as it is.
-    pub fn build(s: *Shared, plan: *session.Plan, keys: []const session.Key, front: *session.Session, reader: Reader, held: *Held) !void {
-        const previous = @import("files.zig").enter(reader);
-        defer _ = @import("files.zig").enter(previous);
+    pub fn build(
+        s: *Shared,
+        plan: *session.Plan,
+        keys: []const session.Key,
+        front: *session.Session,
+        reader: Reader,
+        held: *Held,
+    ) !void {
+        const previous = files.enter(reader);
+        defer _ = files.enter(previous);
         const mine = try front.a.alloc(?*Entry, plan.units.len);
         @memset(mine, null);
         for (plan.units, plan.needed, keys, 0..) |unit, need, key, i| {
             if (!need) continue;
             const e = try s.take(key, unit.dependencies, mine, held) orelse {
                 const claimed = held.entries.getLast();
-                _ = @import("files.zig").enter(reader.of(i));
+                _ = files.enter(reader.of(i));
                 s.make(claimed, plan, front, i) catch |err| {
                     s.forget(claimed, held);
                     return err;
@@ -185,7 +202,9 @@ pub const Shared = struct {
         plan.cursor = plan.units.len;
         // Programs seldom have the crates that nobody here depends on.
         var own: session.Common.Numbers = .full;
-        for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
+        for (plan.units, plan.needed) |unit, need| {
+            if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
+        }
         // A lane builds a second program for a crate that needs other features. The first one has ended by then.
         if (try s.join(held, &own)) |unused| unused.destroy();
         front.common = .{ .of = held.common.?, .own = own };
@@ -198,9 +217,11 @@ pub const Shared = struct {
         if (s.common) |c| if (c.full()) s.retire();
         const c = s.common orelse try Common.create(s.budget, s.common_room);
         s.common = c;
-        for (held.entries.items) |e| if (!own.isSet(e.id)) {
-            e.named = true;
-        };
+        for (held.entries.items) |e| {
+            if (!own.isSet(e.id)) {
+                e.named = true;
+            }
+        }
         return held.changeLocked(c);
     }
 
@@ -337,17 +358,39 @@ test "rust.session programs share the crates that they are built from" {
     const Unit = @import("../rust/package/mod.zig").Unit;
     const make = struct {
         fn unit(m: A, dir: []const u8, name: []const u8, deps: @FieldType(Unit, "dependencies")) !Unit {
-            return .{ .package = .{ .name = name, .version = "1.0.0", .dir = dir }, .target = .{ .kind = .lib, .name = name, .path = name }, .crate_name = name, .root = try std.fmt.allocPrint(m, "{s}/{s}.rs", .{ dir, name }), .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = deps, .build_script = null, .host = false, .harness = false };
+            return .{
+                .package = .{ .name = name, .version = "1.0.0", .dir = dir },
+                .target = .{ .kind = .lib, .name = name, .path = name },
+                .crate_name = name,
+                .root = try std.fmt.allocPrint(m, "{s}/{s}.rs", .{ dir, name }),
+                .edition = .rust2021,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = deps,
+                .build_script = null,
+                .host = false,
+                .harness = false,
+            };
         }
     }.unit;
     const low = try make(a, base, "low", &.{});
     const on_low: @FieldType(Unit, "dependencies") = &.{.{ .extern_name = "low", .unit = 0 }};
     const units = [_][]const Unit{
-        &.{ low, try make(a, base, "mid", on_low), try make(a, base, "top", &.{ .{ .extern_name = "low", .unit = 0 }, .{ .extern_name = "mid", .unit = 1 } }) },
+        &.{
+            low,
+            try make(a, base, "mid", on_low),
+            try make(a, base, "top", &.{ .{ .extern_name = "low", .unit = 0 }, .{ .extern_name = "mid", .unit = 1 } }),
+        },
         &.{ low, try make(a, base, "other", on_low) },
         &.{ low, try make(a, base, "absent", on_low) },
         &.{ low, try make(a, base, "mid", on_low) },
-        &.{ try make(a, base, "solo", &.{}), low, try make(a, base, "mid", &.{ .{ .extern_name = "low", .unit = 1 }, .{ .extern_name = "solo", .unit = 0 } }) },
+        &.{
+            try make(a, base, "solo", &.{}),
+            low,
+            try make(a, base, "mid", &.{ .{ .extern_name = "low", .unit = 1 }, .{ .extern_name = "solo", .unit = 0 } }),
+        },
     };
     var library = try session.Session.init(a, &.{});
     // With no room, each program frees what it does not use.

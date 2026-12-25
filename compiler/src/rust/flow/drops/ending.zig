@@ -47,24 +47,38 @@ pub fn lower(s: anytype, b: *const g.Body) !void {
     const ready = if (carrier != null) try returning(s.a, b) else null;
     var copies: Copies = .{};
     // All abandon calls must be in place before copying a cleanup chain.
-    for ([_]bool{ true, false }) |cleanup| for (0..count) |i| {
-        const block = s.blocks.items[i];
-        if (block.cleanup != cleanup or block.terminator != .drop or block.terminator.drop.shell) continue;
-        const d = block.terminator.drop;
-        const value = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
-        const item = s.facts.endings.get(value) orelse continue;
-        s.origin = block.origin;
-        // The implementation itself discharges self.
-        const receiver = s.b.owner == s.facts.end_receiver and @backingInt(d.place.local) == 1 and d.place.path.len == 0;
-        const replacement: g.Terminator = if (receiver) .{ .goto = d.target } else if (cleanup or s.facts.end_mode == .abandon)
-            try invoke(s, item.abandon, d, try s.fresh(.unit), d.target, d.unwind, cleanup)
-        else
-            try normal(s, &copies, item, d, output, if (ready != null and ready.?[i]) carrier else null);
-        s.blocks.items[i].terminator = replacement;
-    };
+    for ([_]bool{ true, false }) |cleanup| {
+        for (0..count) |i| {
+            const block = s.blocks.items[i];
+            if (block.cleanup != cleanup or block.terminator != .drop or block.terminator.drop.shell) continue;
+            const d = block.terminator.drop;
+            const value = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
+            const item = s.facts.endings.get(value) orelse continue;
+            s.origin = block.origin;
+            // The implementation itself discharges self.
+            const receiver = s.b.owner == s.facts.end_receiver and
+                @backingInt(d.place.local) == 1 and
+                d.place.path.len == 0;
+            const replacement: g.Terminator = if (receiver)
+                .{ .goto = d.target }
+            else if (cleanup or s.facts.end_mode == .abandon)
+                try invoke(s, item.abandon, d, try s.fresh(.unit), d.target, d.unwind, cleanup)
+            else
+                try normal(s, &copies, item, d, output, if (ready != null and ready.?[i]) carrier else null);
+            s.blocks.items[i].terminator = replacement;
+        }
+    }
 }
 
-fn invoke(s: anytype, method: T, d: Drop, dest: g.Place, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Terminator {
+fn invoke(
+    s: anytype,
+    method: T,
+    d: Drop,
+    dest: g.Place,
+    target: g.Block,
+    unwind: g.Unwind,
+    cleanup: bool,
+) !g.Terminator {
     var term = try call(s, method, d.place, dest, target, unwind);
     const t = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
     const wanted = s.facts.endings.get(t).?.context orelse return term;
@@ -83,7 +97,13 @@ fn invoke(s: anytype, method: T, d: Drop, dest: g.Place, target: g.Block, unwind
 fn call(s: anytype, method: T, arg: g.Place, dest: g.Place, target: g.Block, unwind: g.Unwind) !g.Terminator {
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     try s.operands.append(s.a, .{ .move = arg });
-    return .{ .call = .{ .callee = .{ .constant = .{ .ty = method, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = dest, .target = target, .unwind = unwind } };
+    return .{ .call = .{
+        .callee = .{ .constant = .{ .ty = method, .value = .zero_sized } },
+        .args = .{ .start = at, .len = 1 },
+        .dest = dest,
+        .target = target,
+        .unwind = unwind,
+    } };
 }
 
 fn payload(s: anytype, flow: g.Place, variant: u32, t: T) !g.Place {
@@ -92,7 +112,15 @@ fn payload(s: anytype, flow: g.Place, variant: u32, t: T) !g.Place {
     return .{ .local = flow.local, .path = .{ .start = at, .len = 2 } };
 }
 
-fn branch(s: anytype, tr: carriers.Try, arg: g.Place, flow: g.Place, yes: g.Block, no: g.Block, unwind: g.Unwind) !g.Terminator {
+fn branch(
+    s: anytype,
+    tr: carriers.Try,
+    arg: g.Place,
+    flow: g.Place,
+    yes: g.Block,
+    no: g.Block,
+    unwind: g.Unwind,
+) !g.Terminator {
     const at = std.math.cast(u32, s.targets.items.len) orelse return error.TooManyTargets;
     try s.targets.append(s.a, .{ .value = tr.proceed, .block = yes });
     const info = try s.solver.q.adt(s.ts.get(tr.flow).adt.def);
@@ -115,13 +143,19 @@ fn normal(s: anytype, copies: *Copies, item: Ending, d: Drop, output: T, carrier
         success = try s.append(try call(s, tr.from_output, prepared, .of(.ret), d.target, d.unwind), .{}, false);
         const residual = try payload(s, returned, tr.stop, tr.residual);
         const restore = try s.append(try call(s, tr.from_residual, residual, .of(.ret), failed, d.unwind), .{}, false);
-        abandon = try s.append(try invoke(s, item.abandon, d, try s.fresh(.unit), restore, d.unwind, false), .{}, false);
+        abandon = try s.append(
+            try invoke(s, item.abandon, d, try s.fresh(.unit), restore, d.unwind, false),
+            .{},
+            false,
+        );
     }
     var unwind = d.unwind;
-    if (carrier) |tr| if (s.facts.behavior.get(tr.success) == .drop) {
-        const tail = try s.tail(d.unwind) orelse return error.InvalidLoweredTerminator;
-        unwind = .{ .cleanup = try discard(s, prepared, tr.success, tail, .terminate, true) };
-    };
+    if (carrier) |tr| {
+        if (s.facts.behavior.get(tr.success) == .drop) {
+            const tail = try s.tail(d.unwind) orelse return error.InvalidLoweredTerminator;
+            unwind = .{ .cleanup = try discard(s, prepared, tr.success, tail, .terminate, true) };
+        }
+    }
     if (item.err != T.never) {
         const tr = try carriers.collect(try s.solving(), item.result) orelse return error.GapOperatorSignature;
         const flow = try s.fresh(tr.flow);
@@ -130,9 +164,11 @@ fn normal(s: anytype, copies: *Copies, item: Ending, d: Drop, output: T, carrier
         const args = try s.ts.list(&.{ .of(.ty, output), .of(.ty, tr.residual) });
         const method = try s.ts.make(.{ .fn_def = .{ .def = convert, .args = args } });
         failure = try s.append(try call(s, method, residual, .of(.ret), failed, d.unwind), .{}, false);
-        if (carrier) |outer| if (s.facts.behavior.get(outer.success) == .drop) {
-            failure = try discard(s, prepared, outer.success, failure, d.unwind, false);
-        };
+        if (carrier) |outer| {
+            if (s.facts.behavior.get(outer.success) == .drop) {
+                failure = try discard(s, prepared, outer.success, failure, d.unwind, false);
+            }
+        }
         success = try s.append(try branch(s, tr, result, flow, success, failure, unwind), .{}, false);
     }
     const finish = try invoke(s, item.finish, d, result, success, unwind, false);
@@ -160,6 +196,9 @@ fn discard(s: anytype, place: g.Place, t: T, target: g.Block, unwind: g.Unwind, 
         return head;
     }
     const d: Drop = .{ .place = place, .target = target, .unwind = unwind };
-    const term: g.Terminator = if (s.facts.endings.get(t)) |item| try invoke(s, item.abandon, d, try s.fresh(.unit), target, unwind, cleanup) else .{ .drop = d };
+    const term: g.Terminator = if (s.facts.endings.get(t)) |item|
+        try invoke(s, item.abandon, d, try s.fresh(.unit), target, unwind, cleanup)
+    else
+        .{ .drop = d };
     return s.append(term, .{}, cleanup);
 }

@@ -2,13 +2,12 @@
 const std = @import("std");
 const live = @import("../project/live_session.zig");
 const client = @import("../project/live_client.zig");
-const confined = @import("../project/confined.zig");
 const commands = @import("../project/commands.zig");
 const Rows = @import("../project/rows.zig").Rows;
-const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const backing = std.heap.page_allocator;
+const debug = std.debug;
 pub const supported = @import("../codegen/executable.zig").Target.host == .aarch64_macos;
 
 /// The first cell can be the first thing that a new installation runs. The process that the user started calls this and
@@ -21,7 +20,13 @@ pub fn needLibrary(io: Io) !void {
     var buffer: [256]u8 = undefined;
     var err = Io.File.stderr().writerStreaming(io, &buffer);
     const library = @import("../store/pins.zig").library;
-    @import("../project/inputs.zig").need(a, io, library, try @import("../rust/session.zig").pinned(a), &err.interface) catch |failure| {
+    @import("../project/inputs.zig").need(
+        a,
+        io,
+        library,
+        try @import("../rust/session.zig").pinned(a),
+        &err.interface,
+    ) catch |failure| {
         try err.interface.print("A cell needs {s}. The next cell tries again.\n", .{library.says});
         try err.interface.flush();
         return failure;
@@ -51,15 +56,15 @@ pub const Runtime = struct {
 };
 
 fn remove(io: Io, dir: S) void {
-    Io.Dir.cwd().deleteTree(io, dir) catch |err| std.debug.print("could not remove {s} ({t})\n", .{ dir, err });
+    Io.Dir.cwd().deleteTree(io, dir) catch |err| debug.print("could not remove {s} ({t})\n", .{ dir, err });
 }
 
 fn finish(host: *client.Client) void {
     const code = host.close() catch |err| {
-        std.debug.print("live host close failed ({t})\n", .{err});
+        debug.print("live host close failed ({t})\n", .{err});
         return;
     };
-    if (code != 0) std.debug.print("live host exited with {d}\n", .{code});
+    if (code != 0) debug.print("live host exited with {d}\n", .{code});
 }
 
 pub const Active = struct {
@@ -100,7 +105,7 @@ pub const Active = struct {
             if (err == error.ProtectedGrant or err == error.OutOfMemory) return err;
             return error.LiveUnavailable;
         };
-        errdefer _ = self.host.close() catch |err| std.debug.print("host cleanup failed ({t})\n", .{err});
+        errdefer _ = self.host.close() catch |err| debug.print("host cleanup failed ({t})\n", .{err});
         const state = self.host.state() catch return error.LiveUnavailable;
         if (state.status != .ok) return error.LiveUnavailable;
         return self;

@@ -7,9 +7,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Member = discover.Member;
 const eq = @import("../fast/command.zig").eq;
+const Io = std.Io;
 
-pub fn members(a: A, io: std.Io) ![]const Member {
-    const cwd = std.Io.Dir.cwd();
+pub fn members(a: A, io: Io) ![]const Member {
+    const cwd = Io.Dir.cwd();
     const graph = @import("../rust/package/mod.zig");
     var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
     if (try graph.locateProject(a, &cache, ".")) |location| {
@@ -29,7 +30,11 @@ pub fn members(a: A, io: std.Io) ![]const Member {
     for (ws.roots) |p| {
         if (!workspace.within(root, p.dir)) continue;
         const base = std.fs.path.basename(p.dir);
-        const short = if (eq(base, p.name) or (p.name.len > base.len and p.name[p.name.len - base.len - 1] == '-' and std.mem.endsWith(u8, p.name, base))) base else p.name;
+        const short = if (eq(base, p.name) or
+            (p.name.len > base.len and p.name[p.name.len - base.len - 1] == '-' and std.mem.endsWith(u8, p.name, base)))
+            base
+        else
+            p.name;
         const reserved = @import("../rust/package/project.zig").reserved(try normalized(a, short));
         var m: Member = .{ .short = if (reserved) p.name else short, .name = p.name, .dir = p.dir };
         var bins: usize = 0;
@@ -53,9 +58,11 @@ pub fn members(a: A, io: std.Io) ![]const Member {
         if (!slot.found_existing) slot.value_ptr.* = 0;
         slot.value_ptr.* += 1;
     }
-    for (out.items) |*m| if (counts.get(try normalized(a, m.short)).? > 1) {
-        m.short = m.name;
-    };
+    for (out.items) |*m| {
+        if (counts.get(try normalized(a, m.short)).? > 1) {
+            m.short = m.name;
+        }
+    }
     return out.items;
 }
 
@@ -69,7 +76,9 @@ test "a package has the same qualified name after an area move" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const all = [_]Member{.{ .name = "tools-ink-pen", .short = "ink-pen", .dir = "packages/draw/ink-pen" }};
-    for ([_]S{ "ink_pen", "tools_ink_pen" }) |name| try std.testing.expectEqualStrings(all[0].dir, (try find(arena.allocator(), &all, name)).?.dir);
+    for ([_]S{ "ink_pen", "tools_ink_pen" }) |name| {
+        try std.testing.expectEqualStrings(all[0].dir, (try find(arena.allocator(), &all, name)).?.dir);
+    }
 }
 
 const lexer = @import("../rust/syntax/lexer.zig");
@@ -99,7 +108,7 @@ fn near(a: A, all: []const Member, name: S) !S {
 
 /// Keep expression arguments in source, including nested calls and literals.
 /// A standalone call with no data can use the reflected grant adapter.
-pub fn plan(a: A, io: std.Io, text: S) !?Plan {
+pub fn plan(a: A, io: Io, text: S) !?Plan {
     if (text.len == 0) return null;
     if (std.mem.find(u8, text, "::") == null) {
         if (!std.ascii.isAlphabetic(text[0]) and text[0] != '_') return null;
@@ -119,7 +128,7 @@ pub fn plan(a: A, io: std.Io, text: S) !?Plan {
     }
     var index: ?[]const Member = null;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var deps: std.Io.Writer.Allocating = .init(a);
+    var deps: Io.Writer.Allocating = .init(a);
     var hint: S = "";
     for (tags, 0..) |tag, i| {
         if (tag != .ident or tags[i + 1] != .colon_colon or (i != 0 and tags[i - 1] == .colon_colon)) continue;

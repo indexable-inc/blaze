@@ -3,7 +3,8 @@
 pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// What `all` uses beyond stable Rust.
-pub const features = "#![feature(specialization, c_variadic, const_raw_ptr_comparison, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
+pub const features =
+    "#![feature(specialization, c_variadic, const_raw_ptr_comparison, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "stringify", .body =
@@ -96,7 +97,10 @@ pub const whole = [_]Program{
     \\    assert_eq!(line(), "x", "{}", line());
     \\}
     },
-    .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    .{
+        .name = "panics",
+        .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n",
+    },
     .{ .name = "tasks", .body =
     \\use std::{cell::{Cell, RefCell}, collections::VecDeque, future::{poll_fn, Future}, pin::{pin, Pin}, rc::Rc, sync::{atomic::{AtomicU32, Ordering}, Arc}, task::{Context, Poll, Wake, Waker}};
     \\struct Loud(&'static str);
@@ -407,7 +411,10 @@ pub const all = [_]Program{
     \\    all::<!>(Err(30)) + all(Ok(4u8)) + either(Ok(7)) + text.len() as i32
     \\}
     },
-    .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{
+        .name = "constant_checks",
+        .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }",
+    },
     .{ .name = "wide_tags", .body =
     \\#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] #[repr(u128)] enum Far { A = 5, B = 5 | 1 << 100, C = 9 << 64, D }
     \\#[derive(Clone, PartialEq)] #[repr(i128)] enum Deep { Low(u8) = -(1 << 90), Mid { a: u64, b: u16 } = -1, High([u8; 3]) = 1 << 70 }
@@ -459,9 +466,18 @@ pub const all = [_]Program{
     \\    h.size + (both(p) == x.as_ptr() as usize) as i32 + (back == p) as i32 * 2 + size_of::<&Head>() as i32
     \\}
     },
-    .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
-    .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
-    .{ .name = "swap", .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }" },
+    .{
+        .name = "unwrap_or",
+        .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }",
+    },
+    .{
+        .name = "wrapping",
+        .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }",
+    },
+    .{
+        .name = "swap",
+        .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }",
+    },
     .{ .name = "inline_const", .body =
     \\struct Of<T, const N: usize>(T);
     \\const fn add(a: usize, b: usize) -> usize { a * 3 + b }
@@ -490,14 +506,32 @@ pub const all = [_]Program{
     \\    (Of([0u32; 3]).split::<u64>() * 3 ^ a.len() + b.len() * 8 + c.len()) as i32
     \\}
     },
-    .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
+    .{
+        .name = "checked",
+        .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }",
+    },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
-    .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
-    .{ .name = "valued_enum", .body = "#[repr(u8)] #[derive(Clone, Copy, PartialEq)] enum Load<V, const N: usize> { Clear([V; N]) = 3, Keep = 4, Any = 10 } fn tag<V: Copy, const N: usize>(x: &Load<V, N>) -> i32 { unsafe { *(x as *const _ as *const u8) as i32 } } fn run() -> i32 { let c: Load<u16, 2> = Load::Clear([1, 2]); let k: Load<Box<u8>, 0> = Load::Keep; let k = std::mem::discriminant(&k) == std::mem::discriminant(&Load::Keep); tag(&c) + tag(&Load::<u8, 1>::Any) + size_of_val(&c) as i32 + k as i32 }" },
-    .{ .name = "enum_values_from_its_variants", .body = "#[repr(i8)] #[derive(Clone, Copy, PartialEq)] enum E { A = -3, B, C = E::A as i8 * 4 + E::B as u8 as i8, D = Self::C as i8 + 9, F } #[derive(Clone, Copy)] enum N { Z, Y = N::Z as isize + 5 } fn run() -> i32 { let e = [E::A, E::B, E::C, E::D, E::F]; let mut h = 0; for x in e { h = h * 3 + x as i32; } h ^ E::F as i32 ^ (N::Y as i32) << 3 ^ N::Z as i32 ^ (e[2] == E::C) as i32 }" },
-    .{ .name = "deref_seventy_five_times", .body = "struct W<T>(T); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } } type A<T> = W<W<W<W<W<T>>>>>; type B<T> = A<A<A<A<A<T>>>>>; trait Make { fn make() -> Self; } impl<T: Make> Make for W<T> { fn make() -> Self { W(T::make()) } } struct Last { v: i32 } impl Make for Last { fn make() -> Self { Last { v: 5 } } } impl Last { fn seen(&self) -> i32 { self.v + 1 } } fn at(x: &Last) -> i32 { x.v } fn run() -> i32 { let x: B<B<B<Last>>> = Make::make(); x.seen() * 100 + x.v * 10 + at(&x) }" },
+    .{
+        .name = "size_of",
+        .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }",
+    },
+    .{
+        .name = "valued_enum",
+        .body = "#[repr(u8)] #[derive(Clone, Copy, PartialEq)] enum Load<V, const N: usize> { Clear([V; N]) = 3, Keep = 4, Any = 10 } fn tag<V: Copy, const N: usize>(x: &Load<V, N>) -> i32 { unsafe { *(x as *const _ as *const u8) as i32 } } fn run() -> i32 { let c: Load<u16, 2> = Load::Clear([1, 2]); let k: Load<Box<u8>, 0> = Load::Keep; let k = std::mem::discriminant(&k) == std::mem::discriminant(&Load::Keep); tag(&c) + tag(&Load::<u8, 1>::Any) + size_of_val(&c) as i32 + k as i32 }",
+    },
+    .{
+        .name = "enum_values_from_its_variants",
+        .body = "#[repr(i8)] #[derive(Clone, Copy, PartialEq)] enum E { A = -3, B, C = E::A as i8 * 4 + E::B as u8 as i8, D = Self::C as i8 + 9, F } #[derive(Clone, Copy)] enum N { Z, Y = N::Z as isize + 5 } fn run() -> i32 { let e = [E::A, E::B, E::C, E::D, E::F]; let mut h = 0; for x in e { h = h * 3 + x as i32; } h ^ E::F as i32 ^ (N::Y as i32) << 3 ^ N::Z as i32 ^ (e[2] == E::C) as i32 }",
+    },
+    .{
+        .name = "deref_seventy_five_times",
+        .body = "struct W<T>(T); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } } type A<T> = W<W<W<W<W<T>>>>>; type B<T> = A<A<A<A<A<T>>>>>; trait Make { fn make() -> Self; } impl<T: Make> Make for W<T> { fn make() -> Self { W(T::make()) } } struct Last { v: i32 } impl Make for Last { fn make() -> Self { Last { v: 5 } } } impl Last { fn seen(&self) -> i32 { self.v + 1 } } fn at(x: &Last) -> i32 { x.v } fn run() -> i32 { let x: B<B<B<Last>>> = Make::make(); x.seen() * 100 + x.v * 10 + at(&x) }",
+    },
     // Only `Fail<R>` says what R is, and `R::Done` beside it waits for that.
-    .{ .name = "role_from_a_closures_error", .body = "trait Role { type Done; type Io; fn code(self) -> i32; } struct Fail<R: Role>(R); struct Left; struct Right; impl Role for Left { type Done = i32; type Io = u8; fn code(self) -> i32 { 3 } } impl Role for Right { type Done = (); type Io = u16; fn code(self) -> i32 { 5 } } trait Small {} impl Small for u8 {} impl Small for u16 {} trait Step { type Out; fn step(self) -> Self::Out; } struct Start<F>(F); impl<R, F> Step for Start<F> where R: Role, R::Io: Small, F: FnOnce(u8) -> Result<R::Done, Fail<R>> { type Out = Result<R::Done, Fail<R>>; fn step(self) -> Self::Out { (self.0)(7) } } fn drive<S: Step>(s: S) -> S::Out { s.step() } fn run() -> i32 { let n = 4; let a = drive(Start(move |x: u8| -> Result<i32, Fail<Left>> { Ok(x as i32 * n) })); let b = drive(Start(|_: u8| -> Result<(), Fail<Right>> { Err(Fail(Right)) })); let a = match a { Ok(v) => v, Err(f) => f.0.code() }; let b = match b { Ok(()) => 0, Err(f) => f.0.code() }; a * 2 + b }" },
+    .{
+        .name = "role_from_a_closures_error",
+        .body = "trait Role { type Done; type Io; fn code(self) -> i32; } struct Fail<R: Role>(R); struct Left; struct Right; impl Role for Left { type Done = i32; type Io = u8; fn code(self) -> i32 { 3 } } impl Role for Right { type Done = (); type Io = u16; fn code(self) -> i32 { 5 } } trait Small {} impl Small for u8 {} impl Small for u16 {} trait Step { type Out; fn step(self) -> Self::Out; } struct Start<F>(F); impl<R, F> Step for Start<F> where R: Role, R::Io: Small, F: FnOnce(u8) -> Result<R::Done, Fail<R>> { type Out = Result<R::Done, Fail<R>>; fn step(self) -> Self::Out { (self.0)(7) } } fn drive<S: Step>(s: S) -> S::Out { s.step() } fn run() -> i32 { let n = 4; let a = drive(Start(move |x: u8| -> Result<i32, Fail<Left>> { Ok(x as i32 * n) })); let b = drive(Start(|_: u8| -> Result<(), Fail<Right>> { Err(Fail(Right)) })); let a = match a { Ok(v) => v, Err(f) => f.0.code() }; let b = match b { Ok(()) => 0, Err(f) => f.0.code() }; a * 2 + b }",
+    },
     .{ .name = "caller", .body =
     \\use core::panic::Location;
     \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }

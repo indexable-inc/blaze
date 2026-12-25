@@ -16,15 +16,31 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
     var parts: std.ArrayList(T) = .empty;
     for (adt.variants, 0..) |v, i| {
         const variant: u32 = @intCast(i);
-        if (first) |base| b.targets.items[base + i].block = @fromBackingInt(std.math.cast(u32, b.blocks.items.len) orelse return error.TooManyGlueBlocks);
+        if (first) |base| {
+            b.targets.items[base + i].block = @fromBackingInt(std.math.cast(u32, b.blocks.items.len) orelse
+                return error.TooManyGlueBlocks);
+        }
         parts.clearRetainingCapacity();
         for (v.fields) |id| try parts.append(b.a, try queue.concrete(try queue.q.typeOf(id), a.args));
-        try fields(b, queue, key, out, self, parts.items, if (first != null) variant else null, .{ .adt = .{ .def = a.def, .variant = variant, .args = a.args } });
+        try fields(b, queue, key, out, self, parts.items, if (first != null) variant else null, .{ .adt = .{
+            .def = a.def,
+            .variant = variant,
+            .args = a.args,
+        } });
     }
     try b.finish(queue, key, 1);
 }
 
-pub fn fields(b: anytype, queue: anytype, key: T, out: g.Local, self: g.Local, parts: []const T, variant: ?u32, kind: g.Aggregate) !void {
+pub fn fields(
+    b: anytype,
+    queue: anytype,
+    key: T,
+    out: g.Local,
+    self: g.Local,
+    parts: []const T,
+    variant: ?u32,
+    kind: g.Aggregate,
+) !void {
     const ts = queue.ts;
     const method = ts.get(key).fn_def.def;
     const base = b.blocks.items.len;
@@ -47,7 +63,10 @@ pub fn fields(b: anytype, queue: anytype, key: T, out: g.Local, self: g.Local, p
             .args = .{ .start = @intCast(start + i), .len = 1 },
             .dest = .of(result),
             .target = @fromBackingInt(@intCast(base + i + 1)),
-            .unwind = if (b.unwind == .resume_ and i != 0) .{ .cleanup = @fromBackingInt(@intCast(base + n + i)) } else b.unwind,
+            .unwind = if (b.unwind == .resume_ and i != 0)
+                .{ .cleanup = @fromBackingInt(@intCast(base + n + i)) }
+            else
+                b.unwind,
         } });
     }
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
@@ -57,7 +76,9 @@ pub fn fields(b: anytype, queue: anytype, key: T, out: g.Local, self: g.Local, p
     try b.end(.return_);
     // When clone i unwinds only [0, i) own values. Drop them last first.
     if (b.unwind == .resume_ and n > 1) {
-        for (values[0 .. n - 1], 0..) |value, i| try b.dropUnwinding(value.move.local, if (i == 0) base + 2 * n else base + n + i);
+        for (values[0 .. n - 1], 0..) |value, i| {
+            try b.dropUnwinding(value.move.local, if (i == 0) base + 2 * n else base + n + i);
+        }
         try b.resumeUnwinding();
     }
 }

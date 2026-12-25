@@ -13,6 +13,8 @@ const DomInfo = ssa.DomInfo;
 const computeRpo = ssa.computeRpo;
 const OptStats = @import("pipeline.zig").OptStats;
 const Added = @import("scalar.zig").Added;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const mem = std.mem;
 
 const BlockOrder = struct {
     order: []BlockId = &.{},
@@ -67,7 +69,15 @@ fn guardedCall(f: *const Function, b: BlockId) bool {
     return false;
 }
 
-fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool, depth: []const u32) !Bitset {
+fn coldBlocks(
+    scratch: Allocator,
+    func: *const Function,
+    callees: ssa.CalleeFacts,
+    rpo: []const BlockId,
+    queue: []BlockId,
+    sink_returns: bool,
+    depth: []const u32,
+) !Bitset {
     const blocks = func.blocks.items;
     const cold = try Bitset.init(scratch, blocks.len);
     var seeded = false;
@@ -78,7 +88,12 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
             cold.set(term.rhs);
             seeded = true;
         }
-        if (b != 0 and (term.op == .trap or (sink_returns and term.op == .ret) or func.isColdBlock(b, callees) or (depth[b] != 0 and guardedCall(func, b)))) {
+        if (b != 0 and
+            (term.op == .trap or
+                (sink_returns and term.op == .ret) or
+                func.isColdBlock(b, callees) or
+                (depth[b] != 0 and guardedCall(func, b))))
+        {
             cold.set(b);
             seeded = true;
         }
@@ -127,7 +142,14 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
     return cold;
 }
 
-fn computeLoopRpo(scratch: Allocator, func: *const Function, cold: Bitset, loop_depth: []const u32, rpo_order: []u32, rpo_num: []u32) !usize {
+fn computeLoopRpo(
+    scratch: Allocator,
+    func: *const Function,
+    cold: Bitset,
+    loop_depth: []const u32,
+    rpo_order: []u32,
+    rpo_num: []u32,
+) !usize {
     const n_blocks = func.blocks.items.len;
     @memset(rpo_num, NONE);
     if (n_blocks == 0) return 0;
@@ -173,12 +195,18 @@ fn computeLoopRpo(scratch: Allocator, func: *const Function, cold: Bitset, loop_
         rpo_order[count] = frame.block;
         count += 1;
     }
-    std.mem.reverse(u32, rpo_order[0..count]);
+    mem.reverse(u32, rpo_order[0..count]);
     for (rpo_order[0..count], 0..) |block, i| rpo_num[block] = @intCast(i);
     return count;
 }
 
-fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, dom_opt: ?DomInfo, sink_returns: bool) !BlockOrder {
+fn computeHotColdBlockOrder(
+    scratch: Allocator,
+    func: *const Function,
+    callees: ssa.CalleeFacts,
+    dom_opt: ?DomInfo,
+    sink_returns: bool,
+) !BlockOrder {
     const n = func.blocks.items.len;
     if (n < 2) return .{};
     const order = try scratch.alloc(BlockId, n);
@@ -274,7 +302,12 @@ fn coveredLoads(scratch: Allocator, func: *const Function, canonical: []const Va
                     continue;
                 },
             }
-            const x: Near = .{ .ptr = canonical[lhss[i]], .from = rhss[i], .to = @as(u64, rhss[i]) + op.accessWidth(), .id = @intCast(i) };
+            const x: Near = .{
+                .ptr = canonical[lhss[i]],
+                .from = rhss[i],
+                .to = @as(u64, rhss[i]) + op.accessWidth(),
+                .id = @intCast(i),
+            };
             // Of two that cover each other the first one stays. So one is left of any number of them.
             const twice = for (near[0..len]) |y| {
                 if (y.ptr == x.ptr and y.from <= x.from and x.to <= y.to) break true;
@@ -320,7 +353,7 @@ pub fn compactAndDce(
 
     const live = try Bitset.init(scratch, total_n);
 
-    var worklist: std.ArrayListUnmanaged(ValueId) = .empty;
+    var worklist: ArrayListUnmanaged(ValueId) = .empty;
     try worklist.ensureTotalCapacity(scratch, total_n);
 
     const ops = func.insts.items(.op);
@@ -329,7 +362,7 @@ pub fn compactAndDce(
     const auxs = func.insts.items(.aux);
 
     const mark = struct {
-        inline fn f(lv: Bitset, wl: *std.ArrayListUnmanaged(ValueId), canon: []const ValueId, v_in: ValueId) void {
+        inline fn f(lv: Bitset, wl: *ArrayListUnmanaged(ValueId), canon: []const ValueId, v_in: ValueId) void {
             if (v_in == NONE or v_in >= lv.bit_len) return;
             var v = v_in;
             while (canon[v] != v) v = canon[v];
@@ -354,7 +387,11 @@ pub fn compactAndDce(
             .barrier => {},
         };
         const store_width: u32 = if (op.isStore()) op.accessWidth() else 0;
-        if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
+        if (store_width != 0 and
+            has_stack_alloc and
+            local.get(lhss[i]) and
+            @as(u64, auxs[i]) + store_width <= lhss[lhss[i]])
+        {
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
@@ -392,7 +429,12 @@ pub fn compactAndDce(
             if (x.op != .const_u64) for ([_]ValueId{ x.lhs, x.rhs }) |v| mark(live, &worklist, canonical, v);
             continue;
         }
-        if (ops[id] == .load8 or ops[id] == .load16 or ops[id] == .load32 or ops[id] == .load64 or ops[id] == .load128) {
+        if (ops[id] == .load8 or
+            ops[id] == .load16 or
+            ops[id] == .load32 or
+            ops[id] == .load64 or
+            ops[id] == .load128)
+        {
             const slot = lhss[id];
             if (has_stack_alloc and local.get(slot)) {
                 var store = links[slot];
@@ -425,7 +467,10 @@ pub fn compactAndDce(
         }
     }
 
-    const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, callees, dom_opt, false) else .{};
+    const layout: BlockOrder = if (hot_cold_layout)
+        try computeHotColdBlockOrder(scratch, func, callees, dom_opt, false)
+    else
+        .{};
     if (layout.order.len != 0) stats.blocks_reordered += 1;
     return emitCompact(allocator, scratch, func, added, canonical, live, layout, trace);
 }
@@ -437,7 +482,16 @@ fn place(to: *std.MultiArrayList(Inst), remap: []ValueId, live: Bitset, x: Inst,
     to.appendAssumeCapacity(x);
 }
 
-fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, added: []const Added, canonical: []const ValueId, live: Bitset, layout: BlockOrder, trace: ?*Trace) !u32 {
+fn emitCompact(
+    allocator: Allocator,
+    scratch: Allocator,
+    func: *Function,
+    added: []const Added,
+    canonical: []const ValueId,
+    live: Bitset,
+    layout: BlockOrder,
+    trace: ?*Trace,
+) !u32 {
     const orig_n = func.insts.len;
     const total_n = canonical.len;
     const ops = func.insts.items(.op);
@@ -472,9 +526,9 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, added:
     const dest = if (stage) scratch else allocator;
     errdefer if (!in_place and !reuse) new_insts.deinit(dest);
 
-    var new_phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty;
+    var new_phi_incomings: ArrayListUnmanaged(PhiIncoming) = .empty;
     errdefer new_phi_incomings.deinit(scratch);
-    var new_call_args: std.ArrayListUnmanaged(ValueId) = .empty;
+    var new_call_args: ArrayListUnmanaged(ValueId) = .empty;
     errdefer new_call_args.deinit(scratch);
     if (in_place) {
         new_insts = func.insts;
@@ -571,7 +625,9 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, added:
                 const old_start = n_lhss[idx];
                 const count = n_rhss[idx];
                 if (in_place) {
-                    for (func.phi_incomings.items[old_start .. old_start + count]) |*inc| inc.value = resolveNew(canonical, remap, inc.value);
+                    for (func.phi_incomings.items[old_start .. old_start + count]) |*inc| {
+                        inc.value = resolveNew(canonical, remap, inc.value);
+                    }
                     continue;
                 }
                 const new_start: u32 = @intCast(new_phi_incomings.items.len);
@@ -588,7 +644,9 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, added:
                 const old_start = n_lhss[idx];
                 const argc = n_rhss[idx];
                 if (in_place) {
-                    for (func.call_args.items[old_start .. old_start + argc]) |*arg| arg.* = resolveNew(canonical, remap, arg.*);
+                    for (func.call_args.items[old_start .. old_start + argc]) |*arg| {
+                        arg.* = resolveNew(canonical, remap, arg.*);
+                    }
                     continue;
                 }
                 const new_start: u32 = @intCast(new_call_args.items.len);
@@ -684,41 +742,48 @@ test "a load that nobody reads goes where another one fails for it" {
     const t = std.testing;
     const a = t.allocator;
     const Between = enum { nothing, store, call, division };
-    for ([_]Between{ .nothing, .store, .call, .division }) |between| for ([_]bool{ false, true }) |wide_first| {
-        var b = try ssa.SsaBuilder.init(a, "covered", &.{ .ptr, .ptr, .u64 }, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const p = try b.param(0);
-        const q = try b.param(1);
-        const x = try b.param(2);
-        var wide: ValueId = NONE;
-        if (wide_first) wide = try b.load64(p, 8);
-        // The one at 12 is covered by `wide` alone. The one at 8 is also covered by the one at 4, which reaches past `wide`.
-        if (!wide_first) for ([_]u32{ 8, 12 }) |at| {
-            _ = try b.load32(p, at);
-        };
-        if (!wide_first) _ = try b.load64(p, 4);
-        switch (between) {
-            .nothing => {},
-            .store => try b.store64(q, x, 0),
-            .call => _ = try b.call(0, .u64, &.{p}),
-            .division => _ = try b.binop(.udiv, .u64, x, x),
+    for ([_]Between{ .nothing, .store, .call, .division }) |between| {
+        for ([_]bool{ false, true }) |wide_first| {
+            var b = try ssa.SsaBuilder.init(a, "covered", &.{ .ptr, .ptr, .u64 }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            const q = try b.param(1);
+            const x = try b.param(2);
+            var wide: ValueId = NONE;
+            if (wide_first) wide = try b.load64(p, 8);
+            // The one at 12 is covered by `wide` alone. The one at 8 is also covered by the one at 4, which reaches
+            // past `wide`.
+            if (!wide_first) {
+                for ([_]u32{ 8, 12 }) |at| {
+                    _ = try b.load32(p, at);
+                }
+            }
+            if (!wide_first) _ = try b.load64(p, 4);
+            switch (between) {
+                .nothing => {},
+                .store => try b.store64(q, x, 0),
+                .call => _ = try b.call(0, .u64, &.{p}),
+                .division => _ = try b.binop(.udiv, .u64, x, x),
+            }
+            if (!wide_first) wide = try b.load64(p, 8);
+            if (wide_first) {
+                for ([_]u32{ 8, 12 }) |at| {
+                    _ = try b.load32(p, at);
+                }
+            }
+            if (wide_first) _ = try b.load64(p, 4);
+            _ = try b.load8(q, 8);
+            try b.ret(wide);
+            var f = try b.finish();
+            defer f.deinit(a);
+            _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+            const ops = f.insts.items(.op);
+            try t.expectEqual(@as(usize, if (between == .nothing) 0 else 1), mem.countScalar(ssa.Op, ops, .load32));
+            try t.expectEqual(2, mem.countScalar(ssa.Op, ops, .load64));
+            try t.expectEqual(1, mem.countScalar(ssa.Op, ops, .load8));
         }
-        if (!wide_first) wide = try b.load64(p, 8);
-        if (wide_first) for ([_]u32{ 8, 12 }) |at| {
-            _ = try b.load32(p, at);
-        };
-        if (wide_first) _ = try b.load64(p, 4);
-        _ = try b.load8(q, 8);
-        try b.ret(wide);
-        var f = try b.finish();
-        defer f.deinit(a);
-        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
-        const ops = f.insts.items(.op);
-        try t.expectEqual(@as(usize, if (between == .nothing) 0 else 1), std.mem.countScalar(ssa.Op, ops, .load32));
-        try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .load64));
-        try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load8));
-    };
+    }
 }
 
 test "of loads that nobody reads and that take the same bytes one is left" {
@@ -733,5 +798,5 @@ test "of loads that nobody reads and that take the same bytes one is left" {
     var f = try b.finish();
     defer f.deinit(a);
     _ = try @import("pipeline.zig").optimizeFunc(a, &f);
-    try t.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load32));
+    try t.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .load32));
 }

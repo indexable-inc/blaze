@@ -69,7 +69,8 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
         const tree = &q.src(d, place).tree;
         if (tree.tag(place.node) == .clause) {
             const clause = tree.as(.clause, place.node);
-            const bits = effect.clause(q.db.symbols, q.src(d, place).tokens, clause.words) catch return error.GapEffectArguments;
+            const bits = effect.clause(q.db.symbols, q.src(d, place).tokens, clause.words) catch
+                return error.GapEffectArguments;
             result.add(switch (clause.kind) {
                 .never => .limit,
                 .may => .may,
@@ -96,7 +97,8 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
         if (tags.len == 0 or tags[0] != .l_paren) return error.GapEffectArguments;
         switch (m) {
             .limit, .may => {
-                const list = effect.arguments(q.db.symbols, q.src(d, place).tokens, attr.args, m) catch return error.GapEffectArguments;
+                const list = effect.arguments(q.db.symbols, q.src(d, place).tokens, attr.args, m) catch
+                    return error.GapEffectArguments;
                 const bits = list.bits;
                 if (list.trust) |at| {
                     if (q.kind(d) == .module) return error.GapEffectArguments;
@@ -111,10 +113,18 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
             .footprint => {
                 if (result.footprint != null or tags.len < 3 or tags[1] != .ident or tags[2] != .comma)
                     return error.GapEffectArguments;
-                result.footprint = std.meta.stringToEnum(effect.Footprint, q.text(words.at(i + 1))) orelse return error.GapEffectArguments;
+                result.footprint = std.meta.stringToEnum(effect.Footprint, q.text(words.at(i + 1))) orelse
+                    return error.GapEffectArguments;
                 try trustReason(q, words, i + 3, tags[3..]);
             },
-            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect, .module => return error.GapEffectArguments,
+            .sans_io,
+            .linear,
+            .consumes,
+            .must_handle,
+            .drop_with,
+            .reflect,
+            .module,
+            => return error.GapEffectArguments,
         }
     }
     return result;
@@ -125,7 +135,11 @@ fn trustReason(q: anytype, words: anytype, i: usize, tags: anytype) !void {
         !std.mem.eql(u8, q.text(words.at(i)), "trusted") or tags[1] != .eq or
         (tags[2] != .str_lit and tags[2] != .raw_str_lit) or tags[3] != .r_paren)
         return error.GapEffectArguments;
-    const reason = @import("../syntax/lexer.zig").unescapeStringLit(q.a, q.text(words.at(i + 2)), @fromBackingInt(@backingInt(tags[2]))) catch |err| switch (err) {
+    const reason = @import("../syntax/lexer.zig").unescapeStringLit(
+        q.a,
+        q.text(words.at(i + 2)),
+        @fromBackingInt(@backingInt(tags[2])),
+    ) catch |err| switch (err) {
         error.InvalidLiteral => return error.GapEffectArguments,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -165,13 +179,18 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
         if (range.start != range.end) allowed &= try written(q, d, range);
     }
     const crate = q.db.crates.inReuseKey()[d.crate];
-    if (!foreign) if (q.parent(d)) |p| {
-        // Tests may report what they saw. Other inherited limits still cover migrated promises.
-        const reporting: Row = if ((node == .item_fn and node.item_fn.flags.runner) or tested(q, d)) effect.bit(.io) else 0;
-        const inherited = (try within(q, p) | crate.options.limit.bits) & ~(attrs.exceptions | reporting);
-        allowed &= ~inherited;
-        trusted &= ~inherited;
-    };
+    if (!foreign) {
+        if (q.parent(d)) |p| {
+            // Tests may report what they saw. Other inherited limits still cover migrated promises.
+            const reporting: Row = if ((node == .item_fn and node.item_fn.flags.runner) or tested(q, d))
+                effect.bit(.io)
+            else
+                0;
+            const inherited = (try within(q, p) | crate.options.limit.bits) & ~(attrs.exceptions | reporting);
+            allowed &= ~inherited;
+            trusted &= ~inherited;
+        }
+    }
     return .{ .allowed = allowed, .trusted = trusted };
 }
 

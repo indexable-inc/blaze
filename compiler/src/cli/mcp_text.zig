@@ -2,6 +2,9 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const S = []const u8;
+const fmt = std.fmt;
+const mem = std.mem;
+const unicode = std.unicode;
 
 /// The only documentation that a model gets. `zig build test-mcp` runs each line of the examples.
 pub const description =
@@ -31,9 +34,9 @@ pub const examples =
 
 /// The description, and how this server was started.
 pub fn describe(a: A, limit: u32, grants: []const S) !S {
-    const base = try std.fmt.allocPrint(a, "{s} A cell is stopped after {d} s.", .{ description, limit });
+    const base = try fmt.allocPrint(a, "{s} A cell is stopped after {d} s.", .{ description, limit });
     if (grants.len == 0) return base;
-    return std.fmt.allocPrint(a, "{s}\n\nThis server was also given: {s}.", .{ base, try std.mem.join(a, ", ", grants) });
+    return fmt.allocPrint(a, "{s}\n\nThis server was also given: {s}.", .{ base, try mem.join(a, ", ", grants) });
 }
 
 /// Keeps the start and the end of an output of any length. The bytes may come in any pieces.
@@ -47,7 +50,7 @@ pub const Clip = struct {
     rows: u64 = 0,
 
     pub fn add(c: *Clip, bytes: S) void {
-        c.rows += std.mem.countScalar(u8, bytes, '\n');
+        c.rows += mem.countScalar(u8, bytes, '\n');
         var rest = bytes;
         if (c.len < head_size) {
             const n: usize = @min(rest.len, head_size - @as(usize, @intCast(c.len)));
@@ -71,14 +74,24 @@ pub const Clip = struct {
         var tail: std.ArrayList(u8) = .empty;
         const kept: usize = @intCast(@min(beyond, tail_size));
         for (0..kept) |i| try tail.append(a, c.tail[@intCast((beyond - kept + i) % tail_size)]);
-        if (beyond <= tail_size) return std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf8(try std.mem.concat(a, u8, &.{ head, tail.items }))});
+        if (beyond <= tail_size) {
+            return fmt.allocPrint(a, "{f}", .{unicode.fmtUtf8(try mem.concat(a, u8, &.{ head, tail.items }))});
+        }
         // Whole rows, unless one is longer than all that is kept.
-        const start = head[0 .. (std.mem.lastIndexOfScalar(u8, head, '\n') orelse head.len - 1) + 1];
-        const end = tail.items[if (std.mem.indexOfScalar(u8, tail.items, '\n')) |at| at + 1 else 0..];
-        const rows = c.rows - std.mem.countScalar(u8, start, '\n') - std.mem.countScalar(u8, end, '\n');
-        return std.fmt.allocPrint(a, "{f}{s}[{d} rows, {d} bytes left out here. Ask for less, as with .where(...) or .take(20)]\n{f}", .{
-            std.unicode.fmtUtf8(start), if (std.mem.endsWith(u8, start, "\n")) "" else "\n", rows, c.len - start.len - end.len, std.unicode.fmtUtf8(end),
-        });
+        const start = head[0 .. (mem.lastIndexOfScalar(u8, head, '\n') orelse head.len - 1) + 1];
+        const end = tail.items[if (mem.indexOfScalar(u8, tail.items, '\n')) |at| at + 1 else 0..];
+        const rows = c.rows - mem.countScalar(u8, start, '\n') - mem.countScalar(u8, end, '\n');
+        return fmt.allocPrint(
+            a,
+            "{f}{s}[{d} rows, {d} bytes left out here. Ask for less, as with .where(...) or .take(20)]\n{f}",
+            .{
+                unicode.fmtUtf8(start),
+                if (mem.endsWith(u8, start, "\n")) "" else "\n",
+                rows,
+                c.len - start.len - end.len,
+                unicode.fmtUtf8(end),
+            },
+        );
     }
 };
 
@@ -86,7 +99,7 @@ const t = std.testing;
 
 test "mcp description is short" {
     var words: usize = 0;
-    var each = std.mem.tokenizeAny(u8, description, " \n");
+    var each = mem.tokenizeAny(u8, description, " \n");
     while (each.next()) |_| words += 1;
     try t.expect(words <= 250);
 }
@@ -115,16 +128,16 @@ test "mcp output that fits is whole, and a longer one loses whole rows from its 
     var rows: usize = 0;
     var bytes: usize = 0;
     var left: [2]usize = undefined;
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, whole.?, "\n"), '\n');
+    var lines = mem.splitScalar(u8, mem.trimEnd(u8, whole.?, "\n"), '\n');
     while (lines.next()) |line| {
-        if (std.mem.cutPrefix(u8, line, "[")) |note| {
-            var numbers = std.mem.tokenizeAny(u8, note, " ,");
-            left[0] = try std.fmt.parseInt(usize, numbers.next().?, 10);
+        if (mem.cutPrefix(u8, line, "[")) |note| {
+            var numbers = mem.tokenizeAny(u8, note, " ,");
+            left[0] = try fmt.parseInt(usize, numbers.next().?, 10);
             _ = numbers.next();
-            left[1] = try std.fmt.parseInt(usize, numbers.next().?, 10);
+            left[1] = try fmt.parseInt(usize, numbers.next().?, 10);
             continue;
         }
-        try t.expect(std.mem.startsWith(u8, line, "row "));
+        try t.expect(mem.startsWith(u8, line, "row "));
         rows += 1;
         bytes += line.len + 1;
     }
@@ -142,6 +155,6 @@ test "mcp output is UTF-8 and one endless row is cut too" {
     c = .{};
     for (0..40_000) |_| c.add("é");
     const got = try c.text(a);
-    try t.expect(std.unicode.utf8ValidateSlice(got));
-    try t.expect(std.mem.find(u8, got, "\n[0 rows, 47232 bytes left out") != null);
+    try t.expect(unicode.utf8ValidateSlice(got));
+    try t.expect(mem.find(u8, got, "\n[0 rows, 47232 bytes left out") != null);
 }

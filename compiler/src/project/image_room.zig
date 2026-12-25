@@ -8,12 +8,16 @@ const sources = @import("sources");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const fmt = std.fmt;
+const mem = std.mem;
+const time = std.time;
 
 /// Below the home. The next name is for files that older compilers must not remove or read.
 pub const place = ".blaze/store/images-1";
 /// For all images together, and never more than a quarter of what the disk has for them.
 const usual = 16 << 30;
-/// Beside the images: which one was removed, when, and for whom. The end keeps older compilers from taking it for an image.
+/// Beside the images: which one was removed, when, and for whom. The end keeps older compilers from taking it for an
+/// image.
 const removals = "removals.used";
 
 /// The checkout that this program was built in, or else its folder: whoever builds a compiler again has the same.
@@ -22,15 +26,17 @@ pub fn builder(a: A, io: Io) !u64 {
     const own = std.fs.path.dirname(exe) orelse exe;
     var dir: ?S = own;
     while (dir) |d| : (dir = std.fs.path.dirname(d)) {
-        Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ d, ".git" }), .{}) catch |err| if (err == error.FileNotFound or err == error.NotDir) continue else return err;
+        Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ d, ".git" }), .{}) catch |err|
+            if (err == error.FileNotFound or err == error.NotDir) continue else return err;
         return std.hash.Wyhash.hash(0, d);
     }
     return std.hash.Wyhash.hash(0, own);
 }
 
 const Note = struct { bytes: [256]u8 = undefined };
+
 fn note(buf: *Note, name: S, end: S) !S {
-    return std.fmt.bufPrint(&buf.bytes, "{s}.{s}", .{ name, end }) catch error.NameTooLong;
+    return fmt.bufPrint(&buf.bytes, "{s}.{s}", .{ name, end }) catch error.NameTooLong;
 }
 
 /// Who used an image last. Older compilers write and read the owner alone.
@@ -38,8 +44,9 @@ const User = extern struct { owner: u64 = 0, compiler: u64 = 0 };
 
 /// Notes that `owner` uses the image `name` now.
 pub fn use(io: Io, dir: Io.Dir, name: S, owner: u64) !void {
-    return useBy(io, dir, name, .{ .owner = owner, .compiler = std.mem.readInt(u64, sources.library[0..8], .little) });
+    return useBy(io, dir, name, .{ .owner = owner, .compiler = mem.readInt(u64, sources.library[0..8], .little) });
 }
+
 fn useBy(io: Io, dir: Io.Dir, name: S, user: User) !void {
     var buf: Note = .{};
     try dir.writeFile(io, .{ .sub_path = try note(&buf, name, "used"), .data = dense.one(&user) });
@@ -73,8 +80,9 @@ const Kept = struct {
         /// Who makes room wrote it within the hour: its next run asks for it.
         own,
     };
+
     fn before(_: void, x: Kept, y: Kept) bool {
-        return if (x.used == y.used) std.mem.lessThan(u8, x.name, y.name) else x.used < y.used;
+        return if (x.used == y.used) mem.lessThan(u8, x.name, y.name) else x.used < y.used;
     }
 };
 
@@ -94,21 +102,30 @@ fn trimTo(backing: A, io: Io, dir: Io.Dir, name: S, owner: u64, given: ?u64) !vo
     var used: u64 = 0;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file or std.mem.endsWith(u8, entry.name, ".seal") or std.mem.endsWith(u8, entry.name, ".used")) continue;
-        // Another build can remove any of these first.
-        const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-        if (temporary(entry.name)) {
-            // A younger one can belong to a build that still writes it.
-            if (today - stat.mtime.nanoseconds > std.time.ns_per_hour) try remove(io, dir, entry.name);
+        if (entry.kind != .file or mem.endsWith(u8, entry.name, ".seal") or mem.endsWith(u8, entry.name, ".used")) {
             continue;
         }
-        var x: Kept = .{ .name = try a.dupe(u8, entry.name), .size = stat.size, .used = stat.mtime.nanoseconds, .made = stat.mtime.nanoseconds, .by = .{} };
+        // Another build can remove any of these first.
+        const stat = dir.statFile(io, entry.name, .{}) catch |err|
+            if (err == error.FileNotFound) continue else return err;
+        if (temporary(entry.name)) {
+            // A younger one can belong to a build that still writes it.
+            if (today - stat.mtime.nanoseconds > time.ns_per_hour) try remove(io, dir, entry.name);
+            continue;
+        }
+        var x: Kept = .{
+            .name = try a.dupe(u8, entry.name),
+            .size = stat.size,
+            .used = stat.mtime.nanoseconds,
+            .made = stat.mtime.nanoseconds,
+            .by = .{},
+        };
         var buf: Note = .{};
         const last = try note(&buf, entry.name, "used");
         if (dir.statFile(io, last, .{})) |s| {
             x.used = @max(x.used, s.mtime.nanoseconds);
             // A torn or older note leaves the rest zero.
-            _ = dir.readFile(io, last, std.mem.asBytes(&x.by)) catch |err| if (err != error.FileNotFound) return err;
+            _ = dir.readFile(io, last, mem.asBytes(&x.by)) catch |err| if (err != error.FileNotFound) return err;
         } else |err| if (err != error.FileNotFound) return err;
         used += x.size;
         try found.append(a, x);
@@ -121,29 +138,57 @@ fn trimTo(backing: A, io: Io, dir: Io.Dir, name: S, owner: u64, given: ?u64) !vo
     }
     const room = given orelse @min(usual, (used +| (try gc.volume(io, dir)).free) / 4);
     if (used <= room) return;
-    std.mem.sort(Kept, found.items, {}, Kept.before);
+    mem.sort(Kept, found.items, {}, Kept.before);
     for (found.items) |*x| {
         const by = builders.get(x.by.owner).?;
         const idle = today - by.used;
-        x.turn = if (idle > std.time.ns_per_day) .gone_quiet else if (x.by.compiler != by.compiler) .replaced else if (idle > std.time.ns_per_hour) .resting else if (x.by.owner == owner and today - x.made < std.time.ns_per_hour) .own else .shared;
-        x.gone = std.mem.eql(u8, x.name, name);
+        x.turn = if (idle > time.ns_per_day)
+            .gone_quiet
+        else if (x.by.compiler != by.compiler)
+            .replaced
+        else if (idle > time.ns_per_hour)
+            .resting
+        else if (x.by.owner == owner and today - x.made < time.ns_per_hour)
+            .own
+        else
+            .shared;
+        x.gone = mem.eql(u8, x.name, name);
     }
-    for (std.enums.values(Kept.Turn)) |turn| while (used > room) {
-        var next: ?*Kept = null;
-        for (found.items) |*x| {
-            if (x.gone or x.turn != turn) continue;
-            if (next == null or (turn == .shared and builders.get(x.by.owner).?.share > builders.get(next.?.by.owner).?.share)) next = x;
+    for (std.enums.values(Kept.Turn)) |turn| {
+        while (used > room) {
+            var next: ?*Kept = null;
+            for (found.items) |*x| {
+                if (x.gone or x.turn != turn) continue;
+                if (next == null or
+                    (turn == .shared and builders.get(x.by.owner).?.share > builders.get(next.?.by.owner).?.share))
+                {
+                    next = x;
+                }
+            }
+            // The rest of this turn is in use.
+            const x = next orelse break;
+            x.gone = true;
+            if (!try unused(io, dir, x.name)) continue;
+            try noteRemoval(
+                io,
+                dir,
+                try fmt.allocPrint(a, "{d} {s} {d} MB of {x}, {t}, idle {d} min, for {s} of {x}: {d} of {d} MB\n", .{
+                    @divFloor(today, time.ns_per_s),
+                    x.name,
+                    x.size >> 20,
+                    x.by.owner,
+                    x.turn,
+                    @divFloor(today - x.used, time.ns_per_min),
+                    name,
+                    owner,
+                    used >> 20,
+                    room >> 20,
+                }),
+            );
+            builders.getPtr(x.by.owner).?.share -= x.size;
+            used -= x.size;
         }
-        // The rest of this turn is in use.
-        const x = next orelse break;
-        x.gone = true;
-        if (!try unused(io, dir, x.name)) continue;
-        try noteRemoval(io, dir, try std.fmt.allocPrint(a, "{d} {s} {d} MB of {x}, {t}, idle {d} min, for {s} of {x}: {d} of {d} MB\n", .{
-            @divFloor(today, std.time.ns_per_s), x.name, x.size >> 20, x.by.owner, x.turn, @divFloor(today - x.used, std.time.ns_per_min), name, owner, used >> 20, room >> 20,
-        }));
-        builders.getPtr(x.by.owner).?.share -= x.size;
-        used -= x.size;
-    };
+    }
 }
 
 fn noteRemoval(io: Io, dir: Io.Dir, line: S) !void {
@@ -186,7 +231,7 @@ test "rust.mono two compilers that take turns keep their images" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const second = std.time.ns_per_s;
+    const second = time.ns_per_s;
     const old = Io.Clock.real.now(t.io).nanoseconds - 7000 * second;
     var buf: [32]u8 = undefined;
     // One is built again and again, and each time it has other sources. The other one stays as it is and rests.
@@ -194,21 +239,33 @@ test "rust.mono two compilers that take turns keep their images" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "12345678" });
         try use(t.io, tmp.dir, name, 1);
         var other: Note = .{};
-        for ([_]S{ name, try note(&other, name, "used") }) |f| try tmp.dir.setTimestamps(t.io, f, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = old } } });
-    }
-    for (0..12) |i| for ([_]S{ "names", "library" }) |kind| {
-        const name = try std.fmt.bufPrint(&buf, "{d}.{s}", .{ i, kind });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "12345678" });
-        try useBy(t.io, tmp.dir, name, .{ .owner = 2, .compiler = i });
-        for ([_]S{ "", ".used" }) |end| {
-            var other: [40]u8 = undefined;
-            try tmp.dir.setTimestamps(t.io, try std.fmt.bufPrint(&other, "{s}{s}", .{ name, end }), .{ .modify_timestamp = .{ .new = .{ .nanoseconds = old + @as(i96, @intCast(i + 1)) * second } } });
+        for ([_]S{ name, try note(&other, name, "used") }) |f| {
+            try tmp.dir.setTimestamps(t.io, f, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = old } } });
         }
-        try trimTo(t.allocator, t.io, tmp.dir, name, 2, 48);
-        for ([_]S{ "still.names", "still.library", name }) |x| try t.expect(there(tmp.dir, x));
-    };
+    }
+    for (0..12) |i| {
+        for ([_]S{ "names", "library" }) |kind| {
+            const name = try fmt.bufPrint(&buf, "{d}.{s}", .{ i, kind });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "12345678" });
+            try useBy(t.io, tmp.dir, name, .{ .owner = 2, .compiler = i });
+            for ([_]S{ "", ".used" }) |end| {
+                var other: [40]u8 = undefined;
+                try tmp.dir.setTimestamps(
+                    t.io,
+                    try fmt.bufPrint(&other, "{s}{s}", .{ name, end }),
+                    .{ .modify_timestamp = .{ .new = .{ .nanoseconds = old + @as(i96, @intCast(i + 1)) * second } } },
+                );
+            }
+            try trimTo(t.allocator, t.io, tmp.dir, name, 2, 48);
+            for ([_]S{ "still.names", "still.library", name }) |x| try t.expect(there(tmp.dir, x));
+        }
+    }
     // The bound holds for all kinds together.
-    for (0..12) |i| for ([_]S{ "names", "library" }) |kind| try t.expectEqual(i >= 10, there(tmp.dir, try std.fmt.bufPrint(&buf, "{d}.{s}", .{ i, kind })));
+    for (0..12) |i| {
+        for ([_]S{ "names", "library" }) |kind| {
+            try t.expectEqual(i >= 10, there(tmp.dir, try fmt.bufPrint(&buf, "{d}.{s}", .{ i, kind })));
+        }
+    }
     try t.expect(!there(tmp.dir, "3.names.used"));
 }
 
@@ -224,7 +281,9 @@ test "rust.mono an open image and the last one written stay, and what killed bui
     };
     for (rows) |x| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "1234" });
-        try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - x[1] * std.time.ns_per_min } } });
+        try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{
+            .nanoseconds = today - x[1] * time.ns_per_min,
+        } } });
     }
     const open = try tmp.dir.openFile(t.io, "a.names", .{ .lock = .shared });
     try trimTo(t.allocator, t.io, tmp.dir, "d.dependencies", 0, 1);
@@ -252,7 +311,11 @@ test "rust.mono who gives way when all images do not fit" {
         .{ .name = "morning.library", .by = .{ .owner = 4, .compiler = 3 }, .made = 3000, .used = 1300 },
     };
     // At `earlier` builder 1 has the most.
-    const order = [_]S{ "quiet.names", "quiet.library", "morning.names", "last_compiler.library", "morning.library", "earlier.library", "other.library", "other.names", "hour.library", "hour.dependencies" };
+    const order = [_]S{
+        "quiet.names",     "quiet.library",     "morning.names", "last_compiler.library",
+        "morning.library", "earlier.library",   "other.library", "other.names",
+        "hour.library",    "hour.dependencies",
+    };
     const today = Io.Clock.real.now(t.io).nanoseconds;
     for (0..rows.len) |n| {
         errdefer std.debug.print("{d} of them go\n", .{n});
@@ -262,11 +325,17 @@ test "rust.mono who gives way when all images do not fit" {
             try tmp.dir.writeFile(t.io, .{ .sub_path = x.name, .data = "1234" });
             try useBy(t.io, tmp.dir, x.name, x.by);
             var other: Note = .{};
-            for ([_]S{ x.name, try note(&other, x.name, "used") }, [_]i96{ x.made, x.used }) |f, age| try tmp.dir.setTimestamps(t.io, f, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - age * std.time.ns_per_min } } });
+            for ([_]S{ x.name, try note(&other, x.name, "used") }, [_]i96{ x.made, x.used }) |f, age| {
+                try tmp.dir.setTimestamps(t.io, f, .{ .modify_timestamp = .{ .new = .{
+                    .nanoseconds = today - age * time.ns_per_min,
+                } } });
+            }
         }
         // Reads what an older compiler wrote.
         try tmp.dir.writeFile(t.io, .{ .sub_path = "other.names.used", .data = dense.one(&@as(u64, 2)) });
-        try tmp.dir.setTimestamps(t.io, "other.names.used", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - 5 * std.time.ns_per_min } } });
+        try tmp.dir.setTimestamps(t.io, "other.names.used", .{ .modify_timestamp = .{ .new = .{
+            .nanoseconds = today - 5 * time.ns_per_min,
+        } } });
         try trimTo(t.allocator, t.io, tmp.dir, "new.names", 1, 4 * (rows.len - n));
         for (order[0..n]) |x| try t.expect(!there(tmp.dir, x));
         for (order[n..]) |x| try t.expect(there(tmp.dir, x));

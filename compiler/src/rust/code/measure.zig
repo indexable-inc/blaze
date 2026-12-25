@@ -33,7 +33,10 @@ fn measure(m: anytype, ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Me
                 // The layout of the record already counts a tail whose alignment is in its type.
                 const known = rec.info.metadata == .length;
                 const head = try m.number(rec.info.offsets[last]);
-                const alignment = if (known) try m.number(rec.info.alignment) else try m.max(try m.number(rec.info.alignment), tail.alignment);
+                const alignment = if (known)
+                    try m.number(rec.info.alignment)
+                else
+                    try m.max(try m.number(rec.info.alignment), tail.alignment);
                 const start = if (known) head else try m.round(head, tail.alignment);
                 return .{ .size = try m.round(try m.add(start, tail.size), alignment), .alignment = alignment };
             }
@@ -54,21 +57,27 @@ const Native = struct {
     fn number(m: Native, n: u64) !V {
         return m.b.constU64(n);
     }
+
     fn header(m: Native, fact: Fact) !V {
         return if (fact == .size) m.b.load64(m.beside, virtual.size_at) else m.b.load32(m.beside, virtual.alignment_at);
     }
+
     fn times(m: Native, n: u64) !V {
         return m.b.mul(m.beside, try m.number(n));
     }
+
     fn add(m: Native, x: V, y: V) !V {
         return m.b.add(x, y);
     }
+
     fn max(m: Native, x: V, y: V) !V {
         return m.b.select(.u64, try m.b.cmp(.cmp_ult, x, y), y, x);
     }
+
     fn min(m: Native, x: V, y: V) !V {
         return m.b.select(.u64, try m.b.cmp(.cmp_ult, x, y), x, y);
     }
+
     fn round(m: Native, x: V, alignment: V) !V {
         const up = try m.b.sub(try m.b.add(x, alignment), try m.number(1));
         return m.b.bitAnd(up, try m.b.sub(try m.number(0), alignment));
@@ -80,11 +89,22 @@ pub fn nativeTail(c: *lower.Context, rec: *const records.Record, start: u64, vta
     return begin(Native{ .b = c.b, .beside = vtable }, c.ts, c.records, rec, start);
 }
 
-pub fn evaluateTail(f: *eval.Frame, rec: *const records.Record, start: u64, vtable: @import("memory.zig").Pointer) !u64 {
+pub fn evaluateTail(
+    f: *eval.Frame,
+    rec: *const records.Record,
+    start: u64,
+    vtable: @import("memory.zig").Pointer,
+) !u64 {
     return begin(Evaluated{ .frame = f, .vtable = vtable }, f.ts, f.table, rec, start);
 }
 
-fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: *const records.Record, start: u64) !@TypeOf(m).Number {
+fn begin(
+    m: anytype,
+    ts: ty.Types,
+    table: ?*const records.Table,
+    rec: *const records.Record,
+    start: u64,
+) !@TypeOf(m).Number {
     var alignment = (try measure(m, ts, table, rec.fields[rec.fields.len - 1])).alignment;
     if (rec.pack) |most| alignment = try m.min(alignment, try m.number(most));
     return m.round(try m.number(start), alignment);
@@ -93,7 +113,12 @@ fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: *const rec
 pub fn emit(c: *lower.Context, fact: Fact, dest: places.Slot, args: []const g.Operand) !void {
     if (args.len != 1) return error.CallArity;
     if (dest.t != ty.Ty.prim(.usize)) return error.InvalidIntrinsic;
-    const m = try measure(Native{ .b = c.b, .beside = (try slices.pair(c, args[0])).hi }, c.ts, c.records, try places.pointee(c.ts, try c.operandType(args[0])));
+    const m = try measure(
+        Native{ .b = c.b, .beside = (try slices.pair(c, args[0])).hi },
+        c.ts,
+        c.records,
+        try places.pointee(c.ts, try c.operandType(args[0])),
+    );
     try dest.put(c, if (fact == .size) m.size else m.alignment);
 }
 
@@ -107,26 +132,43 @@ const Evaluated = struct {
     fn number(_: Evaluated, n: u64) !u64 {
         return n;
     }
+
     fn header(m: Evaluated, fact: Fact) !u64 {
         const info = (try m.frame.vtables.of(m.vtable orelse vtable: {
             const held = m.held orelse return error.InvalidVtable;
-            break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, m.frame.mem.word), held.by(m.frame.mem.word));
+            break :vtable try m.frame.mem.readPointer(
+                try m.frame.mem.offset(held.address, m.frame.mem.word),
+                held.by(m.frame.mem.word),
+            );
         })).table.info;
         return if (fact == .size) info.size else info.alignment;
     }
+
     fn times(m: Evaluated, n: u64) !u64 {
         const held = m.held orelse return error.InvalidSlice;
-        return std.math.mul(u64, @intCast(try m.frame.mem.read(try m.frame.mem.offset(held.address, m.frame.mem.word), m.frame.mem.word, held.by(m.frame.mem.word))), n);
+        return std.math.mul(
+            u64,
+            @intCast(try m.frame.mem.read(
+                try m.frame.mem.offset(held.address, m.frame.mem.word),
+                m.frame.mem.word,
+                held.by(m.frame.mem.word),
+            )),
+            n,
+        );
     }
+
     fn add(_: Evaluated, x: u64, y: u64) !u64 {
         return std.math.add(u64, x, y);
     }
+
     fn max(_: Evaluated, x: u64, y: u64) !u64 {
         return @max(x, y);
     }
+
     fn min(_: Evaluated, x: u64, y: u64) !u64 {
         return @min(x, y);
     }
+
     fn round(_: Evaluated, x: u64, alignment: u64) !u64 {
         return std.mem.alignForward(u64, x, alignment);
     }
@@ -143,7 +185,9 @@ pub fn evaluate(f: *eval.Frame, fact: Fact, dest: eval.Slot, args: []const g.Ope
 /// The same facts from a vtable's own address.
 pub fn emitTable(c: *lower.Context, fact: Fact, dest: places.Slot, args: []const g.Operand) !void {
     if (args.len != 1) return error.CallArity;
-    if (dest.t != ty.Ty.prim(.usize) or try c.operandType(args[0]) != try slices.vtableWord(c.ts)) return error.InvalidIntrinsic;
+    if (dest.t != ty.Ty.prim(.usize) or try c.operandType(args[0]) != try slices.vtableWord(c.ts)) {
+        return error.InvalidIntrinsic;
+    }
     try dest.put(c, try (Native{ .b = c.b, .beside = try c.operand(args[0]) }).header(fact));
 }
 

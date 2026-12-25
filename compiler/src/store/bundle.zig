@@ -4,12 +4,13 @@
 //! proof of SFI. Admission must check the publisher, caps and TV certificate.
 const std = @import("std");
 const cas = @import("../cas.zig");
-const ValId = @import("../cas.zig").ContentId;
+const ValId = cas.ContentId;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const Bytes = []const u8;
 const eq = std.mem.eql;
+const mem = std.mem;
 const bundle_domain = "SC01-ARTIFACT-BUNDLE-v1";
 const manifest_domain = "SC01-DEPLOY-MANIFEST-v1";
 const scap = "SCAP\x01";
@@ -26,7 +27,7 @@ pub fn keyedDomainHash(domain: Bytes, parts: []const Bytes) [32]u8 {
     var h = std.crypto.hash.Blake3.initKdf(domain, .{});
     for (parts) |part| {
         var len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len, part.len, .little);
+        mem.writeInt(u64, &len, part.len, .little);
         h.update(&len);
         h.update(part);
     }
@@ -70,7 +71,7 @@ pub const CapLimits = struct {
 
     // Prefixes count from the high bit of byte zero. Unused bits must be zero.
     fn validate(self: CapLimits) !void {
-        if (self.cas_prefix_bits > 64 or @ctz(std.mem.readInt(u64, &self.cas_prefix, .big)) < 64 - self.cas_prefix_bits)
+        if (self.cas_prefix_bits > 64 or @ctz(mem.readInt(u64, &self.cas_prefix, .big)) < 64 - self.cas_prefix_bits)
             return error.InvalidPrefix;
     }
 
@@ -80,7 +81,7 @@ pub const CapLimits = struct {
         if (child.fuel > parent.fuel or child.memory_bytes > parent.memory_bytes or
             child.rpc_mask & ~parent.rpc_mask != 0 or child.cas_prefix_bits < parent.cas_prefix_bits)
             return error.CapabilityEscalation;
-        const changed = std.mem.readInt(u64, &child.cas_prefix, .big) ^ std.mem.readInt(u64, &parent.cas_prefix, .big);
+        const changed = mem.readInt(u64, &child.cas_prefix, .big) ^ mem.readInt(u64, &parent.cas_prefix, .big);
         if (@clz(changed) < parent.cas_prefix_bits) return error.CapabilityEscalation;
         if (child.allow_net_peer) |peer| {
             const allowed = parent.allow_net_peer orelse return error.CapabilityEscalation;
@@ -163,7 +164,12 @@ pub const ValIdEnvelope = struct {
         const len = try r.takeInt(u32, .little);
         const val = (try r.takeArray(32)).*;
         if (!eq(u8, try r.take(32), &policyHash(isa))) return error.InvalidPolicy;
-        const env: ValIdEnvelope = .{ .isa = isa, .code_len = len, .val_id = val, .tv_cert_digest = (try r.takeArray(32)).* };
+        const env: ValIdEnvelope = .{
+            .isa = isa,
+            .code_len = len,
+            .val_id = val,
+            .tv_cert_digest = (try r.takeArray(32)).*,
+        };
         try env.validate();
         return env;
     }
@@ -174,8 +180,15 @@ pub const Bundle = struct {
     code: Bytes,
 
     pub fn encode(out: []u8, code: Bytes, isa: Isa, tv: [32]u8) !ValId {
-        if (code.len == 0 or code.len > max_code_len or out.len != bundle_header + code.len) return error.InvalidCodeLength;
-        const env: ValIdEnvelope = .{ .code_len = @intCast(code.len), .isa = isa, .tv_cert_digest = tv, .val_id = cas.hashRaw(code) };
+        if (code.len == 0 or code.len > max_code_len or out.len != bundle_header + code.len) {
+            return error.InvalidCodeLength;
+        }
+        const env: ValIdEnvelope = .{
+            .code_len = @intCast(code.len),
+            .isa = isa,
+            .tv_cert_digest = tv,
+            .val_id = cas.hashRaw(code),
+        };
         var w = Writer.fixed(out);
         try w.writeAll(scab);
         try w.writeInt(u32, env.code_len, .little);
@@ -264,7 +277,7 @@ pub const DeployPackage = struct {
     manifest: DeploymentManifest,
     code: Bytes,
 
-    pub fn encode(a: std.mem.Allocator, code: Bytes, opts: Options, keys: Ed25519.KeyPair) ![]u8 {
+    pub fn encode(a: mem.Allocator, code: Bytes, opts: Options, keys: Ed25519.KeyPair) ![]u8 {
         try validateName(opts.app_name);
         try opts.protocols.validate();
         try opts.caps.validate();
@@ -278,7 +291,13 @@ pub const DeployPackage = struct {
         try w.writeInt(u16, @intCast(mlen), .little);
         const bundle = out[package_header + mlen ..];
         const val = try Bundle.encode(bundle, code, opts.isa, opts.tv_cert_digest);
-        try DeploymentManifest.sign(out[package_header..][0..mlen], opts, keyedDomainHash(bundle_domain, &.{bundle}), val, keys);
+        try DeploymentManifest.sign(
+            out[package_header..][0..mlen],
+            opts,
+            keyedDomainHash(bundle_domain, &.{bundle}),
+            val,
+            keys,
+        );
         return out;
     }
 
@@ -293,7 +312,9 @@ pub const DeployPackage = struct {
         const b = try Bundle.decode(raw);
         if (!eq(u8, &m.bundle_id, &keyedDomainHash(bundle_domain, &.{raw}))) return error.InvalidBundleId;
         if (!eq(u8, &m.val_id, &b.envelope.val_id)) return error.InvalidValId;
-        if (m.isa != b.envelope.isa or !eq(u8, &m.tv_cert_digest, &b.envelope.tv_cert_digest)) return error.EnvelopeMismatch;
+        if (m.isa != b.envelope.isa or !eq(u8, &m.tv_cert_digest, &b.envelope.tv_cert_digest)) {
+            return error.EnvelopeMismatch;
+        }
         return .{ .manifest = m, .code = b.code };
     }
 };
@@ -321,7 +342,10 @@ test "store.store_tests.deploy SCAP canonical framing and signed round trip" {
     const bytes = try DeployPackage.encode(t.allocator, code, example, keys);
     defer t.allocator.free(bytes);
     try t.expectEqualSlices(u8, "SCAP\x01\x11\x01SCDM\x01\x06\x01\x0f\x01test-1", bytes[0..22]);
-    try t.expectEqualStrings("05b5f9fcd15b9eb8ed4a30a0a4f103f76c0bb4337fb82584d7dd09160b639f62", &cas.formatHex(cas.hashRaw(bytes)));
+    try t.expectEqualStrings(
+        "05b5f9fcd15b9eb8ed4a30a0a4f103f76c0bb4337fb82584d7dd09160b639f62",
+        &cas.formatHex(cas.hashRaw(bytes)),
+    );
     const raw = bytes[7 + 273 ..];
     try t.expectEqualSlices(u8, "SCAB\x01\x00\x00\x00\x04\x00\x00\x00SCVE\x01\x01\x00\x00\x04\x00\x00\x00", raw[0..24]);
     const decoded = try DeployPackage.decode(bytes);
@@ -340,7 +364,12 @@ test "store.store_tests.deploy SCAP canonical framing and signed round trip" {
 
 test "store.store_tests.deploy SCAP rejects truncation, tampering and signed mismatches" {
     const keys = try Ed25519.KeyPair.generateDeterministic(@splat(5));
-    var opts: Options = .{ .app_name = "a", .tv_cert_digest = @splat(2), .isa = .sfi_x86_64, .protocols = .{ .http = true } };
+    var opts: Options = .{
+        .app_name = "a",
+        .tv_cert_digest = @splat(2),
+        .isa = .sfi_x86_64,
+        .protocols = .{ .http = true },
+    };
     const bytes = try DeployPackage.encode(t.allocator, "\xc3", opts, keys);
     defer t.allocator.free(bytes);
     const m = (try DeployPackage.decode(bytes)).manifest;
@@ -348,7 +377,10 @@ test "store.store_tests.deploy SCAP rejects truncation, tampering and signed mis
     for (0..bytes.len) |i| {
         if (DeployPackage.decode(bytes[0..i])) |_| return error.AcceptedTruncation else |_| {}
     }
-    for ([_]usize{ 0, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 49, 81, 113, 146, 147, 179, 211, 275, 279, 280, 283, 287, 291, 292, 293, 295, 299, 331, 363, 395 }) |i| {
+    for ([_]usize{
+        0,   4,   5,   6,   7,   11,  12,  13,  14,  15,  16, 17, 49, 81, 113, 146, 147, 179, 211, 275, 279, 280,
+        283, 287, 291, 292, 293, 295, 299, 331, 363, 395,
+    }) |i| {
         bytes[i] ^= 2;
         defer bytes[i] ^= 2;
         if (DeployPackage.decode(bytes)) |_| return error.AcceptedTampering else |_| {}

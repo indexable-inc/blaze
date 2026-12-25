@@ -19,6 +19,8 @@ const emitStoreToLoc = emit.emitStoreToLoc;
 const emitParallelMoves = emit.emitParallelMoves;
 const enc = @import("enc.zig");
 const tables = @import("../unwind_tables.zig");
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const math = std.math;
 
 /// Pair transfers address 64 nonnegative eight-byte offsets. The last save ends where locals begin.
 /// If it falls outside that range, reserve the outgoing arguments after the saves and release them first.
@@ -26,7 +28,14 @@ fn splitBytes(allocation: *const regalloc.Allocation) u32 {
     return if (allocation.locals_base > 64 * 8) allocation.outgoing_bytes else 0;
 }
 
-pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
+pub fn prologue(
+    allocator: Allocator,
+    scratch: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    allocation: *const regalloc.Allocation,
+) CodegenError!void {
     const n_insts = func.insts.len;
     const ops = func.insts.items(.op);
     const auxs = func.insts.items(.aux);
@@ -72,7 +81,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     }
 
     if (split != 0) try emitSubSp(allocator, code, split);
-    var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
+    var entry_moves: ArrayListUnmanaged(Move) = .empty;
     const Cursor = @import("calls.zig").Cursor;
     var slots: [ssa.MAX_PARAMS]Cursor.Slot = undefined;
     var cursor: Cursor = .{};
@@ -84,7 +93,16 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
         if (ops[i] == .stack_alloc and auxs[i] != ssa.NONE) {
             const slot = locs[i];
             const size = ssa.convention.of(.aapcs64).saved();
-            if (mode.isSfi() or saved_args or auxs[i] != @backingInt(ssa.convention.Target.aapcs64) or func.insts.items(.lhs)[i] != size or slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + size > frame_size) return error.UnsupportedOp;
+            if (mode.isSfi() or
+                saved_args or
+                auxs[i] != @backingInt(ssa.convention.Target.aapcs64) or
+                func.insts.items(.lhs)[i] != size or
+                slot.tag != .stack_obj or
+                slot.val % 16 != 0 or
+                slot.val + size > frame_size)
+            {
+                return error.UnsupportedOp;
+            }
             saved_args = true;
             try emit.emitAddImmLarge(allocator, code, types.SCR0, SP, slot.val);
             for (0..8) |j| {
@@ -115,40 +133,54 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     if (mode == .native) try emitParallelMoves(allocator, code, func, mode, entry_moves.items);
     // A SIMD destination's GPR home may still contain a GP argument until
     // the parallel move completes. Stack f32 has only four defined bytes.
-    if (cursor.fp != 0) for (0..n_insts) |i| {
-        if (ops[i] != .param or locs[i].tag == .none) continue;
-        const index = auxs[i];
-        const ty = func.param_types[index];
-        const dst = emit.dstRegOr(locs[i], types.SCR0);
-        switch (slots[index]) {
-            .gp => continue,
-            .fp => |r| try code.append(allocator, enc.precision(enc.fmovDToGpr(dst, r), ty == .f32)),
-            .high => |r| try code.append(allocator, enc.fmovHighToGpr(dst, r)),
-            .stack => |offset| {
-                if (ty != .f32) continue;
-                try emit.emitLoadMem(allocator, code, .load32, dst, SP, frame_size + offset);
-            },
+    if (cursor.fp != 0) {
+        for (0..n_insts) |i| {
+            if (ops[i] != .param or locs[i].tag == .none) continue;
+            const index = auxs[i];
+            const ty = func.param_types[index];
+            const dst = emit.dstRegOr(locs[i], types.SCR0);
+            switch (slots[index]) {
+                .gp => continue,
+                .fp => |r| try code.append(allocator, enc.precision(enc.fmovDToGpr(dst, r), ty == .f32)),
+                .high => |r| try code.append(allocator, enc.fmovHighToGpr(dst, r)),
+                .stack => |offset| {
+                    if (ty != .f32) continue;
+                    try emit.emitLoadMem(allocator, code, .load32, dst, SP, frame_size + offset);
+                },
+            }
+            try emitStoreToLoc(allocator, code, locs[i], dst);
         }
-        try emitStoreToLoc(allocator, code, locs[i], dst);
-    };
+    }
 }
 
 /// The low halves of vector registers that the caller wants back, behind its other registers. A half has its own
 /// eight bytes, two and two together.
-fn savedVectors(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), allocation: *const regalloc.Allocation, outgoing_bytes: u32, way: enum { store, load }) CodegenError!void {
+fn savedVectors(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    allocation: *const regalloc.Allocation,
+    outgoing_bytes: u32,
+    way: enum { store, load },
+) CodegenError!void {
     var at = outgoing_bytes + allocation.vectorsAt();
     var left = allocation.saved_vectors;
     while (left != 0) : (at += 16) {
         const first: u5 = @intCast(8 + @ctz(left));
         left &= left - 1;
         if (left == 0) {
-            const word = if (way == .store) enc.strD(first, SP, @intCast(at / 8)) else enc.ldrD(first, SP, @intCast(at / 8));
+            const word = if (way == .store)
+                enc.strD(first, SP, @intCast(at / 8))
+            else
+                enc.ldrD(first, SP, @intCast(at / 8));
             return code.append(allocator, word);
         }
         const second: u5 = @intCast(8 + @ctz(left));
         left &= left - 1;
         const offset: i7 = @intCast(at / 8);
-        try code.append(allocator, if (way == .store) enc.stpD(first, second, SP, offset) else enc.ldpD(first, second, SP, offset));
+        try code.append(
+            allocator,
+            if (way == .store) enc.stpD(first, second, SP, offset) else enc.ldpD(first, second, SP, offset),
+        );
     }
 }
 
@@ -158,7 +190,9 @@ pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tab
     var f: tables.Frame = .{ .base = FP, .size = allocation.frame_size - allocation.outgoing_bytes };
     f.save(FP, 0);
     f.save(LR, 8);
-    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| f.save(r, @intCast(allocation.lr_save_bytes + i * 8));
+    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| {
+        f.save(r, @intCast(allocation.lr_save_bytes + i * 8));
+    }
     var left = allocation.saved_vectors;
     var at = allocation.vectorsAt();
     while (left != 0) : (left &= left - 1) {
@@ -168,13 +202,23 @@ pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tab
     return f;
 }
 
-pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
+pub fn epilogue(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    mode: CodegenMode,
+    allocation: *const regalloc.Allocation,
+) CodegenError!void {
     try undo(allocator, code, mode, allocation);
     try code.append(allocator, enc.RET);
 }
 
 /// What a return takes back of the prologue, before its `ret` or the jump of a tail call.
-pub fn undo(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
+pub fn undo(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    mode: CodegenMode,
+    allocation: *const regalloc.Allocation,
+) CodegenError!void {
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
@@ -209,7 +253,16 @@ pub fn undo(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: Code
     }
 }
 
-pub fn finish(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation, div_trap_patches: []const u32, fuel_trap_patches: []const u32, branch_patches: []const BranchPatch, block_word_off: []const u32) CodegenError!void {
+pub fn finish(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    mode: CodegenMode,
+    allocation: *const regalloc.Allocation,
+    div_trap_patches: []const u32,
+    fuel_trap_patches: []const u32,
+    branch_patches: []const BranchPatch,
+    block_word_off: []const u32,
+) CodegenError!void {
     const has_calls = allocation.has_calls;
     const frame_size = allocation.frame_size;
     // Guard4g division failures share the verifier-compatible fuel exit.
@@ -228,12 +281,12 @@ pub fn finish(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: Co
             try code.append(allocator, enc.brk(1));
         }
         for (div_trap_patches) |patch| {
-            const delta = std.math.cast(i26, trap_word - patch) orelse return error.BranchOutOfRange;
+            const delta = math.cast(i26, trap_word - patch) orelse return error.BranchOutOfRange;
             code.items[patch] = enc.b(delta);
         }
         for (fuel_trap_patches) |p_idx_w| {
             const delta: i64 = @as(i64, trap_word) - @as(i64, p_idx_w);
-            if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
+            if (delta < math.minInt(i19) or delta > math.maxInt(i19)) return error.BranchOutOfRange;
             code.items[p_idx_w] = enc.bCond(.lt, @intCast(delta));
         }
     }
@@ -244,19 +297,19 @@ pub fn finish(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: Co
         const delta: i64 = target_word - @as(i64, bp.word_idx);
         switch (bp.kind) {
             .b => {
-                if (delta < std.math.minInt(i26) or delta > std.math.maxInt(i26)) return error.BranchOutOfRange;
+                if (delta < math.minInt(i26) or delta > math.maxInt(i26)) return error.BranchOutOfRange;
                 code.items[bp.word_idx] = enc.b(@intCast(delta));
             },
             .b_cond => {
-                if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
+                if (delta < math.minInt(i19) or delta > math.maxInt(i19)) return error.BranchOutOfRange;
                 code.items[bp.word_idx] = enc.bCond(bp.cond, @intCast(delta));
             },
             .cbz => {
-                if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
+                if (delta < math.minInt(i19) or delta > math.maxInt(i19)) return error.BranchOutOfRange;
                 code.items[bp.word_idx] = enc.cbz(bp.rt, @intCast(delta));
             },
             .cbnz => {
-                if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
+                if (delta < math.minInt(i19) or delta > math.maxInt(i19)) return error.BranchOutOfRange;
                 code.items[bp.word_idx] = enc.cbnz(bp.rt, @intCast(delta));
             },
         }

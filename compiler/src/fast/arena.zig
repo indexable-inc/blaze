@@ -2,25 +2,27 @@
 //! again each time and keeps every old copy of a list that grows: chunks stop growing at `chunk_max`, so little is held
 //! that nobody uses, and what is at least `large` long has memory of its own, which goes back as soon as it is freed.
 //!
-//! What is freed or grown here need not come from here: a list in a mapped image (`store/heap_image.zig`) grows with the
-//! arena of its new owner. So nothing is read from the memory around an allocation.
+//! What is freed or grown here need not come from here: a list in a mapped image (`store/heap_image.zig`) grows with
+//! the arena of its new owner. So nothing is read from the memory around an allocation.
 //!
 //! Threads may allocate and free at the same time if the child allocator allows it. `reset` and `deinit` stand alone.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
+const atomic = std.atomic;
+const heap = std.heap;
 const Arena = @This();
 
 pub const large = 256 << 10;
-/// What scratch memory that one thread empties between pieces of work keeps. With less, each piece that needs more gives
-/// pages back and the next one gets new ones, which the system has to clear.
+/// What scratch memory that one thread empties between pieces of work keeps. With less, each piece that needs more
+/// gives pages back and the next one gets new ones, which the system has to clear.
 pub const scratch_kept = 8 << 20;
 const chunk_min = 4 << 10;
 const chunk_max = 1 << 20;
 
 child_allocator: Allocator,
 /// Where the next bytes come from. The chunks behind it are full.
-current: std.atomic.Value(?*Chunk) = .init(null),
+current: atomic.Value(?*Chunk) = .init(null),
 lock: @import("sync.zig").Lock = .{},
 /// Empty chunks that a reset kept.
 spare: ?*Chunk = null,
@@ -33,7 +35,7 @@ const Chunk = struct {
     behind: ?*Chunk,
     /// With the header.
     len: usize,
-    end: std.atomic.Value(usize),
+    end: atomic.Value(usize),
 
     fn bytes(c: *Chunk) []align(@alignOf(Chunk)) u8 {
         return @as([*]align(@alignOf(Chunk)) u8, @ptrCast(c))[0..c.len];
@@ -100,7 +102,9 @@ fn drop(a: *Arena, first: ?*Chunk) void {
 
 fn dropOwn(a: *Arena) void {
     var it = a.own.iterator();
-    while (it.next()) |x| a.child_allocator.rawFree(x.key_ptr.*[0..x.value_ptr.len], x.value_ptr.alignment, @returnAddress());
+    while (it.next()) |x| {
+        a.child_allocator.rawFree(x.key_ptr.*[0..x.value_ptr.len], x.value_ptr.alignment, @returnAddress());
+    }
     a.own.clearAndFree(a.child_allocator);
 }
 
@@ -140,10 +144,12 @@ fn alloc(p: *anyopaque, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
 
 fn reuse(a: *Arena, need: usize) ?*Chunk {
     var slot = &a.spare;
-    while (slot.*) |c| : (slot = &c.behind) if (c.len >= need) {
-        slot.* = c.behind;
-        return c;
-    };
+    while (slot.*) |c| : (slot = &c.behind) {
+        if (c.len >= need) {
+            slot.* = c.behind;
+            return c;
+        }
+    }
     return null;
 }
 
@@ -233,10 +239,10 @@ test "fast.arena keeps values, and a list that grows leaves no copies" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.heap.testAllocator(a);
-    try std.heap.testAllocatorAligned(a);
-    try std.heap.testAllocatorLargeAlignment(a);
-    try std.heap.testAllocatorAlignedShrink(a);
+    try heap.testAllocator(a);
+    try heap.testAllocatorAligned(a);
+    try heap.testAllocatorLargeAlignment(a);
+    try heap.testAllocatorAlignedShrink(a);
     arena.reset(0);
     try t.expectEqual(0, arena.capacity());
     var list: std.ArrayList(u64) = .empty;
@@ -259,24 +265,27 @@ test "fast.arena keeps values, and a list that grows leaves no copies" {
 
 test "fast.arena serves many threads" {
     const t = std.testing;
-    var arena: Arena = .init(std.heap.smp_allocator);
+    var arena: Arena = .init(heap.smp_allocator);
     defer arena.deinit();
     const Run = struct {
-        fn go(a: Allocator, seed: u64, ok: *std.atomic.Value(u32)) void {
+        fn go(a: Allocator, seed: u64, ok: *atomic.Value(u32)) void {
             var prng = std.Random.DefaultPrng.init(seed);
             var held: [64][]u64 = @splat(&.{});
             for (0..4000) |i| {
                 const slot = &held[i % held.len];
                 for (slot.*) |x| if (x != seed) return;
                 if (i % 3 == 0) a.free(slot.*);
-                const n: usize = if (i % 97 == 0) large / 8 + prng.random().uintLessThan(usize, 9000) else prng.random().uintLessThan(usize, 300);
+                const n: usize = if (i % 97 == 0)
+                    large / 8 + prng.random().uintLessThan(usize, 9000)
+                else
+                    prng.random().uintLessThan(usize, 300);
                 slot.* = a.alloc(u64, n) catch return;
                 @memset(slot.*, seed);
             }
             _ = ok.fetchAdd(1, .monotonic);
         }
     };
-    var ok: std.atomic.Value(u32) = .init(0);
+    var ok: atomic.Value(u32) = .init(0);
     var threads: [6]std.Thread = undefined;
     for (&threads, 1..) |*x, i| x.* = try .spawn(.{}, Run.go, .{ arena.allocator(), i, &ok });
     for (threads) |x| x.join();

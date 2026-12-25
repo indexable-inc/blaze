@@ -11,6 +11,7 @@ const Order = @import("../order.zig").Order;
 const Work = @import("../order.zig").Work;
 const States = @import("../states.zig").States;
 const Masks = @import("../states.zig").Masks;
+const Allocator = std.mem.Allocator;
 
 const Word = struct {
     unavailable: u64 = 0,
@@ -34,7 +35,7 @@ const Paths = struct {
     /// Locals, then the paths of `ids`. None when there are only locals.
     nodes: []Path = &.{},
 
-    fn intern(self: *Paths, a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, p: g.Place) !void {
+    fn intern(self: *Paths, a: Allocator, ts: ty.Types, b: *const g.Body, p: g.Place) !void {
         var id = p.local;
         var t = b.locals[@backingInt(id)].ty;
         for (b.projection(p)) |step| {
@@ -53,7 +54,7 @@ const Paths = struct {
         }
     }
 
-    fn collect(self: *Paths, a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, value: anytype) anyerror!void {
+    fn collect(self: *Paths, a: Allocator, ts: ty.Types, b: *const g.Body, value: anytype) anyerror!void {
         const T = @TypeOf(value);
         if (T == g.Operand) {
             if (value == .move) try self.intern(a, ts, b, value.move);
@@ -71,7 +72,7 @@ const Paths = struct {
         }
     }
 
-    fn number(self: *Paths, a: std.mem.Allocator, locals: usize) !void {
+    fn number(self: *Paths, a: Allocator, locals: usize) !void {
         const n = locals + self.ids.count();
         self.nodes = try a.alloc(Path, n);
         // A path has a higher id than the one around it.
@@ -144,6 +145,7 @@ const Analysis = struct {
         if (self.rows or self.order.before(at).len != 1) return self.edge(target);
         self.next = at;
     }
+
     fn edge(self: *Analysis, target: g.Block) !void {
         if (self.reporting) return;
         const at = self.order.at[@backingInt(target)];
@@ -151,6 +153,7 @@ const Analysis = struct {
         self.seen[at] = true;
         self.work.put(at);
     }
+
     /// A canceled path ends no obligation, so it carries none.
     fn abandon(self: *Analysis, target: g.Block) !void {
         self.save();
@@ -158,9 +161,11 @@ const Analysis = struct {
         try self.edge(target);
         self.restore();
     }
+
     fn save(self: *Analysis) void {
         for (self.saved, self.states.width - self.saved.len..) |*w, i| w.* = self.states.get(i);
     }
+
     fn restore(self: *Analysis) void {
         for (self.saved, self.states.width - self.saved.len..) |w, i| self.states.at(i).* = w;
     }
@@ -237,9 +242,11 @@ const Analysis = struct {
         const node = self.paths.nodes[@backingInt(id)];
         for ([_]Masks{ .{ .at = node.bit, .end = node.bit + 1 }, .{ .at = node.first, .end = node.end } }) |range| {
             var it = range;
-            while (it.next()) |m| if (self.states.get(m.word).moved & m.bits != 0) {
-                self.states.at(m.word).moved &= ~m.bits;
-            };
+            while (it.next()) |m| {
+                if (self.states.get(m.word).moved & m.bits != 0) {
+                    self.states.at(m.word).moved &= ~m.bits;
+                }
+            }
         }
     }
 
@@ -251,18 +258,35 @@ const Analysis = struct {
         if (self.fault != null) return;
         self.failed_place = place;
         const local = self.body.locals[@backingInt(place.local)];
-        self.fault = .{ .origin = self.origin, .code = code, .of = t, .moved_name = local.name, .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content)) local.origin else null };
-        if (code == .moved) if (self.move_sites) |moves| {
-            if (moves[@backingInt(place.local)]) |move| {
-                self.fault.?.taken = move.origin;
-                self.fault.?.taken_type = move.ty;
-            }
+        self.fault = .{
+            .origin = self.origin,
+            .code = code,
+            .of = t,
+            .moved_name = local.name,
+            .binding = if (local.name != .empty and (code == .moved or code == .borrowed_content))
+                local.origin
+            else
+                null,
         };
+        if (code == .moved) {
+            if (self.move_sites) |moves| {
+                if (moves[@backingInt(place.local)]) |move| {
+                    self.fault.?.taken = move.origin;
+                    self.fault.?.taken_type = move.ty;
+                }
+            }
+        }
     }
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
         const w = self.states.get(@backingInt(place.local) >> 6);
-        if (w.unavailable & bit(place.local) != 0) self.moveFault(place, if (self.moved(place.local)) .moved else .uninitialized, self.body.locals[@backingInt(place.local)].ty);
+        if (w.unavailable & bit(place.local) != 0) {
+            self.moveFault(
+                place,
+                if (self.moved(place.local)) .moved else .uninitialized,
+                self.body.locals[@backingInt(place.local)].ty,
+            );
+        }
         var path: ?g.Local = place.local;
         var t = self.body.locals[@backingInt(place.local)].ty;
         for (self.body.projection(place)) |step| {
@@ -326,9 +350,11 @@ const Analysis = struct {
     }
 
     fn owe(self: *Analysis, code: ?@FieldType(Fault, "code")) void {
-        if (self.fault == null and !self.unwinding) if (code) |c| {
-            self.fault = .{ .origin = self.origin, .code = c };
-        };
+        if (self.fault == null and !self.unwinding) {
+            if (code) |c| {
+                self.fault = .{ .origin = self.origin, .code = c };
+            }
+        }
     }
 
     fn write(self: *Analysis, place: g.Place) void {
@@ -429,7 +455,10 @@ const Analysis = struct {
                 self.owe(owed);
             },
             .set_discriminant => return error.VariantInitialization,
-            .fake_read => |v| if (v.cause == .destructure) self.plan.destructure(self.states, v.place) else self.read(v.place),
+            .fake_read => |v| if (v.cause == .destructure)
+                self.plan.destructure(self.states, v.place)
+            else
+                self.read(v.place),
             .assume => |op| try self.operand(op),
             .copy_nonoverlapping => |v| {
                 try self.operand(v.from);
@@ -452,6 +481,7 @@ const Analysis = struct {
             }
         }
     }
+
     /// From the state at the start of the block.
     fn transfer(self: *Analysis, id: g.Block) !void {
         const block = &self.body.blocks[@backingInt(id)];
@@ -565,11 +595,12 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !?Fault {
+pub fn check(a: Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !?Fault {
     return examine(a, ts, b, plan, null);
 }
+
 /// With `ends`, the body gets a cleanup path for each state that its contextual ends can meet.
-pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends) !?Fault {
+pub fn examine(a: Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends) !?Fault {
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
     defer a.free(paths.nodes);
@@ -579,7 +610,8 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
         for (b.operands) |op| try paths.collect(a, ts, b, op);
         if (paths.ids.count() != 0) try paths.number(a, b.locals.len);
     }
-    const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory) + plan.width();
+    const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch
+        return error.OutOfMemory) + plan.width();
     const order: Order = try .init(a, b);
     defer order.deinit(a);
     const contextual = for (b.blocks) |*block| {
@@ -592,7 +624,18 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
     return pass(a, ts, b, plan, null, paths, width, order, contextual, true);
 }
 
-fn pass(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends, paths: Paths, width: usize, order: Order, cleanup: bool, rows: bool) !?Fault {
+fn pass(
+    a: Allocator,
+    ts: ty.Types,
+    b: *const g.Body,
+    plan: Plan,
+    ends: ?*teardown.Ends,
+    paths: Paths,
+    width: usize,
+    order: Order,
+    cleanup: bool,
+    rows: bool,
+) !?Fault {
     var states: States(Word) = try .init(a, b.blocks.len, width);
     defer states.deinit();
     const seen = try a.alloc(bool, order.blocks.len);
@@ -655,9 +698,11 @@ fn pass(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: 
         try analysis.transfer(@fromBackingInt(@as(u32, @intCast(i))));
         if (analysis.fault) |fault| {
             var out = fault;
-            if (fault.code == .moved) if (analysis.failed_place) |p| {
-                out.related = try analysis.movedAt(at, p);
-            };
+            if (fault.code == .moved) {
+                if (analysis.failed_place) |p| {
+                    out.related = try analysis.movedAt(at, p);
+                }
+            }
             return out;
         }
     }
@@ -670,7 +715,10 @@ test "rust.flow initialization at joins and loop backedges across bitset words" 
     defer arena.deinit();
     const ts: ty.Types = .{ .global = try arena.allocator().create(ty.Global) };
     try ts.global.init(arena.allocator());
-    const origin: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) }, .token = @fromBackingInt(0) };
+    const origin: Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) },
+        .token = @fromBackingInt(0),
+    };
     const arg: g.Place = .of(@fromBackingInt(1));
     const x: g.Place = .of(@fromBackingInt(65));
     const init: g.Block = @fromBackingInt(1);

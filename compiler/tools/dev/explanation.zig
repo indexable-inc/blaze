@@ -4,12 +4,14 @@ const r = @import("run.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const V = std.json.Value;
+const testing = std.testing;
 const Counts = struct {
     functions: usize = 0,
     complete: usize = 0,
     values: usize = 0,
     known: usize = 0,
     reasons: std.StringArrayHashMapUnmanaged(usize) = .empty,
+
     fn unknown(c: *Counts, a: A, name: S) !void {
         const slot = try c.reasons.getOrPut(a, name);
         if (!slot.found_existing) {
@@ -36,14 +38,17 @@ const Flow = struct {
     edges: std.ArrayList(Edge) = .empty,
     missing: std.AutoHashMapUnmanaged(i64, void) = .empty,
     work: std.ArrayList(i64) = .empty,
+
     fn mark(f: *Flow, id: i64) !void {
         if (!(try f.missing.getOrPut(f.a, id)).found_existing) try f.work.append(f.a, id);
     }
+
     fn edge(f: *Flow, x: i64, y: i64) !void {
         const h = try f.heads.getOrPut(f.a, x);
         try f.edges.append(f.a, .{ .dst = y, .next = if (h.found_existing) h.value_ptr.* else null });
         h.value_ptr.* = f.edges.items.len - 1;
     }
+
     fn propagate(f: *Flow) !void {
         while (f.work.pop()) |id| {
             var next = f.heads.get(id) orelse null;
@@ -88,13 +93,17 @@ fn count(a: A, tmp: A, totals: *[3]Counts, line: S) !void {
     c.complete += @intFromBool(complete);
     var values: std.ArrayList(i64) = .empty;
     for (row.after) |b| {
-        for ([_][]const V{ b.phis, b.instructions }) |list| for (list) |inst| {
-            const v = inst.array.items;
-            if (r.eql(v[2].string, "void")) continue;
-            const id = v[0].integer;
-            try values.append(tmp, id);
-            for (v[3].array.items) |src| try flow.edge(if (src == .array) src.array.items[1].integer else src.integer, id);
-        };
+        for ([_][]const V{ b.phis, b.instructions }) |list| {
+            for (list) |inst| {
+                const v = inst.array.items;
+                if (r.eql(v[2].string, "void")) continue;
+                const id = v[0].integer;
+                try values.append(tmp, id);
+                for (v[3].array.items) |src| {
+                    try flow.edge(if (src == .array) src.array.items[1].integer else src.integer, id);
+                }
+            }
+        }
     }
     try flow.propagate();
     c.values += values.items.len;
@@ -105,6 +114,7 @@ pub const usage =
     \\dev explanation FILE...       count complete functions, final values and unknown steps by goal
     \\
 ;
+
 pub fn run(d: *r.Dev, args: []const S) !r.Exit {
     if (args.len == 0) return error.Usage;
     var totals: [3]Counts = @splat(.{});
@@ -136,17 +146,17 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
 }
 
 test "explanation follows unknowns across renumbering and dependencies" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var totals: [3]Counts = @splat(.{});
     try count(a, a, &totals, "{\"version\":2,\"revision\":\"abc\"}");
     try count(a, a, &totals, "{\"global\":0,\"name\":\"goal\"}");
-    try std.testing.expectError(error.UnsupportedVersion, count(a, a, &totals, "{\"version\":3}"));
+    try testing.expectError(error.UnsupportedVersion, count(a, a, &totals, "{\"version\":3}"));
     try count(a, a, &totals,
         \\{"version":1,"goal":"build","equal":[[1,3,["unknown","memory"]],[3,-1,["same"]]],"after":[{"phis":[],"instructions":[[-1,"load","u64",[]],[-2,"const_u64","u64",[]],[-3,"add","u64",[-1,-2]]]}]}
     );
-    try std.testing.expectEqual(1, totals[0].known);
-    try std.testing.expectEqual(3, totals[0].values);
-    try std.testing.expectEqual(0, totals[0].complete);
+    try testing.expectEqual(1, totals[0].known);
+    try testing.expectEqual(3, totals[0].values);
+    try testing.expectEqual(0, totals[0].complete);
 }

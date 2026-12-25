@@ -42,7 +42,24 @@ pub fn signed(ts: ty.Types, t: ty.Term) !bool {
     };
 }
 
-const Kind = enum(u32) { Tuple, Array, Slice, DynTrait, Struct, Enum, Union, Bool, Char, Int, Float, Str, Reference, Pointer, FnPtr, Other };
+const Kind = enum(u32) {
+    Tuple,
+    Array,
+    Slice,
+    DynTrait,
+    Struct,
+    Enum,
+    Union,
+    Bool,
+    Char,
+    Int,
+    Float,
+    Str,
+    Reference,
+    Pointer,
+    FnPtr,
+    Other,
+};
 
 fn kindOf(queue: anytype, t: ty.Term) !Kind {
     return switch (queue.ts.get(t)) {
@@ -68,13 +85,48 @@ fn kindOf(queue: anytype, t: ty.Term) !Kind {
         .ptr => .Pointer,
         .fn_ptr => .FnPtr,
         .fn_def, .foreign, .closure, .coroutine, .coroutine_closure, .pattern => .Other,
-        .alias, .param, .infer, .placeholder, .err, .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => error.GapTypeInfo,
+        .alias,
+        .param,
+        .infer,
+        .placeholder,
+        .err,
+        .re_infer,
+        .re_static,
+        .re_erased,
+        .re_param,
+        .re_bound,
+        .re_placeholder,
+        .ct_param,
+        .ct_int,
+        .ct_tree,
+        .ct_str,
+        .ct_unevaluated,
+        .ct_infer,
+        .list,
+        .sig,
+        .is_trait,
+        .is_projection,
+        .outlives_region,
+        .outlives_ty,
+        .const_has_type,
+        .each_field,
+        .const_holds,
+        .exists_trait,
+        .exists_projection,
+        .exists_auto,
+        => error.GapTypeInfo,
     };
 }
 
 pub fn write(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     const kind = try kindOf(queue, t);
-    const payload = try variant(frame, try field(frame, dst, 0, 1), @typeInfo(Kind).@"enum".field_names.len, @backingInt(kind), kind == .DynTrait or kind == .Str) orelse return;
+    const payload = try variant(
+        frame,
+        try field(frame, dst, 0, 1),
+        @typeInfo(Kind).@"enum".field_names.len,
+        @backingInt(kind),
+        kind == .DynTrait or kind == .Str,
+    ) orelse return;
     if (kind == .Str) {
         if ((try frame.shape(payload.t)).size != 0) return error.GapTypeInfo;
         return;
@@ -87,7 +139,11 @@ pub fn write(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     for (preds, 0..) |pred, i| {
         const auto = ts.tag(pred.term()) == .exists_auto;
         if (!auto and ts.tag(pred.term()) != .exists_trait) return error.GapTypeInfo;
-        const singleton = try ts.make(.{ .dynamic = .{ .region = .re_erased, .regions = if (auto) 0 else object.regions, .preds = try ts.list(&.{pred}) } });
+        const singleton = try ts.make(.{ .dynamic = .{
+            .region = .re_erased,
+            .regions = if (auto) 0 else object.regions,
+            .preds = try ts.list(&.{pred}),
+        } });
         const entry = try list.at(frame, i);
         const tr = try field(frame, entry, 0, 1);
         const id = try field(frame, tr, 0, 2);
@@ -120,13 +176,20 @@ const Sequence = struct {
         const data = try frame.mem.alloc(frame.a, bytes, shape.alignment);
         return .{ .data = data, .elem = elem, .stride = shape.size, .len = len };
     }
+
     fn at(list: Sequence, frame: *Frame, i: usize) !Slot {
         return .{ .address = try frame.mem.offset(list.data, @intCast(i * list.stride)), .t = list.elem };
     }
+
     fn finish(list: Sequence, frame: *Frame, slice: Slot) !void {
         try frame.mem.freeze(list.data);
         try frame.mem.writePointer(slice.address, slice.by(frame.mem.word), list.data);
-        try frame.mem.write(try frame.mem.offset(slice.address, frame.mem.word), frame.mem.word, slice.by(frame.mem.word), list.len);
+        try frame.mem.write(
+            try frame.mem.offset(slice.address, frame.mem.word),
+            frame.mem.word,
+            slice.by(frame.mem.word),
+            list.len,
+        );
     }
 };
 
@@ -157,7 +220,12 @@ fn string(frame: *Frame, dst: Slot, text: []const u8) !void {
     try frame.charge(text.len);
     const data = try frame.mem.immutable(frame.a, text, 1);
     try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), data);
-    try frame.mem.write(try frame.mem.offset(dst.address, frame.mem.word), frame.mem.word, dst.by(frame.mem.word), text.len);
+    try frame.mem.write(
+        try frame.mem.offset(dst.address, frame.mem.word),
+        frame.mem.word,
+        dst.by(frame.mem.word),
+        text.len,
+    );
 }
 
 pub fn diagnosticName(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
@@ -169,7 +237,9 @@ pub fn diagnosticName(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !voi
 fn coordinate(ts: ty.Types, arg: ty.Arg) !u32 {
     if (arg.sort != .const_) return error.InvalidIntrinsic;
     const k = ts.get(arg.term());
-    if (k != .ct_int or k.ct_int.ty != ty.Term.prim(.u32) or k.ct_int.w1 | k.ct_int.w2 | k.ct_int.w3 != 0) return error.InvalidIntrinsic;
+    if (k != .ct_int or k.ct_int.ty != ty.Term.prim(.u32) or k.ct_int.w1 | k.ct_int.w2 | k.ct_int.w3 != 0) {
+        return error.InvalidIntrinsic;
+    }
     return k.ct_int.w0;
 }
 
@@ -201,7 +271,10 @@ pub fn member(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term, op: Reflecti
             if (a.kind != .enum_) return error.ReflectionIndex;
             return string(frame, dst, q.text(q.name(chosen.def)));
         }
-        break :blk .{ .container = base, .kind = .{ .fields = .{ .defs = chosen.fields, .args = k.adt.args, .variant = null } } };
+        break :blk .{
+            .container = base,
+            .kind = .{ .fields = .{ .defs = chosen.fields, .args = k.adt.args, .variant = null } },
+        };
     } else blk: {
         if (v != 0 or op == .variant_name) return error.ReflectionIndex;
         if (k != .tuple) {
@@ -224,7 +297,19 @@ pub fn member(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term, op: Reflecti
             };
             try identity(queue, frame, dst, actual);
         },
-        .variants, .variant_name, .fields, .info, .size, .signed, .vtable, .element, .pointee, .generics, .function, .diagnostic_name => unreachable,
+        .variants,
+        .variant_name,
+        .fields,
+        .info,
+        .size,
+        .signed,
+        .vtable,
+        .element,
+        .pointee,
+        .generics,
+        .function,
+        .diagnostic_name,
+        => unreachable,
     }
 }
 
@@ -240,7 +325,18 @@ pub fn indirect(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term, element: b
 pub fn generics(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     const ts = queue.ts;
     const k = ts.get(t);
-    const args = ts.items(if (k == .adt) k.adt.args else if (k == .fn_def) k.fn_def.args else if (k == .closure) k.closure.args else if (k == .coroutine) k.coroutine.args else if (k == .coroutine_closure) k.coroutine_closure.args else ty.Term.no_args);
+    const args = ts.items(if (k == .adt)
+        k.adt.args
+    else if (k == .fn_def)
+        k.fn_def.args
+    else if (k == .closure)
+        k.closure.args
+    else if (k == .coroutine)
+        k.coroutine.args
+    else if (k == .coroutine_closure)
+        k.coroutine_closure.args
+    else
+        ty.Term.no_args);
     const list = try Sequence.init(queue, frame, dst, args.len);
     for (args, 0..) |arg, i| {
         const tag: u32 = switch (arg.sort) {
@@ -256,7 +352,14 @@ pub fn generics(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
         var actual = arg.term();
         if (arg.sort == .const_) {
             const value = ts.get(actual);
-            actual = if (value == .ct_int) value.ct_int.ty else if (value == .ct_tree) value.ct_tree.ty else if (value == .ct_str) ty.Term.prim(.str) else return error.GapTypeInfo;
+            actual = if (value == .ct_int)
+                value.ct_int.ty
+            else if (value == .ct_tree)
+                value.ct_tree.ty
+            else if (value == .ct_str)
+                ty.Term.prim(.str)
+            else
+                return error.GapTypeInfo;
         }
         try identity(queue, frame, try field(frame, payload, 0, 1), actual);
     }
@@ -276,7 +379,12 @@ pub fn function(queue: anytype, frame: *Frame, dst: Slot, t: ty.Term) !void {
     try frame.write(try field(frame, ptr, 0, 7), @intFromBool(sig.flags.is_unsafe));
     const abi = try field(frame, ptr, 1, 7);
     const name = queue.q.text(sig.abi);
-    const tag: u32 = if (sig.abi == .empty or std.mem.eql(u8, name, "Rust")) 1 else if (std.mem.eql(u8, name, "C")) 2 else 0;
+    const tag: u32 = if (sig.abi == .empty or std.mem.eql(u8, name, "Rust"))
+        1
+    else if (std.mem.eql(u8, name, "C"))
+        2
+    else
+        0;
     if (try variant(frame, abi, 3, tag, tag == 0)) |s| try string(frame, s, name);
     const slice = try field(frame, ptr, 2, 7);
     const list = try Sequence.init(queue, frame, slice, inputs.len);
@@ -305,7 +413,10 @@ fn only(ts: ty.Types, value: ty.Term) ?ty.Term {
 }
 
 fn textOf(q: anytype, d: Def, value: ty.Term) DescError![]const u8 {
-    const bytes = descriptionParts(q.types, only(q.types, value) orelse return q.fail(d, "expected a string reference")) orelse return q.fail(d, "expected a string");
+    const bytes = descriptionParts(
+        q.types,
+        only(q.types, value) orelse return q.fail(d, "expected a string reference"),
+    ) orelse return q.fail(d, "expected a string");
     const buf = try q.a.alloc(u8, bytes.len);
     defer q.a.free(buf);
     for (bytes, buf) |byte, *out| {
@@ -334,7 +445,9 @@ pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescEr
     const inner = only(ts, payload) orelse return q.fail(d, "invalid type description payload");
     if (tag.ct_int.w0 == 0) {
         const key = ts.get(inner);
-        if (key != .ct_int or key.ct_int.ty != ty.Term.prim(.u128)) return q.fail(d, "expected a reflected type identity");
+        if (key != .ct_int or key.ct_int.ty != ty.Term.prim(.u128)) {
+            return q.fail(d, "expected a reflected type identity");
+        }
         const n = key.ct_int;
         const id = n.w0 | (@as(u128, n.w1) << 32) | (@as(u128, n.w2) << 64) | (@as(u128, n.w3) << 96);
         return queue.type_ids.get(id) orelse q.fail(d, "unknown reflected type identity");
@@ -349,8 +462,15 @@ pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescEr
         const name = try textOf(q, d, pair[0].term());
         var lexed = try @import("../syntax/lexer.zig").lex(q.a, name);
         defer lexed.deinit(q.a);
-        if (lexed.tokens.len != 2 or !lexed.tokens.items(.tag)[0].isIdentLike() or lexed.tokens.items(.len)[0] != name.len) {
-            const msg = try std.fmt.allocPrint(q.a, "E0080 {s}Record[{d}].name: invalid field `{s}`", .{ path, i, name });
+        if (lexed.tokens.len != 2 or
+            !lexed.tokens.items(.tag)[0].isIdentLike() or
+            lexed.tokens.items(.len)[0] != name.len)
+        {
+            const msg = try std.fmt.allocPrint(q.a, "E0080 {s}Record[{d}].name: invalid field `{s}`", .{
+                path,
+                i,
+                name,
+            });
             defer q.a.free(msg);
             return q.fail(d, msg);
         }

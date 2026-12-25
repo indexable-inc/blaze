@@ -13,6 +13,9 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
+const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
 
 pub const Count = struct {
     programs: usize = 0,
@@ -35,16 +38,43 @@ pub const Count = struct {
     }
 
     pub fn print(c: Count, w: *Io.Writer) !void {
-        try w.print("{d} programs of build scripts and macros are asked for: {d} have no output here, {d} of them unexplained; {d} crates wait for one\n", .{ c.programs, c.lacking, c.unexplained.len, c.roots });
+        try w.print(
+            "{d} programs of build scripts and macros are asked for: {d} have no output here, {d} of them unexplained; {d} crates wait for one\n",
+            .{ c.programs, c.lacking, c.unexplained.len, c.roots },
+        );
         for (c.refused) |g| {
-            try w.print("  {d} roots  refused, {s}: {d} programs, such as {s}\n", .{ g.roots, g.needs, g.programs, g.name });
+            try w.print("  {d} roots  refused, {s}: {d} programs, such as {s}\n", .{
+                g.roots,
+                g.needs,
+                g.programs,
+                g.name,
+            });
             for (g.of, 0..) |root, i| try w.print("{s}{s}", .{ if (i == 0) "    " else " ", root });
             if (g.of.len != 0) try w.writeByte('\n');
         }
-        for (c.unexplained[0..@min(c.unexplained.len, 40)]) |p| try w.print("  {d} roots  unexplained, {s}: the {s} has no {s}\n", .{ p.roots, p.name, if (p.macros) "macro crate" else "script", if (p.compiled) "output" else "program" });
-        if (c.broken != 0) try w.print("{d} more crates ask for an output that was changed after its script ran, or could not be read\n", .{c.broken});
-        if (c.changed.len != 0) try w.print("{d} scripts would get another answer from this compiler than they got when they ran. Run them again (--scripts, with the roots of the run that readers use)\n", .{c.changed.len});
-        for (c.changed[0..@min(c.changed.len, 40)]) |s| try w.print("  {d} roots  changed answer, {s}\n", .{ s.roots, s.name });
+        for (c.unexplained[0..@min(c.unexplained.len, 40)]) |p| {
+            try w.print("  {d} roots  unexplained, {s}: the {s} has no {s}\n", .{
+                p.roots,
+                p.name,
+                if (p.macros) "macro crate" else "script",
+                if (p.compiled) "output" else "program",
+            });
+        }
+        if (c.broken != 0) {
+            try w.print(
+                "{d} more crates ask for an output that was changed after its script ran, or could not be read\n",
+                .{c.broken},
+            );
+        }
+        if (c.changed.len != 0) {
+            try w.print(
+                "{d} scripts would get another answer from this compiler than they got when they ran. Run them again (--scripts, with the roots of the run that readers use)\n",
+                .{c.changed.len},
+            );
+        }
+        for (c.changed[0..@min(c.changed.len, 40)]) |s| {
+            try w.print("  {d} roots  changed answer, {s}\n", .{ s.roots, s.name });
+        }
     }
 };
 
@@ -68,27 +98,29 @@ pub const Asker = struct { name: S, asked: []const host.probes.Asked, roots: usi
 
 /// Those of `askers` that would be answered otherwise now.
 fn changed(a: A, askers: []const Asker, records: Records) ![]const Asker {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
-    var list: std.ArrayList(Asker) = .empty;
+    var list: ArrayList(Asker) = .empty;
     for (askers) |s| {
         _ = arena.reset(.retain_capacity);
-        if (!try records.same(arena.allocator(), s.asked)) try list.append(a, .{ .name = try a.dupe(u8, s.name), .asked = &.{}, .roots = s.roots });
+        if (!try records.same(arena.allocator(), s.asked)) {
+            try list.append(a, .{ .name = try a.dupe(u8, s.name), .asked = &.{}, .roots = s.roots });
+        }
     }
-    std.mem.sortUnstable(Asker, list.items, {}, more(Asker));
+    mem.sortUnstable(Asker, list.items, {}, more(Asker));
     return list.items;
 }
 
 fn more(comptime T: type) fn (void, T, T) bool {
     return struct {
         fn before(_: void, a: T, b: T) bool {
-            return if (a.roots != b.roots) a.roots > b.roots else std.mem.lessThan(u8, a.name, b.name);
+            return if (a.roots != b.roots) a.roots > b.roots else mem.lessThan(u8, a.name, b.name);
         }
     }.before;
 }
 
 fn earlier(_: void, x: S, y: S) bool {
-    return std.mem.lessThan(u8, x, y);
+    return mem.lessThan(u8, x, y);
 }
 
 /// One plan of a score.
@@ -96,22 +128,24 @@ pub const Ask = struct { root: S, options: graph.Options };
 
 pub fn here(a: A, roots: []const names.Package, target: S) ![]const Ask {
     const list = try a.alloc(Ask, roots.len);
-    for (list, roots) |*to, pkg| to.* = .{ .root = pkg.root, .options = .{ .use_lock = false, .host = graph.machine, .target = target } };
+    for (list, roots) |*to, pkg| {
+        to.* = .{ .root = pkg.root, .options = .{ .use_lock = false, .host = graph.machine, .target = target } };
+    }
     return list;
 }
 
 const waits = "waits for a refused one";
 
 const Lane = struct {
-    keep: std.heap.ArenaAllocator,
-    scratch: std.heap.ArenaAllocator,
+    keep: heap.ArenaAllocator,
+    scratch: heap.ArenaAllocator,
     registry: graph.Cache,
     replay: Replay,
     /// The programs asked for.
     seen: std.AutoHashMapUnmanaged(Id, Program) = .empty,
     askers: std.AutoHashMapUnmanaged(Id, Asker) = .empty,
     /// The roots that lack something, by why.
-    groups: std.StringHashMapUnmanaged(std.ArrayList(S)) = .empty,
+    groups: std.StringHashMapUnmanaged(ArrayList(S)) = .empty,
     roots: usize = 0,
     broken: usize = 0,
     failed: ?anyerror = null,
@@ -120,7 +154,8 @@ const Lane = struct {
         _ = l.scratch.reset(.{ .retain_with_limit = 64 << 20 });
         const a = l.scratch.allocator();
         // The names rung reports what cannot be planned.
-        const units = graph.plan(a, &l.registry, dir, options) catch |err| return if (err == error.OutOfMemory) err else {};
+        const units = graph.plan(a, &l.registry, dir, options) catch |err|
+            return if (err == error.OutOfMemory) err else {};
         const main = session.mainUnits(a, units, dir) catch |err| return if (err == error.NoTargets) {} else err;
         var plan = try session.Plan.init(a, units, main);
         const uses = l.replay.outputs(a, &plan) catch |err| {
@@ -130,16 +165,23 @@ const Lane = struct {
         };
         var waiting = false;
         // One root counts once for each cause.
-        var met: std.ArrayList(S) = .empty;
+        var met: ArrayList(S) = .empty;
         for (uses.programs) |p| {
             const lacks = p.by == null or p.without_output;
             const known = try l.seen.getOrPutValue(l.keep.allocator(), p.id, .{});
-            if (plan.scripts[p.unit]) |output| if (output.asked.len != 0) {
-                const asker = try l.askers.getOrPut(l.keep.allocator(), p.id);
-                // The replay keeps `asked`.
-                if (!asker.found_existing) asker.value_ptr.* = .{ .name = try l.keep.allocator().dupe(u8, path.basename(units[p.unit].package.dir)), .asked = output.asked };
-                asker.value_ptr.roots += 1;
-            };
+            if (plan.scripts[p.unit]) |output| {
+                if (output.asked.len != 0) {
+                    const asker = try l.askers.getOrPut(l.keep.allocator(), p.id);
+                    // The replay keeps `asked`.
+                    if (!asker.found_existing) {
+                        asker.value_ptr.* = .{
+                            .name = try l.keep.allocator().dupe(u8, path.basename(units[p.unit].package.dir)),
+                            .asked = output.asked,
+                        };
+                    }
+                    asker.value_ptr.roots += 1;
+                }
+            }
             if (lacks) {
                 const unit = units[p.unit];
                 if (known.value_ptr.name.len == 0) {
@@ -147,12 +189,22 @@ const Lane = struct {
                     const after = for (unit.metadata_sources) |src| {
                         if (plan.scripts[src.script] == null) break true;
                     } else false;
-                    known.value_ptr.* = .{ .name = try keep.dupe(u8, path.basename(unit.package.dir)), .macros = unit.target.kind == .proc_macro, .compiled = p.by != null, .needs = if (try l.replay.store.refusal(a, p.id)) |why| try host.causes.named(keep, why.err, why.detail) else if (after) waits else "" };
+                    known.value_ptr.* = .{
+                        .name = try keep.dupe(u8, path.basename(unit.package.dir)),
+                        .macros = unit.target.kind == .proc_macro,
+                        .compiled = p.by != null,
+                        .needs = if (try l.replay.store.refusal(a, p.id)) |why|
+                            try host.causes.named(keep, why.err, why.detail)
+                        else if (after)
+                            waits
+                        else
+                            "",
+                    };
                 }
                 known.value_ptr.roots += 1;
                 const why = known.value_ptr.needs;
                 for (met.items) |old| {
-                    if (std.mem.eql(u8, old, why)) break;
+                    if (mem.eql(u8, old, why)) break;
                 } else {
                     try met.append(a, why);
                     const group = try l.groups.getOrPutValue(l.keep.allocator(), why, .empty);
@@ -178,8 +230,16 @@ const Batch = struct {
 };
 
 /// Null when nothing ran with the keys of this source.
-pub fn count(gpa: A, io: Io, corpus: S, src: S, asks: []const Ask, together: ?*const graph.Together, jobs: u32) !?Count {
-    var arena = std.heap.ArenaAllocator.init(gpa);
+pub fn count(
+    gpa: A,
+    io: Io,
+    corpus: S,
+    src: S,
+    asks: []const Ask,
+    together: ?*const graph.Together,
+    jobs: u32,
+) !?Count {
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, jobs);
@@ -195,7 +255,14 @@ pub fn count(gpa: A, io: Io, corpus: S, src: S, asks: []const Ask, together: ?*c
         l.* = .{ .keep = .init(gpa), .scratch = .init(gpa), .registry = undefined, .replay = undefined };
         errdefer l.keep.deinit();
         const keep = l.keep.allocator();
-        l.registry = .{ .until = graph.corpus_date, .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ corpus, "index" }), .together = together };
+        l.registry = .{
+            .until = graph.corpus_date,
+            .a = keep,
+            .io = io,
+            .src_dir = src,
+            .index_dir = try path.join(keep, &.{ corpus, "index" }),
+            .together = together,
+        };
         l.replay = try Replay.open(keep, io, corpus, null) orelse {
             l.keep.deinit();
             return null;
@@ -214,37 +281,50 @@ pub fn count(gpa: A, io: Io, corpus: S, src: S, asks: []const Ask, together: ?*c
         var it = l.seen.iterator();
         while (it.next()) |e| {
             const one = try all.getOrPutValue(a, e.key_ptr.*, .{});
-            if (one.value_ptr.name.len == 0) one.value_ptr.* = e.value_ptr.* else one.value_ptr.roots += e.value_ptr.roots;
+            if (one.value_ptr.name.len == 0) {
+                one.value_ptr.* = e.value_ptr.*;
+            } else {
+                one.value_ptr.roots += e.value_ptr.roots;
+            }
         }
     }
     var groups: std.StringArrayHashMapUnmanaged(Group) = .empty;
-    var unexplained: std.ArrayList(Program) = .empty;
+    var unexplained: ArrayList(Program) = .empty;
     var it = all.valueIterator();
-    while (it.next()) |p| if (p.name.len != 0) {
-        result.lacking += 1;
-        if (p.needs.len == 0) {
-            try unexplained.append(gpa, .{ .name = try gpa.dupe(u8, p.name), .macros = p.macros, .compiled = p.compiled, .roots = p.roots });
-            continue;
+    while (it.next()) |p| {
+        if (p.name.len != 0) {
+            result.lacking += 1;
+            if (p.needs.len == 0) {
+                try unexplained.append(gpa, .{
+                    .name = try gpa.dupe(u8, p.name),
+                    .macros = p.macros,
+                    .compiled = p.compiled,
+                    .roots = p.roots,
+                });
+                continue;
+            }
+            const group = try groups.getOrPut(a, p.needs);
+            if (!group.found_existing) group.value_ptr.* = .{ .needs = try gpa.dupe(u8, p.needs), .name = "" };
+            group.value_ptr.programs += 1;
+            // The one that most roots ask for is the example.
+            if (group.value_ptr.name.len == 0 or p.roots > group.value_ptr.roots) {
+                group.value_ptr.name = p.name;
+                group.value_ptr.roots = p.roots;
+            }
         }
-        const group = try groups.getOrPut(a, p.needs);
-        if (!group.found_existing) group.value_ptr.* = .{ .needs = try gpa.dupe(u8, p.needs), .name = "" };
-        group.value_ptr.programs += 1;
-        // The one that most roots ask for is the example.
-        if (group.value_ptr.name.len == 0 or p.roots > group.value_ptr.roots) {
-            group.value_ptr.name = p.name;
-            group.value_ptr.roots = p.roots;
-        }
-    };
+    }
     for (groups.keys(), groups.values()) |name, *group| {
         group.name = try gpa.dupe(u8, group.name);
-        var of: std.ArrayList(S) = .empty;
-        for (lanes) |*l| if (l.groups.get(name)) |some| for (some.items) |root| try of.append(gpa, try gpa.dupe(u8, root));
-        std.mem.sortUnstable(S, of.items, {}, earlier);
+        var of: ArrayList(S) = .empty;
+        for (lanes) |*l| {
+            if (l.groups.get(name)) |some| for (some.items) |root| try of.append(gpa, try gpa.dupe(u8, root));
+        }
+        mem.sortUnstable(S, of.items, {}, earlier);
         group.of = of.items;
         group.roots = of.items.len;
     }
-    std.mem.sortUnstable(Program, unexplained.items, {}, more(Program));
-    std.mem.sortUnstable(Group, groups.values(), {}, more(Group));
+    mem.sortUnstable(Program, unexplained.items, {}, more(Program));
+    mem.sortUnstable(Group, groups.values(), {}, more(Group));
     var askers: std.AutoArrayHashMapUnmanaged(Id, Asker) = .empty;
     for (lanes) |*l| {
         var each = l.askers.iterator();
@@ -267,7 +347,7 @@ pub fn count(gpa: A, io: Io, corpus: S, src: S, asks: []const Ask, together: ?*c
 
 test "rust.session a script counts as changed when one of its questions gets another answer" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -275,17 +355,28 @@ test "rust.session a script counts as changed when one of its questions gets ano
     const Fake = struct {
         calls: usize = 0,
         rejects: S = "",
+
         fn answer(context: *anyopaque, _: A, q: host.probes.Question) !host.probes.Answer {
             const f: *@This() = @ptrCast(@alignCast(context));
             f.calls += 1;
-            return if (std.mem.eql(u8, q.args[0], f.rejects)) .{ .rejected = "E0658" } else .{ .stdout = "" };
+            return if (mem.eql(u8, q.args[0], f.rejects)) .{ .rejected = "E0658" } else .{ .stdout = "" };
         }
     };
     var fake: Fake = .{};
-    var records: Records = .{ .io = t.io, .dir = tmp.dir, .compiler = .{ .context = &fake, .answer = Fake.answer }, .by = @splat(1) };
+    var records: Records = .{
+        .io = t.io,
+        .dir = tmp.dir,
+        .compiler = .{ .context = &fake, .answer = Fake.answer },
+        .by = @splat(1),
+    };
     var asked: [2]host.probes.Asked = undefined;
-    for (&asked, [_]S{ "x", "y" }) |*to, arg| _ = try records.answer(a, .{ .host = "h", .target = "t", .args = &.{arg}, .files = &.{} }, to);
-    const askers = [_]Asker{ .{ .name = "one", .asked = asked[0..1], .roots = 9 }, .{ .name = "both", .asked = &asked, .roots = 1 } };
+    for (&asked, [_]S{ "x", "y" }) |*to, arg| {
+        _ = try records.answer(a, .{ .host = "h", .target = "t", .args = &.{arg}, .files = &.{} }, to);
+    }
+    const askers = [_]Asker{
+        .{ .name = "one", .asked = asked[0..1], .roots = 9 },
+        .{ .name = "both", .asked = &asked, .roots = 1 },
+    };
     try t.expectEqual(0, (try changed(a, &askers, records)).len);
     try t.expectEqual(2, fake.calls);
     // Other sources, and the same answers.
@@ -305,15 +396,28 @@ test "rust.session a script counts as changed when one of its questions gets ano
 
 test "rust.session a score starts when each lacking program has a cause" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const unexplained = [_]Program{.{ .name = "a", .roots = 1 }};
-    try t.expect((Count{ .programs = 9, .lacking = 5, .refused = &.{.{ .needs = "needs cmake", .name = "b", .programs = 5, .roots = 2 }} }).enough());
+    try t.expect((Count{
+        .programs = 9,
+        .lacking = 5,
+        .refused = &.{.{ .needs = "needs cmake", .name = "b", .programs = 5, .roots = 2 }},
+    }).enough());
     try t.expect(!(Count{ .programs = 1000, .lacking = 1, .unexplained = &unexplained }).enough());
     try t.expect(!(Count{ .programs = 1000, .broken = 1 }).enough());
-    const one = Group{ .needs = "needs cmake", .name = "b-1.0.0", .programs = 2, .roots = 2, .of = &.{ "c-1.0.0", "d-1.0.0" } };
+    const one = Group{
+        .needs = "needs cmake",
+        .name = "b-1.0.0",
+        .programs = 2,
+        .roots = 2,
+        .of = &.{ "c-1.0.0", "d-1.0.0" },
+    };
     var out: Io.Writer.Allocating = .init(a);
     try (Count{ .programs = 9, .lacking = 2, .roots = 2, .refused = &.{one} }).print(&out.writer);
-    try t.expectStringEndsWith(out.written(), "  2 roots  refused, needs cmake: 2 programs, such as b-1.0.0\n    c-1.0.0 d-1.0.0\n");
+    try t.expectStringEndsWith(
+        out.written(),
+        "  2 roots  refused, needs cmake: 2 programs, such as b-1.0.0\n    c-1.0.0 d-1.0.0\n",
+    );
 }

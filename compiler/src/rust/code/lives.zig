@@ -12,8 +12,10 @@ const A = std.mem.Allocator;
 const Bits = std.DynamicBitSetUnmanaged;
 
 pub const Mask = Bits.MaskInt;
+const ArrayList = std.ArrayList;
+const math = std.math;
 pub const width = @bitSizeOf(Mask);
-pub const none = std.math.maxInt(u32);
+pub const none = math.maxInt(u32);
 
 /// More elements of state than this cost more than the copies that they save.
 const most = 1 << 19;
@@ -27,14 +29,16 @@ pub const Facts = struct {
     /// A reference to it was made. The borrow check proves that nobody uses one once the value moved away or ended.
     loaned: Mask = 0,
 
-    const everything: Facts = .{ .held = std.math.maxInt(Mask), .raw = std.math.maxInt(Mask), .loaned = std.math.maxInt(Mask) };
+    const everything: Facts = .{ .held = math.maxInt(Mask), .raw = math.maxInt(Mask), .loaned = math.maxInt(Mask) };
 
     pub fn either(x: Facts, y: Facts) Facts {
         return .{ .held = x.held | y.held, .raw = x.raw | y.raw, .loaned = x.loaned | y.loaned };
     }
+
     pub fn both(x: Facts, y: Facts) Facts {
         return .{ .held = x.held & y.held, .raw = x.raw & y.raw, .loaned = x.loaned & y.loaned };
     }
+
     /// The places whose bytes must stay as they are, if `needed` are the values that something later reads.
     pub fn occupied(x: Facts, needed: Mask) Mask {
         return x.held & needed | x.raw | x.loaned;
@@ -48,9 +52,11 @@ pub const Name = struct {
     pub fn word(n: Name) usize {
         return n.i / width;
     }
+
     pub fn bit(n: Name) Mask {
         return @as(Mask, 1) << @intCast(n.i % width);
     }
+
     pub fn in(n: Name, row: []const Mask) bool {
         return row[n.word()] & n.bit() != 0;
     }
@@ -135,9 +141,11 @@ const Backward = struct {
         try flow.visit(l.b, node, Backward{ .l = l, .row = row, .reads = false });
         try flow.visit(l.b, node, Backward{ .l = l, .row = row, .reads = true });
         // What the function returns is in its first local.
-        if (@TypeOf(node) == g.Terminator and node == .return_) if (l.name(.ret)) |n| {
-            row[n.word()] |= n.bit();
-        };
+        if (@TypeOf(node) == g.Terminator and node == .return_) {
+            if (l.name(.ret)) |n| {
+                row[n.word()] |= n.bit();
+            }
+        }
     }
 
     pub fn at(w: Backward, p: g.Place, how: flow.How) !void {
@@ -167,8 +175,8 @@ pub const Reverse = struct {
     facts: []Facts,
     needed: []Mask,
     /// The facts that a node changed, in order: `marks` says where each node starts.
-    log: std.ArrayList(struct { word: u32, old: Facts }) = .empty,
-    marks: std.ArrayList(u32) = .empty,
+    log: ArrayList(struct { word: u32, old: Facts }) = .empty,
+    marks: ArrayList(u32) = .empty,
 
     pub fn init(l: *const Lives, a: A) !Reverse {
         return .{ .l = l, .a = a, .facts = try a.alloc(Facts, l.n), .needed = try a.alloc(Mask, l.n) };
@@ -191,6 +199,7 @@ pub const Reverse = struct {
 
     const Logged = struct {
         r: *Reverse,
+
         pub fn at(w: Logged, p: g.Place, how: flow.How) !void {
             const n = w.r.l.name(p.local) orelse return;
             try w.r.log.append(w.r.a, .{ .word = @intCast(n.word()), .old = w.r.facts[n.word()] });
@@ -220,7 +229,7 @@ const Solver = struct {
     needs: []Mask,
     seen: Bits,
     queued: Bits,
-    todo: std.ArrayList(u32),
+    todo: ArrayList(u32),
     /// The blocks before block `i` are `sources[starts[i]..starts[i + 1]]`.
     starts: []u32,
     sources: []u32,
@@ -261,6 +270,7 @@ const Solver = struct {
     fn count(s: *Solver, to: g.Block) A.Error!void {
         s.starts[@backingInt(to) + 2] += 1;
     }
+
     fn source(s: *Solver, to: g.Block) A.Error!void {
         const at = &s.starts[@backingInt(to) + 1];
         s.sources[at.*] = s.from;
@@ -276,7 +286,7 @@ const Solver = struct {
             for (statements) |st| try flow.visit(l.b, st, Forward{ .l = l, .row = to });
             try flow.visit(l.b, block.terminator, Forward{ .l = l, .row = to });
         }
-        for ([_][]Mask{ l.row(s.asks, i), l.row(s.passes, i) }, [_]Mask{ 0, std.math.maxInt(Mask) }) |to, start| {
+        for ([_][]Mask{ l.row(s.asks, i), l.row(s.passes, i) }, [_]Mask{ 0, math.maxInt(Mask) }) |to, start| {
             @memset(to, start);
             try Backward.over(l, block.terminator, to);
             var k = statements.len;
@@ -292,6 +302,7 @@ const Solver = struct {
         s.queued.set(i);
         s.todo.appendAssumeCapacity(i);
     }
+
     fn pop(s: *Solver) ?u32 {
         const i = s.todo.pop() orelse return null;
         s.queued.unset(i);
@@ -312,9 +323,11 @@ const Solver = struct {
         s.seen.set(i);
         for (s.l.row(s.l.before, i), s.out, 0..) |*old, new, k| {
             var facts = old.either(new);
-            if (n) |x| if (x.word() == k) {
-                facts.held |= x.bit();
-            };
+            if (n) |x| {
+                if (x.word() == k) {
+                    facts.held |= x.bit();
+                }
+            }
             changed = changed or !std.meta.eql(facts, old.*);
             old.* = facts;
         }
@@ -328,7 +341,9 @@ const Solver = struct {
         s.push(0);
         while (s.pop()) |i| {
             s.from = i;
-            for (s.out, l.row(l.before, i), l.row(s.gives, i), l.row(s.keeps, i)) |*to, in, gives, keeps| to.* = in.both(keeps).either(gives);
+            for (s.out, l.row(l.before, i), l.row(s.gives, i), l.row(s.keeps, i)) |*to, in, gives, keeps| {
+                to.* = in.both(keeps).either(gives);
+            }
             try flow.successors(l.b.targets, l.b.blocks[i].terminator, s, follow);
         }
     }
@@ -348,7 +363,10 @@ const Solver = struct {
             s.from = i;
             try flow.successors(l.b.targets, l.b.blocks[i].terminator, s, need);
             var changed = false;
-            for (l.row(s.needs, i), l.row(l.after, i), l.row(s.asks, i), l.row(s.passes, i)) |*needs, after, asks, passes| {
+            for (l.row(s.needs, i), l.row(l.after, i), l.row(s.asks, i), l.row(
+                s.passes,
+                i,
+            )) |*needs, after, asks, passes| {
                 const new = after & passes | asks;
                 changed = changed or new != needs.*;
                 needs.* = new;
@@ -364,14 +382,14 @@ pub fn of(a: A, ts: ty.Types, known: ?*const records.Table, b: *const g.Body) !?
     errdefer arena.deinit();
     const s = arena.allocator();
     const names = try s.alloc(u32, b.locals.len);
-    var locals: std.ArrayList(u32) = .empty;
+    var locals: ArrayList(u32) = .empty;
     for (b.locals, names, 0..) |local, *name, i| {
         name.* = none;
         if (!try values.inMemory(ts, known, local.ty)) continue;
         name.* = @intCast(locals.items.len);
         try locals.append(s, @intCast(i));
     }
-    const n = std.math.divCeil(usize, locals.items.len, width) catch unreachable;
+    const n = math.divCeil(usize, locals.items.len, width) catch unreachable;
     if (n == 0 or n > most / b.blocks.len) {
         arena.deinit();
         return null;
@@ -380,11 +398,21 @@ pub fn of(a: A, ts: ty.Types, known: ?*const records.Table, b: *const g.Body) !?
     const after = try s.alloc(Mask, n * b.blocks.len);
     @memset(before, .{});
     @memset(after, 0);
-    var l: Lives = .{ .arena = undefined, .b = b, .names = names, .locals = locals.items, .n = n, .before = before, .after = after };
-    // The caller made the arguments.
-    for (1..b.args + 1) |i| if (l.name(@fromBackingInt(@as(u32, @intCast(i))))) |x| {
-        before[x.word()].held |= x.bit();
+    var l: Lives = .{
+        .arena = undefined,
+        .b = b,
+        .names = names,
+        .locals = locals.items,
+        .n = n,
+        .before = before,
+        .after = after,
     };
+    // The caller made the arguments.
+    for (1..b.args + 1) |i| {
+        if (l.name(@fromBackingInt(@as(u32, @intCast(i))))) |x| {
+            before[x.word()].held |= x.bit();
+        }
+    }
     var solver = try Solver.init(s, &l);
     try solver.forward();
     try solver.backward();

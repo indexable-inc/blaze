@@ -23,6 +23,7 @@ pub const Way = enum(u2) {
             .exact => if (outer == .unused) .unused else .exact,
         };
     }
+
     pub fn flip(w: Way) Way {
         return switch (w) {
             .co => .contra,
@@ -30,6 +31,7 @@ pub const Way = enum(u2) {
             else => w,
         };
     }
+
     fn join(a: Way, b: Way) Way {
         return @fromBackingInt(@backingInt(a) | @backingInt(b));
     }
@@ -39,6 +41,7 @@ pub const Ways = struct {
     bits: u64,
     /// Every parameter from here on counts as exact.
     pub const known = 32;
+
     pub fn at(w: Ways, i: usize) Way {
         return if (i < known) @fromBackingInt(@as(u2, @truncate(w.bits >> @intCast(2 * i)))) else .exact;
     }
@@ -134,7 +137,18 @@ fn Fixpoint(comptime Q: type) type {
                     try s.visit(x.preds, .exact, depth);
                 },
                 .list => try s.list(t, .exact, depth),
-                inline .alias, .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.list(x.args, .exact, depth),
+                inline .alias,
+                .fn_def,
+                .closure,
+                .coroutine,
+                .coroutine_closure,
+                .exists_trait,
+                .ct_unevaluated,
+                => |x| try s.list(
+                    x.args,
+                    .exact,
+                    depth,
+                ),
                 .exists_projection => |x| {
                     try s.list(x.args, .exact, depth);
                     try s.visit(x.term.term(), .exact, depth);

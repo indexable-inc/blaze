@@ -6,9 +6,12 @@
 //! make together is remembered.
 const std = @import("std");
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const math = std.math;
+const mem = std.mem;
 
 const page_len = 16;
-const none = std.math.maxInt(u32);
+const none = math.maxInt(u32);
 
 /// The words that hold the bits from `at` to `end`.
 pub const Masks = struct {
@@ -29,25 +32,34 @@ pub const Masks = struct {
 fn Pool(comptime T: type) type {
     return struct {
         len: usize,
-        items: std.ArrayList(T) = .empty,
+        items: ArrayList(T) = .empty,
         /// Of each content, so that the table grows without a look at the pages.
-        hashes: std.ArrayList(u64) = .empty,
-        users: std.ArrayList(usize) = .empty,
+        hashes: ArrayList(u64) = .empty,
+        users: ArrayList(usize) = .empty,
         /// How often the number of a page was given to another content.
-        ages: std.ArrayList(u32) = .empty,
-        free: std.ArrayList(u32) = .empty,
+        ages: ArrayList(u32) = .empty,
+        free: ArrayList(u32) = .empty,
         /// Every page by its content.
         known: std.HashMapUnmanaged(u32, void, Content, 80) = .empty,
         /// What two pages make together, by a hash of both.
         sums: []Sum,
 
         const P = @This();
-        const Sum = struct { to: u32 = none, from: u32 = none, to_age: u32 = 0, from_age: u32 = 0, both: u32 = 0, age: u32 = 0 };
+        const Sum = struct {
+            to: u32 = none,
+            from: u32 = none,
+            to_age: u32 = 0,
+            from_age: u32 = 0,
+            both: u32 = 0,
+            age: u32 = 0,
+        };
         const Content = struct {
             p: *const P,
+
             pub fn hash(c: Content, id: u32) u64 {
                 return c.p.hashes.items[id];
             }
+
             pub fn eql(_: Content, x: u32, y: u32) bool {
                 return x == y;
             }
@@ -55,11 +67,14 @@ fn Pool(comptime T: type) type {
         const Wanted = struct {
             p: *const P,
             hash_: u64,
+
             pub fn hash(c: Wanted, _: []const T) u64 {
                 return c.hash_;
             }
+
             pub fn eql(c: Wanted, words: []const T, id: u32) bool {
-                return c.p.hashes.items[id] == c.hash_ and std.mem.eql(u8, std.mem.sliceAsBytes(words), std.mem.sliceAsBytes(c.p.get(id)));
+                return c.p.hashes.items[id] == c.hash_ and
+                    mem.eql(u8, mem.sliceAsBytes(words), mem.sliceAsBytes(c.p.get(id)));
             }
         };
 
@@ -74,6 +89,7 @@ fn Pool(comptime T: type) type {
             p.users.items[0] = 1;
             return p;
         }
+
         fn deinit(p: *P, a: A) void {
             a.free(p.sums);
             p.items.deinit(a);
@@ -83,17 +99,19 @@ fn Pool(comptime T: type) type {
             p.free.deinit(a);
             p.known.deinit(a);
         }
+
         fn get(p: *const P, id: u32) []T {
             return p.items.items[id * p.len ..][0..p.len];
         }
+
         /// The page with this content, which lies outside the pool: pages can move. Nobody holds a new one yet.
         fn intern(p: *P, a: A, content: []const T) A.Error!struct { id: u32, new: bool } {
-            const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(content));
+            const hash = std.hash.Wyhash.hash(0, mem.sliceAsBytes(content));
             const slot = try p.known.getOrPutContextAdapted(a, content, Wanted{ .p = p, .hash_ = hash }, .{ .p = p });
             if (slot.found_existing) return .{ .id = slot.key_ptr.*, .new = false };
             errdefer p.known.removeByPtr(slot.key_ptr);
             const id = p.free.pop() orelse id: {
-                const n = std.math.cast(u32, p.users.items.len) orelse return error.OutOfMemory;
+                const n = math.cast(u32, p.users.items.len) orelse return error.OutOfMemory;
                 if (n == none) return error.OutOfMemory;
                 try p.hashes.ensureUnusedCapacity(a, 1);
                 try p.users.ensureUnusedCapacity(a, 1);
@@ -110,6 +128,7 @@ fn Pool(comptime T: type) type {
             @memcpy(p.get(id), content);
             return .{ .id = id, .new = true };
         }
+
         /// Whether that was the last user. The content stays until the next `intern`.
         fn leave(p: *P, id: u32) bool {
             p.users.items[id] -= 1;
@@ -120,17 +139,31 @@ fn Pool(comptime T: type) type {
             p.free.appendAssumeCapacity(id);
             return true;
         }
+
         fn slotOf(p: *P, to: u32, from: u32) *Sum {
             return &p.sums[(to *% 0x9e3779b1 ^ from *% 0x85ebca6b) >> 7 & p.sums.len - 1];
         }
+
         fn recall(p: *P, to: u32, from: u32) ?u32 {
             const ages = p.ages.items;
             const hit = p.slotOf(to, from);
-            return if (hit.to == to and hit.from == from and hit.to_age == ages[to] and hit.from_age == ages[from] and hit.age == ages[hit.both]) hit.both else null;
+            return if (hit.to == to and
+                hit.from == from and
+                hit.to_age == ages[to] and
+                hit.from_age == ages[from] and
+                hit.age == ages[hit.both]) hit.both else null;
         }
+
         fn remember(p: *P, to: u32, from: u32, both: u32) void {
             const ages = p.ages.items;
-            p.slotOf(to, from).* = .{ .to = to, .from = from, .to_age = ages[to], .from_age = ages[from], .both = both, .age = ages[both] };
+            p.slotOf(to, from).* = .{
+                .to = to,
+                .from = from,
+                .to_age = ages[to],
+                .from_age = ages[from],
+                .both = both,
+                .age = ages[both],
+            };
         }
 
         comptime {
@@ -140,7 +173,8 @@ fn Pool(comptime T: type) type {
     };
 }
 
-/// `Word` starts as `.{}`, the state of a block that nothing reaches, and has `join(*Word, Word) bool`, which only adds.
+/// `Word` starts as `.{}`, the state of a block that nothing reaches, and has `join(*Word, Word) bool`, which only
+/// adds.
 pub fn States(comptime Word: type) type {
     return struct {
         a: A,
@@ -161,20 +195,32 @@ pub fn States(comptime Word: type) type {
         root: u32 = 0,
         /// The leaves that can differ from that tree, one bit each, and a list of them.
         dirty: []u64,
-        dirtied: std.ArrayList(u32),
+        dirtied: ArrayList(u32),
 
         const Self = @This();
 
         pub fn init(a: A, rows: usize, width: usize) A.Error!Self {
             const stride = @max(1, @min(page_len, width));
-            const span = std.math.divCeil(usize, width, stride) catch unreachable;
+            const span = math.divCeil(usize, width, stride) catch unreachable;
             if (span <= 1) {
-                const flat = try a.alloc(Word, std.math.mul(usize, rows, width) catch return error.OutOfMemory);
+                const flat = try a.alloc(Word, math.mul(usize, rows, width) catch return error.OutOfMemory);
                 errdefer a.free(flat);
                 @memset(flat, .{});
                 const state = try a.alloc(Word, width);
                 @memset(state, .{});
-                return .{ .a = a, .width = width, .stride = stride, .span = span, .flat = flat, .rows = &.{}, .leaves = .{ .len = stride, .sums = &.{} }, .inner = &.{}, .state = state, .dirty = &.{}, .dirtied = .empty };
+                return .{
+                    .a = a,
+                    .width = width,
+                    .stride = stride,
+                    .span = span,
+                    .flat = flat,
+                    .rows = &.{},
+                    .leaves = .{ .len = stride, .sums = &.{} },
+                    .inner = &.{},
+                    .state = state,
+                    .dirty = &.{},
+                    .dirtied = .empty,
+                };
             }
             const table = try a.alloc(u32, rows);
             errdefer a.free(table);
@@ -182,14 +228,14 @@ pub fn States(comptime Word: type) type {
             const dirty = try a.alloc(u64, span / 64 + 1);
             errdefer a.free(dirty);
             @memset(dirty, 0);
-            var dirtied: std.ArrayList(u32) = try .initCapacity(a, span);
+            var dirtied: ArrayList(u32) = try .initCapacity(a, span);
             errdefer dirtied.deinit(a);
             // Whole leaves. What lies behind the width stays empty.
             const state = try a.alloc(Word, span * stride);
             errdefer a.free(state);
             @memset(state, .{});
             // A table that is small beside the body.
-            const memory = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(rows, 1, 1 << 14));
+            const memory = math.ceilPowerOfTwoAssert(usize, math.clamp(rows, 1, 1 << 14));
             const empty: [page_len]Word = @splat(.{});
             var leaves: Pool(Word) = try .init(a, empty[0..stride], memory);
             errdefer leaves.deinit(a);
@@ -202,7 +248,18 @@ pub fn States(comptime Word: type) type {
                 errdefer for (inner[0..i]) |*made| made.deinit(a);
                 pool.* = try .init(a, &@as([page_len]u32, @splat(0)), memory);
             }
-            return .{ .a = a, .width = width, .stride = stride, .span = span, .rows = table, .leaves = leaves, .inner = inner, .state = state, .dirty = dirty, .dirtied = dirtied };
+            return .{
+                .a = a,
+                .width = width,
+                .stride = stride,
+                .span = span,
+                .rows = table,
+                .leaves = leaves,
+                .inner = inner,
+                .state = state,
+                .dirty = dirty,
+                .dirtied = dirtied,
+            };
         }
 
         pub fn deinit(s: *Self) void {
@@ -219,6 +276,7 @@ pub fn States(comptime Word: type) type {
         pub fn get(s: *const Self, i: usize) Word {
             return s.state[0..s.width][i];
         }
+
         /// A word to change.
         pub fn at(s: *Self, i: usize) *Word {
             if (s.flat != null) return &s.state[i];
@@ -234,11 +292,13 @@ pub fn States(comptime Word: type) type {
         fn rowOf(s: *const Self, flat: []Word, row: usize) []Word {
             return flat[row * s.width ..][0..s.width];
         }
+
         /// A word of a row.
         pub fn read(s: *const Self, row: usize, i: usize) Word {
             if (s.flat) |flat| return s.rowOf(flat, row)[i];
             return s.leaves.get(s.leaf(s.rows[row], i / page_len))[i % page_len];
         }
+
         /// No word from `i` to the answer has anything, in a row or, without one, in the state.
         pub fn after(s: *const Self, row: ?usize, i: usize) usize {
             if (s.flat) |flat| {
@@ -261,6 +321,7 @@ pub fn States(comptime Word: type) type {
             }
             return @min(@max(i, next *| page_len), s.width);
         }
+
         /// The first leaf from `p` on, counted from where the part starts, that is not empty.
         fn seek(s: *const Self, level: usize, id: u32, p: usize) usize {
             if (id == 0) return none;
@@ -275,10 +336,12 @@ pub fn States(comptime Word: type) type {
             }
             return none;
         }
+
         /// Leaves below a part of this level.
         fn reach(level: usize) usize {
-            return @as(usize, 1) << @intCast(std.math.log2_int(usize, page_len) * level);
+            return @as(usize, 1) << @intCast(math.log2_int(usize, page_len) * level);
         }
+
         /// The leaf at `p` below the top `id`.
         fn leaf(s: *const Self, id: u32, p: usize) u32 {
             var part_ = id;
@@ -302,6 +365,7 @@ pub fn States(comptime Word: type) type {
             s.move(s.inner.len, s.root, to, 0);
             s.hold(&s.root, to);
         }
+
         /// Copies the leaves below `to` that are not the ones below `from`.
         fn move(s: *Self, level: usize, from: u32, to: u32, first: usize) void {
             if (from == to) return;
@@ -321,9 +385,11 @@ pub fn States(comptime Word: type) type {
         pub fn join(s: *Self, row: usize) A.Error!bool {
             if (s.flat) |flat| {
                 var more = false;
-                for (s.rowOf(flat, row), s.state) |*to, from| if (to.join(from)) {
-                    more = true;
-                };
+                for (s.rowOf(flat, row), s.state) |*to, from| {
+                    if (to.join(from)) {
+                        more = true;
+                    }
+                }
                 return more;
             }
             try s.settle();
@@ -333,6 +399,7 @@ pub fn States(comptime Word: type) type {
             s.hold(to, both);
             return true;
         }
+
         fn settle(s: *Self) A.Error!void {
             for (s.dirtied.items) |i| {
                 s.dirty[i / 64] = 0;
@@ -341,6 +408,7 @@ pub fn States(comptime Word: type) type {
             }
             s.dirtied.clearRetainingCapacity();
         }
+
         fn replace(s: *Self, level: usize, id: u32, i: usize, new: u32) A.Error!u32 {
             if (level == 0) return new;
             var kids = s.inner[level - 1].get(id)[0..page_len].*;
@@ -348,13 +416,17 @@ pub fn States(comptime Word: type) type {
             kid.* = try s.replace(level - 1, kid.*, i, new);
             return s.make(level, &kids);
         }
+
         fn make(s: *Self, level: usize, kids: *const [page_len]u32) A.Error!u32 {
             const made = try s.inner[level - 1].intern(s.a, kids);
-            if (made.new) for (kids) |kid| {
-                s.usersOf(level - 1)[kid] += 1;
-            };
+            if (made.new) {
+                for (kids) |kid| {
+                    s.usersOf(level - 1)[kid] += 1;
+                }
+            }
             return made.id;
         }
+
         /// Nobody holds the answer yet, when it is new.
         fn sum(s: *Self, level: usize, to: u32, from: u32) A.Error!u32 {
             if (to == from or from == 0) return to;
@@ -365,9 +437,11 @@ pub fn States(comptime Word: type) type {
                 var words: [page_len]Word = undefined;
                 const all = words[0..s.stride];
                 @memcpy(all, s.leaves.get(to));
-                for (all, s.leaves.get(from)) |*x, y| if (x.join(y)) {
-                    more = true;
-                };
+                for (all, s.leaves.get(from)) |*x, y| {
+                    if (x.join(y)) {
+                        more = true;
+                    }
+                }
                 const both = if (more) (try s.leaves.intern(s.a, all)).id else to;
                 s.leaves.remember(to, from, both);
                 return both;
@@ -390,9 +464,11 @@ pub fn States(comptime Word: type) type {
         fn part(s: *const Self, i: usize) []Word {
             return s.state[i * s.stride ..][0..s.stride];
         }
+
         fn usersOf(s: *Self, level: usize) []usize {
             return if (level == 0) s.leaves.users.items else s.inner[level - 1].users.items;
         }
+
         /// `slot` is the top of a tree.
         fn hold(s: *Self, slot: *u32, id: u32) void {
             const old = slot.*;
@@ -401,6 +477,7 @@ pub fn States(comptime Word: type) type {
             slot.* = id;
             s.drop(s.inner.len, old);
         }
+
         /// Every slot starts with 0 and nobody counted it, so nobody counts it here.
         fn drop(s: *Self, level: usize, id: u32) void {
             if (id == 0) return;
@@ -416,6 +493,7 @@ pub fn States(comptime Word: type) type {
 const Bits = struct {
     x: u64 = 0,
     y: u64 = 0,
+
     pub fn join(self: *Bits, src: Bits) bool {
         const old = self.*;
         self.x |= src.x;
@@ -453,9 +531,11 @@ test "rust.flow states of blocks are those of a dense table" {
                 },
                 else => {
                     var changed = false;
-                    for (dense[row * width ..][0..width], state) |*x, y| if (x.join(y)) {
-                        changed = true;
-                    };
+                    for (dense[row * width ..][0..width], state) |*x, y| {
+                        if (x.join(y)) {
+                            changed = true;
+                        }
+                    }
                     try t.expectEqual(changed, try s.join(row));
                 },
             }
@@ -486,13 +566,18 @@ test "rust.flow states of blocks are those of a dense table" {
             var unused: usize = 0;
             for (users[1..]) |n| unused += @intFromBool(n == 0);
             try t.expectEqual(free.len, unused);
-            try t.expectEqual(users.len - free.len, if (level == 0) s.leaves.known.count() else s.inner[level - 1].known.count());
+            try t.expectEqual(
+                users.len - free.len,
+                if (level == 0) s.leaves.known.count() else s.inner[level - 1].known.count(),
+            );
             if (level == s.inner.len) {
                 for (s.rows) |id| users[id] -|= 1;
                 users[s.root] -|= 1;
-            } else for (s.usersOf(level + 1), 0..) |n, id| if (id != 0 and n != 0) {
-                for (s.inner[level].get(@intCast(id))) |kid| users[kid] -|= 1;
-            };
+            } else for (s.usersOf(level + 1), 0..) |n, id| {
+                if (id != 0 and n != 0) {
+                    for (s.inner[level].get(@intCast(id))) |kid| users[kid] -|= 1;
+                }
+            }
             for (users[1..]) |n| try t.expectEqual(0, n);
         }
     }

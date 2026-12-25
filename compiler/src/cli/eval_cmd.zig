@@ -40,12 +40,17 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
     const cell = try parse(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
     var buffer: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buffer);
-    const expr = if (common.eq(cell.expr, "-")) try stdin.interface.allocRemaining(a, .limited(engine.limit)) else cell.expr;
+    const expr = if (common.eq(cell.expr, "-"))
+        try stdin.interface.allocRemaining(a, .limited(engine.limit))
+    else
+        cell.expr;
     const flags = cell.flags;
     var session = try repl.Session.open(a, io, flags.session);
     defer session.close();
     const line = std.mem.trim(u8, expr, " \t\r\n");
-    if (flags.session != null and line.len != 0 and line[0] == ':') return repl.directive(a, io, &session, line, flags.json, stdout, stderr);
+    if (flags.session != null and line.len != 0 and line[0] == ':') {
+        return repl.directive(a, io, &session, line, flags.json, stdout, stderr);
+    }
     const stream = flags.session == null and !flags.json;
     const request: engine.Cell = .{
         .runtime = if (flags.session == null and @import("live_runtime.zig").supported) &session.runtime else null,
@@ -59,7 +64,10 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
         .json = flags.json,
     };
     session.runtime.skip = cell.skip;
-    var result = (if (flags.session != null) session.evaluate(a, io, request) else engine.evaluate(a, io, request)) catch |failure| {
+    var result = (if (flags.session != null)
+        session.evaluate(a, io, request)
+    else
+        engine.evaluate(a, io, request)) catch |failure| {
         if (flags.session != null) try session.forget(a);
         var message = Io.Writer.Allocating.init(a);
         try engine.refuse(&message.writer, failure);
@@ -93,11 +101,17 @@ test "eval accepts grants and session flags followed by one expression" {
     try t.expectEqualStrings("HOME", (try parse(a, &.{ "--grant", "env=HOME", "1" })).?.options.env[0]);
     try t.expectEqualStrings("x", cell.options.read[0]);
     try t.expectEqualStrings("y", cell.options.write[0]);
-    const asked = (try parse(a, &.{ "--behavior", "question=ask", "--json", "--grant", "net", "--behavior", "clone=off", "x" })).?;
+    const asked = (try parse(
+        a,
+        &.{ "--behavior", "question=ask", "--json", "--grant", "net", "--behavior", "clone=off", "x" },
+    )).?;
     try t.expect(asked.flags.json and asked.options.net);
     try t.expectEqual(2, asked.flags.behaviors.len);
     try t.expectEqualStrings("question=ask", asked.flags.behaviors[0]);
     try t.expectEqualStrings("clone=off", asked.flags.behaviors[1]);
-    for ([_][]const S{ &.{}, &.{"--grant"}, &.{ "--grant", "net" }, &.{ "1", "2" }, &.{ "--bin", "x", "1" }, &.{ "--grant", "all", "1" } }) |args|
+    for ([_][]const S{
+        &.{},           &.{"--grant"},           &.{ "--grant", "net" },
+        &.{ "1", "2" }, &.{ "--bin", "x", "1" }, &.{ "--grant", "all", "1" },
+    }) |args|
         try t.expect(try parse(a, args) == null);
 }

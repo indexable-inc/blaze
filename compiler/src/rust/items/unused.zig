@@ -23,9 +23,11 @@ pub fn data(q: anytype, d: Def) query.Error!void {
     @memset(named, false);
     var w: Mentions = .{ .ts = q.types, .used = named };
     defer w.seen.deinit(a);
-    for ((try q.adt(d)).variants) |v| for (v.fields) |f| {
-        _ = w.visit(try q.typeOf(f)) catch |err| return propagate(q, d, err);
-    };
+    for ((try q.adt(d)).variants) |v| {
+        for (v.fields) |f| {
+            _ = w.visit(try q.typeOf(f)) catch |err| return propagate(q, d, err);
+        }
+    }
     // The variance stops before these.
     for (used, named, 0..) |*u, n, i| u.* = u.* or (n and i >= variance.Ways.known);
     // `struct W<I: Iterator<Item = T>, T>(I)`: the clause says what `T` is.
@@ -33,9 +35,11 @@ pub fn data(q: anytype, d: Def) query.Error!void {
     defer params.seen.deinit(a);
     try check.constrainProjections(q, d, null, &params);
     var refused: query.Error!void = {};
-    for (g.own, used[g.start..], named[g.start..]) |param, u, n| if (!u and param.sort != .const_) {
-        refused = q.fail(param.def, if (n) "parameter that only the type itself uses" else "E0392");
-    };
+    for (g.own, used[g.start..], named[g.start..]) |param, u, n| {
+        if (!u and param.sort != .const_) {
+            refused = q.fail(param.def, if (n) "parameter that only the type itself uses" else "E0392");
+        }
+    }
     return refused;
 }
 
@@ -53,9 +57,11 @@ pub fn alias(q: anytype, d: Def) query.Error!void {
     defer w.seen.deinit(a);
     _ = w.visit(try q.typeOf(d)) catch |err| return propagate(q, d, err);
     var refused: query.Error!void = {};
-    for (g.own, used[g.start..]) |param, u| if (!u and param.sort == .ty) {
-        refused = q.fail(param.def, "E0091");
-    };
+    for (g.own, used[g.start..]) |param, u| {
+        if (!u and param.sort == .ty) {
+            refused = q.fail(param.def, "E0091");
+        }
+    }
     return refused;
 }
 

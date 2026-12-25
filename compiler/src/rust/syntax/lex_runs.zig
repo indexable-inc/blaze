@@ -3,9 +3,11 @@ const std = @import("std");
 const pmull_lexer = @import("../../accel/pmull_lexer.zig");
 pub const Mode = enum { separator, space, id, decimal, hex, string, raw, line, block };
 const V = @Vector(16, u8);
+
 inline fn v(x: u8) V {
     return @splat(x);
 }
+
 const Lanes = @Vector(16, bool);
 const little = @import("builtin").cpu.arch.endian() == .little;
 const Mask = if (little) u64 else u16;
@@ -42,6 +44,7 @@ inline fn stops(comptime m: Mode, b: V) Mask {
         .string, .raw, .line, .block => bits,
     };
 }
+
 pub inline fn accepts(comptime m: Mode, c: u8) bool {
     return switch (m) {
         .separator => c <= ' ',
@@ -101,6 +104,7 @@ pub inline fn scan(comptime fast: bool, comptime m: Mode, s: []const u8, start: 
     while (i < s.len and accepts(m, s[i])) i += 1;
     return i;
 }
+
 pub inline fn at(s: []const u8, i: usize) u8 {
     return if (i < s.len) s[i] else 0;
 }

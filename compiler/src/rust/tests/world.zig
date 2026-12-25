@@ -6,6 +6,13 @@ const world = @import("../world/mod.zig");
 const reuse = @import("../reuse.zig");
 const edits = @import("reuse.zig");
 const rustSession = @import("../session.zig").Session;
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const debug = std.debug;
+const heap = std.heap;
+const json = std.json;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
 const S = []const u8;
 
@@ -13,7 +20,7 @@ threadlocal var text: S = "";
 /// Another crate of the same check, which has nothing wrong.
 const beside = "#![feature(no_core)] #![no_core] pub struct Beside;";
 
-fn read(_: std.mem.Allocator, file: S) !S {
+fn read(_: Allocator, file: S) !S {
     if (std.mem.eql(u8, file, "leaf.rs") or std.mem.eql(u8, file, "renamed.rs")) return leaf_text;
     if (std.mem.eql(u8, file, "bridge.rs")) return bridge_text;
     return if (std.mem.eql(u8, file, "beside.rs")) beside else text;
@@ -30,192 +37,320 @@ const Run = struct {
     /// Bodies' heads, bodies and functions that were read.
     made: [3]usize,
 
-    fn run(of_: *anyopaque, db: *@import("../session.zig").Database, keeping: ?reuse.Keeping) std.mem.Allocator.Error!void {
+    fn run(of_: *anyopaque, db: *@import("../session.zig").Database, keeping: ?reuse.Keeping) Allocator.Error!void {
         return @as(*world.Asked, @ptrCast(@alignCast(of_))).run(db, keeping);
     }
+
     /// Null keeps nothing.
-    fn of(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8) !Run {
+    fn of(a: Allocator, src: S, before: ?[]align(16) const u8) !Run {
         return inEdition(a, src, before, .rust2024);
     }
-    fn inEdition(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
+
+    fn inEdition(a: Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
         return query(a, src, before, edition, null);
     }
 
-    fn query(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request) !Run {
+    fn query(
+        a: Allocator,
+        src: S,
+        before: ?[]align(16) const u8,
+        edition: rust.ids.Edition,
+        request: ?world.fact.Request,
+    ) !Run {
         return visitQuery(a, src, before, edition, request, null);
     }
-    fn inspect(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, comptime visitor: anytype) !Run {
+
+    fn inspect(
+        a: Allocator,
+        src: S,
+        before: ?[]align(16) const u8,
+        edition: rust.ids.Edition,
+        comptime visitor: anytype,
+    ) !Run {
         return visitQuery(a, src, before, edition, null, visitor);
     }
-    fn visitQuery(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request, comptime visitor: anytype) !Run {
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+
+    fn visitQuery(
+        a: Allocator,
+        src: S,
+        before: ?[]align(16) const u8,
+        edition: rust.ids.Edition,
+        request: ?world.fact.Request,
+        comptime visitor: anytype,
+    ) !Run {
+        var arena: heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = src;
         var s = try rustSession.init(mem, &.{});
-        const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
-        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7), request, visitor);
+        const other = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .name = "beside",
+            .file = "beside.rs",
+            .read = read,
+            .edition = .rust2024,
+        });
+        const c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(1),
+            .name = "entry",
+            .file = "entry.rs",
+            .read = read,
+            .edition = edition,
+            .cfg = .{ .flags = &.{"test"} },
+        });
+        return finish(
+            a,
+            mem,
+            &s,
+            &.{ .{ .crate = other }, .{ .crate = c } },
+            before,
+            edition,
+            @splat(7),
+            request,
+            visitor,
+        );
     }
-    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key, request: ?world.fact.Request, comptime visitor: anytype) !Run {
+
+    fn finish(
+        a: Allocator,
+        mem: Allocator,
+        s: *rustSession,
+        roots: []const check.Root,
+        before: ?[]align(16) const u8,
+        edition: rust.ids.Edition,
+        key: reuse.Key,
+        request: ?world.fact.Request,
+        comptime visitor: anytype,
+    ) !Run {
         const c = roots[roots.len - 1].crate;
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
         for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
         @constCast(c).tests = tests;
         var db = try s.queries(1);
-        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read, .request = request };
+        var asked: world.Asked = .{
+            .a = mem,
+            .backing = testing.allocator,
+            .c = c,
+            .dir = "",
+            .read = read,
+            .request = request,
+        };
         var past: reuse.Past = .{ .key = key, .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
-        const found = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
-        var diagnostics: std.ArrayList(u8) = .empty;
+        const found = try check.program(
+            mem,
+            testing.allocator,
+            &db,
+            roots,
+            .{},
+            if (before == null) null else &past,
+            .flow,
+            null,
+        );
+        var diagnostics: ArrayList(u8) = .empty;
         try diagnostics.print(a, "{d} {d}/{d} {any}\n", .{ found.status(), found.checked, found.bodies, found.clean });
         for (found.faults) |f| {
-            try diagnostics.print(a, "{any} {any} {any} {s} {s} {s} {s} {s}", .{ f.cause, f.codes, f.certain, f.reason, f.left, f.right, f.field, f.through });
+            try diagnostics.print(a, "{any} {any} {any} {s} {s} {s} {s} {s}", .{
+                f.cause,
+                f.codes,
+                f.certain,
+                f.reason,
+                f.left,
+                f.right,
+                f.field,
+                f.through,
+            });
             for ([_]?check.Site{ f.at, f.related, f.implied_by }) |site| {
                 try diagnostics.append(a, '|');
-                if (site) |x| if (try x.crate.find(x.place, x.token)) |spot| {
-                    try diagnostics.print(a, "{s}:{d}+{d}", .{ spot.file, spot.offset, spot.len });
-                };
+                if (site) |x| {
+                    if (try x.crate.find(x.place, x.token)) |spot| {
+                        try diagnostics.print(a, "{s}:{d}+{d}", .{ spot.file, spot.offset, spot.len });
+                    }
+                }
             }
             try diagnostics.append(a, '\n');
         }
         if (before == null) try asked.run(&db, null);
         const w = try asked.made;
         if (comptime @TypeOf(visitor) != @TypeOf(null)) try visitor(mem, &w);
-        try std.testing.expectEqual(null, try w.outline.broken());
-        var to: std.Io.Writer.Allocating = .init(a);
-        if (request != null) try w.writeFacts(&to.writer) else try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
+        try testing.expectEqual(null, try w.outline.broken());
+        var to: Io.Writer.Allocating = .init(a);
+        if (request != null) {
+            try w.writeFacts(&to.writer);
+        } else {
+            try w.write(
+                mem,
+                .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" },
+                &to.writer,
+            );
+        }
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
         var named_edits: usize = 0;
-        for (w.facts) |fact| if (fact.name == .named_arguments) {
-            if (try w.nameArguments(mem, fact.owner)) |fix| named_edits += fix.edits.len;
-        };
+        for (w.facts) |fact| {
+            if (fact.name == .named_arguments) {
+                if (try w.nameArguments(mem, fact.owner)) |fix| named_edits += fix.edits.len;
+            }
+        }
         var copies: world.Copies = .{};
         try copies.collect(mem, "entry", &w);
-        var groups: std.Io.Writer.Allocating = .init(a);
+        var groups: Io.Writer.Allocating = .init(a);
         try copies.write(&groups.writer);
-        return .{ .report = diagnostics.items, .asked = past.counts.asked, .text = to.written(), .named_edits = named_edits, .copies = groups.written(), .left = left, .made = w.made orelse @splat(0) };
+        return .{
+            .report = diagnostics.items,
+            .asked = past.counts.asked,
+            .text = to.written(),
+            .named_edits = named_edits,
+            .copies = groups.written(),
+            .left = left,
+            .made = w.made orelse @splat(0),
+        };
     }
 };
 
 test "rust.world typed facts survive moving a definition and invalidate on type change" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: world.fact.Request = .{ .definition = "crate::f", .kind = .type };
     const body = "fn f(x: u32) -> u32 { let y = x; y }";
     const cold = try Run.query(a, header ++ body, &.{}, .rust2024, r);
-    try std.testing.expect(std.mem.indexOf(u8, cold.text, "u32") != null);
+    try testing.expect(std.mem.indexOf(u8, cold.text, "u32") != null);
     const warm = try Run.query(a, header ++ body, cold.left, .rust2024, r);
-    try std.testing.expectEqualStrings(cold.text, warm.text);
-    try std.testing.expectEqual(0, warm.made[1]);
+    try testing.expectEqualStrings(cold.text, warm.text);
+    try testing.expectEqual(0, warm.made[1]);
     const moved = try Run.query(a, header ++ "fn g() {} " ++ body, warm.left, .rust2024, r);
-    try std.testing.expectEqualStrings(cold.text, moved.text);
+    try testing.expectEqualStrings(cold.text, moved.text);
     const fresh = try Run.query(a, header ++ "fn g() {} " ++ body, null, .rust2024, r);
-    try std.testing.expectEqualStrings(fresh.text, moved.text);
+    try testing.expectEqualStrings(fresh.text, moved.text);
     const changed = try Run.query(a, header ++ "fn f(x: u64) -> u64 { x }", moved.left, .rust2024, r);
-    try std.testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
+    try testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
 }
 
 test "rust.world private rename covers calls and doc links and refuses capture" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source = header ++ "fn old() -> i32 { 1 }\n/// See [`old`] and [`crate::old`].\nfn taken() -> i32 { old() }";
     _ = try Run.inspect(arena.allocator(), source, null, .rust2024, struct {
-        fn visit(a: std.mem.Allocator, w: *const world.World) !void {
+        fn visit(a: Allocator, w: *const world.World) !void {
             const plan = try w.rename(a, "crate::old", "fresh");
-            try std.testing.expect(plan == .edits);
-            try std.testing.expectEqual(4, plan.edits.len);
-            for (plan.edits) |e| try std.testing.expectEqualStrings("old", e.original[e.start..e.end]);
-            try std.testing.expect((try w.rename(a, "crate::old", "taken")) == .refusal);
-            try std.testing.expect((try w.rename(a, "crate::old", "a b")) == .refusal);
+            try testing.expect(plan == .edits);
+            try testing.expectEqual(4, plan.edits.len);
+            for (plan.edits) |e| try testing.expectEqualStrings("old", e.original[e.start..e.end]);
+            try testing.expect((try w.rename(a, "crate::old", "taken")) == .refusal);
+            try testing.expect((try w.rename(a, "crate::old", "a b")) == .refusal);
         }
     }.visit);
 }
 
 const Records = struct {
-    lines: []const std.json.Value,
+    lines: []const json.Value,
     src: S,
 
-    fn of(a: std.mem.Allocator, own: S) !Records {
+    fn of(a: Allocator, own: S) !Records {
         return inEdition(a, own, .rust2024);
     }
-    fn inEdition(a: std.mem.Allocator, own: S, edition: rust.ids.Edition) !Records {
+
+    fn inEdition(a: Allocator, own: S, edition: rust.ids.Edition) !Records {
         const src = try std.mem.concat(a, u8, &.{ header, own });
         const run = try Run.inEdition(a, src, null, edition);
-        var lines: std.ArrayList(std.json.Value) = .empty;
+        var lines: ArrayList(json.Value) = .empty;
         var it = std.mem.tokenizeScalar(u8, run.text, '\n');
-        while (it.next()) |line| try lines.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+        while (it.next()) |line| try lines.append(a, try json.parseFromSliceLeaky(json.Value, a, line, .{}));
         return .{ .lines = lines.items, .src = src };
     }
 
     /// The bodies that nobody read, which say nothing of what they do: a test that wants no `?` asks this too.
-    fn unreadBodies(r: *const Records, a: std.mem.Allocator) !S {
-        var out: std.ArrayList(u8) = .empty;
+    fn unreadBodies(r: *const Records, a: Allocator) !S {
+        var out: ArrayList(u8) = .empty;
         for (r.lines[r.lines.len - 1].object.get("unread").?.array.items) |x| {
             const why = x.object.get("why").?.string;
-            if (std.mem.startsWith(u8, why, "body: ")) try out.print(a, "{s} {s}\n", .{ x.object.get("id").?.string, why });
+            if (std.mem.startsWith(u8, why, "body: ")) {
+                try out.print(a, "{s} {s}\n", .{ x.object.get("id").?.string, why });
+            }
         }
         return out.items;
     }
 
-    fn item(r: *const Records, id: S) !std.json.ObjectMap {
-        for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
+    fn item(r: *const Records, id: S) !json.ObjectMap {
+        for (r.lines) |x| {
+            if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
+        }
         return error.NoSuchItem;
     }
 
     /// `word=id` of each ref, or `word=?`.
-    fn refs(r: *const Records, a: std.mem.Allocator, id: S) !S {
-        var out: std.ArrayList(u8) = .empty;
+    fn refs(r: *const Records, a: Allocator, id: S) !S {
+        var out: ArrayList(u8) = .empty;
         for ((try r.item(id)).get("refs").?.array.items) |x| {
             const row = x.array.items;
-            try out.print(a, "{s}{s}={s}", .{ if (out.items.len == 0) "" else " ", r.src[@intCast(row[0].integer)..@intCast(row[1].integer)], if (std.mem.eql(u8, row[2].string, "unresolved")) "?" else row[2].string });
+            try out.print(a, "{s}{s}={s}", .{
+                if (out.items.len == 0) "" else " ",
+                r.src[@intCast(row[0].integer)..@intCast(row[1].integer)],
+                if (std.mem.eql(u8, row[2].string, "unresolved")) "?" else row[2].string,
+            });
         }
         return out.items;
     }
 
     /// `fact value why` of each fact, with the text at its place.
-    fn facts(r: *const Records, a: std.mem.Allocator, id: S) !S {
-        var out: std.ArrayList(u8) = .empty;
+    fn facts(r: *const Records, a: Allocator, id: S) !S {
+        var out: ArrayList(u8) = .empty;
         for ((try r.item(id)).get("facts").?.array.items) |x| {
             const f = x.object;
             const at: S = if (f.get("at").? == .array) r.cut(f.get("at").?) else "-";
-            try out.print(a, "{s}{s} @{s}: {s}{s}{s}\n", .{ if (std.mem.eql(u8, f.get("state").?.string, "derived")) "" else "? ", f.get("fact").?.string, at, f.get("value").?.string, if (f.get("why").?.string.len == 0) "" else ", ", f.get("why").?.string });
+            try out.print(a, "{s}{s} @{s}: {s}{s}{s}\n", .{
+                if (std.mem.eql(u8, f.get("state").?.string, "derived")) "" else "? ",
+                f.get("fact").?.string,
+                at,
+                f.get("value").?.string,
+                if (f.get("why").?.string.len == 0) "" else ", ",
+                f.get("why").?.string,
+            });
         }
         return out.items;
     }
 
-    fn cut(r: *const Records, span: std.json.Value) S {
+    fn cut(r: *const Records, span: json.Value) S {
         const x = span.array.items;
         return r.src[@intCast(x[0].integer)..@intCast(x[1].integer)];
     }
 };
 
 test "rust.world spans, parents, uses and refs of a small crate" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "mod m { /// Two.\n pub struct P(pub i32); impl P { pub fn get(&self) -> i32 { self.0 } } } use m::P; fn f(p: &P) -> i32 { p.get() } fn run() -> i32 { f(&P(1)) }");
-    try std.testing.expectEqualStrings("/// Two.\n pub struct P(pub i32);", r.cut((try r.item("crate::m::P")).get("span").?));
-    try std.testing.expectEqualStrings("crate::m", (try r.item("crate::m::P")).get("parent").?.string);
+    const r: Records = try .of(
+        a,
+        "mod m { /// Two.\n pub struct P(pub i32); impl P { pub fn get(&self) -> i32 { self.0 } } } use m::P; fn f(p: &P) -> i32 { p.get() } fn run() -> i32 { f(&P(1)) }",
+    );
+    try testing.expectEqualStrings(
+        "/// Two.\n pub struct P(pub i32);",
+        r.cut((try r.item("crate::m::P")).get("span").?),
+    );
+    try testing.expectEqualStrings("crate::m", (try r.item("crate::m::P")).get("parent").?.string);
     const f = try r.item("crate::f");
-    try std.testing.expectEqualStrings("fn f(p: &P) -> i32 { p.get() }", r.cut(f.get("span").?));
-    try std.testing.expectEqualStrings("crate::m::P", f.get("uses").?.object.get("head").?.array.items[0].string);
+    try testing.expectEqualStrings("fn f(p: &P) -> i32 { p.get() }", r.cut(f.get("span").?));
+    try testing.expectEqualStrings("crate::m::P", f.get("uses").?.object.get("head").?.array.items[0].string);
     // The method is known from the type of `p`.
     var method = false;
     for (f.get("refs").?.array.items) |ref| {
         const x = ref.array.items;
-        if (std.mem.eql(u8, r.src[@intCast(x[0].integer)..@intCast(x[1].integer)], "get")) method = std.mem.endsWith(u8, x[2].string, "::get");
+        if (std.mem.eql(u8, r.src[@intCast(x[0].integer)..@intCast(x[1].integer)], "get")) {
+            method = std.mem.endsWith(u8, x[2].string, "::get");
+        }
     }
-    try std.testing.expect(method);
+    try testing.expect(method);
     const end = r.lines[r.lines.len - 1].object;
-    try std.testing.expectEqual(@as(i64, @intCast(r.lines.len - 2)), end.get("definitions").?.integer);
+    try testing.expectEqual(@as(i64, @intCast(r.lines.len - 2)), end.get("definitions").?.integer);
 }
 
 test "rust.world facts: what nobody wrote, and what a call can do through others" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -227,15 +362,17 @@ test "rust.world facts: what nobody wrote, and what a call can do through others
         \\fn pointer(f: fn() -> i32) -> i32 { f() }
         \\fn run() -> i32 { quiet() }
     );
-    try std.testing.expectEqualStrings("type @x: i32\n", try r.facts(a, "crate::quiet"));
-    try std.testing.expectEqualStrings("reaches @deep: environment, crate::deep\n", try r.facts(a, "crate::env"));
-    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::deep"), "foreign @getenv: crate::getenv") != null);
-    for ([_]S{ "crate::odd", "crate::pointer" }) |id| for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x|
-        try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), x) != null);
+    try testing.expectEqualStrings("type @x: i32\n", try r.facts(a, "crate::quiet"));
+    try testing.expectEqualStrings("reaches @deep: environment, crate::deep\n", try r.facts(a, "crate::env"));
+    try testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::deep"), "foreign @getenv: crate::getenv") != null);
+    for ([_]S{ "crate::odd", "crate::pointer" }) |id| {
+        for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x|
+            try testing.expect(std.mem.indexOf(u8, try r.facts(a, id), x) != null);
+    }
 }
 
 test "rust.world lifetimes that a head leaves out" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -246,18 +383,22 @@ test "rust.world lifetimes that a head leaves out" {
         \\static K: &i32 = &1;
         \\fn run() -> i32 { *from(1, &2) }
     );
-    try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: of p\n", try r.facts(a, "crate::from"));
-    try std.testing.expectEqualStrings("lifetime @&: 'x\n", try r.facts(a, "crate::one"));
-    try std.testing.expectEqualStrings("lifetime @&: 'static\n", try r.facts(a, "crate::K"));
+    try testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: of p\n", try r.facts(a, "crate::from"));
+    try testing.expectEqualStrings("lifetime @&: 'x\n", try r.facts(a, "crate::one"));
+    try testing.expectEqualStrings("lifetime @&: 'static\n", try r.facts(a, "crate::K"));
     var method: ?S = null;
-    for (r.lines) |x| if (x.object.get("name")) |n| if (n == .string and std.mem.eql(u8, n.string, "both")) {
-        method = try r.facts(a, x.object.get("id").?.string);
-    };
-    try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: its own\nlifetime @&: of self\n", method.?);
+    for (r.lines) |x| {
+        if (x.object.get("name")) |n| {
+            if (n == .string and std.mem.eql(u8, n.string, "both")) {
+                method = try r.facts(a, x.object.get("id").?.string);
+            }
+        }
+    }
+    try testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: its own\nlifetime @&: of self\n", method.?);
 }
 
 test "rust.world what is unsafe in a head, with a body or without one" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -267,57 +408,79 @@ test "rust.world what is unsafe in a head, with a body or without one" {
         \\unsafe impl Vow for P { unsafe fn asks(&self) {} }
         \\fn run() -> i32 { calm() }
     );
-    var seen: std.ArrayList(u8) = .empty;
-    for (r.lines) |x| if (x.object.get("facts")) |list| for (list.array.items) |f| {
-        if (!std.mem.eql(u8, f.object.get("fact").?.string, "unsafe")) continue;
-        try seen.print(a, "{s}: {s}\n", .{ x.object.get("id").?.string, f.object.get("value").?.string });
-    };
-    for ([_]S{ "crate::raw: unsafe fn\n", "crate::Vow: unsafe trait\n", "crate::Vow::asks: unsafe fn\n", ": unsafe impl\n", ": unsafe extern\n" }) |x|
-        try std.testing.expect(std.mem.indexOf(u8, seen.items, x) != null);
+    var seen: ArrayList(u8) = .empty;
+    for (r.lines) |x| {
+        if (x.object.get("facts")) |list| {
+            for (list.array.items) |f| {
+                if (!std.mem.eql(u8, f.object.get("fact").?.string, "unsafe")) continue;
+                try seen.print(a, "{s}: {s}\n", .{ x.object.get("id").?.string, f.object.get("value").?.string });
+            }
+        }
+    }
+    for ([_]S{
+        "crate::raw: unsafe fn\n", "crate::Vow: unsafe trait\n", "crate::Vow::asks: unsafe fn\n",
+        ": unsafe impl\n",         ": unsafe extern\n",
+    }) |x|
+        try testing.expect(std.mem.indexOf(u8, seen.items, x) != null);
     // The method of the impl too, and nothing for `calm`, `free`, `P` and `run`.
-    try std.testing.expectEqual(6, std.mem.count(u8, seen.items, "\n"));
+    try testing.expectEqual(6, std.mem.count(u8, seen.items, "\n"));
 }
 
 test "rust.world an impl whose type a macro gives has a name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "trait T { fn n() -> i32; } macro_rules! all { ($($t:ty)*) => { $(impl T for $t { fn n() -> i32 { 1 } })* } } all! { i32 [u8; 2] } fn run() -> i32 { <i32 as T>::n() }");
-    try std.testing.expectEqualStrings("fn", (try r.item("crate::<impl T for i32>::n")).get("kind").?.string);
+    const r: Records = try .of(
+        a,
+        "trait T { fn n() -> i32; } macro_rules! all { ($($t:ty)*) => { $(impl T for $t { fn n() -> i32 { 1 } })* } } all! { i32 [u8; 2] } fn run() -> i32 { <i32 as T>::n() }",
+    );
+    try testing.expectEqualStrings("fn", (try r.item("crate::<impl T for i32>::n")).get("kind").?.string);
     const made = try r.item("crate::<impl T for [u8; 2]>");
-    try std.testing.expectEqualStrings("crate::all!", made.get("made_by").?.string);
-    try std.testing.expect(made.get("span").? == .null);
+    try testing.expectEqualStrings("crate::all!", made.get("made_by").?.string);
+    try testing.expect(made.get("span").? == .null);
 }
 
 test "rust.world code that cfg turned off has no refs and is named as unread" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "#[cfg(nothing)] mod off { fn g(x: u8) { x.count(); all!(x); } } fn run() -> i32 { 1 }");
-    try std.testing.expectEqual(0, (try r.item("crate")).get("refs").?.array.items.len);
+    const r: Records = try .of(
+        a,
+        "#[cfg(nothing)] mod off { fn g(x: u8) { x.count(); all!(x); } } fn run() -> i32 { 1 }",
+    );
+    try testing.expectEqual(0, (try r.item("crate")).get("refs").?.array.items.len);
     var named = false;
     for (r.lines[r.lines.len - 1].object.get("unread").?.array.items) |x|
-        named = named or std.mem.eql(u8, x.object.get("why").?.string, "cfg off") and std.mem.startsWith(u8, r.cut(x.object.get("span").?), "#[cfg(nothing)] mod off");
-    try std.testing.expect(named);
+        named = named or
+            std.mem.eql(u8, x.object.get("why").?.string, "cfg off") and
+                std.mem.startsWith(u8, r.cut(x.object.get("span").?), "#[cfg(nothing)] mod off");
+    try testing.expect(named);
 }
 
 test "rust.world a statement that cfg turned off is named as unread, and so are its words" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "struct S { #[cfg(nothing)] f: Gone } fn run() -> i32 { #[cfg(nothing)] x.count(g(1)); #[cfg(nothing)] { y.count() } 1 }");
-    for ([_]S{ "crate::S", "crate::run" }) |id| for ((try r.item(id)).get("refs").?.array.items) |x| try std.testing.expect(!std.mem.eql(u8, x.array.items[2].string, "unresolved"));
+    const r: Records = try .of(
+        a,
+        "struct S { #[cfg(nothing)] f: Gone } fn run() -> i32 { #[cfg(nothing)] x.count(g(1)); #[cfg(nothing)] { y.count() } 1 }",
+    );
+    for ([_]S{ "crate::S", "crate::run" }) |id| {
+        for ((try r.item(id)).get("refs").?.array.items) |x| {
+            try testing.expect(!std.mem.eql(u8, x.array.items[2].string, "unresolved"));
+        }
+    }
     const wanted = [_]S{ "#[cfg(nothing)] f: Gone", "#[cfg(nothing)] x.count(g(1));", "#[cfg(nothing)] { y.count() }" };
     const unread = r.lines[r.lines.len - 1].object.get("unread").?.array.items;
-    try std.testing.expectEqual(wanted.len, unread.len);
+    try testing.expectEqual(wanted.len, unread.len);
     for (wanted, unread) |want, x| {
-        try std.testing.expectEqualStrings("cfg off", x.object.get("why").?.string);
-        try std.testing.expectEqualStrings(want, r.cut(x.object.get("span").?));
+        try testing.expectEqualStrings("cfg off", x.object.get("why").?.string);
+        try testing.expectEqualStrings(want, r.cut(x.object.get("span").?));
     }
 }
 
 test "rust.world what stands behind an impl Trait says what a call of it does" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -332,13 +495,15 @@ test "rust.world what stands behind an impl Trait says what a call of it does" {
         \\fn loud() -> i32 { around(Loud).go() }
         \\fn run() -> i32 { 1 }
     );
-    try std.testing.expectEqualStrings("", try r.unreadBodies(a));
-    for ([_]S{ "crate::quiet", "crate::deep" }) |id| try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), "?") == null);
-    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::loud"), "? reaches") != null);
+    try testing.expectEqualStrings("", try r.unreadBodies(a));
+    for ([_]S{ "crate::quiet", "crate::deep" }) |id| {
+        try testing.expect(std.mem.indexOf(u8, try r.facts(a, id), "?") == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::loud"), "? reaches") != null);
 }
 
 test "rust.world a closure behind an impl Trait brings what it does to who calls it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -356,7 +521,7 @@ test "rust.world a closure behind an impl Trait brings what it does to who calls
         \\fn deep() -> i32 { let mut f = twice(faller()); f(1) }
         \\fn run() -> i32 { 1 }
     );
-    try std.testing.expectEqualStrings("", try r.unreadBodies(a));
+    try testing.expectEqualStrings("", try r.unreadBodies(a));
     const Case = struct { id: S, panics: bool, blocks: bool };
     for ([_]Case{
         .{ .id = "crate::neither", .panics = false, .blocks = false },
@@ -365,15 +530,15 @@ test "rust.world a closure behind an impl Trait brings what it does to who calls
         .{ .id = "crate::deep", .panics = true, .blocks = false },
     }) |x| {
         const said = try r.facts(a, x.id);
-        errdefer std.debug.print("{s}:\n{s}", .{ x.id, said });
-        try std.testing.expect(std.mem.indexOf(u8, said, "?") == null);
-        try std.testing.expectEqual(x.panics, std.mem.indexOf(u8, said, "panics @") != null);
-        try std.testing.expectEqual(x.blocks, std.mem.indexOf(u8, said, "blocks @") != null);
+        errdefer debug.print("{s}:\n{s}", .{ x.id, said });
+        try testing.expect(std.mem.indexOf(u8, said, "?") == null);
+        try testing.expectEqual(x.panics, std.mem.indexOf(u8, said, "panics @") != null);
+        try testing.expectEqual(x.blocks, std.mem.indexOf(u8, said, "blocks @") != null);
     }
 }
 
 test "rust.world an impl Trait that nobody can look behind leaves a call unknown" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -387,16 +552,18 @@ test "rust.world an impl Trait that nobody can look behind leaves a call unknown
         \\fn lost() -> i32 { broken().go() }
         \\fn run() -> i32 { 1 }
     );
-    try std.testing.expectEqualStrings("crate::broken body: RefusedName\n", try r.unreadBodies(a));
+    try testing.expectEqualStrings("crate::broken body: RefusedName\n", try r.unreadBodies(a));
     for ([_]S{ "crate::asked", "crate::circle", "crate::lost" }) |id| {
         const said = try r.facts(a, id);
-        errdefer std.debug.print("{s}:\n{s}", .{ id, said });
-        for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x| try std.testing.expect(std.mem.indexOf(u8, said, x) != null);
+        errdefer debug.print("{s}:\n{s}", .{ id, said });
+        for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x| {
+            try testing.expect(std.mem.indexOf(u8, said, x) != null);
+        }
     }
 }
 
 test "rust.world an item that cfg turned off after a macro gave it is named as unread" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -411,15 +578,21 @@ test "rust.world an item that cfg turned off after a macro gave it is named as u
         if (x.object.get("span")) |at| if (at == .array and std.mem.eql(u8, want, r.cut(at))) break;
     } else return error.NotNamed;
     var off: usize = 0;
-    for (r.lines) |line| if (line.object.get("refs")) |refs| for (refs.array.items) |x| if (std.mem.eql(u8, x.array.items[2].string, "unresolved")) {
-        try std.testing.expect(!std.mem.eql(u8, x.array.items[3].string, "needs types"));
-        if (std.mem.eql(u8, x.array.items[3].string, "cfg off")) off += 1;
-    };
-    try std.testing.expectEqual(2, off);
+    for (r.lines) |line| {
+        if (line.object.get("refs")) |refs| {
+            for (refs.array.items) |x| {
+                if (std.mem.eql(u8, x.array.items[2].string, "unresolved")) {
+                    try testing.expect(!std.mem.eql(u8, x.array.items[3].string, "needs types"));
+                    if (std.mem.eql(u8, x.array.items[3].string, "cfg off")) off += 1;
+                }
+            }
+        }
+    }
+    try testing.expectEqual(2, off);
 }
 
 test "rust.world memory that runs out ends the program, which is not what others can see of it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -430,13 +603,13 @@ test "rust.world memory that runs out ends the program, which is not what others
         \\fn run() -> i32 { 1 }
     );
     const said = try r.facts(a, "crate::both");
-    try std.testing.expect(std.mem.indexOf(u8, said, "reaches @out: abort, crate::out") != null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "reaches @number: process, crate::number") != null);
-    try std.testing.expect(std.mem.indexOf(u8, said, "@out: process") == null);
+    try testing.expect(std.mem.indexOf(u8, said, "reaches @out: abort, crate::out") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "reaches @number: process, crate::number") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "@out: process") == null);
 }
 
 test "rust.world what only a build with checks does is not counted in callees" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -445,13 +618,13 @@ test "rust.world what only a build with checks does is not counted in callees" {
         \\fn split(a: i32, b: i32) -> i32 { a / b }
         \\fn over() -> i32 { split(1, 2) }
     );
-    try std.testing.expectEqualStrings("panics @+: overflow of add, where checked\n", try r.facts(a, "crate::add"));
-    try std.testing.expectEqualStrings("", try r.facts(a, "crate::run"));
-    try std.testing.expectEqualStrings("panics @split: call, crate::split\n", try r.facts(a, "crate::over"));
+    try testing.expectEqualStrings("panics @+: overflow of add, where checked\n", try r.facts(a, "crate::add"));
+    try testing.expectEqualStrings("", try r.facts(a, "crate::run"));
+    try testing.expectEqualStrings("panics @split: call, crate::split\n", try r.facts(a, "crate::over"));
 }
 
 test "rust.world in the blaze edition every build has the overflow checks, so callers count them" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.inEdition(a,
@@ -460,14 +633,14 @@ test "rust.world in the blaze edition every build has the overflow checks, so ca
         \\fn small(a: u32) -> u32 { a % 8 + 1 }
         \\fn over() -> u32 { small(2) }
     , .blaze2027);
-    try std.testing.expectEqualStrings("panics @+: overflow of add\n", try r.facts(a, "crate::add"));
-    try std.testing.expectEqualStrings("panics @add: call, crate::add\n", try r.facts(a, "crate::run"));
-    try std.testing.expectEqualStrings("", try r.facts(a, "crate::small"));
-    try std.testing.expectEqualStrings("", try r.facts(a, "crate::over"));
+    try testing.expectEqualStrings("panics @+: overflow of add\n", try r.facts(a, "crate::add"));
+    try testing.expectEqualStrings("panics @add: call, crate::add\n", try r.facts(a, "crate::run"));
+    try testing.expectEqualStrings("", try r.facts(a, "crate::small"));
+    try testing.expectEqualStrings("", try r.facts(a, "crate::over"));
 }
 
 test "rust.world associated types have refs, and the end of a type parameter is unknown" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -483,65 +656,87 @@ test "rust.world associated types have refs, and the end of a type parameter is 
         const refs = (try r.item("crate::three")).get("refs").?.array.items;
         var n: usize = 0;
         for (refs) |x| {
-            try std.testing.expect(!std.mem.eql(u8, x.array.items[2].string, "unresolved"));
+            try testing.expect(!std.mem.eql(u8, x.array.items[2].string, "unresolved"));
             n += @intFromBool(std.mem.eql(u8, x.array.items[2].string, "crate::Deep::Item"));
         }
-        try std.testing.expectEqual(2, n);
+        try testing.expectEqual(2, n);
     }
     for ([_]S{ "crate::one", "crate::two" }, [_]usize{ 2, 1 }) |id, times| {
         var n: usize = 0;
-        for ((try r.item(id)).get("refs").?.array.items) |x| n += @intFromBool(std.mem.eql(u8, x.array.items[2].string, "crate::Has::Item"));
-        try std.testing.expectEqual(times, n);
+        for ((try r.item(id)).get("refs").?.array.items) |x| {
+            n += @intFromBool(std.mem.eql(u8, x.array.items[2].string, "crate::Has::Item"));
+        }
+        try testing.expectEqual(times, n);
     }
-    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::two"), "? panics @}: call, the end of T") != null);
+    try testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::two"), "? panics @}: call, the end of T") != null);
 }
 
 test "rust.world the checked bodies: one line each, with the types that they name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
+    const c = try rust.compile.add(
+        &s,
+        header ++
+            "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }",
+        &out,
+        .rust2024,
+        &.{},
+    );
     var db = try s.queries(1);
-    var to: std.Io.Writer.Allocating = .init(a);
+    var to: Io.Writer.Allocating = .init(a);
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     var body = false;
     var data = false;
     var kept = false;
     var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
     while (it.next()) |line| {
-        const x = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
-        if (x.get("body")) |id| if (std.mem.eql(u8, id.string, "crate::big")) {
-            body = true;
-            try std.testing.expect(x.get("graph").?.object.get("blocks").?.array.items.len != 0);
-            try std.testing.expect(std.mem.indexOf(u8, line, "\"340282366920938463463374607431768211455\"") != null);
-        };
-        if (x.get("body")) |id| if (std.mem.eql(u8, id.string, "crate::kept")) {
-            const promoted = x.get("graph").?.object.get("promoted").?.array.items;
-            try std.testing.expectEqual(1, promoted.len);
-            try std.testing.expectEqual(0, promoted[0].object.get("promoted").?.array.items.len);
-            kept = true;
-        };
-        if (x.get("data")) |id| if (std.mem.eql(u8, id.string, "crate::m::E")) {
-            data = true;
-            const variants = x.get("variants").?.array.items;
-            try std.testing.expectEqualStrings("3", variants[0].object.get("value").?.string);
-            try std.testing.expectEqualStrings("4", variants[1].object.get("value").?.string);
-        };
+        const x = (try json.parseFromSliceLeaky(json.Value, a, line, .{})).object;
+        if (x.get("body")) |id| {
+            if (std.mem.eql(u8, id.string, "crate::big")) {
+                body = true;
+                try testing.expect(x.get("graph").?.object.get("blocks").?.array.items.len != 0);
+                try testing.expect(std.mem.indexOf(u8, line, "\"340282366920938463463374607431768211455\"") != null);
+            }
+        }
+        if (x.get("body")) |id| {
+            if (std.mem.eql(u8, id.string, "crate::kept")) {
+                const promoted = x.get("graph").?.object.get("promoted").?.array.items;
+                try testing.expectEqual(1, promoted.len);
+                try testing.expectEqual(0, promoted[0].object.get("promoted").?.array.items.len);
+                kept = true;
+            }
+        }
+        if (x.get("data")) |id| {
+            if (std.mem.eql(u8, id.string, "crate::m::E")) {
+                data = true;
+                const variants = x.get("variants").?.array.items;
+                try testing.expectEqualStrings("3", variants[0].object.get("value").?.string);
+                try testing.expectEqualStrings("4", variants[1].object.get("value").?.string);
+            }
+        }
     }
-    try std.testing.expect(body and data and kept);
+    try testing.expect(body and data and kept);
 }
 
 test "rust.world the checked bodies say which trait an impl is for, where two have one name" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(&s, header ++ "mod a { pub trait T { fn f(&self) -> i32; } } mod b { pub trait T<X> { fn f(&self) -> X; } } struct P; impl a::T for P { fn f(&self) -> i32 { 1 } } mod other { use crate::b::T; impl T<i32> for crate::P { fn f(&self) -> i32 { 2 } } } impl P { fn g(&self) -> i32 { a::T::f(self) + b::T::f(self) } } fn run() -> i32 { P.g() }", &out, .rust2024, &.{});
+    const c = try rust.compile.add(
+        &s,
+        header ++
+            "mod a { pub trait T { fn f(&self) -> i32; } } mod b { pub trait T<X> { fn f(&self) -> X; } } struct P; impl a::T for P { fn f(&self) -> i32 { 1 } } mod other { use crate::b::T; impl T<i32> for crate::P { fn f(&self) -> i32 { 2 } } } impl P { fn g(&self) -> i32 { a::T::f(self) + b::T::f(self) } } fn run() -> i32 { P.g() }",
+        &out,
+        .rust2024,
+        &.{},
+    );
     var db = try s.queries(1);
-    var to: std.Io.Writer.Allocating = .init(a);
+    var to: Io.Writer.Allocating = .init(a);
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     const wanted = [_]S{
         \\{"impl":"crate::<impl a::T for P>","trait":"crate::a::T","args":[{"adt":"crate::P","args":[]}],"for":{"adt":"crate::P","args":[]},"generics":[]}
@@ -551,25 +746,32 @@ test "rust.world the checked bodies say which trait an impl is for, where two ha
         \\{"impl":"crate::<impl P>","trait":null,"for":{"adt":"crate::P","args":[]},"generics":[]}
         ,
     };
-    for (wanted) |line| try std.testing.expectEqual(1, std.mem.count(u8, to.written(), line));
-    try std.testing.expectEqual(wanted.len, std.mem.count(u8, to.written(), "{\"impl\":"));
+    for (wanted) |line| try testing.expectEqual(1, std.mem.count(u8, to.written(), line));
+    try testing.expectEqual(wanted.len, std.mem.count(u8, to.written(), "{\"impl\":"));
 }
 
 test "rust.world global assembly is one call" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "#[rustc_builtin_macro] macro_rules! global_asm { () => {} } global_asm!(\"nop\"); fn run() -> i32 { 1 }");
+    const r: Records = try .of(
+        a,
+        "#[rustc_builtin_macro] macro_rules! global_asm { () => {} } global_asm!(\"nop\"); fn run() -> i32 { 1 }",
+    );
     var n: usize = 0;
-    for (r.lines) |x| if (x.object.get("kind")) |kind| if (std.mem.eql(u8, kind.string, "call")) {
-        n += 1;
-        try std.testing.expectEqualStrings("global_asm!(\"nop\");", r.cut(x.object.get("span").?));
-    };
-    try std.testing.expectEqual(1, n);
+    for (r.lines) |x| {
+        if (x.object.get("kind")) |kind| {
+            if (std.mem.eql(u8, kind.string, "call")) {
+                n += 1;
+                try testing.expectEqualStrings("global_asm!(\"nop\");", r.cut(x.object.get("span").?));
+            }
+        }
+    }
+    try testing.expectEqual(1, n);
 }
 
 test "rust.world what is behind a question for checks is in no other build" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -584,11 +786,11 @@ test "rust.world what is behind a question for checks is in no other build" {
         \\const SIX: i32 = 6;
         \\fn run(x: i32) -> i32 { one(); two(); three(); x / 2 % SIX }
     );
-    try std.testing.expectEqualStrings("panics @three: call, crate::three\n", try r.facts(a, "crate::run"));
+    try testing.expectEqualStrings("panics @three: call, crate::three\n", try r.facts(a, "crate::run"));
 }
 
 test "rust.world an assertion is left out only when constants decide it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -609,21 +811,24 @@ test "rust.world an assertion is left out only when constants decide it" {
         .{ "crate::near", "" },
         .{ "crate::inside", "" },
         .{ "crate::outside", "panics @x: index out of bounds\n" },
-    }) |x| try std.testing.expectEqualStrings(x[1], try r.facts(a, x[0]));
-    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::other"), "division by zero") != null);
+    }) |x| try testing.expectEqualStrings(x[1], try r.facts(a, x[0]));
+    try testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::other"), "division by zero") != null);
 }
 
 test "rust.world an impl is named by its trait, whatever word the source has for it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "mod m { pub trait Clone<X> {} pub trait Plain {} } use m::Clone as __Trait; use m::Plain as __P; struct V; struct r#type; impl __Trait<i32> for r#V {} impl __P for r#type {} fn run() -> i32 { 1 }");
+    const r: Records = try .of(
+        a,
+        "mod m { pub trait Clone<X> {} pub trait Plain {} } use m::Clone as __Trait; use m::Plain as __P; struct V; struct r#type; impl __Trait<i32> for r#V {} impl __P for r#type {} fn run() -> i32 { 1 }",
+    );
     _ = try r.item("crate::<impl Clone<i32> for V>");
     _ = try r.item("crate::<impl Plain for r#type>");
 }
 
 test "rust.world a wrong name in a crate hides none of its impls" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
@@ -632,37 +837,48 @@ test "rust.world a wrong name in a crate hides none of its impls" {
         \\fn wrong() -> i32 { nowhere() }
         \\fn run(p: &P) -> i32 { let x = p.get(); x }
     );
-    try std.testing.expectEqualStrings("lifetime @&: its own\ntype @x: i32\n", try r.facts(a, "crate::run"));
+    try testing.expectEqualStrings("lifetime @&: its own\ntype @x: i32\n", try r.facts(a, "crate::run"));
 }
 
 test "rust.world a function that the harness runs says so" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "#[rustc_builtin_macro(test)] macro test($t:item) {} mod m { macro_rules! two { ($n:ident) => { #[crate::test] fn $n() {} } } two!(one); #[crate::test] #[ignore = \"slow\"] fn off() {} fn no() {} }");
+    const r: Records = try .of(
+        a,
+        "#[rustc_builtin_macro(test)] macro test($t:item) {} mod m { macro_rules! two { ($n:ident) => { #[crate::test] fn $n() {} } } two!(one); #[crate::test] #[ignore = \"slow\"] fn off() {} fn no() {} }",
+    );
     for ([_][2]S{ .{ "crate::m::one", "" }, .{ "crate::m::off", "ignore" } }) |case| {
         const said = for ((try r.item(case[0])).get("facts").?.array.items) |x| {
             if (std.mem.eql(u8, x.object.get("fact").?.string, "test")) break x.object.get("value").?.string;
         } else return error.NoTest;
-        try std.testing.expectEqualStrings(case[1], said);
+        try testing.expectEqualStrings(case[1], said);
     }
-    for ((try r.item("crate::m::no")).get("facts").?.array.items) |x| try std.testing.expect(!std.mem.eql(u8, x.object.get("fact").?.string, "test"));
+    for ((try r.item("crate::m::no")).get("facts").?.array.items) |x| {
+        try testing.expect(!std.mem.eql(u8, x.object.get("fact").?.string, "test"));
+    }
 }
 
 // What its calls made says what the words of a macro mean. Where two calls disagree, nothing does.
 test "rust.world a word in the body of a macro means what its calls say" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .of(a, "struct A; struct B; struct Q; impl Q { fn get(&self) -> i32 { 1 } } mod x { pub struct P; } mod y { pub struct P; } macro_rules! make { ($n:ident, $m:ident) => { fn $n(q: $crate::Q, a: A, p: $m::P) -> i32 { q.get() } } } make!(f, x); make!(g, y); macro_rules! idle { () => { B } } macro_rules! apart { ($n:ident) => { mod $n { pub struct C; pub fn h(_: C) {} } } } apart!(v); apart!(w);");
-    try std.testing.expectEqualStrings("make=crate::make Q=crate::Q A=crate::A P=? get=crate::<impl Q>::get", try r.refs(a, "crate::make"));
-    try std.testing.expectEqualStrings("idle=crate::idle", try r.refs(a, "crate::idle"));
-    try std.testing.expectEqualStrings("apart=crate::apart C=? h=? C=?", try r.refs(a, "crate::apart"));
+    const r: Records = try .of(
+        a,
+        "struct A; struct B; struct Q; impl Q { fn get(&self) -> i32 { 1 } } mod x { pub struct P; } mod y { pub struct P; } macro_rules! make { ($n:ident, $m:ident) => { fn $n(q: $crate::Q, a: A, p: $m::P) -> i32 { q.get() } } } make!(f, x); make!(g, y); macro_rules! idle { () => { B } } macro_rules! apart { ($n:ident) => { mod $n { pub struct C; pub fn h(_: C) {} } } } apart!(v); apart!(w);",
+    );
+    try testing.expectEqualStrings(
+        "make=crate::make Q=crate::Q A=crate::A P=? get=crate::<impl Q>::get",
+        try r.refs(a, "crate::make"),
+    );
+    try testing.expectEqualStrings("idle=crate::idle", try r.refs(a, "crate::idle"));
+    try testing.expectEqualStrings("apart=crate::apart C=? h=? C=?", try r.refs(a, "crate::apart"));
 }
 
 test "rust.world an edit makes again what reads it, and nothing else" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = header ++
@@ -689,7 +905,7 @@ test "rust.world an edit makes again what reads it, and nothing else" {
         // Every answer is keyed by the names that are wrong.
         .{ "fn other", "nothing!{} fn other", .{ 9, 6, 2 } },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         const now = try std.mem.replaceOwned(u8, a, src, case[0], case[1]);
         const again: Run = try .of(a, now, first.left);
         try t.expectEqualStrings((try Run.of(a, now, null)).text, again.text);
@@ -705,21 +921,31 @@ test "rust.world an edit makes again what reads it, and nothing else" {
     try t.expectEqualStrings((try Run.of(a, now, null)).text, again.text);
     try t.expectEqual([3]usize{ 1, 2, 0 }, again.made);
     // What a type owes is an answer like any other.
-    const owing = try std.mem.concat(a, u8, &.{ src, "#[blaze::linear] struct Owed(i32);\nfn end(o: Owed) -> i32 { let Owed(n) = o; n }\nfn pass(o: Owed) -> i32 { end(o) }\n" });
+    const owing = try std.mem.concat(
+        a,
+        u8,
+        &.{
+            src,
+            "#[blaze::linear] struct Owed(i32);\nfn end(o: Owed) -> i32 { let Owed(n) = o; n }\nfn pass(o: Owed) -> i32 { end(o) }\n",
+        },
+    );
     const due: Run = try .of(a, owing, &.{});
     try t.expectEqual([3]usize{ 0, 0, 0 }, (try Run.of(a, owing, due.left)).made);
-    try t.expectEqual([3]usize{ 1, 1, 0 }, (try Run.of(a, try std.mem.replaceOwned(u8, a, owing, "let b = a; b", "let b = 1; b"), due.left)).made);
+    try t.expectEqual(
+        [3]usize{ 1, 1, 0 },
+        (try Run.of(a, try std.mem.replaceOwned(u8, a, owing, "let b = a; b", "let b = 1; b"), due.left)).made,
+    );
 }
 
 test "rust.world after any edits the records are those of a run from nothing" {
-    const t = std.testing;
+    const t = testing;
     const trial = try edits.EditRun.init();
-    errdefer std.debug.print("BLAZE_EDIT_FUEL={d} BLAZE_SEED={d}\n", .{ trial.count, trial.seed });
+    errdefer debug.print("BLAZE_EDIT_FUEL={d} BLAZE_SEED={d}\n", .{ trial.count, trial.seed });
     var prng: std.Random.DefaultPrng = .init(trial.seed);
     const random = prng.random();
     const order = std.simd.iota(u8, edits.pieces.len);
     var state: edits.State = .{ .order = order };
-    var held: std.heap.ArenaAllocator = .init(t.allocator);
+    var held: heap.ArenaAllocator = .init(t.allocator);
     defer held.deinit();
     var before: []align(16) const u8 = &.{};
     var undo = state;
@@ -727,7 +953,7 @@ test "rust.world after any edits the records are those of a run from nothing" {
     var all: [3]usize = @splat(0);
     var n: usize = 0;
     while (n < trial.count) : (n += 1) {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         if (n % 40 == 39) state = .{ .order = order };
@@ -739,7 +965,7 @@ test "rust.world after any edits the records are those of a run from nothing" {
             _ = state.edit(random);
         }
         const source = try state.source(a);
-        errdefer std.debug.print("edit {d} of\n{s}\nto\n{s}\n", .{ n, last.source(a) catch "", source });
+        errdefer debug.print("edit {d} of\n{s}\nto\n{s}\n", .{ n, last.source(a) catch "", source });
         const whole: Run = try .of(a, source, null);
         const again: Run = try .of(a, source, before);
         try t.expectEqualStrings(whole.text, again.text);
@@ -753,11 +979,21 @@ test "rust.world after any edits the records are those of a run from nothing" {
         @memcpy(to, again.left);
         before = to;
     }
-    if (trial.verbose) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
+    if (trial.verbose) {
+        debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{
+            n,
+            all[0],
+            all[1],
+            all[2],
+            made[0],
+            made[1],
+            made[2],
+        });
+    }
 }
 
 test "rust.world hidden holder and shared result lifetime facts" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.inEdition(a,
@@ -766,39 +1002,50 @@ test "rust.world hidden holder and shared result lifetime facts" {
         \\fn word(p: Parser) -> &str from p.text { p.text }
     , .blaze2027);
     const parser = try r.facts(a, "crate::Parser");
-    try std.testing.expect(std.mem.indexOf(u8, parser, "hidden lifetime parameter") != null);
-    try std.testing.expect(std.mem.indexOf(u8, parser, "lifetime @&: of the hidden lifetime parameter") != null);
+    try testing.expect(std.mem.indexOf(u8, parser, "hidden lifetime parameter") != null);
+    try testing.expect(std.mem.indexOf(u8, parser, "lifetime @&: of the hidden lifetime parameter") != null);
     const both = try r.facts(a, "crate::both");
-    try std.testing.expectEqual(2, std.mem.count(u8, both, "shared with the result"));
-    try std.testing.expect(std.mem.indexOf(u8, both, "lifetime @&: of a, b") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::word"), "lifetime @&: of p.text") != null);
+    try testing.expectEqual(2, std.mem.count(u8, both, "shared with the result"));
+    try testing.expect(std.mem.indexOf(u8, both, "lifetime @&: of a, b") != null);
+    try testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::word"), "lifetime @&: of p.text") != null);
     for ([_]rust.ids.Edition{ .rust2024, .blaze }) |edition| {
         const old = try Records.inEdition(a, "struct X; fn take(a:X){}", edition);
-        try std.testing.expectEqualStrings("", try old.facts(a, "crate::take"));
+        try testing.expectEqualStrings("", try old.facts(a, "crate::take"));
     }
 }
 
 test "rust.world reached bodies distinguish two versions of the same crate" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var out: rust.mono.Product = .{};
     const one = try rust.compile.add(&s, beside ++ " pub fn same() -> i32 { 11 }", &out, .rust2024, &.{});
     const two = try rust.compile.add(&s, beside ++ " pub fn same() -> i32 { 22 }", &out, .rust2024, &.{});
-    const c = try rust.compile.add(&s, header ++ "fn same() -> i32 { two::same() } fn run() -> i32 { one::same() }", &out, .rust2024, &.{ .{ .name = "one", .crate = one }, .{ .name = "two", .crate = two } });
+    const c = try rust.compile.add(
+        &s,
+        header ++ "fn same() -> i32 { two::same() } fn run() -> i32 { one::same() }",
+        &out,
+        .rust2024,
+        &.{ .{ .name = "one", .crate = one }, .{ .name = "two", .crate = two } },
+    );
     var db = try s.queries(1);
-    var to: std.Io.Writer.Allocating = .init(a);
-    var errors: std.Io.Writer.Allocating = .init(a);
+    var to: Io.Writer.Allocating = .init(a);
+    var errors: Io.Writer.Allocating = .init(a);
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
-    try std.testing.expectEqualStrings("", errors.written());
-    for ([_]S{ "crate::same", "crate::run", "entry::same", "entry#2::same" }, [_]S{ "\"fn\":\"entry#2::same\"", "\"fn\":\"entry::same\"", "\"int\":\"11\"", "\"int\":\"22\"" }) |name, expected| {
+    try testing.expectEqualStrings("", errors.written());
+    for ([_]S{ "crate::same", "crate::run", "entry::same", "entry#2::same" }, [_]S{
+        "\"fn\":\"entry#2::same\"",
+        "\"fn\":\"entry::same\"",
+        "\"int\":\"11\"",
+        "\"int\":\"22\"",
+    }) |name, expected| {
         const prefix = try std.fmt.allocPrint(a, "{{\"body\":\"{s}\"", .{name});
-        try std.testing.expectEqual(1, std.mem.count(u8, to.written(), prefix));
+        try testing.expectEqual(1, std.mem.count(u8, to.written(), prefix));
         const rest = to.written()[std.mem.indexOf(u8, to.written(), prefix).?..];
         const line = rest[0..std.mem.findScalar(u8, rest, '\n').?];
-        errdefer std.debug.print("{s}\n", .{line});
-        try std.testing.expect(std.mem.indexOf(u8, line, expected) != null);
+        errdefer debug.print("{s}\n", .{line});
+        try testing.expect(std.mem.indexOf(u8, line, expected) != null);
     }
 }
 
@@ -837,9 +1084,9 @@ const Cause = enum {
 
 test "rust.world sample dot accesses" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const path = std.testing.environ.getPosix("BLAZE_WORLD_SAMPLE") orelse return error.SkipZigTest;
-    const io = std.testing.io;
-    const root = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    const path = testing.environ.getPosix("BLAZE_WORLD_SAMPLE") orelse return error.SkipZigTest;
+    const io = testing.io;
+    const root = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer root.close(io);
     var it = root.iterate();
     var counts: [std.enums.values(Cause).len][2]usize = @splat(.{ 0, 0 });
@@ -848,21 +1095,23 @@ test "rust.world sample dot accesses" {
     var missing: usize = 0;
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const dir = try root.openDir(io, entry.name, .{});
         defer dir.close(io);
         const data = try dir.readFileAlloc(io, "world.jsonl", a, .limited(128 << 20));
         var lines = std.mem.tokenizeScalar(u8, data, '\n');
-        var rows: std.ArrayList(std.json.Value) = .empty;
-        while (lines.next()) |line| try rows.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+        var rows: ArrayList(json.Value) = .empty;
+        while (lines.next()) |line| try rows.append(a, try json.parseFromSliceLeaky(json.Value, a, line, .{}));
         const header_row = rows.items[0].object;
         const unread = rows.items[rows.items.len - 1].object.get("unread").?.array.items;
         var blocked: std.StringHashMapUnmanaged(Cause) = .empty;
         for (unread) |u| {
             const why = u.object.get("why").?.string;
-            if (std.mem.startsWith(u8, why, "body: ")) try blocked.put(a, u.object.get("id").?.string, Cause.blocked(why[6..]));
+            if (std.mem.startsWith(u8, why, "body: ")) {
+                try blocked.put(a, u.object.get("id").?.string, Cause.blocked(why[6..]));
+            }
         }
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
@@ -870,7 +1119,12 @@ test "rust.world sample dot accesses" {
         for (header_row.get("files").?.array.items) |file| {
             const name = file.object.get("path").?.string;
             const src = try dir.readFileAlloc(io, name, a, .limited(16 << 20));
-            const tokens = try @import("../syntax/source.zig").lex(a, symbols, src, .fromString(header_row.get("edition").?.string));
+            const tokens = try @import("../syntax/source.zig").lex(
+                a,
+                symbols,
+                src,
+                .fromString(header_row.get("edition").?.string),
+            );
             const marks = try a.alloc(Cause, src.len);
             @memset(marks, .other);
             const Label = struct { checked: bool = false, refs: u16 = 0, end: u32 = 0, short: bool = false };
@@ -897,7 +1151,11 @@ test "rust.world sample dot accesses" {
                         site.end = @intCast(x[1].integer);
                         site.short = x.len == 4 and std.mem.eql(u8, x[3].string, "shorthand");
                     }
-                    if (!std.mem.eql(u8, x[2].string, "unresolved")) mark.* = .resolved else if (mark.* == .other) mark.* = Cause.reason(x[3].string);
+                    if (!std.mem.eql(u8, x[2].string, "unresolved")) {
+                        mark.* = .resolved;
+                    } else if (mark.* == .other) {
+                        mark.* = Cause.reason(x[3].string);
+                    }
                 }
             }
             for (unread) |u| {
@@ -916,32 +1174,53 @@ test "rust.world sample dot accesses" {
                     const start = tokens.starts.?.at(token);
                     const site = sites[start];
                     if (!site.checked or marks[start] == .cfg) continue;
-                    const size = symbols.get(tokens.text.at(token)).len + @as(usize, if (tokens.tags[token] == .raw_ident) 2 else 0);
+                    const size = symbols.get(tokens.text.at(token)).len + @as(
+                        usize,
+                        if (tokens.tags[token] == .raw_ident) 2 else 0,
+                    );
                     if (site.refs != 1 or site.end != start + size or site.short != (x.shorthand == .yes)) {
-                        std.debug.print("{s}/{s} byte {d} {t} {d} field refs ({t})\n", .{ entry.name, name, start, tag, site.refs, marks[start] });
+                        debug.print("{s}/{s} byte {d} {t} {d} field refs ({t})\n", .{
+                            entry.name,
+                            name,
+                            start,
+                            tag,
+                            site.refs,
+                            marks[start],
+                        });
                         missing += 1;
                     } else labels[@intFromBool(tag == .pat_field)] += 1;
                 },
                 else => {},
             };
             for (tokens.tags, 0..) |tag, i| {
-                if (i == 0 or tokens.tags[i - 1] != .dot or (tag != .ident and tag != .raw_ident and tag != .int_lit)) continue;
+                if (i == 0 or tokens.tags[i - 1] != .dot or (tag != .ident and tag != .raw_ident and tag != .int_lit)) {
+                    continue;
+                }
                 const cause = marks[tokens.starts.?.at(@intCast(i))];
                 const method = tokens.tags[i + 1] == .l_paren or tokens.tags[i + 1] == .colon_colon;
-                counts[@backingInt(if (!parsed[i] and cause == .other) Cause.macro else cause)][@intFromBool(!method)] += 1;
+                counts[
+                    @backingInt(if (!parsed[i] and cause == .other)
+                        Cause.macro
+                    else
+                        cause)
+                ][@intFromBool(!method)] += 1;
             }
         }
         crates += 1;
     }
-    std.debug.print("{d} crates: methods fields\n", .{crates});
-    for (std.enums.values(Cause), counts) |cause, pair| std.debug.print("{t} {d} {d}\n", .{ cause, pair[0], pair[1] });
-    std.debug.print("checked functions: {d} literal labels, {d} pattern labels, {d} mismatches\n", .{ labels[0], labels[1], missing });
-    try std.testing.expectEqual(0, missing);
-    try std.testing.expect(crates >= 12);
+    debug.print("{d} crates: methods fields\n", .{crates});
+    for (std.enums.values(Cause), counts) |cause, pair| debug.print("{t} {d} {d}\n", .{ cause, pair[0], pair[1] });
+    debug.print("checked functions: {d} literal labels, {d} pattern labels, {d} mismatches\n", .{
+        labels[0],
+        labels[1],
+        missing,
+    });
+    try testing.expectEqual(0, missing);
+    try testing.expect(crates >= 12);
 }
 
 test "rust.world checked fields and trait methods ignore same-name decoys" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.of(a,
@@ -963,21 +1242,21 @@ test "rust.world checked fields and trait methods ignore same-name decoys" {
         for ((try r.item(owner)).get("refs").?.array.items) |ref| {
             const row = ref.array.items;
             if (!std.mem.eql(u8, r.cut(ref), "read")) continue;
-            try std.testing.expectEqualStrings("crate::Read::read", row[2].string);
+            try testing.expectEqualStrings("crate::Read::read", row[2].string);
             // A fourth element is only ever the reason that there is no target.
-            try std.testing.expectEqual(3, row.len);
+            try testing.expectEqual(3, row.len);
             found = true;
         }
-        try std.testing.expect(found);
+        try testing.expect(found);
     }
     for ([_]S{ "crate::A", "crate::chain", "crate::closure", "crate::access" }) |owner| {
         const refs = try r.refs(a, owner);
-        try std.testing.expect(std.mem.indexOf(u8, refs, "value=crate::A::<field value>") != null);
+        try testing.expect(std.mem.indexOf(u8, refs, "value=crate::A::<field value>") != null);
     }
 }
 
 test "rust.world numbered projections distinguish tuple structs from tuples" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.of(a,
@@ -986,32 +1265,35 @@ test "rust.world numbered projections distinguish tuple structs from tuples" {
         \\fn named(p: &Pair) -> i32 { p.1 }
         \\fn plain(p: &(i32, i32)) -> i32 { p.1 }
     );
-    try std.testing.expect(std.mem.endsWith(u8, try r.refs(a, "crate::named"), "1=crate::Pair::<field 1>"));
+    try testing.expect(std.mem.endsWith(u8, try r.refs(a, "crate::named"), "1=crate::Pair::<field 1>"));
     const refs = (try r.item("crate::plain")).get("refs").?.array.items;
     const last = refs[refs.len - 1].array.items;
-    try std.testing.expectEqualStrings("unresolved", last[2].string);
-    try std.testing.expectEqualStrings("tuple element has no declaration", last[3].string);
+    try testing.expectEqualStrings("unresolved", last[2].string);
+    try testing.expectEqualStrings("tuple element has no declaration", last[3].string);
 }
 
 /// Include the spelling so a shifted span fails even if the target is right.
-fn fieldRefs(r: Records, a: std.mem.Allocator, owner: S, want: S) !void {
-    var got: std.ArrayList(u8) = .empty;
+fn fieldRefs(r: Records, a: Allocator, owner: S, want: S) !void {
+    var got: ArrayList(u8) = .empty;
     for ((try r.item(owner)).get("refs").?.array.items) |ref| {
         const row = ref.array.items;
         const id = row[2].string;
         const end = std.mem.indexOf(u8, id, "::<field ") orelse continue;
         if (got.items.len != 0) try got.append(a, ' ');
-        try got.print(a, "{s}={s}.{s}", .{ r.cut(ref), id["crate::".len..end], id[end + "::<field ".len .. id.len - 1] });
+        try got.print(a, "{s}={s}.{s}", .{
+            r.cut(ref),                              id["crate::".len..end],
+            id[end + "::<field ".len .. id.len - 1],
+        });
         if (row.len == 4) {
-            try std.testing.expectEqualStrings("shorthand", row[3].string);
+            try testing.expectEqualStrings("shorthand", row[3].string);
             try got.append(a, '*');
-        } else try std.testing.expectEqual(3, row.len);
+        } else try testing.expectEqual(3, row.len);
     }
-    try std.testing.expectEqualStrings(want, got.items);
+    try testing.expectEqualStrings(want, got.items);
 }
 
 test "rust.world record labels follow checked constructors" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.of(a,
@@ -1052,7 +1334,7 @@ test "rust.world record labels follow checked constructors" {
 }
 
 test "rust.world record labels from associated types and macros" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.of(a,
@@ -1079,11 +1361,11 @@ test "rust.world record labels from associated types and macros" {
     try fieldRefs(r, a, "crate::passed", "r#x=P.x");
     try fieldRefs(r, a, "crate::pass", "");
     try fieldRefs(r, a, "crate::both", "");
-    try std.testing.expect(std.mem.indexOf(u8, try r.refs(a, "crate::both"), "x=?") != null);
+    try testing.expect(std.mem.indexOf(u8, try r.refs(a, "crate::both"), "x=?") != null);
 }
 
 test "rust.world record labels need a checked body" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.of(a,
@@ -1094,14 +1376,14 @@ test "rust.world record labels need a checked body" {
     );
     for ([_]S{ "crate::wrong", "crate::absent", "crate::broken" }) |owner| {
         for ((try r.item(owner)).get("refs").?.array.items) |ref| {
-            try std.testing.expect(!std.mem.eql(u8, r.cut(ref), "x"));
-            try std.testing.expect(!std.mem.eql(u8, r.cut(ref), "unknown"));
+            try testing.expect(!std.mem.eql(u8, r.cut(ref), "x"));
+            try testing.expect(!std.mem.eql(u8, r.cut(ref), "unknown"));
         }
     }
 }
 
 test "rust.world record labels survive reuse and field reordering" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = header ++
@@ -1109,10 +1391,10 @@ test "rust.world record labels survive reuse and field reordering" {
         \\fn f(E::A { x, y }: E) -> E { E::A { y, x } }
     ;
     const first = try Run.of(a, src, &.{});
-    try std.testing.expectEqual(4, std.mem.count(u8, first.text, "\"shorthand\""));
-    try std.testing.expectEqualStrings(first.text, (try Run.of(a, src, first.left)).text);
+    try testing.expectEqual(4, std.mem.count(u8, first.text, "\"shorthand\""));
+    try testing.expectEqualStrings(first.text, (try Run.of(a, src, first.left)).text);
     const moved = try std.mem.replaceOwned(u8, a, src, "x: i32, y: i32", "y: i32, x: i32");
-    try std.testing.expectEqualStrings((try Run.of(a, moved, null)).text, (try Run.of(a, moved, first.left)).text);
+    try testing.expectEqualStrings((try Run.of(a, moved, null)).text, (try Run.of(a, moved, first.left)).text);
 }
 
 threadlocal var leaf_text: S = "";
@@ -1125,16 +1407,47 @@ const Live = struct {
 };
 
 const Project = struct {
-    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, expansion, undo, forbid };
+    const Change = enum {
+        body,
+        signature,
+        implementation,
+        visibility,
+        attribute,
+        feature,
+        target,
+        rename,
+        comment,
+        move,
+        extra,
+        effect,
+        dependency,
+        expansion,
+        undo,
+        forbid,
+    };
     const Part = enum { generic, errors, record, unrelated, macros };
     flags: std.EnumSet(Change) = .{},
     parts: std.EnumSet(Part) = .full,
 
     fn unit(name: S, file: S) rust.package.Unit {
-        return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = file }, .crate_name = name, .root = file, .edition = .rust2024, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = false, .harness = false };
+        return .{
+            .package = .{ .name = name, .version = "1.0.0" },
+            .target = .{ .kind = .lib, .name = name, .path = file },
+            .crate_name = name,
+            .root = file,
+            .edition = .rust2024,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = &.{},
+            .build_script = null,
+            .host = false,
+            .harness = false,
+        };
     }
 
-    fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8, live: ?*Live) !Run {
+    fn run(p: Project, a: Allocator, before: ?[]align(16) const u8, live: ?*Live) !Run {
         const f = p.flags;
         const generic = p.parts.contains(.generic);
         const extra = if (p.parts.contains(.unrelated) and f.contains(.extra)) "pub fn spare() {}" else "";
@@ -1144,15 +1457,28 @@ const Project = struct {
             "#[allow(overflowing_literals)] fn small()->u8 { 256 }",
             if (f.contains(.move)) extra else "",
             if (f.contains(.comment)) "// changed\n" else "",
-            if (p.parts.contains(.macros)) "#[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn label()->&'static str { " else "",
-            if (p.parts.contains(.macros)) (if (f.contains(.expansion)) "stringify!(changed) }" else "stringify!(original) }") else "",
+            if (p.parts.contains(.macros))
+                "#[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn label()->&'static str { "
+            else
+                "",
+            if (p.parts.contains(.macros))
+                (if (f.contains(.expansion)) "stringify!(changed) }" else "stringify!(original) }")
+            else
+                "",
             "#[cfg(feature=\"wide\")] pub const N:i32=5; #[cfg(not(feature=\"wide\"))] pub const N:i32=7;",
             if (generic) "pub trait Get { fn get(&self)->i32 { N } } pub struct Item; impl Get for Item {" else "",
             if (generic and f.contains(.implementation)) "fn get(&self)->i32 { 2 }" else "",
             if (generic) "} fn via<T:Get>(x:&T)->i32 { x.get() }" else "",
             if (f.contains(.attribute)) "#[inline(always)]" else "",
             if (f.contains(.visibility)) "" else "pub ",
-            if (f.contains(.signature)) "fn value()->bool { true }" else if (f.contains(.body)) "fn value()->i32 { 4 }" else if (generic) "fn value()->i32 { via(&Item) }" else "fn value()->i32 { N }",
+            if (f.contains(.signature))
+                "fn value()->bool { true }"
+            else if (f.contains(.body))
+                "fn value()->i32 { 4 }"
+            else if (generic)
+                "fn value()->i32 { via(&Item) }"
+            else
+                "fn value()->i32 { N }",
             if (f.contains(.move)) "" else extra,
         });
         bridge_text = "pub use leaf::value; pub fn middle()->i32 { value() }";
@@ -1160,13 +1486,22 @@ const Project = struct {
         text = try std.mem.concat(a, u8, &.{
             "fn top()->i32 { bridge::middle() } fn indirect()->i32 { bridge::value() }",
             "#[cfg(target_arch=\"aarch64\")] fn arch()->i32 { top() }",
-            if (p.parts.contains(.record)) (if (f.contains(.move)) "struct P { y:i32,x:i32 }" else "struct P { x:i32,y:i32 }") else "",
+            if (p.parts.contains(.record))
+                (if (f.contains(.move)) "struct P { y:i32,x:i32 }" else "struct P { x:i32,y:i32 }")
+            else
+                "",
             if (p.parts.contains(.record)) "fn make(x:i32,y:i32)->P { P { x,y } }" else "",
-            if (p.parts.contains(.errors)) "enum Result<T,E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*; struct Low; struct High; fn first()->Result<i32,_> { " else "",
+            if (p.parts.contains(.errors))
+                "enum Result<T,E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*; struct Low; struct High; fn first()->Result<i32,_> { "
+            else
+                "",
             if (p.parts.contains(.errors)) (if (f.contains(.effect)) "Err(High)" else "Err(Low)") else "",
-            if (p.parts.contains(.errors)) "} fn second()->Result<i32,_> { first() } fn third()->Result<i32,_> { second() }" else "",
+            if (p.parts.contains(.errors))
+                "} fn second()->Result<i32,_> { first() } fn third()->Result<i32,_> { second() }"
+            else
+                "",
         });
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var local: Live = undefined;
         if (live == null) local = .{ .front = try rustSession.init(arena.allocator(), &.{}) };
@@ -1191,7 +1526,9 @@ const Project = struct {
         units[2].dependencies = &.{.{ .extern_name = manifest.dependencies.items[0].name, .unit = 1 }};
         units[2].edition = .blaze;
         units[2].cfgs = if (f.contains(.target)) &.{"target_arch=\"aarch64\""} else &.{"target_arch=\"x86_64\""};
-        for (&units) |*u| u.triple = if (f.contains(.target)) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
+        for (&units) |*u| {
+            u.triple = if (f.contains(.target)) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
+        }
         var plan = try rust.session.Plan.init(mem, &units, &.{2});
         const keys = try plan.keys(mem);
         if (std.mem.eql(u8, state.source, leaf_text) and std.mem.eql(u8, &state.key, &keys[1])) {
@@ -1211,18 +1548,25 @@ const Project = struct {
 
 const Simulation = struct {
     const Change = Project.Change;
-    const Difference = enum { diagnostics, records, reopened_diagnostics, reopened_records, session_diagnostics, session_records };
+    const Difference = enum {
+        diagnostics,
+        records,
+        reopened_diagnostics,
+        reopened_records,
+        session_diagnostics,
+        session_records,
+    };
     checks: [3]usize = @splat(0),
     records: [3]usize = @splat(0),
 
     // The session lives for one bounded tape. The warm check gets only bytes.
     fn play(sim: *Simulation, initial: Project, tape: []const ?Change, verbose: bool) !?Difference {
-        var held = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var held = heap.ArenaAllocator.init(testing.allocator);
         defer held.deinit();
         var bytes: []align(16) const u8 = &.{};
         var p = initial;
         var undo = p;
-        var session_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var session_arena = heap.ArenaAllocator.init(testing.allocator);
         defer session_arena.deinit();
         var live: Live = .{ .front = try rustSession.init(session_arena.allocator(), &.{}) };
         var prior: []align(16) const u8 = &.{};
@@ -1233,7 +1577,7 @@ const Simulation = struct {
                 if (change == .undo) p = undo else p.flags.toggle(change);
                 undo = last;
             }
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            var arena = heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
             const fresh = try p.run(a, null, null);
@@ -1244,7 +1588,16 @@ const Simulation = struct {
             for ([_]Run{ warm, reopened, current }, 0..) |got, j| {
                 const diagnostic = !std.mem.eql(u8, fresh.report, got.report);
                 if (diagnostic or !std.mem.eql(u8, fresh.text, got.text)) {
-                    if (verbose) std.debug.print("edit {d}\n{s}\n{s}\n{s}\nfresh\n{s}\nkept\n{s}\n", .{ i, leaf_text, bridge_text, text, if (diagnostic) fresh.report else fresh.text, if (diagnostic) got.report else got.text });
+                    if (verbose) {
+                        debug.print("edit {d}\n{s}\n{s}\n{s}\nfresh\n{s}\nkept\n{s}\n", .{
+                            i,
+                            leaf_text,
+                            bridge_text,
+                            text,
+                            if (diagnostic) fresh.report else fresh.text,
+                            if (diagnostic) got.report else got.text,
+                        });
+                    }
                     if (j == 2) return if (diagnostic) .session_diagnostics else .session_records;
                     if (diagnostic) return if (j == 0) .diagnostics else .reopened_diagnostics;
                     return if (j == 0) .records else .reopened_records;
@@ -1277,7 +1630,7 @@ const Simulation = struct {
                 if (try scratch.play(p, tape, false) != difference) p.parts.insert(part) else changed = true;
             }
         }
-        std.debug.print("{t} initial {any} parts {any} edits {any}\n", .{ difference, p.flags, p.parts, tape });
+        debug.print("{t} initial {any} parts {any} edits {any}\n", .{ difference, p.flags, p.parts, tape });
         _ = try scratch.play(p, tape, true);
     }
 };
@@ -1285,17 +1638,17 @@ const Simulation = struct {
 test "rust.world cache reselects a default method when the override disappears" {
     var sim: Simulation = .{};
     const overriding: Project = .{ .parts = .initOne(.generic), .flags = .initOne(.implementation) };
-    try std.testing.expectEqual(null, try sim.play(overriding, &.{ .implementation, .undo }, true));
+    try testing.expectEqual(null, try sim.play(overriding, &.{ .implementation, .undo }, true));
 }
 
 test "rust.world the manifest forbids overflowing literals without an edit to the source" {
     var sim: Simulation = .{};
-    try std.testing.expectEqual(null, try sim.play(.{ .parts = .{} }, &.{ .forbid, .undo }, false));
+    try testing.expectEqual(null, try sim.play(.{ .parts = .{} }, &.{ .forbid, .undo }, false));
 }
 
 test "rust.world cache simulation" {
     const trial = try edits.EditRun.init();
-    std.debug.print("cache BLAZE_SEED={d} BLAZE_EDIT_FUEL={d}\n", .{ trial.seed, trial.count });
+    debug.print("cache BLAZE_SEED={d} BLAZE_EDIT_FUEL={d}\n", .{ trial.seed, trial.count });
     var generator = std.Random.DefaultPrng.init(trial.seed);
     const random = generator.random();
     var sim: Simulation = .{};
@@ -1313,36 +1666,50 @@ test "rust.world cache simulation" {
         }
         remaining -= tape.len;
     }
-    std.debug.print("unchanged replay answer/rule/body {any} world head/body/function {any}\n", .{ sim.checks, sim.records });
+    debug.print("unchanged replay answer/rule/body {any} world head/body/function {any}\n", .{
+        sim.checks,
+        sim.records,
+    });
 }
 
 test "rust.world ambiguous literals ask once at the function" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r: Records = try .inEdition(a, "fn point(x:i32,y:i32){} fn flag(on:bool){} fn other(x:u8,y:i32){} fn run(){point(1,2);point(3,4);flag(true);other(1,2);}", .blaze);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::point"), "named_arguments @point"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::flag"), "named_arguments @flag"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try r.facts(a, "crate::other"), "named_arguments"));
+    const r: Records = try .inEdition(
+        a,
+        "fn point(x:i32,y:i32){} fn flag(on:bool){} fn other(x:u8,y:i32){} fn run(){point(1,2);point(3,4);flag(true);other(1,2);}",
+        .blaze,
+    );
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::point"), "named_arguments @point"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::flag"), "named_arguments @flag"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, try r.facts(a, "crate::other"), "named_arguments"));
     // A call that names its literals has done what the finding asks for.
-    const named: Records = try .inEdition(a, "fn point(x:i32,y:i32){} fn part(x:i32,y:i32,z:i32){} fn flag(on:bool){} fn run(){point(x:1,y:2);point(y:3,x:4);part(1,2,z:3);flag(on:true);}", .blaze2027);
-    for ([_][]const u8{ "crate::point", "crate::flag" }) |name|
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try named.facts(a, name), "named_arguments"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try named.facts(a, "crate::part"), "named_arguments @part"));
+    const named: Records = try .inEdition(
+        a,
+        "fn point(x:i32,y:i32){} fn part(x:i32,y:i32,z:i32){} fn flag(on:bool){} fn run(){point(x:1,y:2);point(y:3,x:4);part(1,2,z:3);flag(on:true);}",
+        .blaze2027,
+    );
+    for ([_]S{ "crate::point", "crate::flag" }) |name|
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u8, try named.facts(a, name), "named_arguments"));
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, try named.facts(a, "crate::part"), "named_arguments @part"),
+    );
 }
 
 test "rust.world naming parameters edits every call or none" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = header ++ "fn point(x:i32,y:i32){} fn run(){point(1,2);point(3,4);}";
-    try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
-    try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
+    try testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
+    try testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
 }
 
 test "rust.world typed facts retain numeric ranges and a separate reason at each call" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = header ++
@@ -1365,7 +1732,7 @@ test "rust.world typed facts retain numeric ranges and a separate reason at each
 }
 
 test "rust.world claims name the premise and leave each unsafe site open" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .inEdition(a,
@@ -1376,7 +1743,7 @@ test "rust.world claims name the premise and leave each unsafe site open" {
         \\unsafe(contract) fn raw() -> i32 { unsafe(contract) { 1 } }
         \\fn run() -> i32 { 0 }
     , .blaze2027);
-    const t = std.testing;
+    const t = testing;
     const claims = (try r.item("crate::next")).get("claims").?.array.items;
     try t.expectEqual(7, claims.len);
     try t.expectEqualStrings("requires", claims[0].object.get("kind").?.string);
@@ -1396,20 +1763,21 @@ test "rust.world claims name the premise and leave each unsafe site open" {
 }
 
 test "rust.world editing only the helper invalidates a law" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = header ++ "#[blaze::law] fn valid(x: u8) -> bool { ok(x) } fn ok(x:u8)->bool { x != 7 } fn run()->i32 { 0 }";
+    const src = header ++
+        "#[blaze::law] fn valid(x: u8) -> bool { ok(x) } fn ok(x:u8)->bool { x != 7 } fn run()->i32 { 0 }";
     const first = try Run.inEdition(a, src, &.{}, .blaze2027);
-    try std.testing.expect(std.mem.indexOf(u8, first.text, "valid(7)") != null);
+    try testing.expect(std.mem.indexOf(u8, first.text, "valid(7)") != null);
     const changed = try std.mem.replaceOwned(u8, a, src, "x != 7", "x != 9");
     const again = try Run.inEdition(a, changed, first.left, .blaze2027);
-    try std.testing.expect(std.mem.indexOf(u8, again.text, "valid(9)") != null);
-    try std.testing.expectEqualStrings((try Run.inEdition(a, changed, null, .blaze2027)).text, again.text);
+    try testing.expect(std.mem.indexOf(u8, again.text, "valid(9)") != null);
+    try testing.expectEqualStrings((try Run.inEdition(a, changed, null, .blaze2027)).text, again.text);
 }
 
 test "rust.world a broken default law belongs to the implementation" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const r: Records = try .inEdition(arena.allocator(),
         \\trait Check: Sized {
@@ -1423,19 +1791,19 @@ test "rust.world a broken default law belongs to the implementation" {
         const kind = line.object.get("kind") orelse continue;
         if (!std.mem.eql(u8, kind.string, "impl")) continue;
         const law = line.object.get("claims").?.array.items[0].object;
-        try std.testing.expectEqualStrings("crate::Check::accepts", law.get("declaration").?.string);
-        try std.testing.expectEqualStrings("accepts(7)", law.get("call").?.string);
+        try testing.expectEqualStrings("crate::Check::accepts", law.get("declaration").?.string);
+        try testing.expectEqualStrings("accepts(7)", law.get("call").?.string);
         return;
     }
-    try std.testing.expect(false);
+    try testing.expect(false);
 }
 
 test "rust.world duplicate candidates ignore labels and docs but keep constants" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const run = try Run.of(arena.allocator(), header ++
         "fn left() -> i32 { 3 }\n/// Another label\nfn right() -> i32 { 3 }\nfn different() -> i32 { 4 }", null);
-    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::left") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::right") != null);
-    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
+    try testing.expect(std.mem.indexOf(u8, run.copies, "crate::left") != null);
+    try testing.expect(std.mem.indexOf(u8, run.copies, "crate::right") != null);
+    try testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
 }

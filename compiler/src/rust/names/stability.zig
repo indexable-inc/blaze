@@ -7,6 +7,8 @@ const tt = @import("tt.zig");
 const Crate = @import("crate.zig").Crate;
 const Start = @import("imports.zig").Start;
 const Def = ids.Def;
+const ArrayList = std.ArrayList;
+const Allocator = std.mem.Allocator;
 
 pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 
@@ -15,9 +17,10 @@ pub const Newer = struct {
     since: [3]u16,
     requested: [3]u16,
 
-    pub fn message(n: Newer, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    pub fn message(n: Newer, a: Allocator, name: []const u8) ![]const u8 {
         return std.fmt.allocPrint(a, "`{s}` requires Rust {d}.{d}.{d}. This check requested --rust-version {d}.{d}.{d}", .{
-            name, n.since[0], n.since[1], n.since[2], n.requested[0], n.requested[1], n.requested[2],
+            name,           n.since[0], n.since[1], n.since[2], n.requested[0], n.requested[1],
+            n.requested[2],
         });
     }
 };
@@ -35,7 +38,12 @@ pub fn checkPath(c: *Crate, at: defs.Place, names: []const ids.Symbol, route: []
         };
         const n = newer(c, item, at, token) orelse continue;
         if (!c.home(item).enables(try c.intern("staged_api"))) continue;
-        return c.issues.append(c.a, .{ .place = at, .token = token, .code = .compile_error, .text = try n.message(c.a, c.text(name)) });
+        return c.issues.append(c.a, .{
+            .place = at,
+            .token = token,
+            .code = .compile_error,
+            .text = try n.message(c.a, c.text(name)),
+        });
     }
 }
 
@@ -76,12 +84,15 @@ fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
 
 /// Unstable library paths of `c`, imports last. Methods and associated
 /// items are named by types, so the body check answers for those.
-pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
+pub fn uses(a: Allocator, c: *const Crate, out: *ArrayList(Use)) !void {
     for (c.sources(), 0..) |*source, b| {
         for (0..source.tree.len()) |i| {
             const tag = source.tree.tag(@fromBackingInt(@as(u32, @intCast(i))));
             if (tag != .path and tag != .use_tree) continue;
-            const place: defs.Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(i))) };
+            const place: defs.Place = .{
+                .buffer = @fromBackingInt(@as(u32, @intCast(b))),
+                .node = @fromBackingInt(@as(u32, @intCast(i))),
+            };
             const r = c.path(place) orelse continue;
             if (r.res != .def) continue;
             if (c.needs(r.res.def)) |feature| {
@@ -90,7 +101,9 @@ pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !vo
                 const path = source.tree.as(.path, place.node);
                 if (path.segments.len < 2 or r.unresolved >= path.segments.len) continue;
                 const names = try a.alloc(ids.Symbol, path.segments.len - r.unresolved);
-                for (names, source.tree.list(path.segments)[0..names.len]) |*name, n| name.* = c.symbol(place, source.tree.token(n));
+                for (names, source.tree.list(path.segments)[0..names.len]) |*name, n| {
+                    name.* = c.symbol(place, source.tree.token(n));
+                }
                 try through(a, c, out, place, r.res.def, c.owners.get(place) orelse continue, names, c.start(place));
             }
         }
@@ -98,11 +111,27 @@ pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !vo
     for (c.rows.items(.kind), c.rows.items(.place), 0..) |kind, place, i| {
         if (kind != .use or c.ast(place.buffer).tag(place.node) != .item_use) continue;
         const root = c.ast(place.buffer).as(.item_use, place.node).tree;
-        try imports(a, c, out, try Def.init(c.options.id, @intCast(i)), .{ .buffer = place.buffer, .node = root }, &.{}, .scope);
+        try imports(
+            a,
+            c,
+            out,
+            try Def.init(c.options.id, @intCast(i)),
+            .{ .buffer = place.buffer, .node = root },
+            &.{},
+            .scope,
+        );
     }
 }
 
-fn imports(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), owner: Def, place: defs.Place, before: []const ids.Symbol, above: Start) !void {
+fn imports(
+    a: Allocator,
+    c: *const Crate,
+    out: *ArrayList(Use),
+    owner: Def,
+    place: defs.Place,
+    before: []const ids.Symbol,
+    above: Start,
+) !void {
     const t = c.ast(place.buffer);
     const use = t.as(.use_tree, place.node);
     var names = before;
@@ -115,14 +144,25 @@ fn imports(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), owne
         for (all[before.len..], t.list(path.segments)) |*name, n| name.* = c.symbol(place, t.token(n));
         names = all;
     }
-    for (t.list(use.children)) |child| try imports(a, c, out, owner, .{ .buffer = place.buffer, .node = child }, names, start);
+    for (t.list(use.children)) |child| {
+        try imports(a, c, out, owner, .{ .buffer = place.buffer, .node = child }, names, start);
+    }
     const r = c.path(place) orelse return;
     if (r.res != .def or c.needs(r.res.def) != null) return;
     try through(a, c, out, place, r.res.def, owner, names, start);
 }
 
 /// A stable item does not make the unstable modules before it usable.
-fn through(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: defs.Place, item: Def, owner: Def, names: []const ids.Symbol, start: Start) !void {
+fn through(
+    a: Allocator,
+    c: *const Crate,
+    out: *ArrayList(Use),
+    place: defs.Place,
+    item: Def,
+    owner: Def,
+    names: []const ids.Symbol,
+    start: Start,
+) !void {
     if (item.owner() == c.options.id or attribute(c, item, "rustc_allowed_through_unstable_modules") != null) return;
     for (1..names.len) |n| {
         // `$crate` and other marked names stand in library macros, which their own crate judges.
@@ -132,7 +172,7 @@ fn through(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), plac
     }
 }
 
-fn note(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: defs.Place, item: Def, feature: ids.Symbol) !void {
+fn note(a: Allocator, c: *const Crate, out: *ArrayList(Use), place: defs.Place, item: Def, feature: ids.Symbol) !void {
     if (allowed(c, place, c.ast(place.buffer).token(place.node), feature)) return;
     try out.append(a, .{ .place = place, .item = item, .feature = feature });
 }
@@ -152,7 +192,9 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
         else => {},
     }
     const context = @backingInt(c.view(at.buffer).tokens.context(@backingInt(token)));
-    if (context != 0 and context <= c.contexts.items.len) return allows(c, c.contexts.items[context - 1].macro, feature);
+    if (context != 0 and context <= c.contexts.items.len) {
+        return allows(c, c.contexts.items[context - 1].macro, feature);
+    }
     if (passed(c, source, token)) return false;
     // An unmarked token is the caller's own, or output of a builtin. A builtin
     // attribute repeats only what the item itself holds.

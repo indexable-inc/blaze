@@ -1,6 +1,10 @@
 //! TOML cursor shared by Cargo manifests, config files and lockfiles.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const mem = std.mem;
+
+const long_string = "\"\"\"";
+const long_literal = "'''";
 pub const ParseError = Allocator.Error || error{InvalidEscape};
 
 pub const TomlCursor = struct {
@@ -23,7 +27,7 @@ pub const TomlCursor = struct {
     }
 
     pub inline fn startsWith(self: *const TomlCursor, lit: []const u8) bool {
-        return std.mem.startsWith(u8, self.src[self.pos..], lit);
+        return mem.startsWith(u8, self.src[self.pos..], lit);
     }
 
     pub fn skipHorizWs(self: *TomlCursor) void {
@@ -85,9 +89,9 @@ pub const TomlCursor = struct {
 
     pub fn readStringValue(self: *TomlCursor, gpa: Allocator) ParseError![]const u8 {
         const basic = self.peek() == '"';
-        const multiline = self.startsWith("\"\"\"");
+        const multiline = self.startsWith(long_string);
         const raw = self.readRawValue();
-        if (!basic or std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+        if (!basic or mem.indexOfScalar(u8, raw, '\\') == null) return raw;
 
         // Every escape shrinks or preserves the byte count.
         var arena = self.decoded.promote(gpa);
@@ -123,10 +127,12 @@ pub const TomlCursor = struct {
                         return error.InvalidEscape;
                     }
                     const hex = raw[i..][0..digits];
-                    for (hex) |c| if (!std.ascii.isHex(c)) {
-                        @branchHint(.unlikely);
-                        return error.InvalidEscape;
-                    };
+                    for (hex) |c| {
+                        if (!std.ascii.isHex(c)) {
+                            @branchHint(.unlikely);
+                            return error.InvalidEscape;
+                        }
+                    }
                     const cp = std.fmt.parseInt(u21, hex, 16) catch {
                         @branchHint(.unlikely);
                         return error.InvalidEscape;
@@ -164,26 +170,26 @@ pub const TomlCursor = struct {
     }
 
     fn readRawValue(self: *TomlCursor) []const u8 {
-        if (self.startsWith("\"\"\"")) {
+        if (self.startsWith(long_string)) {
             self.pos += 3;
             if (self.peek() == '\r') self.pos += 1;
             if (self.peek() == '\n') self.pos += 1;
             const start = self.pos;
-            while (!self.eof() and !self.startsWith("\"\"\"")) : (self.pos += 1) {
+            while (!self.eof() and !self.startsWith(long_string)) : (self.pos += 1) {
                 if (self.peek() == '\\' and self.peekAt(1) != 0) self.pos += 1;
             }
             const end = self.pos;
-            if (self.startsWith("\"\"\"")) self.pos += 3;
+            if (self.startsWith(long_string)) self.pos += 3;
             return self.src[start..end];
         }
-        if (self.startsWith("'''")) {
+        if (self.startsWith(long_literal)) {
             self.pos += 3;
             if (self.peek() == '\r') self.pos += 1;
             if (self.peek() == '\n') self.pos += 1;
             const start = self.pos;
-            while (!self.eof() and !self.startsWith("'''")) : (self.pos += 1) {}
+            while (!self.eof() and !self.startsWith(long_literal)) : (self.pos += 1) {}
             const end = self.pos;
-            if (self.startsWith("'''")) self.pos += 3;
+            if (self.startsWith(long_literal)) self.pos += 3;
             return self.src[start..end];
         }
         if (self.peek() == '"') {
@@ -213,16 +219,26 @@ pub const TomlCursor = struct {
             return out;
         }
         const start = self.pos;
-        while (!self.eof() and self.peek() != '\n' and self.peek() != '\r' and self.peek() != '#' and self.peek() != ',' and self.peek() != '}') : (self.pos += 1) {}
-        return std.mem.trim(u8, self.src[start..self.pos], " \t");
+        while (!self.eof() and
+            self.peek() != '\n' and
+            self.peek() != '\r' and
+            self.peek() != '#' and
+            self.peek() != ',' and
+            self.peek() != '}') : (self.pos += 1)
+        {}
+        return mem.trim(u8, self.src[start..self.pos], " \t");
     }
 
     pub fn readBoolValue(self: *TomlCursor) bool {
         const s = self.readRawValue();
-        return std.mem.eql(u8, s, "true");
+        return mem.eql(u8, s, "true");
     }
 
-    pub fn readStringArray(self: *TomlCursor, gpa: Allocator, out: *std.ArrayListUnmanaged([]const u8)) ParseError!void {
+    pub fn readStringArray(
+        self: *TomlCursor,
+        gpa: Allocator,
+        out: *std.ArrayListUnmanaged([]const u8),
+    ) ParseError!void {
         if (self.peek() != '[') {
             self.skipValue();
             return;
@@ -248,12 +264,21 @@ pub const TomlCursor = struct {
 
     pub fn readInlineKey(self: *TomlCursor) []const u8 {
         const start = self.pos;
-        while (!self.eof() and self.peek() != '=' and self.peek() != ',' and self.peek() != '}' and self.peek() != '\n') : (self.pos += 1) {}
+        while (!self.eof() and
+            self.peek() != '=' and
+            self.peek() != ',' and
+            self.peek() != '}' and
+            self.peek() != '\n') : (self.pos += 1)
+        {}
         return self.src[start..self.pos];
     }
 
     pub fn skipValue(self: *TomlCursor) void {
-        if (self.startsWith("\"\"\"") or self.startsWith("'''") or self.peek() == '"' or self.peek() == '\'') {
+        if (self.startsWith(long_string) or
+            self.startsWith(long_literal) or
+            self.peek() == '"' or
+            self.peek() == '\'')
+        {
             _ = self.readRawValue();
             return;
         }
@@ -281,6 +306,12 @@ pub const TomlCursor = struct {
             }
             return;
         }
-        while (!self.eof() and self.peek() != '\n' and self.peek() != '\r' and self.peek() != '#' and self.peek() != ',' and self.peek() != '}') : (self.pos += 1) {}
+        while (!self.eof() and
+            self.peek() != '\n' and
+            self.peek() != '\r' and
+            self.peek() != '#' and
+            self.peek() != ',' and
+            self.peek() != '}') : (self.pos += 1)
+        {}
     }
 };

@@ -13,6 +13,8 @@ const ids = @import("../ids.zig");
 const Interner = @import("../intern.zig").Interner;
 const A = std.mem.Allocator;
 const Def = ids.Def;
+const assert = std.debug.assert;
+const meta = std.meta;
 
 /// The bits of an id that say which of `Global.layers` has the term: the highest one that a part of it is in.
 /// Above them all is the interner of a lane, for terms with inference variables.
@@ -25,9 +27,11 @@ const local_layer = layer_bits >> layer_shift;
 pub const nesting_limit = 256;
 
 pub const Layer = std.math.IntFittingRange(0, local_layer);
+
 pub fn layerOf(t: Term) Layer {
     return @intCast((@backingInt(t) & layer_bits) >> layer_shift);
 }
+
 pub const Prim = @import("../names/defs.zig").Prim;
 /// `GapTermSpace`: a layer, or the terms of a lane, has no numbers left. Memory is not what is missing.
 pub const Error = A.Error || error{GapTermSpace};
@@ -37,13 +41,16 @@ pub const Term = enum(u32) {
     /// For `squeeze`: the numbers are large.
     pub const scattered = {};
     _,
+
     pub fn isLocal(self: Term) bool {
         return @backingInt(self) >= layer_bits;
     }
+
     /// The known term of a primitive type.
     pub fn prim(p: Prim) Term {
         return @fromBackingInt(@backingInt(p));
     }
+
     pub const unit: Term = @fromBackingInt(first_other);
     pub const err: Term = @fromBackingInt(first_other + 1);
     pub const no_args: Term = @fromBackingInt(first_other + 2);
@@ -67,9 +74,11 @@ pub const Sort = enum(u2) { ty, region, const_ };
 pub const Arg = packed struct(u32) {
     id: u30,
     sort: Sort,
+
     pub fn of(sort: Sort, value: Term) Arg {
         return .{ .id = @intCast(@backingInt(value)), .sort = sort };
     }
+
     pub fn term(self: Arg) Term {
         return @fromBackingInt(@as(u32, self.id));
     }
@@ -83,11 +92,17 @@ pub const Polarity = enum(u32) { positive, negative };
 pub const Constness = enum(u32) { not, const_, maybe };
 pub const PatternKind = enum(u32) { half_open, closed, alternatives, non_null };
 
-pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, pure: bool = false, _: u29 = 0 };
+pub const SigFlags = packed struct(u32) {
+    is_unsafe: bool = false,
+    variadic: bool = false,
+    pure: bool = false,
+    _: u29 = 0,
+};
 pub const SigParts = @FieldType(Kind, "sig");
 
-/// What a function in a program takes and returns. The list of types alone says it for one that is safe, has no `...` and
-/// follows Rust's own convention; only another has a `Sig`. A program has a million functions, nearly all of the first kind.
+/// What a function in a program takes and returns. The list of types alone says it for one that is safe, has no `...`
+/// and follows Rust's own convention; only another has a `Sig`. A program has a million functions, nearly all of the
+/// first kind.
 pub const FnShape = struct {
     term: Term,
 
@@ -95,12 +110,18 @@ pub const FnShape = struct {
         const plain = sig.abi == .empty and sig.flags == SigFlags{};
         return .{ .term = if (plain) sig.tys else try ts.make(.{ .sig = sig }) };
     }
+
     pub fn ofSig(ts: Types, sig: Sig) Error!FnShape {
         return .of(ts, ts.get(sig).sig);
     }
+
     pub fn get(shape: FnShape, ts: Types) SigParts {
-        return if (ts.tag(shape.term) == .list) .{ .tys = shape.term, .flags = .{}, .abi = .empty } else ts.get(shape.term).sig;
+        return if (ts.tag(shape.term) == .list)
+            .{ .tys = shape.term, .flags = .{}, .abi = .empty }
+        else
+            ts.get(shape.term).sig;
     }
+
     pub fn items(shape: FnShape, ts: Types) []const Arg {
         return ts.items(shape.get(ts).tys);
     }
@@ -135,7 +156,13 @@ pub const Kind = union(enum(u8)) {
     /// `args` cover the parent and the item's own generics.
     alias: struct { kind: AliasKind, def: Def, args: List },
     /// Missing endpoints are `no_args`. Alternatives are pattern types with the same base.
-    pattern: struct { ty: Ty, kind: PatternKind, start: Const = .no_args, end: Const = .no_args, alternatives: List = .no_args },
+    pattern: struct {
+        ty: Ty,
+        kind: PatternKind,
+        start: Const = .no_args,
+        end: Const = .no_args,
+        alternatives: List = .no_args,
+    },
     infer: struct { kind: InferKind, id: u32 },
     /// Stands for any type while a binder is entered.
     placeholder: struct { universe: u32, id: u32 },
@@ -179,7 +206,7 @@ pub const Kind = union(enum(u8)) {
     exists_auto: struct { trait: Def },
 };
 
-pub const Tag = std.meta.Tag(Kind);
+pub const Tag = meta.Tag(Kind);
 
 /// Facts of the whole term, stored in its first word.
 pub fn isRegion(tag: Tag) bool {
@@ -208,6 +235,7 @@ pub const Flags = packed struct(u32) {
     pub inline fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, (1 << @bitSizeOf(@FieldType(Flags, "_"))) - 1));
     }
+
     fn join(a: Flags, b: Flags) Flags {
         const facts = (1 << @bitOffsetOf(Flags, "outer")) - (1 << @bitOffsetOf(Flags, "has_infer"));
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
@@ -216,12 +244,14 @@ pub const Flags = packed struct(u32) {
     }
 };
 
-const first_other = std.meta.fieldNames(Prim).len;
+const first_other = meta.fieldNames(Prim).len;
 /// The terms that have one number in every program come first.
 pub const known_terms = known.len;
+
 pub fn isKnown(t: Term) bool {
     return @backingInt(t) < known_terms;
 }
+
 /// The primitive type `t` is, from its number alone.
 pub fn primOf(t: Term) ?Prim {
     return if (@backingInt(t) < first_other) @fromBackingInt(@intCast(@backingInt(t))) else null;
@@ -244,10 +274,10 @@ const Layout = struct { terms: u8 = 0, defs: u8 = 0, binds: bool = false, own: F
 const layouts: [std.enums.values(Tag).len]Layout = blk: {
     @setEvalBranchQuota(10_000);
     var out: [std.enums.values(Tag).len]Layout = @splat(.{});
-    for (std.meta.fieldNames(Kind), 0..) |name, i| {
+    for (meta.fieldNames(Kind), 0..) |name, i| {
         const P = @FieldType(Kind, name);
         if (@typeInfo(P) != .@"struct") continue;
-        for (std.meta.fieldNames(P), 1..) |field, at| {
+        for (meta.fieldNames(P), 1..) |field, at| {
             const F = @FieldType(P, field);
             if (F == Term or F == Arg) out[i].terms |= 1 << at;
             if (F == Def) out[i].defs |= 1 << at;
@@ -272,15 +302,18 @@ pub fn alike(a: []const u32, b: []const u32) bool {
     }
     return true;
 }
+
 /// The places of the words that name terms.
 pub const Places = struct {
     left: u8,
     at: usize,
     end: usize,
+
     pub inline fn of(w: []const u32) Places {
         const list = tagOf(w[0]) == .list;
         return .{ .left = Types.parts(tagOf(w[0])), .at = 1, .end = if (list) w.len else 0 };
     }
+
     pub inline fn next(p: *Places) ?usize {
         if (p.left != 0) {
             defer p.left &= p.left - 1;
@@ -291,6 +324,7 @@ pub const Places = struct {
         return p.at;
     }
 };
+
 pub inline fn named(word: u32) Term {
     return @fromBackingInt(word & id_bits);
 }
@@ -303,9 +337,11 @@ fn head(tag: Tag, flags: Flags, len: usize) u32 {
     const said: Length = std.math.cast(Length, len) orelse 0;
     return @as(u32, @bitCast(flags)) | @as(u32, said) << tag_bits | @backingInt(tag);
 }
+
 pub inline fn tagOf(first: u32) Tag {
     return @fromBackingInt(@intCast(first & (1 << tag_bits) - 1));
 }
+
 inline fn lengthOf(first: u32) u32 {
     return @as(Length, @truncate(first >> tag_bits));
 }
@@ -348,7 +384,7 @@ pub const Global = struct {
     /// Puts this one on `base`, which can have moved since it was made.
     pub fn mount(self: *Global, base: ?*const Global) void {
         if (base) |b| self.layers = b.layers;
-        std.debug.assert(self.own == if (base) |b| above(b.own) else 0);
+        assert(self.own == if (base) |b| above(b.own) else 0);
         self.layers[self.own] = &self.words;
     }
 
@@ -358,13 +394,15 @@ pub const Global = struct {
         self.layers[self.own] = layer;
         self.own = above(self.own);
         self.layers[self.own] = &self.words;
-        for (&self.crates, 0..) |*at, i| if (at.* == self.own - 1 and kept.isSet(i)) {
-            at.* = self.own;
-        };
+        for (&self.crates, 0..) |*at, i| {
+            if (at.* == self.own - 1 and kept.isSet(i)) {
+                at.* = self.own;
+            }
+        }
     }
 
     fn above(layer: Layer) Layer {
-        std.debug.assert(layer + 1 < local_layer);
+        assert(layer + 1 < local_layer);
         return layer + 1;
     }
 
@@ -379,7 +417,7 @@ pub const Global = struct {
     inline fn get(self: *const Global, id: u32) []const u32 {
         const layer = id >> layer_shift;
         // A lower layer was handed a term of a program above it.
-        std.debug.assert(layer <= self.own);
+        assert(layer <= self.own);
         return self.layers[layer].get(id & place_bits);
     }
 
@@ -392,12 +430,14 @@ pub const Global = struct {
         return if (d == Def.none) 0 else self.crates[d.crate];
     }
 };
+
 fn refusal(err: Shared.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.NoNumbers => error.GapTermSpace,
     };
 }
+
 const Words = Interner(u32, layer_shift, &.{}, .single, .{ .first = lengthOf });
 
 /// The view a pass holds. Copy it freely; it is two pointers.
@@ -426,11 +466,13 @@ pub const Types = struct {
         const local = self.local orelse return null;
         return @fromBackingInt(local.beside.get(walk(op, t, args)) orelse return null);
     }
+
     /// For a walk whose result follows from the words of `t` and `args` alone.
     pub fn keep(self: Types, op: u4, t: Term, args: Term, result: Term) A.Error!void {
         const local = self.local orelse return;
         try local.beside.put(local.arena.allocator(), walk(op, t, args), @backingInt(result));
     }
+
     inline fn walk(op: u4, t: Term, args: Term) u64 {
         const Walk = packed struct(u64) { t: u30, args: u30, op: u4 };
         return @bitCast(Walk{ .t = @intCast(@backingInt(t)), .args = @intCast(@backingInt(args)), .op = op });
@@ -451,6 +493,7 @@ pub const Types = struct {
         while (self.tag(at) == .pattern) at = self.get(at).pattern.ty;
         return at;
     }
+
     pub fn tag(self: Types, t: Term) Tag {
         return tagOf(self.words(t)[0]);
     }
@@ -462,7 +505,7 @@ pub const Types = struct {
             inline else => |k| {
                 const P = @FieldType(Kind, @tagName(k));
                 if (P == Prim) return @unionInit(Kind, @tagName(k), @fromBackingInt(w[1]));
-                const names = comptime std.meta.fieldNames(P);
+                const names = comptime meta.fieldNames(P);
                 const fields = w[1..][0..names.len];
                 var out: P = undefined;
                 inline for (names, fields) |name, v| @field(out, name) = @bitCast(@as([1]u32, .{v}));
@@ -472,19 +515,24 @@ pub const Types = struct {
     }
 
     /// One field of a term that is known to be a `kind`, without the others.
-    pub inline fn field(self: Types, t: Term, comptime kind: Tag, comptime name: @EnumLiteral()) @FieldType(@FieldType(Kind, @tagName(kind)), @tagName(name)) {
+    pub inline fn field(
+        self: Types,
+        t: Term,
+        comptime kind: Tag,
+        comptime name: @EnumLiteral(),
+    ) @FieldType(@FieldType(Kind, @tagName(kind)), @tagName(name)) {
         const P = @FieldType(Kind, @tagName(kind));
-        const at = comptime for (std.meta.fieldNames(P), 1..) |n, i| {
+        const at = comptime for (meta.fieldNames(P), 1..) |n, i| {
             if (std.mem.eql(u8, n, @tagName(name))) break i;
         } else unreachable;
         const w = self.words(t);
-        std.debug.assert(tagOf(w[0]) == kind);
+        assert(tagOf(w[0]) == kind);
         return @bitCast(@as([1]u32, .{w[at]}));
     }
 
     pub fn items(self: Types, l: List) []const Arg {
         const w = self.words(l);
-        std.debug.assert(tagOf(w[0]) == .list);
+        assert(tagOf(w[0]) == .list);
         return @ptrCast(w[1..]);
     }
 
@@ -509,7 +557,13 @@ pub const Types = struct {
     }
 
     pub fn traitGoal(self: Types, tr: Def, args: List) Error!Term {
-        return self.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+        return self.make(.{ .is_trait = .{
+            .trait = tr,
+            .args = args,
+            .regions = 0,
+            .constness = .not,
+            .polarity = .positive,
+        } });
     }
 
     pub fn make(self: Types, kind: Kind) Error!Term {
@@ -518,7 +572,7 @@ pub const Types = struct {
             .prim => |p| return .prim(p),
             inline else => |payload, k| {
                 const P = @TypeOf(payload);
-                const names = comptime std.meta.fieldNames(P);
+                const names = comptime meta.fieldNames(P);
                 var w: [names.len + 1]u32 = undefined;
                 var f: Flags = leaf(kind);
                 var layer: u32 = 0;
@@ -548,13 +602,16 @@ pub const Types = struct {
             else => null,
         };
     }
+
     /// The words of `t` that name terms, a bit for each. A list has as many as it is long.
     pub inline fn parts(kind: Tag) u8 {
         return layouts[@backingInt(kind)].terms;
     }
+
     pub inline fn binds(kind: Tag) bool {
         return layouts[@backingInt(kind)].binds;
     }
+
     /// The term with these words, whose parts another term of the same kind had otherwise.
     pub fn remade(self: Types, w: []u32) Error!Term {
         const kind = tagOf(w[0]);
@@ -628,7 +685,11 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
     const bound = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
     const ref = try ts.make(.{ .ref = .{ .region = bound, .ty = .prim(.str), .mutability = .not } });
     try t.expectEqual(1, ts.flags(ref).outer);
-    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, ref), .of(.ty, .unit) }), .flags = .{}, .abi = .empty } });
+    const sig = try ts.make(.{ .sig = .{
+        .tys = try ts.list(&.{ .of(.ty, ref), .of(.ty, .unit) }),
+        .flags = .{},
+        .abi = .empty,
+    } });
     const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 1, .sig = sig } });
     try t.expectEqual(0, ts.flags(ptr).outer);
     try t.expect(!ptr.isLocal());
@@ -637,27 +698,31 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
 
     // A term made from its words again is the same one, whatever its parts and names are.
     @setEvalBranchQuota(100_000);
-    for ([_]Term{ ptr, ref, adt, try ts.make(.{ .param = .{ .index = 0, .name = .empty } }) }) |part| inline for (comptime std.meta.fieldNames(Kind)) |name| {
-        const P = @FieldType(Kind, name);
-        if (@typeInfo(P) != .@"struct") continue;
-        var payload: P = std.mem.zeroes(P);
-        inline for (comptime std.meta.fieldNames(P)) |field| {
-            const F = @FieldType(P, field);
-            if (F == Term) @field(payload, field) = part;
-            if (F == Arg) @field(payload, field) = .of(.ty, part);
-            if (F == Def) @field(payload, field) = def;
+    for ([_]Term{ ptr, ref, adt, try ts.make(.{ .param = .{ .index = 0, .name = .empty } }) }) |part| {
+        inline for (comptime meta.fieldNames(Kind)) |name| {
+            const P = @FieldType(Kind, name);
+            if (@typeInfo(P) != .@"struct") continue;
+            var payload: P = std.mem.zeroes(P);
+            inline for (comptime meta.fieldNames(P)) |field| {
+                const F = @FieldType(P, field);
+                if (F == Term) @field(payload, field) = part;
+                if (F == Arg) @field(payload, field) = .of(.ty, part);
+                if (F == Def) @field(payload, field) = def;
+            }
+            const made = try ts.make(@unionInit(Kind, name, payload));
+            // Its number says the same as its words.
+            const f: Flags = .of(ts.words(made)[0]);
+            try t.expectEqual(f, ts.flags(made));
+            try t.expectEqual(f.has_infer, made.isLocal());
+            if (f.has_region or f.has_hidden or f.has_alias) {
+                try t.expect(@backingInt(made) >= @backingInt(Term.re_static));
+            }
+            var copy: [8]u32 = undefined;
+            const w = ts.words(made);
+            @memcpy(copy[0..w.len], w);
+            if (Types.parts(ts.tag(made)) != 0) try t.expectEqual(made, try ts.remade(copy[0..w.len]));
         }
-        const made = try ts.make(@unionInit(Kind, name, payload));
-        // Its number says the same as its words.
-        const f: Flags = .of(ts.words(made)[0]);
-        try t.expectEqual(f, ts.flags(made));
-        try t.expectEqual(f.has_infer, made.isLocal());
-        if (f.has_region or f.has_hidden or f.has_alias) try t.expect(@backingInt(made) >= @backingInt(Term.re_static));
-        var copy: [8]u32 = undefined;
-        const w = ts.words(made);
-        @memcpy(copy[0..w.len], w);
-        if (Types.parts(ts.tag(made)) != 0) try t.expectEqual(made, try ts.remade(copy[0..w.len]));
-    };
+    }
 }
 
 test "rust.types a layer without numbers left says so and keeps what it has" {
@@ -672,7 +737,9 @@ test "rust.types a layer without numbers left says so and keeps what it has" {
     global.words.next_chunk.raw = Shared.max_chunks;
     var full: usize = 0;
     for (0..200) |i| {
-        if (ts.make(.{ .param = .{ .index = @intCast(i), .name = .empty } })) |x| try t.expectEqual(i, ts.field(x, .param, .index)) else |err| {
+        if (ts.make(.{ .param = .{ .index = @intCast(i), .name = .empty } })) |x| {
+            try t.expectEqual(i, ts.field(x, .param, .index));
+        } else |err| {
             try t.expectEqual(error.GapTermSpace, err);
             full += 1;
         }

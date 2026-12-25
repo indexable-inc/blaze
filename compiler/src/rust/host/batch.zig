@@ -6,6 +6,8 @@ const client = @import("client.zig");
 const api = @import("server.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const heap = std.heap;
 pub const Expansion = struct { frame: S, derived: []const api.Derived, diagnostics: []const api.Diagnostic };
 /// `positions`: the macro asks where its input stands, and the request did not say.
 pub const Answer = union(enum(u8)) { expanded: Expansion, panicked: S, refused: S, positions };
@@ -26,24 +28,27 @@ pub const Request = struct {
     }
 };
 
-fn blob(out: *std.ArrayList(u8), a: A, bytes: S) !void {
+fn blob(out: *ArrayList(u8), a: A, bytes: S) !void {
     var len: [8]u8 = undefined;
     std.mem.writeInt(u64, &len, bytes.len, .little);
     try out.appendSlice(a, &len);
     try out.appendSlice(a, bytes);
 }
-fn field(out: *std.ArrayList(u8), a: A, comptime T: type, v: T) !void {
+
+fn field(out: *ArrayList(u8), a: A, comptime T: type, v: T) !void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
     try out.appendSlice(a, &buf);
 }
-fn optional(out: *std.ArrayList(u8), a: A, v: ?S) !void {
+
+fn optional(out: *ArrayList(u8), a: A, v: ?S) !void {
     try out.append(a, @intFromBool(v == null));
     if (v) |bytes| try blob(out, a, bytes);
 }
+
 pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []const S, env: anytype) !S {
     if (requests.len == 0 or requests.len > 4096) return error.InvalidMacroBatch;
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     try field(&out, a, u32, @intCast(requests.len));
     if (reads.len > 128 or env.len > 65536) return error.TooManyMacroGrants;
     try field(&out, a, u32, @intCast(reads.len + 1));
@@ -109,28 +114,45 @@ const Probe = struct {
 
     pub fn run(p: *const Probe) !void {
         const one: b.Span = @fromBackingInt(1);
-        for (p.registry, p.used) |reg, used| if (used) {
-            var tmp = std.heap.ArenaAllocator.init(p.a);
-            defer tmp.deinit();
-            var s = api.Server{ .a = tmp.allocator(), .lists = p.lists, .spans = &.{}, .unplaced = 1, .roots = p.base.roots, .env = p.base.env };
-            defer s.deinit();
-            var ids: [2]b.Stream = undefined;
-            const args = ids[if (reg.attribute) @as(usize, 0) else 1..];
-            const nothing: [8]u8 = @splat(0);
-            for (args) |*id| id.* = try groups.input(&s, &nothing);
-            _ = try client.expand(&s, reg.entry, p.scratch, @splat(one), args);
-        };
+        for (p.registry, p.used) |reg, used| {
+            if (used) {
+                var tmp = heap.ArenaAllocator.init(p.a);
+                defer tmp.deinit();
+                var s = api.Server{
+                    .a = tmp.allocator(),
+                    .lists = p.lists,
+                    .spans = &.{},
+                    .unplaced = 1,
+                    .roots = p.base.roots,
+                    .env = p.base.env,
+                };
+                defer s.deinit();
+                var ids: [2]b.Stream = undefined;
+                const args = ids[if (reg.attribute) @as(usize, 0) else 1..];
+                const nothing: [8]u8 = @splat(0);
+                for (args) |*id| id.* = try groups.input(&s, &nothing);
+                _ = try client.expand(&s, reg.entry, p.scratch, @splat(one), args);
+            }
+        }
     }
 };
 
 /// `quiet` silences the process, once all that the calls themselves had to say is said.
 /// `lists` has to free what is given back, unlike `a`.
-pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused: ?Refused, statics: *Statics, quiet: *const fn () void) !S {
+pub fn serve(
+    a: A,
+    lists: A,
+    registry: []const Registration,
+    packet: S,
+    refused: ?Refused,
+    statics: *Statics,
+    quiet: *const fn () void,
+) !S {
     var r = b.Reader{ .rest = packet };
     const count = try r.number(u32);
     if (count == 0 or count > 4096) return error.InvalidMacroBatch;
     var none: [1]u8 = undefined;
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     var base = api.Server{ .a = a, .lists = lists, .spans = &.{} };
     const roots = try r.number(u32);
     if (roots == 0 or roots > 129) return error.InvalidMacroRoots;
@@ -144,13 +166,17 @@ pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused:
         try base.env.put(a, name, try r.text());
     }
     // Not `alloc`, which writes to every page in a safe build.
-    const scratch = (std.heap.page_allocator.rawAlloc(b.most_message, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse return error.OutOfMemory)[0..b.most_message];
-    defer std.heap.page_allocator.rawFree(scratch, .fromByteUnits(std.heap.page_size_min), @returnAddress());
+    const scratch = (heap.page_allocator.rawAlloc(
+        b.most_message,
+        .fromByteUnits(heap.page_size_min),
+        @returnAddress(),
+    ) orelse return error.OutOfMemory)[0..b.most_message];
+    defer heap.page_allocator.rawFree(scratch, .fromByteUnits(heap.page_size_min), @returnAddress());
     const used = try a.alloc(bool, registry.len);
     @memset(used, false);
     const flags = try a.alloc(usize, count);
     for (flags, 0..) |*flag, number| {
-        var tmp = std.heap.ArenaAllocator.init(a);
+        var tmp = heap.ArenaAllocator.init(a);
         defer tmp.deinit();
         const mem = tmp.allocator();
         const idx = try r.number(u32);
@@ -183,7 +209,15 @@ pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused:
             loc.variable = try r.number(u32);
             if (loc.variable > n) return error.UnknownBridgeSpan;
         }
-        var s = api.Server{ .a = mem, .lists = lists, .spans = spans, .regions = regions, .unplaced = n, .roots = base.roots, .env = base.env };
+        var s = api.Server{
+            .a = mem,
+            .lists = lists,
+            .spans = spans,
+            .regions = regions,
+            .unplaced = n,
+            .roots = base.roots,
+            .env = base.env,
+        };
         defer s.deinit();
         const attr = !try r.flag();
         if (attr != reg.attribute) return error.InvalidMacroArity;
@@ -215,9 +249,16 @@ pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused:
                 var buffer: [1024]u8 = undefined;
                 const path = buffer[0..if (refused) |last| last(&buffer, buffer.len) else 0];
                 const named = path.len == 0 or std.mem.find(u8, said, path) != null;
-                try blob(&out, a, if (named) said else try std.mem.concat(mem, u8, &.{ said, " (the sandbox refused ", path, ")" }));
+                try blob(
+                    &out,
+                    a,
+                    if (named) said else try std.mem.concat(mem, u8, &.{ said, " (the sandbox refused ", path, ")" }),
+                );
             },
-            .failed => |err| if (err == error.MacroNeedsPositions) try out.append(a, @backingInt(Status.positions)) else try refuse(&out, a, s.refused, err),
+            .failed => |err| if (err == error.MacroNeedsPositions)
+                try out.append(a, @backingInt(Status.positions))
+            else
+                try refuse(&out, a, s.refused, err),
         }
         if (out.items.len > b.most_output) return error.MacroBatchTooLarge;
         try statics.after(@intCast(number));
@@ -225,7 +266,10 @@ pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused:
     if (r.rest.len != 0) return error.TrailingBridgeData;
     const changed = try a.alloc(bool, count);
     quiet();
-    try statics.judge(&Probe{ .a = a, .lists = lists, .registry = registry, .used = used, .base = &base, .scratch = scratch }, changed);
+    try statics.judge(
+        &Probe{ .a = a, .lists = lists, .registry = registry, .used = used, .base = &base, .scratch = scratch },
+        changed,
+    );
     for (flags, changed) |at, yes| out.items[at] = @intFromBool(yes);
     return out.items;
 }
@@ -233,10 +277,15 @@ pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused:
 fn response(s: *api.Server, scratch: []u8, id: ?b.Stream) !S {
     return groups.encode(s, scratch, if (id) |stream| try s.finish(stream) else &.{});
 }
-fn refuse(out: *std.ArrayList(u8), a: A, what: S, err: anyerror) !void {
+
+fn refuse(out: *ArrayList(u8), a: A, what: S, err: anyerror) !void {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     try out.append(a, @backingInt(Status.refused));
-    try blob(out, a, try std.mem.concat(a, u8, &.{ @errorName(err), if (what.len == 0) "" else " ", what[0..@min(what.len, 1024)] }));
+    try blob(
+        out,
+        a,
+        try std.mem.concat(a, u8, &.{ @errorName(err), if (what.len == 0) "" else " ", what[0..@min(what.len, 1024)] }),
+    );
 }
 
 /// Reads what `serve` wrote, one answer for each request, in their order.
@@ -265,11 +314,27 @@ pub const Reading = struct {
                 if (count > r.rest.len / 20) return error.TruncatedBridgeFrame;
                 const derived = try a.alloc(api.Derived, count);
                 for (derived) |*d| {
-                    d.* = .{ .place = try r.handle(b.Span), .end = try r.handle(b.Span), .context = try r.handle(b.Span), .skip = try r.number(u32), .cut = try r.number(u32) };
-                    if (@backingInt(d.place) > sent or @backingInt(d.end) > sent or @backingInt(d.context) > sent) return error.UnknownBridgeSpan;
+                    d.* = .{
+                        .place = try r.handle(b.Span),
+                        .end = try r.handle(b.Span),
+                        .context = try r.handle(b.Span),
+                        .skip = try r.number(u32),
+                        .cut = try r.number(u32),
+                    };
+                    if (@backingInt(d.place) > sent or @backingInt(d.end) > sent or @backingInt(d.context) > sent) {
+                        return error.UnknownBridgeSpan;
+                    }
                 }
                 try groups.validate(frame, sent + count);
-                break :blk .{ .expanded = .{ .frame = frame, .derived = derived, .diagnostics = try @import("diagnostics.zig").decode(a, try r.take(try r.number(u64)), sent + count) } };
+                break :blk .{ .expanded = .{
+                    .frame = frame,
+                    .derived = derived,
+                    .diagnostics = try @import("diagnostics.zig").decode(
+                        a,
+                        try r.take(try r.number(u64)),
+                        sent + count,
+                    ),
+                } };
             },
             .panicked => .{ .panicked = try r.text() },
             .refused => .{ .refused = try r.text() },
@@ -293,15 +358,18 @@ pub fn answers(a: A, bytes: S, requests: []const Request) ![]const Answer {
 
 test "rust.host answers of one batch stay apart, and a torn one is refused" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     const one: b.Span = @fromBackingInt(1);
     const two: b.Span = @fromBackingInt(2);
     var bytes: [128]u8 = undefined;
     // Handle 3 exists only through the derived span.
-    const frame = try b.encode(&bytes, &.{.{ .ident = .{ .symbol = "a", .prefix = .normal, .span = @fromBackingInt(3) } }});
+    const frame = try b.encode(
+        &bytes,
+        &.{.{ .ident = .{ .symbol = "a", .prefix = .normal, .span = @fromBackingInt(3) } }},
+    );
     try out.appendSlice(a, &.{ 0, @backingInt(Status.panicked) });
     try blob(&out, a, "no");
     try out.appendSlice(a, &.{ 1, @backingInt(Status.expanded) });
@@ -320,8 +388,13 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     const requests: [4]Request = @splat(request);
     const got = try answers(a, out.items, &requests);
     try t.expectEqualStrings("no", got[0].panicked);
-    try t.expectEqualDeep(api.Derived{ .place = two, .end = two, .context = one, .cut = 7 }, got[1].expanded.derived[0]);
+    try t.expectEqualDeep(
+        api.Derived{ .place = two, .end = two, .context = one, .cut = 7 },
+        got[1].expanded.derived[0],
+    );
     try t.expectEqualStrings("UnsupportedBridgeMethod span_join", got[2].refused);
     try t.expect(got[3] == .positions);
-    for (0..out.items.len) |n| if (answers(a, out.items[0..n], &requests)) |_| return error.AcceptedTornAnswer else |_| {};
+    for (0..out.items.len) |n| {
+        if (answers(a, out.items[0..n], &requests)) |_| return error.AcceptedTornAnswer else |_| {}
+    }
 }

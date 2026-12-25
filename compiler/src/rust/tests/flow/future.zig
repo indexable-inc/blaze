@@ -3,6 +3,7 @@ const flow = @import("../../flow/mod.zig");
 const g = @import("../../flow/graph.zig");
 const ty = @import("../../types/ty.zig");
 const A = std.mem.Allocator;
+const testing = std.testing;
 
 test "rust.flow coroutines are two machines over what they captured" {
     const rust = @import("../../mod.zig");
@@ -27,7 +28,7 @@ test "rust.flow coroutines are two machines over what they captured" {
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
@@ -35,14 +36,32 @@ test "rust.flow coroutines are two machines over what they captured" {
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+    const names = try rust.names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "flow.rs",
+        .read = Fixture.read,
+        .edition = .rust2024,
+    });
+    var db = try rust.items.Database(rust.names.Crate).init(
+        a,
+        symbols,
+        ts.global,
+        &.{&names},
+        &.{names.rows.len},
+        1,
+        &rust.mono.above,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     // The states that each machine can be entered in.
     const Row = struct { []const u8, []const usize };
     var seen: usize = 0;
-    for ([_]Row{ .{ "waits", &.{4} }, .{ "immediate", &.{3} }, .{ "holds", &.{4} }, .{ "blocks", &.{ 5, 3, 3, 3 } } }) |row| {
+    for ([_]Row{
+        .{ "waits", &.{4} },             .{ "immediate", &.{3} }, .{ "holds", &.{4} },
+        .{ "blocks", &.{ 5, 3, 3, 3 } },
+    }) |row| {
         for (names.children(names.table.root)) |owner| {
             if (!std.mem.eql(u8, symbols.get(q.name(owner)), row[0])) continue;
             seen += 1;
@@ -52,20 +71,32 @@ test "rust.flow coroutines are two machines over what they captured" {
             const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
             var children: std.ArrayList(g.Body) = .empty;
             var cache: flow.Cache = .{};
-            const parent = try flow.family(a, ts, &q, &cache, &h, &t, sig[sig.len - 1].term(), .rust2024, true, &children, .whole);
-            try std.testing.expect(parent == .body);
-            try std.testing.expectEqual(sig.len - 1, parent.body.args);
-            try std.testing.expectEqual(2 * row[1].len, children.items.len);
+            const parent = try flow.family(
+                a,
+                ts,
+                &q,
+                &cache,
+                &h,
+                &t,
+                sig[sig.len - 1].term(),
+                .rust2024,
+                true,
+                &children,
+                .whole,
+            );
+            try testing.expect(parent == .body);
+            try testing.expectEqual(sig.len - 1, parent.body.args);
+            try testing.expectEqual(2 * row[1].len, children.items.len);
             for (children.items, 0..) |child, i| {
                 try flow.validate(&child);
                 const frame = child.frame.?;
-                try std.testing.expectEqual(i % 2 == 0, frame.entry == .resume_);
-                try std.testing.expectEqual(row[1][i / 2], frame.states);
-                try std.testing.expectEqual(row[1][i / 2], child.blocks[0].terminator.switch_int.targets.len);
+                try testing.expectEqual(i % 2 == 0, frame.entry == .resume_);
+                try testing.expectEqual(row[1][i / 2], frame.states);
+                try testing.expectEqual(row[1][i / 2], child.blocks[0].terminator.switch_int.targets.len);
             }
         }
     }
-    try std.testing.expectEqual(4, seen);
+    try testing.expectEqual(4, seen);
 }
 
 pub const tasks =
@@ -77,24 +108,32 @@ pub const tasks =
     \\ #[lang="iterator"] trait Iterator{type Item;}
     \\ struct V; impl D for V{fn release(&mut self){}} async fn tick(){} fn use_<T>(x:T){} fn look<T>(x:&T){}
 ;
+
 test "rust.flow what a raw pointer reaches is not known after a suspension" {
     const rust = @import("../../mod.zig");
     // How many checks each keeps, in the two machines together. The build is optimized.
     const rows = [_]struct { []const u8, usize }{
         .{ "async fn f(a:[u8;4],mut n:usize)->u8 {let p=&raw mut n; if n<4 {tick().await; a[n]} else {0}}", 1 },
-        .{ "async fn f(a:[u8;4],mut n:usize)->u8 {let r=&mut n; let p=r as *mut usize; if *r<4 {tick().await; a[*r]} else {0}}", 1 },
-        .{ "async fn f(a:[u8;4],mut n:usize)->u8 {let p=&raw mut n; tick().await; if n<4 {unsafe{*p=9}; a[n]} else {0}}", 1 },
+        .{
+            "async fn f(a:[u8;4],mut n:usize)->u8 {let r=&mut n; let p=r as *mut usize; if *r<4 {tick().await; a[*r]} else {0}}",
+            1,
+        },
+        .{
+            "async fn f(a:[u8;4],mut n:usize)->u8 {let p=&raw mut n; tick().await; if n<4 {unsafe{*p=9}; a[n]} else {0}}",
+            1,
+        },
         .{ "async fn f(a:[u8;4],n:&mut usize)->u8 {if *n<4 {tick().await; a[*n]} else {0}}", 1 },
         .{ "async fn f(a:[u8;4],n:usize)->u8 {if n<4 {tick().await; a[n]} else {0}}", 0 },
     };
     const Source = struct {
         threadlocal var text: []const u8 = "";
+
         fn read(_: A, _: []const u8) anyerror![]const u8 {
             return text;
         }
     };
     for (rows) |row| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         errdefer std.debug.print("{s}\n", .{row[0]});
         const a = arena.allocator();
@@ -104,8 +143,23 @@ test "rust.flow what a raw pointer reaches is not known after a suspension" {
         const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
         try ts.global.init(a);
         try ts.local.?.init(a);
-        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Source.read, .edition = .rust2024 });
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+        const names = try rust.names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = "flow.rs",
+            .read = Source.read,
+            .edition = .rust2024,
+        });
+        var db = try rust.items.Database(rust.names.Crate).init(
+            a,
+            symbols,
+            ts.global,
+            &.{&names},
+            &.{names.rows.len},
+            1,
+            &rust.mono.above,
+        );
         var q = db.worker(a, 0);
         try q.buildIndex();
         const owner = for (names.children(names.table.root)) |d| {
@@ -113,18 +167,32 @@ test "rust.flow what a raw pointer reaches is not known after a suspension" {
         } else unreachable;
         const h = try rust.body.lower(a, &names, owner, symbols);
         const t = try rust.body.check(a, ts, &q, &h);
-        try std.testing.expectEqual(0, t.faults.len);
+        try testing.expectEqual(0, t.faults.len);
         const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
         var children: std.ArrayList(g.Body) = .empty;
         var cache: flow.Cache = .{};
-        const parent = try flow.family(a, ts, &q, &cache, &h, &t, sig[sig.len - 1].term(), .rust2024, false, &children, .whole);
-        try std.testing.expect(parent == .body);
-        try std.testing.expectEqual(2, children.items.len);
+        const parent = try flow.family(
+            a,
+            ts,
+            &q,
+            &cache,
+            &h,
+            &t,
+            sig[sig.len - 1].term(),
+            .rust2024,
+            false,
+            &children,
+            .whole,
+        );
+        try testing.expect(parent == .body);
+        try testing.expectEqual(2, children.items.len);
         var checks: usize = 0;
-        for (children.items) |child| for (child.blocks) |block| {
-            checks += @intFromBool(block.terminator == .assert and block.terminator.assert.message == .bounds);
-        };
-        try std.testing.expectEqual(row[1], checks);
+        for (children.items) |child| {
+            for (child.blocks) |block| {
+                checks += @intFromBool(block.terminator == .assert and block.terminator.assert.message == .bounds);
+            }
+        }
+        try testing.expectEqual(row[1], checks);
     }
 }
 
@@ -141,7 +209,10 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
         .{ "fn f(d:V) {let e; {let n=0u8; e=async {look(&n); tick().await;};} use_(e)}", 597 },
         .{ "fn f<'a>(x:&'a u8)->impl Future<Output=&'a u8>+'a {async move {tick().await; x}}", 0 },
         .{ "fn f<'a>(x:&'a u8,y:&u8)->impl Future<Output=&'a u8> {async move {tick().await; y}}", 1 },
-        .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>) {let e=async {go(i); tick().await;};} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){}", 0 },
+        .{
+            "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>) {let e=async {go(i); tick().await;};} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){}",
+            0,
+        },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; y}", 1 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; let z:&'a u8=x; z}", 0 },
         .{ "async fn f(d:V)->&'static u8 {let n=1u8; tick().await; &n}", 515 },
@@ -174,6 +245,7 @@ const kinds =
     \\ struct Z(N); impl D for Z{fn release(&mut self){}} enum R<A,B>{O(A),E(B)} fn two<A,B>(a:A,b:B)->R<A,B>{R::O(a)}
     \\ fn get()->impl Future<Output=R<V,Z>>+Send {async {tick().await; two(V,Z(N(1)))}}
 ;
+
 test "rust.flow coroutine is Send when what it holds across a suspension is" {
     // What rustc 1.102 says of each, in edition 2024.
     const rows = .{
@@ -191,8 +263,14 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
         .{ "fn f(n:L) {send(async move {let r=&n; tick().await; look(r)})}", 277 },
         .{ "fn f(d:V) {send(plain(d))}", 0 },
         // `Output` is stated by the opaque type of an `async fn` that borrows.
-        .{ "fn f(d:V) {send(async move {let m=Md::F(peek(&d)); tick().await; use_(m)})} enum Md<F:Future>{F(F),D(F::Output)} async fn peek(d:&V)->u8 {tick().await; 1}", 0 },
-        .{ "fn f(d:V) {send(async move {let m=Md::F(peek(&d)); tick().await; use_(m)})} enum Md<F:Future>{F(F),D(F::Output)} async fn peek(d:&V)->N {tick().await; N(1)}", 277 },
+        .{
+            "fn f(d:V) {send(async move {let m=Md::F(peek(&d)); tick().await; use_(m)})} enum Md<F:Future>{F(F),D(F::Output)} async fn peek(d:&V)->u8 {tick().await; 1}",
+            0,
+        },
+        .{
+            "fn f(d:V) {send(async move {let m=Md::F(peek(&d)); tick().await; use_(m)})} enum Md<F:Future>{F(F),D(F::Output)} async fn peek(d:&V)->N {tick().await; N(1)}",
+            277,
+        },
         .{ "fn f(d:V) {send(async {plain(d).await; holds().await})}", 277 },
         .{ "fn f(d:V) {let e=async {tick().await; look(&d)}; let g=async {e.await}; send(g)}", 0 },
         .{ "fn f<T>(x:T) {send(async move {tick().await; use_(x)})}", 277 },
@@ -209,25 +287,56 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
         .{ "fn f(c:bool) {send(async move {let n=N(1); if c {use_(n)}; tick().await;})}", 0 },
         .{ "fn f(d:V) {let c=|| async {let n=N(1); tick().await; look(&n)}; send(c())}", 277 },
         .{ "fn f(d:V) {send(async {loop {let n=N(1); if false {break} look(&n)} tick().await})}", 0 },
-        .{ "fn f(d:V) {send(async {let a=match two(1u8,N(1)) {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
-        .{ "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
-        .{ "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}", 0 },
+        .{
+            "fn f(d:V) {send(async {let a=match two(1u8,N(1)) {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}",
+            0,
+        },
+        .{
+            "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}",
+            0,
+        },
+        .{
+            "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}",
+            0,
+        },
         .{ "fn f(d:V) {send(async {match two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
-        .{ "fn f(d:V) {send(async {match &two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
-        .{ "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::E(e) if ok(e)=>tick().await, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}", 0 },
-        .{ "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::O(e) if ok(e)=>{tick().await; look(e)}, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}", 277 },
-        .{ "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
+        .{
+            "fn f(d:V) {send(async {match &two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}",
+            277,
+        },
+        .{
+            "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::E(e) if ok(e)=>tick().await, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}",
+            0,
+        },
+        .{
+            "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::O(e) if ok(e)=>{tick().await; look(e)}, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}",
+            277,
+        },
+        .{
+            "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}",
+            0,
+        },
         .{ "fn f(d:V) {send(async {let a=get().await; use_(a); tick().await;})}", 0 },
         .{ "fn f(d:V) {send(async {get().await; tick().await;})}", 0 },
-        .{ "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}", 0 },
+        .{
+            "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}",
+            0,
+        },
         .{ "fn f(d:V) {send(async {match get().await {R::O(v)=>tick().await, R::E(e)=>use_(e)}})}", 277 },
-        .{ "fn f(d:V) {send(async {let a=W(V); tick().await; use_(a)})} trait Al{} impl Al for V{} struct W<A:Al>(A); unsafe impl<A:Al+Send> Send for W<A>{}", 0 },
+        .{
+            "fn f(d:V) {send(async {let a=W(V); tick().await; use_(a)})} trait Al{} impl Al for V{} struct W<A:Al>(A); unsafe impl<A:Al+Send> Send for W<A>{}",
+            0,
+        },
     };
     var cases: [rows.len]struct { []const u8, u16 } = undefined;
     inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ tasks ++ kinds, row[1] };
     try @import("../flow.zig").sources(false, cases);
     // Another body's coroutine is known when this one is checked.
-    try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{.{ {}, "fn f(d:V) {send(holds())}" ++ tasks ++ kinds, 277 }});
+    try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{.{
+        {},
+        "fn f(d:V) {send(holds())}" ++ tasks ++ kinds,
+        277,
+    }});
 }
 
 test "rust.flow coroutine is Send for the lifetimes that it captured" {
@@ -240,8 +349,17 @@ test "rust.flow coroutine is Send for the lifetimes that it captured" {
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(x:Li<&'a u8,&'a u8>) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
         .{ "fn f<'a>(x:Li<&'a u8,&'a u8>) {send(move|| {look(&x)})}" ++ tasks ++ kinds ++ impls, 0 },
-        .{ "fn f<'a>(x:(R<Iv<&'a u8,&'a u8>,u8>,u8)) {send(async move {tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
-        .{ "fn f<'a>(x:Iv<&'a u8,&'a u8>) {send(async move {send(async move {use_(x)})})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{
+            "fn f<'a>(x:(R<Iv<&'a u8,&'a u8>,u8>,u8)) {send(async move {tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                impls,
+            0,
+        },
+        .{
+            "fn f<'a>(x:Iv<&'a u8,&'a u8>) {send(async move {send(async move {use_(x)})})}" ++ tasks ++ kinds ++ impls,
+            0,
+        },
         .{ "fn f<'a>(x:Me<'a>) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
         .{ "fn f(x:(St<&'static u8>,u8)) {send(async move {tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
         .{ "fn f<'a>(x:(St<&'a u8>,u8)) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 1 },
@@ -250,8 +368,16 @@ test "rust.flow coroutine is Send for the lifetimes that it captured" {
     });
     // The second holds a local of the same type as a capture, and nothing says that their lifetimes agree.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
-        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls, 1 },
-        .{ {}, "fn f<'a>(y:Iv<&'a u8,&'a u8>,z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x); use_(y)})}" ++ tasks ++ kinds ++ impls, 1 },
+        .{
+            {},
+            "fn f<'a>(z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls,
+            1,
+        },
+        .{
+            {},
+            "fn f<'a>(y:Iv<&'a u8,&'a u8>,z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x); use_(y)})}" ++ tasks ++ kinds ++ impls,
+            1,
+        },
     });
 }
 
@@ -274,71 +400,297 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ fn op<'a>(x:&'a u8)->impl It<V=u8>{Pw(x)} struct Pq<'a>(&'a u8); impl<'a> It for Pq<'a>{type V=N;} fn on<'a>(x:&'a u8)->impl It<V=N>{Pq(x)}
         \\ struct Hi<'a>(&'a u8); impl<'a> Sv for Hi<'a>{type V=&'a u8;} struct Fl<I,G>(I,G); trait Pk{type V;} impl<I:Sv,G:FnOnce(I::V)->bool> Pk for Fl<I,G>{type V=I;} struct Hq<X:Pk>(X::V); impl<X:Pk> Az for Hq<X>{} fn hq<X:Pk>(x:X)->Hq<X>{loop{}} struct Hn<'a>(&'a u8,N); impl<'a> Sv for Hn<'a>{type V=&'a u8;}
     ;
-    const ever = " struct Ck<X,Y>(X,Y); impl<X,T:'static> Sv for Ck<X,T>{type V=T;} impl<A:Sv> Sv for &mut A{type V=A::V;} struct Hc<X:Sv>(X::V); fn hc<X:Sv>(x:X)->Hc<X>{loop{}}";
-    const owned = tasks ++ kinds ++ items ++ ever ++ " struct Owned(Hc<Ck<u8,&'static u8>>); fn spawn<F:Future+Send+'static>(_:F){}";
+    const ever =
+        " struct Ck<X,Y>(X,Y); impl<X,T:'static> Sv for Ck<X,T>{type V=T;} impl<A:Sv> Sv for &mut A{type V=A::V;} struct Hc<X:Sv>(X::V); fn hc<X:Sv>(x:X)->Hc<X>{loop{}}";
+    const owned = tasks ++
+        kinds ++
+        items ++
+        ever ++
+        " struct Owned(Hc<Ck<u8,&'static u8>>); fn spawn<F:Future+Send+'static>(_:F){}";
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
-        .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<u8,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f() {send(async {let x=mk::<Hd<Bx<dyn It<V=R<u8,u8>>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<N,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|x); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|N(x)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&u8,_>(|x:&u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(id); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a,X:Sv<V=u8>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a,X:Sv<V=u16>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hg<Hy<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; oq(x)}); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; N(x)}); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[&'a u8;Hk::L]>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[N;Hk::L]>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pw<'a>,Pw<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pv<'a>,Pv<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(op(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(on(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        .{
+            "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<u8,u8>>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f() {send(async {let x=mk::<Hd<Bx<dyn It<V=R<u8,u8>>>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<N,u8>>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            277,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|x); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|N(x)); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            277,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&u8,_>(|x:&u8|1u8); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(id); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|z); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a,X:Sv<V=u8>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a,X:Sv<V=u16>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            277,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hg<Hy<'a>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; oq(x)}); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; N(x)}); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            277,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[&'a u8;Hk::L]>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[N;Hk::L]>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            277,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pw<'a>,Pw<'a>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pv<'a>,Pv<'a>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hv(op(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hv(on(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items,
+            277,
+        },
         // One projection stands for another.
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hz(Hw(|x:u8|Hy(z))); tick().await; use_(x)})} struct Hw<F>(F); impl<F:Ap<u8>> Sv for Hw<F>{type V=F::V;} struct Hz<X:Sv>(<X::V as Sv>::V) where X::V:Sv; fn hz<X:Sv>(x:X)->Hz<X> where X::V:Sv{loop{}}" ++ tasks ++ kinds ++ items, 0 },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hz(Hw(|x:u8|Hy(z))); tick().await; use_(x)})} struct Hw<F>(F); impl<F:Ap<u8>> Sv for Hw<F>{type V=F::V;} struct Hz<X:Sv>(<X::V as Sv>::V) where X::V:Sv; fn hz<X:Sv>(x:X)->Hz<X> where X::V:Sv{loop{}}" ++ tasks ++ kinds ++ items,
+            0,
+        },
         // An impl for a parameter that outlives every lifetime.
-        .{ "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let mut c=Ck(z,k); let x=hc(&mut c); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 0 },
-        .{ "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 0 },
-        .{ "fn f<'a,T:'static>(z:&'a u8) {send(async move {let x=hc(mk::<Ck<&'a u8,T>>()); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 277 },
+        .{
+            "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let mut c=Ck(z,k); let x=hc(&mut c); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever,
+            0,
+        },
+        .{
+            "fn f<'a,T:Send+'static>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                ever,
+            0,
+        },
+        .{
+            "fn f<'a,T:'static>(z:&'a u8) {send(async move {let x=hc(mk::<Ck<&'a u8,T>>()); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                ever,
+            277,
+        },
         // The projected field needs T: 'static even when hidden behind a return type or held over await.
         .{ "fn f(){send(make())} impl Az for Owned{} fn make()->impl Az{mk::<Owned>()}" ++ owned, 0 },
         .{ "fn f(x:Owned){spawn(run(x))} async fn run(x:Owned){tick().await; use_(x)}" ++ owned, 0 },
         .{ "fn f(){spawn(run())} async fn run(){let x=mk::<Owned>(); tick().await; use_(x)}" ++ owned, 0 },
         .{ "fn f(){spawn(async {let x=mk::<Owned>(); tick().await; use_(x)})}" ++ owned, 0 },
-        .{ "fn f(x:&u8){spawn(run(x))} async fn run(x:&u8){let y=mk::<Owned>(); tick().await; use_((y,x))}" ++ owned, 1 },
+        .{
+            "fn f(x:&u8){spawn(run(x))} async fn run(x:&u8){let y=mk::<Owned>(); tick().await; use_((y,x))}" ++ owned,
+            1,
+        },
         .{ "fn f(){spawn(async {let y=mk::<(Owned,N)>(); tick().await; use_(y)})}" ++ owned, 277 },
         // The body that made an opaque type proved the projections in it.
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items,
+            277,
+        },
     });
     // An impl that asks for a bound with any lifetime.
-    const wide = " struct Ins<F>(F); impl<A,F:for<'x> Ap<&'x A,V=()>> Ap<A> for Ins<F>{type V=A;} struct Hh<T>(*const T); unsafe impl<T> Send for Hh<T> where for<'x> &'x T:Al{} trait Al{} impl Al for &'static u8{} impl<'x> Al for &'x u16{}";
+    const wide =
+        " struct Ins<F>(F); impl<A,F:for<'x> Ap<&'x A,V=()>> Ap<A> for Ins<F>{type V=A;} struct Hh<T>(*const T); unsafe impl<T> Send for Hh<T> where for<'x> &'x T:Al{} trait Al{} impl Al for &'static u8{} impl<'x> Al for &'x u16{}";
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(Ins(|x:&u8|{let y=z;})); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<N,_>(Ins(|x:&N|{let y=z;})); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u16>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
-        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u8>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(Ins(|x:&u8|{let y=z;})); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                wide,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<N,_>(Ins(|x:&N|{let y=z;})); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                wide,
+            277,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u16>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                wide,
+            0,
+        },
+        .{
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u8>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                wide,
+            277,
+        },
     });
     // A bound for any lifetime gives an item without its value.
-    const any = " fn mk<T>()->T{loop{}} trait Ex<'c>{type D:Db;} trait Db{type Q;} trait Ds{type Q:Send;} trait Es<'c>{type D:Ds;} trait Tk<'c>{type V;} impl<'c> Tk<'c> for &'c mut u8{type V=N;} struct Zl<T>(*const T); unsafe impl<T> Send for Zl<T>{} struct Zm<T>(T);";
+    const any =
+        " fn mk<T>()->T{loop{}} trait Ex<'c>{type D:Db;} trait Db{type Q;} trait Ds{type Q:Send;} trait Es<'c>{type D:Ds;} trait Tk<'c>{type V;} impl<'c> Tk<'c> for &'c mut u8{type V=N;} struct Zl<T>(*const T); unsafe impl<T> Send for Zl<T>{} struct Zm<T>(T);";
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
-        .{ "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Ex<'b> {send(async move {let x=mk::<Zl<<<&'a mut X as Ex<'a>>::D as Db>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 0 },
-        .{ "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Es<'b> {send(async move {let x=mk::<Zm<<<&'a mut X as Es<'a>>::D as Ds>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 0 },
-        .{ "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Tk<'b> {send(async move {let x=mk::<Zm<<&'a mut u8 as Tk<'a>>::V>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 277 },
+        .{
+            "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Ex<'b> {send(async move {let x=mk::<Zl<<<&'a mut X as Ex<'a>>::D as Db>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any,
+            0,
+        },
+        .{
+            "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Es<'b> {send(async move {let x=mk::<Zm<<<&'a mut X as Es<'a>>::D as Ds>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any,
+            0,
+        },
+        .{
+            "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Tk<'b> {send(async move {let x=mk::<Zm<<&'a mut u8 as Tk<'a>>::V>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any,
+            277,
+        },
     });
-    // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
+    // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those
+    // of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
-        .{ {}, "fn f<'a,T:Send+'a>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 310 },
-        .{ {}, "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Ex<'b> {send(async move {let x=mk::<Zm<<<&'a mut X as Ex<'a>>::D as Db>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 277 },
+        .{
+            {},
+            "fn f<'a,T:Send+'a>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items ++
+                ever,
+            310,
+        },
+        .{
+            {},
+            "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Ex<'b> {send(async move {let x=mk::<Zm<<<&'a mut X as Ex<'a>>::D as Db>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any,
+            277,
+        },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
-        .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
-        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
-        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hq(Fl(Hi(z),move|r:&'a u8|true)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
-        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'a u8,_>(|x:&'a u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
-        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pl<'a>,Pl<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{
+            {},
+            "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items,
+            1,
+        },
+        .{
+            {},
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            1,
+        },
+        .{
+            {},
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hq(Fl(Hi(z),move|r:&'a u8|true)); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            1,
+        },
+        .{
+            {},
+            "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'a u8,_>(|x:&'a u8|1u8); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            1,
+        },
+        .{
+            {},
+            "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pl<'a>,Pl<'a>>>(); tick().await; use_(x)})}" ++
+                tasks ++
+                kinds ++
+                items,
+            1,
+        },
     });
 }
 
@@ -349,6 +701,7 @@ const calls =
     \\ struct W(i32); fn fixed(_:&'static i32){} fn calls<F:Fn()->R,R:Future>(_:F){} fn calls_mut<F:FnMut()->R,R:Future>(_:F){} fn calls_once<F:FnOnce()->R,R:Future>(_:F){}
     \\ fn gets<F:FnOnce()->R,R:Future>(f:F)->R{f()} fn tasks(_:impl AsyncFn()){} fn gives(_:impl AsyncFn()->&'static i32){} fn reads(_:impl AsyncFn(&V)){}
 ;
+
 test "rust.flow coroutine of an async closure borrows from it what the closure owns" {
     // What rustc 1.102 says of each, in edition 2024. 1: a lifetime is too short.
     const rows = .{
@@ -393,7 +746,10 @@ test "rust.flow coroutine of an async closure borrows from it what the closure o
         .{ "async fn f(mut n:i32) {let c=async||{n=1; tick().await;}; let g=gets(c); g.await; look(&n);}", 0 },
         .{ "async fn f(mut n:i32) {let c=async||{n=1; tick().await;}; let g=gets(c); look(&n); g.await}", 502 },
         .{ "fn f<'a>(r:&'a mut i32)->impl Future<Output=()> {let c=async move||{*r=1; tick().await;}; gets(c)}", 0 },
-        .{ "fn f<'a>(r:&'a mut i32)->impl Future<Output=()>+'static {let c=async move||{*r=1; tick().await;}; gets(c)}", 1 },
+        .{
+            "fn f<'a>(r:&'a mut i32)->impl Future<Output=()>+'static {let c=async move||{*r=1; tick().await;}; gets(c)}",
+            1,
+        },
     };
     var cases: [rows.len]struct { []const u8, u16 } = undefined;
     inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ tasks ++ calls, row[1] };
@@ -431,13 +787,24 @@ test "rust.flow a closure inside an async closure borrows what has a lifetime" {
         .{ "fn f() {let _c=async|b:&i32|{let _k=||{let _:&&'static i32=&b;};};}", 1 },
         .{ "fn f(b:H<'static>) {let _k=||{let _:&H<'static>=&b;}; let _c=async||{look(&b.1);};}", 0 },
         // Called.
-        .{ "async fn f(b:H<'static>) {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; c().await; c().await}", 0 },
+        .{
+            "async fn f(b:H<'static>) {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; c().await; c().await}",
+            0,
+        },
         .{ "async fn f<'a>(b:H<'a>) {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; c().await}", 1 },
-        .{ "fn f<'a>(b:H<'a>)->impl Future<Output=()> {let c=async move||{let k=||{let _:&H<'a>=&b;}; k()}; gets(c)}", 0 },
-        .{ "fn f<'a>(b:H<'a>)->impl Future<Output=()> {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; gets(c)}", 1 },
+        .{
+            "fn f<'a>(b:H<'a>)->impl Future<Output=()> {let c=async move||{let k=||{let _:&H<'a>=&b;}; k()}; gets(c)}",
+            0,
+        },
+        .{
+            "fn f<'a>(b:H<'a>)->impl Future<Output=()> {let c=async move||{let k=||{let _:&H<'static>=&b;}; k()}; gets(c)}",
+            1,
+        },
     };
     var cases: [rows.len]struct { []const u8, u16 } = undefined;
-    inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ " struct H<'a>(&'a i32,V);" ++ tasks ++ calls, row[1] };
+    inline for (rows, &cases) |row, *case| {
+        case.* = .{ row[0] ++ " struct H<'a>(&'a i32,V);" ++ tasks ++ calls, row[1] };
+    }
     try @import("../flow.zig").sources(false, cases);
 }
 
@@ -482,13 +849,15 @@ test "rust.flow a coroutine that holds itself through another crate's has no siz
     ;
     const accepts = @import("../solve.zig").acceptsFrom;
     const step = "async fn f(){run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
-    try std.testing.expect(!try accepts(dep, step ++ "run(A).await}}"));
-    try std.testing.expect(try accepts(dep, step ++ "tick().await}}"));
+    try testing.expect(!try accepts(dep, step ++ "run(A).await}}"));
+    try testing.expect(try accepts(dep, step ++ "tick().await}}"));
     // One opaque type in a bound of another, whose value is in the parameters of who asks.
-    const nested = dep ++ " pub trait It{type Item;} pub struct Ref<'a,A,B>(pub &'a A,pub B); pub struct Own<B>(B); impl<B> It for Own<B>{type Item=B;}" ++
+    const nested = dep ++
+        " pub trait It{type Item;} pub struct Ref<'a,A,B>(pub &'a A,pub B); pub struct Own<B>(B); impl<B> It for Own<B>{type Item=B;}" ++
         " pub trait Ad{fn ad(self)->impl Future<Output=impl It<Item=u8>>;} impl<'a,A,B:It<Item=u8>> Ad for Ref<'a,A,B>{fn ad(self)->impl Future<Output=impl It<Item=u8>>{async move{tick().await; self.1}}}" ++
         " pub async fn all<X:Ad>(x:X){let _y=x.ad().await; tick().await;}";
-    const outer = "async fn f<P,Q,R:It<Item=u8>>(q:Q,r:R){all(Ref(&q,r)).await; run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
-    try std.testing.expect(!try accepts(nested, outer ++ "run(A).await}}"));
-    try std.testing.expect(try accepts(nested, outer ++ "tick().await}}"));
+    const outer =
+        "async fn f<P,Q,R:It<Item=u8>>(q:Q,r:R){all(Ref(&q,r)).await; run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
+    try testing.expect(!try accepts(nested, outer ++ "run(A).await}}"));
+    try testing.expect(try accepts(nested, outer ++ "tick().await}}"));
 }

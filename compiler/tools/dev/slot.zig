@@ -1,5 +1,5 @@
-//! Zig for many workers on one machine. A heavy `zig build` waits for a machine-wide slot; everything else runs at once.
-//! `ladder` holds its slot while it builds, not while the ladder runs.
+//! Zig for many workers on one machine. A heavy `zig build` waits for a machine-wide slot; everything else runs at
+//! once. `ladder` holds its slot while it builds, not while the ladder runs.
 const std = @import("std");
 const builtin = @import("builtin");
 const r = @import("run.zig");
@@ -23,7 +23,13 @@ fn poolOf(args: []const S) ?Pool {
     var pool: ?Pool = null;
     for (args[1..]) |arg| {
         if (r.eql(arg, "--")) break;
-        if (r.eql(arg, "ladder-score") or r.eql(arg, "user") or r.starts(arg, "host-") or r.starts(arg, "-Doptimize=")) pool = .optimised;
+        if (r.eql(arg, "ladder-score") or
+            r.eql(arg, "user") or
+            r.starts(arg, "host-") or
+            r.starts(arg, "-Doptimize="))
+        {
+            pool = .optimised;
+        }
         if (r.eql(arg, "ladder-dev")) pool = .build;
         if (pool != null) continue;
         if (r.eql(arg, "ladder")) pool = .ladder;
@@ -65,7 +71,11 @@ fn take(d: *Dev, pool: Pool, slots: usize) !std.Io.File {
     while (true) {
         for (1..slots + 1) |i| {
             const name = try d.fmt("/tmp/blaze-{t}-{d}.lock", .{ pool, i });
-            return std.Io.Dir.cwd().createFile(d.io, name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            return std.Io.Dir.cwd().createFile(d.io, name, .{
+                .truncate = false,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+            }) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,
             };

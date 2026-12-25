@@ -1,6 +1,6 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
-const Def = @import("../ids.zig").Def;
+const Def = ids.Def;
 const defs = @import("../names/defs.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
@@ -10,6 +10,9 @@ const paths = @import("paths.zig");
 const query = @import("../types/query.zig");
 const Error = query.Error;
 const Adt = query.Adt;
+const mem = std.mem;
+
+const feature_word = "feature";
 
 const Group = enum {
     fields,
@@ -122,9 +125,11 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         .maybe_dangling => out.flags.maybe_dangling = true,
         else => {},
     };
-    for (out.variants) |v| for (v.fields) |f| {
-        if (q.node(f).field.flags.is_unsafe) out.flags.unsafe_fields = true;
-    };
+    for (out.variants) |v| {
+        for (v.fields) |f| {
+            if (q.node(f).field.flags.is_unsafe) out.flags.unsafe_fields = true;
+        }
+    }
     var rust_repr = false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
@@ -136,7 +141,8 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
     }
     const repr = out.repr;
     if (repr.pack != null and repr.alignment != null) return q.fail(d, "E0587");
-    if (repr.transparent and (repr.c or rust_repr or repr.int != null or repr.pack != null or repr.alignment != null or repr.simd))
+    if (repr.transparent and
+        (repr.c or rust_repr or repr.int != null or repr.pack != null or repr.alignment != null or repr.simd))
         return q.fail(d, "E0692");
     if ((repr.c and repr.simd) or (rust_repr and (repr.c or repr.simd or repr.int != null))) return q.fail(d, "E0566");
     if (out.kind != .enum_ and repr.int != null) return q.fail(d, "E0517");
@@ -209,19 +215,19 @@ const Attribute = struct {
         if (!self.eat(.l_paren)) return unread(q, d);
         while (!self.eat(.r_paren)) {
             const key = self.word(q) orelse return unread(q, d);
-            if (std.mem.eql(u8, key, "align")) {
+            if (mem.eql(u8, key, "align")) {
                 if (!self.eat(.l_paren)) return unread(q, d);
                 repr.alignment = @max(repr.alignment orelse 1, try self.alignment(q, d));
-            } else if (std.mem.eql(u8, key, "packed")) {
+            } else if (mem.eql(u8, key, "packed")) {
                 const pack = if (self.eat(.l_paren)) try self.alignment(q, d) else 1;
                 repr.pack = @min(repr.pack orelse pack, pack);
-            } else if (std.mem.eql(u8, key, "C")) {
+            } else if (mem.eql(u8, key, "C")) {
                 repr.c = true;
-            } else if (std.mem.eql(u8, key, "Rust")) {
+            } else if (mem.eql(u8, key, "Rust")) {
                 rust_repr.* = true;
-            } else if (std.mem.eql(u8, key, "transparent")) {
+            } else if (mem.eql(u8, key, "transparent")) {
                 repr.transparent = true;
-            } else if (std.mem.eql(u8, key, "simd")) {
+            } else if (mem.eql(u8, key, "simd")) {
                 repr.simd = true;
             } else {
                 const prim = std.meta.stringToEnum(ty.Prim, key) orelse return unread(q, d);
@@ -272,9 +278,9 @@ pub fn trait(q: anytype, d: Def) Error!query.Trait {
             if (!attr.eat(.l_paren)) return q.fail(d, "method dispatch attribute");
             while (!attr.eat(.r_paren)) {
                 const target = attr.word(q) orelse return q.fail(d, "method dispatch target");
-                if (std.mem.eql(u8, target, "array")) {
+                if (mem.eql(u8, target, "array")) {
                     out.flags.skip_array_method = true;
-                } else if (std.mem.eql(u8, target, "boxed_slice")) {
+                } else if (mem.eql(u8, target, "boxed_slice")) {
                     out.flags.skip_boxed_slice_method = true;
                 } else return q.fail(d, "method dispatch target");
                 if (!attr.eat(.comma)) {
@@ -313,7 +319,8 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
     } else if (x.flags.is_negative) return q.fail(d, "negative inherent impl");
     for (out.items) |member| {
         switch (q.node(member)) {
-            inline .item_fn, .item_type, .item_const => |item| out.has_defaults = out.has_defaults or item.flags.is_default,
+            inline .item_fn, .item_type, .item_const => |item| out.has_defaults = out.has_defaults or
+                item.flags.is_default,
             else => return q.fail(member, "associated item syntax"),
         }
     }
@@ -326,7 +333,10 @@ pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Aske
 
 /// Whether `d` is the function with this name that the compiler itself gives a body.
 pub fn intrinsic(q: anytype, d: Def, name: []const u8) bool {
-    return !d.isMade() and q.kind(d) == .fn_ and std.mem.eql(u8, q.text(q.name(d)), name) and hasAttribute(q, d, .rustc_intrinsic);
+    return !d.isMade() and
+        q.kind(d) == .fn_ and
+        mem.eql(u8, q.text(q.name(d)), name) and
+        hasAttribute(q, d, .rustc_intrinsic);
 }
 
 /// Whether the body that the trait gives `d` is behind a feature that the crate of `user` has not enabled.
@@ -335,11 +345,13 @@ pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is("rustc_default_body_unstable")) continue;
-        while (attr.at < attr.end) if (std.mem.eql(u8, attr.word(q).?, "feature")) {
-            if (!attr.eat(.eq)) return true;
-            const written = attr.word(q) orelse return true;
-            return !try q.enables(user, std.mem.trim(u8, written, "\""));
-        };
+        while (attr.at < attr.end) {
+            if (mem.eql(u8, attr.word(q).?, feature_word)) {
+                if (!attr.eat(.eq)) return true;
+                const written = attr.word(q) orelse return true;
+                return !try q.enables(user, mem.trim(u8, written, "\""));
+            }
+        }
     }
     return true;
 }
@@ -354,8 +366,8 @@ pub fn inlining(q: anytype, d: Def) Inlining {
         if (!attr.is("inline")) continue;
         if (!attr.eat(.l_paren)) return .hint;
         const asked = attr.word(q) orelse return .hint;
-        if (std.mem.eql(u8, asked, "never")) return .never;
-        return if (std.mem.eql(u8, asked, "always")) .always else .hint;
+        if (mem.eql(u8, asked, "never")) return .never;
+        return if (mem.eql(u8, asked, "always")) .always else .hint;
     }
     return .auto;
 }
@@ -368,14 +380,15 @@ pub fn inlined(q: anytype, d: Def) bool {
     };
 }
 
-/// Whether an unused static stays in the program: `#[used]`, but not `#[used(compiler)]`, which leaves it to the linker.
+/// Whether an unused static stays in the program: `#[used]`, but not `#[used(compiler)]`, which leaves it to the
+/// linker.
 pub fn linkerKeeps(q: anytype, d: Def) bool {
     if (!hasAttribute(q, d, .used)) return false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is("used")) continue;
         if (!attr.eat(.l_paren)) return true;
-        if (!std.mem.eql(u8, attr.word(q) orelse return true, "compiler")) return true;
+        if (!mem.eql(u8, attr.word(q) orelse return true, "compiler")) return true;
     }
     return false;
 }
@@ -386,7 +399,7 @@ pub fn attributeOutside(q: anytype, d: Def, allowed: []const []const u8) ?[]cons
         const attr = Attribute.get(q, d, p) orelse continue;
         const name = q.text(attr.name);
         for (allowed) |x| {
-            if (std.mem.eql(u8, x, name)) break;
+            if (mem.eql(u8, x, name)) break;
         } else return name;
     }
     return null;
@@ -404,7 +417,9 @@ pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is(@tagName(name))) continue;
         while (attr.word(q)) |word| {
-            if (std.mem.eql(u8, word, "feature") and attr.eat(.eq)) return std.mem.trim(u8, attr.word(q) orelse return null, "\"");
+            if (mem.eql(u8, word, feature_word) and attr.eat(.eq)) {
+                return mem.trim(u8, attr.word(q) orelse return null, "\"");
+            }
         }
     }
     return null;
@@ -417,8 +432,8 @@ pub fn targetFeature(q: anytype, d: Def, name: []const u8, gives: *const fn ([]c
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is("target_feature") or !attr.eat(.l_paren)) continue;
         while (attr.word(q)) |word| {
-            if (!std.mem.eql(u8, word, "enable") or !attr.eat(.eq)) break;
-            var each = std.mem.splitScalar(u8, std.mem.trim(u8, attr.word(q) orelse break, "\""), ',');
+            if (!mem.eql(u8, word, "enable") or !attr.eat(.eq)) break;
+            var each = mem.splitScalar(u8, mem.trim(u8, attr.word(q) orelse break, "\""), ',');
             while (each.next()) |x| if (gives(x, name)) return true;
             if (!attr.eat(.comma)) break;
         }
@@ -431,7 +446,7 @@ pub fn underTest(q: anytype, d: Def) bool {
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is("cfg") or !attr.eat(.l_paren)) continue;
-        if (std.mem.eql(u8, attr.word(q) orelse continue, "test") and attr.eat(.r_paren)) return true;
+        if (mem.eql(u8, attr.word(q) orelse continue, "test") and attr.eat(.r_paren)) return true;
     }
     return false;
 }
@@ -443,7 +458,7 @@ pub fn lists(q: anytype, d: Def, comptime attribute: []const u8, name: []const u
         if (!attr.is(attribute) or !attr.eat(.l_paren)) continue;
         while (!attr.eat(.r_paren)) {
             const word = attr.word(q) orelse break;
-            if (std.mem.eql(u8, word, name)) return true;
+            if (mem.eql(u8, word, name)) return true;
             if (!attr.eat(.comma)) break;
         }
     }
@@ -453,10 +468,10 @@ pub fn lists(q: anytype, d: Def, comptime attribute: []const u8, name: []const u
 pub const FeatureSet = std.StringArrayHashMapUnmanaged(void);
 
 /// The names in `#![feature(..)]` on a crate root.
-pub fn enabledFeatures(q: anytype, a: std.mem.Allocator, root: Def, out: *FeatureSet) !void {
+pub fn enabledFeatures(q: anytype, a: mem.Allocator, root: Def, out: *FeatureSet) !void {
     for (q.attrs(root)) |p| {
         var attr = Attribute.get(q, root, p) orelse continue;
-        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+        if (!attr.is(feature_word) or !attr.eat(.l_paren)) continue;
         while (!attr.eat(.r_paren)) {
             try out.put(a, attr.word(q) orelse break, {});
             _ = attr.eat(.comma);
@@ -470,8 +485,8 @@ pub fn declaredFeatures(q: anytype, d: Def, missing: *FeatureSet) void {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is("cfg") or attr.is("cfg_attr")) continue;
         while (attr.word(q)) |word| {
-            if (!std.mem.eql(u8, word, "feature") or !attr.eat(.eq)) continue;
-            _ = missing.swapRemove(std.mem.trim(u8, attr.word(q) orelse continue, "\""));
+            if (!mem.eql(u8, word, feature_word) or !attr.eat(.eq)) continue;
+            _ = missing.swapRemove(mem.trim(u8, attr.word(q) orelse continue, "\""));
         }
     }
 }

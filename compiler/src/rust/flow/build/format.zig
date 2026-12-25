@@ -12,6 +12,8 @@ const g = @import("../graph.zig");
 const A = std.mem.Allocator;
 const T = ty.Ty;
 const F = hir.Format;
+const math = std.math;
+const testing = std.testing;
 const Bytes = std.ArrayList(u8);
 
 fn little(a: A, bytes: *Bytes, value: anytype) !void {
@@ -44,7 +46,10 @@ fn placeholder(a: A, bytes: *Bytes, o: F.Options) !void {
         .center => 2,
         .none => 3,
     }) << 29;
-    inline for (.{ o.plus, o.minus, o.alternate, o.zero, o.debug_hex == .lower, o.debug_hex == .upper, o.width != .none, o.precision != .none }, 21..) |set, bit| {
+    inline for (.{
+        o.plus,                o.minus,               o.alternate,      o.zero,
+        o.debug_hex == .lower, o.debug_hex == .upper, o.width != .none, o.precision != .none,
+    }, 21..) |set, bit| {
         if (set) flags |= 1 << bit;
     }
     const custom = flags != (' ' | (3 << 29));
@@ -57,8 +62,8 @@ fn placeholder(a: A, bytes: *Bytes, o: F.Options) !void {
     if (custom) try little(a, bytes, flags);
     for ([_]F.Amount{ o.width, o.precision }) |count| switch (count) {
         .none => {},
-        .literal => |value| try little(a, bytes, std.math.cast(u16, value) orelse return error.GapFormatCount),
-        .arg => |index| try little(a, bytes, std.math.cast(u16, index) orelse return error.GapFormatCount),
+        .literal => |value| try little(a, bytes, math.cast(u16, value) orelse return error.GapFormatCount),
+        .arg => |index| try little(a, bytes, math.cast(u16, index) orelse return error.GapFormatCount),
     };
 }
 
@@ -67,7 +72,13 @@ fn shared(ts: ty.Types, t: T) !T {
 }
 
 fn size(ts: ty.Types, n: usize) !T {
-    return ts.make(.{ .ct_int = .{ .ty = .usize, .w1 = 0, .w2 = 0, .w3 = 0, .w0 = std.math.cast(u32, n) orelse return error.GapFormatLength } });
+    return ts.make(.{ .ct_int = .{
+        .ty = .usize,
+        .w1 = 0,
+        .w2 = 0,
+        .w3 = 0,
+        .w0 = math.cast(u32, n) orelse return error.GapFormatLength,
+    } });
 }
 
 /// `derefs` references stand between the argument and what the function borrows.
@@ -92,11 +103,13 @@ pub const Plans = struct {
         if (self.finish.get(which)) |d| return d;
         const name = try q.symbol(@tagName(which));
         var found: ?ids.Def = null;
-        for (q.inherentImpls(.{ .def = owner })) |parent| for (q.children(parent)) |item| {
-            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
-            if (found != null) return error.GapAmbiguousFormatBuilder;
-            found = item;
-        };
+        for (q.inherentImpls(.{ .def = owner })) |parent| {
+            for (q.children(parent)) |item| {
+                if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
+                if (found != null) return error.GapAmbiguousFormatBuilder;
+                found = item;
+            }
+        }
         self.finish.put(which, found orelse return error.GapFormatBuilder);
         return found.?;
     }
@@ -111,7 +124,10 @@ pub const Plans = struct {
             const data = try shared(ts, .prim(.str));
             try signature(ts, q, finish, args, &.{ data, t.expr_ty[i] });
             const plan: Plan = .{
-                .template = .{ .constant = .{ .ty = data, .value = .{ .bytes = .{ .text = f.pieces[0].text, .kind = .str } } } },
+                .template = .{ .constant = .{
+                    .ty = data,
+                    .value = .{ .bytes = .{ .text = f.pieces[0].text, .kind = .str } },
+                } },
                 .calls = &.{},
                 .elem = .err,
                 .array = .err,
@@ -126,9 +142,11 @@ pub const Plans = struct {
         // consecutive even when several pieces share a dynamic count.
         var count_slots: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
         var nvalues: u32 = 0;
-        for (f.pieces) |piece| if (piece == .arg) {
-            nvalues = try std.math.add(u32, nvalues, 1);
-        };
+        for (f.pieces) |piece| {
+            if (piece == .arg) {
+                nvalues = try math.add(u32, nvalues, 1);
+            }
+        }
         var bytes: Bytes = .empty;
         var calls: std.ArrayList(Call) = .empty;
         for (f.pieces) |piece| switch (piece) {
@@ -141,7 +159,7 @@ pub const Plans = struct {
                     if (index >= f.args.len) return error.GapFormatIndex;
                     _ = try derefs(ts, t.expr_ty[@backingInt(f.args[index])]);
                     const found = try count_slots.getOrPut(a, index);
-                    if (!found.found_existing) found.value_ptr.* = try std.math.add(u32, nvalues, @intCast(found.index));
+                    if (!found.found_existing) found.value_ptr.* = try math.add(u32, nvalues, @intCast(found.index));
                     count.arg = found.value_ptr.*;
                 }
                 try placeholder(a, &bytes, options);
@@ -161,7 +179,13 @@ pub const Plans = struct {
             const args = try ts.list(&.{.of(.region, .re_erased)});
             try signature(ts, q, def, args, &.{ try shared(ts, .usize), elem });
             const function = try ts.make(.{ .fn_def = .{ .def = def, .args = args } });
-            for (count_slots.keys()) |index| try calls.append(a, .{ .function = function, .index = index, .derefs = try derefs(ts, t.expr_ty[@backingInt(f.args[index])]) });
+            for (count_slots.keys()) |index| {
+                try calls.append(a, .{
+                    .function = function,
+                    .index = index,
+                    .derefs = try derefs(ts, t.expr_ty[@backingInt(f.args[index])]),
+                });
+            }
         }
         try bytes.append(a, 0);
         const n = try size(ts, bytes.items.len);
@@ -171,7 +195,10 @@ pub const Plans = struct {
         const args = try ts.list(&.{ .of(.region, .re_erased), .of(.const_, n), .of(.const_, m) });
         try signature(ts, q, finish, args, &.{ data, try shared(ts, array), t.expr_ty[i] });
         const plan: Plan = .{
-            .template = .{ .constant = .{ .ty = data, .value = .{ .bytes = .{ .text = try q.symbol(bytes.items), .kind = .byte_str } } } },
+            .template = .{ .constant = .{
+                .ty = data,
+                .value = .{ .bytes = .{ .text = try q.symbol(bytes.items), .kind = .byte_str } },
+            } },
             .calls = calls.items,
             .elem = elem,
             .array = array,
@@ -210,9 +237,9 @@ fn borrow(s: anytype, p: g.Place, t: T, o: hir.Origin) anyerror!g.Operand {
 }
 
 fn call(s: anytype, function: T, args: []const g.Operand, d: g.Place, o: hir.Origin) anyerror!void {
-    const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+    const start = math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const len: u32 = @intCast(args.len);
-    _ = try std.math.add(u32, start, len);
+    _ = try math.add(u32, start, len);
     try s.operands.appendSlice(s.a, args);
     try s.invoke(.{ .constant = .{ .ty = function, .value = .zero_sized } }, .{ .start = start, .len = len }, d, o);
 }
@@ -227,10 +254,13 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
         const p = try @import("adjust.zig").borrowed(s, e);
         value.* = try borrow(s, p, s.result(e), s.h.expr_origins[@backingInt(e)]);
     }
-    const array: g.Place = if (s.arrays.get(@fromBackingInt(@as(u32, @intCast(i))))) |l| .of(l) else try s.temp(plan.array, o);
-    const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+    const array: g.Place = if (s.arrays.get(@fromBackingInt(@as(u32, @intCast(i))))) |l|
+        .of(l)
+    else
+        try s.temp(plan.array, o);
+    const start = math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const len: u32 = @intCast(plan.calls.len);
-    _ = try std.math.add(u32, start, len);
+    _ = try math.add(u32, start, len);
     _ = try s.operands.addManyAsSlice(s.a, len);
     for (plan.calls, start..) |c, j| {
         const arg = try s.temp(plan.elem, o);
@@ -244,22 +274,26 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
         const operand = try s.read(plan.elem, arg);
         s.operands.items[j] = operand;
     }
-    try s.assign(array, .{ .aggregate = .{ .kind = .{ .array = plan.elem }, .fields = .{ .start = start, .len = len } } }, o);
+    try s.assign(
+        array,
+        .{ .aggregate = .{ .kind = .{ .array = plan.elem }, .fields = .{ .start = start, .len = len } } },
+        o,
+    );
     try call(s, plan.finish, &.{ plan.template, try borrow(s, array, plan.array, o) }, d, o);
 }
 
 test "rust.flow template byte counts, flags and implicit argument indexes" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var bytes: Bytes = .empty;
     defer bytes.deinit(a);
     try literal(a, &bytes, "hi");
     try placeholder(a, &bytes, .{});
     try placeholder(a, &bytes, .{ .width = .{ .literal = 256 } });
-    try std.testing.expectEqualSlices(u8, &.{ 2, 'h', 'i', 0xc0, 0xc3, 32, 0, 0, 0x68, 0, 1 }, bytes.items);
+    try testing.expectEqualSlices(u8, &.{ 2, 'h', 'i', 0xc0, 0xc3, 32, 0, 0, 0x68, 0, 1 }, bytes.items);
     bytes.clearRetainingCapacity();
     try placeholder(a, &bytes, .{ .precision = .{ .arg = 2 } });
-    try std.testing.expectEqualSlices(u8, &.{ 0xe5, 32, 0, 0, 0x70, 2, 0 }, bytes.items);
+    try testing.expectEqualSlices(u8, &.{ 0xe5, 32, 0, 0, 0x70, 2, 0 }, bytes.items);
     bytes.clearRetainingCapacity();
     try literal(a, &bytes, &@as([128]u8, @splat(33)));
-    try std.testing.expectEqualSlices(u8, &.{ 0x80, 128, 0 }, bytes.items[0..3]);
+    try testing.expectEqualSlices(u8, &.{ 0x80, 128, 0 }, bytes.items[0..3]);
 }

@@ -50,7 +50,12 @@ pub fn computeRpo(allocator: Allocator, func: *const Function, rpo_order: []u32,
         if (info.inst_end > info.inst_start) {
             // Following the next block last places it first in the order.
             const e = func.insts.get(info.inst_end - 1).edges();
-            const target = if (frame.edge == 2) NONE else if (e[1] == NONE) (if (frame.edge == 0) e[0] else NONE) else e[1 - frame.edge];
+            const target = if (frame.edge == 2)
+                NONE
+            else if (e[1] == NONE)
+                (if (frame.edge == 0) e[0] else NONE)
+            else
+                e[1 - frame.edge];
             if (target != NONE) {
                 frame.edge += 1;
                 if (target < n_blocks and !visited.get(target)) {

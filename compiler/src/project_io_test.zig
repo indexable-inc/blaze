@@ -7,8 +7,10 @@ const Failure = @import("store/fail_io.zig").Failure;
 const graph = @import("rust/package/mod.zig");
 const lock = @import("rust/package/project_lock.zig");
 const Package = @import("rust/package/model.zig").Package;
+const heap = std.heap;
 
 const manifest = "name: \"example\"";
+const dep = "dep";
 const old = "dep 0.1.0 " ++ @as([64]u8, @splat('0')) ++ "\n";
 
 test "project.bl reads and discovery either finish or report the failure" {
@@ -24,7 +26,7 @@ fn fallsBack(f: Failure) bool {
 fn openProject(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -46,7 +48,7 @@ test "failed project.bl creation leaves conversion retryable" {
 fn writeProject(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -66,17 +68,17 @@ test "blaze.lock keeps the old file on failed hashing or publication" {
 fn writeLock(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.createDir(t.io, "dep", .default_dir);
+    try tmp.dir.createDir(t.io, dep, .default_dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/lib.rs", .data = "pub fn f() {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const dir = try tmp.dir.realPathFileAlloc(t.io, "dep", a);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, dep, a);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = old });
     // A failed second write must not publish a valid-looking subset.
     const deps = [_]Package{
-        .{ .dir = dir, .name = "dep", .version = "1.0.0" },
+        .{ .dir = dir, .name = dep, .version = "1.0.0" },
         .{ .dir = dir, .name = "other", .version = "2.0.0" },
     };
     var why: []const u8 = "";
@@ -97,17 +99,17 @@ test "blaze.lock preferences distinguish a missing lock from a failed read" {
 fn readLock(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = old });
     const result = lock.preferences(a, io, root);
     if (failure) |f| {
-        if (f.err == error.FileNotFound) return t.expect(!(try result).contains("dep", "0.1.0"));
+        if (f.err == error.FileNotFound) return t.expect(!(try result).contains(dep, "0.1.0"));
         if (!fallsBack(f)) return t.expectError(f.err, result);
     }
-    try t.expect((try result).contains("dep", "0.1.0"));
+    try t.expect((try result).contains(dep, "0.1.0"));
 }
 
 test "project session stops at a failed reply write" {

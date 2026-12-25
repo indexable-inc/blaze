@@ -77,11 +77,41 @@ fn consumers(c: anytype) ![]Consumer {
             .in_out => |o| uses[@backingInt(o.place.unwrap() orelse o.value)] = .{ .direct = .write },
             .in, .const_, .sym, .label => {},
         },
-        .lit, .path, .local, .binary, .assign_pat, .cast, .call, .method, .if_, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .inline_for, .zero_sized, .err => {},
+        .lit,
+        .path,
+        .local,
+        .binary,
+        .assign_pat,
+        .cast,
+        .call,
+        .method,
+        .if_,
+        .loop,
+        .block,
+        .const_block,
+        .break_,
+        .continue_,
+        .return_,
+        .become_,
+        .task_context,
+        .suspend_,
+        .yield_,
+        .closure,
+        .tuple,
+        .array,
+        .repeat,
+        .struct_,
+        .offset_of,
+        .inline_for,
+        .zero_sized,
+        .err,
+        => {},
     };
-    for (b.stmts) |s| if (s == .let) {
-        if (s.let.init.unwrap()) |e| uses[@backingInt(e)] = .{ .pattern = s.let.pat };
-    };
+    for (b.stmts) |s| {
+        if (s == .let) {
+            if (s.let.init.unwrap()) |e| uses[@backingInt(e)] = .{ .pattern = s.let.pat };
+        }
+    }
     return uses;
 }
 

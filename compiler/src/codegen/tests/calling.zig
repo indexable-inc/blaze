@@ -10,7 +10,9 @@ pub const host_abi: Target = ssa.convention.host orelse .sysv;
 
 /// As the code generator that `publish` asks can take it.
 pub fn optimize(a: A, module: *ssa.Module) !void {
-    _ = try @import("../../ir/opt.zig").optimizeModuleWithOptions(a, module, .{ .vectors = @import("../executable.zig").host_vectors });
+    _ = try @import("../../ir/opt.zig").optimizeModuleWithOptions(a, module, .{
+        .vectors = @import("../executable.zig").host_vectors,
+    });
 }
 
 pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
@@ -24,20 +26,23 @@ pub const callable: []const Target = switch (host.cpu.arch) {
     else => &.{},
 };
 
-/// Zig on ARM Darwin passes an f128 as two integers. LLVM, and so rustc, uses a vector register there too.
-/// Zig's own x86-64 generator does not pass an f16 as C does. An f32 takes the same register, and its low bits are the f16.
+/// Zig on ARM Darwin passes an f128 as two integers. LLVM, and so rustc, uses a vector register there too. Zig's own
+/// x86-64 generator does not pass an f16 as C does. An f32 takes the same register, and its low bits are the f16.
 pub fn Passed(comptime T: type) type {
     if (T == f16 and host.zig_backend == .stage2_x86_64) return f32;
     return if (T == f128 and jit.arm_host and host.os.tag.isDarwin()) @Vector(2, u64) else T;
 }
+
 /// Zig returns an f128 in xmm0 on Win64. LLVM, and so rustc, writes it where a hidden first argument points,
 /// as both do for a record of its size.
 pub fn Returned(comptime T: type, comptime target: Target) type {
     return if (T == f128 and target == .win64) extern struct { value: f128 } else Passed(T);
 }
+
 pub fn pass(x: anytype) Passed(@TypeOf(x)) {
     return as(Passed(@TypeOf(x)), x);
 }
+
 pub fn as(comptime T: type, x: anytype) T {
     const X = @TypeOf(x);
     comptime std.debug.assert(@sizeOf(T) == @sizeOf(X) or T == Passed(X) or X == Passed(T));
@@ -65,7 +70,11 @@ pub fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.Ji
         return jit.JitArena.load(a, &image);
     }
     if (comptime host.cpu.arch == .x86_64) {
-        var image = try @import("../x86_64.zig").compileModule(a, module, if (abi == .win64) .native_windows else .native);
+        var image = try @import("../x86_64.zig").compileModule(
+            a,
+            module,
+            if (abi == .win64) .native_windows else .native,
+        );
         defer image.deinit(a);
         return jit.JitArena.load(a, &image);
     }

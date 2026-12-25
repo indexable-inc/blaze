@@ -24,15 +24,27 @@ pub fn find(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, owner: Def, t: 
     var table = infer.Table.init(a, ts, owner.owner());
     table.erased = true;
     var facts: @import("build/facts.zig").Facts = .{};
-    const env = if (t.args == ty.List.no_args) try @import("build/facts.zig").copyBounds(&facts, a, ts, q, owner) else ty.List.no_args;
+    const env = if (t.args == ty.List.no_args)
+        try @import("build/facts.zig").copyBounds(&facts, a, ts, q, owner)
+    else
+        ty.List.no_args;
     var w: Walk(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = env };
     for (t.opaque_defs) |x| if (ts.tag(x.ty) == .coroutine) if (try w.holds(try fold.erase(ts, x.ty))) |d| return d;
     for (t.expr_ty) |x| if (ts.tag(x) == .coroutine) if (try w.holds(try fold.erase(ts, x))) |d| return d;
-    for (t.closures) |x| if (x.task.len != 0) {
-        const tys = ts.items(ts.get(x.signature.sig).sig.tys);
-        const args = ts.get(tys[tys.len - 1].term()).coroutine.args;
-        for (x.task) |made| if (try w.holds(try fold.erase(ts, try ts.make(.{ .coroutine = .{ .def = made.def, .args = args } })))) |d| return d;
-    };
+    for (t.closures) |x| {
+        if (x.task.len != 0) {
+            const tys = ts.items(ts.get(x.signature.sig).sig.tys);
+            const args = ts.get(tys[tys.len - 1].term()).coroutine.args;
+            for (x.task) |made| {
+                if (try w.holds(try fold.erase(
+                    ts,
+                    try ts.make(.{ .coroutine = .{ .def = made.def, .args = args } }),
+                ))) |d| {
+                    return d;
+                }
+            }
+        }
+    }
     return null;
 }
 
@@ -60,6 +72,7 @@ fn Circles(comptime Q: type) type {
             try s.inside.put(s.a, d, false);
             return false;
         }
+
         fn called(s: *S, hidden: Def) anyerror!bool {
             const owner = query.definer(s.q, hidden) orelse return false;
             if (s.q.kind(owner) == .type_alias) {
@@ -72,6 +85,7 @@ fn Circles(comptime Q: type) type {
             while (impls.next()) |i| if ((try s.q.impl(i)).provides(s.q, owner)) |d| if (try s.own(d)) return true;
             return s.own(owner);
         }
+
         fn own(s: *S, d: Def) anyerror!bool {
             const node = s.q.node(d);
             return (node != .item_fn or node.item_fn.body != .none) and try s.from(d);
@@ -123,7 +137,10 @@ fn Walk(comptime Q: type) type {
                 .tuple => |v| try s.any(v.elems),
                 .array => |v| try s.holds(v.elem),
                 .pattern => |v| try s.holds(v.ty),
-                inline .closure, .coroutine_closure => |v| try s.any(try s.given((try s.q.callable(v.def)).captures, v.args)),
+                inline .closure, .coroutine_closure => |v| try s.any(try s.given(
+                    (try s.q.callable(v.def)).captures,
+                    v.args,
+                )),
                 .coroutine => |v| try s.any(try s.given(try s.q.held(v.def), v.args)),
                 .alias => if (try s.value(t)) |known| try s.holds(known) else null,
                 else => unreachable,
@@ -131,13 +148,16 @@ fn Walk(comptime Q: type) type {
             try s.inside.put(s.a, t, false);
             return found;
         }
+
         fn any(s: *S, list: T) anyerror!?Def {
             for (s.ts.items(list)) |x| if (x.sort == .ty) if (try s.holds(x.term())) |d| return d;
             return null;
         }
+
         fn given(s: *S, t: T, args: T) !T {
             return fold.erase(s.ts, try fold.subst(s.ts, t, args));
         }
+
         /// What an alias stands for, or null where only a caller knows.
         fn value(s: *S, t: T) !?T {
             const snap = s.table.snapshot();

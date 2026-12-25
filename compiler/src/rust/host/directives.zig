@@ -3,6 +3,8 @@ const std = @import("std");
 const Env = @import("../package/model.zig").Env;
 const S = []const u8;
 const A = std.mem.Allocator;
+const mem = std.mem;
+const testing = std.testing;
 const List = std.ArrayList(Directive);
 
 pub const Directive = union(enum) {
@@ -69,13 +71,13 @@ const keys = std.StaticStringMap(Key).initComptime(.{
 });
 
 fn pair(text: S) !Env {
-    const i = std.mem.findScalar(u8, text, '=') orelse return error.MissingDirectiveEquals;
+    const i = mem.findScalar(u8, text, '=') orelse return error.MissingDirectiveEquals;
     if (i == 0) return error.EmptyDirectiveKey;
     return .{ .name = text[0..i], .value = text[i + 1 ..] };
 }
 
 fn flags(a: A, out: *List, value: S) !void {
-    var words = std.mem.tokenizeAny(u8, value, std.ascii.whitespace[0..]);
+    var words = mem.tokenizeAny(u8, value, std.ascii.whitespace[0..]);
     while (words.next()) |flag| {
         if (flag.len < 2 or flag[0] != '-' or (flag[1] != 'l' and flag[1] != 'L'))
             return error.ForbiddenBuildScriptFlag;
@@ -88,13 +90,13 @@ fn flags(a: A, out: *List, value: S) !void {
 pub fn parse(a: A, stdout: S) ![]const Directive {
     var out: List = .empty;
     errdefer out.deinit(a);
-    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    var lines = mem.splitScalar(u8, stdout, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "cargo:")) continue;
+        if (!mem.startsWith(u8, line, "cargo:")) continue;
         const modern = line.len > 6 and line[6] == ':';
-        const text = std.mem.trimEnd(u8, line[if (modern) @as(usize, 7) else 6..], std.ascii.whitespace[0..]);
+        const text = mem.trimEnd(u8, line[if (modern) @as(usize, 7) else 6..], std.ascii.whitespace[0..]);
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidDirectiveUtf8;
-        if (std.mem.findScalar(u8, text, 0) != null) return error.NulInDirective;
+        if (mem.findScalar(u8, text, 0) != null) return error.NulInDirective;
         const kv = try pair(text);
         const key = keys.get(kv.name) orelse {
             if (modern) return error.UnknownBuildScriptDirective;
@@ -118,7 +120,19 @@ pub fn parse(a: A, stdout: S) ![]const Directive {
                 .target = @field(@FieldType(LinkArg, "target"), @tagName(target)),
                 .flag = value,
             } },
-            inline .cfg, .check_cfg, .err, .warning, .link_lib, .link_search, .rerun_path, .rerun_env => |tag| @unionInit(Directive, @tagName(tag), value),
+            inline .cfg,
+            .check_cfg,
+            .err,
+            .warning,
+            .link_lib,
+            .link_search,
+            .rerun_path,
+            .rerun_env,
+            => |tag| @unionInit(
+                Directive,
+                @tagName(tag),
+                value,
+            ),
         };
         try out.append(a, directive);
     }
@@ -126,7 +140,7 @@ pub fn parse(a: A, stdout: S) ![]const Directive {
 }
 
 test "rust.host ordered build script stdout" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const actual = try parse(a, "noise\xff\ncargo:rerun-if-changed=src/x\r\n" ++
         \\cargo::rerun-if-env-changed=VAR
         \\cargo::rustc-link-arg=-s
@@ -176,7 +190,7 @@ test "rust.host ordered build script stdout" {
         .{ .metadata = .{ .name = "include", .value = "z" } },
         .{ .metadata = .{ .name = "metadata", .value = "legacy" } },
     };
-    try std.testing.expectEqualDeep(expected, actual);
+    try testing.expectEqualDeep(expected, actual);
 }
 
 test "rust.host malformed build directives discard partial output" {
@@ -190,5 +204,5 @@ test "rust.host malformed build directives discard partial output" {
         .{ "cargo::rustc-env=X=\x00", error.NulInDirective },
         .{ "cargo:warning=\xff", error.InvalidDirectiveUtf8 },
     };
-    for (cases) |case| try std.testing.expectError(case[1], parse(std.testing.allocator, case[0]));
+    for (cases) |case| try testing.expectError(case[1], parse(testing.allocator, case[0]));
 }

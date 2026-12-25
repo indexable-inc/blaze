@@ -3,7 +3,6 @@
 //! and no path from the escape point may reach another direct access.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const cfg = @import("cfg.zig");
 const Escape = @This();
 
 pub const max_escapes = 8;
@@ -13,7 +12,12 @@ block: u32,
 before: u32,
 width: u8,
 
-pub fn findAll(f: *const ssa.Function, tracked: @import("../../fast/bitset.zig").Bitset, scratch: std.mem.Allocator, out: *[max_escapes]Escape) !usize {
+pub fn findAll(
+    f: *const ssa.Function,
+    tracked: @import("../../fast/bitset.zig").Bitset,
+    scratch: std.mem.Allocator,
+    out: *[max_escapes]Escape,
+) !usize {
     const blocks = f.blocks.items;
     if (blocks.len < 2) return 0;
     const ops = f.insts.items(.op);
@@ -29,7 +33,9 @@ pub fn findAll(f: *const ssa.Function, tracked: @import("../../fast/bitset.zig")
     for (ops, lhs) |op, addr| {
         const width = op.accessWidth();
         if (width == 0 or op.isStore()) continue;
-        if (addr >= blocks[0].inst_end or ops[addr] != .stack_alloc or lhs[addr] != width or tracked.get(addr)) continue;
+        if (addr >= blocks[0].inst_end or ops[addr] != .stack_alloc or lhs[addr] != width or tracked.get(addr)) {
+            continue;
+        }
         if (std.mem.findScalar(u32, tried[0..tried_count], addr) != null) continue;
         if (tried_count == tried.len or found == max_escapes) break;
         tried[tried_count] = addr;

@@ -1,5 +1,5 @@
-//! What each body of a crate says by itself: the types that its source leaves out, what it moves and ends and where, its
-//! unsafe parts and the foreign functions it names. It also finds the items whose names only types explain.
+//! What each body of a crate says by itself: the types that its source leaves out, what it moves and ends and where,
+//! its unsafe parts and the foreign functions it names. It also finds the items whose names only types explain.
 const table = @import("fact.zig");
 const std = @import("std");
 const ids = @import("../ids.zig");
@@ -13,7 +13,6 @@ const stored = @import("../body/stored.zig");
 pub const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
-const reuse = @import("../reuse.zig");
 const effects = @import("../mono/effects/reach.zig");
 const editions = @import("../body/written.zig");
 const Certain = @import("../mono/effects/certain.zig").Certain;
@@ -29,6 +28,8 @@ const Database = @import("../session.zig").Database;
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
 
 pub const Claim = struct {
     pub const Kind = enum { requires, ensures, law, no_overflow, no_panic, ends, no_allocation, touches_only, sound };
@@ -135,22 +136,31 @@ pub const Bodies = struct {
     q: *Database.Worker,
     ts: ty.Types,
     effects: effects.Effects,
-    calls: std.ArrayList(Call) = .empty,
-    facts: std.ArrayList(Fact) = .empty,
-    claims: []std.ArrayList(Claim),
+    calls: ArrayList(Call) = .empty,
+    facts: ArrayList(Fact) = .empty,
+    claims: []ArrayList(Claim),
     keep: ?*Keep,
     request: ?table.Request,
-    result: *std.ArrayList(table.Row),
+    result: *ArrayList(table.Row),
     ordinals: std.AutoHashMapUnmanaged(struct { owner: u32, place: table.Place, kind: table.Kind }, u32) = .empty,
     /// Of what is read now.
-    rows: std.ArrayList(Row) = .empty,
+    rows: ArrayList(Row) = .empty,
     /// It has a place that only this run knows.
     loose: bool = false,
     said: @import("../map.zig").Map(u128, void) = .empty,
 
-    /// Reads every body of the crate, one after the other, but for those that an earlier run says the same of. `a` keeps
-    /// the facts.
-    pub fn of(a: A, backing: A, db: *Database, uses: *Uses, kept: ?*Keep, claims: []std.ArrayList(Claim), request: ?table.Request, result: *std.ArrayList(table.Row)) ![]Fact {
+    /// Reads every body of the crate, one after the other, but for those that an earlier run says the same of. `a`
+    /// keeps the facts.
+    pub fn of(
+        a: A,
+        backing: A,
+        db: *Database,
+        uses: *Uses,
+        kept: ?*Keep,
+        claims: []ArrayList(Claim),
+        request: ?table.Request,
+        result: *ArrayList(table.Row),
+    ) ![]Fact {
         const o = uses.o;
         const c = o.c;
         var q = db.worker(a, 0);
@@ -169,7 +179,18 @@ pub const Bodies = struct {
             k.walk.ts = ts;
             q.reads = k.reads;
         }
-        var b: Bodies = .{ .a = a, .claims = claims, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .request = request, .result = result, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null } };
+        var b: Bodies = .{
+            .a = a,
+            .claims = claims,
+            .o = o,
+            .uses = uses,
+            .q = &q,
+            .ts = ts,
+            .keep = kept,
+            .request = request,
+            .result = result,
+            .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = if (kept) |k| k.memo() else null },
+        };
         q.current = c.options.id;
         q.buildWholeIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -188,8 +209,22 @@ pub const Bodies = struct {
                 continue;
             }
             switch (kind) {
-                .struct_, .union_, .enum_ => if (o.by_def.contains(d) and @import("../items/generics.zig").modes(&q, d)) try b.ask(.head, scratch.allocator(), &cache, d),
-                .fn_, .assoc_fn, .impl, .const_, .assoc_const, .static, .trait, .foreign_mod => if (o.by_def.contains(d)) try b.ask(.head, scratch.allocator(), &cache, d),
+                .struct_, .union_, .enum_ => if (o.by_def.contains(d) and @import("../items/generics.zig").modes(&q, d))
+                    try b.ask(.head, scratch.allocator(), &cache, d),
+                .fn_,
+                .assoc_fn,
+                .impl,
+                .const_,
+                .assoc_const,
+                .static,
+                .trait,
+                .foreign_mod,
+                => if (o.by_def.contains(d)) try b.ask(
+                    .head,
+                    scratch.allocator(),
+                    &cache,
+                    d,
+                ),
                 else => {},
             }
             if (hasBody(c, d, kind)) try b.ask(.body, scratch.allocator(), &cache, d);
@@ -198,7 +233,13 @@ pub const Bodies = struct {
         if (request != null) return b.facts.items;
         for (c.tests) |d| {
             const ignored = @import("../names/stability.zig").attribute(c, d, "ignore") != null;
-            try b.facts.append(a, .{ .owner = o.index(d), .name = .@"test", .at = null, .value = if (ignored) "ignore" else "", .turn = @intCast(b.facts.items.len) });
+            try b.facts.append(a, .{
+                .owner = o.index(d),
+                .name = .@"test",
+                .at = null,
+                .value = if (ignored) "ignore" else "",
+                .turn = @intCast(b.facts.items.len),
+            });
         }
         std.mem.sort(Fact, b.facts.items, {}, Fact.before);
         return b.facts.items;
@@ -213,7 +254,10 @@ pub const Bodies = struct {
         const owner = b.o.index(d);
         // Where a macro gave it, what a person wrote is in the call.
         const outer = b.o.homes[@backingInt(b.o.c.column(d, .place).buffer)].outer;
-        const around = [_]u32{ owner, if (outer) |x| b.o.owner(x.buffer, @backingInt(b.o.c.ast(x.buffer).token(x.node))) else owner };
+        const around = [_]u32{
+            owner,
+            if (outer) |x| b.o.owner(x.buffer, @backingInt(b.o.c.ast(x.buffer).token(x.node))) else owner,
+        };
         const list = around[0..if (around[0] == around[1]) 1 else 2];
         const name = k.key(what, d, b.request);
         if (try k.take([]const Row, name, list, &b.effects)) |rows| return b.apply(rows);
@@ -263,12 +307,27 @@ pub const Bodies = struct {
                     const token = declaration.extent.name.unwrap() orelse continue;
                     const key = (@as(u128, callee_index) << 64) | @backingInt(Name.named_arguments);
                     if ((try b.said.getOrPut(b.a, key)).found_existing) continue;
-                    try b.facts.append(b.a, .{ .owner = callee_index, .name = x.name, .at = b.bytes(callee_index, @backingInt(token) - declaration.extent.first), .value = "use named parameters", .why = "a call passes a boolean or repeated literal type", .turn = @intCast(b.facts.items.len) });
+                    try b.facts.append(b.a, .{
+                        .owner = callee_index,
+                        .name = x.name,
+                        .at = b.bytes(callee_index, @backingInt(token) - declaration.extent.first),
+                        .value = "use named parameters",
+                        .why = "a call passes a boolean or repeated literal type",
+                        .turn = @intCast(b.facts.items.len),
+                    });
                     continue;
                 }
                 const owner = @backingInt(x.owner);
                 const value_text = try b.shown(x.value);
-                const f: Fact = .{ .owner = owner, .name = x.name, .at = b.bytes(owner, x.token), .value = value_text, .why = try b.shown(x.why), .known = x.known, .turn = @intCast(b.facts.items.len) };
+                const f: Fact = .{
+                    .owner = owner,
+                    .name = x.name,
+                    .at = b.bytes(owner, x.token),
+                    .value = value_text,
+                    .why = try b.shown(x.why),
+                    .known = x.known,
+                    .turn = @intCast(b.facts.items.len),
+                };
                 if (x.once) {
                     var h: @import("../types/digest.zig").Quick = .{};
                     h.word(owner);
@@ -278,7 +337,9 @@ pub const Bodies = struct {
                     if ((try b.said.getOrPut(b.a, h.end())).found_existing) continue;
                 }
                 try b.facts.append(b.a, f);
-                if (f.name == .unsafe) try b.claims[owner].append(b.a, .{ .kind = .sound, .at = f.at, .site = f.value });
+                if (f.name == .unsafe) {
+                    try b.claims[owner].append(b.a, .{ .kind = .sound, .at = f.at, .site = f.value });
+                }
             },
             .automatic => |x| {
                 const list = &b.claims[@backingInt(x.owner)];
@@ -291,7 +352,13 @@ pub const Bodies = struct {
                     });
                 }
             },
-            .call => |x| try b.calls.append(b.a, .{ .owner = @backingInt(x.owner), .at = b.bytes(@backingInt(x.owner), x.token), .site = x.site, .node = if (x.node) |n| @backingInt(n) else null, .why = try b.shown(x.why) }),
+            .call => |x| try b.calls.append(b.a, .{
+                .owner = @backingInt(x.owner),
+                .at = b.bytes(@backingInt(x.owner), x.token),
+                .site = x.site,
+                .node = if (x.node) |n| @backingInt(n) else null,
+                .why = try b.shown(x.why),
+            }),
             .uses => |x| try b.uses.add(@backingInt(x.owner), x.hidden, x.target),
             .word => |x| {
                 const at = &o.definitions[@backingInt(x.owner)];
@@ -306,18 +373,33 @@ pub const Bodies = struct {
     fn publish(b: *Bodies, owner: u32, place: table.Place, v: table.Value) !void {
         const count = try b.ordinals.getOrPut(b.a, .{ .owner = owner, .place = place, .kind = v });
         if (!count.found_existing) count.value_ptr.* = 0;
-        try b.result.append(b.a, .{ .definition = b.o.definitions[owner].id, .place = place, .value = v, .ordinal = count.value_ptr.* });
+        try b.result.append(b.a, .{
+            .definition = b.o.definitions[owner].id,
+            .place = place,
+            .value = v,
+            .ordinal = count.value_ptr.*,
+        });
         count.value_ptr.* += 1;
     }
 
     fn site(b: *const Bodies, owner: u32, at: hir.Origin) table.Place {
         const root = b.o.definitions[owner].place;
-        const node = if (root.buffer == at.place.buffer) at.place.node else (b.o.homes[@backingInt(at.place.buffer)].outer orelse return .{}).node;
-        return .{ .node = @as(i64, @backingInt(node)) - @backingInt(root.node), .token = b.position(owner, at.place.buffer, @backingInt(at.token)) };
+        const node = if (root.buffer == at.place.buffer)
+            at.place.node
+        else
+            (b.o.homes[@backingInt(at.place.buffer)].outer orelse return .{}).node;
+        return .{
+            .node = @as(i64, @backingInt(node)) - @backingInt(root.node),
+            .token = b.position(owner, at.place.buffer, @backingInt(at.token)),
+        };
     }
 
     fn detail(b: *Bodies, owner: u32, at: hir.Origin, v: table.Value) !void {
-        try b.rows.append(b.a, .{ .detail = .{ .owner = @fromBackingInt(owner), .place = b.site(owner, at), .value = v } });
+        try b.rows.append(b.a, .{ .detail = .{
+            .owner = @fromBackingInt(owner),
+            .place = b.site(owner, at),
+            .value = v,
+        } });
     }
 
     fn shown(b: *Bodies, x: Text) !S {
@@ -332,12 +414,19 @@ pub const Bodies = struct {
     }
 
     fn unread(b: *Bodies, d: Def, part: S, why: S) !void {
-        try b.rows.append(b.a, .{ .unread = .{ .owner = @fromBackingInt(b.o.index(d)), .why = try std.fmt.allocPrint(b.a, "{s}: {s}", .{ part, why }) } });
+        try b.rows.append(b.a, .{ .unread = .{
+            .owner = @fromBackingInt(b.o.index(d)),
+            .why = try fmt.allocPrint(b.a, "{s}: {s}", .{ part, why }),
+        } });
     }
 
     /// The item around a token uses the one that `d` is a part of.
     fn target(b: *Bodies, buffer: ids.Buffer, token: u32, d: Def) !void {
-        try b.rows.append(b.a, .{ .uses = .{ .owner = @fromBackingInt(b.o.owner(buffer, token)), .hidden = b.o.hidden(buffer, token), .target = d } });
+        try b.rows.append(b.a, .{ .uses = .{
+            .owner = @fromBackingInt(b.o.owner(buffer, token)),
+            .hidden = b.o.hidden(buffer, token),
+            .target = d,
+        } });
     }
 
     fn meant(b: *Bodies, buffer: ids.Buffer, token: u32, d: ?Def, shorthand: bool) !void {
@@ -349,7 +438,12 @@ pub const Bodies = struct {
             b.loose = true;
             return b.uses.mark(at, d, shorthand);
         }
-        try b.rows.append(b.a, .{ .word = .{ .owner = @fromBackingInt(owner), .token = at.token - x.extent.first, .means = d orelse .none, .shorthand = shorthand } });
+        try b.rows.append(b.a, .{ .word = .{
+            .owner = @fromBackingInt(owner),
+            .token = at.token - x.extent.first,
+            .means = d orelse .none,
+            .shorthand = shorthand,
+        } });
     }
 
     fn one(b: *Bodies, scratch: A, cache: *flows.Cache, d: Def) !void {
@@ -396,37 +490,71 @@ pub const Bodies = struct {
         if (b.request) |r| {
             if (r.wants(.failure)) {
                 if (stored.failure(q, b.ts, output)) |failure| {
-                    try b.rows.append(b.a, .{ .detail = .{ .owner = @fromBackingInt(owner), .place = .{}, .value = .{ .failure = .{ .name = try b.typeText(failure) } } } });
+                    try b.rows.append(b.a, .{ .detail = .{
+                        .owner = @fromBackingInt(owner),
+                        .place = .{},
+                        .value = .{ .failure = .{ .name = try b.typeText(failure) } },
+                    } });
                 }
                 for (x.h.exprs, x.h.expr_origins, x.t.expr_ty) |node, at, t| {
                     if (node != .call and node != .method) continue;
-                    if (stored.failure(q, b.ts, t)) |failure| try b.detail(owner, at, .{ .failure = .{ .name = try b.typeText(failure) } });
+                    if (stored.failure(q, b.ts, t)) |failure| {
+                        try b.detail(owner, at, .{ .failure = .{ .name = try b.typeText(failure) } });
+                    }
                 }
             }
             if (r.kind == .failure) return;
         }
         const follow = if (b.request) |r| r.wants(.target) or r.wants(.effect) else true;
         // The compiler runs a constant, not the program.
-        const env: ?ty.Term = if (follow and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) try b.effects.given(d) else null;
-        var children: std.ArrayList(g.Body) = .empty;
-        var seen: flows.Observations = .{ .want_checks = if (b.request) |r| r.wants(.check) else false, .want_ranges = if (b.request) |r| r.wants(.range) else false };
-        switch (try flows.observed(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole, if (seen.want_ranges or seen.want_checks) &seen else null)) {
+        const env: ?ty.Term = if (follow and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn))
+            try b.effects.given(d)
+        else
+            null;
+        var children: ArrayList(g.Body) = .empty;
+        var seen: flows.Observations = .{
+            .want_checks = if (b.request) |r| r.wants(.check) else false,
+            .want_ranges = if (b.request) |r| r.wants(.range) else false,
+        };
+        switch (try flows.observed(
+            scratch,
+            b.ts,
+            q,
+            cache,
+            &x.h,
+            &x.t,
+            try types.fold.erase(b.ts, output),
+            q.db.crates.inReuseKey()[d.crate].options.edition,
+            true,
+            &children,
+            .whole,
+            if (seen.want_ranges or seen.want_checks) &seen else null,
+        )) {
             .fault => |f| return b.lost(d, @tagName(f.code)),
             .body => |*body| try b.graph(scratch, owner, env, body),
         }
         for (seen.removed.items) |gone| try b.detail(owner, gone.at, .{ .check = .{
             .operation = gone.operation,
             .state = .gone,
-            .reason = if (gone.unreachable_path) "unreachable path" else "range proof established the expected condition",
+            .reason = if (gone.unreachable_path)
+                "unreachable path"
+            else
+                "range proof established the expected condition",
         } });
-        for (seen.ranges.items) |x_range| try b.detail(owner, x_range.at, .{ .range = .{ .min = x_range.lo, .max = x_range.hi } });
+        for (seen.ranges.items) |x_range| {
+            try b.detail(owner, x_range.at, .{ .range = .{ .min = x_range.lo, .max = x_range.hi } });
+        }
         for (children.items) |*child| try b.graph(scratch, owner, env, child);
     }
 
     fn implementation(b: *Bodies, scratch: A, owner: u32, d: Def) !void {
         for (try flows.contracts.obligations(b.a, scratch, b.ts, b.q, d)) |o| {
             b.loose = true;
-            var claim: Claim = .{ .kind = .law, .declaration = try b.o.names.get(o.declaration), .clause = o.finding.index };
+            var claim: Claim = .{
+                .kind = .law,
+                .declaration = try b.o.names.get(o.declaration),
+                .clause = o.finding.index,
+            };
             claim.decide(o.finding, o.assumes);
             try b.claims[owner].append(b.a, claim);
         }
@@ -481,7 +609,13 @@ pub const Bodies = struct {
         };
         for (h.pats, h.pat_origins, t.pat_resolution, t.pat_ty) |*node, at, means, record_type| {
             try b.word(at, .path, means);
-            if (node.* != .struct_ or means != .variant or b.ts.tag(record_type) != .adt or b.ts.flags(record_type).has_err) continue;
+            if (node.* != .struct_ or
+                means != .variant or
+                b.ts.tag(record_type) != .adt or
+                b.ts.flags(record_type).has_err)
+            {
+                continue;
+            }
             const d = b.ts.get(record_type).adt.def;
             if (d.isMade()) continue;
             const v = (try b.q.adt(d)).variants[means.variant];
@@ -496,7 +630,13 @@ pub const Bodies = struct {
     }
 
     /// Lowering preserves active label order. Only the checker supplies a field index.
-    fn labels(b: *Bodies, comptime tag: @import("../syntax/tree.zig").Tag, at: hir.Origin, fields: []const Def, indices: []const u32) !void {
+    fn labels(
+        b: *Bodies,
+        comptime tag: @import("../syntax/tree.zig").Tag,
+        at: hir.Origin,
+        fields: []const Def,
+        indices: []const u32,
+    ) !void {
         const buffer = at.place.buffer;
         const tree = b.o.c.ast(buffer);
         if (tree.tag(at.place.node) != tag) return;
@@ -570,13 +710,21 @@ pub const Bodies = struct {
             else => return false,
         };
         for (tree.list(args)) |node| {
-            if (tree.tag(node) == .expr_struct_field and tree.as(.expr_struct_field, node).value == arg.place.node) return true;
+            if (tree.tag(node) == .expr_struct_field and tree.as(.expr_struct_field, node).value == arg.place.node) {
+                return true;
+            }
         }
         return false;
     }
 
     /// Whether the reader of a call cannot tell which parameter a literal is for.
-    fn ambiguous(b: *const Bodies, h: *const hir.Body, t: *const typed.Typed, call: hir.Origin, args: hir.Range(hir.Expr)) bool {
+    fn ambiguous(
+        b: *const Bodies,
+        h: *const hir.Body,
+        t: *const typed.Typed,
+        call: hir.Origin,
+        args: hir.Range(hir.Expr),
+    ) bool {
         const values = h.list(args);
         for (values, 0..) |arg, i| {
             const j = @backingInt(arg);
@@ -584,7 +732,9 @@ pub const Bodies = struct {
             if (h.exprs[j].lit == .bool) return true;
             for (values[0..i]) |prior| {
                 const k = @backingInt(prior);
-                if (h.exprs[k] == .lit and t.expr_ty[k] == t.expr_ty[j] and !b.isNamed(call, h.expr_origins[k])) return true;
+                if (h.exprs[k] == .lit and t.expr_ty[k] == t.expr_ty[j] and !b.isNamed(call, h.expr_origins[k])) {
+                    return true;
+                }
             }
         }
         return false;
@@ -619,7 +769,11 @@ pub const Bodies = struct {
     fn pattern(b: *Bodies, owner: u32, h: *const hir.Body, t: *const typed.Typed, p: hir.Pat) !void {
         if (try b.binds(owner, h, t, p)) return;
         const i = @backingInt(p);
-        if (h.pats[i] == .err or b.uses.source(h.pat_origins[i].place.buffer, @backingInt(h.pat_origins[i].token)) == null) return;
+        if (h.pats[i] == .err or
+            b.uses.source(h.pat_origins[i].place.buffer, @backingInt(h.pat_origins[i].token)) == null)
+        {
+            return;
+        }
         try b.say(owner, .type, h.pat_origins[i], try b.typeText(t.pat_ty[i]));
     }
 
@@ -632,10 +786,18 @@ pub const Bodies = struct {
                 any = true;
                 const at = h.pat_origins[i];
                 const tree = b.o.c.ast(at.place.buffer);
-                const token = if (tree.tag(at.place.node) == .pat_bind) tree.as(.pat_bind, at.place.node).name else at.token;
+                const token = if (tree.tag(at.place.node) == .pat_bind)
+                    tree.as(.pat_bind, at.place.node).name
+                else
+                    at.token;
                 // A name that a macro added is not in this crate's text.
                 if (b.uses.source(at.place.buffer, @backingInt(token)) != null)
-                    try b.say(owner, .type, .{ .place = at.place, .token = token }, try b.typeText(t.local_ty[@backingInt(x.local)]));
+                    try b.say(
+                        owner,
+                        .type,
+                        .{ .place = at.place, .token = token },
+                        try b.typeText(t.local_ty[@backingInt(x.local)]),
+                    );
                 if (x.sub.unwrap()) |sub| _ = try b.binds(owner, h, t, sub);
             },
             .ref => |x| any = try b.binds(owner, h, t, x.pat),
@@ -673,19 +835,24 @@ pub const Bodies = struct {
         for (try effects.walk(scratch, body, null)) |n| {
             const block = body.blocks[n];
             const statements = block.statements;
-            for (body.statements[statements.start..][0..statements.len], body.statement_origins[statements.start..][0..statements.len]) |*s, at| switch (s.*) {
-                .assign => |x| try b.value(owner, body, x.value, at),
-                .copy_nonoverlapping => |x| for ([_]g.Operand{ x.from, x.to, x.count }) |y| try b.operand(owner, body, y, at),
-                .assume => |x| try b.operand(owner, body, x, at),
-                .set_discriminant, .storage_live, .storage_dead, .fake_read, .ascribe, .mention => {},
-            };
+            for (body.statements[statements.start..][0..statements.len], body.statement_origins[statements.start..][0..statements.len]) |*s, at| {
+                switch (s.*) {
+                    .assign => |x| try b.value(owner, body, x.value, at),
+                    .copy_nonoverlapping => |x| for ([_]g.Operand{ x.from, x.to, x.count }) |y|
+                        try b.operand(owner, body, y, at),
+                    .assume => |x| try b.operand(owner, body, x, at),
+                    .set_discriminant, .storage_live, .storage_dead, .fake_read, .ascribe, .mention => {},
+                }
+            }
             switch (block.terminator) {
                 inline .call, .tail_call => |x| {
                     if (b.request) |r| {
                         if (r.wants(.allocation)) {
                             if (effects.direct(b.ts, x.callee)) |t| {
                                 const d = b.ts.get(t).fn_def.def;
-                                if (!d.isMade() and effects.allocator(b.q, d)) try b.detail(owner, block.origin, .{ .allocation = .{} });
+                                if (!d.isMade() and effects.allocator(b.q, d)) {
+                                    try b.detail(owner, block.origin, .{ .allocation = .{} });
+                                }
                             }
                         }
                     }
@@ -704,7 +871,11 @@ pub const Bodies = struct {
                         } else .{ .text = if (x.callee == .constant) "assembly" else "a function pointer" };
                         try b.rows.append(b.a, .{ .call = .{
                             .owner = @fromBackingInt(owner),
-                            .token = b.position(owner, block.origin.place.buffer, @backingInt(b.operation(block.origin))),
+                            .token = b.position(
+                                owner,
+                                block.origin.place.buffer,
+                                @backingInt(b.operation(block.origin)),
+                            ),
                             .site = b.site(owner, block.origin),
                             .node = if (callee) |t| try b.effects.node(t, known) else null,
                             .why = reason,
@@ -716,7 +887,7 @@ pub const Bodies = struct {
                     const t = try g.placeType(b.ts, body.locals, body.projections, x.place);
                     const local = body.locals[@backingInt(x.place.local)];
                     const what = if (local.name == .empty)
-                        try std.fmt.allocPrint(b.a, "temporary {s}", .{try b.typeText(t)})
+                        try fmt.allocPrint(b.a, "temporary {s}", .{try b.typeText(t)})
                     else
                         try b.placeText(body, x.place);
                     // The end of a block is where its last brace is.
@@ -728,20 +899,36 @@ pub const Bodies = struct {
                         if (r.wants(.end)) try b.detail(owner, at, .{ .end = .{ .value = what } });
                     } else try b.say(owner, .drop, at, what);
                     if (env) |known| {
-                        const node: ?Node = switch (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) {
+                        const node: ?Node = switch (try b.effects.ending(
+                            scratch,
+                            t,
+                            known,
+                            if (x.shell) glue.End.shell else .whole,
+                        )) {
                             .nothing => continue,
                             .unknown => null,
                             .node => |i| i,
                         };
-                        try b.rows.append(b.a, .{ .call = .{ .owner = @fromBackingInt(owner), .token = b.position(owner, at.place.buffer, end), .site = b.site(owner, at), .node = node, .why = .{ .text = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) } } });
+                        try b.rows.append(b.a, .{ .call = .{
+                            .owner = @fromBackingInt(owner),
+                            .token = b.position(owner, at.place.buffer, end),
+                            .site = b.site(owner, at),
+                            .node = node,
+                            .why = .{ .text = try fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) },
+                        } });
                     }
                 },
                 .assert => |x| {
                     if (b.request) |r| {
                         if (r.wants(.check)) try b.detail(owner, block.origin, .{ .check = .{
-                            .operation = if (x.message == .overflow) @tagName(x.message.overflow) else @tagName(x.message),
+                            .operation = if (x.message == .overflow)
+                                @tagName(x.message.overflow)
+                            else
+                                @tagName(x.message),
                             .state = .stays,
-                            .reason = if (x.message == .bounds and @hasDecl(@import("root"), "keep_bounds") and @import("root").keep_bounds)
+                            .reason = if (x.message == .bounds and
+                                @hasDecl(@import("root"), "keep_bounds") and
+                                @import("root").keep_bounds)
                                 "audit build retains bounds checks"
                             else if (flows.proves(b.q, body.owner, b.o.c.options.edition))
                                 "flow could not establish the condition"
@@ -755,19 +942,39 @@ pub const Bodies = struct {
                         try b.detail(owner, block.origin, .{ .effect = .panics });
                         continue;
                     }
-                    try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
-                        .bounds => "index out of bounds",
-                        .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}{s}", .{ op, if (editions.stops(b.q, body.owner)) "" else ", where checked" }),
-                        .overflow_neg => if (editions.stops(b.q, body.owner)) "overflow of neg" else "overflow of neg, where checked",
-                        .div_by_zero => "division by zero",
-                        .rem_by_zero => "remainder by zero",
-                        .misaligned => "misaligned pointer",
-                        .null_pointer => "null pointer",
-                        .invalid_enum => "invalid enum value",
-                        .resumed => "resumed after its end",
-                    });
+                    try b.say(
+                        owner,
+                        .panics,
+                        .{ .place = block.origin.place, .token = b.operation(block.origin) },
+                        switch (x.message) {
+                            .bounds => "index out of bounds",
+                            .overflow => |op| try fmt.allocPrint(b.a, "overflow of {t}{s}", .{
+                                op,
+                                if (editions.stops(b.q, body.owner)) "" else ", where checked",
+                            }),
+                            .overflow_neg => if (editions.stops(b.q, body.owner))
+                                "overflow of neg"
+                            else
+                                "overflow of neg, where checked",
+                            .div_by_zero => "division by zero",
+                            .rem_by_zero => "remainder by zero",
+                            .misaligned => "misaligned pointer",
+                            .null_pointer => "null pointer",
+                            .invalid_enum => "invalid enum value",
+                            .resumed => "resumed after its end",
+                        },
+                    );
                 },
-                .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
+                .goto,
+                .switch_int,
+                .return_,
+                .unwind_resume,
+                .unwind_terminate,
+                .unreachable_,
+                .canceled,
+                .false_edge,
+                .false_unwind,
+                => {},
             }
         }
     }
@@ -780,7 +987,8 @@ pub const Bodies = struct {
                 try b.operand(owner, body, y.lhs, at);
                 try b.operand(owner, body, y.rhs, at);
             },
-            .aggregate => |y| for (body.operands[y.fields.start..][0..y.fields.len]) |z| try b.operand(owner, body, z, at),
+            .aggregate => |y| for (body.operands[y.fields.start..][0..y.fields.len]) |z|
+                try b.operand(owner, body, z, at),
             .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
         }
     }
@@ -807,16 +1015,18 @@ pub const Bodies = struct {
             if (b.request) |r| {
                 var cause: []const table.Key = &.{};
                 if (r.wants(.target) or r.wants(.effect)) {
-                    if (call.site) |place| if (call.node) |n| {
-                        const d = b.effects.owns.items[n].target;
-                        if (d != Def.none and !d.isMade()) {
-                            const name = try b.o.names.get(id.itemOf(b.o.c, d));
-                            try b.publish(call.owner, place, .{ .target = .{ .definition = name } });
-                            const last = b.result.items.len - 1;
-                            if (r.wants(.effect)) cause = try b.a.dupe(table.Key, &.{b.result.items[last].key()});
-                            if (!r.wants(.target)) b.result.items.len = last;
+                    if (call.site) |place| {
+                        if (call.node) |n| {
+                            const d = b.effects.owns.items[n].target;
+                            if (d != Def.none and !d.isMade()) {
+                                const name = try b.o.names.get(id.itemOf(b.o.c, d));
+                                try b.publish(call.owner, place, .{ .target = .{ .definition = name } });
+                                const last = b.result.items.len - 1;
+                                if (r.wants(.effect)) cause = try b.a.dupe(table.Key, &.{b.result.items[last].key()});
+                                if (!r.wants(.target)) b.result.items.len = last;
+                            }
                         }
-                    };
+                    }
                 }
                 if (r.wants(.effect)) {
                     const found: effects.Rows = if (call.node) |n| rows[n] else .{ .perhaps = effects.all };
@@ -830,7 +1040,9 @@ pub const Bodies = struct {
                 }
                 continue;
             }
-            if (call.node) |n| if ((try told.getOrPut(b.a, .{ .owner = call.owner, .node = n })).found_existing) continue;
+            if (call.node) |n| {
+                if ((try told.getOrPut(b.a, .{ .owner = call.owner, .node = n })).found_existing) continue;
+            }
             const r: effects.Rows = if (call.node) |n| rows[n] else .{ .perhaps = effects.all };
             var more = false;
             for (std.enums.values(symbols.Effect)) |e| {
@@ -854,11 +1066,19 @@ pub const Bodies = struct {
     }
 
     fn add(b: *Bodies, call: Call, name: Name, text: S, known: bool) !void {
-        try b.facts.append(b.a, .{ .owner = call.owner, .name = name, .at = call.at, .value = text, .why = call.why, .known = known, .turn = @intCast(b.facts.items.len) });
+        try b.facts.append(b.a, .{
+            .owner = call.owner,
+            .name = name,
+            .at = call.at,
+            .value = text,
+            .why = call.why,
+            .known = known,
+            .turn = @intCast(b.facts.items.len),
+        });
     }
 
     fn placeText(b: *Bodies, body: *const g.Body, p: g.Place) !S {
-        var text: std.ArrayList(u8) = .empty;
+        var text: ArrayList(u8) = .empty;
         try text.appendSlice(b.a, b.o.c.text(body.locals[@backingInt(p.local)].name));
         for (body.projection(p)) |step| switch (step) {
             .deref => try text.appendSlice(b.a, ".*"),
@@ -884,8 +1104,15 @@ pub const Bodies = struct {
     fn say(b: *Bodies, owner: u32, name: Name, at: hir.Origin, text: S) !void {
         return b.fact(owner, name, at, .{ .text = text });
     }
+
     fn fact(b: *Bodies, owner: u32, name: Name, at: hir.Origin, what: Text) !void {
-        try b.rows.append(b.a, .{ .fact = .{ .owner = @fromBackingInt(owner), .name = name, .token = b.position(owner, at.place.buffer, @backingInt(at.token)), .value = what, .once = true } });
+        try b.rows.append(b.a, .{ .fact = .{
+            .owner = @fromBackingInt(owner),
+            .name = name,
+            .token = b.position(owner, at.place.buffer, @backingInt(at.token)),
+            .value = what,
+            .once = true,
+        } });
     }
 
     /// The word that does something: the name of a method or an operator. Else where the expression begins.

@@ -51,8 +51,8 @@ const Domain = struct {
     }
 };
 
-/// The function that an entry of a vtable leads to, if `sum` adds the distance that is stored there to where it is stored.
-/// So a call through `&dyn Trait` whose type is known after all is a call of one function.
+/// The function that an entry of a vtable leads to, if `sum` adds the distance that is stored there to where it is
+/// stored. So a call through `&dyn Trait` whose type is known after all is a call of one function.
 fn method(m: *const ssa.Module, f: *const ssa.Function, sum: Id) ?u32 {
     const address = Address.of(f, sum) orelse return null;
     if (address.scale != 1) return null;
@@ -113,7 +113,15 @@ pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
                 op.* = .call;
                 f.insts.items(.aux)[i] = target;
                 count += 1;
-            } else if (speculate and candidate == null and f.insts.items(.ty)[f.insts.items(.aux)[i]] == .ptr and !f.unwinds(i) and id != target and f.insts.len <= 4096 and callee.insts.len <= 155 and callee.blocks.items.len != 0) {
+            } else if (speculate and
+                candidate == null and
+                f.insts.items(.ty)[f.insts.items(.aux)[i]] == .ptr and
+                !f.unwinds(i) and
+                id != target and
+                f.insts.len <= 4096 and
+                callee.insts.len <= 155 and
+                callee.blocks.items.len != 0)
+            {
                 candidate = .{ .site = i, .target = target };
             }
         }
@@ -192,7 +200,13 @@ fn guard(a: Allocator, f: *ssa.Function, site: usize, target: u32) !void {
             start = @intCast(out.insts.len);
             try out.insts.append(a, .{ .op = .block, .ty = .void, .aux = base + 3 });
             if (valued) {
-                try out.insts.append(a, .{ .op = .phi, .ty = call.ty, .lhs = @intCast(out.phi_incomings.items.len), .rhs = 2, .aux = base + 3 });
+                try out.insts.append(a, .{
+                    .op = .phi,
+                    .ty = call.ty,
+                    .lhs = @intCast(out.phi_incomings.items.len),
+                    .rhs = 2,
+                    .aux = base + 3,
+                });
                 try out.phi_incomings.appendSlice(a, &arms);
             }
         }
@@ -208,32 +222,34 @@ test "a method that comes from a constant vtable is called by name" {
     const a = t.allocator;
     // Which entry the distance is read from, and to which the program adds it.
     // The number of that place is added to the start of the constants, or at last.
-    for ([_][2]u32{ .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 } }) |entry| for ([_]bool{ false, true }) |last| {
-        var m: ssa.Module = .{};
-        defer m.deinit(a);
-        for ([_][]const u8{ "drop", "write" }) |name| {
-            var g = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
-            defer g.deinit();
-            g.switchToBlock(try g.createBlock());
-            try g.ret(try g.param(0));
-            _ = try m.addFunction(a, try g.finish());
+    for ([_][2]u32{ .{ 0, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 } }) |entry| {
+        for ([_]bool{ false, true }) |last| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            for ([_][]const u8{ "drop", "write" }) |name| {
+                var g = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+                defer g.deinit();
+                g.switchToBlock(try g.createBlock());
+                try g.ret(try g.param(0));
+                _ = try m.addFunction(a, try g.finish());
+            }
+            const table = try m.addVtable(a, &@as([16]u8, @splat(0)), &.{ 0, 1 });
+            var b = try ssa.SsaBuilder.init(a, "calls", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const base = try b.reinterpret(try b.strPtr(table, 24), .u64);
+            const by = try b.constU64(32);
+            const far = try b.asr(try b.shl(try b.load32(base, 16 + 4 * entry[0]), by), by);
+            const place = try b.constU64(16 + 4 * entry[1]);
+            const to = if (last) try b.add(try b.add(base, far), place) else try b.add(try b.add(base, place), far);
+            try b.ret(try b.callIndirect(to, .u64, &.{try b.param(0)}));
+            const id = try m.addFunction(a, try b.finish());
+            const known = entry[0] == entry[1] and entry[0] < 2;
+            try t.expectEqual(@intFromBool(known), try run(a, &m, id));
+            const f = &m.functions.items[id];
+            const call = std.mem.findScalar(ssa.Op, f.insts.items(.op), .call);
+            try t.expectEqual(known, call != null);
+            if (call) |i| try t.expectEqual(entry[0], f.insts.items(.aux)[i]);
         }
-        const table = try m.addVtable(a, &@as([16]u8, @splat(0)), &.{ 0, 1 });
-        var b = try ssa.SsaBuilder.init(a, "calls", &.{.u64}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const base = try b.reinterpret(try b.strPtr(table, 24), .u64);
-        const by = try b.constU64(32);
-        const far = try b.asr(try b.shl(try b.load32(base, 16 + 4 * entry[0]), by), by);
-        const place = try b.constU64(16 + 4 * entry[1]);
-        const to = if (last) try b.add(try b.add(base, far), place) else try b.add(try b.add(base, place), far);
-        try b.ret(try b.callIndirect(to, .u64, &.{try b.param(0)}));
-        const id = try m.addFunction(a, try b.finish());
-        const known = entry[0] == entry[1] and entry[0] < 2;
-        try t.expectEqual(@intFromBool(known), try run(a, &m, id));
-        const f = &m.functions.items[id];
-        const call = std.mem.findScalar(ssa.Op, f.insts.items(.op), .call);
-        try t.expectEqual(known, call != null);
-        if (call) |i| try t.expectEqual(entry[0], f.insts.items(.aux)[i]);
-    };
+    }
 }

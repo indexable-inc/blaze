@@ -5,6 +5,7 @@ const r = @import("run.zig");
 const rustc = @import("rustc.zig");
 const Dev = r.Dev;
 const S = []const u8;
+const mem = std.mem;
 const Names = std.StringArrayHashMapUnmanaged(void);
 
 pub const usage =
@@ -42,7 +43,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const lists = try ask(d, try rustc.program(d));
     for (recorded, lists) |cpu, list| {
         try d.write(try place(d, cpu), list);
-        try d.say("{s}: {d} names\n", .{ cpu.name, std.mem.countScalar(u8, list, '\n') });
+        try d.say("{s}: {d} names\n", .{ cpu.name, mem.countScalar(u8, list, '\n') });
     }
     return .ok;
 }
@@ -60,25 +61,29 @@ pub fn ask(d: *Dev, program: S) ![recorded.len]S {
     var result: [recorded.len]S = undefined;
     for (&result, recorded, 0..) |*list, cpu, own| {
         var others: Names = .empty;
-        for (tables, 0..) |names, i| if (i != own) for (names.keys()) |name| {
-            if (!tables[own].contains(name)) try others.put(d.a, name, {});
-        };
+        for (tables, 0..) |names, i| {
+            if (i != own) {
+                for (names.keys()) |name| {
+                    if (!tables[own].contains(name)) try others.put(d.a, name, {});
+                }
+            }
+        }
         list.* = try refused(d, program, cpu.name, others);
     }
     return result;
 }
 
-fn table(a: std.mem.Allocator, data: S, mark: S) !Names {
-    const at = std.mem.find(u8, data, mark) orelse return error.NoTableOfNames;
-    if (std.mem.findPos(u8, data, at + 1, mark) != null) return error.TwoTablesHaveTheName;
-    var i = (std.mem.findScalarLast(u8, data[0..at], 0) orelse return error.NoTableOfNames) + 1;
+fn table(a: mem.Allocator, data: S, mark: S) !Names {
+    const at = mem.find(u8, data, mark) orelse return error.NoTableOfNames;
+    if (mem.findPos(u8, data, at + 1, mark) != null) return error.TwoTablesHaveTheName;
+    var i = (mem.findScalarLast(u8, data[0..at], 0) orelse return error.NoTableOfNames) + 1;
     var names: Names = .empty;
     var last: S = "";
     while (i < data.len and data[i] != 0) {
         const end = i + 1 + data[i];
         if (end > data.len) return error.NoTableOfNames;
         const name = data[i + 1 .. end];
-        if (!std.mem.lessThan(u8, last, name)) return error.NoTableOfNames;
+        if (!mem.lessThan(u8, last, name)) return error.NoTableOfNames;
         try names.put(a, name, {});
         last = name;
         i = end;
@@ -97,9 +102,21 @@ fn refused(d: *Dev, program: S, cpu: S, words: Names) !S {
     const file = try d.path(&.{ top, "a.rs" });
     var source: std.Io.Writer.Allocating = .init(d.a);
     try source.writer.writeAll(head);
-    for (words.keys(), 0..) |word, i| try source.writer.print("#[no_mangle] unsafe fn f{d}() {{ asm!(\"{s}\"); }}\n", .{ i, word });
+    for (words.keys(), 0..) |word, i| {
+        try source.writer.print("#[no_mangle] unsafe fn f{d}() {{ asm!(\"{s}\"); }}\n", .{ i, word });
+    }
     try d.write(file, source.written());
-    const said = switch (try d.ask(.{ .argv = &.{ program, "--edition=2021", "--crate-type=lib", "--target", try d.fmt("{s}-unknown-linux-gnu", .{cpu}), "--error-format=json", "--out-dir", top, file } })) {
+    const said = switch (try d.ask(.{ .argv = &.{
+        program,
+        "--edition=2021",
+        "--crate-type=lib",
+        "--target",
+        try d.fmt("{s}-unknown-linux-gnu", .{cpu}),
+        "--error-format=json",
+        "--out-dir",
+        top,
+        file,
+    } })) {
         .refused => |text| text,
         .ok => return error.EveryNameAccepted,
     };
@@ -114,12 +131,14 @@ fn refused(d: *Dev, program: S, cpu: S, words: Names) !S {
         for (fault.children) |child| try shown(d, child.spans, words, &found);
     }
     const list = r.sorted(try d.a.dupe(S, found.keys()));
-    return std.mem.concat(d.a, u8, &.{ try std.mem.join(d.a, "\n", list), "\n" });
+    return mem.concat(d.a, u8, &.{ try mem.join(d.a, "\n", list), "\n" });
 }
 
 fn shown(d: *Dev, spans: []const Span, words: Names, found: *Names) !void {
-    for (spans) |span| for (span.text) |line| {
-        const word = std.mem.trim(u8, line.text, " \t");
-        if (words.contains(word)) try found.put(d.a, word, {});
-    };
+    for (spans) |span| {
+        for (span.text) |line| {
+            const word = mem.trim(u8, line.text, " \t");
+            if (words.contains(word)) try found.put(d.a, word, {});
+        }
+    }
 }

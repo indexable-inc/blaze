@@ -7,13 +7,20 @@ const ids = @import("../ids.zig");
 const IdMap = @import("../map.zig").Map;
 const Term = ty.Term;
 const Def = ids.Def;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 const Error = error{ OutOfMemory, TypeTooDeep, GapCrateIdentity };
 
 /// Each term is hashed once, from its children's digests, so shared parts cost nothing extra.
 /// `t` has its free lifetimes erased. `q` is the worker of an item query. `names` lives as long as `keep`.
-pub fn of(a: std.mem.Allocator, keep: std.mem.Allocator, ts: ty.Types, q: anytype, names: *Names, t: Term) !u128 {
+pub fn of(a: Allocator, keep: Allocator, ts: ty.Types, q: anytype, names: *Names, t: Term) !u128 {
     try names.fill(a, keep, q.db.crates.inReuseKey());
-    var walk: Walk(Strong, Session(@TypeOf(q))) = .{ .a = a, .ts = ts, .text = q.db.symbols, .names = .{ .a = a, .keep = keep, .q = q, .names = names } };
+    var walk: Walk(Strong, Session(@TypeOf(q))) = .{
+        .a = a,
+        .ts = ts,
+        .text = q.db.symbols,
+        .names = .{ .a = a, .keep = keep, .q = q, .names = names },
+    };
     defer walk.known.deinit(a);
     return walk.term(t);
 }
@@ -28,12 +35,12 @@ pub const Names = struct {
     /// Parents whose children `repeats` covers.
     counted: IdMap(Def, void) = .empty,
 
-    fn fill(names: *Names, a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) !void {
+    fn fill(names: *Names, a: Allocator, keep: Allocator, all: anytype) !void {
         if (names.crates.len != all.len) names.crates = try crates(a, keep, all);
     }
 
     /// Whether two of the crates have one identity.
-    pub fn clash(names: *Names, a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) !bool {
+    pub fn clash(names: *Names, a: Allocator, keep: Allocator, all: anytype) !bool {
         try names.fill(a, keep, all);
         for (names.crates) |c| if (c.shared) return true;
         return false;
@@ -49,7 +56,7 @@ pub const Names = struct {
 /// A crate is its package, name, version, features, what it is built from and whether it was published: every build
 /// script has one name. One package can be planned twice, for the host and for the target: those two agree, and no
 /// program holds both.
-fn crates(a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) ![]const Names.Crate {
+fn crates(a: Allocator, keep: Allocator, all: anytype) ![]const Names.Crate {
     const known = try a.alloc(?u128, all.len);
     defer a.free(known);
     @memset(known, null);
@@ -59,7 +66,9 @@ fn crates(a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) ![]const 
     for (out, 0..) |*c, i| {
         c.* = .{ .id = try crate(a, all, known, i) };
         const old = try first.getOrPut(a, c.id);
-        if (!old.found_existing) old.value_ptr.* = i else if (!std.mem.eql(u8, all[i].options.file, all[old.value_ptr.*].options.file)) {
+        if (!old.found_existing) {
+            old.value_ptr.* = i;
+        } else if (!mem.eql(u8, all[i].options.file, all[old.value_ptr.*].options.file)) {
             c.shared = true;
             out[old.value_ptr.*].shared = true;
         }
@@ -67,7 +76,7 @@ fn crates(a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) ![]const 
     return out;
 }
 
-fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{OutOfMemory}!u128 {
+fn crate(a: Allocator, all: anytype, known: []?u128, i: usize) error{OutOfMemory}!u128 {
     if (known[i]) |id| return id;
     const options = &all[i].options;
     var h: Strong = .{};
@@ -84,7 +93,9 @@ fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{Out
     }
     set(&h, parts[0..options.features.len]);
     // Crates depend on earlier ones only, so this ends.
-    for (options.deps, parts[0..options.deps.len]) |dep, *part| part.* = try crate(a, all, known, @backingInt(dep.crate.options.id));
+    for (options.deps, parts[0..options.deps.len]) |dep, *part| {
+        part.* = try crate(a, all, known, @backingInt(dep.crate.options.id));
+    }
     set(&h, parts[0..options.deps.len]);
     known[i] = h.end();
     return known[i].?;
@@ -102,8 +113,14 @@ test "rust.types two crates have one identity only when nothing but their source
             published: bool = true,
         };
         options: Options,
+
         fn of(package: []const u8, version: []const u8, file: []const u8) @This() {
-            return .{ .options = .{ .name = "build_script_build", .file = file, .package_name = package, .package_version = version } };
+            return .{ .options = .{
+                .name = "build_script_build",
+                .file = file,
+                .package_name = package,
+                .package_version = version,
+            } };
         }
     };
     const t = std.testing;
@@ -117,14 +134,17 @@ test "rust.types two crates have one identity only when nothing but their source
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         var names: Names = .{};
-        const all = [_]Fake{ comptime Fake.of("rustversion", "1.0.23", "/rustversion/build.rs"), comptime @call(.auto, Fake.of, row[1]) };
+        const all = [_]Fake{
+            comptime Fake.of("rustversion", "1.0.23", "/rustversion/build.rs"),
+            comptime @call(.auto, Fake.of, row[1]),
+        };
         try t.expectEqual(row[0], try names.clash(arena.allocator(), arena.allocator(), &all));
     }
 }
 
 /// The order in which the parts were found does not count.
 fn set(h: anytype, parts: []u128) void {
-    std.mem.sortUnstable(u128, parts, {}, std.sort.asc(u128));
+    mem.sortUnstable(u128, parts, {}, std.sort.asc(u128));
     h.word(parts.len);
     for (parts) |part| h.wide(part);
 }
@@ -134,19 +154,22 @@ const Strong = struct {
     hash: std.crypto.hash.Blake3 = .init(.{}),
 
     fn word(h: *Strong, n: u64) void {
-        h.hash.update(dense.one(&std.mem.nativeToLittle(u64, n)));
+        h.hash.update(dense.one(&mem.nativeToLittle(u64, n)));
     }
+
     fn wide(h: *Strong, n: u128) void {
-        h.hash.update(dense.one(&std.mem.nativeToLittle(u128, n)));
+        h.hash.update(dense.one(&mem.nativeToLittle(u128, n)));
     }
+
     fn bytes(h: *Strong, text: []const u8) void {
         h.word(text.len);
         h.hash.update(text);
     }
+
     fn end(h: *Strong) u128 {
         var out: [16]u8 = undefined;
         h.hash.final(&out);
-        return std.mem.readInt(u128, &out, .little);
+        return mem.readInt(u128, &out, .little);
     }
 };
 
@@ -162,36 +185,40 @@ pub const Quick = struct {
         h.held[h.len] = x;
         h.len += 1;
     }
+
     pub fn wide(h: *Quick, x: u128) void {
         h.word(@truncate(x));
         h.word(@truncate(x >> 64));
     }
+
     pub fn bytes(h: *Quick, text: []const u8) void {
         h.word(text.len);
         var rest = text;
-        while (rest.len >= 8) : (rest = rest[8..]) h.word(std.mem.readInt(u64, rest[0..8], .little));
+        while (rest.len >= 8) : (rest = rest[8..]) h.word(mem.readInt(u64, rest[0..8], .little));
         if (rest.len == 0) return;
         var last: [8]u8 = @splat(0);
         @memcpy(last[0..rest.len], rest);
-        h.word(std.mem.readInt(u64, &last, .little));
+        h.word(mem.readInt(u64, &last, .little));
     }
+
     fn flush(h: *Quick) void {
-        h.hash.update(std.mem.sliceAsBytes(h.held[0..h.len]));
+        h.hash.update(mem.sliceAsBytes(h.held[0..h.len]));
         h.len = 0;
     }
+
     /// Never zero, which stands for nothing at all.
     pub fn end(h: *Quick) u128 {
         h.flush();
         var out: [16]u8 = undefined;
         h.hash.final(&out);
-        return @max(1, std.mem.readInt(u128, &out, .little));
+        return @max(1, mem.readInt(u128, &out, .little));
     }
 };
 
 /// Digests of terms, and of whatever holds them. `H` is a hash of this file. `N` names a definition, by `definition`.
 pub fn Walk(comptime H: type, comptime N: type) type {
     return struct {
-        a: std.mem.Allocator,
+        a: Allocator,
         ts: ty.Types,
         text: *const @import("../symbols.zig").Symbols,
         names: N,
@@ -252,7 +279,10 @@ pub fn Walk(comptime H: type, comptime N: type) type {
                         inline else => |x| try s.value(h, x),
                     }
                 },
-                .@"struct" => |info| if (info.layout == .@"packed") h.word(@as(info.backing_integer.?, @bitCast(v))) else inline for (comptime std.meta.fieldNames(V)) |name| try s.value(h, @field(v, name)),
+                .@"struct" => |info| if (info.layout == .@"packed")
+                    h.word(@as(info.backing_integer.?, @bitCast(v)))
+                else inline for (comptime std.meta.fieldNames(V)) |name|
+                    try s.value(h, @field(v, name)),
                 .@"enum" => h.word(@backingInt(v)),
                 .int => h.word(v),
                 .bool => h.word(@intFromBool(v)),
@@ -266,8 +296,8 @@ pub fn Walk(comptime H: type, comptime N: type) type {
 /// Names that hold in every build, by `Names`.
 fn Session(comptime Q: type) type {
     return struct {
-        a: std.mem.Allocator,
-        keep: std.mem.Allocator,
+        a: Allocator,
+        keep: Allocator,
         q: Q,
         names: *Names,
 
@@ -296,7 +326,11 @@ fn Session(comptime Q: type) type {
             var found: IdMap(Key, u32) = .empty;
             defer found.deinit(s.a);
             for (s.q.children(parent)) |child| {
-                const entry = try found.getOrPutValue(s.a, .{ .kind = @backingInt(s.q.kind(child)), .name = s.q.name(child) }, 0);
+                const entry = try found.getOrPutValue(
+                    s.a,
+                    .{ .kind = @backingInt(s.q.kind(child)), .name = s.q.name(child) },
+                    0,
+                );
                 if (entry.value_ptr.* != 0) try s.names.repeats.put(s.keep, child, entry.value_ptr.*);
                 entry.value_ptr.* += 1;
             }

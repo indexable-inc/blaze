@@ -10,8 +10,30 @@ const proc = @import("../proc.zig");
 const derive = @import("derive.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
+const ArrayList = std.ArrayList;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const Decision = enum { keep, remove, ordinary };
-pub const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
+pub const Key = enum {
+    derive,
+    derive_const,
+    @"test",
+    bench,
+    test_case,
+    cfg_eval,
+    cfg_accessible,
+    define_opaque,
+    contract_test,
+    global_allocator,
+    alloc_error_handler,
+    contracts_ensures,
+    contracts_requires,
+    eii,
+    unsafe_eii,
+    eii_declaration,
+    autodiff_forward,
+    autodiff_reverse,
+    offload_kernel,
+};
 const Import = struct { scope: ids.Def, name: ids.Symbol };
 const Derive = struct { scope: ids.Def, at: Place };
 const Before = struct { scope: ids.Def, places: []const Place };
@@ -26,38 +48,43 @@ pub const State = struct {
     derives: IdMap(Place, bool) = .empty,
     /// Names of the compiler's attributes that an import in a scope binds. The import comes first,
     /// and it is not resolved yet when the items of its scope are declared.
-    imported: std.AutoHashMapUnmanaged(Import, void) = .empty,
+    imported: AutoHashMapUnmanaged(Import, void) = .empty,
     /// Reserved in their module even when an edit adds a function later. No value binding can call them.
     runners: IdMap(Import, ids.Def) = .empty,
     /// By an attribute whose macro replaced its item, behind a derive: the attributes before it.
     before: IdMap(Place, Before) = .empty,
     /// The scopes with a glob import, while a dependency has a name in `renamed`.
-    globs: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+    globs: AutoHashMapUnmanaged(ids.Def, void) = .empty,
     /// Names of the compiler's attributes that mean another macro somewhere in the crate, so a glob
     /// import can bring that one. Complete once the crate is.
-    renamed: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    renamed: AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     /// Those that `#[macro_use]` on an `extern crate` can bring to every module.
-    everywhere: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    everywhere: AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     contracts: IdMap(Place, struct { ensures: bool, native: bool, law: bool = false }) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
-    opaque_items: std.ArrayList(Pending) = .empty,
+    opaque_items: ArrayList(Pending) = .empty,
     opaque_defs: IdMap(Place, []const ids.Def) = .empty,
     /// The same, from the alias: every item that gives it a value.
-    opaque_owners: IdMap(ids.Def, std.ArrayList(ids.Def)) = .empty,
+    opaque_owners: IdMap(ids.Def, ArrayList(ids.Def)) = .empty,
 };
+
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
+
 pub fn testing(c: *const Crate) bool {
     for (c.unkeyed.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
+
 const Partial = @import("../defs.zig").Partial;
 pub const Resolved = struct { kind: Key, path: Place, result: Partial };
+
 fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
     return builtin(c, at, try named(c, scope, at) orelse return null);
 }
+
 /// The macro that an attribute names. Null while nothing has that name.
 fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
     if (c.proc(at) != null) return null;
@@ -67,12 +94,16 @@ fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
     if (q.segments.len == 0) return null;
     var small: [8]ids.Symbol = undefined;
     const path = Place{ .buffer = at.buffer, .node = attr.path };
-    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
+    const seg = c.segments(
+        path,
+        if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len),
+    );
     const tok = t.token(t.list(q.segments)[0]);
     const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
     const res = collect.markedPath(c, scope, site, .attribute, seg, c.start(path)) orelse return null;
     return if (res.unresolved != 0 or res.res != .def) null else res;
 }
+
 /// Notes what `use` in `p` binds, for `awaited`.
 pub fn noteImports(c: *Crate, scope: ids.Def, p: Place) !void {
     const t = c.ast(p.buffer);
@@ -80,10 +111,12 @@ pub fn noteImports(c: *Crate, scope: ids.Def, p: Place) !void {
     switch (u.kind) {
         .glob => {
             const state = &c.builtins.attributes;
-            if (state.globs.count() == 0) for (c.options.deps) |dep| {
-                var names = dep.crate.builtins.attributes.renamed.keyIterator();
-                while (names.next()) |name| try state.renamed.put(c.a, name.*, {});
-            };
+            if (state.globs.count() == 0) {
+                for (c.options.deps) |dep| {
+                    var names = dep.crate.builtins.attributes.renamed.keyIterator();
+                    while (names.next()) |name| try state.renamed.put(c.a, name.*, {});
+                }
+            }
             if (state.renamed.count() != 0) try state.globs.put(c.a, scope, {});
         },
         .nested => for (t.list(u.children)) |n| try noteImports(c, scope, .{ .buffer = p.buffer, .node = n }),
@@ -95,10 +128,13 @@ pub fn noteImports(c: *Crate, scope: ids.Def, p: Place) !void {
                 break :last t.token(segments[segments.len - 1]);
             };
             const name = c.symbol(p, token);
-            if (std.meta.stringToEnum(Key, c.text(name)) != null) try c.builtins.attributes.imported.put(c.a, .{ .scope = scope, .name = name }, {});
+            if (std.meta.stringToEnum(Key, c.text(name)) != null) {
+                try c.builtins.attributes.imported.put(c.a, .{ .scope = scope, .name = name }, {});
+            }
         },
     }
 }
+
 /// Notes what `extern crate name` can bring, for `awaited`: it stands behind modules that see its macros.
 pub fn noteCrate(c: *Crate, name: ids.Symbol) !void {
     const target = try c.externalCrate(name) orelse return;
@@ -106,6 +142,7 @@ pub fn noteCrate(c: *Crate, name: ids.Symbol) !void {
     var names = c.home(target).builtins.attributes.renamed.keyIterator();
     while (names.next()) |x| try c.builtins.attributes.everywhere.put(c.a, x.*, {});
 }
+
 /// Whether an import around `scope` binds the one word that an attribute is.
 fn awaited(c: *const Crate, scope: ids.Def, at: Place) bool {
     const state = &c.builtins.attributes;
@@ -119,10 +156,13 @@ fn awaited(c: *const Crate, scope: ids.Def, at: Place) bool {
     const module = c.table.enclosingModule(scope);
     var s = scope;
     while (true) : (s = c.table.modules.get(s).?.parent) {
-        if (state.imported.contains(.{ .scope = s, .name = name }) or (renamed and state.globs.contains(s))) return true;
+        if (state.imported.contains(.{ .scope = s, .name = name }) or (renamed and state.globs.contains(s))) {
+            return true;
+        }
         if (s == module) return false;
     }
 }
+
 /// Fills `renamed`. A procedural macro stands in the root of its crate.
 fn rename(c: *Crate) !void {
     const state = &c.builtins.attributes;
@@ -130,18 +170,24 @@ fn rename(c: *Crate) !void {
     while (imports.next()) |x| try another(c, x.scope, x.name);
     for (std.enums.values(Key)) |key| try another(c, c.table.root, try c.intern(@tagName(key)));
 }
+
 fn another(c: *Crate, scope: ids.Def, name: ids.Symbol) !void {
     const r = c.table.macro(scope, .attribute, &.{name}, .scope) orelse return;
     if (r.unresolved != 0 or r.res != .def) return;
     const d = r.res.def;
     if (c.home(d).metadata.items[d.index].builtin == null) try c.builtins.attributes.renamed.put(c.a, name, {});
 }
+
 fn builtin(c: *const Crate, at: Place, res: Partial) ?Resolved {
     const d = res.res.def;
     const key = c.home(d).metadata.items[d.index].builtin orelse return null;
     const name = c.text(if (key == .empty) c.column(d, .name) else key);
     const kind = std.meta.stringToEnum(Key, name) orelse return null;
-    return .{ .kind = kind, .path = .{ .buffer = at.buffer, .node = c.ast(at.buffer).as(.attr, at.node).path }, .result = res };
+    return .{
+        .kind = kind,
+        .path = .{ .buffer = at.buffer, .node = c.ast(at.buffer).as(.attr, at.node).path },
+        .result = res,
+    };
 }
 
 // A module may precede the extern declaration or re-export used in its
@@ -174,7 +220,12 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
     const attr = t.as(.attr, at.node);
     const q = t.as(.path, attr.path);
     if (try @import("extra.zig").helper(c, scope, place, at)) return .keep;
-    if (q.segments.len == 1 and q.global == .no and t.tag(place.node) == .variant and c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(q.segments)[0]))) == @import("../../symbols.zig").known("default")) {
+    if (q.segments.len == 1 and
+        q.global == .no and
+        t.tag(place.node) == .variant and
+        c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(q.segments)[0]))) ==
+            @import("../../symbols.zig").known("default"))
+    {
         try c.builtins.attributes.defaults.put(c.a, at, place);
         return .keep;
     }
@@ -196,7 +247,9 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
         .contract_test => {
             const start = @backingInt(attr.args.start);
             const end = @backingInt(attr.args.end);
-            if (end > start and (end - start != 3 or !eq(c.view(at.buffer).word(start + 1), "skip"))) try c.fault(at, .invalid_attribute, name);
+            if (end > start and (end - start != 3 or !eq(c.view(at.buffer).word(start + 1), "skip"))) {
+                try c.fault(at, .invalid_attribute, name);
+            }
             if (start == end and testing(c)) try c.fault(at, .gap, "contract_test: property generator");
             return .keep;
         },
@@ -204,7 +257,11 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
             const alloc = kind == .global_allocator;
             const tag = t.tag(place.node);
             const slot = if (alloc) &c.builtins.attributes.allocator else &c.builtins.attributes.alloc_error;
-            if (tag != (if (alloc) tree.Tag.item_static else tree.Tag.item_fn) or attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name) else if (slot.* != null) try c.fault(at, .duplicate, name) else {
+            if (tag != (if (alloc) tree.Tag.item_static else tree.Tag.item_fn) or attr.args.start != attr.args.end) {
+                try c.fault(at, .invalid_attribute, name);
+            } else if (slot.* != null) {
+                try c.fault(at, .duplicate, name);
+            } else {
                 slot.* = place;
             }
             return .keep;
@@ -218,11 +275,16 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
                 try c.fault(at, .invalid_attribute, name);
                 return .keep;
             }
-            for (c.unkeyed.cfg.flags) |flag| if (eq(flag, "contract_checks")) {
-                try c.fault(at, .gap, "runtime contract checks");
-                return .keep;
-            };
-            try c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = kind == .contracts_ensures, .native = false });
+            for (c.unkeyed.cfg.flags) |flag| {
+                if (eq(flag, "contract_checks")) {
+                    try c.fault(at, .gap, "runtime contract checks");
+                    return .keep;
+                }
+            }
+            try c.builtins.attributes.contracts.put(c.a, at, .{
+                .ensures = kind == .contracts_ensures,
+                .native = false,
+            });
             return .keep;
         },
         .autodiff_forward, .autodiff_reverse => return unsupported(c, at, name, "differentiation backend"),
@@ -254,7 +316,7 @@ pub fn registerTest(c: *Crate, place: Place, kind: Key) !void {
 
 test "rust.builtin test collection follows attribute identity and cfg" {
     const fixture = struct {
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
+        fn read(_: A, _: Str) anyerror!Str {
             return
             \\#[rustc_builtin_macro(test)] pub macro sample($t:item){}
             \\#[rustc_builtin_macro(bench)] pub macro measure($t:item){}
@@ -272,14 +334,22 @@ test "rust.builtin test collection follows attribute identity and cfg" {
     try syms.init(a);
     defer syms.deinit();
     for ([_]bool{ false, true }) |enabled| {
-        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
+        const c = try @import("../crate.zig").build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = "src/lib.rs",
+            .read = fixture.read,
+            .edition = .rust2024,
+            .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} },
+        });
         try std.testing.expectEqual(0, c.faults().len);
         try std.testing.expectEqual(@as(usize, if (enabled) 3 else 0), c.builtins.tests.items.len);
     }
 }
 
 const Path = struct {
-    segments: std.ArrayList(ids.Symbol) = .empty,
+    segments: ArrayList(ids.Symbol) = .empty,
     start: @import("../imports.zig").Start = .scope,
 
     fn read(self: *Path, c: *Crate, v: tt.View, i: *u32, end: u32) !void {
@@ -327,9 +397,15 @@ pub const Gate = struct {
         // Only a known module has a closed set of members after imports settle.
         if (seg.len > 1) {
             const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], path.start);
-            if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.column(r.res.def, .kind) == .module and r.res.def != g.scope) {
-                return c.inactive.put(c.work, p, {});
-            };
+            if (parent) |r| {
+                if (r.unresolved == 0 and
+                    r.res == .def and
+                    c.column(r.res.def, .kind) == .module and
+                    r.res.def != g.scope)
+                {
+                    return c.inactive.put(c.work, p, {});
+                }
+            }
         }
         try c.fault(g.attr, .gap, "cfg_accessible: indeterminate path");
     }
@@ -403,14 +479,24 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
         // Even without a proc-macro host, wait for imports to identify a refused call.
-        const resolve_macros = c.unkeyed.expander != null or @import("../../edition.zig").enabled(.no_user_macros, c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))));
+        const resolve_macros = c.unkeyed.expander != null or
+            @import("../../edition.zig").enabled(
+                .no_user_macros,
+                c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))),
+            );
         const imported = macros and resolve_macros and awaited(c, scope, at);
         if (slot.* != null and !last and imported) return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
         const resolved = slot.* orelse {
             const x = t.as(.attr, at.node);
             // Without a prelude nothing resolves a derive, and it stays one.
             if (found == null and try derives(c, scope, at)) derived = true;
-            if (!macros or x.inner == .inner or c.proc(at) != null or ((!imported or (last and found == null)) and @import("../attrs.zig").own(c, at))) continue;
+            if (!macros or
+                x.inner == .inner or
+                c.proc(at) != null or
+                ((!imported or (last and found == null)) and @import("../attrs.zig").own(c, at)))
+            {
+                continue;
+            }
             const r = found orelse blk: {
                 if (!last) {
                     if (c.unkeyed.expander == null and c.options.edition != .blaze2027) continue;
@@ -432,7 +518,8 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             if (sole(c, at)) |name| switch (try helper(c, scope, item, places[0..n], name)) {
                 .yes => continue,
                 .no => {},
-                .unknown => |by| if (!last) return .{ .wait = .{ .scope = scope, .attr = at, .path = null, .derive = by } },
+                .unknown => |by| if (!last)
+                    return .{ .wait = .{ .scope = scope, .attr = at, .path = null, .derive = by } },
             };
             if (try c.macroPathRefused(at, x.path, d, true)) {
                 try c.macros.refused_attrs.put(c.work, at, {});
@@ -440,14 +527,31 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             }
             if (!declarative and c.unkeyed.expander == null) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
-            if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) try @import("scope.zig").requireAttribute(c, at);
-            if (derived) try c.builtins.attributes.before.put(c.a, at, .{ .scope = scope, .places = try c.a.dupe(Place, places[0..n]) });
-            const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
-            return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
-                return .{ .call = null };
-            } } };
+            if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) {
+                try @import("scope.zig").requireAttribute(c, at);
+            }
+            if (derived) {
+                try c.builtins.attributes.before.put(c.a, at, .{
+                    .scope = scope,
+                    .places = try c.a.dupe(Place, places[0..n]),
+                });
+            }
+            const call = if (derived and !@import("../replaced.zig").derivable(c, item))
+                error.InvalidDeriveTarget
+            else
+                proc.attribute(c, d, item, at, places);
+            return .{ .call = .{
+                .derives = if (derived) try c.work.dupe(Place, places) else null,
+                .call = call catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try c.fault(
+                        at,
+                        .gap,
+                        try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }),
+                    );
+                    return .{ .call = null };
+                },
+            } };
         };
         if (try c.macroPathRefused(at, resolved.path.node, resolved.result.res.def, true)) {
             try c.macros.refused_attrs.put(c.work, at, {});
@@ -495,11 +599,12 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
     const v = c.view(x.attr.buffer);
     if (i >= end or v.tokens.tags[i] != .l_paren or v.mate(i) != end - 1) return error.InvalidOpaqueArguments;
     i += 1;
-    var defs: std.ArrayList(ids.Def) = .empty;
+    var defs: ArrayList(ids.Def) = .empty;
     var path: Path = .{};
     while (i < end - 1) {
         try path.read(c, v, &i, end - 1);
-        const r = c.table.resolve(x.scope, .types, path.segments.items, path.start) orelse return error.MissingOpaqueTarget;
+        const r = c.table.resolve(x.scope, .types, path.segments.items, path.start) orelse
+            return error.MissingOpaqueTarget;
         if (r.unresolved != 0 or r.res != .def) return error.QualifiedOpaqueTarget;
         try defs.append(c.a, r.res.def);
         if (i < end - 1 and v.tokens.tags[i] != .comma) return error.InvalidOpaqueArguments;
@@ -518,7 +623,9 @@ fn feature(h: *const Crate, d: ids.Def, attr: Str, key: Str) bool {
         if (!eq(v.word(@backingInt(t.token(a.path))), attr)) continue;
         const start = @backingInt(a.args.start);
         const end = @backingInt(a.args.end);
-        if (end > start and end - start >= 5 and eq(v.word(start + 1), "feature") and eq(v.word(start + 3), key)) return true;
+        if (end > start and end - start >= 5 and eq(v.word(start + 1), "feature") and eq(v.word(start + 3), key)) {
+            return true;
+        }
     }
     return false;
 }
@@ -537,7 +644,7 @@ fn layoutConstructor(c: *Crate, typed: bool) !Layout {
         if (parent.kind != .impl) continue;
         const p = parent.place;
         const impl = h.ast(p.buffer).as(.item_impl, p.node);
-        if (impl.trait != .none or @import("derive.zig").typePath(h, row.parent, p, impl.self) != layout) continue;
+        if (impl.trait != .none or derive.typePath(h, row.parent, p, impl.self) != layout) continue;
         var candidate: Layout = .{ .make = method };
         if (typed) {
             if (!feature(h, method, "unstable", "\"ptr_alignment_type\"")) continue;
@@ -546,7 +653,8 @@ fn layoutConstructor(c: *Crate, typed: bool) !Layout {
             if (!f.flags.is_unsafe or f.params.len != 2) continue;
             const param = t.list(f.params)[1];
             if (t.tag(param) != .param) continue;
-            candidate.alignment = @import("derive.zig").typePath(h, method, row.place, t.as(.param, param).ty) orelse return error.MissingAlignmentType;
+            candidate.alignment = derive.typePath(h, method, row.place, t.as(.param, param).ty) orelse
+                return error.MissingAlignmentType;
         } else if (!feature(h, method, "rustc_const_stable", "\"const_alloc_layout_unchecked\"")) continue;
         if (found != null) return error.AmbiguousLayoutConstructor;
         found = candidate;
@@ -582,7 +690,10 @@ fn allocatorMethods(h: *const Crate) !Methods {
                 else => return error.InvalidAllocatorMethod,
             };
             if (methods.get(op) != ids.Def.none) return error.AmbiguousAllocatorMethod;
-            methods.set(op, h.owners.get(.{ .buffer = p.buffer, .node = n }) orelse return error.MissingAllocatorMethod);
+            methods.set(
+                op,
+                h.owners.get(.{ .buffer = p.buffer, .node = n }) orelse return error.MissingAllocatorMethod,
+            );
         }
     }
     if (!found) return error.MissingAllocatorTrait;
@@ -594,7 +705,7 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     const p = c.column(d, .place);
     const layout = layoutConstructor(c, true) catch |err| return c.fault(p, .gap, @errorName(err));
     const methods = allocatorMethods(c.home(layout.make)) catch |err| return c.fault(p, .gap, @errorName(err));
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     try out.appendSlice(c.work, "const _:()={");
     const abi = std.EnumArray(Operation, struct { Str, Str }).init(.{
         .allocate = .{ "__rust_alloc", "rustc_allocator" },
@@ -617,7 +728,12 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
         try out.appendSlice(c.work, ")}");
     }
     try out.appendSlice(c.work, "};");
-    const tokens = try @import("../builtin.zig").generated(c.work, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), out.items);
+    const tokens = try @import("../builtin.zig").generated(
+        c.work,
+        c.view(p.buffer),
+        @backingInt(c.ast(p.buffer).token(p.node)),
+        out.items,
+    );
     const receiver = try c.intern("__static");
     const make = try c.intern("__layout");
     const alignment = try c.intern("__Alignment");
@@ -626,7 +742,13 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     var index: usize = 0;
     for (tokens.text.all, 0..) |name, i| {
         if (tokens.tags[i] == .raw_ident) continue;
-        const def = if (name == receiver) d else if (name == make) layout.make else if (name == alignment) layout.alignment else if (name == interface) blk: {
+        const def = if (name == receiver)
+            d
+        else if (name == make)
+            layout.make
+        else if (name == alignment)
+            layout.alignment
+        else if (name == interface) blk: {
             const method = methods.values[index];
             index += 1;
             break :blk method;
@@ -647,7 +769,12 @@ pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
         \\    }
         \\};
     ;
-    const tokens = try @import("../builtin.zig").generated(c.work, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), source);
+    const tokens = try @import("../builtin.zig").generated(
+        c.work,
+        c.view(p.buffer),
+        @backingInt(c.ast(p.buffer).token(p.node)),
+        source,
+    );
     const handler = try c.intern("__handler");
     const layout = try c.intern("__layout");
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
@@ -663,7 +790,7 @@ pub fn finish(c: *Crate) !void {
     try rename(c);
     var it = state.defaults.iterator();
     while (it.next()) |x| {
-        if (@import("../proc.zig").claimed(c, x.value_ptr.*, @import("../../symbols.zig").known("default"))) continue;
+        if (proc.claimed(c, x.value_ptr.*, @import("../../symbols.zig").known("default"))) continue;
         try c.fault(x.key_ptr.*, .invalid_attribute, "default outside resolved derive");
     }
     state.defaults.clearRetainingCapacity();
@@ -686,7 +813,9 @@ pub fn finish(c: *Crate) !void {
         for (defs) |alias| {
             const owners = try state.opaque_owners.getOrPut(c.a, alias);
             if (!owners.found_existing) owners.value_ptr.* = .empty;
-            if (std.mem.indexOfScalar(ids.Def, owners.value_ptr.items, owner) == null) try owners.value_ptr.append(c.a, owner);
+            if (std.mem.indexOfScalar(ids.Def, owners.value_ptr.items, owner) == null) {
+                try owners.value_ptr.append(c.a, owner);
+            }
         }
     }
     state.opaque_items.clearRetainingCapacity();
@@ -735,7 +864,14 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    const c = try @import("../crate.zig").build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
     for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("kept")) != null);
@@ -745,10 +881,12 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try std.testing.expectEqual(4, std.mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
     const failure = c.expansion(c.builtins.attributes.alloc_error.?) orelse return error.MissingShim;
     const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
-    var uses: std.ArrayList(@import("../gates.zig").Use) = .empty;
+    var uses: ArrayList(@import("../gates.zig").Use) = .empty;
     try @import("../gates.zig").uses(a, &c, &uses);
     // Their attributes are the compiler's own words, for which no crate needs a gate.
-    for (uses.items) |use| if (use.feature) try std.testing.expect(use.place.buffer != b and use.place.buffer != failure);
+    for (uses.items) |use| {
+        if (use.feature) try std.testing.expect(use.place.buffer != b and use.place.buffer != failure);
+    }
     const v = c.view(b);
     var count: usize = 0;
     for (0..v.tokens.text.len()) |i| {
@@ -787,11 +925,18 @@ test "rust.builtin attributes write the allocator shim of a static that a macro 
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    const c = try @import("../crate.zig").build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
     for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
-    var uses: std.ArrayList(@import("../gates.zig").Use) = .empty;
+    var uses: ArrayList(@import("../gates.zig").Use) = .empty;
     try @import("../gates.zig").uses(a, &c, &uses);
     for (uses.items) |use| if (use.feature) try std.testing.expect(use.place.buffer != b);
 }

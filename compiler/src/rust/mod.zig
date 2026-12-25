@@ -48,27 +48,43 @@ test {
     _ = &defs.Row;
     _ = &query.SelfKey.of;
     // Contracts without users yet: resolve every field type.
-    inline for (.{ hir.Node, hir.PatNode, hir.Stmt, hir.Body, hir.Closure, hir.Format, hir.Asm, typed.Typed, typed.Adjust, typed.Closure, typed.Fault, graph.Body, graph.Statement, graph.Terminator, graph.BlockInfo, graph.Projection }) |T| _ = @sizeOf(T);
+    inline for (.{
+        hir.Node,        hir.PatNode,      hir.Stmt,        hir.Body,         hir.Closure, hir.Format,
+        hir.Asm,         typed.Typed,      typed.Adjust,    typed.Closure,    typed.Fault, graph.Body,
+        graph.Statement, graph.Terminator, graph.BlockInfo, graph.Projection,
+    }) |T| {
+        _ = @sizeOf(T);
+    }
 }
+
 pub const names = @import("names/crate.zig");
+
 test {
     _ = names;
 }
+
 pub const items = @import("items/mod.zig");
+
 test {
     _ = items;
 }
+
 pub const session = @import("session.zig");
 pub const check = @import("check.zig");
 pub const compile = @import("compile.zig");
+
 test {
     _ = session;
 }
+
 pub const mono = @import("mono/mod.zig");
+
 test {
     _ = mono;
 }
+
 pub const host = @import("host/mod.zig");
+
 test {
     _ = host;
 }

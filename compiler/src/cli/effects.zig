@@ -38,9 +38,19 @@ pub fn decode(a: std.mem.Allocator, shown: S, dest: *std.ArrayList(events.What))
         if (!refused and grant != 0) return error.HostFrame;
         rest = rest[17..];
         if (target > rest.len or grant > rest.len - target) return error.HostFrame;
-        if (!std.unicode.utf8ValidateSlice(rest[0..target]) or !std.unicode.utf8ValidateSlice(rest[target..][0..grant])) return error.HostFrame;
+        if (!std.unicode.utf8ValidateSlice(rest[0..target]) or
+            !std.unicode.utf8ValidateSlice(rest[target..][0..grant]))
+        {
+            return error.HostFrame;
+        }
         const touch: events.Touch = .{ .act = act, .target = try a.dupe(u8, rest[0..target]) };
-        try dest.append(a, if (!refused) .{ .Touched = touch } else .{ .Refused = .{ .touch = touch, .grant = try a.dupe(u8, rest[target..][0..grant]) } });
+        try dest.append(
+            a,
+            if (!refused)
+                .{ .Touched = touch }
+            else
+                .{ .Refused = .{ .touch = touch, .grant = try a.dupe(u8, rest[target..][0..grant]) } },
+        );
         rest = rest[target + grant ..];
     }
     return shown[0 .. end - n];

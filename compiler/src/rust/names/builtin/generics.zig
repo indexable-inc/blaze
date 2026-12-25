@@ -6,18 +6,22 @@ const tree = @import("../../syntax/tree.zig");
 const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
 const View = @import("../tt.zig").View;
+const mem = std.mem;
+const testing = std.testing;
 const Bytes = std.ArrayList(u8);
 const Str = []const u8;
 
 const Emit = struct {
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     v: View,
     out: *Bytes,
 
     fn token(e: Emit, i: u32) !void {
         const word = e.v.word(i);
         if (word.len == 0) return error.DeriveMissingSpelling;
-        if (e.v.tokens.tags[i] == .raw_ident or (e.v.tokens.tags[i] == .ident and std.mem.startsWith(u8, word, "__"))) try e.out.appendSlice(e.a, "r#");
+        if (e.v.tokens.tags[i] == .raw_ident or (e.v.tokens.tags[i] == .ident and mem.startsWith(u8, word, "__"))) {
+            try e.out.appendSlice(e.a, "r#");
+        }
         try e.out.appendSlice(e.a, word);
     }
 
@@ -197,7 +201,14 @@ const Projections = struct {
             .variant => |x| if (v.c.active(.{ .buffer = v.e.v.buffer, .node = n })) try v.node(x.data),
             inline .data_record, .data_tuple => |x| try v.list(x.fields),
             .field => |x| if (v.c.active(.{ .buffer = v.e.v.buffer, .node = n })) try v.node(x.ty),
-            inline .ty_ref, .ty_ptr, .ty_paren, .ty_maybe, .ty_pattern, .ty_unsafe_binder, .param => |x| try v.node(x.ty),
+            inline .ty_ref,
+            .ty_ptr,
+            .ty_paren,
+            .ty_maybe,
+            .ty_pattern,
+            .ty_unsafe_binder,
+            .param,
+            => |x| try v.node(x.ty),
             inline .ty_slice, .ty_array => |x| try v.node(x.elem),
             inline .ty_record, .ty_tuple, .ty_union => |x| try v.list(x.elems),
             .ty_fails => |x| {
@@ -217,7 +228,9 @@ const Projections = struct {
                     const start = v.t.token(segments[0]);
                     const name = v.e.v.tokens.text.at(@backingInt(start));
                     if (v.c.params.get(.{ .owner = v.d, .name = name })) |param| {
-                        if (v.c.column(param, .kind) == .param_type) try v.emit(@backingInt(start), segments[segments.len - 1]);
+                        if (v.c.column(param, .kind) == .param_type) {
+                            try v.emit(@backingInt(start), segments[segments.len - 1]);
+                        }
                     }
                 }
                 try v.node(x.path);
@@ -240,7 +253,17 @@ const Projections = struct {
                 try v.node(x.args);
                 try v.list(x.bounds);
             },
-            .ty_never, .ty_infer, .ty_const, .ty_typeof, .data_unit, .arg_const, .lifetime, .bound_outlives, .bound_use, .rtn_args => {},
+            .ty_never,
+            .ty_infer,
+            .ty_const,
+            .ty_typeof,
+            .data_unit,
+            .arg_const,
+            .lifetime,
+            .bound_outlives,
+            .bound_use,
+            .rtn_args,
+            => {},
             .ty_macro => return error.DeriveFieldMacro,
             else => return error.DeriveProjectionNode,
         }
@@ -251,7 +274,7 @@ const Projections = struct {
         if (!v.has_where) {
             try e.out.appendSlice(e.a, " where ");
             v.has_where = true;
-        } else if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, e.out.items, " \t\n"), ",")) try e.out.append(e.a, ',');
+        } else if (!mem.endsWith(u8, mem.trimEnd(u8, e.out.items, " \t\n"), ",")) try e.out.append(e.a, ',');
         if (v.t.as(.segment, last).args == .none) {
             try e.range(start, @backingInt(v.t.token(last)) + 1);
         } else {
@@ -276,11 +299,11 @@ const Projections = struct {
 test "rust.builtin derive header preserves nested bounds and excludes defaults" {
     const tt = @import("../tt.zig");
     const fixture = struct {
-        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+        fn read(_: mem.Allocator, _: Str) anyerror!Str {
             return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
@@ -309,11 +332,16 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     var none: Bytes = .empty;
     const at = c.column(lent, .place);
     try projected(&c, lent, at, c.ast(at.buffer).as(.item_struct, at.node).generics, &none, "M", null);
-    try std.testing.expectEqual(0, none.items.len);
-    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
+    try testing.expectEqual(0, none.items.len);
+    const expected = try tt.lex(
+        a,
+        syms,
+        "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P",
+        .rust2021,
+    );
     const actual = try tt.lex(a, syms, out.items, .rust2021);
-    try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
-    try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text.all, actual.tokens.text.all);
+    try testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
+    try testing.expectEqualSlices(ids_mod.Symbol, expected.tokens.text.all, actual.tokens.text.all);
 }
 
 const ids_mod = @import("../../ids.zig");
@@ -338,15 +366,16 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     if (!bound.flags.maybe or q.segments.len != 1) return error.PointeeBounds;
     const sym = c.symbol(p, t.token(t.list(q.segments)[0]));
     const sized = lang(c, h, "sized") orelse return error.MissingSized;
-    const r = c.table.resolve(c.scope(d), .types, &.{sym}, c.start(.{ .buffer = p.buffer, .node = bound.path })) orelse return error.PointeeBounds;
+    const r = c.table.resolve(c.scope(d), .types, &.{sym}, c.start(.{ .buffer = p.buffer, .node = bound.path })) orelse
+        return error.PointeeBounds;
     if (r.res != .def or r.res.def != sized) return error.PointeeBounds;
     var transparent = false;
     for (c.attrs(d)) |at| {
         if (t.tag(at.node) != .attr) continue;
         const a = t.as(.attr, at.node);
-        if (!std.mem.eql(u8, v.word(@backingInt(t.token(a.path))), "repr")) continue;
+        if (!mem.eql(u8, v.word(@backingInt(t.token(a.path))), "repr")) continue;
         const i = @backingInt(a.args.start);
-        if (@backingInt(a.args.end) == i + 3 and std.mem.eql(u8, v.word(i + 1), "transparent")) transparent = true;
+        if (@backingInt(a.args.end) == i + 3 and mem.eql(u8, v.word(i + 1), "transparent")) transparent = true;
     }
     if (!transparent) return error.PointeeRepresentation;
     const a = c.work;
@@ -354,10 +383,23 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     const name = c.text(c.column(d, .name));
     try out.print(a, "#[automatically_derived] impl<__T:?__Sized> __Validated for r#{s}<__T>{{}}", .{name});
     for ([_]Str{ "__Dispatch", "__Coerce" }) |marker| {
-        try out.print(a, "#[automatically_derived] impl<__T:?__Sized+__Unsize<__S>,__S:?__Sized> {s}<r#{s}<__S>> for r#{s}<__T>{{}}", .{ marker, name, name });
+        try out.print(
+            a,
+            "#[automatically_derived] impl<__T:?__Sized+__Unsize<__S>,__S:?__Sized> {s}<r#{s}<__S>> for r#{s}<__T>{{}}",
+            .{ marker, name, name },
+        );
     }
-    const defs = [_]Def{ sized, lang(c, h, "coerce_pointee_validated") orelse return error.MissingPointeeValidation, lang(c, h, "dispatch_from_dyn") orelse return error.MissingDispatch, lang(c, h, "coerce_unsized") orelse return error.MissingCoercion, lang(c, h, "unsize") orelse return error.MissingUnsize };
-    const keys = [_]ids_mod.Symbol{ try c.intern("__Sized"), try c.intern("__Validated"), try c.intern("__Dispatch"), try c.intern("__Coerce"), try c.intern("__Unsize") };
+    const defs = [_]Def{
+        sized,
+        lang(c, h, "coerce_pointee_validated") orelse return error.MissingPointeeValidation,
+        lang(c, h, "dispatch_from_dyn") orelse return error.MissingDispatch,
+        lang(c, h, "coerce_unsized") orelse return error.MissingCoercion,
+        lang(c, h, "unsize") orelse return error.MissingUnsize,
+    };
+    const keys = [_]ids_mod.Symbol{
+        try c.intern("__Sized"),  try c.intern("__Validated"), try c.intern("__Dispatch"),
+        try c.intern("__Coerce"), try c.intern("__Unsize"),
+    };
     const result = try @import("../tt.zig").lex(a, c.symbols, out.items, origin.edition);
     const origins = try a.alloc(Tokens.Origin, result.tokens.tags.len);
     const target: ids_mod.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
@@ -365,17 +407,24 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
         o.* = origin;
         o.joint = result.origin(@intCast(i)).joint;
         if (result.tokens.tags[i] != .ident) continue;
-        for (keys, defs) |key, def| if (s == key) {
-            try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
-            break;
-        };
+        for (keys, defs) |key, def| {
+            if (s == key) {
+                try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
+                break;
+            }
+        }
     }
-    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
+    return .{
+        .tags = result.tokens.tags,
+        .text = result.tokens.text,
+        .origin = .{ .loose = origins },
+        .edition = origin.edition,
+    };
 }
 
 test "rust.builtin coercion and const derive emit the oracle impl sets" {
     const fixture = struct {
-        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+        fn read(_: mem.Allocator, _: Str) anyerror!Str {
             return
             \\#[lang="sized"] trait Size {}
             \\#[lang="unsize"] trait Widen<T:?Size> {}
@@ -390,14 +439,21 @@ test "rust.builtin coercion and const derive emit the oracle impl sets" {
             ;
         }
     };
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(@import("../tt.zig").Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const c = try @import("../crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    const c = try @import("../crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try t.expectEqual(0, c.faults().len);
     var count: usize = 0;
@@ -457,8 +513,11 @@ pub fn intercept(c: *Crate, p: Place, wrapper: Str, module: Str) !?Str {
         }
         try e.range(first, end);
         const fun = v.word(@backingInt(f.name));
-        const label = try std.mem.join(c.work, "::", &.{ module, name, fun });
-        try out.print(c.work, "{{{s}::intercept(self,{s},(", .{ wrapper, try @import("../builtin.zig").quote(c.work, label, false) });
+        const label = try mem.join(c.work, "::", &.{ module, name, fun });
+        try out.print(c.work, "{{{s}::intercept(self,{s},(", .{
+            wrapper,
+            try @import("../builtin.zig").quote(c.work, label, false),
+        });
         for (params[1..]) |arg| {
             const pat = if (t.tag(arg) == .param) t.as(.param, arg).pat else .none;
             if (pat == .none or t.tag(pat) != .pat_bind or t.as(.pat_bind, pat).sub != .none) {

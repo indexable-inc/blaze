@@ -22,7 +22,13 @@ const piece = if (builtin.is_test) 1 << 12 else 1 << 30;
 /// All of a file that an earlier run left to save work, or null where that work has to be done again. No caller says
 /// how large the file may be: `write` takes any number of bytes, so a limit here would end the run after the one that
 /// went over it. A file that is larger than the memory is null too, like any that cannot be read.
-pub fn read(io: Io, dir: Io.Dir, path: []const u8, a: std.mem.Allocator, comptime alignment: std.mem.Alignment) Io.Cancelable!?[]align(alignment.toByteUnits()) u8 {
+pub fn read(
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    a: std.mem.Allocator,
+    comptime alignment: std.mem.Alignment,
+) Io.Cancelable!?[]align(alignment.toByteUnits()) u8 {
     const file = dir.openFile(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else null;
     defer file.close(io);
     const stat = file.stat(io) catch |err| return if (err == error.Canceled) error.Canceled else null;

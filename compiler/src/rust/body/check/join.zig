@@ -1,5 +1,6 @@
-//! The type that the arms of a `match`, the branches of an `if` or the elements of an array share when nothing expects one.
-//! Order matters: the next value converts to the type so far, else everything so far converts to the next value's type.
+//! The type that the arms of a `match`, the branches of an `if` or the elements of an array share when nothing expects
+//! one. Order matters: the next value converts to the type so far, else everything so far converts to the next value's
+//! type.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -11,6 +12,7 @@ const ops = @import("ops.zig");
 const operator = @import("operator.zig");
 const T = ty.Term;
 const E = @import("../hir.zig").Expr;
+const query = @import("../../types/query.zig");
 
 pub const Join = struct {
     ty: T = .never,
@@ -41,11 +43,13 @@ pub const Join = struct {
             j.converted = j.converted or step == .converts;
             return;
         }
-        if (!j.converted) if (try fits(c, e, have, next)) |step| {
-            j.converted = step == .converts;
-            j.ty = next;
-            return;
-        };
+        if (!j.converted) {
+            if (try fits(c, e, have, next)) |step| {
+                j.converted = step == .converts;
+                j.ty = next;
+                return;
+            }
+        }
         return c.report(end(c, e), .mismatched_types, next, have);
     }
 };
@@ -94,8 +98,11 @@ fn fits(c: anytype, e: E, from: T, to: T) !?Step {
         .fn_def, .fn_ptr, .closure => {
             if (y != .fn_ptr) return null;
             const actual = try pointer(c, from) orelse return null;
-            for ([_]T{ actual, try relaxed(c, actual, to) }) |t|
-                if (if (x == .closure) try eq(&c.table, t, to) else try relate.identical(&c.table, c.ts.get(t), y)) return .converts;
+            for ([_]T{ actual, try relaxed(c, actual, to) }) |t| {
+                if (if (x == .closure) try eq(&c.table, t, to) else try relate.identical(&c.table, c.ts.get(t), y)) {
+                    return .converts;
+                }
+            }
             return null;
         },
         .adt => |r| {
@@ -124,19 +131,21 @@ fn unsizes(c: anytype, source: T, target: T) !bool {
     if (x == .array and y == .slice) return eq(&c.table, x.array.elem, y.slice.elem);
     // A sized value commits to the trait object; the bound it owes is checked later.
     if (y == .dynamic and x != .dynamic and x != .param) return x != .slice and from != T.prim(.str);
-    if (y == .dynamic or x == .param or (x == .adt and y == .adt and x.adt.def == y.adt.def)) return proves(c, .unsize, from, to);
+    if (y == .dynamic or x == .param or (x == .adt and y == .adt and x.adt.def == y.adt.def)) {
+        return proves(c, .unsize, from, to);
+    }
     return false;
 }
 
-pub fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
+pub fn proves(c: anytype, comptime item: query.LangItem, from: T, to: T) !bool {
     return try proof(c, item, from, to) == .yes;
 }
 
-pub fn refutes(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
+pub fn refutes(c: anytype, comptime item: query.LangItem, from: T, to: T) !bool {
     return try proof(c, item, from, to) == .no;
 }
 
-fn proof(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !@FieldType(solver.Result, "status") {
+fn proof(c: anytype, comptime item: query.LangItem, from: T, to: T) !@FieldType(solver.Result, "status") {
     const tr = c.q.lang(item) orelse return .no;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     const snap = c.table.snapshot();
@@ -158,6 +167,7 @@ fn functions(c: anytype, a: T, b: T) !?T {
     const wide = try relaxed(c, first, second);
     return if (try serves(c, wide, try relaxed(c, second, first))) wide else null;
 }
+
 /// Whether two fn pointers are one type up to lifetimes. Flow asks whether the binders allow it.
 fn serves(c: anytype, a: T, b: T) !bool {
     return eq(&c.table, try fold.erase(c.ts, c.ts.get(a).fn_ptr.sig), try fold.erase(c.ts, c.ts.get(b).fn_ptr.sig));
@@ -168,14 +178,20 @@ fn pointer(c: anytype, v: T) !?T {
     switch (c.ts.get(v)) {
         .fn_ptr => return v,
         // The length in `fn([u8; size_of::<u32>()])` is not a number yet.
-        .fn_def => |f| return if (!calls.addressed(c.q, f.def)) null else try calls.normalized(c, try calls.pointer(c, f.def, f.args)),
+        .fn_def => |f| return if (!calls.addressed(c.q, f.def))
+            null
+        else
+            try calls.normalized(c, try calls.pointer(c, f.def, f.args)),
         .closure => |f| {
             const s = try c.lambda.get(f.def);
             if (s.captures.len != 0 or c.lambda.mentioned.contains(f.def)) return null;
             // The closure's own signature has its lifetimes erased, and a pointer says which are any.
             var sig = c.ts.get(s.signature.sig).sig;
             if (s.signature.bound != T.no_args) sig.tys = s.signature.bound;
-            return try c.ts.make(.{ .fn_ptr = .{ .regions = s.signature.regions, .sig = try c.ts.make(.{ .sig = sig }) } });
+            return try c.ts.make(.{ .fn_ptr = .{
+                .regions = s.signature.regions,
+                .sig = try c.ts.make(.{ .sig = sig }),
+            } });
         },
         else => return null,
     }

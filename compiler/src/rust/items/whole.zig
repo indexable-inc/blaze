@@ -6,7 +6,6 @@ const std = @import("std");
 const query = @import("../types/query.zig");
 const types = @import("../types/mod.zig");
 const ty = @import("../types/ty.zig");
-const outlives = @import("../types/outlives.zig");
 const Reason = @import("../state.zig").Reason;
 const Def = @import("../ids.zig").Def;
 
@@ -18,7 +17,8 @@ pub fn check(q: anytype, d: Def, i: *const query.Impl) query.Error!void {
     };
     if (i.trait.?.polarity == .positive and adt.def.crate != d.crate) return q.fail(d, "E0120");
     if (q.types.items(adt.args).len == 0 and (try q.predicates(d)).len == 0) return;
-    const r = judge(q, d, adt.def, q.types.items(adt.args)) catch |err| return @import("coherence.zig").propagate(q, d, err);
+    const r = judge(q, d, adt.def, q.types.items(adt.args)) catch |err|
+        return @import("coherence.zig").propagate(q, d, err);
     if (r) |x| return q.report(d, x.state, x.text);
 }
 

@@ -3,7 +3,6 @@
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
-const verify_packet = @import("verify_packet.zig");
 const x = @import("x86_64.zig");
 const a = std.testing.allocator;
 const Builder = ssa.SsaBuilder;
@@ -13,6 +12,8 @@ const fixtures = @import("x86_64_tests/fixtures.zig");
 const builder = fixtures.builder;
 const sumTo = fixtures.sumTo;
 const has = fixtures.has;
+const mem = std.mem;
+const testing = std.testing;
 comptime {
     _ = @import("x86_64_tests/native.zig");
 }
@@ -69,9 +70,9 @@ fn inspect(code: []const u8, frame: u32) !Counts {
             },
             0xe9 => {
                 try expect(rex == 0);
-                if (std.mem.readInt(i32, code[pc..][0..4], .little) < 0) {
-                    try expect(start >= 10 and std.mem.eql(u8, code[start - 10 ..][0..6], "\x49\x83\xee\x01\x0f\x8c"));
-                    const rel = std.mem.readInt(u32, code[start - 4 ..][0..4], .little);
+                if (mem.readInt(i32, code[pc..][0..4], .little) < 0) {
+                    try expect(start >= 10 and mem.eql(u8, code[start - 10 ..][0..6], "\x49\x83\xee\x01\x0f\x8c"));
+                    const rel = mem.readInt(u32, code[start - 4 ..][0..4], .little);
                     const exit = start + rel;
                     try expect(exit + @as(usize, if (frame == 0) 1 else if (frame <= 127) 5 else 8) == code.len);
                     counts.guards += 1;
@@ -88,7 +89,7 @@ fn inspect(code: []const u8, frame: u32) !Counts {
                 const second = code[pc];
                 pc += 1;
                 if (second >= 0x80 and second <= 0x8f) {
-                    try expect(rex == 0 and std.mem.readInt(i32, code[pc..][0..4], .little) >= 0);
+                    try expect(rex == 0 and mem.readInt(i32, code[pc..][0..4], .little) >= 0);
                     pc += 4;
                     continue;
                 }
@@ -105,7 +106,7 @@ fn inspect(code: []const u8, frame: u32) !Counts {
         const rm = (m & 7) | ((rex & 1) << 3);
         if (op == 0x81 or op == 0x83) {
             try expect(m >= 0xc0);
-            const imm = if (op == 0x83) code[pc] else std.mem.readInt(u32, code[pc..][0..4], .little);
+            const imm = if (op == 0x83) code[pc] else mem.readInt(u32, code[pc..][0..4], .little);
             pc += if (op == 0x83) @as(usize, 1) else 4;
             if (rm == 4) {
                 try expect(rex == 0x48 and imm == frame and frame != 0);
@@ -132,7 +133,7 @@ fn inspect(code: []const u8, frame: u32) !Counts {
                     const disp: usize = switch (m >> 6) {
                         0 => 0,
                         1 => code[pc],
-                        2 => std.mem.readInt(u32, code[pc..][0..4], .little),
+                        2 => mem.readInt(u32, code[pc..][0..4], .little),
                         else => unreachable,
                     };
                     pc += if (m >> 6 == 2) @as(usize, 4) else m >> 6;
@@ -161,7 +162,7 @@ test "compute has integer multiply and add in both modes" {
         if (mode.isSfi()) {
             const stats = try inspect(bytes, c.fn_frame_sizes.items[0]);
             try expect(stats.multiplies == 1 and stats.adds == 1);
-        } else try expect(std.mem.startsWith(u8, bytes, "\x55\x48\x89\xe5"));
+        } else try expect(mem.startsWith(u8, bytes, "\x55\x48\x89\xe5"));
     }
 }
 
@@ -217,7 +218,7 @@ test "sandbox indexed accesses require adjacent zero extension and forbidden ops
             .syscall => error.SyscallForbiddenInSfi,
             .direct, .indirect => error.DirectCallForbiddenInSfi,
         };
-        try std.testing.expectError(expected, x.compileModule(a, &bad, strict));
+        try testing.expectError(expected, x.compileModule(a, &bad, strict));
     }
 }
 
@@ -282,11 +283,11 @@ test "native call, indirect call, integer division, stack accesses and Linux wri
     defer c.deinit(a);
     const bytes = c.functionBytes(caller);
     try expect(has(bytes, "\x41\xff\xd3") and has(bytes, "\x48\x99") and has(bytes, "\x0f\x05"));
-    try expect(std.mem.eql(u8, c.asBytes()[c.code_len..], "ok"));
+    try expect(mem.eql(u8, c.asBytes()[c.code_len..], "ok"));
     var calls: usize = 0;
     for (bytes[0 .. bytes.len - 4], 0..) |op, pc| {
         if (op != 0xe8) continue;
-        const delta = std.mem.readInt(i32, bytes[pc + 1 ..][0..4], .little);
+        const delta = mem.readInt(i32, bytes[pc + 1 ..][0..4], .little);
         const next: i64 = @intCast(c.fn_byte_offsets.items[caller] + pc + 5);
         if (next + delta == c.fn_byte_offsets.items[callee]) calls += 1;
     }
@@ -310,7 +311,9 @@ test "IXTV1 x86 leaf and optimized loop preserve code bytes and reject malformed
         const info = try x.verifyIxtv1Packet(packet);
         try expect(info.isa == 2 and info.version == 1 and info.flags == 1 and info.saved_count == 0);
         try expect(info.pre_blocks == pre.blocks.items.len and info.post_blocks == post.blocks.items.len);
-        try expect(info.frame_size == c.fn_frame_sizes.items[0] and info.code_len == code.len and std.mem.endsWith(u8, packet, code));
+        try expect(info.frame_size == c.fn_frame_sizes.items[0] and
+            info.code_len == code.len and
+            mem.endsWith(u8, packet, code));
         for (0..packet.len) |end| {
             if (x.verifyIxtv1Packet(packet[0..end])) |_| return error.AcceptedTruncation else |_| {}
         }
@@ -332,7 +335,7 @@ test "REX, SIB, zero displacements and extended fuel immediates" {
     try x.enc.sfiLoad64(&buf, a, .r9, .r12);
     try x.enc.sfiSubFuel(&buf, a, 65535);
     try x.enc.sfiHostcall(&buf, a, 16);
-    try std.testing.expectEqualSlices(u8, "\x40\x8a\x34\x24" ++
+    try testing.expectEqualSlices(u8, "\x40\x8a\x34\x24" ++
         "\x4d\x89\x4d\x00" ++
         "\x41\x8b\x4c\x24\xff" ++
         "\x45\x89\xe4\x4f\x8b\x0c\x27" ++
@@ -364,14 +367,14 @@ test "parallel moves preserve register and spill aliases across cycles and fanou
     const c: Loc = .{ .tag = .reg, .val = 2 };
     const spill: Loc = .{ .tag = .spill, .val = 0 };
     var model = Model{};
-    try common.emitParallelMoves(std.testing.allocator, &.{
+    try common.emitParallelMoves(a, &.{
         .{ .dst = first, .src = spill },
         .{ .dst = spill, .src = b },
         .{ .dst = b, .src = first },
         .{ .dst = c, .src = first },
     }, 3, &model);
-    try std.testing.expectEqualSlices(u8, &.{ 44, 11, 11 }, model.regs[0..3]);
-    try std.testing.expectEqual(@as(u8, 22), model.spill);
+    try testing.expectEqualSlices(u8, &.{ 44, 11, 11 }, model.regs[0..3]);
+    try testing.expectEqual(@as(u8, 22), model.spill);
 }
 
 test "x86 strict rejects native addresses and unconfined memory operations" {
@@ -390,6 +393,6 @@ test "x86 strict rejects native addresses and unconfined memory operations" {
             .memchr => try b.memchr(n, n, n),
         });
         _ = try m.addFunction(a, try b.finish());
-        try std.testing.expectError(error.UnconfinedMemForbiddenInSfi, x.compileModule(a, &m, strict));
+        try testing.expectError(error.UnconfinedMemForbiddenInSfi, x.compileModule(a, &m, strict));
     }
 }

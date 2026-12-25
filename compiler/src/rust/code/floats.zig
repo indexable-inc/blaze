@@ -5,6 +5,7 @@ const ty = @import("../types/ty.zig");
 const lower = @import("lower.zig");
 const V = ssa.ValueId;
 const B = ssa.SsaBuilder;
+const math = std.math;
 
 pub fn kind(t: ty.Ty) ?ssa.IrType {
     if (t == ty.Ty.prim(.f32)) return .f32;
@@ -56,7 +57,9 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
             const src = try c.operandType(x.value);
             const from = kind(src);
             if (from == null and to == null) return null;
-            if (x.kind == .float_to_float and from != null and to != null) return try c.b.convertFloat(try c.operand(x.value), to.?, false);
+            if (x.kind == .float_to_float and from != null and to != null) {
+                return try c.b.convertFloat(try c.operand(x.value), to.?, false);
+            }
             if (x.kind == .int_to_float and to != null) return try fromInt(c, src, try values.read(c, x.value), to.?);
             if (x.kind == .float_to_int and from != null) return (try toInt(c, try c.operand(x.value), dest)).word;
             return error.GapFloatCast;
@@ -112,7 +115,10 @@ fn fromWide(b: *B, x: Pair, signed: bool, to: ssa.IrType) !V {
         shift = try b.select(.u64, nonzero, try b.constU64(8 + i * 8), shift);
     }
     const top = try limbs.shiftPair(b, mag, shift, true, false);
-    const discarded = try b.bitAnd(mag.lo, try b.sub(try b.shl(try b.constU64(1), try b.bitAnd(shift, try b.constU64(63))), try b.constU64(1)));
+    const discarded = try b.bitAnd(
+        mag.lo,
+        try b.sub(try b.shl(try b.constU64(1), try b.bitAnd(shift, try b.constU64(63))), try b.constU64(1)),
+    );
     const low = try b.select(.u64, try b.cmp(.cmp_eq, shift, try b.constU64(64)), mag.lo, discarded);
     const rounded = try b.convertFloat(try b.bitOr(top.lo, try b.cmp(.cmp_ne, low, zero)), to, false);
     const exp = try b.add(shift, try b.constU64(if (to == .f32) 127 else 1023));
@@ -133,12 +139,21 @@ fn toWide(b: *B, v: V, signed: bool) !Pair {
     const significand = try b.bitOr(try b.bitAnd(raw, try b.constU64((1 << 52) - 1)), try b.constU64(1 << 52));
     const pivot = try b.constU64(1023 + 52);
     const big = try limbs.shiftPair(b, .{ .lo = significand, .hi = zero }, try b.sub(exponent, pivot), false, false);
-    const small: Pair = .{ .lo = try b.lsr(significand, try b.bitAnd(try b.sub(pivot, exponent), try b.constU64(63))), .hi = zero };
+    const small: Pair = .{
+        .lo = try b.lsr(significand, try b.bitAnd(try b.sub(pivot, exponent), try b.constU64(63))),
+        .hi = zero,
+    };
     var result = try limbs.choose(b, try b.cmp(.cmp_ult, exponent, pivot), small, big);
-    const invalid = try b.bitOr(try b.cmp(.cmp_ult, exponent, try b.constU64(1023)), try b.cmp(.cmp_ult, try b.constU64(0x7ff0_0000_0000_0000), mag));
+    const invalid = try b.bitOr(
+        try b.cmp(.cmp_ult, exponent, try b.constU64(1023)),
+        try b.cmp(.cmp_ult, try b.constU64(0x7ff0_0000_0000_0000), mag),
+    );
     const limit = try b.constU64(if (signed) 1023 + 126 else 1023 + 127);
     const overflow = try b.cmp(.cmp_ult, limit, exponent);
-    const max: Pair = .{ .lo = try b.constU64(std.math.maxInt(u64)), .hi = try b.constU64(if (signed) std.math.maxInt(i64) else std.math.maxInt(u64)) };
+    const max: Pair = .{
+        .lo = try b.constU64(math.maxInt(u64)),
+        .hi = try b.constU64(if (signed) math.maxInt(i64) else math.maxInt(u64)),
+    };
     if (signed) {
         const min: Pair = .{ .lo = zero, .hi = try b.constU64(1 << 63) };
         result = try limbs.choose(b, negative, try limbs.negate(b, result), result);
@@ -159,17 +174,27 @@ test "rust.code saturating float casts preserve both integer limbs and sticky bi
     try global.init(a);
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    const shift: g.Operand = .{ .constant = .{ .ty = .prim(.u64), .value = .{ .term = try ts.make(.{ .ct_int = .{ .ty = .prim(.u64), .w0 = 64, .w1 = 0, .w2 = 0, .w3 = 0 } }) } } };
+    const shift: g.Operand = .{ .constant = .{
+        .ty = .prim(.u64),
+        .value = .{ .term = try ts.make(.{ .ct_int = .{ .ty = .prim(.u64), .w0 = 64, .w1 = 0, .w2 = 0, .w3 = 0 } }) },
+    } };
     for ([_][]const u8{ "i128", "u128" }) |int| {
         for ([_][]const u8{ "f32", "f64" }) |float| {
-            const input = try std.fmt.allocPrint(a, "2 {s} u64 u64 {s} {s}; 3 cast 1; 4 cast 2; 4 shl 4 2; 3 bit_or 3 4; 0 cast 3; ret", .{ float, int, int });
+            const input = try std.fmt.allocPrint(
+                a,
+                "2 {s} u64 u64 {s} {s}; 3 cast 1; 4 cast 2; 4 shl 4 2; 3 bit_or 3 4; 0 cast 3; ret",
+                .{ float, int, int },
+            );
             var body = try native.parse(a, input);
             const st = try a.dupe(g.Statement, body.statements);
             body.statements = st;
             st[2].assign.value.binary.rhs = shift;
             st[4].assign.value.cast.kind = .int_to_float;
             try native.runCases(ts, &body, false);
-            const output = try std.fmt.allocPrint(a, "2 u64 {s} u64 {s}; 3 cast 1; 3 shr 3 2; 0 cast 3; ret", .{ float, int });
+            const output = try std.fmt.allocPrint(a, "2 u64 {s} u64 {s}; 3 cast 1; 3 shr 3 2; 0 cast 3; ret", .{
+                float,
+                int,
+            });
             body = try native.parse(a, output);
             const stmts = try a.dupe(g.Statement, body.statements);
             body.statements = stmts;
@@ -200,7 +225,12 @@ const Normal = struct {
         const scaled = try b.fmul(tiny, try bits(b, try b.constU64((1023 + 54) << 52), .f64));
         const normal = try b.select(.u64, sub, try bits(b, scaled, .u64), magnitude);
         const bias = try b.select(.u64, sub, try b.constU64(0), try b.constU64(54));
-        return .{ .magnitude = magnitude, .sign = sign, .significand = try b.bitOr(try b.bitAnd(normal, try b.constU64((1 << 52) - 1)), implicit), .exponent = try b.add(bias, try b.lsr(normal, try b.constU64(52))) };
+        return .{
+            .magnitude = magnitude,
+            .sign = sign,
+            .significand = try b.bitOr(try b.bitAnd(normal, try b.constU64((1 << 52) - 1)), implicit),
+            .exponent = try b.add(bias, try b.lsr(normal, try b.constU64(52))),
+        };
     }
 };
 
@@ -211,12 +241,15 @@ fn remainder(c: *lower.Context, lhs: V, rhs: V) !V {
     const y = try Normal.decode(b, rhs);
     const z = try b.constU64(0);
     const inf = try b.constU64(0x7ff0_0000_0000_0000);
-    const invalid = try b.bitOr(try b.cmp(.cmp_ule, inf, x.magnitude), try b.bitOr(try b.cmp(.cmp_ult, inf, y.magnitude), try b.cmp(.cmp_eq, y.magnitude, z)));
+    const invalid = try b.bitOr(
+        try b.cmp(.cmp_ule, inf, x.magnitude),
+        try b.bitOr(try b.cmp(.cmp_ult, inf, y.magnitude), try b.cmp(.cmp_eq, y.magnitude, z)),
+    );
     const smaller = try b.cmp(.cmp_ult, x.magnitude, y.magnitude);
     const skip = try b.bitOr(invalid, smaller);
     const gap = try b.select(.u64, skip, z, try b.sub(x.exponent, y.exponent));
     const base: u32 = @intCast(c.body.locals.len * lower.stride);
-    if (base == std.math.maxInt(u32)) return error.TooManyLocals;
+    if (base == math.maxInt(u32)) return error.TooManyLocals;
     const head = try b.createBlock();
     const exit = try b.createBlock();
     try b.writeVar(base, b.current_block, x.significand);

@@ -5,6 +5,8 @@ const t = @import("tree.zig");
 const Edition = @import("../ids.zig").Edition;
 const Symbols = @import("../symbols.zig").Symbols;
 const en = @import("entry.zig");
+const heap = std.heap;
+const testing = std.testing;
 
 const Fixture = struct {
     a: std.mem.Allocator,
@@ -60,7 +62,7 @@ const Sample = struct {
 };
 
 test "rust.syntax count ranges use the existing pattern type only in 2027" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     for ([_][]const u8{ "0..64", "1..=255", "Slot<0..N>" }) |src| {
@@ -74,16 +76,26 @@ test "rust.syntax count ranges use the existing pattern type only in 2027" {
     try equal(t.Index.none, refined.ty);
     try equal(t.RangeKind.closed, s.tree.as(.pat_range, refined.pat).kind);
     _ = try fixture.read(.blaze2027, .whole_ty, "Slot<4>", null);
-    const fun = try fixture.read(.blaze2027, .file, "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null);
+    const fun = try fixture.read(
+        .blaze2027,
+        .file,
+        "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }",
+        null,
+    );
     try expect(fun.tree.measure(fun.item().ret) != null);
     try expect(fun.tree.measure(fun.tree.as(.param, fun.tree.list(fun.item().params)[1]).ty) != null);
 }
 
 test "rust.syntax modes parameters and result sources" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
-    const s = try fixture.read(.blaze2027, .file, "fn f(a: A, #[attr] mut b: B, move c: C, move mut d: D, mut (x,y): Pair) -> &T from a, b.c where T: X using mut log: L / {io} {}", null);
+    const s = try fixture.read(
+        .blaze2027,
+        .file,
+        "fn f(a: A, #[attr] mut b: B, move c: C, move mut d: D, mut (x,y): Pair) -> &T from a, b.c where T: X using mut log: L / {io} {}",
+        null,
+    );
     const f = s.item();
     const params = s.tree.list(f.params);
     try equal(6, params.len);
@@ -100,10 +112,10 @@ test "rust.syntax modes parameters and result sources" {
     try equal(2, sources.len);
     const left = s.tree.as(.from_source, sources[0]);
     const right = s.tree.as(.from_source, sources[1]);
-    try std.testing.expectEqualStrings("a", s.spelling(left.name));
+    try testing.expectEqualStrings("a", s.spelling(left.name));
     try equal(.none, left.field);
-    try std.testing.expectEqualStrings("b", s.spelling(right.name));
-    try std.testing.expectEqualStrings("c", s.spelling(right.field.unwrap().?));
+    try testing.expectEqualStrings("b", s.spelling(right.name));
+    try testing.expectEqualStrings("c", s.spelling(right.field.unwrap().?));
     try expect(f.effects.start != f.effects.end);
     for ([_]struct { []const u8, t.Mode, bool }{
         .{ "extern fn f(mut a: A);", .rust, true },
@@ -123,7 +135,7 @@ test "rust.syntax modes parameters and result sources" {
 }
 
 test "rust.syntax code marks only a named callback and consumes it once" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |edition| {
@@ -143,7 +155,7 @@ test "rust.syntax code marks only a named callback and consumes it once" {
 }
 
 test "rust.syntax modes receivers" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     for ([_]struct { []const u8, bool, t.Mutability, t.Tag }{
@@ -168,12 +180,18 @@ test "rust.syntax modes receivers" {
 }
 
 test "rust.syntax modes call arguments and pattern inputs" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
-    for ([_][]const u8{ "f(mut a+b, .size > 10k, move x.y)", "rows.where(mut a+b, .size > 10k, move x.y)" }, 0..) |src, i| {
+    for ([_][]const u8{
+        "f(mut a+b, .size > 10k, move x.y)",
+        "rows.where(mut a+b, .size > 10k, move x.y)",
+    }, 0..) |src, i| {
         const s = try fixture.read(.blaze2027, .whole_expr, src, null);
-        const args = s.tree.list(if (i == 0) s.tree.as(.expr_call, s.node).args else s.tree.as(.expr_method, s.node).args);
+        const args = s.tree.list(if (i == 0)
+            s.tree.as(.expr_call, s.node).args
+        else
+            s.tree.as(.expr_method, s.node).args);
         try s.marked(args[0], .change, .expr_binary);
         try expect(s.tree.as(.expr_closure, args[1]).flags.row);
         try s.marked(args[2], .keep, .expr_field);
@@ -203,7 +221,7 @@ test "rust.syntax modes call arguments and pattern inputs" {
 }
 
 test "rust.syntax modes operators bind at comparison and between disjunction and range" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     const s = try fixture.read(.blaze2027, .whole_expr, "out = a || b ?? c ?? d..e ?? f", null);
@@ -232,7 +250,7 @@ test "rust.syntax modes operators bind at comparison and between disjunction and
 }
 
 test "rust.syntax modes diagnostics and edition boundaries" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     for ([_]struct { en.Entry, []const u8, []const u8 }{
@@ -264,7 +282,10 @@ test "rust.syntax modes diagnostics and edition boundaries" {
         _ = try fixture.read(ed, .file, "fn f(&self); fn g(&mut self);", null);
         const joint = try fixture.read(ed, .whole_expr, "x??", null);
         try equal(.expr_try, joint.tree.tag(joint.tree.as(.expr_try, joint.node).value));
-        for ([_][]const u8{ "f(move x)", "f(mut x)", "x is A", "x ?? y", "f\"hi\"", "match mut x {}", "for x in move v {}", "if let x = mut v {}" }) |bad|
+        for ([_][]const u8{
+            "f(move x)", "f(mut x)",       "x is A",             "x ?? y",
+            "f\"hi\"",   "match mut x {}", "for x in move v {}", "if let x = mut v {}",
+        }) |bad|
             _ = try fixture.read(ed, .whole_expr, bad, "");
         for ([_][]const u8{ "fn f(move x: X);", "fn f(move self);", "fn f() -> T from a;" }) |bad|
             _ = try fixture.read(ed, .file, bad, "");
@@ -272,7 +293,7 @@ test "rust.syntax modes diagnostics and edition boundaries" {
 }
 
 test "rust.syntax modes follow each expansion token" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try Fixture.init(a);
@@ -294,7 +315,7 @@ test "rust.syntax modes follow each expansion token" {
 }
 
 test "rust.syntax test declarations are contextual module items in Blaze" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     for ([_]Edition{ .blaze, .blaze2027 }) |ed| {
@@ -302,9 +323,15 @@ test "rust.syntax test declarations are contextual module items in Blaze" {
         try equal(0, s.item().params.len);
         try equal(t.Index.none, s.item().ret);
         try equal(t.Tag.lazy_body, s.tree.tag(s.item().body));
-        try std.testing.expectEqualStrings("adds_two", s.spelling(s.item().name));
+        try testing.expectEqualStrings("adds_two", s.spelling(s.item().name));
         _ = try fixture.read(ed, .file, "fn test() {} test!{} test::sample!();", null);
-        for ([_][]const u8{ "test t() {}", "test t<T> {}", "test t -> bool {}", "test t;", "test \"title\" {}" }) |src| {
+        for ([_][]const u8{
+            "test t() {}",
+            "test t<T> {}",
+            "test t -> bool {}",
+            "test t;",
+            "test \"title\" {}",
+        }) |src| {
             _ = try fixture.read(ed, .file, src, "write a test");
         }
         for ([_][]const u8{ "impl A { test t {} }", "trait A { test t {} }", "extern { test t {} }" }) |src| {
@@ -320,7 +347,7 @@ test "rust.syntax test declarations are contextual module items in Blaze" {
 }
 
 test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     const s = try fixture.read(.blaze2027, .file,
@@ -343,7 +370,7 @@ test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
 }
 
 test "rust.syntax waiting is not a function qualifier in Blaze 2027" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     const source = "async fn read() {}";
@@ -357,7 +384,7 @@ test "rust.syntax waiting is not a function qualifier in Blaze 2027" {
 }
 
 test "rust.syntax names distinguish records from tuples and follow positional arguments" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     const call = try fixture.read(.blaze2027, .whole_expr, "open(p, create:, options: (a:, b: 1))", null);
@@ -379,7 +406,7 @@ test "rust.syntax names distinguish records from tuples and follow positional ar
 }
 
 test "rust.syntax record upgrade distinguishes blocks, fields and constructors" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try Fixture.init(a);
@@ -390,12 +417,12 @@ test "rust.syntax record upgrade distinguishes blocks, fields and constructors" 
         try changes.collect(a, &tokens);
         const expected: []const []const u8 = if (typed) &.{ "(", ":)", "(", "(", ":)", ")" } else &.{ "(", ":)" };
         try equal(expected.len, changes.edits.items.len);
-        for (expected, changes.edits.items) |text, edit| try std.testing.expectEqualStrings(text, edit.text);
+        for (expected, changes.edits.items) |text, edit| try testing.expectEqualStrings(text, edit.text);
     }
 }
 
 test "rust.syntax type preserves product fields, choice forms and aliases" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     const s = try fixture.read(.blaze2027, .file,
@@ -449,7 +476,7 @@ test "rust.syntax type preserves product fields, choice forms and aliases" {
 }
 
 test "rust.syntax old declarations offer token edits that parse as types" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try Fixture.init(a);
@@ -478,7 +505,7 @@ test "rust.syntax old declarations offer token edits that parse as types" {
 }
 
 test "rust.syntax inferred named constants require an initializer and the Blaze 2027 edition" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const f = try Fixture.init(arena.allocator());
     const src = "const LABEL = true;";
@@ -490,11 +517,16 @@ test "rust.syntax inferred named constants require an initializer and the Blaze 
 }
 
 test "rust.syntax a function says what it yields" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const f = try Fixture.init(arena.allocator());
     for ([_]Edition{ .blaze, .blaze2027 }) |edition| {
-        const plain = try f.read(edition, .file, "fn live(self_: &[i32]) yields &i32 where i32: Sized { yield &self_[0]; }", null);
+        const plain = try f.read(
+            edition,
+            .file,
+            "fn live(self_: &[i32]) yields &i32 where i32: Sized { yield &self_[0]; }",
+            null,
+        );
         try expect(plain.item().flags.yields and plain.item().flags.is_gen and plain.item().ret != .none);
         // A shared receiver is written `self` in Blaze 2027.
         _ = try f.read(edition, .file, if (edition == .blaze2027)
@@ -509,6 +541,11 @@ test "rust.syntax a function says what it yields" {
         _ = try f.read(edition, .file, "const fn f() yields i32 {}", "remove const before fn");
         _ = try f.read(edition, .file, "fn f() yields i32 -> i32 {}", "remove the result");
     }
-    _ = try f.read(.rust2024, .file, "fn f() yields i32 {}", "write `gen fn f() -> T`, or move the package to Blaze 2027");
+    _ = try f.read(
+        .rust2024,
+        .file,
+        "fn f() yields i32 {}",
+        "write `gen fn f() -> T`, or move the package to Blaze 2027",
+    );
     _ = try f.read(.rust2024, .file, "gen fn f() -> i32 {}", null);
 }

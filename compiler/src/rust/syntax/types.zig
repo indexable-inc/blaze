@@ -33,14 +33,31 @@ fn signature(p: *const P) bool {
 /// What follows `->`. `! E` would be the type `!` and a name after it.
 pub fn returned(p: *P) E!void {
     if (p.tag() == .bang and signature(p) and opens(p, 1))
-        return p.fail("write `-> Never ! E` for a function that only gives an error, or leave the arrow out, as in `fn f() ! E`, for one that gives nothing");
+        return p.fail(
+            "write `-> Never ! E` for a function that only gives an error, or leave the arrow out, as in `fn f() ! E`, for one that gives nothing",
+        );
 }
 
 /// Whether a type can start at the token, which starts no clause of a signature.
 fn opens(p: *const P, offset: u32) bool {
     if (paths.clauseAt(p, offset) != null or p.wordAt(offset, "using")) return false;
     return switch (p.peek(offset)) {
-        .l_paren, .l_bracket, .amp, .amp_amp, .star, .bang, .lt, .colon_colon, .kw_Self, .kw_self, .kw_crate, .kw_super, .kw_dyn, .kw_impl, .kw_fn => true,
+        .l_paren,
+        .l_bracket,
+        .amp,
+        .amp_amp,
+        .star,
+        .bang,
+        .lt,
+        .colon_colon,
+        .kw_Self,
+        .kw_self,
+        .kw_crate,
+        .kw_super,
+        .kw_dyn,
+        .kw_impl,
+        .kw_fn,
+        => true,
         else => p.identAt(offset),
     };
 }
@@ -51,8 +68,14 @@ fn maybe(p: *P, plus: bool) E!t.Index {
     var inner = try parse(p, plus);
     while (p.tag() == .question and signature(p)) {
         switch (p.tree.tag(inner)) {
-            .ty_ref, .ty_ptr => return p.fail("write `(&T)?` for a reference that may be missing, or `&(T?)` for a reference to a value that may be"),
-            .ty_pattern => return p.fail("a range cannot stand before `?` yet: write the integer type, and check the value where there is one"),
+            .ty_ref,
+            .ty_ptr,
+            => return p.fail(
+                "write `(&T)?` for a reference that may be missing, or `&(T?)` for a reference to a value that may be",
+            ),
+            .ty_pattern => return p.fail(
+                "a range cannot stand before `?` yet: write the integer type, and check the value where there is one",
+            ),
             .ty_impl, .ty_dyn => return p.fail("put the type before `?` in parentheses, as in `(impl Read)?`"),
             else => {},
         }
@@ -85,7 +108,8 @@ pub fn noPlus(p: *P) E!t.Index {
     return parse(p, false);
 }
 
-/// What a function type or a bound such as `Fn(A) -> T ! E` gives. The `!` and the `?` belong to it and not to what is around it.
+/// What a function type or a bound such as `Fn(A) -> T ! E` gives. The `!` and the `?` belong to it and not to what is
+/// around it.
 pub fn answer(p: *P) E!t.Index {
     const at = p.at();
     return failing(p, at, try maybe(p, false));
@@ -105,16 +129,30 @@ fn parse(p: *P, plus: bool) E!t.Index {
     const bound = p.bound;
     p.bound = false;
     const base = try primary(p, plus);
-    if (bound and p.tree.tag(base) == .ty_pattern) return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = p.tree.as(.ty_pattern, base).pat, .bound = p.opt(p.at()) } });
+    if (bound and p.tree.tag(base) == .ty_pattern) {
+        return p.add(at, .{ .ty_pattern = .{
+            .ty = .none,
+            .pat = p.tree.as(.ty_pattern, base).pat,
+            .bound = p.opt(p.at()),
+        } });
+    }
     if (p.tokens.extensions and p.word("via")) return p.fail("use a wrapper type instead of `via`");
     if (plus and p.word("is")) {
         _ = p.bump();
         if (p.tag() == .bang and p.wordAt(1, "null")) {
             _ = p.bump();
-            return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = .none, .non_null = @fromBackingInt(@backingInt(p.bump())) } });
+            return p.add(at, .{ .ty_pattern = .{
+                .ty = base,
+                .pat = .none,
+                .non_null = @fromBackingInt(@backingInt(p.bump())),
+            } });
         }
         const pat = try patterns.single(p);
-        return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = pat, .bound = if (bound and p.tree.tag(pat) == .pat_range) p.opt(p.at()) else .none } });
+        return p.add(at, .{ .ty_pattern = .{
+            .ty = base,
+            .pat = pat,
+            .bound = if (bound and p.tree.tag(pat) == .pat_range) p.opt(p.at()) else .none,
+        } });
     }
     return base;
 }
@@ -176,7 +214,14 @@ fn primary(p: *P, plus: bool) E!t.Index {
                 _ = try p.expect(.colon);
                 const field = try ty(p);
                 const default: t.Index = if (p.eat(.eq)) try expr.expr(p) else .none;
-                try p.push(try p.add(name, .{ .field = .{ .attrs = .{}, .vis = .none, .name = p.opt(name), .flags = .{}, .ty = field, .default = default } }));
+                try p.push(try p.add(name, .{ .field = .{
+                    .attrs = .{},
+                    .vis = .none,
+                    .name = p.opt(name),
+                    .flags = .{},
+                    .ty = field,
+                    .default = default,
+                } }));
                 if (!p.eat(.comma)) break;
             }
             if (legacy) try p.changeRecord(false, ")");
@@ -218,7 +263,10 @@ fn primary(p: *P, plus: bool) E!t.Index {
             const binder = try paths.params(p);
             return p.add(at, .{ .ty_unsafe_binder = .{ .binder = binder, .ty = try parse(p, plus) } });
         },
-        .lifetime, .question, .kw_async => return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .yes } }),
+        .lifetime, .question, .kw_async => return p.add(at, .{ .ty_dyn = .{
+            .bounds = try objectBounds(p, plus),
+            .bare = .yes,
+        } }),
         else => {},
     }
     if (p.word("_")) return p.add(p.bump(), .{ .ty_infer = .{} });
@@ -272,7 +320,9 @@ fn tuple(p: *P, plus: bool) E!t.Index {
     if (p.eat(.r_paren)) return p.add(at, .{ .ty_tuple = .{ .elems = .{} } });
     const first = try ty(p);
     if (p.eat(.r_paren)) {
-        if (plus and p.tag() == .plus and p.tree.tag(first) == .ty_path) return bareObject(p, plus, at, p.tree.as(.ty_path, first).path, .{});
+        if (plus and p.tag() == .plus and p.tree.tag(first) == .ty_path) {
+            return bareObject(p, plus, at, p.tree.as(.ty_path, first).path, .{});
+        }
         return p.add(at, .{ .ty_paren = .{ .ty = first } });
     }
     const mark = p.mark();
@@ -306,7 +356,10 @@ fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     }
     flags.is_unsafe = p.eat(.kw_unsafe);
     flags.is_extern = p.eat(.kw_extern);
-    const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
+    const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit))
+        p.opt(p.bump())
+    else
+        .none;
     _ = try p.expect(.kw_fn);
     const params = try parameters(p, &flags, .bare, abi);
     const start = p.at();
@@ -367,7 +420,15 @@ pub fn usingParameters(p: *P, params: t.List) E!t.List {
         const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
         _ = try p.expect(.colon);
         try p.push(try p.add(at, .{ .param = .{ .attrs = .{}, .pat = pat, .ty = try ty(p) } }));
-        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi or p.tag() == .kw_where or p.tag() == .slash or paths.clauseAt(p, 0) != null) break;
+        if (!p.eat(.comma) or
+            p.tag() == .l_brace or
+            p.tag() == .semi or
+            p.tag() == .kw_where or
+            p.tag() == .slash or
+            paths.clauseAt(p, 0) != null)
+        {
+            break;
+        }
     }
     return p.finish(mark);
 }
@@ -410,7 +471,12 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     const at = p.at();
     var pat: t.Index = .none;
     var mode: t.Mode = .rust;
-    const code = kind == .item and !flags.is_extern and p.tokens.extensions and p.word("code") and p.identAt(1) and p.peek(2) == .colon;
+    const code = kind == .item and
+        !flags.is_extern and
+        p.tokens.extensions and
+        p.word("code") and
+        p.identAt(1) and
+        p.peek(2) == .colon;
     if (p.tag() != .dot_dot_dot and namedParameter(p, kind)) {
         if (code) {
             _ = p.bump();
@@ -424,7 +490,10 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try signed(p) else try ty(p));
+    const typ = if (flags.variadic)
+        t.Index.none
+    else
+        try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try signed(p) else try ty(p));
     if (code and p.tree.tag(typ) != .ty_path) {
         if (p.tree.tag(typ) != .ty_impl or p.tree.as(.ty_impl, typ).callback == .none or
             p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)
@@ -536,7 +605,12 @@ test "rust.syntax 2015 anonymous parameters retain type and receiver syntax" {
     defer a.destroy(syms);
     try syms.init(a);
     defer syms.deinit();
-    const tokens = try @import("source.zig").lex(arena.allocator(), syms, "fn f(&'a mut self, T, &U, (V, W), fn(x: Z), (x, y): (A, B));", .rust2015);
+    const tokens = try @import("source.zig").lex(
+        arena.allocator(),
+        syms,
+        "fn f(&'a mut self, T, &U, (V, W), fn(x: Z), (x, y): (A, B));",
+        .rust2015,
+    );
     var result = try @import("parse.zig").parse(a, &tokens, .item, 0);
     defer result.tree.deinit(a);
     try std.testing.expectEqual(0, result.tree.faults().len);
@@ -613,7 +687,20 @@ fn callback(p: *P, flags: *t.FnFlags, mode: t.Mode, written: t.Index) E!t.Index 
     for (p.tree.list(f.params)) |param| try p.push(p.tree.as(.param, param).ty);
     const args = try p.add(at, .{ .paren_args = .{ .inputs = try p.finish(mark), .output = f.ret } });
     const seg = try p.add(at, .{ .segment = .{ .args = args } });
-    const path = try p.add(at, .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = try p.tree.addList(p.a, &.{seg}) } });
-    const bound = try p.add(at, .{ .bound_trait = .{ .binder = f.binder, .flags = .{ .callback = true, .once = mode == .keep }, .path = path } });
-    return p.add(at, .{ .ty_impl = .{ .bounds = try p.tree.addList(p.a, &.{bound}), .callback = written, .effects = effects } });
+    const path = try p.add(at, .{ .path = .{
+        .global = .no,
+        .qself = .none,
+        .trait_len = 0,
+        .segments = try p.tree.addList(p.a, &.{seg}),
+    } });
+    const bound = try p.add(at, .{ .bound_trait = .{
+        .binder = f.binder,
+        .flags = .{ .callback = true, .once = mode == .keep },
+        .path = path,
+    } });
+    return p.add(at, .{ .ty_impl = .{
+        .bounds = try p.tree.addList(p.a, &.{bound}),
+        .callback = written,
+        .effects = effects,
+    } });
 }

@@ -1,5 +1,5 @@
-//! A program as the front end hands it to the optimizer, in a file. `lab_main.zig` makes the executable from there, so a
-//! change of the optimizer or of code generation is tried on whole programs without the rest of the compiler.
+//! A program as the front end hands it to the optimizer, in a file. `lab_main.zig` makes the executable from there, so
+//! a change of the optimizer or of code generation is tried on whole programs without the rest of the compiler.
 const std = @import("std");
 const builtin = @import("builtin");
 const ssa = @import("../ir/ssa/mod.zig");
@@ -7,6 +7,7 @@ const executable = @import("executable.zig");
 const heap_image = @import("../store/heap_image.zig");
 const Io = std.Io;
 const S = []const u8;
+const fs = std.fs;
 
 pub const Program = struct {
     target: executable.Target,
@@ -34,12 +35,12 @@ fn key() heap_image.Key {
 }
 
 pub fn write(io: Io, a: std.mem.Allocator, path: S, program: *const Program) !void {
-    const dir = std.fs.path.dirname(path) orelse ".";
+    const dir = fs.path.dirname(path) orelse ".";
     try Io.Dir.cwd().createDirPath(io, dir);
     var open = try Io.Dir.cwd().openDir(io, dir, .{});
     defer open.close(io);
     var strange: ?anyerror = null;
-    _ = try File.save({}, &strange, &.{}, a, io, open, std.fs.path.basename(path), key(), program, 0);
+    _ = try File.save({}, &strange, &.{}, a, io, open, fs.path.basename(path), key(), program, 0);
 }
 
 /// Nothing frees it: a program that reads one ends soon. `error.OtherImage` says that the instructions changed since.
@@ -48,9 +49,9 @@ pub fn read(io: Io, a: std.mem.Allocator, path: S) !*Program {
 }
 
 fn image(io: Io, a: std.mem.Allocator, path: S) !File {
-    var open = try Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+    var open = try Io.Dir.cwd().openDir(io, fs.path.dirname(path) orelse ".", .{});
     defer open.close(io);
-    return try File.open(io, open, std.fs.path.basename(path), key(), a) orelse error.FileNotFound;
+    return try File.open(io, open, fs.path.basename(path), key(), a) orelse error.FileNotFound;
 }
 
 test "a saved program comes back with its columns, and only under its own shape" {
@@ -68,14 +69,23 @@ test "a saved program comes back with its columns, and only under its own shape"
     try b.ret(try b.add(try b.param(0), try b.param(0)));
     var m: ssa.Module = .{};
     _ = try m.addFunction(a, try b.finish());
-    const path = try std.fs.path.join(a, &.{ home, "program" });
-    try write(t.io, a, path, &.{ .target = .aarch64_macos, .module = m, .entry = 0, .symbols = &.{"twice"}, .libraries = &.{}, .name = "p" });
+    const path = try fs.path.join(a, &.{ home, "program" });
+    try write(
+        t.io,
+        a,
+        path,
+        &.{ .target = .aarch64_macos, .module = m, .entry = 0, .symbols = &.{"twice"}, .libraries = &.{}, .name = "p" },
+    );
     const file = try image(t.io, a, path);
     // Each image has a fixed address, which the next test needs.
     defer file.close();
     const back = file.root;
     try t.expectEqualStrings("twice", back.symbols[0]);
     try t.expectEqual(1, back.module.functions.items.len);
-    try t.expectEqualSlices(ssa.Op, m.functions.items[0].insts.items(.op), back.module.functions.items[0].insts.items(.op));
-    try t.expectError(error.FileNotFound, read(t.io, a, try std.fs.path.join(a, &.{ home, "none" })));
+    try t.expectEqualSlices(
+        ssa.Op,
+        m.functions.items[0].insts.items(.op),
+        back.module.functions.items[0].insts.items(.op),
+    );
+    try t.expectError(error.FileNotFound, read(t.io, a, try fs.path.join(a, &.{ home, "none" })));
 }

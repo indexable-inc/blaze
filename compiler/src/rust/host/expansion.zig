@@ -11,6 +11,8 @@ const S = []const u8;
 
 const TokenTag = @import("../syntax/tokens.zig").Tag;
 const scan = @import("../syntax/lex_scan.zig");
+const heap = std.heap;
+const mem = std.mem;
 const Index = scan.Scanner(.index);
 
 fn originFor(spans: []const Tokens.Origin, span: b.Span) !Tokens.Origin {
@@ -22,7 +24,11 @@ fn originFor(spans: []const Tokens.Origin, span: b.Span) !Tokens.Origin {
 }
 
 /// The origins of every span of an answer: the sent ones, then the derived.
-pub fn allOrigins(a: A, sent: []const Tokens.Origin, derived: []const @import("server.zig").Derived) ![]const Tokens.Origin {
+pub fn allOrigins(
+    a: A,
+    sent: []const Tokens.Origin,
+    derived: []const @import("server.zig").Derived,
+) ![]const Tokens.Origin {
     if (derived.len == 0) return sent;
     const out = try a.alloc(Tokens.Origin, sent.len + derived.len);
     @memcpy(out[0..sent.len], sent);
@@ -45,6 +51,7 @@ fn identifier(symbol: S) !TokenTag {
 
 const Literal = @FieldType(b.Tree, "literal");
 const Quote = struct { tag: TokenTag, prefix: S = "", delimiter: u8 = '"', hashes: u8 = 0 };
+
 pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     const spec: Quote = switch (value.kind) {
         .integer => .{ .tag = .int_lit, .delimiter = 0 },
@@ -69,7 +76,9 @@ pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     if (buf.items.len == 0) return error.InvalidMacroLiteral;
     if (spec.delimiter != 0) {
         const token = Index.nextToken(false, buf.items);
-        if (token.end != buf.items.len or @backingInt(token.tag) != @backingInt(spec.tag)) return error.InvalidMacroLiteral;
+        if (token.end != buf.items.len or @backingInt(token.tag) != @backingInt(spec.tag)) {
+            return error.InvalidMacroLiteral;
+        }
     }
     if (value.suffix) |suffix| {
         _ = try identifier(suffix);
@@ -125,7 +134,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
         switch (tree) {
             .ident => |v| {
                 from[written] = try originFor(spans, v.span);
-                if (std.mem.eql(u8, v.symbol, dollar_crate)) {
+                if (mem.eql(u8, v.symbol, dollar_crate)) {
                     if (from[written].context == .root) return error.UnboundMacroCrate;
                     tags[written] = .kw_crate;
                     text[written] = try symbols.intern("crate");
@@ -149,7 +158,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 var v = value;
                 from[written] = try originFor(spans, v.span);
                 // `Literal::i32_unsuffixed(-1)` is one tree and two tokens.
-                if ((v.kind == .integer or v.kind == .float) and std.mem.startsWith(u8, v.symbol, "-")) {
+                if ((v.kind == .integer or v.kind == .float) and mem.startsWith(u8, v.symbol, "-")) {
                     tags[written] = .minus;
                     text[written] = .empty;
                     written += 1;
@@ -209,15 +218,21 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
             .group => |g| {
                 const origin = try originFor(spans, g.open);
                 var group = g;
-                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) group.delimiter = .none;
+                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) {
+                    group.delimiter = .none;
+                }
                 try stack.push(group, consumed, count);
                 if (group.delimiter == .none) {
                     // The loop counts one token for each tree, and this has none.
                     written -%= 1;
                     continue;
                 }
-                const called = written > 0 and (tags[written - 1] == .bang or (written > 1 and tt.ident(tags[written - 1]) and tags[written - 2] == .bang));
-                if (g.delimiter != .fragment and called and consumed > arguments) arguments = stack.entries[stack.depth - 1].end;
+                const called = written > 0 and
+                    (tags[written - 1] == .bang or
+                        (written > 1 and tt.ident(tags[written - 1]) and tags[written - 2] == .bang));
+                if (g.delimiter != .fragment and called and consumed > arguments) {
+                    arguments = stack.entries[stack.depth - 1].end;
+                }
                 from[written] = origin;
                 tags[written] = switch (g.delimiter) {
                     .paren => .l_paren,
@@ -234,17 +249,26 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
     from[written] = call;
     tags[written] = .eof;
     text[written] = .empty;
-    return .{ .tags = tags[0 .. written + 1], .text = .{ .all = text[0 .. written + 1] }, .origin = .{ .loose = from[0 .. written + 1] }, .edition = call.edition };
+    return .{
+        .tags = tags[0 .. written + 1],
+        .text = .{ .all = text[0 .. written + 1] },
+        .origin = .{ .loose = from[0 .. written + 1] },
+        .edition = call.edition,
+    };
 }
 
 test "rust.host literal spellings and joint operator origins" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
-    const origin = Tokens.Origin{ .context = .root, .edition = .rust2021, .span = .{ .buffer = @fromBackingInt(0), .token = 34 } };
+    const origin = Tokens.Origin{
+        .context = .root,
+        .edition = .rust2021,
+        .span = .{ .buffer = @fromBackingInt(0), .token = 34 },
+    };
     const id: b.Span = @fromBackingInt(1);
     var bytes: [1024]u8 = undefined;
     const cases = [_]struct { b.Kind, S, S }{
@@ -258,15 +282,30 @@ test "rust.host literal spellings and joint operator origins" {
         .{ .{ .c_str_raw = 0 }, "c", "cr\"c\"" },
     };
     for (cases) |case| {
-        const frame = try b.encode(&bytes, &.{.{ .literal = .{ .kind = case[0], .symbol = case[1], .suffix = null, .span = id } }});
+        const frame = try b.encode(
+            &bytes,
+            &.{.{ .literal = .{ .kind = case[0], .symbol = case[1], .suffix = null, .span = id } }},
+        );
         const out = try tokens(a, symbols, frame, &.{origin}, origin);
         try t.expectEqualStrings(case[2], symbols.get(out.text.at(0)));
         try t.expectEqualDeep(origin, out.origin.at(0));
     }
-    const negative = try tokens(a, symbols, try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "-1", .suffix = "i8", .span = id } }}), &.{origin}, origin);
+    const negative = try tokens(
+        a,
+        symbols,
+        try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "-1", .suffix = "i8", .span = id } }}),
+        &.{origin},
+        origin,
+    );
     try t.expectEqualSlices(TokenTag, &.{ .minus, .int_lit, .eof }, negative.tags);
     try t.expectEqualStrings("1i8", symbols.get(negative.text.at(1)));
-    const floated = try tokens(a, symbols, try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "0_", .suffix = "f64", .span = id } }}), &.{origin}, origin);
+    const floated = try tokens(
+        a,
+        symbols,
+        try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "0_", .suffix = "f64", .span = id } }}),
+        &.{origin},
+        origin,
+    );
     try t.expectEqualSlices(TokenTag, &.{ .float_lit, .eof }, floated.tags);
     try t.expectEqualStrings("0_f64", symbols.get(floated.text.at(0)));
     const frame = try b.encode(&bytes, &.{
@@ -286,12 +325,16 @@ test "rust.host literal spellings and joint operator origins" {
 
 test "rust.host a parser sees through the groups that a program made or handed back" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
-    const root = Tokens.Origin{ .context = .root, .edition = .rust2021, .span = .{ .buffer = @fromBackingInt(0), .token = 0 } };
+    const root = Tokens.Origin{
+        .context = .root,
+        .edition = .rust2021,
+        .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
+    };
     var forward = root;
     forward.wrap = .forward;
     const Way = enum { untouched, rebuilt };
@@ -301,11 +344,26 @@ test "rust.host a parser sees through the groups that a program made or handed b
         .{ .rebuilt, false, "{a}", &.{.ident} },
         .{ .rebuilt, false, "{}", &.{} },
         // Only the outer trees were taken from the stream.
-        .{ .rebuilt, false, "{{a}} [{a}]", &.{ .open_none, .ident, .close_none, .l_bracket, .open_none, .ident, .close_none, .r_bracket } },
+        .{
+            .rebuilt,
+            false,
+            "{{a}} [{a}]",
+            &.{ .open_none, .ident, .close_none, .l_bracket, .open_none, .ident, .close_none, .r_bracket },
+        },
         .{ .untouched, true, "{pub} a", &.{ .kw_pub, .ident } },
         .{ .untouched, true, "{} a", &.{.ident} },
-        .{ .untouched, true, "m!({pub}); {pub}", &.{ .ident, .bang, .l_paren, .open_none, .kw_pub, .close_none, .r_paren, .semi, .kw_pub } },
-        .{ .untouched, true, "m! n [{a}] {a}", &.{ .ident, .bang, .ident, .l_bracket, .open_none, .ident, .close_none, .r_bracket, .ident } },
+        .{
+            .untouched,
+            true,
+            "m!({pub}); {pub}",
+            &.{ .ident, .bang, .l_paren, .open_none, .kw_pub, .close_none, .r_paren, .semi, .kw_pub },
+        },
+        .{
+            .untouched,
+            true,
+            "m! n [{a}] {a}",
+            &.{ .ident, .bang, .ident, .l_bracket, .open_none, .ident, .close_none, .r_bracket, .ident },
+        },
     }) |row| {
         const way, const forwards, const source, const want = row;
         errdefer std.debug.print("{t} {s}\n", .{ way, source });
@@ -332,38 +390,75 @@ test "rust.host a parser sees through the groups that a program made or handed b
             w = .{ .rest = request };
             try w.number(u8, @backingInt(@import("server.zig").Op.ts_concat_trees));
             try w.flag(true);
-            const answer = try s.dispatch(try std.mem.concat(a, u8, &.{ request[0..2], trees }), try a.alloc(u8, 4096));
-            id = @fromBackingInt(std.mem.readInt(u32, answer[1..5], .little));
+            const answer = try s.dispatch(try mem.concat(a, u8, &.{ request[0..2], trees }), try a.alloc(u8, 4096));
+            id = @fromBackingInt(mem.readInt(u32, answer[1..5], .little));
         }
-        const out = try tokens(a, symbols, try groups.encode(&s, try a.alloc(u8, 4096), try s.finish(id)), &.{ root, forward }, root);
+        const out = try tokens(
+            a,
+            symbols,
+            try groups.encode(&s, try a.alloc(u8, 4096), try s.finish(id)),
+            &.{ root, forward },
+            root,
+        );
         try t.expectEqualSlices(TokenTag, want, out.tags[0 .. out.tags.len - 1]);
     }
 }
 
 test "rust.host $crate keeps its macro, and a written crate has none" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
-    const root = Tokens.Origin{ .context = .root, .edition = .rust2021, .span = .{ .buffer = @fromBackingInt(0), .token = 0 } };
+    const root = Tokens.Origin{
+        .context = .root,
+        .edition = .rust2021,
+        .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
+    };
     var made = root;
     made.context = @fromBackingInt(7);
     made.span.token = 1;
     const word = try symbols.intern("crate");
-    const view = try tt.index(a, symbols, .{ .tags = &.{ .kw_crate, .kw_crate, .eof }, .text = .{ .all = &.{ word, word, .empty } }, .origin = .{ .loose = &.{ root, made, root } }, .edition = .rust2021 }, @fromBackingInt(0));
+    const view = try tt.index(
+        a,
+        symbols,
+        .{
+            .tags = &.{ .kw_crate, .kw_crate, .eof },
+            .text = .{ .all = &.{ word, word, .empty } },
+            .origin = .{ .loose = &.{ root, made, root } },
+            .edition = .rust2021,
+        },
+        @fromBackingInt(0),
+    );
     var storage: [256]u8 = undefined;
-    const frame = try input(&storage, view, 0, &.{ .{ .token = @fromBackingInt(1) }, .{ .token = @fromBackingInt(2) } });
+    const frame = try input(
+        &storage,
+        view,
+        0,
+        &.{ .{ .token = @fromBackingInt(1) }, .{ .token = @fromBackingInt(2) } },
+    );
     const out = try tokens(a, symbols, frame, &.{ root, made }, root);
     try t.expectEqualSlices(TokenTag, view.tokens.tags, out.tags);
-    for ([_]ids.Context{ .root, made.context }, out.origin.loose[0..2]) |context, origin| try t.expectEqual(context, origin.context);
+    for ([_]ids.Context{ .root, made.context }, out.origin.loose[0..2]) |context, origin| {
+        try t.expectEqual(context, origin.context);
+    }
     // A bare `crate` at the macro's own span is still the caller's.
-    const plain = try b.encode(&storage, &.{.{ .ident = .{ .symbol = "crate", .prefix = .normal, .span = @fromBackingInt(2) } }});
+    const plain = try b.encode(
+        &storage,
+        &.{.{ .ident = .{ .symbol = "crate", .prefix = .normal, .span = @fromBackingInt(2) } }},
+    );
     try t.expectEqual(ids.Context.root, (try tokens(a, symbols, plain, &.{ root, made }, root)).origin.at(0).context);
-    const unbound = try b.encode(&storage, &.{.{ .ident = .{ .symbol = dollar_crate, .prefix = .normal, .span = @fromBackingInt(1) } }});
+    const unbound = try b.encode(
+        &storage,
+        &.{.{ .ident = .{ .symbol = dollar_crate, .prefix = .normal, .span = @fromBackingInt(1) } }},
+    );
     try t.expectError(error.UnboundMacroCrate, tokens(a, symbols, unbound, &.{ root, made }, root));
-    const both = try allOrigins(a, &.{ root, made }, &.{.{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) }});
+    const both = try allOrigins(
+        a,
+        &.{ root, made },
+        &.{.{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) }},
+    );
     try t.expectEqual(made.context, both[2].context);
     try t.expectEqual(root.span, both[2].span);
 }
@@ -379,24 +474,52 @@ pub fn checkGenerated(a: A, frames: []const S) !void {
     try syms.init(a);
     const Tag = @import("../syntax/tree.zig").Tag;
     const rows = [_]struct { issue: u16, program: S, site: Tag, structs: usize }{
-        .{ .issue = 3377, .program = "#[derive(Emit)] pub struct Owner; pub fn get()->Generated { Generated }", .site = .attr, .structs = 2 },
-        .{ .issue = 3349, .program = "#[emit] pub struct Owner; pub fn get()->Generated { Generated }", .site = .attr, .structs = 1 },
-        .{ .issue = 4500, .program = "emit!(); pub fn get()->Generated { Generated }", .site = .item_macro_call, .structs = 1 },
+        .{
+            .issue = 3377,
+            .program = "#[derive(Emit)] pub struct Owner; pub fn get()->Generated { Generated }",
+            .site = .attr,
+            .structs = 2,
+        },
+        .{
+            .issue = 3349,
+            .program = "#[emit] pub struct Owner; pub fn get()->Generated { Generated }",
+            .site = .attr,
+            .structs = 1,
+        },
+        .{
+            .issue = 4500,
+            .program = "emit!(); pub fn get()->Generated { Generated }",
+            .site = .item_macro_call,
+            .structs = 1,
+        },
     };
     for (rows, frames) |row, frame| {
-        var opts = names.Options{ .symbols = syms, .id = @fromBackingInt(0), .file = row.program, .name = "caller", .read = Fixture.read, .edition = .rust2021 };
+        var opts = names.Options{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .file = row.program,
+            .name = "caller",
+            .read = Fixture.read,
+            .edition = .rust2021,
+        };
         const before = try names.build(a, opts);
         const tree = before.ast(@fromBackingInt(0));
         const index = for (0..tree.len()) |i| {
             if (tree.tag(@fromBackingInt(@as(u32, @intCast(i)))) == row.site) break i;
         } else return error.MissingMacroCall;
-        const call = @import("../names/defs.zig").Place{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(@as(u32, @intCast(index))) };
+        const call = @import("../names/defs.zig").Place{
+            .buffer = @fromBackingInt(0),
+            .node = @fromBackingInt(@as(u32, @intCast(index))),
+        };
         const origin = before.view(call.buffer).origin(@backingInt(tree.token(call.node)));
         opts.outputs = &.{.{ .call = call, .tokens = try tokens(a, syms, frame, &.{origin}, origin) }};
         const after = try names.build(a, opts);
         errdefer std.debug.print("issue {d} {any}\n", .{ row.issue, after.faults() });
         try t.expectEqual(0, after.faults().len);
-        try t.expectEqual(row.structs, std.mem.countScalar(@import("../names/defs.zig").Kind, after.rows.items(.kind), .struct_));
+        try t.expectEqual(
+            row.structs,
+            mem.countScalar(@import("../names/defs.zig").Kind, after.rows.items(.kind), .struct_),
+        );
     }
 }
 
@@ -421,7 +544,7 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
         if (depth > 0 and levels[depth - 1].close == i) {
             depth -= 1;
             const level = levels[depth];
-            if (count > level.first) std.mem.writeInt(u32, storage[level.offset..][0..4], count - level.first, .little);
+            if (count > level.first) mem.writeInt(u32, storage[level.offset..][0..4], count - level.first, .little);
             continue;
         }
         const tag = view.tokens.tags[i];
@@ -451,24 +574,42 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
         const word = view.word(i);
         if (tt.ident(tag)) {
             const bound = tag == .kw_crate and view.tokens.context(i) != .root;
-            try w.tree(.{ .ident = .{ .symbol = if (bound) dollar_crate else word, .prefix = if (tag == .raw_ident) .raw else .normal, .span = span.token } });
+            try w.tree(.{ .ident = .{
+                .symbol = if (bound) dollar_crate else word,
+                .prefix = if (tag == .raw_ident) .raw else .normal,
+                .span = span.token,
+            } });
         } else if (tag == .lifetime) {
             if (word.len < 2 or word[0] != '\'') return error.InvalidMacroLifetime;
-            const raw = std.mem.startsWith(u8, word, "'r#");
+            const raw = mem.startsWith(u8, word, "'r#");
             try w.tree(.{ .punct = .{ .ch = '\'', .joint = true, .span = span.token } });
-            try w.tree(.{ .ident = .{ .symbol = word[if (raw) @as(usize, 3) else 1..], .prefix = if (raw) .raw else .normal, .span = span.token } });
+            try w.tree(.{ .ident = .{
+                .symbol = word[if (raw) @as(usize, 3) else 1..],
+                .prefix = if (raw) .raw else .normal,
+                .span = span.token,
+            } });
             count += 1;
-        } else if (@backingInt(tag) >= @backingInt(TokenTag.comma) and @backingInt(tag) <= @backingInt(TokenTag.caret_eq)) {
+        } else if (@backingInt(tag) >= @backingInt(TokenTag.comma) and
+            @backingInt(tag) <= @backingInt(TokenTag.caret_eq))
+        {
             if (word.len == 0 or word.len > 3) return error.InvalidBridgePunctuation;
-            for (word, 0..) |ch, j| try w.tree(.{ .punct = .{ .ch = ch, .joint = j + 1 < word.len or (n + 1 < spans.len and view.origin(i).joint), .span = span.token } });
+            for (word, 0..) |ch, j| {
+                try w.tree(.{ .punct = .{
+                    .ch = ch,
+                    .joint = j + 1 < word.len or (n + 1 < spans.len and view.origin(i).joint),
+                    .span = span.token,
+                } });
+            }
             count += @intCast(word.len - 1);
-        } else if (@backingInt(tag) >= @backingInt(TokenTag.int_lit) and @backingInt(tag) <= @backingInt(TokenTag.raw_c_str_lit)) {
+        } else if (@backingInt(tag) >= @backingInt(TokenTag.int_lit) and
+            @backingInt(tag) <= @backingInt(TokenTag.raw_c_str_lit))
+        {
             try w.tree(.{ .literal = try @import("text.zig").literal(word, span.token) });
         } else return error.UnsupportedMacroInputToken;
     }
     if (depth != 0) return error.InvalidMacroRange;
     if (count > 2_000_000) return error.MacroTokenBudgetExceeded;
-    std.mem.writeInt(u64, storage[0..8], count, .little);
+    mem.writeInt(u64, storage[0..8], count, .little);
     return storage[0 .. storage.len - w.rest.len];
 }
 
@@ -484,7 +625,7 @@ pub fn fixtureInput(a: A, source: S) !S {
 
 test "rust.host compiler token ranges round trip groups, suffixes, lifetimes and raw names" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);

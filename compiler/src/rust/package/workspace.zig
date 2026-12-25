@@ -9,13 +9,20 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = m.S;
 const path = std.fs.path;
+const ArrayList = std.ArrayList;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const mem = std.mem;
+
+const cargo_toml = "Cargo.toml";
+const workspace_key = "workspace";
+const package_key = "package";
 
 const Document = struct {
     dir: S,
     tables: []const toml.Table,
 
     fn open(a: A, io: Io, dir: S) !Document {
-        const file = try path.join(a, &.{ dir, "Cargo.toml" });
+        const file = try path.join(a, &.{ dir, cargo_toml });
         const src = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20));
         return .{ .dir = dir, .tables = try toml.parse(a, src) };
     }
@@ -23,21 +30,25 @@ const Document = struct {
     fn get(d: Document, key: S) ?toml.Table {
         for (d.tables) |t| if (t.is(key)) return t;
         // TOML creates parent tables implicitly.
-        if (eq(key, "workspace")) for (d.tables) |t| {
-            if (t.path.len > 1 and eq(t.path[0], key)) return .{ .path = t.path[0..1] };
-        };
+        if (eq(key, workspace_key)) {
+            for (d.tables) |t| {
+                if (t.path.len > 1 and eq(t.path[0], key)) return .{ .path = t.path[0..1] };
+            }
+        }
         return null;
     }
 
     fn workspace(d: Document, a: A, io: Io, limit: ?S) !?Document {
-        if (d.get("workspace") != null) return d;
-        if (d.get("package")) |p| if (p.get("workspace")) |rel| {
-            const folder = try path.resolveAlloc(a, &.{ d.dir, rel });
-            if (limit) |base| if (!within(base, folder)) return error.OutsideGitCheckout;
-            const root = try open(a, io, folder);
-            if (root.get("workspace") == null) return error.MissingWorkspace;
-            return root;
-        };
+        if (d.get(workspace_key) != null) return d;
+        if (d.get(package_key)) |p| {
+            if (p.get(workspace_key)) |rel| {
+                const folder = try path.resolveAlloc(a, &.{ d.dir, rel });
+                if (limit) |base| if (!within(base, folder)) return error.OutsideGitCheckout;
+                const root = try open(a, io, folder);
+                if (root.get(workspace_key) == null) return error.MissingWorkspace;
+                return root;
+            }
+        }
         var dir = d.dir;
         while (path.dirname(dir)) |parent| {
             if (limit) |base| if (!within(base, parent)) break;
@@ -47,26 +58,32 @@ const Document = struct {
                 error.FileNotFound => continue,
                 else => return err,
             };
-            if (candidate.get("workspace")) |ws| return if (try holds(a, ws, dir, d.dir)) candidate else null;
+            if (candidate.get(workspace_key)) |ws| return if (try holds(a, ws, dir, d.dir)) candidate else null;
         }
         return null;
     }
 
     fn resolver(root: Document, a: A) !u8 {
-        const table = root.get("workspace") orelse return error.MissingWorkspace;
+        const table = root.get(workspace_key) orelse return error.MissingWorkspace;
         if (table.get("resolver")) |s| return parseResolver(s);
-        if (root.get("package") == null) return 1;
+        if (root.get(package_key) == null) return 1;
         return (try manifest.parseTables(a, root.tables, root.dir, root.tables, root.dir)).resolver;
     }
 
     fn package(d: Document, a: A, io: Io, ws: ?Document) !m.Package {
-        var p = try manifest.parseTables(a, d.tables, d.dir, if (ws) |w| w.tables else null, if (ws) |w| w.dir else d.dir);
+        var p = try manifest.parseTables(
+            a,
+            d.tables,
+            d.dir,
+            if (ws) |w| w.tables else null,
+            if (ws) |w| w.dir else d.dir,
+        );
         p.targets = try targets.discoverTables(a, io, d.tables, p);
         return p;
     }
 
     fn patchSources(d: Document, a: A) ![]const m.Patch {
-        var result: std.ArrayList(m.Patch) = .empty;
+        var result: ArrayList(m.Patch) = .empty;
         for (d.tables) |t| {
             if (t.path.len == 0 or !eq(t.path[0], "patch")) continue;
             if (t.path.len >= 2 and !eq(t.path[1], "crates-io")) return error.UnsupportedPatchRegistry;
@@ -78,7 +95,7 @@ const Document = struct {
             const git = t.get("git");
             if (t.field("git") != null and t.field("path") != null) return error.UnsupportedPatchSource;
             try result.append(a, .{
-                .package = t.get("package") orelse t.path[2],
+                .package = t.get(package_key) orelse t.path[2],
                 .source = if (git != null) .git else if (t.get("path")) |rel|
                     .{ .path = try path.resolveAlloc(a, &.{ d.dir, rel }) }
                 else
@@ -90,11 +107,11 @@ const Document = struct {
 };
 
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
 
 pub fn within(base: S, dir: S) bool {
-    return std.mem.startsWith(u8, dir, base) and (dir.len == base.len or path.isSep(dir[base.len]));
+    return mem.startsWith(u8, dir, base) and (dir.len == base.len or path.isSep(dir[base.len]));
 }
 
 pub const Workspace = struct {
@@ -104,16 +121,16 @@ pub const Workspace = struct {
     profile: []const profile.Rule,
 };
 
-/// Whether `dir`, somewhere below the root of the workspace `ws`, belongs to it. As in Cargo, `exclude` covers all that is
-/// below a path, except a member that is listed without a glob.
+/// Whether `dir`, somewhere below the root of the workspace `ws`, belongs to it. As in Cargo, `exclude` covers all that
+/// is below a path, except a member that is listed without a glob.
 fn holds(a: A, ws: toml.Table, root: S, dir: S) !bool {
     for (ws.list("members") orelse &.{}) |rel| if (within(try path.resolveAlloc(a, &.{ root, rel }), dir)) return true;
     for (ws.list("exclude") orelse &.{}) |rel| if (within(try path.resolveAlloc(a, &.{ root, rel }), dir)) return false;
     return true;
 }
 
-/// Whether the package in `dir` lies in the workspace of `root` and is of it. A package elsewhere may name a workspace, but
-/// that is its own word.
+/// Whether the package in `dir` lies in the workspace of `root` and is of it. A package elsewhere may name a workspace,
+/// but that is its own word.
 pub fn isMember(a: A, io: Io, root: S, dir: S) !bool {
     if (!within(root, dir)) return false;
     const d = try Document.open(a, io, dir);
@@ -121,7 +138,10 @@ pub fn isMember(a: A, io: Io, root: S, dir: S) !bool {
 }
 
 fn absolute(a: A, io: Io, dir: S) !S {
-    return if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
+    return if (path.isAbsolute(dir))
+        try path.resolveAlloc(a, &.{dir})
+    else
+        try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
 }
 
 pub fn single(a: A, io: Io, dir: S) !m.Package {
@@ -131,28 +151,32 @@ pub fn single(a: A, io: Io, dir: S) !m.Package {
 pub fn singleBelow(a: A, io: Io, dir: S, limit: ?S) !m.Package {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     // Check explicit targets before discovery probes the file system.
-    if (limit) |base| for (d.tables) |t| {
-        const rel = if (t.is("package")) t.get("build") else t.get("path");
-        if (rel) |s| if (!within(base, try path.resolveAlloc(a, &.{ d.dir, s }))) return error.OutsideGitCheckout;
-    };
+    if (limit) |base| {
+        for (d.tables) |t| {
+            const rel = if (t.is(package_key)) t.get("build") else t.get("path");
+            if (rel) |s| if (!within(base, try path.resolveAlloc(a, &.{ d.dir, s }))) return error.OutsideGitCheckout;
+        }
+    }
     // A published manifest has already expanded workspace inheritance.
     const ws = for (d.tables) |t| {
-        if (t.get("workspace") != null or t.is("workspace")) break try d.workspace(a, io, limit);
+        if (t.get(workspace_key) != null or t.is(workspace_key)) break try d.workspace(a, io, limit);
     } else null;
     const p = try d.package(a, io, ws);
-    if (limit) |base| for (p.deps) |dep| {
-        if (dep.path) |folder| if (!within(base, folder)) return error.OutsideGitCheckout;
-    };
+    if (limit) |base| {
+        for (p.deps) |dep| {
+            if (dep.path) |folder| if (!within(base, folder)) return error.OutsideGitCheckout;
+        }
+    }
     return p;
 }
 
 /// Resolve leading parent steps in the walked name, never through the filesystem.
 /// A later parent step could follow a link before backing out of it.
 fn linkDestination(a: A, name: S, raw: S) !S {
-    if (raw.len == 0 or raw[0] == '/' or std.mem.indexOfAny(u8, raw, "\\:") != null) return error.UnsupportedGitEntry;
+    if (raw.len == 0 or raw[0] == '/' or mem.indexOfAny(u8, raw, "\\:") != null) return error.UnsupportedGitEntry;
     var base = path.dirname(name) orelse "";
-    var parts = std.mem.splitScalar(u8, raw, '/');
-    var names: std.ArrayList(S) = .empty;
+    var parts = mem.splitScalar(u8, raw, '/');
+    var names: ArrayList(S) = .empty;
     defer names.deinit(a);
     try names.append(a, base);
     while (parts.next()) |part| {
@@ -175,23 +199,23 @@ fn linkDestination(a: A, name: S, raw: S) !S {
 
 /// Cargo locates the package by name anywhere in the pinned tree. Inspect the
 /// entire tree before opening a manifest so a link cannot bypass path checks.
-pub fn gitPackages(a: A, io: Io, root: S) !std.StringHashMapUnmanaged(?S) {
+pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged(?S) {
     var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
-    var manifests: std.ArrayList(S) = .empty;
-    var destinations: std.StringHashMapUnmanaged(void) = .empty;
+    var manifests: ArrayList(S) = .empty;
+    var destinations: StringHashMapUnmanaged(void) = .empty;
     while (try walk.next(io)) |entry| {
         if (entry.kind == .sym_link) {
-            if (eq(path.basename(entry.path), "Cargo.toml")) return error.UnsupportedGitEntry;
+            if (eq(path.basename(entry.path), cargo_toml)) return error.UnsupportedGitEntry;
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const n = try dir.readLink(io, entry.path, &buf);
             try destinations.put(a, try linkDestination(a, entry.path, buf[0..n]), {});
             continue;
         }
         if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedGitEntry;
-        if (entry.kind == .file and eq(path.basename(entry.path), "Cargo.toml")) {
+        if (entry.kind == .file and eq(path.basename(entry.path), cargo_toml)) {
             try manifests.append(a, try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }));
         }
     }
@@ -206,15 +230,15 @@ pub fn gitPackages(a: A, io: Io, root: S) !std.StringHashMapUnmanaged(?S) {
         }
         if (destinations.count() != 0) return error.UnsupportedGitEntry;
     }
-    std.mem.sortUnstable(S, manifests.items, {}, struct {
+    mem.sortUnstable(S, manifests.items, {}, struct {
         fn before(_: void, x: S, y: S) bool {
-            return std.mem.lessThan(u8, x, y);
+            return mem.lessThan(u8, x, y);
         }
     }.before);
-    var packages: std.StringHashMapUnmanaged(?S) = .empty;
+    var packages: StringHashMapUnmanaged(?S) = .empty;
     for (manifests.items) |folder| {
         const d = try Document.open(a, io, folder);
-        const pkg = d.get("package") orelse continue;
+        const pkg = d.get(package_key) orelse continue;
         const name = pkg.get("name") orelse continue;
         const entry = try packages.getOrPut(a, name);
         entry.value_ptr.* = if (entry.found_existing) null else folder;
@@ -248,18 +272,26 @@ pub fn readSelected(a: A, io: Io, dir: S, selection: Selection) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const ws = try d.workspace(a, io, null);
     const root = ws orelse d;
-    return .{ .roots = try select(a, io, if (selection == .all) root else d, ws, selection), .patches = try root.patchSources(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
+    return .{
+        .roots = try select(a, io, if (selection == .all) root else d, ws, selection),
+        .patches = try root.patchSources(a),
+        .dir = root.dir,
+        .profile = try profile.read(a, root.tables),
+    };
 }
 
 fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]const m.Package {
-    const table = d.get("workspace");
+    const table = d.get(workspace_key);
     if (table) |t| {
         for ([_]S{ "members", "default-members", "exclude" }) |key| {
             if (t.field(key) != null and t.list(key) == null) return error.InvalidWorkspaceList;
         }
     }
     const defaults = if (selection != .defaults) null else if (table) |t| t.list("default-members") else null;
-    if (table == null or selection == .single or (selection == .defaults and d.get("package") != null and defaults == null)) {
+    if (table == null or
+        selection == .single or
+        (selection == .defaults and d.get(package_key) != null and defaults == null))
+    {
         const result = try a.alloc(m.Package, 1);
         result[0] = try d.package(a, io, ws);
         if (ws) |root| {
@@ -271,22 +303,26 @@ fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]con
     }
     const resolver = try d.resolver(a);
     var members: Paths = .{ .a = a, .io = io };
-    if (selection == .all and d.get("package") != null) try members.add(d.dir);
+    if (selection == .all and d.get(package_key) != null) try members.add(d.dir);
     for (defaults orelse table.?.list("members") orelse &.{}) |pattern| try members.expand(d.dir, pattern);
-    var result: std.ArrayList(m.Package) = .empty;
+    var result: ArrayList(m.Package) = .empty;
     var index: usize = 0;
     while (index < members.list.items.len) : (index += 1) {
         const dir = members.list.items[index];
         if (!eq(dir, d.dir) and !try holds(a, table.?, d.dir, dir)) continue;
         const member = if (eq(dir, d.dir)) d else try Document.open(a, io, dir);
-        if (!eq(dir, d.dir) and member.get("workspace") != null) return error.NestedWorkspace;
+        if (!eq(dir, d.dir) and member.get(workspace_key) != null) return error.NestedWorkspace;
         var p = try member.package(a, io, ws);
         p.resolver = resolver;
         try result.append(a, p);
         // In-tree path dependencies become members even when absent from 'members'.
-        if (defaults == null) for (p.deps) |dep| if (dep.path) |child| {
-            if (within(d.dir, child)) try members.add(child);
-        };
+        if (defaults == null) {
+            for (p.deps) |dep| {
+                if (dep.path) |child| {
+                    if (within(d.dir, child)) try members.add(child);
+                }
+            }
+        }
     }
     if (result.items.len == 0) return error.EmptyWorkspace;
     return result.items;
@@ -300,27 +336,31 @@ fn parseResolver(s: S) !u8 {
 const Paths = struct {
     a: A,
     io: Io,
-    list: std.ArrayList(S) = .empty,
-    seen: std.StringHashMapUnmanaged(void) = .empty,
+    list: ArrayList(S) = .empty,
+    seen: StringHashMapUnmanaged(void) = .empty,
 
     fn add(self: *Paths, dir: S) !void {
         if (!(try self.seen.getOrPut(self.a, dir)).found_existing) try self.list.append(self.a, dir);
     }
 
-    /// A glob takes the folders that hold a crate. Others hold a pin (compiler/catalog.zig), proofs or files of the website.
+    /// A glob takes the folders that hold a crate. Others hold a pin (compiler/catalog.zig), proofs or files of the
+    /// website.
     fn crate(io: Io, dir: Io.Dir, name: S) !bool {
         var folder = try dir.openDir(io, name, .{});
         defer folder.close(io);
-        folder.access(io, "Cargo.toml", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+        folder.access(io, cargo_toml, .{}) catch |err| return if (err == error.FileNotFound) false else err;
         return true;
     }
 
     fn expand(self: *Paths, base: S, pattern: S) !void {
-        if (std.mem.indexOfAny(u8, pattern, "[]?") != null or std.mem.indexOf(u8, pattern, "**") != null) return error.UnsupportedWorkspaceGlob;
-        const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return self.add(try path.resolveAlloc(self.a, &.{ base, pattern }));
-        if (std.mem.indexOfScalar(u8, pattern[star + 1 ..], '*') != null) return error.UnsupportedWorkspaceGlob;
-        const start = if (std.mem.lastIndexOfScalar(u8, pattern[0..star], '/')) |i| i + 1 else 0;
-        const end = std.mem.indexOfScalarPos(u8, pattern, star, '/') orelse pattern.len;
+        if (mem.indexOfAny(u8, pattern, "[]?") != null or mem.indexOf(u8, pattern, "**") != null) {
+            return error.UnsupportedWorkspaceGlob;
+        }
+        const star = mem.indexOfScalar(u8, pattern, '*') orelse
+            return self.add(try path.resolveAlloc(self.a, &.{ base, pattern }));
+        if (mem.indexOfScalar(u8, pattern[star + 1 ..], '*') != null) return error.UnsupportedWorkspaceGlob;
+        const start = if (mem.lastIndexOfScalar(u8, pattern[0..star], '/')) |i| i + 1 else 0;
+        const end = mem.indexOfScalarPos(u8, pattern, star, '/') orelse pattern.len;
         const parent = try path.resolveAlloc(self.a, &.{ base, pattern[0..start] });
         var dir = try Io.Dir.cwd().openDir(self.io, parent, .{ .iterate = true });
         defer dir.close(self.io);
@@ -329,14 +369,19 @@ const Paths = struct {
         while (try it.next(self.io)) |entry| {
             if (entry.kind != .directory) continue;
             const name = entry.name;
-            if (name.len < end - start - 1 or !std.mem.startsWith(u8, name, pattern[start..star]) or !std.mem.endsWith(u8, name, pattern[star + 1 .. end])) continue;
+            if (name.len < end - start - 1 or
+                !mem.startsWith(u8, name, pattern[start..star]) or
+                !mem.endsWith(u8, name, pattern[star + 1 .. end]))
+            {
+                continue;
+            }
             const rest = pattern[@min(end + 1, pattern.len)..];
             if (rest.len == 0 and !try crate(self.io, dir, name)) continue;
             try self.add(try path.resolveAlloc(self.a, &.{ parent, name, rest }));
         }
-        std.mem.sortUnstable(S, self.list.items[old..], {}, struct {
+        mem.sortUnstable(S, self.list.items[old..], {}, struct {
             fn less(_: void, x: S, y: S) bool {
-                return std.mem.lessThan(u8, x, y);
+                return mem.lessThan(u8, x, y);
             }
         }.less);
     }
@@ -392,11 +437,23 @@ test "rust.package a member listed by name is in the workspace below an excluded
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const io = t.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers = ['crates/*', 'crates/app/ui']\nexclude = ['crates/app']\n" });
-    for ([_][2]S{ .{ "crates/app/ui", "[dependencies]\nvendored = { path = '../vendored' }\n" }, .{ "crates/app/vendored", "" } }) |x| {
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[workspace]\nmembers = ['crates/*', 'crates/app/ui']\nexclude = ['crates/app']\n",
+    });
+    for ([_][2]S{
+        .{ "crates/app/ui", "[dependencies]\nvendored = { path = '../vendored' }\n" },
+        .{ "crates/app/vendored", "" },
+    }) |x| {
         try tmp.dir.createDirPath(io, try path.join(a, &.{ x[0], "src" }));
         try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "src/lib.rs" }), .data = "" });
-        try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname = '{s}'\nversion = '1.0.0'\n{s}", .{ path.basename(x[0]), x[1] }) });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = try path.join(a, &.{ x[0], "Cargo.toml" }),
+            .data = try std.fmt.allocPrint(a, "[package]\nname = '{s}'\nversion = '1.0.0'\n{s}", .{
+                path.basename(x[0]),
+                x[1],
+            }),
+        });
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     // Nor has `crates/rg`, which pins a program elsewhere.

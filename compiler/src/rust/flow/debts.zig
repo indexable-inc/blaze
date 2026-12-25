@@ -32,20 +32,37 @@ pub fn Debts(comptime Q: type) type {
             // No lifetime of the body is in it, so the types already said all.
             if (debt.need == .goal) {
                 const f = s.ts.flags(debt.need.goal);
-                if (!f.has_param and !f.has_alias and !f.has_infer and !outlives.mentions(s.ts, debt.need.goal)) return true;
+                if (!f.has_param and !f.has_alias and !f.has_infer and !outlives.mentions(s.ts, debt.need.goal)) {
+                    return true;
+                }
             }
             // One that is met again rests on itself; the first meeting answers for it.
             if ((try s.seen.getOrPut(s.a, debt)).found_existing) return true;
             var table = types.infer.Table.init(s.a, s.ts, s.owner.owner());
             const value = try s.normalize(&table, debt) orelse return false;
             // What the values rest on is ignored by the solver, so it is owed too.
-            if (s.generic) for (table.owed.items) |x| {
-                const inner: Debt = if (x.need == .goal)
-                    .{ .def = .none, .need = .{ .goal = try outlives.key(s.ts, try table.resolve(x.need.goal)) }, .args = .no_args }
-                else
-                    .{ .def = x.def, .need = x.need, .args = try query.front(s.q, s.ts, x.def, try types.fold.erase(s.ts, try table.resolve(x.args))) };
-                if (!try s.settled(inner)) return false;
-            };
+            if (s.generic) {
+                for (table.owed.items) |x| {
+                    const inner: Debt = if (x.need == .goal)
+                        .{
+                            .def = .none,
+                            .need = .{ .goal = try outlives.key(s.ts, try table.resolve(x.need.goal)) },
+                            .args = .no_args,
+                        }
+                    else
+                        .{
+                            .def = x.def,
+                            .need = x.need,
+                            .args = try query.front(
+                                s.q,
+                                s.ts,
+                                x.def,
+                                try types.fold.erase(s.ts, try table.resolve(x.args)),
+                            ),
+                        };
+                    if (!try s.settled(inner)) return false;
+                }
+            }
             if (s.paid.contains(value)) return true;
             if (s.valued == null) {
                 s.valued = .empty;

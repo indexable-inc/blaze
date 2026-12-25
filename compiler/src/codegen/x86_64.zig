@@ -14,6 +14,11 @@ pub const verifyIxtv1Packet = sfi.verifyIxtv1Packet;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
+const regalloc_check = @import("regalloc_check.zig");
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -21,11 +26,27 @@ pub const CodegenMode = enum {
     native,
     native_windows,
     sfi_x86_64_v1_strict,
+
     pub inline fn isSfi(self: CodegenMode) bool {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ TailCallLost, WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, NoUnwindTables, AdrOutOfRange, OutOfMemory };
+pub const CodegenError = error{
+    TailCallLost,
+    WorkerPoolUnavailable,
+    SyscallForbiddenInSfi,
+    UnconfinedMemForbiddenInSfi,
+    DirectCallForbiddenInSfi,
+    BranchOutOfRange,
+    RipOutOfRange,
+    FrameTooLarge,
+    TooManyCallArgs,
+    UnsupportedOp,
+    WrongAllocation,
+    NoUnwindTables,
+    AdrOutOfRange,
+    OutOfMemory,
+};
 
 const image = @import("x86_64/module.zig");
 pub const CompiledModule = image.CompiledModule;
@@ -71,7 +92,7 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
     } else {
         try c.read(x.lhs, base);
         // x86 sign-extends disp32, while SSA offsets are unsigned.
-        if (off > std.math.maxInt(i32)) {
+        if (off > math.maxInt(i32)) {
             try enc.movImm32(b, a, .r11, off);
             try enc.addReg64(b, a, base, .r11);
         } else disp = @intCast(off);
@@ -123,7 +144,7 @@ fn emitAlu(c: *Lower, row: mir.Inst) CodegenError!void {
     // Native group-1 arithmetic sign extends its immediate. Keep SFI's
     // existing register-only encoding and explicit stack addresses.
     const imm = if (!c.strict and c.loc[lhs].tag != .stack_obj and c.f.insts.items(.op)[rhs] == .const_u64)
-        std.math.cast(i32, @as(i64, @bitCast(c.f.constValueAt(rhs))))
+        math.cast(i32, @as(i64, @bitCast(c.f.constValueAt(rhs))))
     else
         null;
     switch (row.op) {
@@ -248,7 +269,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         },
         .sdiv => {
             // Arm SDIV wraps MIN / -1. IDIV would fault on that pair.
-            try enc.movImmAuto(b, a, .r11, std.math.maxInt(u64));
+            try enc.movImmAuto(b, a, .r11, math.maxInt(u64));
             try enc.cmpReg64(b, a, .r10, .r11);
             try enc.jccRel32(b, a, .ne, 0);
             const divide = b.items.len;
@@ -299,7 +320,10 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
     var scans: []Scan = &.{};
     for (p.ops, 0..) |op, i| {
         const scan: Scan = switch (op) {
-            .lsr => if (p.count(@intCast(i))) |found| if (found.kind == .ones) continue else .{ .count = found } else continue,
+            .lsr => if (p.count(@intCast(i))) |found|
+                if (found.kind == .ones) continue else .{ .count = found }
+            else
+                continue,
             .bit_or, .bit_and => if (p.reverseBytes(@intCast(i), u64)) |src|
                 .{ .swap = .{ .wide = true, .src = src } }
             else if (p.reverseBytes(@intCast(i), u32)) |src|
@@ -326,8 +350,8 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
     return scans;
 }
 
-/// What stands for the count of zero before the last step.
-/// BSR gives the place of the first one: `width - 1 - place` is `place ^ (width - 1)`, and so is `width` from `2 * width - 1`.
+/// What stands for the count of zero before the last step. BSR gives the place of the first one: `width - 1 - place` is `place
+/// ^ (width - 1)`, and so is `width` from `2 * width - 1`.
 fn countOfZero(x: BitCount.Count) u32 {
     const width: u32 = if (x.wide) 64 else 32;
     return if (x.kind == .trailing) width else 2 * width - 1;
@@ -347,11 +371,17 @@ fn emitCount(c: *Lower, x: BitCount.Count) CodegenError!void {
     if (!last) try enc.xorImm64(b, a, .rax, width - 1);
 }
 
-const Bytes = std.ArrayListUnmanaged(u8);
+const Bytes = ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
 
-fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode, trace: ?*@import("../ir/explain.zig").Trace) CodegenError!u32 {
+fn compileFunction(
+    a: Allocator,
+    f: *const ssa.Function,
+    mode: CodegenMode,
+    result: *image.FunctionCode,
+    trace: ?*@import("../ir/explain.zig").Trace,
+) CodegenError!u32 {
     if (f.machine) |m| {
         if (mode.isSfi()) return error.UnsupportedOp;
         try result.bytes.appendSlice(a, m.code);
@@ -396,38 +426,50 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
     return compileStored(a, m, mode, null);
 }
 
-pub fn compileStored(a: Allocator, m: *const ssa.Module, mode: CodegenMode, store: ?*@import("native_store.zig").Store) CodegenError!CompiledModule {
-    try @import("regalloc_check.zig").signatures(m);
+pub fn compileStored(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    store: ?*@import("native_store.zig").Store,
+) CodegenError!CompiledModule {
+    try regalloc_check.signatures(m);
     return image.compile(a, m, mode, compileFunction, store);
 }
 
 const common = @import("common.zig");
 const Loc = common.Loc;
 const tables = @import("unwind_tables.zig");
+
 fn ArchConfig(comptime win: bool) type {
     return struct {
         pub const CodegenMode = @import("x86_64.zig").CodegenMode;
         pub const CodegenError = @import("x86_64.zig").CodegenError;
-        pub const MAX_PARAMS = std.math.maxInt(u8);
+        pub const MAX_PARAMS = math.maxInt(u8);
         const row = ssa.convention.of(if (win) .win64 else .sysv);
         pub const LINK_REGISTER = false;
         pub const THREAD_LOST: ?u16 = null;
+
         pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
             return false;
         }
+
         pub const REMAT_CONSTANTS = false;
+
         pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
             return false;
         }
+
         /// The code around a call does not do it yet.
         pub const SAVES = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
-        pub const MAX_FRAME = std.math.maxInt(u24);
+        pub const MAX_FRAME = math.maxInt(u24);
+
         pub fn guardedFrame(_: @This().CodegenMode) bool {
             return false;
         }
+
         pub fn validAlignment(al: u32) bool {
-            return al <= 4096 and std.math.isPowerOfTwo(al);
+            return al <= 4096 and math.isPowerOfTwo(al);
         }
 
         pub const MAX_REGS = 16;
@@ -439,18 +481,24 @@ fn ArchConfig(comptime win: bool) type {
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
         comptime {
             const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
-            if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) @compileError("allocator register sets disagree with the calling convention");
+            if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) {
+                @compileError("allocator register sets disagree with the calling convention");
+            }
         }
     };
 }
+
 const Config = ArchConfig(false);
 const Win = ArchConfig(true);
+
 fn register(r: Reg) Loc {
     return .{ .tag = .reg, .val = @backingInt(r) };
 }
+
 fn reg(loc: Loc) Reg {
     return @fromBackingInt(@intCast(loc.val));
 }
+
 const check = @import("x86_64/regalloc_decode.zig");
 const Edge = check.Emitted.Edge;
 const Lower = struct {
@@ -467,44 +515,61 @@ const Lower = struct {
     vector_base: u32 = 0,
     register_save: ?usize = null,
     has_syscall: bool = false,
-    refs: *std.ArrayListUnmanaged(Relocation),
-    landings: *std.ArrayListUnmanaged(common.Landing),
+    refs: *ArrayListUnmanaged(Relocation),
+    landings: *ArrayListUnmanaged(common.Landing),
     loc: []const Loc = &.{},
-    edges: std.ArrayListUnmanaged(Edge) = .empty,
+    edges: ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
     alignment: u32 = 16,
     saves: []const u5 = &.{},
     /// Vector registers that the caller keeps and that some call here may change.
     vector_saves: u16 = 0,
     fuel: bool = false,
+
     fn system(c: *const Lower) ssa.convention.Target {
         return if (c.mode == .native_windows) .win64 else .sysv;
     }
+
     fn target(c: *const Lower) ssa.convention.Target {
         return c.f.convention.target(c.system());
     }
+
     fn callRow(c: *const Lower, i: usize) *const ssa.convention.Convention {
         return ssa.convention.of(c.f.callConvention(i).target(c.system()));
     }
+
     fn row(c: *const Lower) *const ssa.convention.Convention {
         return ssa.convention.of(c.target());
     }
+
     /// Only a count reads a constant that is no operand of its value.
     fn ownConstant(c: *const Lower, i: usize) ?u64 {
         return if (c.counts.len != 0 and c.counts[i] == .count) countOfZero(c.counts[i].count) else null;
     }
+
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
             .stack_alloc => {
                 if (c.f.insts.items(.aux)[i] != ssa.NONE) {
                     const x = c.f.insts.get(i);
-                    if (c.strict or x.aux != @backingInt(c.target()) or c.register_save != null or x.ty != .ptr or x.lhs != c.row().saved() or x.rhs != 16) return error.UnsupportedOp;
+                    if (c.strict or
+                        x.aux != @backingInt(c.target()) or
+                        c.register_save != null or
+                        x.ty != .ptr or
+                        x.lhs != c.row().saved() or
+                        x.rhs != 16)
+                    {
+                        return error.UnsupportedOp;
+                    }
                     c.register_save = i;
                 }
                 if (c.strict and c.f.insts.items(.rhs)[i] > 16) return error.FrameTooLarge;
                 c.alignment = @max(c.alignment, c.f.insts.items(.rhs)[i]);
             },
-            .param => if (c.f.insts.items(.aux)[i] >= (if (c.strict) @as(u32, Config.ARG_REGS.len) else Config.MAX_PARAMS)) return error.TooManyCallArgs,
+            .param => if (c.f.insts.items(.aux)[i] >= (if (c.strict)
+                @as(u32, Config.ARG_REGS.len)
+            else
+                Config.MAX_PARAMS)) return error.TooManyCallArgs,
             .call, .call_indirect => if (c.strict) return error.DirectCallForbiddenInSfi,
             .syscall => {
                 if (c.strict) return error.SyscallForbiddenInSfi;
@@ -516,6 +581,7 @@ const Lower = struct {
         };
         return if (c.target() == .win64) c.allocate(Win) else c.allocate(Config);
     }
+
     fn allocate(c: *Lower, comptime Arch: type) !void {
         const ra = @import("regalloc.zig").For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
@@ -526,13 +592,18 @@ const Lower = struct {
         // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
         // registers that a Win64 function keeps for its caller.
         var home: u32 = 0;
-        var lost: struct { gp: u32, fp: u32 } = if (c.has_syscall) .{ .gp = ssa.convention.of(.sysv).clobbers.gp, .fp = 0 } else .{ .gp = 0, .fp = 0 };
-        for (c.f.insts.items(.op), 0..) |op, i| if (op == .call or op == .call_indirect) {
-            const callee = c.callRow(i);
-            home = @max(home, callee.shadow);
-            lost.gp |= callee.clobbers.gp;
-            lost.fp |= callee.clobbers.fp;
-        };
+        var lost: struct { gp: u32, fp: u32 } = if (c.has_syscall)
+            .{ .gp = ssa.convention.of(.sysv).clobbers.gp, .fp = 0 }
+        else
+            .{ .gp = 0, .fp = 0 };
+        for (c.f.insts.items(.op), 0..) |op, i| {
+            if (op == .call or op == .call_indirect) {
+                const callee = c.callRow(i);
+                home = @max(home, callee.shadow);
+                lost.gp |= callee.clobbers.gp;
+                lost.fp |= callee.clobbers.fp;
+            }
+        }
         lost.gp &= ~c.row().clobbers.gp;
         lost.fp &= ~c.row().clobbers.fp;
         var extra = home;
@@ -541,39 +612,50 @@ const Lower = struct {
             allocation.saved_callee_len += 1;
             extra += 8;
         }
-        extra = std.mem.alignForward(u32, extra, 16) + @as(u32, @popCount(lost.fp)) * 16;
+        extra = mem.alignForward(u32, extra, 16) + @as(u32, @popCount(lost.fp)) * 16;
         c.vector_saves = @intCast(lost.fp);
         // The allocator aligns objects relative to the first local. Align
         // that origin too, after outgoing arguments and saved registers.
-        if (c.alignment > 16) for (allocation.locs) |loc| {
-            if (loc.tag == .stack_obj) {
-                const origin = loc.val + extra;
-                extra += std.mem.alignForward(u32, origin, c.alignment) - origin;
-                break;
+        if (c.alignment > 16) {
+            for (allocation.locs) |loc| {
+                if (loc.tag == .stack_obj) {
+                    const origin = loc.val + extra;
+                    extra += mem.alignForward(u32, origin, c.alignment) - origin;
+                    break;
+                }
             }
-        };
+        }
         // Only the top of the frame lies at a known distance from RBP once SP is realigned.
         const saves = @as(u32, @intCast(allocation.saved_callee_len)) * 8;
-        const top: u32 = if (c.alignment > 16) std.mem.alignForward(u32, saves, 16) else 0;
+        const top: u32 = if (c.alignment > 16) mem.alignForward(u32, saves, 16) else 0;
         const frame = allocation.frame_size + extra + top;
         if (frame > Config.MAX_FRAME) return error.FrameTooLarge;
-        if (extra != 0) for (allocation.locs) |*loc| {
-            if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
-        };
+        if (extra != 0) {
+            for (allocation.locs) |*loc| {
+                if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
+            }
+        }
         for (c.f.insts.items(.op), 0..) |op, i| {
             if (op != .argument_area) continue;
             allocation.locs[i].val = switch (@as(ssa.Area, @fromBackingInt(@intCast(c.f.insts.items(.aux)[i])))) {
                 .incoming => c.row().shadow + frame + 16,
-                .outgoing => ssa.convention.of(@as(ssa.convention.Choice, @fromBackingInt(@intCast(c.f.insts.items(.rhs)[i]))).target(c.system())).shadow,
+                .outgoing => ssa.convention.of(@as(
+                    ssa.convention.Choice,
+                    @fromBackingInt(@intCast(c.f.insts.items(.rhs)[i])),
+                ).target(c.system())).shadow,
             };
         }
-        c.save_base = @as(i32, @intCast(if (top != 0) frame - top else home + allocation.outgoing_bytes)) - @as(i32, @intCast(frame));
+        c.save_base = @as(
+            i32,
+            @intCast(if (top != 0) frame - top else home + allocation.outgoing_bytes),
+        ) - @as(i32, @intCast(frame));
         c.vector_base = home + allocation.outgoing_bytes + saves;
         c.use_count = allocation.use_count;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
         c.frame = @intCast(frame);
     }
+
     /// Goes on with `f`, where instruction `i` of the old function is `map[i]`.
     fn follow(c: *Lower, f: *const ssa.Function, map: []const u32) !void {
         if (c.register_save) |i| c.register_save = map[i];
@@ -593,9 +675,11 @@ const Lower = struct {
         }
         c.counts = counts;
     }
+
     fn saved(c: *const Lower, j: usize) i32 {
         return c.save_base + @as(i32, @intCast(j * 8));
     }
+
     /// Where the prologue leaves what the caller needs back. The system's unwinder keeps no vector registers.
     fn unwinding(c: *const Lower) ?tables.Frame {
         for (c.f.insts.items(.op)) |op| {
@@ -608,9 +692,11 @@ const Lower = struct {
         for (c.saves, 0..) |r, j| f.keep(numbers[r], @intCast(link - c.saved(j)));
         return f;
     }
+
     pub fn read(c: *Lower, v: u32, r: Reg) !void {
         try c.emitMove(register(r), c.loc[v]);
     }
+
     pub fn emitMove(c: *Lower, dst: Loc, src: Loc) CodegenError!void {
         if (dst.tag == src.tag and dst.val == src.val) return;
         const r: Reg = if (dst.tag == .reg) reg(dst) else if (src.tag == .reg) reg(src) else .r10;
@@ -633,21 +719,29 @@ const Lower = struct {
         }
         if (dst.tag == .spill) try enc.storeRsp64(c.b, c.a, r, @intCast(dst.val));
     }
+
     pub fn parallel(c: *Lower, moves: []const common.Move) !void {
         // r11 may hold an indirect target throughout argument shuffling.
         try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
+
     fn finish(c: *Lower) !void {
         try c.undo();
         try enc.ret(c.b, c.a);
     }
+
     /// What a return takes back of the prologue, before its `ret` or the jump of a tail call.
     fn undo(c: *Lower) !void {
         for (c.saves, 0..) |r, j| try enc.loadBase64(c.b, c.a, @fromBackingInt(@intCast(r)), .rbp, c.saved(j));
         try c.vectors(enc.loadRspXmm);
-        if (c.alignment > 16) try enc.movReg64(c.b, c.a, .rsp, .rbp) else if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
+        if (c.alignment > 16) {
+            try enc.movReg64(c.b, c.a, .rsp, .rbp);
+        } else if (c.frame != 0) {
+            try enc.addImm64(c.b, c.a, .rsp, c.frame);
+        }
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
     }
+
     fn vectors(c: *Lower, comptime move: anytype) !void {
         var at = c.vector_base;
         var left = c.vector_saves;
@@ -656,15 +750,18 @@ const Lower = struct {
             at += 16;
         }
     }
+
     fn carry(c: *Lower, from: usize, to: u32) !void {
-        var moves: std.ArrayListUnmanaged(common.Move) = .empty;
+        var moves: ArrayListUnmanaged(common.Move) = .empty;
         try common.collectPhiMoves(c.tmp, c.f, @intCast(from), to, c.loc, &moves);
         try c.parallel(moves.items);
     }
+
     fn hop(c: *Lower, to: u32) !void {
         try enc.jmpRel32(c.b, c.a, 0);
         try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = to });
     }
+
     fn edge(c: *Lower, from: usize, to: u32) !void {
         try c.carry(from, to);
         if (c.strict and to <= from) {
@@ -706,21 +803,35 @@ const Lower = struct {
         // Parameter moves can overwrite unnamed arguments before va_start.
         if (c.register_save) |i| {
             const slot = c.loc[i];
-            if (slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + c.f.insts.items(.lhs)[i] > c.frame) return error.UnsupportedOp;
-            for (c.row().gp, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
-            if (!c.row().positional) for (c.row().fp, 0..) |r, j| try enc.storeRspXmm(b, a, @intCast(r), @intCast(slot.val + c.row().savedGp() + j * 16));
+            if (slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + c.f.insts.items(.lhs)[i] > c.frame) {
+                return error.UnsupportedOp;
+            }
+            for (c.row().gp, 0..) |r, j| {
+                try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
+            }
+            if (!c.row().positional) {
+                for (c.row().fp, 0..) |r, j| {
+                    try enc.storeRspXmm(b, a, @intCast(r), @intCast(slot.val + c.row().savedGp() + j * 16));
+                }
+            }
         }
         try scalar.parameters(c, c.row());
         if (c.f.ret_type.isVector() or (c.strict and c.f.ret_type.isFloat())) return error.UnsupportedOp;
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
-        var marks: std.ArrayListUnmanaged(check.Mark) = .empty;
+        var marks: ArrayListUnmanaged(check.Mark) = .empty;
         for (c.f.blocks.items, 0..) |blk, id| {
             starts[id] = b.items.len;
             var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
                 // The `ret` of a tail call is the jump of its call, and the check reads both as one.
-                if (check.on and fused == null and x.op != .block and !(x.op == .ret and x.rhs == ssa.TAIL)) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len), .own = c.ownConstant(i) });
+                if (check.on and fused == null and x.op != .block and !(x.op == .ret and x.rhs == ssa.TAIL)) {
+                    try marks.append(c.tmp, .{
+                        .inst = @intCast(i),
+                        .pos = @intCast(b.items.len),
+                        .own = c.ownConstant(i),
+                    });
+                }
                 if (c.counts.len != 0) switch (c.counts[i]) {
                     .ordinary => {},
                     .dead => continue,
@@ -737,7 +848,12 @@ const Lower = struct {
                     },
                 };
                 if (x.ty.isVector() or (c.strict and (x.ty == .u16 or x.ty.isFloat()))) return error.UnsupportedOp;
-                if (!c.strict and c.use_count[i] == 1 and i + 1 < blk.inst_end and c.f.insts.items(.op)[i + 1] == .branch and c.f.insts.items(.lhs)[i + 1] == i) {
+                if (!c.strict and
+                    c.use_count[i] == 1 and
+                    i + 1 < blk.inst_end and
+                    c.f.insts.items(.op)[i + 1] == .branch and
+                    c.f.insts.items(.lhs)[i + 1] == i)
+                {
                     fused = condition(x.op);
                     if (fused != null) {
                         try c.read(x.lhs, .rax);
@@ -754,7 +870,10 @@ const Lower = struct {
                     if (c.loc[i].tag != .none) try c.emitMove(c.loc[i], c.loc[x.lhs]);
                     continue;
                 }
-                const selected = if (c.strict) arithmetic(c.f, @intCast(i)) orelse mir.Inst{ .op = .expand } else machine.get(@intCast(i));
+                const selected = if (c.strict)
+                    arithmetic(c.f, @intCast(i)) orelse mir.Inst{ .op = .expand }
+                else
+                    machine.get(@intCast(i));
                 if (selected.op == .fp) {
                     if (c.strict) return error.UnsupportedOp;
                     try floats.arithmetic(c, selected);
@@ -805,7 +924,9 @@ const Lower = struct {
                             continue;
                         }
                         if (c.f.ret_type.isPair()) {
-                            if (c.strict or c.f.ret_type.parts() != 2 or !c.f.pairSlot(x.lhs, c.f.ret_type)) return error.UnsupportedOp;
+                            if (c.strict or c.f.ret_type.parts() != 2 or !c.f.pairSlot(x.lhs, c.f.ret_type)) {
+                                return error.UnsupportedOp;
+                            }
                             const slot = c.loc[x.lhs];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
                             if (c.f.ret_type != .pair64) {
@@ -823,17 +944,57 @@ const Lower = struct {
                         if (c.f.ret_type.isFloat()) try scalar.toXmm(c, 0, c.f.ret_type);
                         try c.finish();
                     },
-                    .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => try memoryOp(c, x),
-                    .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
+                    .load8,
+                    .load16,
+                    .load32,
+                    .load64,
+                    .store8,
+                    .store16,
+                    .store32,
+                    .store64,
+                    .sfi_load8,
+                    .sfi_load64,
+                    .sfi_store8,
+                    .sfi_store64,
+                    => try memoryOp(c, x),
+                    .fcmp_eq,
+                    .fcmp_ne,
+                    .fcmp_lt,
+                    .fcmp_le,
+                    .reinterpret,
+                    .float_resize,
+                    .u64_to_f64,
+                    .i64_to_f64,
+                    .f64_to_u64,
+                    .f64_to_i64,
+                    => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
                     .adds_c, .subs_b, .atomic_fence => if (c.strict) return error.UnsupportedOp else try ops.emit(c, x),
-                    .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
+                    .atomic_load,
+                    .atomic_store,
+                    .atomic_rmw_add,
+                    .atomic_rmw_sub,
+                    .atomic_rmw_xchg,
+                    .atomic_rmw_and,
+                    .atomic_rmw_or,
+                    .atomic_rmw_xor,
+                    .atomic_cas,
+                    .memchr,
+                    => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
                     .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
                         if (c.strict) return error.UnsupportedOp;
                         // The address of an import is in a slot that the loader or the JIT fills.
-                        if (x.op == .extern_addr) try enc.loadRipRel32(b, a, .rax, 0) else try enc.leaRipRel32(b, a, .rax, 0);
-                        const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
+                        if (x.op == .extern_addr) {
+                            try enc.loadRipRel32(b, a, .rax, 0);
+                        } else {
+                            try enc.leaRipRel32(b, a, .rax, 0);
+                        }
+                        const at = math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
                         try c.refs.append(a, switch (x.op) {
-                            .global_addr => .{ .global = .{ .word_idx = at - 4, .target = .{ .global = x.lhs }, .rd = 0 } },
+                            .global_addr => .{ .global = .{
+                                .word_idx = at - 4,
+                                .target = .{ .global = x.lhs },
+                                .rd = 0,
+                            } },
                             .extern_addr => .{ .external = .{ .word_idx = at - 4, .sym_id = x.lhs, .rd = 0 } },
                             .str_ptr => .{ .data = .{ .word_idx = at - 4, .rodata_offset = x.lhs, .rd = 0 } },
                             .fn_ptr => .{ .function = .{ .word_idx = at - 4, .target_fn = x.aux, .rd = 0 } },
@@ -842,15 +1003,23 @@ const Lower = struct {
                     },
                     .thread_addr => {
                         if (c.strict) return error.UnsupportedOp;
-                        const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
+                        const at = math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
-                        try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
+                        try c.refs.append(a, .{ .global = .{
+                            .word_idx = at,
+                            .target = .{ .thread = x.lhs },
+                            .rd = 0,
+                        } });
                     },
                     .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
                     .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();
-                        if (pair and (x.op == .syscall or x.ty.parts() != 2 or all.len == 0 or !c.f.pairSlot(all[0], x.ty))) return error.UnsupportedOp;
+                        if (pair and
+                            (x.op == .syscall or x.ty.parts() != 2 or all.len == 0 or !c.f.pairSlot(all[0], x.ty)))
+                        {
+                            return error.UnsupportedOp;
+                        }
                         const args = all[@intFromBool(pair)..];
                         if (x.op == .syscall or x.op == .vector) {
                             if (x.op == .syscall and x.aux == ssa.SMULH) {
@@ -871,18 +1040,27 @@ const Lower = struct {
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
                         const called = c.callRow(i);
                         // A callee type names the convention or that there are unnamed arguments, not both.
-                        const variadic = x.op == .call_indirect and (c.f.insts.items(.ty)[x.aux] == .variadic_ptr or c.f.callConvention(i) != .system);
-                        try scalar.arguments(c, args, if (x.op == .syscall) ssa.convention.of(.sysv) else called, x.op == .syscall, variadic);
+                        const variadic = x.op == .call_indirect and
+                            (c.f.insts.items(.ty)[x.aux] == .variadic_ptr or c.f.callConvention(i) != .system);
+                        try scalar.arguments(
+                            c,
+                            args,
+                            if (x.op == .syscall) ssa.convention.of(.sysv) else called,
+                            x.op == .syscall,
+                            variadic,
+                        );
                         if (x.op != .syscall and c.f.tailCall(i)) {
                             // `become`: the frame is undone, and the callee returns to this function's caller. An
                             // argument on the stack would lie in the frame.
-                            if (pair or variadic or c.strict or scalar.stacked(c, args, called)) return error.TailCallLost;
+                            if (pair or variadic or c.strict or scalar.stacked(c, args, called)) {
+                                return error.TailCallLost;
+                            }
                             try c.undo();
                             if (x.op == .call_indirect) {
                                 try enc.jmpReg64(b, a, .r11);
                             } else {
                                 try enc.jmpRel32(b, a, 0);
-                                const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
+                                const at = math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
                                 try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
                             }
                             continue;
@@ -894,11 +1072,18 @@ const Lower = struct {
                             try enc.callReg64(b, a, .r11);
                         } else {
                             try enc.callRel32(b, a, 0);
-                            const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
-                            try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux, .site = @intCast(i) } });
+                            const at = math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
+                            try c.refs.append(a, .{ .call = .{
+                                .word_idx = at - 4,
+                                .callee = x.aux,
+                                .site = @intCast(i),
+                            } });
                         }
                         if (c.f.unwinds(i)) {
-                            try c.landings.append(a, .of(c.f, i, std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange));
+                            try c.landings.append(
+                                a,
+                                .of(c.f, i, math.cast(u32, b.items.len) orelse return error.BranchOutOfRange),
+                            );
                         }
                         if (pair) {
                             const slot = c.loc[all[0]];
@@ -930,21 +1115,31 @@ const Lower = struct {
         if (c.fuel) try c.finish();
         for (c.edges.items) |e| try patch(b, e.end, if (e.block) |id| starts[id] else exit);
         common.Landing.place(c.landings.items, starts);
-        if (check.on) try check.verify(c.a, c.f, if (c.strict) .strict else if (c.mode == .native_windows) .win64 else .sysv, c.loc, c.refs.items, .{
-            .code = b.items,
-            .marks = marks.items,
-            .starts = starts,
-            .edges = c.edges.items,
-            .exit = exit,
-            .frame = @intCast(c.frame),
-            .alignment = c.alignment,
-            .landings = c.landings.items,
-        }, trace);
+        if (check.on) {
+            try check.verify(
+                c.a,
+                c.f,
+                if (c.strict) .strict else if (c.mode == .native_windows) .win64 else .sysv,
+                c.loc,
+                c.refs.items,
+                .{
+                    .code = b.items,
+                    .marks = marks.items,
+                    .starts = starts,
+                    .edges = c.edges.items,
+                    .exit = exit,
+                    .frame = @intCast(c.frame),
+                    .alignment = c.alignment,
+                    .landings = c.landings.items,
+                },
+                trace,
+            );
+        }
     }
 };
 
 test "x86 vector slots lower inline on both native ABIs" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m = ssa.Module{};
     defer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "vectors", &.{ .u64, .ptr }, .u64);
@@ -956,7 +1151,15 @@ test "x86 vector slots lower inline on both native ABIs" {
     const x = try b.vector(.viota64, n, ssa.NONE, try b.stackAlloc(16, 16));
     const y = try b.vector(.vload128, ptr, ssa.NONE, try b.stackAlloc(16, 16));
     const z = try b.vector(.vsplat64, n, ssa.NONE, try b.stackAlloc(16, 16));
-    for ([_]ssa.VectorOp{ .vmul_u64x2, .vadd_u64x2, .vadd_u32x4, .vmul_u32x4, .vmla_u32x4, .vadd_f64x2, .vmla_f64x2 }) |op| {
+    for ([_]ssa.VectorOp{
+        .vmul_u64x2,
+        .vadd_u64x2,
+        .vadd_u32x4,
+        .vmul_u32x4,
+        .vmla_u32x4,
+        .vadd_f64x2,
+        .vmla_f64x2,
+    }) |op| {
         _ = try b.vector(op, x, y, z);
     }
     _ = try b.vector(.vstore128, z, ptr, ssa.NONE);
@@ -968,14 +1171,17 @@ test "x86 vector slots lower inline on both native ABIs" {
         var c = try compileModule(a, &m, mode);
         defer c.deinit(a);
         const code = c.functionBytes(id);
-        for ([_][]const u8{ "\xf3\x0f\x7f", "\x66\x0f\xf4", "\x66\x0f\xd4", "\x66\x0f\xfe", "\x66\x0f\x58", "\xc4\xe2\xf1\xa8\xc3", "\xf2\x0f\x58\xc1" }) |opcode| {
-            try std.testing.expect(std.mem.count(u8, code, opcode) > 0);
+        for ([_][]const u8{
+            "\xf3\x0f\x7f", "\x66\x0f\xf4",         "\x66\x0f\xd4",     "\x66\x0f\xfe",
+            "\x66\x0f\x58", "\xc4\xe2\xf1\xa8\xc3", "\xf2\x0f\x58\xc1",
+        }) |opcode| {
+            try testing.expect(mem.count(u8, code, opcode) > 0);
         }
     }
 }
 
 test "x86 MFunc keeps scalar banks across blocks and sign extends only representable immediates" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m = ssa.Module{};
     defer m.deinit(a);
@@ -1001,31 +1207,38 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
         var code = try compileModule(a, &m, mode);
         defer code.deinit(a);
         const bytes = code.functionBytes(integer);
-        try t.expect(std.mem.find(u8, bytes, "\x48\x83\xc0\x7f") != null);
-        try t.expect(std.mem.find(u8, bytes, "\x48\x81\xe8\x80\x00\x00\x00") != null);
-        try t.expect(std.mem.find(u8, bytes, "\x48\x81\xf0\x00\x00\x00\x80") == null);
-        try t.expect(std.mem.find(u8, code.functionBytes(double), "\xf2\x0f\x51\xc0") != null);
+        try t.expect(mem.find(u8, bytes, "\x48\x83\xc0\x7f") != null);
+        try t.expect(mem.find(u8, bytes, "\x48\x81\xe8\x80\x00\x00\x00") != null);
+        try t.expect(mem.find(u8, bytes, "\x48\x81\xf0\x00\x00\x00\x80") == null);
+        try t.expect(mem.find(u8, code.functionBytes(double), "\xf2\x0f\x51\xc0") != null);
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native) .{ .x86_64_sysv = .{} } else .{ .x86_64_win = .{} };
+            const abi: std.lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
             const run = try arena.getFn(*const fn (u64) callconv(abi) u64, integer);
             const neg = try arena.getFn(*const fn (f64) callconv(abi) f64, double);
-            for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |v| try t.expectEqual((v -% 1) ^ 0x80000000, run(v));
+            for ([_]u64{ 0, 1, math.maxInt(u64) }) |v| try t.expectEqual((v -% 1) ^ 0x80000000, run(v));
             try t.expectEqual(@as(f64, -6), neg(9));
         }
     }
 }
 
 test "x86 turns the bytes of a word round with one BSWAP, and not the halves alone" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m = ssa.Module{};
     defer m.deinit(a);
     const Case = struct { wide: bool, whole: bool };
-    const cases = [_]Case{ .{ .wide = true, .whole = true }, .{ .wide = false, .whole = true }, .{ .wide = true, .whole = false } };
+    const cases = [_]Case{
+        .{ .wide = true, .whole = true },
+        .{ .wide = false, .whole = true },
+        .{ .wide = true, .whole = false },
+    };
     for (cases) |case| {
-        const ones: u64 = if (case.wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const ones: u64 = if (case.wide) math.maxInt(u64) else math.maxInt(u32);
         var b = try ssa.SsaBuilder.init(a, "swap", &.{.u64}, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
@@ -1046,15 +1259,17 @@ test "x86 turns the bytes of a word round with one BSWAP, and not the halves alo
     var code = try compileModule(a, &m, .native);
     defer code.deinit(a);
     for (cases, 0..) |case, i| {
-        try t.expectEqual(@intFromBool(case.whole), std.mem.count(u8, code.functionBytes(@intCast(i)), "\x0f\xc8"));
-        if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) if (case.whole) {
-            var arena = try @import("jit.zig").JitArena.load(a, &code);
-            defer arena.deinit();
-            const run = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, @intCast(i));
-            for ([_]u64{ 0, 1, 1 << 31, 0x12345678_9abcdef0, std.math.maxInt(u64) }) |v| {
-                try t.expectEqual(if (case.wide) @byteSwap(v) else @byteSwap(@as(u32, @truncate(v))), run(v));
+        try t.expectEqual(@intFromBool(case.whole), mem.count(u8, code.functionBytes(@intCast(i)), "\x0f\xc8"));
+        if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
+            if (case.whole) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code);
+                defer arena.deinit();
+                const run = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, @intCast(i));
+                for ([_]u64{ 0, 1, 1 << 31, 0x12345678_9abcdef0, math.maxInt(u64) }) |v| {
+                    try t.expectEqual(if (case.wide) @byteSwap(v) else @byteSwap(@as(u32, @truncate(v))), run(v));
+                }
             }
-        };
+        }
     }
 }
 
@@ -1064,32 +1279,37 @@ const OtherConstant = struct {
     refused: u32 = 0,
     passed: u32 = 0,
 
-    fn see(w: *check.Witness, in: @import("regalloc_check.zig").Input, isa: check.Decoder) void {
+    fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
         const self: *OtherConstant = @fieldParentPtr("witness", w);
-        const marks = std.testing.allocator.dupe(@TypeOf(in.marks[0]), in.marks) catch unreachable;
-        defer std.testing.allocator.free(marks);
-        for (marks) |*m| if (m.own) |*own| {
-            own.* += 1;
-        };
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const marks = testing.allocator.dupe(@TypeOf(in.marks[0]), in.marks) catch unreachable;
+        defer testing.allocator.free(marks);
+        for (marks) |*m| {
+            if (m.own) |*own| {
+                own.* += 1;
+            }
+        }
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var other = in;
         other.marks = marks;
-        var fault: @import("regalloc_check.zig").Fault = .{};
-        const answer = @import("regalloc_check.zig").For(check.Decoder).run(arena.allocator(), other, isa, &fault);
+        var fault: regalloc_check.Fault = .{};
+        const answer = regalloc_check.For(check.Decoder).run(arena.allocator(), other, isa, &fault);
         if (answer) |_| self.passed += 1 else |_| self.refused += 1;
     }
 };
 
 test "x86 counts zeros with one scan and gives the width for zero" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m = ssa.Module{};
     defer m.deinit(a);
     const Case = struct { last: bool, wide: bool };
-    const cases = [_]Case{ .{ .last = true, .wide = true }, .{ .last = true, .wide = false }, .{ .last = false, .wide = true }, .{ .last = false, .wide = false } };
+    const cases = [_]Case{
+        .{ .last = true, .wide = true },   .{ .last = true, .wide = false }, .{ .last = false, .wide = true },
+        .{ .last = false, .wide = false },
+    };
     for (cases) |case| {
-        const ones: u64 = if (case.wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const ones: u64 = if (case.wide) math.maxInt(u64) else math.maxInt(u32);
         const width: u64 = if (case.wide) 64 else 32;
         var b = try ssa.SsaBuilder.init(a, "count", &.{.u64}, .u64);
         defer b.deinit();
@@ -1109,9 +1329,22 @@ test "x86 counts zeros with one scan and gives the width for zero" {
             v = try b.bitXor(v, mask);
         }
         const pairs = try b.constU64(0x3333333333333333 & ones);
-        v = try cut(&b, case.wide, try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555555555555555 & ones))), mask);
-        v = try cut(&b, case.wide, try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs)), mask);
-        v = try b.bitAnd(try cut(&b, case.wide, try b.add(v, try b.lsr(v, try b.constU64(4))), mask), try b.constU64(0x0f0f0f0f0f0f0f0f & ones));
+        v = try cut(
+            &b,
+            case.wide,
+            try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555555555555555 & ones))),
+            mask,
+        );
+        v = try cut(
+            &b,
+            case.wide,
+            try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs)),
+            mask,
+        );
+        v = try b.bitAnd(
+            try cut(&b, case.wide, try b.add(v, try b.lsr(v, try b.constU64(4))), mask),
+            try b.constU64(0x0f0f0f0f0f0f0f0f & ones),
+        );
         v = try cut(&b, case.wide, try b.mul(v, try b.constU64(0x0101010101010101 & ones)), mask);
         try b.ret(try b.lsr(v, try b.constU64(width - 8)));
         _ = try m.addFunction(a, try b.finish());
@@ -1127,16 +1360,21 @@ test "x86 counts zeros with one scan and gives the width for zero" {
     for (cases, 0..) |case, i| {
         const bytes = code.functionBytes(@intCast(i));
         const scan = [_]u8{ 0x0f, if (case.last) 0xbc else 0xbd, 0xc0 };
-        try t.expectEqual(1, std.mem.count(u8, bytes, &scan));
+        try t.expectEqual(1, mem.count(u8, bytes, &scan));
         // No multiplication is left of the sum of bits.
-        try t.expectEqual(0, std.mem.count(u8, bytes, "\x0f\xaf"));
+        try t.expectEqual(0, mem.count(u8, bytes, "\x0f\xaf"));
         if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
             const run = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, @intCast(i));
-            for ([_]u64{ 0, 1, 2, 40, 1 << 31, 1 << 32, 0x12345678_00000000, 1 << 63, std.math.maxInt(u64) }) |v| {
+            for ([_]u64{ 0, 1, 2, 40, 1 << 31, 1 << 32, 0x12345678_00000000, 1 << 63, math.maxInt(u64) }) |v| {
                 const low: u32 = @truncate(v);
-                const expected: u64 = if (case.wide) (if (case.last) @ctz(v) else @clz(v)) else if (case.last) @ctz(low) else @clz(low);
+                const expected: u64 = if (case.wide)
+                    (if (case.last) @ctz(v) else @clz(v))
+                else if (case.last)
+                    @ctz(low)
+                else
+                    @clz(low);
                 try t.expectEqual(expected, run(v));
             }
         }

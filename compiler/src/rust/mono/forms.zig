@@ -1,15 +1,15 @@
-//! What a set of instances exercises of `mono/`, `code/` and `layout/`, as a set of numbers: each form of a statement, a
-//! terminator and a call with the classes of its types, and each instruction with those that it reads. `ladder/sample.zig`
+//! What a set of instances exercises of `mono/`, `code/` and `layout/`, as a set of numbers: each form of a statement,
+//! a terminator and a call with the classes of its types, and each instruction with those that it reads. `ladder/sample.zig`
 //! chooses the crates that have them all. A number means the same in each process of one compiler.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const g = @import("../flow/graph.zig");
-const layout = @import("../layout/mod.zig");
 const Records = @import("../code/records.zig").Table;
 const Lock = @import("../../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
 const Hash = std.hash.Wyhash;
+const hash = std.hash;
 const Set = std.AutoHashMapUnmanaged(u64, void);
 
 pub const Forms = struct {
@@ -18,7 +18,14 @@ pub const Forms = struct {
     seen: Set = .empty,
 
     /// Many threads make code of one program. `body`: null for what the compiler makes without a graph.
-    pub fn note(f: *Forms, scratch: A, ts: ty.Types, records: *const Records, body: ?*const g.Body, function: *const ssa.Function) !void {
+    pub fn note(
+        f: *Forms,
+        scratch: A,
+        ts: ty.Types,
+        records: *const Records,
+        body: ?*const g.Body,
+        function: *const ssa.Function,
+    ) !void {
         var own: Set = .empty;
         defer own.deinit(scratch);
         if (body) |b| {
@@ -43,8 +50,8 @@ pub const Forms = struct {
         for (0..function.insts.len) |i| {
             const inst = function.insts.get(i);
             var h: Hash = .init(2);
-            std.hash.autoHash(&h, inst.op);
-            std.hash.autoHash(&h, inst.ty);
+            hash.autoHash(&h, inst.op);
+            hash.autoHash(&h, inst.ty);
             const reads: []const u32 = switch (inst.op.operands()) {
                 .none, .arguments => &.{},
                 .indirect => &.{inst.aux},
@@ -52,7 +59,7 @@ pub const Forms = struct {
                 .pair => &.{ inst.lhs, inst.rhs },
                 .triple => &.{ inst.lhs, inst.rhs, inst.aux },
             };
-            for (reads) |v| if (v < ops.len) std.hash.autoHash(&h, ops[v]);
+            for (reads) |v| if (v < ops.len) hash.autoHash(&h, ops[v]);
             try own.put(scratch, h.final(), {});
         }
         f.lock.lock();
@@ -88,17 +95,17 @@ const Reader = struct {
         }
         switch (@typeInfo(V)) {
             .void => {},
-            .bool => std.hash.autoHash(h, x),
-            .@"enum" => |e| if (e.mode == .exhaustive) std.hash.autoHash(h, x),
-            .int => if (V == usize) std.hash.autoHash(h, x),
+            .bool => hash.autoHash(h, x),
+            .@"enum" => |e| if (e.mode == .exhaustive) hash.autoHash(h, x),
+            .int => if (V == usize) hash.autoHash(h, x),
             .optional => {
-                std.hash.autoHash(h, x != null);
+                hash.autoHash(h, x != null);
                 if (x) |some| r.add(h, some);
             },
             .@"struct" => inline for (comptime std.meta.fieldNames(V)) |name| r.add(h, @field(x, name)),
             .@"union" => switch (x) {
                 inline else => |inner, tag| {
-                    std.hash.autoHash(h, tag);
+                    hash.autoHash(h, tag);
                     r.add(h, inner);
                 },
             },
@@ -107,16 +114,25 @@ const Reader = struct {
     }
 
     fn class(r: *const Reader, h: *Hash, t: ty.Ty) void {
-        std.hash.autoHash(h, r.ts.tag(t));
+        hash.autoHash(h, r.ts.tag(t));
         switch (r.ts.get(t)) {
-            .prim => |p| std.hash.autoHash(h, p),
+            .prim => |p| hash.autoHash(h, p),
             else => {},
         }
         const record = r.records.get(t) orelse return;
-        std.hash.autoHash(h, .{ record.c, record.overlay, record.pack != null, record.refused != null, @min(record.fields.len, 3), record.enumeration != null });
+        hash.autoHash(h, .{
+            record.c,               record.overlay,             record.pack != null,
+            record.refused != null, @min(record.fields.len, 3), record.enumeration != null,
+        });
         const l = record.info;
-        std.hash.autoHash(h, .{ l.class, l.metadata, std.meta.activeTag(l.tag), l.niche.width, l.uninhabited, @min(l.variants.len, 3), @min(l.alignment, 32) });
+        hash.autoHash(h, .{
+            l.class,       l.metadata,              std.meta.activeTag(l.tag), l.niche.width,
+            l.uninhabited, @min(l.variants.len, 3), @min(l.alignment, 32),
+        });
         // Up to 16 bytes go in registers, each size in its own way.
-        std.hash.autoHash(h, if (l.size <= 16) l.size else @as(u64, if (l.size <= 32) 17 else if (l.size <= 64) 18 else 19));
+        hash.autoHash(
+            h,
+            if (l.size <= 16) l.size else @as(u64, if (l.size <= 32) 17 else if (l.size <= 64) 18 else 19),
+        );
     }
 };

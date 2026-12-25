@@ -5,6 +5,7 @@ const fixture = @import("fixture.zig");
 const opt = @import("../../ir/opt.zig");
 const aarch64 = @import("../aarch64.zig");
 const verify_packet = @import("../verify_packet.zig");
+const Allocator = std.mem.Allocator;
 
 fn sumLoop(mod: *ssa.Module, offset: u64) !void {
     var b = try fixture.builder("sum_to", &.{.u64});
@@ -34,6 +35,7 @@ fn sumLoop(mod: *ssa.Module, offset: u64) !void {
     _ = try mod.addFunction(testing.allocator, try b.finish());
     try ssa.validateModule(testing.allocator, mod);
 }
+
 test "backend IXTV1 emission from SSA passes strict verifyPacket" {
     const gpa = testing.allocator;
     var mod: ssa.Module = .{};
@@ -64,7 +66,7 @@ test "backend IXTV1 emission from SSA passes strict verifyPacket" {
 
 const x86_64 = @import("../x86_64.zig");
 
-fn buildChoice(a: std.mem.Allocator) !ssa.Function {
+fn buildChoice(a: Allocator) !ssa.Function {
     var b = try ssa.SsaBuilder.init(a, "choice", &.{.u64}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -87,7 +89,7 @@ fn buildChoice(a: std.mem.Allocator) !ssa.Function {
     return b.finish();
 }
 
-fn optimizeChoice(a: std.mem.Allocator) !void {
+fn optimizeChoice(a: Allocator) !void {
     var f = try buildChoice(a);
     defer f.deinit(a);
     try ssa.validateFunc(a, &f, null);
@@ -102,14 +104,14 @@ test "SSA construction, validation and optimization propagate every allocation f
     try testing.checkAllAllocationFailures(testing.allocator, optimizeChoice, .{});
 }
 
-fn emitArm(a: std.mem.Allocator, module: *const ssa.Module) !void {
+fn emitArm(a: Allocator, module: *const ssa.Module) !void {
     var image = try aarch64.compileModule(a, module, .native, .{});
     defer image.deinit(a);
     try testing.expect(image.code_words > 0);
     try testing.expectEqual(module.functions.items.len, image.unwind.entries.len);
 }
 
-fn emitX86(a: std.mem.Allocator, module: *const ssa.Module) !void {
+fn emitX86(a: Allocator, module: *const ssa.Module) !void {
     var image = try x86_64.compileModule(a, module, .native);
     defer image.deinit(a);
     try testing.expect(image.code_len > 0);
@@ -147,7 +149,13 @@ test "backend x86_64-sfi compiles a loop to SfiX86_64_v1_Strict and IXTV1 isa=2"
     defer compiled.deinit(gpa);
     const code = compiled.functionBytes(0);
     try testing.expectEqualSlices(u8, code, compiled.asBytes());
-    const packet = try x86_64.emitIxtv1Packet(gpa, &pre, &module.functions.items[0], code, compiled.fn_frame_sizes.items[0]);
+    const packet = try x86_64.emitIxtv1Packet(
+        gpa,
+        &pre,
+        &module.functions.items[0],
+        code,
+        compiled.fn_frame_sizes.items[0],
+    );
     defer gpa.free(packet);
     const summary = try x86_64.verifyIxtv1Packet(packet);
     try testing.expectEqual(2, summary.isa);

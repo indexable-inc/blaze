@@ -16,7 +16,11 @@ pub fn promises(ts: ty.Types, q: anytype, body: ids.Def, d: ids.Def) !bool {
         .rust2015, .rust2018, .rust2021, .rust2024 => {},
     }
     for (table) |x| {
-        if (std.mem.eql(u8, q.text(q.name(d)), x.item) and std.mem.eql(u8, q.db.crates.inReuseKey()[d.crate].options.name, x.crate)) break;
+        if (std.mem.eql(u8, q.text(q.name(d)), x.item) and
+            std.mem.eql(u8, q.db.crates.inReuseKey()[d.crate].options.name, x.crate))
+        {
+            break;
+        }
     } else return false;
     for (try q.predicates(d)) |p| if (ts.flags(p).has_alias) return true;
     for ((try q.adt(d)).variants) |v| for (v.fields) |f| if (ts.flags(try q.typeOf(f)).has_alias) return true;

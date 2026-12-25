@@ -7,14 +7,14 @@
 //!
 //! Why the program does the same:
 //! - A turn goes on when every question that leaves the loop says so. A question about counters says it for so many
-//!   turns from the first, and `Draft.limit` computes a number that is never too large. A question about a sum that must
-//!   stay in its bits is asked of the sum before the group, see `smallEnd`: if that is far enough below the end, then no
-//!   order of adding what the turns bring can reach it, so none of them would have left, see `Draft.sound`. A panic comes from the old loop, in
-//!   the turn that it belongs to, after everything that was written before.
+//!   turns from the first, and `Draft.limit` computes a number that is never too large. A question about a sum that
+//!   must stay in its bits is asked of the sum before the group, see `smallEnd`: if that is far enough below the end,
+//!   then no order of adding what the turns bring can reach it, so none of them would have left, see `Draft.sound`. A
+//!   panic comes from the old loop, in the turn that it belongs to, after everything that was written before.
 //! - So every turn of a group happens, and what it reads may be read. Nothing is read ahead.
 //! - A group reads all, then writes all, each write in the order of the turns. That is the same as turn by turn if no
-//!   turn reads or writes again what an earlier one of the group wrote. `Draft.apart` proves it from the distance of the
-//!   two addresses, or asks about the distance once before the loop.
+//!   turn reads or writes again what an earlier one of the group wrote. `Draft.apart` proves it from the distance of
+//!   the two addresses, or asks about the distance once before the loop.
 //! - What a turn leaves for the next is a counter, or a sum of words, which any order gives.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
@@ -32,14 +32,21 @@ const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const runs = @import("../passes.zig").runs;
-const full = std.math.maxInt(u64);
+const ArrayList = std.ArrayList;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const assert = std.debug.assert;
+const math = std.math;
+const testing = std.testing;
+const full = math.maxInt(u64);
 const sign = @as(u64, 1) << 63;
+
 /// Below it a sum and all that a group adds stay in so many bits, with or without a sign.
 fn smallEnd(width: u32) u64 {
     // No group can keep two spare bits in a one-bit sum.
     if (width < 2) return 0;
     return @as(u64, 1) << @intCast(width - 2);
 }
+
 /// More sums of vectors than this at once do not make a loop faster.
 const most_at_once = 4;
 
@@ -91,7 +98,9 @@ pub fn keep(why: Why) error{No} {
 
 /// Cheap, and wrong only when it says yes.
 pub fn candidate(f: *const F) bool {
-    if (f.attrs.cold or f.blocks.items.len < 2 or f.insts.len > cost.flow_insts or f.phi_incomings.items.len < 2) return false;
+    if (f.attrs.cold or f.blocks.items.len < 2 or f.insts.len > cost.flow_insts or f.phi_incomings.items.len < 2) {
+        return false;
+    }
     // Every loop has an edge to a block that stands above it, or behind one that the layout has moved.
     for (f.insts.items(.op)) |op| if (op.accessWidth() != 0) return true;
     return false;
@@ -117,12 +126,12 @@ fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
     const r = try Reader.look(s, f, &.{}) orelse return .same;
     const heads = try r.heads();
     var learned = false;
-    var drafts: std.ArrayList(*Draft) = .empty;
-    var words: std.ArrayList(Word) = .empty;
+    var drafts: ArrayList(*Draft) = .empty;
+    var words: ArrayList(Word) = .empty;
     const Fields = @import("field_pairs.zig").Draft;
-    var fields: std.ArrayList(Fields) = .empty;
+    var fields: ArrayList(Fields) = .empty;
     const Move = @import("temporary.zig").Move;
-    var moves: std.ArrayList(Move) = .empty;
+    var moves: ArrayList(Move) = .empty;
     for (heads) |head| {
         if (!r.plain(head)) {
             if (runs(.loop_lanes)) {
@@ -195,10 +204,24 @@ const Word = struct {
         var v = info.inst_start + 1;
         while (v < info.inst_end - 1) : (v += 1) {
             const x = f.insts.get(v);
-            if (x.ty != .u64 or x.op != .sub or x.lhs <= info.inst_start or x.lhs >= v or f.insts.items(.op)[x.lhs] != .shl) continue;
+            if (x.ty != .u64 or
+                x.op != .sub or
+                x.lhs <= info.inst_start or
+                x.lhs >= v or
+                f.insts.items(.op)[x.lhs] != .shl)
+            {
+                continue;
+            }
             const sum = form.sums.get(v) orelse continue;
-            if (sum.len != 0 or sum.turn.by != null or sum.turn.at == 0 or sum.turn.at > std.math.maxInt(u12)) continue;
-            return .{ .head = head, .entry = entry, .latch = latch, .value = v, .first = sum.at, .next = .{ .step = sum.turn.at } };
+            if (sum.len != 0 or sum.turn.by != null or sum.turn.at == 0 or sum.turn.at > math.maxInt(u12)) continue;
+            return .{
+                .head = head,
+                .entry = entry,
+                .latch = latch,
+                .value = v,
+                .first = sum.at,
+                .next = .{ .step = sum.turn.at },
+            };
         }
         return null;
     }
@@ -208,7 +231,7 @@ const Word = struct {
         following: Id,
         depth: u32 = 0,
 
-        fn get(f: *const F, known: std.AutoHashMapUnmanaged(Id, Turn), id: Id) ?Turn {
+        fn get(f: *const F, known: AutoHashMapUnmanaged(Id, Turn), id: Id) ?Turn {
             const x = f.insts.get(id);
             if (x.op == .const_u64 and x.ty == .u64) return .{ .initial = x.constVal(), .following = id };
             return known.get(id);
@@ -227,8 +250,8 @@ const Word = struct {
         if (back == reader.tree.dominates(head, preds[1])) return null;
         const entry = preds[@intFromBool(back)];
         const latch = preds[@intFromBool(!back)];
-        var codes: std.AutoHashMapUnmanaged(Key, Id) = .empty;
-        var known: std.AutoHashMapUnmanaged(Id, Turn) = .empty;
+        var codes: AutoHashMapUnmanaged(Key, Id) = .empty;
+        var known: AutoHashMapUnmanaged(Id, Turn) = .empty;
         var i = f.blocks.items[head].inst_start + 1;
         while (f.insts.items(.op)[i] == .phi) : (i += 1) {
             const x = f.insts.get(i);
@@ -237,7 +260,7 @@ const Word = struct {
             const k = @intFromBool(args[0].block != entry);
             const init = f.insts.get(args[k].value);
             if (init.op != .const_u64) continue;
-            std.debug.assert(args[1 - k].block == latch);
+            assert(args[1 - k].block == latch);
             try known.putNoClobber(s, i, .{ .initial = init.constVal(), .following = args[1 - k].value });
         }
         if (known.count() == 0) return null;
@@ -255,7 +278,11 @@ const Word = struct {
                 const x = f.insts.get(i);
                 if (x.ty != .u64) continue;
                 switch (x.op) {
-                    .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => try codes.put(s, .{ .op = x.op, .l = x.lhs, .r = x.rhs }, i),
+                    .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => try codes.put(
+                        s,
+                        .{ .op = x.op, .l = x.lhs, .r = x.rhs },
+                        i,
+                    ),
                     else => {},
                 }
             }
@@ -272,7 +299,14 @@ const Word = struct {
                 try known.putNoClobber(s, i, .{ .initial = initial, .following = next, .depth = length });
                 if (length <= depth) continue;
                 depth = length;
-                best = .{ .head = head, .entry = entry, .latch = latch, .value = i, .first = initial, .next = .{ .computed = next } };
+                best = .{
+                    .head = head,
+                    .entry = entry,
+                    .latch = latch,
+                    .value = i,
+                    .first = initial,
+                    .next = .{ .computed = next },
+                };
             }
         }
         return best;
@@ -339,12 +373,12 @@ const Growth = struct {
 
 test "the upper bound for a lane sum stays conservative beyond a word" {
     var g: Growth = .{ .phi = 0, .fixed = .constant(0), .terms = &.{}, .most = 3 };
-    try std.testing.expectEqual(@as(u128, smallEnd(64)) + 12, g.bound(4));
-    g.most = std.math.maxInt(u128) / 2;
-    try std.testing.expectEqual(std.math.maxInt(u128), g.bound(2));
-    try std.testing.expectEqual(std.math.maxInt(u128), g.bound(4));
+    try testing.expectEqual(@as(u128, smallEnd(64)) + 12, g.bound(4));
+    g.most = math.maxInt(u128) / 2;
+    try testing.expectEqual(math.maxInt(u128), g.bound(2));
+    try testing.expectEqual(math.maxInt(u128), g.bound(4));
     g.asked = 1;
-    try std.testing.expectEqual(0, smallEnd(g.asked));
+    try testing.expectEqual(0, smallEnd(g.asked));
 }
 
 /// The new blocks, before they are a part of the function. An id from `base` on is an instruction of the draft.
@@ -356,15 +390,15 @@ pub const Draft = struct {
     base: Id,
     /// The number of the first new block.
     start_block: Block,
-    insts: std.ArrayList(struct { block: u32, x: ssa.Inst }) = .empty,
+    insts: ArrayList(struct { block: u32, x: ssa.Inst }) = .empty,
     blocks: u32 = 0,
     /// The block that instructions go to.
     now: u32 = 0,
-    phis: std.ArrayList(struct { id: Id, from: std.ArrayList(ssa.PhiIncoming) }) = .empty,
+    phis: ArrayList(struct { id: Id, from: ArrayList(ssa.PhiIncoming) }) = .empty,
 
     growths: []Growth = &.{},
     /// Of each phi of the head, what it is before the first turn, in the order of the block.
-    starts: std.ArrayList(struct { phi: Id, value: Id }) = .empty,
+    starts: ArrayList(struct { phi: Id, value: Id }) = .empty,
     /// Its instructions are the same in each group. A loop of a few turns never gets there.
     ready: u32 = 0,
     /// The least width of a lane, in bits: so many lanes of it fill a register that all wider ones fill several.
@@ -374,13 +408,20 @@ pub const Draft = struct {
     /// All accesses go down by their width in each turn, so the last turn of a group is in the first lane.
     down: bool = false,
     /// From where the old loop is entered, and with what for each of `starts`.
-    ways: std.ArrayList(struct { from: u32, values: []const Id }) = .empty,
+    ways: ArrayList(struct { from: u32, values: []const Id }) = .empty,
     /// Vectors that are the same in every group.
-    still: std.AutoHashMapUnmanaged(struct { u64, u64 }, Id) = .empty,
+    still: AutoHashMapUnmanaged(struct { u64, u64 }, Id) = .empty,
 
     pub fn init(a: A, r: *Reader, form: *const Form) !*Draft {
         const d = try a.create(Draft);
-        d.* = .{ .a = a, .r = r, .f = r.f, .form = form, .base = @intCast(r.f.insts.len), .start_block = @intCast(r.f.blocks.items.len) };
+        d.* = .{
+            .a = a,
+            .r = r,
+            .f = r.f,
+            .form = form,
+            .base = @intCast(r.f.insts.len),
+            .start_block = @intCast(r.f.blocks.items.len),
+        };
         return d;
     }
 
@@ -398,11 +439,15 @@ pub const Draft = struct {
         d.ready = d.block();
         try d.branch(try d.binary(.cmp_ult, turns, try d.word(d.lanes())), form.head, d.number(d.ready));
         d.now = d.ready;
-        for (form.accesses, 0..) |*x, i| if (x.write) for (form.accesses, 0..) |*o, k| {
-            if (o.write and k < i) continue;
-            const clear = try d.apart(x, o, i, k, turns) orelse continue;
-            turns = try d.select(clear, turns, try d.word(0));
-        };
+        for (form.accesses, 0..) |*x, i| {
+            if (x.write) {
+                for (form.accesses, 0..) |*o, k| {
+                    if (o.write and k < i) continue;
+                    const clear = try d.apart(x, o, i, k, turns) orelse continue;
+                    turns = try d.select(clear, turns, try d.word(0));
+                }
+            }
+        }
         try d.groups(turns);
         return d;
     }
@@ -417,9 +462,11 @@ pub const Draft = struct {
         const form = d.form;
         const f = d.f;
         const inner = d.latch() orelse return keep(.shape);
-        var growths: std.ArrayList(Growth) = .empty;
+        var growths: ArrayList(Growth) = .empty;
         for (form.carried) |c| {
-            if (c.kind != .add or c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) return keep(.carried);
+            if (c.kind != .add or c.running or c.sometimes or d.f.insts.items(.ty)[c.phi] != .u64) {
+                return keep(.carried);
+            }
             const next = for (f.phiArgsOf(c.phi)) |arg| {
                 if (arg.block == inner) break arg.value;
             } else return keep(.carried);
@@ -449,16 +496,24 @@ pub const Draft = struct {
         // The widest lanes decide how many registers a group of the larger kind takes.
         var wide: u32 = least;
         for (form.accesses) |*x| wide = @max(wide, 8 * @as(u32, x.width));
-        for (d.growths) |g| for (g.terms) |t| {
-            wide = @max(wide, if (d.ones(t.value)) |c| c.width else d.bits(t.value));
-        };
+        for (d.growths) |g| {
+            for (g.terms) |t| {
+                wide = @max(wide, if (d.ones(t.value)) |c| c.width else d.bits(t.value));
+            }
+        }
         const parts: u32 = if (wide == least) 4 else if (wide == 2 * least) 2 else 1;
         d.most = d.lanes() * parts;
         for (d.growths) |*g| {
             const small = smallEnd(if (g.asked == 0) 64 else g.asked);
             if (g.asked != 0 and g.most *| d.most >= small) return keep(.exit);
             // A sum that nobody asks about is added up behind the groups.
-            if (g.asked != 0 or g.terms.len != 1 or d.ones(g.terms[0].value) != null or d.bits(g.terms[0].value) != 64) continue;
+            if (g.asked != 0 or
+                g.terms.len != 1 or
+                d.ones(g.terms[0].value) != null or
+                d.bits(g.terms[0].value) != 64)
+            {
+                continue;
+            }
             g.vectors = @min(most_at_once, d.most / 2);
         }
         // When the loaded words go straight into a sum there are no other vectors
@@ -467,8 +522,8 @@ pub const Draft = struct {
         if (d.growths.len == 1 and form.accesses.len == 1) {
             const g = d.growths[0];
             if (g.vectors != 0 and g.terms[0].value == form.accesses[0].inst) {
-                std.debug.assert(g.asked == 0);
-                std.debug.assert(d.least == 64);
+                assert(g.asked == 0);
+                assert(d.least == 64);
                 d.most = d.lanes() * g.vectors * 4;
             }
         }
@@ -477,10 +532,12 @@ pub const Draft = struct {
     /// The one block that goes back to the head.
     pub fn latch(d: *const Draft) ?Block {
         var found: ?Block = null;
-        for (d.f.predsOf(d.form.head)) |p| if (d.form.has(p)) {
-            if (found != null) return null;
-            found = p;
-        };
+        for (d.f.predsOf(d.form.head)) |p| {
+            if (d.form.has(p)) {
+                if (found != null) return null;
+                found = p;
+            }
+        }
         return found;
     }
 
@@ -488,7 +545,7 @@ pub const Draft = struct {
         const s = d.form.sums.get(next) orelse return keep(.carried);
         if (!s.turn.none()) return keep(.carried);
         var g: Growth = .{ .phi = sum, .fixed = .constant(s.at), .terms = &.{}, .most = s.at };
-        var terms: std.ArrayList(loop_form.Part) = .empty;
+        var terms: ArrayList(loop_form.Part) = .empty;
         var own = false;
         for (s.list()) |p| {
             if (p.value == sum) {
@@ -541,8 +598,8 @@ pub const Draft = struct {
         return truth == e.stays;
     }
 
-    /// The word as a sum of numbers that are not negative, and that no addition has made too large for it. A sum over the
-    /// turns stands for its lowest `asked` bits. Null where that is not known.
+    /// The word as a sum of numbers that are not negative, and that no addition has made too large for it. A sum over
+    /// the turns stands for its lowest `asked` bits. Null where that is not known.
     fn exact(d: *Draft, v: Id, left: u8) ?Sum {
         const s = d.sumOf(v);
         if (left == 0 or !s.turn.none()) return null;
@@ -562,13 +619,15 @@ pub const Draft = struct {
         if (!s.turn.none()) return null;
         var all: Sum = .constant(s.at);
         next: for (s.list()) |p| {
-            for (d.growths) |*g| if (g.phi == p.value) {
-                // One question for all that ask.
-                if (g.asked != 0 and g.asked != width) return null;
-                g.asked = width;
-                all = all.plus(.of(p.value), p.times) orelse return null;
-                continue :next;
-            };
+            for (d.growths) |*g| {
+                if (g.phi == p.value) {
+                    // One question for all that ask.
+                    if (g.asked != 0 and g.asked != width) return null;
+                    g.asked = width;
+                    all = all.plus(.of(p.value), p.times) orelse return null;
+                    continue :next;
+                }
+            }
             const own = d.f.insts.items(.op)[p.value] == .bit_and and d.form.has(d.r.store.home[p.value]);
             const part = if (own) d.exact(p.value, left - 1) orelse Sum.of(p.value) else Sum.of(p.value);
             all = all.plus(part, p.times) orelse return null;
@@ -610,7 +669,11 @@ pub const Draft = struct {
         if (c.kind != .ones) return null;
         // Above the bits that a word can have there is nothing to count.
         const own = d.bits(c.src);
-        return .{ .word = c.src, .width = if (c.wide) own else @max(d.least, @min(own, 32)), .half = !c.wide and own == 64 };
+        return .{
+            .word = c.src,
+            .width = if (c.wide) own else @max(d.least, @min(own, 32)),
+            .half = !c.wide and own == 64,
+        };
     }
 
     // Writing
@@ -646,8 +709,15 @@ pub const Draft = struct {
     pub fn binary(d: *Draft, op: ssa.Op, x: Id, y: Id) Error!Id {
         // An address and a distance make an address.
         const addresses = [2]bool{ d.inst(x).ty == .ptr, d.inst(y).ty == .ptr };
-        const ty: ssa.IrType = if (op.isCompare()) .i1 else if (op == .add and addresses[0] != addresses[1] or op == .sub and addresses[0] and !addresses[1]) .ptr else .u64;
-        if (d.constant(x)) |p| if (d.constant(y)) |q| if (ssa.meaning.binary(op, p, q)) |c| return d.put(ssa.Inst.makeConst(ty, c));
+        const ty: ssa.IrType = if (op.isCompare())
+            .i1
+        else if (op == .add and addresses[0] != addresses[1] or op == .sub and addresses[0] and !addresses[1])
+            .ptr
+        else
+            .u64;
+        if (d.constant(x)) |p| {
+            if (d.constant(y)) |q| if (ssa.meaning.binary(op, p, q)) |c| return d.put(ssa.Inst.makeConst(ty, c));
+        }
         if (d.constant(y)) |q| switch (op) {
             .add, .sub, .shl, .lsr => if (q == 0) return x,
             .mul => if (q == 1) return x,
@@ -703,10 +773,12 @@ pub const Draft = struct {
         while (d.f.insts.items(.op)[i] == .phi) : (i += 1) {
             var value: Id = NONE;
             var ways: usize = 0;
-            for (d.f.phiArgsOf(i)) |arg| if (!d.form.has(arg.block)) {
-                value = arg.value;
-                ways += 1;
-            };
+            for (d.f.phiArgsOf(i)) |arg| {
+                if (!d.form.has(arg.block)) {
+                    value = arg.value;
+                    ways += 1;
+                }
+            }
             if (ways == 0) return keep(.count);
             if (ways > 1) {
                 value = try d.phi(d.f.insts.items(.ty)[i]);
@@ -725,18 +797,20 @@ pub const Draft = struct {
     pub fn sumAt(d: *Draft, s: Sum) Error!Id {
         var all: Id = NONE;
         // An address first, so that the rest is added to it.
-        for ([_]bool{ true, false }) |addresses| for (s.list()) |p| {
-            const v = d.start(p.value);
-            // Made in the turn, if only as the same one each time.
-            if (v < d.base and d.form.has(d.r.store.home[v])) return keep(.in_the_turn);
-            if ((p.times == 1 and d.inst(v).ty == .ptr) != addresses) continue;
-            if (p.times == full and all != NONE) {
-                all = try d.binary(.sub, all, v);
-                continue;
+        for ([_]bool{ true, false }) |addresses| {
+            for (s.list()) |p| {
+                const v = d.start(p.value);
+                // Made in the turn, if only as the same one each time.
+                if (v < d.base and d.form.has(d.r.store.home[v])) return keep(.in_the_turn);
+                if ((p.times == 1 and d.inst(v).ty == .ptr) != addresses) continue;
+                if (p.times == full and all != NONE) {
+                    all = try d.binary(.sub, all, v);
+                    continue;
+                }
+                const part = try d.binary(.mul, v, try d.word(p.times));
+                all = if (all == NONE) part else try d.binary(.add, all, part);
             }
-            const part = try d.binary(.mul, v, try d.word(p.times));
-            all = if (all == NONE) part else try d.binary(.add, all, part);
-        };
+        }
         const at = try d.word(s.at);
         return if (all == NONE) at else d.binary(.add, all, at);
     }
@@ -817,7 +891,7 @@ pub const Draft = struct {
 
     fn divided(d: *Draft, x: Id, by: u64) Error!Id {
         if (by <= 1) return x;
-        if (std.math.isPowerOfTwo(by)) return d.binary(.lsr, x, try d.word(std.math.log2_int(u64, by)));
+        if (math.isPowerOfTwo(by)) return d.binary(.lsr, x, try d.word(math.log2_int(u64, by)));
         return d.binary(.udiv, x, try d.word(by));
     }
 
@@ -855,8 +929,8 @@ pub const Draft = struct {
     /// in the direction of travel each must fit before the other's first byte, even if
     /// the distance wraps around zero. Divide the distances so a byte count cannot wrap.
     fn disjoint(d: *Draft, w: *const Access, o: *const Access, count: Id) Error!Id {
-        std.debug.assert(@abs(w.stride()) == w.width);
-        std.debug.assert(@abs(o.stride()) == o.width);
+        assert(@abs(w.stride()) == w.width);
+        assert(@abs(o.stride()) == o.width);
         var a = try d.sumAt(w.place);
         var b = try d.sumAt(o.place);
         // For descending streams take the distance between the two high ends, reversed.
@@ -898,7 +972,7 @@ pub const Draft = struct {
         const two = d.most != d.lanes();
         const checks = d.checked();
         // From where the old loop goes on, each with what it goes on from.
-        var ends: std.ArrayList(struct { from: Block, state: State }) = .empty;
+        var ends: ArrayList(struct { from: Block, state: State }) = .empty;
         const enter = d.now;
         const sums = try d.a.alloc([]const Id, d.growths.len);
         for (d.growths, sums) |g, *s| {
@@ -932,11 +1006,20 @@ pub const Draft = struct {
             if (checks) {
                 try ends.append(d.a, .{ .from = d.number(top), .state = here });
                 var any: Id = NONE;
-                for (d.growths, here.sums) |g, s| if (g.asked != 0) {
-                    const low = if (g.asked == 64) s[0] else try d.binary(.bit_and, s[0], try d.word(@as(u64, full) >> @intCast(64 - g.asked)));
-                    const large_ = try d.binary(.cmp_ule, try d.word(if (plant(.small)) full else smallEnd(if (plant(.narrow)) 64 else g.asked)), low);
-                    any = if (any == NONE) large_ else try d.binary(.bit_or, any, large_);
-                };
+                for (d.growths, here.sums) |g, s| {
+                    if (g.asked != 0) {
+                        const low = if (g.asked == 64)
+                            s[0]
+                        else
+                            try d.binary(.bit_and, s[0], try d.word(@as(u64, full) >> @intCast(64 - g.asked)));
+                        const large_ = try d.binary(
+                            .cmp_ule,
+                            try d.word(if (plant(.small)) full else smallEnd(if (plant(.narrow)) 64 else g.asked)),
+                            low,
+                        );
+                        any = if (any == NONE) large_ else try d.binary(.bit_or, any, large_);
+                    }
+                }
                 try d.branch(any, NONE, d.number(work));
                 d.now = work;
             }
@@ -959,10 +1042,12 @@ pub const Draft = struct {
         }
         // Back to the old loop.
         const back = d.block();
-        for (d.insts.items) |*i| if (i.x.op == .branch) {
-            if (i.x.rhs == NONE) i.x.rhs = d.number(back);
-            if (i.x.aux == NONE) i.x.aux = d.number(back);
-        };
+        for (d.insts.items) |*i| {
+            if (i.x.op == .branch) {
+                if (i.x.rhs == NONE) i.x.rhs = d.number(back);
+                if (i.x.aux == NONE) i.x.aux = d.number(back);
+            }
+        }
         d.now = back;
         const done = try d.meeting();
         for (ends.items) |e| try d.joins(done, e.from, e.state);
@@ -1013,7 +1098,13 @@ pub const Draft = struct {
             for (f.predsOf(d.form.head)) |p| {
                 if (d.form.has(p)) continue;
                 const end = f.terminator(p);
-                if (end.op != .branch or end.lhs != start_ or end.rhs == end.aux or !f.insts.items(.op)[start_].isCompare()) return false;
+                if (end.op != .branch or
+                    end.lhs != start_ or
+                    end.rhs == end.aux or
+                    !f.insts.items(.op)[start_].isCompare())
+                {
+                    return false;
+                }
                 if (@intFromBool(end.rhs == d.form.head) != c) return false;
             }
         }
@@ -1025,8 +1116,8 @@ pub const Draft = struct {
         for (to.sums, state.sums) |s, all| for (s, all) |id, v| try d.give(id, from, v);
     }
 
-    /// The sum of all lanes of all registers, each lane of so many bits. The registers must not hold more than a lane can
-    /// when they are added up.
+    /// The sum of all lanes of all registers, each lane of so many bits. The registers must not hold more than a lane
+    /// can when they are added up.
     fn whole(d: *Draft, regs: []const Id, width: u32) Error!Id {
         var all_ = try d.a.dupe(Id, regs);
         const op: V = switch (width) {
@@ -1053,17 +1144,23 @@ pub const Draft = struct {
         const form = d.form;
         // All that is read and computed comes before the first write.
         const values = try d.a.alloc([]const Id, form.accesses.len);
-        for (form.accesses, values) |*x, *v| if (x.write) {
-            const value = d.f.insts.items(.rhs)[x.inst];
-            if (!d.word_(value) and !(d.f.insts.items(.ty)[value].byteWidth() == x.width)) return keep(.type);
-            v.* = try g.low(value, 8 * @as(u32, x.width));
-        };
+        for (form.accesses, values) |*x, *v| {
+            if (x.write) {
+                const value = d.f.insts.items(.rhs)[x.inst];
+                if (!d.word_(value) and !(d.f.insts.items(.ty)[value].byteWidth() == x.width)) return keep(.type);
+                v.* = try g.low(value, 8 * @as(u32, x.width));
+            }
+        }
         const next = try d.a.alloc([]const Id, d.growths.len);
         for (d.growths, at.sums, next) |grown, sum, *s| s.* = try g.add(grown, sum);
-        for (form.accesses, values) |*x, regs| if (x.write) {
-            const address = try g.address(x);
-            for (regs, 0..) |v, i| _ = try d.put(.{ .op = .store128, .ty = .void, .lhs = address, .rhs = v, .aux = @intCast(16 * i) });
-        };
+        for (form.accesses, values) |*x, regs| {
+            if (x.write) {
+                const address = try g.address(x);
+                for (regs, 0..) |v, i| {
+                    _ = try d.put(.{ .op = .store128, .ty = .void, .lhs = address, .rhs = v, .aux = @intCast(16 * i) });
+                }
+            }
+        }
         return .{ .turn = try d.binary(.add, at.turn, try d.word(n)), .sums = next };
     }
 
@@ -1078,8 +1175,13 @@ pub const Draft = struct {
     /// The width of lanes that hold every word that the value can be, and no less than the least of all.
     fn bits(d: *const Draft, v: Id) u32 {
         const x = d.f.insts.get(v);
-        const n: u32 = if (x.op.isLoad()) 8 * @as(u32, x.op.accessWidth()) else if (!d.word_(v)) 64 else @as(u32, 64) - @clz(d.r.store.settled[v].umax);
-        return @max(d.least, 8, std.math.ceilPowerOfTwoAssert(u32, @max(n, 1)));
+        const n: u32 = if (x.op.isLoad())
+            8 * @as(u32, x.op.accessWidth())
+        else if (!d.word_(v))
+            64
+        else
+            @as(u32, 64) - @clz(d.r.store.settled[v].umax);
+        return @max(d.least, 8, math.ceilPowerOfTwoAssert(u32, @max(n, 1)));
     }
 
     // Vectors that do not change
@@ -1091,7 +1193,10 @@ pub const Draft = struct {
         defer d.now = now;
         d.now = d.ready;
         const low_ = try d.word(words[0]);
-        const id = if (words[0] == words[1]) try d.v128(.vsplat64, low_, low_) else try d.v128(.vwords, low_, try d.word(words[1]));
+        const id = if (words[0] == words[1])
+            try d.v128(.vsplat64, low_, low_)
+        else
+            try d.v128(.vwords, low_, try d.word(words[1]));
         // The map may have grown.
         try d.still.put(d.a, .{ words[0], words[1] }, id);
         return id;
@@ -1115,7 +1220,11 @@ pub const Draft = struct {
         return switch (width) {
             8 => d.v128(.splat, v, v),
             16 => blk: {
-                const one = try d.binary(.mul, try d.binary(.bit_and, v, try d.word(0xffff)), try d.word(0x0001_0001_0001_0001));
+                const one = try d.binary(
+                    .mul,
+                    try d.binary(.bit_and, v, try d.word(0xffff)),
+                    try d.word(0x0001_0001_0001_0001),
+                );
                 break :blk d.v128(.vsplat64, one, one);
             },
             32 => d.v128(.vsplat32, v, v),
@@ -1134,11 +1243,13 @@ pub const Draft = struct {
             const first: u32 = @intCast(f.insts.len);
             try f.insts.append(a, .{ .op = .block, .ty = .void, .aux = last + @as(Block, @intCast(b)) });
             // What is the same in all groups went to its block when a group asked for it, after the branch.
-            for ([_]bool{ false, true }) |ends| for (d.insts.items, ids) |i, *id| {
-                if (i.block != b or (i.x.op.terminator() != null) != ends) continue;
-                id.* = @intCast(f.insts.len);
-                try f.insts.append(a, i.x);
-            };
+            for ([_]bool{ false, true }) |ends| {
+                for (d.insts.items, ids) |i, *id| {
+                    if (i.block != b or (i.x.op.terminator() != null) != ends) continue;
+                    id.* = @intCast(f.insts.len);
+                    try f.insts.append(a, i.x);
+                }
+            }
             try f.blocks.append(a, .{ .inst_start = first, .inst_end = @intCast(f.insts.len) });
         }
         const there = struct {
@@ -1150,9 +1261,13 @@ pub const Draft = struct {
             var x = i.x;
             var inputs = i.x.directOperands();
             while (inputs.next()) |input| input.setDirect(&x, there(d, ids, input.value));
-            for (x.targets()) |to| if (to) |t| if (t.* >= d.start_block) {
-                t.* += moved;
-            };
+            for (x.targets()) |to| {
+                if (to) |t| {
+                    if (t.* >= d.start_block) {
+                        t.* += moved;
+                    }
+                }
+            }
             if (x.op == .phi) x.aux += moved;
             f.insts.set(id, x);
         }
@@ -1160,7 +1275,12 @@ pub const Draft = struct {
             const id = ids[p.id - d.base];
             f.insts.items(.lhs)[id] = @intCast(f.phi_incomings.items.len);
             f.insts.items(.rhs)[id] = @intCast(p.from.items.len);
-            for (p.from.items) |arg| try f.phi_incomings.append(a, .{ .block = if (arg.block >= d.start_block) arg.block + moved else arg.block, .value = there(d, ids, arg.value) });
+            for (p.from.items) |arg| {
+                try f.phi_incomings.append(a, .{
+                    .block = if (arg.block >= d.start_block) arg.block + moved else arg.block,
+                    .value = there(d, ids, arg.value),
+                });
+            }
         }
         for (d.starts.items, 0..) |s, n| {
             const x = f.insts.get(s.phi);
@@ -1169,18 +1289,26 @@ pub const Draft = struct {
                 const arg = f.phi_incomings.items[k];
                 if (d.form.has(arg.block)) try f.phi_incomings.append(a, arg);
             }
-            for (d.ways.items) |w| try f.phi_incomings.append(a, .{ .block = last + w.from, .value = there(d, ids, w.values[n]) });
+            for (d.ways.items) |w| {
+                try f.phi_incomings.append(a, .{ .block = last + w.from, .value = there(d, ids, w.values[n]) });
+            }
             f.insts.items(.lhs)[s.phi] = first;
             f.insts.items(.rhs)[s.phi] = @as(u32, @intCast(f.phi_incomings.items.len)) - first;
         }
-        for (d.r.f.predsOf(d.form.head)) |p| if (!d.form.has(p)) {
-            const id = f.blocks.items[p].inst_end - 1;
-            var x = f.insts.get(id);
-            for (x.targets()) |to| if (to) |t| if (t.* == d.form.head) {
-                t.* = last;
-            };
-            f.insts.set(id, x);
-        };
+        for (d.r.f.predsOf(d.form.head)) |p| {
+            if (!d.form.has(p)) {
+                const id = f.blocks.items[p].inst_end - 1;
+                var x = f.insts.get(id);
+                for (x.targets()) |to| {
+                    if (to) |t| {
+                        if (t.* == d.form.head) {
+                            t.* = last;
+                        }
+                    }
+                }
+                f.insts.set(id, x);
+            }
+        }
     }
 };
 
@@ -1190,8 +1318,8 @@ const Group = struct {
     n: u32,
     /// The number of the first turn.
     turn: Id,
-    known: std.AutoHashMapUnmanaged(struct { Id, u32 }, []const Id) = .empty,
-    flags: std.AutoHashMapUnmanaged(Id, Flag) = .empty,
+    known: AutoHashMapUnmanaged(struct { Id, u32 }, []const Id) = .empty,
+    flags: AutoHashMapUnmanaged(Id, Flag) = .empty,
 
     const Flag = struct { regs: []const Id, width: u32 };
 
@@ -1209,7 +1337,9 @@ const Group = struct {
         if (d.down) place.at -%= (g.n - 1) * @as(u64, x.width);
         const first = try d.sumAt(place);
         d.now = now;
-        if (!d.down and d.inst(first).ty == .ptr) return d.put(.{ .op = .gep, .ty = .ptr, .lhs = first, .rhs = g.turn, .aux = x.width });
+        if (!d.down and d.inst(first).ty == .ptr) {
+            return d.put(.{ .op = .gep, .ty = .ptr, .lhs = first, .rhs = g.turn, .aux = x.width });
+        }
         return d.binary(if (d.down) .sub else .add, first, try d.binary(.mul, g.turn, try d.word(x.width)));
     }
 
@@ -1217,7 +1347,7 @@ const Group = struct {
     fn low(g: *Group, v: Id, width: u32) Error![]const Id {
         if (g.known.get(.{ v, width })) |regs| return regs;
         const regs = try g.compute(v, width);
-        std.debug.assert(regs.len == g.count(width));
+        assert(regs.len == g.count(width));
         try g.known.put(g.d.a, .{ v, width }, regs);
         return regs;
     }
@@ -1239,14 +1369,22 @@ const Group = struct {
         // Where fewer bits hold it, the rest is zero.
         const own = d.bits(v);
         if (own < width) return g.wider(try g.low(v, own), own, width);
-        if (d.ones(v)) |c| return if (c.width < width) g.wider(try g.counts(c), c.width, width) else g.narrower(try g.counts(c), c.width, width);
+        if (d.ones(v)) |c| {
+            return if (c.width < width)
+                g.wider(try g.counts(c), c.width, width)
+            else
+                g.narrower(try g.counts(c), c.width, width);
+        }
         switch (x.op) {
             .copy, .reinterpret => return g.low(x.lhs, width),
             .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {
                 const op: V = switch (x.op) {
                     .add => lane(width, .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }),
                     .sub => lane(width, .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 }),
-                    .mul => if (width == 64) return keep(.no_such_lanes) else lane(width, .{ .vmul_u8x16, .vmul_u16x8, .vmul_u32x4, .vmul_u32x4 }),
+                    .mul => if (width == 64)
+                        return keep(.no_such_lanes)
+                    else
+                        lane(width, .{ .vmul_u8x16, .vmul_u16x8, .vmul_u32x4, .vmul_u32x4 }),
                     .bit_and => .vand128,
                     .bit_or => .vor128,
                     .bit_xor => .vxor128,
@@ -1286,7 +1424,7 @@ const Group = struct {
     }
 
     fn lane(width: u32, ops: [4]V) V {
-        return ops[std.math.log2_int(u32, width) - 3];
+        return ops[math.log2_int(u32, width) - 3];
     }
 
     fn all(g: *Group, width: u32, one: Id) Error![]const Id {
@@ -1332,7 +1470,11 @@ const Group = struct {
                 const value = (turn *% step) & (@as(u64, full) >> @intCast(64 - width));
                 words[k * width / 64] |= value << @intCast(k * width % 64);
             }
-            r.* = try d.v128(lane(width, .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }), start, try d.packet(words));
+            r.* = try d.v128(
+                lane(width, .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }),
+                start,
+                try d.packet(words),
+            );
         }
         return regs;
     }
@@ -1377,7 +1519,11 @@ const Group = struct {
         const regs = try g.d.a.alloc(Id, x.len * 2);
         for (x, 0..) |r, i| {
             regs[2 * i] = try g.d.v128(lane(from, .{ .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2 }), r, zero);
-            regs[2 * i + 1] = try g.d.v128(lane(from, .{ .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 }), r, zero);
+            regs[2 * i + 1] = try g.d.v128(
+                lane(from, .{ .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 }),
+                r,
+                zero,
+            );
         }
         return g.wider(regs, 2 * from, to);
     }
@@ -1402,7 +1548,11 @@ const Group = struct {
             const next = try g.d.a.alloc(Id, regs.len * 2);
             for (regs, 0..) |r, i| {
                 next[2 * i] = try g.d.v128(lane(w, .{ .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2 }), r, r);
-                next[2 * i + 1] = try g.d.v128(lane(w, .{ .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 }), r, r);
+                next[2 * i + 1] = try g.d.v128(
+                    lane(w, .{ .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 }),
+                    r,
+                    r,
+                );
             }
             regs = next;
         }
@@ -1423,12 +1573,19 @@ const Group = struct {
                 const l = try g.low(x.lhs, width);
                 const r = try g.low(x.rhs, width);
                 const regs = switch (x.op) {
-                    .cmp_eq, .cmp_ne => try g.pairwise(lane(width, .{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .veq_u32x4 }), l, r),
+                    .cmp_eq, .cmp_ne => try g.pairwise(
+                        lane(width, .{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .veq_u32x4 }),
+                        l,
+                        r,
+                    ),
                     .cmp_ult => try g.greater(r, l, width),
                     else => try g.greater(l, r, width),
                 };
                 const not = x.op == .cmp_ne or x.op == .cmp_ule;
-                break :compare .{ .regs = if (not) try g.pairwise(.vxor128, regs, try g.all(width, try d.every(full, 64))) else regs, .width = width };
+                break :compare .{
+                    .regs = if (not) try g.pairwise(.vxor128, regs, try g.all(width, try d.every(full, 64))) else regs,
+                    .width = width,
+                };
             },
             else => try g.bit(v),
         } else try g.bit(v);
@@ -1440,14 +1597,22 @@ const Group = struct {
     fn bit(g: *Group, v: Id) Error!Flag {
         const width = g.d.bits(v);
         if (width == 64) return keep(.no_such_lanes);
-        const regs = try g.pairwise(lane(width, .{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .veq_u32x4 }), try g.low(v, width), try g.all(width, try g.d.every(0, 64)));
+        const regs = try g.pairwise(
+            lane(width, .{ .veq_u8x16, .veq_u16x8, .veq_u32x4, .veq_u32x4 }),
+            try g.low(v, width),
+            try g.all(width, try g.d.every(0, 64)),
+        );
         return .{ .regs = try g.pairwise(.vxor128, regs, try g.all(width, try g.d.every(full, 64))), .width = width };
     }
 
     /// Words without a sign. The machine compares those with one, and both sides move by half of all words.
     fn greater(g: *Group, x: []const Id, y: []const Id, width: u32) Error![]const Id {
         const half = try g.all(width, try g.d.every(@as(u64, 1) << @intCast(width - 1), width));
-        return g.pairwise(lane(width, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vgt_i32x4 }), try g.pairwise(.vxor128, x, half), try g.pairwise(.vxor128, y, half));
+        return g.pairwise(
+            lane(width, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vgt_i32x4 }),
+            try g.pairwise(.vxor128, x, half),
+            try g.pairwise(.vxor128, y, half),
+        );
     }
 
     /// The sum behind the group, or its vectors.
@@ -1483,7 +1648,10 @@ const Group = struct {
         // Neighbours of two bytes make words of four, which the machine adds to one.
         if (width == 16) return g.together(try g.wider(regs, 16, 32), 32, most);
         // Two words make one, as all that is asked is right without what is above it.
-        const room = if (width == 64) regs.len else @min(regs.len, (@as(u64, full) >> @intCast(64 - width)) / @max(most, 1));
+        const room = if (width == 64)
+            regs.len
+        else
+            @min(regs.len, (@as(u64, full) >> @intCast(64 - width)) / @max(most, 1));
         if (room >= regs.len) return g.d.whole(regs, width);
         var sum: Id = NONE;
         var i: usize = 0;
@@ -1503,7 +1671,10 @@ const Group = struct {
     /// In each byte how many of its bits are one.
     fn bytes(g: *Group, c: Draft.Ones) Error![]const Id {
         const all_ = try g.low(c.word, c.width);
-        const word = if (c.half and c.width == 64) try g.pairwise(.vand128, all_, try g.all(64, try g.d.every(0xffff_ffff, 64))) else all_;
+        const word = if (c.half and c.width == 64)
+            try g.pairwise(.vand128, all_, try g.all(64, try g.d.every(0xffff_ffff, 64)))
+        else
+            all_;
         return g.alone(.vcnt128, word);
     }
 

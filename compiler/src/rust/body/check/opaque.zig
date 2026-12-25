@@ -23,11 +23,16 @@ pub fn output(c: anytype, written: T, hides: ?Kind) anyerror!T {
     const value = c.ts.get(result);
     if (value != .alias or value.alias.kind != .opaque_) return error.AsyncOutputAlias;
     const a = value.alias;
-    if (comptime @hasField(@TypeOf(c.*), "leaving")) if (c.leaving != null) {
-        // The bounds of the future have the errors that are asked for.
-        const inner = try walk.visit(try fold.erase(c.ts, try @import("../../items/signature.zig").outlined(c.q, c.b.owner)));
-        return @import("coroutine.zig").function(c, a.def, inner, kind);
-    };
+    if (comptime @hasField(@TypeOf(c.*), "leaving")) {
+        if (c.leaving != null) {
+            // The bounds of the future have the errors that are asked for.
+            const inner = try walk.visit(try fold.erase(
+                c.ts,
+                try @import("../../items/signature.zig").outlined(c.q, c.b.owner),
+            ));
+            return @import("coroutine.zig").function(c, a.def, inner, kind);
+        }
+    }
     const inner = try walk.visit(switch (kind) {
         .future => try futureOutput(c, result),
         .gen => try bounded(c, result, try @import("../../items/bounds.zig").walkItem(c.q, a.def)),
@@ -75,7 +80,11 @@ fn Names(comptime C: type) type {
             if (!c.ts.flags(t).has_alias) return t;
             const k = c.ts.get(t);
             const query = @import("../../types/query.zig");
-            if (k == .alias and k.alias.kind == .opaque_ and query.definer(c.q, k.alias.def) != c.b.owner and query.defines(c.q, c.b.owner, k.alias.def)) {
+            if (k == .alias and
+                k.alias.kind == .opaque_ and
+                query.definer(c.q, k.alias.def) != c.b.owner and
+                query.defines(c.q, c.b.owner, k.alias.def))
+            {
                 const args = c.ts.items(k.alias.args);
                 for (args, 0..) |arg, i| {
                     const own = switch (c.ts.get(arg.term())) {
@@ -114,9 +123,15 @@ pub fn closed(c: anytype) !void {
                     const items = c.ts.items(b.args);
                     const rest = c.ts.items(try values.visit(b.args));
                     // Only here does the alias stand for its value: `impl PartialEq<L>` in L is about the name.
-                    const subject = if (items[0].term() == try c.ts.make(.{ .alias = .{ .kind = .opaque_, .def = x.def, .args = args } })) x.ty else rest[0].term();
+                    const subject = if (items[0].term() == try c.ts.make(.{ .alias = .{
+                        .kind = .opaque_,
+                        .def = x.def,
+                        .args = args,
+                    } })) x.ty else rest[0].term();
                     b.args = try @import("../../types/solve/root.zig").concat(c.ts, &.{.of(.ty, subject)}, rest[1..]);
-                    if (comptime @hasField(@TypeOf(b.*), "term")) b.term = .of(b.term.sort, try values.visit(b.term.term()));
+                    if (comptime @hasField(@TypeOf(b.*), "term")) {
+                        b.term = .of(b.term.sort, try values.visit(b.term.term()));
+                    }
                 },
                 else => return error.InvalidBoundGoal,
             }
@@ -137,8 +152,11 @@ fn Values(comptime C: type) type {
             const ts = w.c.ts;
             if (!ts.flags(t).has_alias) return t;
             const k = ts.get(t);
-            if (k == .alias and k.alias.kind == .opaque_ and k.alias.def != w.own)
-                for (w.c.hidden.items) |x| if (x.def == k.alias.def and x.args != null and x.args.? == k.alias.args) return x.ty;
+            if (k == .alias and k.alias.kind == .opaque_ and k.alias.def != w.own) {
+                for (w.c.hidden.items) |x| {
+                    if (x.def == k.alias.def and x.args != null and x.args.? == k.alias.args) return x.ty;
+                }
+            }
             return fold.mapChildren(ts, t, w);
         }
     };
@@ -181,8 +199,16 @@ fn Reveal(comptime C: type) type {
             defer w.depth -= 1;
             const k = c.ts.get(t);
             if (k == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(c.q, t, c.ts) orelse t;
-            if (k == .alias and k.alias.kind == .projection and @import("../../types/query.zig").describes(c.q, k.alias.def)) return t;
-            if (w.reveal and k == .alias and k.alias.kind == .opaque_ and @import("../../types/query.zig").defines(c.q, c.b.owner, k.alias.def))
+            if (k == .alias and
+                k.alias.kind == .projection and
+                @import("../../types/query.zig").describes(c.q, k.alias.def))
+            {
+                return t;
+            }
+            if (w.reveal and
+                k == .alias and
+                k.alias.kind == .opaque_ and
+                @import("../../types/query.zig").defines(c.q, c.b.owner, k.alias.def))
                 return w.define(t, k.alias);
             const v = if (w.reveal and k == .alias and k.alias.kind == .free)
                 try w.visit(try fold.substErase(c.ts, try c.q.typeOf(k.alias.def), k.alias.args))
@@ -200,10 +226,19 @@ fn Reveal(comptime C: type) type {
             try w.cache.put(c.a, t, hidden);
             const query = @import("../../types/query.zig");
             const aliased = query.definer(c.q, a.def) != c.b.owner;
-            try c.hidden.append(c.a, .{ .def = a.def, .ty = hidden, .args = if (aliased) try fold.erase(c.ts, a.args) else null });
+            try c.hidden.append(c.a, .{
+                .def = a.def,
+                .ty = hidden,
+                .args = if (aliased) try fold.erase(c.ts, a.args) else null,
+            });
             for (try c.q.itemBounds(a.def), 0..) |bound, i| {
                 if (@import("../../types/outlives.zig").is(c.ts, bound)) {
-                    try c.table.owed.append(c.table.a, .{ .at = c.b.value, .def = a.def, .need = .{ .predicate = @intCast(i) }, .args = a.args });
+                    try c.table.owed.append(c.table.a, .{
+                        .at = c.b.value,
+                        .def = a.def,
+                        .need = .{ .predicate = @intCast(i) },
+                        .args = a.args,
+                    });
                     continue;
                 }
                 const p = try fold.substEraseFree(c.ts, bound, a.args);

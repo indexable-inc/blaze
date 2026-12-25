@@ -1,7 +1,7 @@
 //! How often each block runs, guessed from the graph alone. A turn of a loop counts eight times what enters it. A side
 //! that ends the program, throws, or calls what is marked as rare gets next to nothing, and the other side everything.
-//! So does what a pass has marked as rare. Otherwise the side that stays in the loop and the side without a call are the
-//! likelier ones.
+//! So does what a pass has marked as rare. Otherwise the side that stays in the loop and the side without a call are
+//! the likelier ones.
 //!
 //! Only cost is decided from this, so a wrong guess is slow and never wrong.
 const std = @import("std");
@@ -23,14 +23,26 @@ pub fn marked(mask: u32) bool {
 }
 
 /// `facts` belongs to the callees, by number. One that is not there is not known to be rare.
-pub fn run(scratch: Allocator, f: *const Function, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool) ![]u32 {
+pub fn run(
+    scratch: Allocator,
+    f: *const Function,
+    comptime Fact: type,
+    facts: []const Fact,
+    comptime isRare: fn (Fact) bool,
+) ![]u32 {
     return (try profile(scratch, f, Fact, facts, isRare)).often;
 }
 
 pub const Profile = struct { often: []u32, depth: []const u32 };
 
 /// A loop in a seldom chosen branch can still repeat its work on each visit.
-pub fn profile(scratch: Allocator, f: *const Function, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool) !Profile {
+pub fn profile(
+    scratch: Allocator,
+    f: *const Function,
+    comptime Fact: type,
+    facts: []const Fact,
+    comptime isRare: fn (Fact) bool,
+) !Profile {
     const n = f.blocks.items.len;
     const often = try scratch.alloc(u32, n);
     @memset(often, 0);
@@ -75,7 +87,15 @@ pub fn profile(scratch: Allocator, f: *const Function, comptime Fact: type, fact
 
 const Kind = enum { plain, calls, rare };
 
-fn look(f: *const Function, b: u32, comptime Fact: type, facts: []const Fact, comptime isRare: fn (Fact) bool, kind: []const Kind, number: []const u32) Kind {
+fn look(
+    f: *const Function,
+    b: u32,
+    comptime Fact: type,
+    facts: []const Fact,
+    comptime isRare: fn (Fact) bool,
+    kind: []const Kind,
+    number: []const u32,
+) Kind {
     const block = f.blocks.items[b];
     const ops = f.insts.items(.op)[block.inst_start..block.inst_end];
     const aux = f.insts.items(.aux)[block.inst_start..block.inst_end];

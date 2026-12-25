@@ -47,7 +47,11 @@ pub fn of(b: *Bodies, owner: u32, d: Def) !void {
                         try w.say(w.t.token(p), outer);
                     } else if (x.ty != .none and w.t.tag(x.ty) == .ty_ref) {
                         const r = w.t.as(.ty_ref, x.ty);
-                        if (r.lifetime.unwrap()) |token| try w.name(token, outer) else try w.say(w.t.token(x.ty), outer);
+                        if (r.lifetime.unwrap()) |token| {
+                            try w.name(token, outer);
+                        } else {
+                            try w.say(w.t.token(x.ty), outer);
+                        }
                         try w.node(r.ty, own);
                         continue;
                     }
@@ -96,7 +100,10 @@ fn output(b: *Bodies, d: Def) !Said {
     if (names.items.len != 0) return .{ .text = names.items };
     switch (b.ts.get(region)) {
         .re_static => return .{ .text = "'static" },
-        .re_param => |x| return if (x.name == .empty) .{ .text = "of the impl's head" } else .{ .text = try b.a.dupe(u8, q.text(x.name)) },
+        .re_param => |x| return if (x.name == .empty)
+            .{ .text = "of the impl's head" }
+        else
+            .{ .text = try b.a.dupe(u8, q.text(x.name)) },
         .re_bound => |x| for (q.children(d)) |child| {
             if (q.kind(child) != .param_lifetime) continue;
             const late = try generics.lateIndex(q, d, q.name(child)) orelse continue;

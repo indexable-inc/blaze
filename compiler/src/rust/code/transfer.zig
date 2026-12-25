@@ -50,7 +50,13 @@ pub fn emit(c: *C, s: Spec, args: []const g.Operand) !void {
     if (args.len != s.arity()) return error.CallArity;
     const to = args[@intFromBool(s.source_first)];
     const from = args[@intFromBool(!s.source_first)];
-    const elem = try s.check(c.ts, c.records, try c.operandType(to), try c.operandType(from), try c.operandType(args[2]));
+    const elem = try s.check(
+        c.ts,
+        c.records,
+        try c.operandType(to),
+        try c.operandType(from),
+        try c.operandType(args[2]),
+    );
     const info = try values.layoutOf(c.ts, c.records, elem);
     if (info.size == 0) return;
     const b = c.b;
@@ -61,9 +67,16 @@ pub fn emit(c: *C, s: Spec, args: []const g.Operand) !void {
         if (try c.operandType(args[3]) != ty.Ty.prim(.usize)) return error.InvalidCopy;
         break :room try b.mul(try c.operand(args[3]), try b.constU64(info.size));
     } else null;
-    if (s.routine()) |name| if (!arrays.isShort(b, bytes) and try calledWithin(c, name, dest, second, bytes, room)) return;
+    if (s.routine()) |name| {
+        if (!arrays.isShort(b, bytes) and try calledWithin(c, name, dest, second, bytes, room)) return;
+    }
     const unit: u8 = if (s.@"volatile") @intCast(@min(info.alignment, 8)) else arrays.unitOf(info.size);
-    if (s.kind != .fill) return arrays.transferBytes(c, dest, unit, bytes, .{ .copy = second }, .{ .ascending = s.kind == .copy, .each = s.@"volatile" });
+    if (s.kind != .fill) {
+        return arrays.transferBytes(c, dest, unit, bytes, .{ .copy = second }, .{
+            .ascending = s.kind == .copy,
+            .each = s.@"volatile",
+        });
+    }
     const word: arrays.Source = .{ .fill = try b.mul(second, try b.constU64(0x0101010101010101)) };
     if (s.@"volatile" or unit == 8) return arrays.transferBytes(c, dest, unit, bytes, word, .{ .each = s.@"volatile" });
     const whole = try b.bitAnd(bytes, try b.constU64(~@as(u64, 7)));

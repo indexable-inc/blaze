@@ -13,6 +13,8 @@ const ssa = @import("src/ir/ssa/mod.zig");
 const rules = @import("src/ir/opt/rules.zig");
 const vectors = @import("src/ir/opt/vector_rules.zig");
 const Op = ssa.Op;
+const Random = std.Random;
+const math = std.math;
 
 /// Every operation on two words that a rule may name. `ror32` reads half a word whatever the width, and no rule has it.
 const words = blk: {
@@ -42,13 +44,15 @@ pub fn main(init: std.process.Init) !void {
         try out.print("words {d}", .{@bitSizeOf(T)});
         for (all) |a| try out.print(" {x}", .{a});
         try out.writeByte('\n');
-        inline for (words) |op| for (all) |b| {
-            try out.print("op {d} {t} {x}", .{ @bitSizeOf(T), op, b });
-            for (all) |a| if (binary(T, op, a, b)) |r| try out.print(" {x}", .{r}) else try out.writeAll(" -");
-            try out.writeByte('\n');
-        };
+        inline for (words) |op| {
+            for (all) |b| {
+                try out.print("op {d} {t} {x}", .{ @bitSizeOf(T), op, b });
+                for (all) |a| if (binary(T, op, a, b)) |r| try out.print(" {x}", .{r}) else try out.writeAll(" -");
+                try out.writeByte('\n');
+            }
+        }
     }
-    var prng = std.Random.DefaultPrng.init(1);
+    var prng = Random.DefaultPrng.init(1);
     inline for (.{ u8, u32, u64 }) |T| {
         inline for (rules.rules) |rule| try compare(T, rule, prng.random(), out);
     }
@@ -58,33 +62,51 @@ pub fn main(init: std.process.Init) !void {
         try out.print("words {d}", .{@bitSizeOf(T)});
         for (all) |a| try out.print(" {x}", .{a});
         try out.writeByte('\n');
-        inline for (comptime std.enums.values(vectors.Head)) |head| if (comptime exists(head, @bitSizeOf(T))) for (all) |b| {
-            try out.print("op {d} {t} {x}", .{ @bitSizeOf(T), head, b });
-            // Different lanes beside each other, as an operation could mix them up.
-            const lanes = 16 / @sizeOf(T);
-            for (0..all.len / lanes) |i| {
-                const some = vectors.operate(T, head, @bitCast(all[i * lanes ..][0..lanes].*), vectors.splat(T, b));
-                for (0..lanes) |k| if (some) |r| try out.print(" {x}", .{@as([lanes]T, @bitCast(r))[k]}) else try out.writeAll(" -");
+        inline for (comptime std.enums.values(vectors.Head)) |head| {
+            if (comptime exists(head, @bitSizeOf(T))) {
+                for (all) |b| {
+                    try out.print("op {d} {t} {x}", .{ @bitSizeOf(T), head, b });
+                    // Different lanes beside each other, as an operation could mix them up.
+                    const lanes = 16 / @sizeOf(T);
+                    for (0..all.len / lanes) |i| {
+                        const some = vectors.operate(
+                            T,
+                            head,
+                            @bitCast(all[i * lanes ..][0..lanes].*),
+                            vectors.splat(T, b),
+                        );
+                        for (0..lanes) |k| {
+                            if (some) |r| {
+                                try out.print(" {x}", .{@as([lanes]T, @bitCast(r))[k]});
+                            } else {
+                                try out.writeAll(" -");
+                            }
+                        }
+                    }
+                    try out.writeByte('\n');
+                }
             }
-            try out.writeByte('\n');
-        };
+        }
     }
     inline for (.{ u8, u16, u32, u64 }) |T| {
         inline for (vectors.rules ++ vectors.inverted_forms) |rule| {
-            if (comptime spelled(rule.lhs, @bitSizeOf(T)) and spelled(rule.rhs, @bitSizeOf(T))) try compareLanes(T, rule, prng.random(), out);
+            if (comptime spelled(rule.lhs, @bitSizeOf(T)) and spelled(rule.rhs, @bitSizeOf(T))) {
+                try compareLanes(T, rule, prng.random(), out);
+            }
         }
     }
     try out.writeAll("end\n");
     try out.flush();
 }
 
-/// At 64 bits the function that the interpreter and the folder call. It refuses what narrower words leave to the caller.
+/// At 64 bits the function that the interpreter and the folder call. It refuses what narrower words leave to the
+/// caller.
 fn binary(comptime T: type, comptime op: Op, a: T, b: T) ?T {
     if (T == u64) return ssa.meaning.binary(op, a, b);
     const least = @as(T, 1) << @bitSizeOf(T) - 1;
     switch (op) {
         .udiv, .urem => if (b == 0) return null,
-        .sdiv => if (b == 0 or (a == least and b == std.math.maxInt(T))) return null,
+        .sdiv => if (b == 0 or (a == least and b == math.maxInt(T))) return null,
         else => {},
     }
     return ssa.meaning.lanes(T, 1, op, .{a}, .{b})[0];
@@ -101,7 +123,7 @@ fn spelled(comptime t: anytype, comptime bits: u8) bool {
     return t.node.head == .not or exists(t.node.head, bits);
 }
 
-fn compare(comptime T: type, comptime rule: anytype, random: std.Random, out: *std.Io.Writer) !void {
+fn compare(comptime T: type, comptime rule: anytype, random: Random, out: *std.Io.Writer) !void {
     const V = @Vector(256, T);
     const w = @bitSizeOf(T);
     try out.print("rule {d} {s}\n", .{ w, rule.text });
@@ -112,10 +134,10 @@ fn compare(comptime T: type, comptime rule: anytype, random: std.Random, out: *s
         const y = pick(T, random, &all);
         const z = pick(T, random, &all);
         // Also a mask that has all bits but a few at one end.
-        const end = random.uintLessThan(std.math.Log2Int(T), w - 1);
+        const end = random.uintLessThan(math.Log2Int(T), w - 1);
         const some = pick(T, random, &all) | switch (random.uintLessThan(u8, 4)) {
-            0 => @as(T, std.math.maxInt(T)) << end,
-            1 => @as(T, std.math.maxInt(T)) >> end,
+            0 => @as(T, math.maxInt(T)) << end,
+            1 => @as(T, math.maxInt(T)) >> end,
             else => 0,
         };
         const a = field(T, comptime rules.isField(rule.lhs, .A), some);
@@ -138,7 +160,7 @@ fn compare(comptime T: type, comptime rule: anytype, random: std.Random, out: *s
     if (admitted < admitted_min) std.debug.panic("only {d} values meet the condition of {s}", .{ admitted, rule.text });
 }
 
-fn compareLanes(comptime T: type, comptime rule: anytype, random: std.Random, out: *std.Io.Writer) !void {
+fn compareLanes(comptime T: type, comptime rule: anytype, random: Random, out: *std.Io.Writer) !void {
     const w = @bitSizeOf(T);
     try out.print("rule {d} {s}\n", .{ w, rule.text });
     const all = rules.samples(T);
@@ -157,7 +179,9 @@ fn compareLanes(comptime T: type, comptime rule: anytype, random: std.Random, ou
             admitted += 1;
             const l = vectors.eval(T, rule.lhs, vectors.splat(T, x), vectors.splat(T, y), a, b);
             const r = vectors.eval(T, rule.rhs, vectors.splat(T, x), vectors.splat(T, y), a, b);
-            for ([_]?[2]u64{ l, r }) |side| if (side) |v| try out.print(" {x}", .{@as(T, @truncate(v[0]))}) else try out.writeAll(" -");
+            for ([_]?[2]u64{ l, r }) |side| {
+                if (side) |v| try out.print(" {x}", .{@as(T, @truncate(v[0]))}) else try out.writeAll(" -");
+            }
             try out.writeByte('\n');
         } else try out.writeAll(" no\n");
     }
@@ -165,21 +189,30 @@ fn compareLanes(comptime T: type, comptime rule: anytype, random: std.Random, ou
 }
 
 /// A count of a shift, a small number, a power of two or its neighbours, or any word.
-fn pick(comptime T: type, random: std.Random, all: *const [256]T) T {
+fn pick(comptime T: type, random: Random, all: *const [256]T) T {
     const w = @bitSizeOf(T);
     return switch (random.uintLessThan(u8, 8)) {
         0, 1 => random.uintLessThan(T, w),
         2 => w - 1,
         3 => random.uintLessThan(T, 4),
-        4 => @as(T, 1) << random.int(std.math.Log2Int(T)),
+        4 => @as(T, 1) << random.int(math.Log2Int(T)),
         5 => random.int(T),
         else => all[random.int(u8)],
     };
 }
 
 fn field(comptime T: type, comptime is: bool, v: T) T {
-    return if (is) v & std.math.maxInt(@Int(.unsigned, @bitSizeOf(T) / 2)) else v;
+    return if (is) v & math.maxInt(@Int(.unsigned, @bitSizeOf(T) / 2)) else v;
 }
 
 const none = @FieldType(rules.Facts, "is_const"){ .words = &.{}, .bit_len = 0 };
-const nothing = rules.Facts{ .ops = &.{}, .tys = &.{}, .lhs = &.{}, .rhs = &.{}, .aux = &.{}, .is_const = none, .is_bool = none, .values = &.{} };
+const nothing = rules.Facts{
+    .ops = &.{},
+    .tys = &.{},
+    .lhs = &.{},
+    .rhs = &.{},
+    .aux = &.{},
+    .is_const = none,
+    .is_bool = none,
+    .values = &.{},
+};

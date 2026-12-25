@@ -25,7 +25,11 @@ pub fn is(d: *Dev, args: []const S) !bool {
 pub fn enter(d: *Dev) !void {
     const top = try d.real(try text(d, &.{ "rev-parse", "--show-toplevel" }));
     if (!r.eql(top, d.root)) {
-        try d.note("dev: this program belongs to {s}, and you are in {s}; run {s}/compiler/tools/bin/dev\n", .{ d.root, top, top });
+        try d.note("dev: this program belongs to {s}, and you are in {s}; run {s}/compiler/tools/bin/dev\n", .{
+            d.root,
+            top,
+            top,
+        });
         return error.Refused;
     }
     try std.process.setCurrentPath(d.io, d.root);

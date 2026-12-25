@@ -8,6 +8,9 @@ const jit = @import("../jit.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 const IrType = ssa.IrType;
+const Io = std.Io;
+const math = std.math;
+const mem = std.mem;
 
 test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and preserves semantics" {
     const allocator = testing.allocator;
@@ -140,7 +143,7 @@ test "dev flattens both users of a forward select chain to their dominating root
     const f = &m.functions.items[id];
     _ = try opt.optimizeFuncDev(a, f);
     try ssa.validateModule(a, &m);
-    try testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
+    try testing.expect(mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
     var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
     try fixture.requireArmJit();
@@ -165,7 +168,7 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     try b.store64(p, n, 0);
     try b.atomicFence();
     try b.store64(p, one, 0);
-    _ = try b.sdiv(n, try b.constU64(std.math.maxInt(u64)));
+    _ = try b.sdiv(n, try b.constU64(math.maxInt(u64)));
     // Reaching here proves n nonzero. Only the independent divisor can still trap.
     _ = try b.urem(one, n);
     _ = try b.urem(one, divisor);
@@ -179,14 +182,14 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     try ssa.validateFunc(a, &f, null);
     var rest: []const ssa.Op = f.insts.items(.op);
     // Both loads read what was stored just before them.
-    try testing.expectEqual(null, std.mem.findScalar(ssa.Op, rest, .load64));
-    const rem = std.mem.findScalar(ssa.Op, rest, .urem) orelse return error.MissingRemainder;
+    try testing.expectEqual(null, mem.findScalar(ssa.Op, rest, .load64));
+    const rem = mem.findScalar(ssa.Op, rest, .urem) orelse return error.MissingRemainder;
     const d = f.insts.items(.rhs)[rem];
     try testing.expectEqual(ssa.Op.param, rest[d]);
     try testing.expectEqual(2, f.insts.items(.aux)[d]);
-    try testing.expectEqual(null, std.mem.findScalar(ssa.Op, rest[rem + 1 ..], .urem));
+    try testing.expectEqual(null, mem.findScalar(ssa.Op, rest[rem + 1 ..], .urem));
     for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .ret }) |op| {
-        const pos = std.mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
+        const pos = mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
         rest = rest[pos + 1 ..];
     }
 }
@@ -285,7 +288,7 @@ test "6. Throughput benchmark: 10,000 SSA instructions (ssa + aegraph + validate
     const num_funcs: usize = 100;
     const chain_iters: usize = 24; // ~4 ops/iter + header/consts/ret = ~102 insts/fn
 
-    const t0 = std.Io.Clock.awake.now(io);
+    const t0 = Io.Clock.awake.now(io);
 
     var mod: Module = .{};
     defer mod.deinit(allocator);
@@ -321,7 +324,7 @@ test "6. Throughput benchmark: 10,000 SSA instructions (ssa + aegraph + validate
     var compiled = try fixture.compileNative(testing.allocator, &mod);
     defer compiled.deinit(allocator);
 
-    const t1 = std.Io.Clock.awake.now(io);
+    const t1 = Io.Clock.awake.now(io);
     const elapsed_ns: i96 = t0.durationTo(t1).nanoseconds;
     const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
     const kinst_per_sec: f64 = (@as(f64, @floatFromInt(total_ssa_insts)) / 1000.0) / (elapsed_ms / 1000.0);
@@ -367,7 +370,7 @@ test "inliner relocates the trap without adding a return edge" {
     try testing.expectEqual(1, try opt.testing.inlineSmallFunctions(a, &m, 32));
     try ssa.validateModule(a, &m);
     const f = &m.functions.items[id];
-    try testing.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
+    try testing.expectEqual(0, mem.countScalar(ssa.Op, f.insts.items(.op), .call));
     const guard = f.terminator(site);
     try testing.expectEqual(ssa.Op.branch, guard.op);
     try testing.expectEqual(ssa.Op.trap, f.terminator(guard.aux).op);
@@ -406,10 +409,10 @@ test "MAP_JIT OOD known indirect target inlines with exact parity" {
     var arena = try fixture.load(&mod);
     defer arena.deinit();
     const guarded = mod.functions.items[dispatch].insts.items(.op);
-    try testing.expect(std.mem.findScalar(ssa.Op, guarded, .branch) != null);
-    try testing.expect(std.mem.findScalar(ssa.Op, guarded, .call_indirect) != null);
+    try testing.expect(mem.findScalar(ssa.Op, guarded, .branch) != null);
+    try testing.expect(mem.findScalar(ssa.Op, guarded, .call_indirect) != null);
     for (mod.functions.items[apply].insts.items(.op)) |op| try testing.expect(op != .call_indirect and op != .call);
-    for ([_]u64{ 0, 19, std.math.maxInt(u64) }) |v| {
+    for ([_]u64{ 0, 19, math.maxInt(u64) }) |v| {
         try testing.expectEqual(v +% 7, try arena.call1(apply, v));
         try testing.expectEqual(v +% 7, try arena.call2(dispatch, 0, v));
         try testing.expectEqual(v -% 9, try arena.call2(dispatch, 1, v));
@@ -423,7 +426,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
     const bytes = try a.alloc(u8, 65537);
     defer a.free(bytes);
     const data = bytes[1..];
-    const miss = std.math.maxInt(u64);
+    const miss = math.maxInt(u64);
     for (std.enums.values(Kind)) |kind| {
         var mod: Module = .{};
         defer mod.deinit(a);
@@ -449,7 +452,10 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
         b.switchToBlock(body);
         try b.sealBlock(body);
-        const byte = if (kind == .sum32) try b.load32(try b.gep(ptr, i, 4), 0) else try b.load8(try b.gep(ptr, i, 1), 0);
+        const byte = if (kind == .sum32)
+            try b.load32(try b.gep(ptr, i, 4), 0)
+        else
+            try b.load8(try b.gep(ptr, i, 1), 0);
         const term = if (needle) |key| try b.cmp(.cmp_eq, byte, key) else byte;
         if (hit) |found| {
             try b.branch(term, found, step);
@@ -474,7 +480,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         const f = &mod.functions.items[0];
         // Signed and unsigned bounds agree for these short slices. The signed
         // form deliberately excludes the scalar control from loop recognition.
-        const bound = std.mem.findScalar(ssa.Op, f.insts.items(.op), .cmp_ult).?;
+        const bound = mem.findScalar(ssa.Op, f.insts.items(.op), .cmp_ult).?;
         f.insts.items(.op)[bound] = .cmp_lt;
         try ssa.validateModule(a, &mod);
         var baseline = try aarch64.compileModule(a, &mod, .native, .native());
@@ -511,7 +517,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
             var expected: u64 = if (kind == .search) miss else 0;
             for (data[0..n], 0..) |v, index| switch (kind) {
                 .sum => expected += v,
-                .sum32 => expected += std.mem.readInt(u32, data[index * 4 ..][0..4], .little),
+                .sum32 => expected += mem.readInt(u32, data[index * 4 ..][0..4], .little),
                 .count => expected += @intFromBool(v == 'z'),
                 .search => if (v == 'z') {
                     expected = index;
@@ -534,17 +540,22 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         const expected: u64 = switch (kind) {
             .search => miss,
             .sum => 255 * data.len,
-            .sum32 => std.math.maxInt(u32) * elements,
+            .sum32 => math.maxInt(u32) * elements,
             .count => 0,
         };
         var rates: [2]f64 = undefined;
         for (loops, &rates) |run, *rate| {
-            const start = std.Io.Clock.awake.now(testing.io);
+            const start = Io.Clock.awake.now(testing.io);
             for (0..64) |_| try testing.expectEqual(expected, run(data.ptr, elements));
-            const ns = start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+            const ns = start.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
             rate.* = @as(f64, @floatFromInt(data.len * 64)) / @as(f64, @floatFromInt(ns));
         }
-        std.debug.print("OOD {s} 64 KiB scalar {d:.2} GB/s optimized {d:.2} GB/s ({d:.2}x)\n", .{ @tagName(kind), rates[0], rates[1], rates[1] / rates[0] });
+        std.debug.print("OOD {s} 64 KiB scalar {d:.2} GB/s optimized {d:.2} GB/s ({d:.2}x)\n", .{
+            @tagName(kind),
+            rates[0],
+            rates[1],
+            rates[1] / rates[0],
+        });
     }
 }
 
@@ -553,7 +564,10 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
     var mod: Module = .{};
     defer mod.deinit(a);
     for ([_]bool{ true, false }) |fill| {
-        var b = try fixture.builder(if (fill) "fill" else "equal", if (fill) &.{ .ptr, .u64, .u64 } else &.{ .ptr, .ptr, .u64 });
+        var b = try fixture.builder(
+            if (fill) "fill" else "equal",
+            if (fill) &.{ .ptr, .u64, .u64 } else &.{ .ptr, .ptr, .u64 },
+        );
         defer b.deinit();
         const header = try b.createBlock();
         const body = try b.createBlock();

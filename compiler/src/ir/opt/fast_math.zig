@@ -7,6 +7,10 @@ const A = std.mem.Allocator;
 const Id = ssa.ValueId;
 const Inst = ssa.Inst;
 const Op = ssa.Op;
+const heap = std.heap;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 /// Generic over the word so that a test can try every 8-bit divisor.
 fn Magic(comptime T: type) type {
@@ -16,7 +20,7 @@ fn Magic(comptime T: type) type {
         add: bool,
 
         const w = @bitSizeOf(T);
-        const Log = std.math.Log2Int(T);
+        const Log = math.Log2Int(T);
         const Double = @Int(.unsigned, 2 * w);
 
         // M = ceil(2^(w+k)/d). The upward error in the scaled numerator
@@ -29,11 +33,15 @@ fn Magic(comptime T: type) type {
         fn init(d: T, comptime signed: bool) @This() {
             const log: Log = @intCast(w - 1 - @clz(d));
             const k = log - @as(Log, @intFromBool(signed));
-            const scale = @as(Double, 1) << (w + @as(std.math.Log2Int(Double), k));
+            const scale = @as(Double, 1) << (w + @as(math.Log2Int(Double), k));
             const m = scale / d;
             const rest: T = @intCast(scale - m * d);
             if (d - rest <= @as(T, 1) << log) return .{ .multiplier = @intCast(m + 1), .shift = k, .add = false };
-            return .{ .multiplier = @truncate(2 * m + @as(Double, @intFromBool(rest >= d - rest)) + 1), .shift = log, .add = true };
+            return .{
+                .multiplier = @truncate(2 * m + @as(Double, @intFromBool(rest >= d - rest)) + 1),
+                .shift = log,
+                .add = true,
+            };
         }
     };
 }
@@ -51,8 +59,9 @@ const Plan = @import("rewrite.zig");
 fn imm(p: *Plan, x: u64) !Id {
     return p.emit(Inst.makeConst(.u64, x));
 }
+
 fn unsignedQuotient(p: *Plan, comptime T: type, x: Id, d: T) !Inst {
-    if (std.math.isPowerOfTwo(d)) return binary(.lsr, x, try imm(p, @ctz(d)));
+    if (math.isPowerOfTwo(d)) return binary(.lsr, x, try imm(p, @ctz(d)));
     const m = Magic(T).init(d, false);
     var high = try p.emit(binary(.umulh, x, try imm(p, m.multiplier)));
     if (m.add) {
@@ -62,12 +71,13 @@ fn unsignedQuotient(p: *Plan, comptime T: type, x: Id, d: T) !Inst {
     }
     return binary(.lsr, high, try imm(p, m.shift));
 }
+
 fn signedQuotient(p: *Plan, comptime T: type, x: Id, c: T) !Inst {
     const top = @bitSizeOf(T) - 1;
     const negative = c >> top != 0;
     const d = if (negative) 0 -% c else c;
     const sign = try p.emit(binary(.asr, x, try imm(p, top)));
-    if (std.math.isPowerOfTwo(d)) {
+    if (math.isPowerOfTwo(d)) {
         // Bias negative dividends so the shift truncates toward zero.
         const bias = try p.emit(binary(.bit_and, sign, try imm(p, d - 1)));
         const biased = try p.emit(binary(.add, x, bias));
@@ -93,16 +103,16 @@ fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
     switch (op) {
         .udiv => if (c > 1) return try unsignedQuotient(p, T, x, c),
         .urem => if (c != 0) {
-            if (std.math.isPowerOfTwo(c)) return binary(.bit_and, x, try imm(p, c - 1));
+            if (math.isPowerOfTwo(c)) return binary(.bit_and, x, try imm(p, c - 1));
             const q = try p.emit(try unsignedQuotient(p, T, x, c));
             return try remainder(p, x, y, q);
         },
         // Keep the exceptional INT_MIN / -1 case visible.
-        .sdiv => if (c > 1 and c != std.math.maxInt(T)) return try signedQuotient(p, T, x, c),
+        .sdiv => if (c > 1 and c != math.maxInt(T)) return try signedQuotient(p, T, x, c),
         .mul => if (c >= 3) {
-            const plus = std.math.isPowerOfTwo(c - 1);
+            const plus = math.isPowerOfTwo(c - 1);
             const pow = if (plus) c - 1 else c +% 1;
-            if (pow == 0 or !std.math.isPowerOfTwo(pow)) return null;
+            if (pow == 0 or !math.isPowerOfTwo(pow)) return null;
             const shifted = try p.emit(binary(.shl, x, try imm(p, @ctz(pow))));
             return binary(if (plus) .add else .sub, shifted, x);
         },
@@ -115,7 +125,7 @@ fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst, quotient: Id) !?Inst {
     var x = inst.lhs;
     var y = inst.rhs;
     if (inst.op.isCommutative() or inst.op == .fmul or inst.op == .fadd) {
-        if (constant(f, x) != null) std.mem.swap(Id, &x, &y);
+        if (constant(f, x) != null) mem.swap(Id, &x, &y);
     }
     const c = constant(f, y) orelse {
         // The division stays in place, including its zero check. Whenever
@@ -136,13 +146,23 @@ fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst, quotient: Id) !?Inst {
                 const exponent = (c32 >> 23) & 255;
                 if (exponent == 0 or exponent == 255 or @as(u23, @truncate(c32)) != 0) return null;
                 const bits: u32 = if (exponent == 254) @as(u32, 1) << 22 else (254 - exponent) << 23;
-                return .{ .op = .fmul, .ty = .f32, .lhs = x, .rhs = try p.emit(Inst.makeConst(.f32, (c32 & (@as(u32, 1) << 31)) | bits)) };
+                return .{
+                    .op = .fmul,
+                    .ty = .f32,
+                    .lhs = x,
+                    .rhs = try p.emit(Inst.makeConst(.f32, (c32 & (@as(u32, 1) << 31)) | bits)),
+                };
             }
             const exponent = (c >> 52) & 2047;
             if (exponent == 0 or exponent == 2047 or @as(u52, @truncate(c)) != 0) return null;
             // The reciprocal of 2^1023 is subnormal but still exact.
             const bits = if (exponent == 2046) @as(u64, 1) << 51 else (2046 - exponent) << 52;
-            return .{ .op = .fmul, .ty = inst.ty, .lhs = x, .rhs = try p.emit(Inst.makeConst(inst.ty, (c & (@as(u64, 1) << 63)) | bits)) };
+            return .{
+                .op = .fmul,
+                .ty = inst.ty,
+                .lhs = x,
+                .rhs = try p.emit(Inst.makeConst(inst.ty, (c & (@as(u64, 1) << 63)) | bits)),
+            };
         },
         .fmul, .fadd => {
             const two_bits: u64 = if (inst.ty == .f32) 0x40000000 else 0x4000000000000000;
@@ -185,9 +205,8 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         const is_float_op = op == .fmul or op == .fdiv or op == .fadd;
         if (is_float_op) {
             if (!inst.ty.isFloat()) continue;
-        } else {
-            if (inst.ty != .u64 and inst.ty != .u32) continue;
-        }
+        } else if (inst.ty != .u64 and inst.ty != .u32) continue;
+
         if (op == .udiv) quotient = @intCast(i);
         var replacement = try reduce(&plan, f, inst, quotient) orelse continue;
         replacement.ty = inst.ty;
@@ -202,7 +221,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
 test "fast_math integer reductions hold for every 8-bit operand and constant" {
     const value = ssa.meaning.lanes;
     const V = @Vector(256, u8);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const x: V = std.simd.iota(u8, 256);
     var reduced: [4]u32 = @splat(0);
@@ -217,19 +236,25 @@ test "fast_math integer reductions hold for every 8-bit operand and constant" {
             at[0..2].* = .{ x, y };
             for (plan.code.items, at[2..]) |inst, *out| out.* = switch (inst.op) {
                 .const_u64 => @splat(@intCast(inst.constVal())),
-                inline .add, .sub, .mul, .umulh, .smulh, .bit_and, .shl, .lsr, .asr => |o| value(u8, 256, o, at[inst.lhs], at[inst.rhs]),
+                inline .add, .sub, .mul, .umulh, .smulh, .bit_and, .shl, .lsr, .asr => |o| value(
+                    u8,
+                    256,
+                    o,
+                    at[inst.lhs],
+                    at[inst.rhs],
+                ),
                 else => return error.UnexpectedOp,
             };
             errdefer std.debug.print("{t} by {d}\n", .{ op, c });
-            try std.testing.expect(@reduce(.And, at[at.len - 1] == value(u8, 256, op, x, y)));
+            try testing.expect(@reduce(.And, at[at.len - 1] == value(u8, 256, op, x, y)));
         }
     }
-    try std.testing.expectEqual([4]u32{ 254, 255, 253, 12 }, reduced);
+    try testing.expectEqual([4]u32{ 254, 255, 253, 12 }, reduced);
 }
 
 fn differential(op: Op, c: u64, inputs: []const u64) !void {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ty: ssa.IrType = if (op == .fmul or op == .fdiv) .f64 else .u64;
     var b = try ssa.SsaBuilder.init(a, "strength", &.{ty}, ty);
@@ -238,12 +263,12 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     try b.ret(try b.binop(op, ty, try b.param(0), try b.constTyped(ty, c)));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
+    try testing.expectEqual(1, try run(a, &f, arena.allocator()));
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
+    try testing.expect(mem.findScalar(Op, f.insts.items(.op), op) == null);
     const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
-    if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
-        try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .smulh else .umulh) != null);
+    if ((op == .sdiv or op == .udiv or op == .urem) and !math.isPowerOfTwo(magnitude)) {
+        try testing.expect(mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .smulh else .umulh) != null);
     }
 
     // Execute the actual replacement graph, including remapped IDs.
@@ -257,7 +282,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
                 .param => x,
                 .const_u64 => inst.constVal(),
                 .ret => {
-                    try std.testing.expectEqual(fold(op, x, c).?, values[inst.lhs]);
+                    try testing.expectEqual(fold(op, x, c).?, values[inst.lhs]);
                     break;
                 },
                 else => fold(inst.op, values[inst.lhs], values[inst.rhs]) orelse return error.UnexpectedOp,
@@ -267,12 +292,23 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
 }
 
 test "fast_math exact quotient and remainder at multiples and word boundaries" {
-    const max = std.math.maxInt(u64);
+    const max = math.maxInt(u64);
     const min = 1 << 63;
-    for ([_]u64{ 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 31, 100, 1000, 0x7fffffff, 0x80000000, 0xffffffff, 1 << 32, min - 1, min, min + 1, max - 1, max }) |d| {
+    for ([_]u64{
+        2,   3,       4,       5,    7,          8,          9,          10,      15,
+        16,  31,      100,     1000, 0x7fffffff, 0x80000000, 0xffffffff, 1 << 32, min - 1,
+        min, min + 1, max - 1, max,
+    }) |d| {
         const last = max / d * d;
         const edge = (min - 1) / d * d;
-        const inputs = [_]u64{ 0, 1, d - 1, d, d +% 1, 0 -% d, 1 -% d, max - d, last - 1, last, last +% 1, edge -% 1, edge, edge + 1, 0 -% edge, 1 -% edge, max - edge, 0x7fffffff, 0x80000000, 0xffffffff, 0xffffffff80000000, min - 1, min, min + 1, max - 1, max };
+        const inputs = [_]u64{
+            0,                  1,          d - 1,      d,          d +% 1,
+            0 -% d,             1 -% d,     max - d,    last - 1,   last,
+            last +% 1,          edge -% 1,  edge,       edge + 1,   0 -% edge,
+            1 -% edge,          max - edge, 0x7fffffff, 0x80000000, 0xffffffff,
+            0xffffffff80000000, min - 1,    min,        min + 1,    max - 1,
+            max,
+        };
         try differential(.udiv, d, &inputs);
         try differential(.urem, d, &inputs);
         if (d != max) try differential(.sdiv, d, &inputs);
@@ -282,13 +318,18 @@ test "fast_math exact quotient and remainder at multiples and word boundaries" {
 }
 
 test "fast_math exact reciprocal and doubling preserve signed zero and subnormals" {
-    const inputs = [_]u64{ 0, 1 << 63, 1, 0x8000000000000001, 0x0010000000000000, 0x3ff0000000000000, 0x7fefffffffffffff, 0x7ff0000000000000 };
-    for ([_]u64{ 0x4000000000000000, 0xc010000000000000, 0x0010000000000000, 0x7fe0000000000000 }) |d| try differential(.fdiv, d, &inputs);
+    const inputs = [_]u64{
+        0,                  1 << 63,            1,                  0x8000000000000001, 0x0010000000000000,
+        0x3ff0000000000000, 0x7fefffffffffffff, 0x7ff0000000000000,
+    };
+    for ([_]u64{ 0x4000000000000000, 0xc010000000000000, 0x0010000000000000, 0x7fe0000000000000 }) |d| {
+        try differential(.fdiv, d, &inputs);
+    }
     try differential(.fmul, 0x4000000000000000, &inputs);
 }
 
 test "fast_math reuse an unsigned quotient without moving a trap or a store" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     const empty: ssa.Module = .{};
     for (std.enums.values(enum { both, guarded, signed, swapped, sibling })) |case| {
@@ -320,7 +361,7 @@ test "fast_math reuse an unsigned quotient without moving a trap or a store" {
         const reuse = case == .both or case == .guarded;
         try t.expectEqual(@intFromBool(reuse), try run(a, &f, a));
         try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(@intFromBool(!reuse), std.mem.countScalar(Op, f.insts.items(.op), .urem));
+        try t.expectEqual(@intFromBool(!reuse), mem.countScalar(Op, f.insts.items(.op), .urem));
         if (!reuse) continue;
         for ([_][2]u64{ .{ 0, 1 }, .{ 5, 7 }, .{ 10, 3 }, .{ 1 << 63, 8 }, .{ ~@as(u64, 0), 7 } }) |pair| {
             var i = ssa.Interp.init(a, &empty, .{});
@@ -337,8 +378,8 @@ test "fast_math reuse an unsigned quotient without moving a trap or a store" {
 }
 
 test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs alone" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var b = try ssa.SsaBuilder.init(a, "strict", &.{.u64}, .f64);
     defer b.deinit();
@@ -346,18 +387,18 @@ test "fast_math leaves trapping divisors, inexact reciprocals and signaling NaNs
     const x = try b.param(0);
     const zero = try b.constU64(0);
     const quotient = try b.udiv(x, zero);
-    const exceptional = try b.sdiv(quotient, try b.constU64(std.math.maxInt(u64)));
+    const exceptional = try b.sdiv(quotient, try b.constU64(math.maxInt(u64)));
     const raw = try b.fmul(try b.reinterpret(exceptional, .f64), try b.constTyped(.f64, 0x3ff0000000000000));
     const sum = try b.fadd(raw, try b.constTyped(.f64, 0));
     try b.ret(try b.fdiv(sum, try b.constTyped(.f64, 0x4008000000000000)));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expectEqual(0, try run(a, &f, arena.allocator()));
+    try testing.expectEqual(0, try run(a, &f, arena.allocator()));
 }
 
-/// Nothing is computed there, or only what the choice computes on its way: `x + 1`, `0 - x` and `~x` (csinc, csneg, csinv).
-/// A way that computes more stays a way: both would be paid for, and what the branch says of its values, such as that a
-/// pointer is not null, would be lost to every later pass.
+/// Nothing is computed there, or only what the choice computes on its way: `x + 1`, `0 - x` and `~x` (csinc, csneg,
+/// csinv). A way that computes more stays a way: both would be paid for, and what the branch says of its values, such
+/// as that a pointer is not null, would be lost to every later pass.
 fn idle(f: *const ssa.Function, blk: ssa.BlockInfo) bool {
     const ops = f.insts.items(.op);
     var free: u8 = 1;
@@ -369,7 +410,7 @@ fn idle(f: *const ssa.Function, blk: ssa.BlockInfo) bool {
             const word: u64 = switch (op) {
                 .add => 1,
                 .sub => 0,
-                else => std.math.maxInt(u64),
+                else => math.maxInt(u64),
             };
             if (free == 0 or x.ty != .u64 or ops[at] != .const_u64 or f.insts.get(at).constVal() != word) return false;
             free -= 1;
@@ -441,15 +482,23 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
         const ti: usize = @intFromBool(args[0].block != true_pred);
         std.debug.assert(args[ti].block == true_pred and args[1 - ti].block == false_pred);
         for ([_]bool{ true, false }) |way| {
-            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) told(f, join, id, cond, way);
+            if (toldApart(f, args[if (way) ti else 1 - ti].value, args[if (way) 1 - ti else ti].value)) {
+                told(f, join, id, cond, way);
+            }
         }
-        f.insts.set(id, .{ .op = .select, .ty = phi.ty, .lhs = cond, .rhs = args[ti].value, .aux = args[1 - ti].value });
+        f.insts.set(id, .{
+            .op = .select,
+            .ty = phi.ty,
+            .lhs = cond,
+            .rhs = args[ti].value,
+            .aux = args[1 - ti].value,
+        });
     }
 }
 
-/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm always
-/// runs. So the tests in its block, and in those that only it goes on to, ask `cond` from now on:
-/// `if let Some(x) = slice.get(i)` is one comparison.
+/// `id` is zero if and only if `cond` is not `some`, which the claim in the arm says and nobody knows once the arm
+/// always runs. So the tests in its block, and in those that only it goes on to, ask `cond` from now on: `if let
+/// Some(x) = slice.get(i)` is one comparison.
 fn told(f: *ssa.Function, join: u32, id: Id, cond: Id, some: bool) void {
     var next: ?Part = .{ .block = join, .first = id + 1 };
     for (0..told_blocks) |_| {
@@ -488,7 +537,7 @@ fn answer(f: *ssa.Function, first: Id, last: Id, id: Id, cond: Id, some: bool) v
             .branch => {
                 if (x.lhs != id) continue;
                 x.lhs = cond;
-                if (!some) std.mem.swap(u32, &x.rhs, &x.aux);
+                if (!some) mem.swap(u32, &x.rhs, &x.aux);
             },
             else => continue,
         }
@@ -517,12 +566,21 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
         const right = blocks[right_id];
 
         // Case 1: Diamond (bi -> left_id, right_id -> join).
-        if (left.preds_len == 1 and right.preds_len == 1 and f.predsOf(left_id)[0] == bi and f.predsOf(right_id)[0] == bi) {
+        if (left.preds_len == 1 and
+            right.preds_len == 1 and
+            f.predsOf(left_id)[0] == bi and
+            f.predsOf(right_id)[0] == bi)
+        {
             const lx = f.insts.get(left.inst_end - 1);
             const rx = f.insts.get(right.inst_end - 1);
             if (lx.op == .jump and rx.op == .jump and lx.aux == rx.aux and lx.aux != 0) {
                 const join = lx.aux;
-                if (join != bi and join != left_id and join != right_id and !touched.get(join) and blocks[join].preds_len == 2) {
+                if (join != bi and
+                    join != left_id and
+                    join != right_id and
+                    !touched.get(join) and
+                    blocks[join].preds_len == 2)
+                {
                     if (idle(f, left) and idle(f, right) and canConvertPhis(f, join, left_id, right_id)) {
                         rewriteJoinPhis(f, join, br.lhs, left_id, right_id);
                         always(f, left);
@@ -569,8 +627,8 @@ pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
 }
 
 test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select diamond" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var b = try ssa.SsaBuilder.init(a, "f64_div", &.{ .f64, .f64 }, .f64);
     defer b.deinit();
@@ -594,20 +652,20 @@ test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select di
     try b.ret(try b.readVar(0, join));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
+    try testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
     _ = try selectDiamonds(a, &f);
     _ = try @import("cfg.zig").simplify(a, &f, a, null);
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
-    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fmul) != null);
-    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .select) != null);
+    try testing.expect(mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
+    try testing.expect(mem.findScalar(Op, f.insts.items(.op), .fmul) != null);
+    try testing.expect(mem.findScalar(Op, f.insts.items(.op), .select) != null);
 }
 
 test "a pointer that is not null behind its test may be null before it" {
-    const t = std.testing;
+    const t = testing;
     // `match p.as_ref() { Some(v) => v, None => made }`, with the arms in both orders and with an arm on either side.
     for (0..4) |form| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "guarded", &.{.u64}, .u64);
@@ -649,9 +707,9 @@ test "a pointer that is not null behind its test may be null before it" {
 }
 
 test "an option of a reference that is only handed on stays two ways, and one that is asked is one value" {
-    const t = std.testing;
+    const t = testing;
     for ([_]bool{ false, true }) |answers| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "get", &.{ .u64, .u64, .u64 }, .u64);
@@ -669,7 +727,10 @@ test "an option of a reference that is only handed on stays two ways, and one th
         try b.jump(join);
         b.switchToBlock(join);
         const option = try b.readVar(0, join);
-        try b.ret(if (answers) try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option) else option);
+        try b.ret(if (answers)
+            try b.select(.u64, try b.cmp(.cmp_eq, option, zero), try b.constU64(7), option)
+        else
+            option);
         for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
         var f = try b.finish();
         try t.expectEqual(answers, try selectDiamonds(a, &f));

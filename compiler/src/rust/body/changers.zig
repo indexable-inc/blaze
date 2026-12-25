@@ -25,7 +25,13 @@ fn reaches(b: *const hir.Body, place: hir.Expr, target: ids.Symbol) bool {
 
 /// A call on self.field may borrow the field mutably without spelling &mut.
 /// Only use the signature when the field's type identifies a single method.
-fn mutableReceiver(q: anytype, adt: ids.Def, b: *const hir.Body, call: @FieldType(hir.Node, "method"), target: ids.Symbol) !bool {
+fn mutableReceiver(
+    q: anytype,
+    adt: ids.Def,
+    b: *const hir.Body,
+    call: @FieldType(hir.Node, "method"),
+    target: ids.Symbol,
+) !bool {
     const receiver = b.exprs[@backingInt(call.receiver)];
     if (receiver != .field or !reaches(b, call.receiver, target)) return false;
     var base = b.exprs[@backingInt(receiver.field.value)];
@@ -61,11 +67,13 @@ pub fn fieldName(q: anytype, adt: ids.Def, field: ids.Def) !ids.Symbol {
     if (field == ids.Def.none) return .empty;
     const name = q.name(field);
     if (name != .empty) return name;
-    for ((try q.adt(adt)).variants) |v| for (v.fields, 0..) |f, i| {
-        if (f != field) continue;
-        var buf: [20]u8 = undefined;
-        return q.symbol(try std.fmt.bufPrint(&buf, "{d}", .{i}));
-    };
+    for ((try q.adt(adt)).variants) |v| {
+        for (v.fields, 0..) |f, i| {
+            if (f != field) continue;
+            var buf: [20]u8 = undefined;
+            return q.symbol(try std.fmt.bufPrint(&buf, "{d}", .{i}));
+        }
+    }
     return error.FieldVisibility;
 }
 

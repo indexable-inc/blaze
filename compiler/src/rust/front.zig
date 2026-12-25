@@ -18,17 +18,23 @@ const Lane = @import("scratch.zig").Lane;
 
 /// Of the source that `pinned` is, by its own `DIGEST`. `release library` makes it.
 const library_digest = @import("../store/pins.zig").library_digest;
+const builtin = @import("names/builtin.zig");
+const host = @import("host/mod.zig");
+const ArrayList = std.ArrayList;
+const crypto = std.crypto;
+const fs = std.fs;
+const mem = std.mem;
 
 pub fn pinned(a: A) !Str {
     const home = @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
-    return std.fs.path.join(a, &.{ home, ".blaze", "library", library_digest, "library" });
+    return fs.path.join(a, &.{ home, ".blaze", "library", library_digest, "library" });
 }
 
 /// The library's own record of the Rust commit it is. Panics name its files under it, as rustc's do.
 fn upstreamCommit(record: Str) !Str {
-    var lines = std.mem.splitScalar(u8, record, '\n');
+    var lines = mem.splitScalar(u8, record, '\n');
     while (lines.next()) |line| {
-        const hash = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, line, "\r"), "commit ") orelse continue;
+        const hash = mem.cutPrefix(u8, mem.trimEnd(u8, line, "\r"), "commit ") orelse continue;
         if (hash.len != 40) break;
         for (hash) |c| if (!std.ascii.isHex(c)) return error.InvalidLibraryRecord;
         return hash;
@@ -38,12 +44,14 @@ fn upstreamCommit(record: Str) !Str {
 
 /// What a package in `dir` is judged by: its library, or its programs where it has none.
 pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usize {
-    var programs: std.ArrayList(usize) = .empty;
-    for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
-        .lib, .proc_macro => return a.dupe(usize, &.{i}),
-        .bin => try programs.append(a, i),
-        .build, .@"test" => {},
-    };
+    var programs: ArrayList(usize) = .empty;
+    for (units, 0..) |u, i| {
+        if (!u.harness and mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
+            .lib, .proc_macro => return a.dupe(usize, &.{i}),
+            .bin => try programs.append(a, i),
+            .build, .@"test" => {},
+        };
+    }
     if (programs.items.len == 0) return error.NoTargets;
     return programs.items;
 }
@@ -69,7 +77,10 @@ pub const ScriptFacts = struct {
         // compiler_builtins. `optimizations_enabled` is left out: the plan has no optimization level.
         .{
             .digest = "f4d089d2d5446010b91493ccf993c13bc397f407021180340d6196f3a89eb485".*,
-            .includes = &.{.{ .path = "../libm/configure.rs", .digest = "20b2cd78bef3ab90b5768bae961d8ba5e8ebfaf2c5ae930d15a5cd38ccab63aa".* }},
+            .includes = &.{.{
+                .path = "../libm/configure.rs",
+                .digest = "20b2cd78bef3ab90b5768bae961d8ba5e8ebfaf2c5ae930d15a5cd38ccab63aa".*,
+            }},
             .archs = &.{ "aarch64", "x86_64" },
             .cfgs = &.{ "intrinsics_enabled", "mem_unaligned" },
             .when = &.{
@@ -77,7 +88,8 @@ pub const ScriptFacts = struct {
                 .{ .input = "CARGO_CFG_TARGET_HAS_RELIABLE_F128", .cfg = "f128_enabled" },
             },
         },
-        // test. The script asks `rustc -vV` for a nightly, which `probe.zig` answers. Without it libtest refuses `--format json`.
+        // test. The script asks `rustc -vV` for a nightly, which `probe.zig` answers. Without it libtest refuses `--format
+        // json`.
         .{
             .digest = "c56938a38c5edcd4c4e5e2e5eb64276341cab040d66de43042e57099bc44999d".*,
             .cfgs = &.{"enable_unstable_features"},
@@ -86,34 +98,41 @@ pub const ScriptFacts = struct {
 
     fn matches(source: Str, digest: [64]u8) bool {
         var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(source, &hash, .{});
-        return std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), &digest);
+        crypto.hash.sha2.Sha256.hash(source, &hash, .{});
+        return mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), &digest);
     }
+
     fn input(script: Unit, name: Str) ?Str {
-        for (script.run_env) |v| if (std.mem.eql(u8, v.name, name)) return v.value;
+        for (script.run_env) |v| if (mem.eql(u8, v.name, name)) return v.value;
         return null;
     }
 
     pub fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, read: Read) !void {
         if (!matches(try read(a, script.root), facts.digest)) return;
         for (facts.includes) |file| {
-            const path = try @import("paths.zig").slashed(a, try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path }));
+            const path = try @import("paths.zig").slashed(
+                a,
+                try fs.path.resolve(a, &.{ fs.path.dirname(script.root) orelse ".", file.path }),
+            );
             if (!matches(try read(a, path), file.digest)) return;
         }
         if (facts.archs.len != 0) {
             const arch = input(script, "CARGO_CFG_TARGET_ARCH") orelse return error.MissingBuildScriptInput;
             for (facts.archs) |known| {
-                if (std.mem.eql(u8, arch, known)) break;
+                if (mem.eql(u8, arch, known)) break;
             } else return;
         }
         const Env = std.meta.Child(@TypeOf(unit.env));
-        var env: std.ArrayList(Env) = .empty;
+        var env: ArrayList(Env) = .empty;
         try env.appendSlice(a, unit.env);
         for (facts.forward) |f| {
-            try env.append(a, .{ .name = f.output, .value = input(script, f.input) orelse return error.MissingBuildScriptInput });
+            try env.append(a, .{
+                .name = f.output,
+                .value = input(script, f.input) orelse return error.MissingBuildScriptInput,
+            });
         }
         unit.env = env.items;
-        var cfgs: std.ArrayList(Str) = .empty;
+        var cfgs: ArrayList(Str) = .empty;
         try cfgs.appendSlice(a, unit.cfgs);
         try cfgs.appendSlice(a, facts.cfgs);
         for (facts.when) |w| if (input(script, w.input) != null) try cfgs.append(a, w.cfg);
@@ -128,8 +147,14 @@ pub const Key = [16]u8;
 /// compiler probe. Include the target ABI even when the compiler cross-compiles.
 fn compilerAbi(triple: Str) [16]u8 {
     const sources = @import("sources");
-    var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]Str{ &sources.names, &sources.library, &sources.checked, &sources.contracts, &sources.graphs, &sources.code, &sources.native, library_digest, sources.version, "\x00", triple }) |part| h.update(part);
+    var h = crypto.hash.Blake3.init(.{});
+    for ([_]Str{
+        &sources.names, &sources.library, &sources.checked, &sources.contracts, &sources.graphs,
+        &sources.code,  &sources.native,  library_digest,   sources.version,    "\x00",
+        triple,
+    }) |part| {
+        h.update(part);
+    }
     var id: [8]u8 = undefined;
     h.final(&id);
     return std.fmt.bytesToHex(id, .lower);
@@ -169,7 +194,7 @@ test "rust.front compiler ABI is constant, reserved and part of reuse" {
         units[0].triple = triple;
         var plan = try Plan.init(a, &units, &.{0});
         const key = (try plan.keys(a))[0];
-        if (first) |prior| try t.expect(!std.mem.eql(u8, &prior, &key));
+        if (first) |prior| try t.expect(!mem.eql(u8, &prior, &key));
         first = key;
         var s = try Names.init(a, &.{});
         defer s.lane.deinit();
@@ -182,7 +207,7 @@ test "rust.front compiler ABI is constant, reserved and part of reuse" {
 /// The names of a crate, and the features that it uses without asking for them. `o` has a lane.
 fn checked(a: A, options: names.Options, triple: Str) !Crate {
     var o = options;
-    const env = try a.alloc(@import("names/builtin.zig").Env, o.env.len + 1);
+    const env = try a.alloc(builtin.Env, o.env.len + 1);
     // env! reads the first match. A script cannot override the compiler.
     env[0] = .{ .key = "BLAZE_COMPILER_ABI", .value = try a.dupe(u8, &compilerAbi(triple)) };
     @memcpy(env[1..], o.env);
@@ -196,8 +221,8 @@ fn checked(a: A, options: names.Options, triple: Str) !Crate {
     return c;
 }
 
-/// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`. This file
-/// names none of it, so that an edit there does not touch the names of the library.
+/// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`.
+/// This file names none of it, so that an edit there does not touch the names of the library.
 pub fn Front(comptime Above: type) type {
     return struct {
         const Self = @This();
@@ -206,7 +231,7 @@ pub fn Front(comptime Above: type) type {
         a: A,
         symbols: *names.Symbols,
         libraries: []const *const Crate,
-        crates: std.ArrayList(*const Crate) = .empty,
+        crates: ArrayList(*const Crate) = .empty,
         global: ?*Above.Global = null,
         common: ?Above.Shared = null,
         base: ?*Above.Database = null,
@@ -233,7 +258,7 @@ pub fn Front(comptime Above: type) type {
         /// The crates that can hand a crate its prelude: those given to the session, and the ones among
         /// its own dependencies.
         pub fn preludes(s: *const Self, deps: []const names.Dependency) ![]const *const Crate {
-            var out: std.ArrayList(*const Crate) = .empty;
+            var out: ArrayList(*const Crate) = .empty;
             try out.appendSlice(s.a, s.libraries);
             const given = out.items.len;
             for (deps) |dep| {
@@ -242,11 +267,13 @@ pub fn Front(comptime Above: type) type {
                     for (out.items) |old| if (old == lib) continue :next;
                     try out.append(s.a, lib);
                 }
-                if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
-                    if (std.mem.findScalar(*const Crate, out.items, c) == null) try out.append(s.a, c);
-                };
+                if (c.table.prelude) |prelude| {
+                    if (prelude.owner() == c.options.id) {
+                        if (mem.findScalar(*const Crate, out.items, c) == null) try out.append(s.a, c);
+                    }
+                }
             }
-            std.mem.sortUnstable(*const Crate, out.items[given..], {}, struct {
+            mem.sortUnstable(*const Crate, out.items[given..], {}, struct {
                 fn before(_: void, x: *const Crate, y: *const Crate) bool {
                     return @backingInt(x.options.id) < @backingInt(y.options.id);
                 }
@@ -259,7 +286,9 @@ pub fn Front(comptime Above: type) type {
         }
 
         fn addFor(s: *Self, options: names.Options, triple: Str) !*const Crate {
-            if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) return error.InvalidCrateOrder;
+            if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) {
+                return error.InvalidCrateOrder;
+            }
             const c = try s.a.create(Crate);
             var o = options;
             o.lane = &s.lane;
@@ -269,7 +298,7 @@ pub fn Front(comptime Above: type) type {
         }
 
         pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, o: graph.Options, read: Read) ![]const Unit {
-            const src = try std.fs.path.join(a, &.{ base, "vendor" });
+            const src = try fs.path.join(a, &.{ base, "vendor" });
             var cache: graph.Cache = .{ .until = null, .a = a, .io = io, .src_dir = src, .index_dir = src };
             var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
             defer dir.close(io);
@@ -277,36 +306,49 @@ pub fn Front(comptime Above: type) type {
             const Record = @import("package/index.zig").Record;
             while (try it.next(io)) |entry| {
                 if (entry.kind != .directory) continue;
-                const root = try std.fs.path.join(a, &.{ src, entry.name });
-                const doc = try read(a, try std.fs.path.join(a, &.{ root, "Cargo.toml" }));
+                const root = try fs.path.join(a, &.{ src, entry.name });
+                const doc = try read(a, try fs.path.join(a, &.{ root, "Cargo.toml" }));
                 const pkg = (try manifest.parse(a, doc)).package;
                 const slot = try cache.headers.getOrPut(a, pkg.name);
                 if (slot.found_existing) return error.MultipleVendoredVersions;
                 const list = try a.alloc(Record, 1);
-                list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
+                list[0] = .{
+                    .version = try @import("package/semver.zig").Version.parse(pkg.version),
+                    .text = pkg.version,
+                    .line = doc,
+                    .yanked = false,
+                };
                 slot.value_ptr.* = list;
             }
             // Its one default feature is the panic runtime that unwinds. A target that aborts has it too, because
             // macros and build scripts unwind there. Each program takes one of the two: `mono/dispatch.zig`.
             var opts = o;
             opts.default_features = true;
-            // As in the library that rustc ships. Its debug assertions are not for the programs that use it, and without
-            // the feature a panic does not name RUST_BACKTRACE.
+            // As in the library that rustc ships. Its debug assertions are not for the programs that use it, and
+            // without the feature a panic does not name RUST_BACKTRACE.
             opts.profile = .release;
-            if (o.features.len == 0) opts.features = if (std.mem.find(u8, o.target, "-windows-") == null) &.{"backtrace"} else &.{
-                "backtrace",
-                // Each import then names its DLL, so that nothing needs the import libraries of an SDK.
-                "windows_raw_dylib",
-            };
+            if (o.features.len == 0) {
+                opts.features = if (mem.find(u8, o.target, "-windows-") == null) &.{"backtrace"} else &.{
+                    "backtrace",
+                    // Each import then names its DLL, so that nothing needs the import libraries of an SDK.
+                    "windows_raw_dylib",
+                };
+            }
             return graph.plan(a, &cache, aggregate, opts);
         }
 
         pub fn sysroot(a: A, io: std.Io, base: Str, o: graph.Options, read: Read) !Plan {
-            const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
+            const aggregate = try fs.path.join(a, &.{ base, "sysroot" });
             const units = try Self.vendored(a, io, base, aggregate, o, read);
             var plan = try Plan.init(a, units, try mainUnits(a, units, aggregate));
             plan.reviewed = &ScriptFacts.reviewed;
-            plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };
+            plan.printed = .{
+                .dir = base,
+                .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(
+                    a,
+                    try fs.path.join(a, &.{ base, "UPSTREAM" }),
+                ))}),
+            };
             return plan;
         }
     };
@@ -332,11 +374,11 @@ pub const Plan = struct {
     /// 0 where `all` built it: threads share the files of a crate, so nobody knows.
     instructions: []u64,
     cursor: usize = 0,
-    scripts: []const ?@import("host/mod.zig").Output = &.{},
+    scripts: []const ?host.Output = &.{},
     /// By unit: why a script was refused.
     why: []const Str = &.{},
     /// Runs the procedural macros that crates call. Without it each call is a gap.
-    macros: ?*const @import("host/mod.zig").expander.Macros = null,
+    macros: ?*const host.expander.Macros = null,
     // The ladder goes on without a script's output, and reports that crate as blocked.
     scoring: bool = false,
     reviewed: []const ScriptFacts = &.{},
@@ -351,7 +393,7 @@ pub const Plan = struct {
     /// Builds the `roots` and all that they depend on.
     pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
         if (roots.len == 0) return error.InvalidBuildOrder;
-        const end = std.mem.max(usize, roots);
+        const end = mem.max(usize, roots);
         if (end >= units.len) return error.InvalidBuildOrder;
         const need = try a.alloc(bool, end + 1);
         @memset(need, false);
@@ -373,14 +415,14 @@ pub const Plan = struct {
         return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
     }
 
-    pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, images: []const ?@import("host/mod.zig").Image) !void {
+    pub fn prepareHost(p: *Plan, a: A, cache: *host.Cache, images: []const ?host.Image) !void {
         if (p.cursor != 0) return error.HostPlanAlreadyStarted;
         p.scripts = try cache.execute(a, p.units, p.needed, images);
     }
 
     /// Whether some crates are for another system than `triple`.
     pub fn mixed(p: *const Plan, triple: Str) bool {
-        for (p.units, p.needed) |u, needed| if (needed and !std.mem.eql(u8, u.triple, triple)) return true;
+        for (p.units, p.needed) |u, needed| if (needed and !mem.eql(u8, u.triple, triple)) return true;
         return false;
     }
 
@@ -399,11 +441,11 @@ pub const Plan = struct {
         out.instructions = try a.dupe(u64, p.instructions);
         out.faces = faces;
         for (p.units, p.needed, 0..) |u, needed, i| {
-            if (!needed or !std.mem.eql(u8, u.triple, triple)) continue;
+            if (!needed or !mem.eql(u8, u.triple, triple)) continue;
             out.needed[i] = true;
             for (u.dependencies) |dep| {
                 const other = &units[dep.unit];
-                if (std.mem.eql(u8, other.triple, triple)) continue;
+                if (mem.eql(u8, other.triple, triple)) continue;
                 if (other.target.kind != .proc_macro) return error.UnitOfAnotherSystem;
                 if (dep.unit >= faces.len or faces[dep.unit] == null) return error.MacroCrateWithoutFace;
                 other.triple = triple;
@@ -418,8 +460,8 @@ pub const Plan = struct {
     pub fn crossing(p: *const Plan, a: A, triple: Str) ![]const usize {
         var out: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
         for (p.units, p.needed) |u, needed| {
-            if (!needed or !std.mem.eql(u8, u.triple, triple)) continue;
-            for (u.dependencies) |dep| if (!std.mem.eql(u8, p.units[dep.unit].triple, triple)) try out.put(a, dep.unit, {});
+            if (!needed or !mem.eql(u8, u.triple, triple)) continue;
+            for (u.dependencies) |dep| if (!mem.eql(u8, p.units[dep.unit].triple, triple)) try out.put(a, dep.unit, {});
         }
         return out.keys();
     }
@@ -461,28 +503,33 @@ pub const Plan = struct {
                 key.* = @splat(0);
                 continue;
             }
-            var h = std.crypto.hash.Blake3.init(.{});
+            var h = crypto.hash.Blake3.init(.{});
             h.update(&.{@intFromBool(u.harness)});
             h.update(&compilerAbi(u.triple));
             const put = struct {
-                fn text(to: *std.crypto.hash.Blake3, s: Str) void {
+                fn text(to: *crypto.hash.Blake3, s: Str) void {
                     number(to, s.len);
                     to.update(s);
                 }
-                fn number(to: *std.crypto.hash.Blake3, n: u64) void {
-                    to.update(dense.one(&std.mem.nativeToLittle(u64, n)));
+
+                fn number(to: *crypto.hash.Blake3, n: u64) void {
+                    to.update(dense.one(&mem.nativeToLittle(u64, n)));
                 }
             };
-            for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
+            for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| {
+                put.text(&h, s);
+            }
             put.number(&h, u.package.limit.bits);
             // A manifest edit alone can make a previously accepted literal an error.
             put.number(&h, @backingInt(u.package.overflowLevel()));
             // What a crate may name decides whether it has a fault.
             put.text(&h, u.package.workspace orelse "");
-            if (u.primary) if (p.rust_version) |v| {
-                put.text(&h, "--rust-version");
-                for (v) |number| put.number(&h, number);
-            };
+            if (u.primary) {
+                if (p.rust_version) |v| {
+                    put.text(&h, "--rust-version");
+                    for (v) |number| put.number(&h, number);
+                }
+            }
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);
@@ -493,10 +540,14 @@ pub const Plan = struct {
                 put.text(&h, v.value);
             }
             put.number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
-            if (printed) if (u.build_script) |script| if (!p.missingOutput(i)) {
-                h.update(&p.scripts[script].?.digest);
-                put.text(&h, p.scripts[script].?.out_dir);
-            };
+            if (printed) {
+                if (u.build_script) |script| {
+                    if (!p.missingOutput(i)) {
+                        h.update(&p.scripts[script].?.digest);
+                        put.text(&h, p.scripts[script].?.out_dir);
+                    }
+                }
+            }
             put.number(&h, u.dependencies.len);
             for (u.dependencies) |dep| {
                 if (dep.unit >= i) return error.InvalidBuildOrder;
@@ -513,7 +564,7 @@ pub const Plan = struct {
         var o = try p.options(s, index, id, read);
         const deps = try a.dupe(names.Dependency, o.deps);
         for (deps) |*dep| dep.name = try a.dupe(u8, dep.name);
-        const env = try a.dupe(@import("names/builtin.zig").Env, o.env);
+        const env = try a.dupe(builtin.Env, o.env);
         for (env) |*v| v.* = .{ .key = try a.dupe(u8, v.key), .value = try a.dupe(u8, v.value) };
         const values = try a.dupe(cfg.Value, o.cfg.values);
         for (values) |*v| v.* = .{ .key = try a.dupe(u8, v.key), .value = try a.dupe(u8, v.value) };
@@ -531,6 +582,7 @@ pub const Plan = struct {
         c.unkeyed.lane = null;
         return c;
     }
+
     fn texts(a: A, list: []const Str) ![]const Str {
         const out = try a.dupe(Str, list);
         for (out) |*s| s.* = try a.dupe(u8, s.*);
@@ -549,9 +601,9 @@ pub const Plan = struct {
         p.built[index] = c;
     }
 
-    /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not
-    /// the order in which crates finish. `source.enter()` prepares a thread for `read`. `part` marks the units to build:
-    /// all, or some with everything that they depend on.
+    /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not the order in which
+    /// crates finish. `source.enter()` prepares a thread for `read`. `part` marks the units to build: all, or some with
+    /// everything that they depend on.
     pub fn all(p: *Plan, s: anytype, pool: *WorkPool, read: Read, source: anytype, part: ?[]const bool) !void {
         const a = s.a;
         const base = s.crates.items.len;
@@ -567,7 +619,7 @@ pub const Plan = struct {
             rank: []usize,
             waits: []std.atomic.Value(u32),
             /// By unit: the units that depend on it.
-            users: []std.ArrayList(u32),
+            users: []ArrayList(u32),
             errors: []?anyerror,
 
             fn work(x: *@This(), _: usize, _: *@import("../fast/work_pool.zig").WorkerCtx) void {
@@ -601,8 +653,10 @@ pub const Plan = struct {
                 x.session.crates.items[id] = c;
                 const top = lane.scratch.mark();
                 defer lane.scratch.rewind(top);
-                var ready: std.ArrayList(u32) = .empty;
-                for (x.users[unit].items) |user| if (x.waits[user].fetchSub(1, .acq_rel) == 1) try ready.append(lane.scratch.allocator(), user);
+                var ready: ArrayList(u32) = .empty;
+                for (x.users[unit].items) |user| {
+                    if (x.waits[user].fetchSub(1, .acq_rel) == 1) try ready.append(lane.scratch.allocator(), user);
+                }
                 try x.queue.finish(ready.items);
             }
         };
@@ -615,7 +669,7 @@ pub const Plan = struct {
             .base = base,
             .rank = try a.alloc(usize, n),
             .waits = try a.alloc(std.atomic.Value(u32), n),
-            .users = try a.alloc(std.ArrayList(u32), n),
+            .users = try a.alloc(ArrayList(u32), n),
             .errors = try a.alloc(?anyerror, n),
         };
         @memset(x.errors, null);
@@ -647,20 +701,33 @@ pub const Plan = struct {
     }
 
     /// Gives `u`, which is unit `index`, what its build script left.
-    fn scripted(p: *const Plan, a: A, u: *Unit, index: usize) !?@import("host/mod.zig").Output {
+    fn scripted(p: *const Plan, a: A, u: *Unit, index: usize) !?host.Output {
         const script = u.build_script orelse return null;
         if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
-        const output = (if (script < p.scripts.len) p.scripts[script] else null) orelse return if (p.scoring) null else error.MissingBuildScriptOutput;
+        const output = (if (script < p.scripts.len) p.scripts[script] else null) orelse
+            return if (p.scoring) null else error.MissingBuildScriptOutput;
         u.* = try output.apply(a, u.*);
         return output;
     }
 
-    fn expander(p: *const Plan, a: A, built: []const ?*const Crate, index: usize, u: Unit, given: ?@import("host/mod.zig").Output) !?@import("names/proc.zig").Expander {
+    fn expander(
+        p: *const Plan,
+        a: A,
+        built: []const ?*const Crate,
+        index: usize,
+        u: Unit,
+        given: ?host.Output,
+    ) !?@import("names/proc.zig").Expander {
         return if (p.macros) |m| try m.expander(a, p.units, built, index, u.env, given) else null;
     }
 
     /// Answers the macro calls of unit `index` as when the unit is read. `built` has all that it depends on.
-    pub fn answering(p: *const Plan, a: A, built: []const ?*const Crate, index: usize) !?@import("names/proc.zig").Expander {
+    pub fn answering(
+        p: *const Plan,
+        a: A,
+        built: []const ?*const Crate,
+        index: usize,
+    ) !?@import("names/proc.zig").Expander {
         var u = p.units[index];
         const given = try p.scripted(a, &u, index);
         return p.expander(a, built, index, u, given);
@@ -669,10 +736,13 @@ pub const Plan = struct {
     /// Reads only what `index` depends on, so any thread can ask once those are built.
     fn options(p: *Plan, s: anytype, index: usize, id: usize, read: Read) !names.Options {
         var u = p.units[index];
-        if (s.triple.len != 0 and !std.mem.eql(u8, s.triple, u.triple)) return error.UnitOfAnotherSystem;
+        if (s.triple.len != 0 and !mem.eql(u8, s.triple, u.triple)) return error.UnitOfAnotherSystem;
         // A face has no code, so of its configuration only what its whole session agrees on counts.
         if (index < p.faces.len) if (p.faces[index]) |source| return .{
-            .cfg = .{ .values = try s.a.dupe(cfg.Value, &.{.{ .key = "target_pointer_width", .value = try @import("package/cfg.zig").pointerWidth(u.triple) }}) },
+            .cfg = .{ .values = try s.a.dupe(
+                cfg.Value,
+                &.{.{ .key = "target_pointer_width", .value = try @import("package/cfg.zig").pointerWidth(u.triple) }},
+            ) },
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
             .file = u.root,
@@ -685,29 +755,38 @@ pub const Plan = struct {
             .proc_macro_target = u.target.kind == .proc_macro,
         };
         const given = try p.scripted(s.a, &u, index);
-        if (given == null) if (u.build_script) |script| for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
+        if (given == null) {
+            if (u.build_script) |script| for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
+        }
         const a = s.a;
-        var deps: std.ArrayList(names.Dependency) = .empty;
+        var deps: ArrayList(names.Dependency) = .empty;
         for (u.dependencies) |dep| {
-            try deps.append(a, .{ .name = dep.extern_name, .crate = p.built[dep.unit] orelse return error.InvalidBuildOrder });
+            try deps.append(a, .{
+                .name = dep.extern_name,
+                .crate = p.built[dep.unit] orelse return error.InvalidBuildOrder,
+            });
         }
         // Cargo passes `--extern proc_macro` for these targets, so 2018 paths need no
         // `extern crate`. Without that library, their uses are reported as unresolved.
         if (u.target.kind == .proc_macro) given: {
-            for (deps.items) |dep| if (std.mem.eql(u8, dep.name, "proc_macro")) break :given;
-            for (s.libraries) |lib| if (std.mem.eql(u8, lib.options.name, "proc_macro")) {
-                try deps.append(a, .{ .name = "proc_macro", .crate = lib });
-                break;
+            for (deps.items) |dep| if (mem.eql(u8, dep.name, "proc_macro")) break :given;
+            for (s.libraries) |lib| {
+                if (mem.eql(u8, lib.options.name, "proc_macro")) {
+                    try deps.append(a, .{ .name = "proc_macro", .crate = lib });
+                    break;
+                }
+            }
+        }
+        var links: ArrayList(Str) = .empty;
+        var link_dirs: ArrayList(Str) = .empty;
+        if (given) |o| {
+            for (o.ordered) |item| switch (item) {
+                .link_lib => |text| try links.append(a, text),
+                .link_search => |text| try link_dirs.append(a, text),
+                .cfg, .env, .err, .metadata, .rerun_path, .rerun_env, .warning, .check_cfg, .link_arg => {},
             };
         }
-        var links: std.ArrayList(Str) = .empty;
-        var link_dirs: std.ArrayList(Str) = .empty;
-        if (given) |o| for (o.ordered) |item| switch (item) {
-            .link_lib => |text| try links.append(a, text),
-            .link_search => |text| try link_dirs.append(a, text),
-            .cfg, .env, .err, .metadata, .rerun_path, .rerun_env, .warning, .check_cfg, .link_arg => {},
-        };
-        const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
+        const env = try a.alloc(builtin.Env, u.env.len);
         for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
         return .{
             .id = @fromBackingInt(@as(u32, @intCast(id))),

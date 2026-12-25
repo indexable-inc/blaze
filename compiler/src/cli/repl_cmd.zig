@@ -7,8 +7,11 @@ const common = @import("../fast/command.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
+const heap = std.heap;
+const mem = std.mem;
 
-pub const flag_usage = "[--session NAME] [--limit SECONDS] [--behavior NAME=VALUE] [--json] [--grant net | audio | fs=ro:PATH | fs=rw:PATH | env=NAME]";
+pub const flag_usage =
+    "[--session NAME] [--limit SECONDS] [--behavior NAME=VALUE] [--json] [--grant net | audio | fs=ro:PATH | fs=rw:PATH | env=NAME]";
 pub const usage = "blaze repl " ++ flag_usage ++ " | blaze repl --launchers DIR";
 const help =
     \\Enter statements and an optional expression. Use rN for result N and undo() to go back. Open delimiters continue a cell.
@@ -55,18 +58,20 @@ pub const Session = struct {
     pub fn close(self: *Session) void {
         self.runtime.deinit();
         if (self.disk) |*d| d.close();
-        self.memory.deinit(std.heap.page_allocator);
+        self.memory.deinit(heap.page_allocator);
     }
 
     pub fn forget(self: *Session, a: A) !void {
         const next = try engine.forget(a, self.snapshot);
-        if (!common.eq(next, self.snapshot)) try self.accept(.{ .snapshot = next, .status = 0, .diagnostics_text = "" });
+        if (!common.eq(next, self.snapshot)) {
+            try self.accept(.{ .snapshot = next, .status = 0, .diagnostics_text = "" });
+        }
     }
 
     pub fn accept(self: *Session, result: engine.Result) !void {
         const snapshot = result.snapshot orelse return;
         if (common.eq(self.snapshot, snapshot)) return;
-        try self.memory.ensureTotalCapacity(std.heap.page_allocator, snapshot.len);
+        try self.memory.ensureTotalCapacity(heap.page_allocator, snapshot.len);
         if (self.disk) |*d| try d.save(snapshot);
         self.memory.clearRetainingCapacity();
         self.memory.appendSliceAssumeCapacity(snapshot);
@@ -80,18 +85,24 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
         return 0;
     }
     inline for (.{ ":complete ", ":help " }) |verb| {
-        if (std.mem.cutPrefix(u8, line, verb)) |raw| {
-            const prefix = std.mem.trim(u8, raw, " \t");
+        if (mem.cutPrefix(u8, line, verb)) |raw| {
+            const prefix = mem.trim(u8, raw, " \t");
             var rows: @import("../project/rows.zig").Rows = .{ .a = a };
             const status = try @import("call.zig").collect(a, io, err, &rows, prefix);
             for (rows.items.items) |row| {
-                if (!std.mem.startsWith(u8, row.crate, prefix)) continue;
-                if (comptime std.mem.eql(u8, verb, ":complete ")) try out.print("{s}\n", .{row.crate}) else try out.print("{s}({s})  {s}  {s}\n", .{ row.crate, row.file, row.code, row.message });
+                if (!mem.startsWith(u8, row.crate, prefix)) continue;
+                if (comptime mem.eql(u8, verb, ":complete ")) {
+                    try out.print("{s}\n", .{row.crate});
+                } else {
+                    try out.print("{s}({s})  {s}  {s}\n", .{ row.crate, row.file, row.code, row.message });
+                }
             }
             return status;
         }
     }
-    if (std.mem.cutPrefix(u8, line, ":sig ")) |path| return @import("sig_cmd.zig").run(a, io, &.{std.mem.trim(u8, path, " \t")}, out, err);
+    if (mem.cutPrefix(u8, line, ":sig ")) |path| {
+        return @import("sig_cmd.zig").run(a, io, &.{mem.trim(u8, path, " \t")}, out, err);
+    }
     try err.writeAll("unknown REPL command. Use :help, :sig PATH or :quit\n");
     return 2;
 }
@@ -105,7 +116,12 @@ pub fn directive(a: A, io: Io, session: *Session, line: S, json: bool, out: *Io.
     var output = Io.Writer.Allocating.init(a);
     var messages = Io.Writer.Allocating.init(a);
     const status = try command(a, io, line, &output.writer, &messages.writer);
-    return emit(.{ .status = status, .output = output.written(), .diagnostics_text = messages.written() }, true, out, err);
+    return emit(
+        .{ .status = status, .output = output.written(), .diagnostics_text = messages.written() },
+        true,
+        out,
+        err,
+    );
 }
 
 pub const Flags = struct {
@@ -135,7 +151,9 @@ pub const Flags = struct {
                 flags.seconds = seconds;
             } else if (common.eq(args[i], "--behavior")) {
                 const spec = args[i + 1];
-                if (!behavior.valid(spec)) return common.diagnose("invalid --behavior {s}. {s}", .{ spec, behavior.usage });
+                if (!behavior.valid(spec)) {
+                    return common.diagnose("invalid --behavior {s}. {s}", .{ spec, behavior.usage });
+                }
                 try behaviors.append(a, spec);
             } else if (common.eq(args[i], "--grant")) {
                 try grants.appendSlice(a, args[i..][0..2]);
@@ -155,7 +173,8 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
         try out.print("Wrote {d} launchers\n", .{n});
         return 0;
     }
-    const given = try @import("eval_cmd.zig").parseFlags(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
+    const given = try @import("eval_cmd.zig").parseFlags(a, args) orelse
+        return common.diagnose("usage: " ++ usage, .{});
     const flags = given.flags;
     var session = try Session.open(a, io, flags.session);
     defer session.close();
@@ -165,10 +184,10 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
     while (true) {
         try out.flush();
         try err.flush();
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = heap.ArenaAllocator.init(heap.page_allocator);
         defer arena.deinit();
         const temp = arena.allocator();
-        const line = std.mem.trim(u8, try input.next(temp) orelse break, " \t\r\n");
+        const line = mem.trim(u8, try input.next(temp) orelse break, " \t\r\n");
         if (line.len == 0) continue;
         if (line[0] == ':') {
             const code = try directive(temp, io, &session, line, flags.json, out, err);
@@ -210,7 +229,7 @@ test "repl accepts only published snapshots across cell arenas" {
 
 test "repl accepts behavior overrides and explicit grants" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const flags = (try Flags.parse(a, &.{ "--json", "--session", "notes", "--behavior", "wrap=off" })).?;
@@ -224,7 +243,7 @@ test "repl accepts behavior overrides and explicit grants" {
 
 test "repl JSON reports edits separately and omits private session data" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);

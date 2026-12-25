@@ -11,6 +11,7 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 
 pub const End = @import("../code/dispatch.zig").End;
+const ArrayList = std.ArrayList;
 
 /// The item whose instance ends a `t`. One argument more than `drop_glue` has marks a shell, so no
 /// written item has the same name.
@@ -28,6 +29,7 @@ pub fn expand(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End) !
 
 /// `open`: the types can name parameters, and a part whose type is one owes what only the caller knows.
 pub const Form = enum { closed, open };
+
 pub fn expandAs(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End, form: Form) !g.Body {
     const drop = b.blocks[0].terminator.drop;
     const path = b.projection(drop.place);
@@ -102,14 +104,14 @@ const Glue = struct {
     local: g.Local,
     form: Form,
     /// To the value.
-    path: std.ArrayList(g.Projection) = .empty,
-    targets: std.ArrayList(g.Target) = .empty,
-    locals: std.ArrayList(g.LocalInfo) = .empty,
-    blocks: std.ArrayList(g.BlockInfo) = .empty,
-    projections: std.ArrayList(g.Projection) = .empty,
-    operands: std.ArrayList(g.Operand) = .empty,
-    statements: std.ArrayList(g.Statement) = .empty,
-    origins: std.ArrayList(Origin) = .empty,
+    path: ArrayList(g.Projection) = .empty,
+    targets: ArrayList(g.Target) = .empty,
+    locals: ArrayList(g.LocalInfo) = .empty,
+    blocks: ArrayList(g.BlockInfo) = .empty,
+    projections: ArrayList(g.Projection) = .empty,
+    operands: ArrayList(g.Operand) = .empty,
+    statements: ArrayList(g.Statement) = .empty,
+    origins: ArrayList(Origin) = .empty,
     unit: ?g.Local = null,
 
     fn destructor(s: *Glue, solver: anytype, t: ty.Ty) !?ty.Ty {
@@ -117,10 +119,12 @@ const Glue = struct {
         const args = try s.ts.list(&.{.of(.ty, t)});
         if (try solver.selectImpl(tr, args) == null) return null;
         const id = try dropMethod(s.ts, solver.q, tr);
-        if (comptime @hasDecl(@TypeOf(solver.*), "provider")) if (s.form == .open) {
-            const from = try solver.provider(id, args) orelse return error.GapMissingDestructorImpl;
-            return try s.ts.make(.{ .fn_def = .{ .def = from.def, .args = from.args } });
-        };
+        if (comptime @hasDecl(@TypeOf(solver.*), "provider")) {
+            if (s.form == .open) {
+                const from = try solver.provider(id, args) orelse return error.GapMissingDestructorImpl;
+                return try s.ts.make(.{ .fn_def = .{ .def = from.def, .args = from.args } });
+            }
+        }
         const inst = try types.select.resolveInstance(solver, id, args);
         if (inst.def == id) {
             const node = solver.q.node(id);
@@ -130,7 +134,10 @@ const Glue = struct {
     }
 
     fn callee(s: *Glue, function: ty.Ty, t: ty.Ty) !Callee {
-        return .{ .item = function, .receiver = try s.ts.make(.{ .ref = .{ .ty = t, .mutability = .mut, .region = .re_erased } }) };
+        return .{
+            .item = function,
+            .receiver = try s.ts.make(.{ .ref = .{ .ty = t, .mutability = .mut, .region = .re_erased } }),
+        };
     }
 
     /// What ends a part of type `t`, or null when it owes nothing.
@@ -140,10 +147,16 @@ const Glue = struct {
     }
 
     fn list(s: *Glue, solver: anytype, args: []const ty.Arg) ![]const Field {
-        var out: std.ArrayList(Field) = .empty;
-        for (args, 0..) |arg, i| if (try s.part(solver, arg.term())) |end| {
-            try out.append(s.a, .{ .variant = 0, .projection = .{ .field = .{ .index = @intCast(i), .ty = arg.term() } }, .end = end });
-        };
+        var out: ArrayList(Field) = .empty;
+        for (args, 0..) |arg, i| {
+            if (try s.part(solver, arg.term())) |end| {
+                try out.append(s.a, .{
+                    .variant = 0,
+                    .projection = .{ .field = .{ .index = @intCast(i), .ty = arg.term() } },
+                    .end = end,
+                });
+            }
+        }
         return out.items;
     }
 
@@ -155,7 +168,10 @@ const Glue = struct {
             // A pattern restricts the values of a type, not its ownership.
             .pattern => |v| return s.plan(solver, v.ty, end),
             .tuple => |tuple| return .{ .fields = try s.list(solver, ts.items(tuple.elems)) },
-            inline .closure, .coroutine_closure => |closure| return .{ .fields = try s.list(solver, ts.items(try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args))) },
+            inline .closure, .coroutine_closure => |closure| return .{ .fields = try s.list(
+                solver,
+                ts.items(try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args)),
+            ) },
             .array => |array| {
                 const last = try s.part(solver, array.elem) orelse return .{};
                 const n = ts.get(array.len);
@@ -163,7 +179,10 @@ const Glue = struct {
                 if (n != .ct_int or n.ct_int.w2 | n.ct_int.w3 != 0) return error.GapDropArrayLength;
                 return if (n.ct_int.w0 | n.ct_int.w1 == 0) .{} else .{ .array = .{ .len = array.len, .end = last } };
             },
-            .slice => |slice| return if (try s.part(solver, slice.elem)) |last| .{ .array = .{ .len = null, .end = last } } else .{},
+            .slice => |slice| return if (try s.part(solver, slice.elem)) |last|
+                .{ .array = .{ .len = null, .end = last } }
+            else
+                .{},
             .adt => |adt| {
                 var p: Plan = .{};
                 const info = try solver.q.adt(adt.def);
@@ -177,17 +196,25 @@ const Glue = struct {
                 }
                 if (try s.destructor(solver, t)) |method| p.method = try s.callee(method, t);
                 if (info.kind == .union_) return p;
-                var fields: std.ArrayList(Field) = .empty;
-                for (info.variants, 0..) |variant, v| for (variant.fields, 0..) |id, i| {
-                    var ft = try types.fold.subst(ts, try solver.q.typeOf(id), adt.args);
-                    // A step into the field reads this type, so it must be the one that the field has.
-                    if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) if (ts.flags(ft).has_alias) {
-                        _ = try solver.normalize(&ft);
-                    };
-                    var last = try s.part(solver, ft) orelse continue;
-                    last.loose = info.repr.pack != null;
-                    try fields.append(s.a, .{ .variant = @intCast(v), .projection = .{ .field = .{ .index = @intCast(i), .ty = ft } }, .end = last });
-                };
+                var fields: ArrayList(Field) = .empty;
+                for (info.variants, 0..) |variant, v| {
+                    for (variant.fields, 0..) |id, i| {
+                        var ft = try types.fold.subst(ts, try solver.q.typeOf(id), adt.args);
+                        // A step into the field reads this type, so it must be the one that the field has.
+                        if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) {
+                            if (ts.flags(ft).has_alias) {
+                                _ = try solver.normalize(&ft);
+                            }
+                        }
+                        var last = try s.part(solver, ft) orelse continue;
+                        last.loose = info.repr.pack != null;
+                        try fields.append(s.a, .{
+                            .variant = @intCast(v),
+                            .projection = .{ .field = .{ .index = @intCast(i), .ty = ft } },
+                            .end = last,
+                        });
+                    }
+                }
                 p.fields = fields.items;
                 if (p.fields.len != 0) {
                     if (info.kind == .enum_) p.tag = .prim(info.repr.int orelse .isize);
@@ -236,9 +263,11 @@ const Glue = struct {
         const p = try s.place();
         var out = next;
         out.target = try s.call(p, end, next.target, next.unwind, false);
-        if (earlier) if (try s.cleanupTail(next.unwind)) |target| {
-            out.unwind = .{ .cleanup = try s.call(p, end, target, .terminate, true) };
-        };
+        if (earlier) {
+            if (try s.cleanupTail(next.unwind)) |target| {
+                out.unwind = .{ .cleanup = try s.call(p, end, target, .terminate, true) };
+            }
+        }
         return out;
     }
 
@@ -252,7 +281,17 @@ const Glue = struct {
     fn dispatch(s: *Glue, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
         const d = g.Place.of(try s.temp(t));
         const r = try s.write(d, .{ .discriminant = p });
-        return s.block(.{ .switch_int = .{ .value = .{ .copy = d }, .ty = t, .targets = targets, .otherwise = otherwise, .names = .variants } }, r, cleanup);
+        return s.block(
+            .{ .switch_int = .{
+                .value = .{ .copy = d },
+                .ty = t,
+                .targets = targets,
+                .otherwise = otherwise,
+                .names = .variants,
+            } },
+            r,
+            cleanup,
+        );
     }
 
     fn cleanupTail(s: *Glue, u: g.Unwind) !?g.Block {
@@ -276,6 +315,7 @@ const Glue = struct {
     }
 
     const Loop = struct { head: g.Block, step: g.Block };
+
     fn loop(s: *Glue, cursor: g.Place, current: g.Place, len: g.Operand, done: g.Block, cleanup: bool) !Loop {
         // Advance before calling the element destructor. Its unwind edge
         // resumes at the next element even if the first call panics.
@@ -288,7 +328,16 @@ const Glue = struct {
         const cond = try s.write(more, .{ .binary = .{ .op = .lt, .lhs = index, .rhs = len } });
         const at = s.targets.items.len;
         try s.targets.append(s.a, .{ .value = 1, .block = step });
-        const head = try s.block(.{ .switch_int = .{ .value = .{ .copy = more }, .ty = .bool, .targets = .{ .start = @intCast(at), .len = 1 }, .otherwise = done } }, cond, cleanup);
+        const head = try s.block(
+            .{ .switch_int = .{
+                .value = .{ .copy = more },
+                .ty = .bool,
+                .targets = .{ .start = @intCast(at), .len = 1 },
+                .otherwise = done,
+            } },
+            cond,
+            cleanup,
+        );
         return .{ .head = head, .step = step };
     }
 
@@ -296,10 +345,18 @@ const Glue = struct {
         const cursor = g.Place.of(try s.temp(.usize));
         const current = g.Place.of(try s.temp(.usize));
         const size = if (count == null) g.Place.of(try s.temp(.usize)) else null;
-        const len: g.Operand = if (count) |n| .{ .constant = .{ .ty = .usize, .value = .{ .term = n } } } else .{ .copy = size.? };
+        const len: g.Operand = if (count) |n|
+            .{ .constant = .{ .ty = .usize, .value = .{ .term = n } } }
+        else
+            .{ .copy = size.? };
         const main = try s.loop(cursor, current, len, tail.target, false);
         const panic = if (try s.cleanupTail(tail.unwind)) |dest| try s.loop(cursor, current, len, dest, true) else null;
-        const element = try s.prepend(&.{.{ .index = current.local }}, end, .{ .target = main.head, .unwind = if (panic) |u| .{ .cleanup = u.head } else tail.unwind }, panic != null);
+        const element = try s.prepend(
+            &.{.{ .index = current.local }},
+            end,
+            .{ .target = main.head, .unwind = if (panic) |u| .{ .cleanup = u.head } else tail.unwind },
+            panic != null,
+        );
         s.blocks.items[@backingInt(main.step)].terminator = .{ .goto = element.target };
         if (panic) |u| s.blocks.items[@backingInt(u.step)].terminator = .{ .goto = element.unwind.cleanup };
         var init = try s.write(cursor, .{ .use = try s.literal(0) });
@@ -324,7 +381,9 @@ const Glue = struct {
         var normal: g.Range = .{ .start = @intCast(s.targets.items.len) };
         var panic: g.Range = .{};
         if (p.tag != null) {
-            for (p.fields, 0..) |field, i| normal.len += @intFromBool(i == 0 or p.fields[i - 1].variant != field.variant);
+            for (p.fields, 0..) |field, i| {
+                normal.len += @intFromBool(i == 0 or p.fields[i - 1].variant != field.variant);
+            }
             panic = .{ .start = normal.start + normal.len, .len = if (fallback != null) normal.len else 0 };
             try s.targets.resize(s.a, panic.start + panic.len);
         }
@@ -345,7 +404,9 @@ const Glue = struct {
             if (p.tag != null) {
                 slot -= 1;
                 s.targets.items[normal.start + slot] = .{ .value = v, .block = branch.target };
-                if (fallback != null) s.targets.items[panic.start + slot] = .{ .value = v, .block = branch.unwind.cleanup };
+                if (fallback != null) {
+                    s.targets.items[panic.start + slot] = .{ .value = v, .block = branch.unwind.cleanup };
+                }
             } else next = branch;
         }
         if (p.tag) |tag| {
@@ -380,6 +441,7 @@ const Fixture = struct {
     pub fn closure(_: *Fixture, _: Def) !query.Callable {
         return error.InvalidFixture;
     }
+
     pub fn selectImpl(s: *Fixture, _: Def, args: ty.Ty) !?types.select.Instance {
         const id = s.ts.get(s.ts.items(args)[0].term()).adt.def;
         return .{ .def = if (id == root) parent_impl else leaf_impl, .args = .no_args };
@@ -389,48 +451,87 @@ const Fixture = struct {
         pub fn callable(_: Q, _: Def) !query.Callable {
             return error.InvalidFixture;
         }
+
         pub fn coroutine(_: Q, _: Def) !query.Coroutine {
             return error.InvalidFixture;
         }
+
         variants: bool = false,
         field_ty: ty.Ty,
         ts: ty.Types,
+
         pub fn node(_: Q, _: Def) @import("../syntax/tree.zig").Node {
             return .{ .stmt_empty = .{} };
         }
+
         pub fn signature(q: Q, id: Def) !query.Signature {
             const self_ty = try q.ts.make(.{ .param = .{ .index = 0, .name = .empty } });
-            const input = if (id == method) try q.ts.make(.{ .ref = .{ .ty = self_ty, .region = .re_erased, .mutability = .mut } }) else q.field_ty;
+            const input = if (id == method)
+                try q.ts.make(.{ .ref = .{ .ty = self_ty, .region = .re_erased, .mutability = .mut } })
+            else
+                q.field_ty;
             const terms = try q.ts.list(&.{ .of(.ty, input), .of(.ty, .unit) });
-            return .{ .sig = try q.ts.make(.{ .sig = .{ .tys = terms, .flags = .{}, .abi = .empty } }), .regions = 0, .has_self = true, .constness = .not };
+            return .{
+                .sig = try q.ts.make(.{ .sig = .{ .tys = terms, .flags = .{}, .abi = .empty } }),
+                .regions = 0,
+                .has_self = true,
+                .constness = .not,
+            };
         }
 
         pub fn lang(_: Q, comptime _: query.LangItem) ?Def {
             return tr;
         }
+
         pub fn kind(_: Q, id: Def) @import("../names/defs.zig").Kind {
             return if (id == tr) .trait else .assoc_fn;
         }
+
         pub fn name(_: Q, _: Def) @import("../ids.zig").Symbol {
             return .empty;
         }
+
         pub fn parent(_: Q, _: Def) ?Def {
             return tr;
         }
+
         pub fn trait(_: Q, _: Def) !*const query.Trait {
             return comptime &.{ .items = &.{ Def.fromRaw(15), method }, .flags = .{} };
         }
+
         pub fn impl(_: Q, id: Def) !*const query.Impl {
-            if (id == parent_impl) return comptime &.{ .trait = null, .self = .unit, .items = &.{outer}, .has_defaults = false };
+            if (id == parent_impl) {
+                return comptime &.{ .trait = null, .self = .unit, .items = &.{outer}, .has_defaults = false };
+            }
             return comptime &.{ .trait = null, .self = .unit, .items = &.{inner}, .has_defaults = false };
         }
+
         pub fn generics(_: Q, _: Def) !*const query.Generics {
-            return comptime &.{ .parent = null, .own = &.{.{ .sort = .ty, .name = .empty, .def = .none }}, .start = 0, .has_self = true, .late_regions = 0 };
+            return comptime &.{
+                .parent = null,
+                .own = &.{.{ .sort = .ty, .name = .empty, .def = .none }},
+                .start = 0,
+                .has_self = true,
+                .late_regions = 0,
+            };
         }
+
         pub fn adt(q: Q, id: Def) !*const query.Adt {
             if (q.variants and id == root) return comptime &.{ .kind = .enum_, .variants = &.{
-                .{ .def = Def.fromRaw(13), .constructor = null, .shape = .unit, .fields = &.{}, .discriminant = .previous_plus_one },
-                .{ .def = Def.fromRaw(14), .constructor = null, .shape = .record, .fields = &.{Def.fromRaw(9)}, .discriminant = .previous_plus_one },
+                .{
+                    .def = Def.fromRaw(13),
+                    .constructor = null,
+                    .shape = .unit,
+                    .fields = &.{},
+                    .discriminant = .previous_plus_one,
+                },
+                .{
+                    .def = Def.fromRaw(14),
+                    .constructor = null,
+                    .shape = .record,
+                    .fields = &.{Def.fromRaw(9)},
+                    .discriminant = .previous_plus_one,
+                },
             }, .repr = .{} };
             if (id == root) return comptime &.{ .kind = .struct_, .variants = &.{.{
                 .def = root,
@@ -447,6 +548,7 @@ const Fixture = struct {
                 .discriminant = .previous_plus_one,
             }}, .repr = .{} };
         }
+
         pub fn typeOf(q: Q, id: Def) !ty.Ty {
             return if (id == Def.fromRaw(10)) .bool else q.field_ty;
         }
@@ -462,7 +564,10 @@ test "rust.mono destructor resolves impl and calls the function of each field on
     try ts.global.init(a);
     const root = try ts.make(.{ .adt = .{ .def = Fixture.root, .args = .no_args } });
     const leaf = try ts.make(.{ .adt = .{ .def = Fixture.leaf, .args = .no_args } });
-    const o: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) }, .token = @fromBackingInt(0) };
+    const o: Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) },
+        .token = @fromBackingInt(0),
+    };
     const end: g.Block = @fromBackingInt(1);
     const b: g.Body = .{
         .phase = .lowered,
@@ -470,10 +575,17 @@ test "rust.mono destructor resolves impl and calls the function of each field on
         .args = 1,
         .locals = &.{ .{ .ty = .unit, .mutable = true, .origin = o }, .{ .ty = root, .mutable = false, .origin = o } },
         .blocks = &.{
-            .{ .origin = o, .statements = .{ .len = 1 }, .terminator = .{ .drop = .{ .place = .of(@fromBackingInt(1)), .target = end, .unwind = .resume_ } } },
+            .{
+                .origin = o,
+                .statements = .{ .len = 1 },
+                .terminator = .{ .drop = .{ .place = .of(@fromBackingInt(1)), .target = end, .unwind = .resume_ } },
+            },
             .{ .origin = o, .statements = .{}, .terminator = .return_ },
         },
-        .statements = &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .constant = .{ .ty = .unit, .value = .zero_sized } } } } }},
+        .statements = &.{.{ .assign = .{
+            .place = .of(.ret),
+            .value = .{ .use = .{ .constant = .{ .ty = .unit, .value = .zero_sized } } },
+        } }},
         .statement_origins = &.{o},
         .targets = &.{},
         .operands = &.{},
@@ -502,7 +614,11 @@ test "rust.mono destructor resolves impl and calls the function of each field on
             try t.expectEqual(field, out.projection(borrow.place)[0].field.index);
             next = invoke.target.?;
         }
-        if (cleanup) try t.expect(out.blocks[@backingInt(next)].terminator == .unwind_resume) else try t.expectEqual(end, next);
+        if (cleanup) {
+            try t.expect(out.blocks[@backingInt(next)].terminator == .unwind_resume);
+        } else {
+            try t.expectEqual(end, next);
+        }
     }
     const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 100000, .w1 = 0, .w2 = 0, .w3 = 0 } });
     const list = try ts.make(.{ .array = .{ .elem = leaf, .len = len } });

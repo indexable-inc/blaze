@@ -10,6 +10,9 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
 pub const length = @import("../layout/query.zig").length;
+const heap = std.heap;
+const math = std.math;
+const testing = std.testing;
 
 pub fn shape(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) anyerror!layout.Extent {
     const arr = ts.get(t).array;
@@ -36,7 +39,11 @@ pub const Index = union(enum) {
         } else if (c.ts.tag(t) != .array) return error.GapIndexProjection;
         switch (p) {
             .index => |local| {
-                if (@backingInt(local) >= c.body.locals.len or c.body.locals[@backingInt(local)].ty != ty.Ty.prim(.usize)) return error.InvalidIndex;
+                if (@backingInt(local) >= c.body.locals.len or
+                    c.body.locals[@backingInt(local)].ty != ty.Ty.prim(.usize))
+                {
+                    return error.InvalidIndex;
+                }
                 return .{ .dynamic = local };
             },
             .constant_index => |idx| {
@@ -49,6 +56,7 @@ pub const Index = union(enum) {
             else => return error.InvalidIndex,
         }
     }
+
     /// `len` is the length of the slice, which only an index from its end reads.
     pub fn address(index: Index, c: *C, base: V, elem: ty.Ty, len: anytype) !V {
         const i = switch (index) {
@@ -67,7 +75,9 @@ pub fn forward(c: *C, tmp: g.Local, rest: []const g.Statement) !bool {
     if (rest.len < 3 or rest[0] != .assign or rest[1] != .assign) return false;
     const first = rest[0].assign;
     const last = rest[1].assign;
-    if (first.place.local != tmp or first.place.path.len != 0 or first.value != .use or last.value != .use) return false;
+    if (first.place.local != tmp or first.place.path.len != 0 or first.value != .use or last.value != .use) {
+        return false;
+    }
     const local = @backingInt(tmp);
     if (local <= c.body.args or local >= c.body.locals.len) return false;
     const t = c.body.locals[local].ty;
@@ -85,7 +95,14 @@ pub fn forward(c: *C, tmp: g.Local, rest: []const g.Statement) !bool {
     var death: usize = 2;
     if (rest[death] == .assign) {
         const unit = rest[death].assign;
-        if (unit.place.path.len != 0 or unit.place.local == tmp or unit.value != .use or unit.value.use != .constant or unit.value.use.constant.ty != ty.Ty.unit) return false;
+        if (unit.place.path.len != 0 or
+            unit.place.local == tmp or
+            unit.value != .use or
+            unit.value.use != .constant or
+            unit.value.use.constant.ty != ty.Ty.unit)
+        {
+            return false;
+        }
         death += 1;
     }
     if (death == rest.len or rest[death] != .storage_dead or rest[death].storage_dead != tmp) return false;
@@ -122,7 +139,9 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
     const b = c.b;
     switch (r) {
         .aggregate => |ag| {
-            if (ag.kind != .array or !try interchangeable(c.ts, ag.kind.array, arr.elem) or ag.fields.len != n) return error.InvalidArrayAggregate;
+            if (ag.kind != .array or !try interchangeable(c.ts, ag.kind.array, arr.elem) or ag.fields.len != n) {
+                return error.InvalidArrayAggregate;
+            }
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             const size = (try values.layoutOf(c.ts, c.records, arr.elem)).size;
             const types = try b.allocator.alloc(ty.Ty, fields.len);
@@ -133,16 +152,25 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
                 t.* = arr.elem;
                 off.* = i * size;
             }
-            if (shape_info.size > std.math.maxInt(u24)) return error.ArrayOffsetTooLarge;
+            if (shape_info.size > math.maxInt(u24)) return error.ArrayOffsetTooLarge;
             try values.aggregate(c, dest, fields, types, offsets);
         },
         .repeat => |rep| {
-            if (!try interchangeable(c.ts, try c.operandType(rep.value), arr.elem) or try length(c.ts, rep.len) != n) return error.InvalidRepeat;
+            if (!try interchangeable(c.ts, try c.operandType(rep.value), arr.elem) or try length(c.ts, rep.len) != n) {
+                return error.InvalidRepeat;
+            }
             const size = (try values.layoutOf(c.ts, c.records, arr.elem)).size;
             const v = try values.read(c, rep.value);
             if (n == 0 or size == 0) return;
             if (v == .word and size <= 8 and !places.records_api.nominal(c.ts, arr.elem))
-                return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, .{});
+                return transferBytes(
+                    c,
+                    base,
+                    @intCast(size),
+                    try b.constU64(n * size),
+                    .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) },
+                    .{},
+                );
             // Let the normal store encode the first element, including any tag.
             try values.store(c, arr.elem, base, 0, v);
             if (n * size <= short) {
@@ -152,8 +180,14 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             // Hold a whole element in a register if it fits. Otherwise the
             // overlapping copy must read what earlier iterations wrote.
             const unit = unitOf(size);
-            const source: Source = if (unit == size) .{ .fill = try places.loadWord(b, base, 0, unit) } else .{ .copy = base };
-            try loopBytes(c, try b.add(base, try b.constU64(size)), unit, try b.constU64((n - 1) * size), source, .{ .ascending = true });
+            const source: Source = if (unit == size)
+                .{ .fill = try places.loadWord(b, base, 0, unit) }
+            else
+                .{ .copy = base };
+            try loopBytes(c, try b.add(
+                base,
+                try b.constU64(size),
+            ), unit, try b.constU64((n - 1) * size), source, .{ .ascending = true });
         },
         .use => |op| {
             const src = switch (op) {
@@ -199,6 +233,7 @@ pub const Manner = struct {
 
 /// Up to here a length that is known makes no loop.
 const short = 128;
+
 pub fn isShort(b: *ssa.SsaBuilder, bytes: V) bool {
     return if (known(b, bytes)) |size| size <= short else false;
 }
@@ -209,9 +244,13 @@ pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Ma
     if (!how.each) if (known(b, bytes)) |size| if (size <= short) return switch (source) {
         .copy => |from| moveBytes(c, dest, from, size),
         // The builder writes a run of constant bytes in words.
-        .fill => |value| if (size / unit > 16 and !(unit == 1 and known(b, value) != null)) loopBytes(c, dest, unit, bytes, source, how) else {
+        .fill => |value| if (size / unit > 16 and !(unit == 1 and known(b, value) != null))
+            loopBytes(c, dest, unit, bytes, source, how)
+        else {
             var at: u32 = 0;
-            while (at < size) : (at += unit) try (places.Home{ .base = dest, .offset = at, .size = unit }).store(b, value);
+            while (at < size) : (at += unit) {
+                try (places.Home{ .base = dest, .offset = at, .size = unit }).store(b, value);
+            }
         },
     };
     return loopBytes(c, dest, unit, bytes, source, how);
@@ -229,7 +268,7 @@ fn moveBytes(c: *C, dest: V, src: V, size: u64) !void {
         var at: u32 = 0;
         var n: usize = 0;
         while (at < size) : (n += 1) {
-            const unit: u8 = @intCast(@min(8, std.math.floorPowerOfTwo(u64, size - at)));
+            const unit: u8 = @intCast(@min(8, math.floorPowerOfTwo(u64, size - at)));
             if (loads) {
                 held[n] = try (places.Home{ .base = src, .offset = at, .size = unit }).load(c.b);
             } else try (places.Home{ .base = dest, .offset = at, .size = unit }).store(c.b, held[n]);
@@ -274,10 +313,17 @@ fn runBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner, dow
     const offset = if (down) try b.sub(bytes, next) else i;
     const v = switch (source) {
         .fill => |value| value,
-        .copy => |base| if (how.each) try b.atomicLoad(try values.unitType(unit), try b.add(base, offset)) else try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
+        .copy => |base| if (how.each)
+            try b.atomicLoad(try values.unitType(unit), try b.add(base, offset))
+        else
+            try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
     };
     const to = try b.add(dest, offset);
-    if (how.each) try b.atomicStore(try values.unitType(unit), to, v) else try (places.Home{ .base = to, .size = unit }).store(b, v);
+    if (how.each) {
+        try b.atomicStore(try values.unitType(unit), to, v);
+    } else {
+        try (places.Home{ .base = to, .size = unit }).store(b, v);
+    }
     try b.writeVar(var_id, head, next);
     try b.branch(try b.cmp(.cmp_ult, next, bytes), head, exit);
 }
@@ -290,8 +336,11 @@ pub fn equalBytes(c: *C, x: V, y: V, size: u64) !V {
         var differ = try b.constU64(0);
         var at: u64 = 0;
         while (at < size) {
-            const unit = @min(word, std.math.floorPowerOfTwo(u64, size - at));
-            differ = try b.bitOr(differ, try b.bitXor(try unitAt(c, x, try b.constU64(at), unit), try unitAt(c, y, try b.constU64(at), unit)));
+            const unit = @min(word, math.floorPowerOfTwo(u64, size - at));
+            differ = try b.bitOr(
+                differ,
+                try b.bitXor(try unitAt(c, x, try b.constU64(at), unit), try unitAt(c, y, try b.constU64(at), unit)),
+            );
             at += unit;
         }
         return b.cmp(.cmp_eq, differ, try b.constU64(0));
@@ -320,7 +369,7 @@ fn unitAt(c: *C, base: V, offset: V, size: u64) !V {
 
 test "rust.code array aggregate repeat indexed mutation and copy" {
     const native = @import("native_test.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -331,7 +380,10 @@ test "rust.code array aggregate repeat indexed mutation and copy" {
     for ([_]ty.Prim{ .u8, .u16, .u32, .u64, .f32, .f64 }) |prim| {
         const elem = ty.Ty.prim(prim);
         const arr = try ts.make(.{ .array = .{ .elem = elem, .len = len } });
-        var body = try native.parse(a, "2 u64 u64 u64 bool usize u64 u64; 3 lt 1 2; 4 cast 3; 5 copy 1; 5 copy 2; 6 copy 5; 0 copy 6; ret");
+        var body = try native.parse(
+            a,
+            "2 u64 u64 u64 bool usize u64 u64; 3 lt 1 2; 4 cast 3; 5 copy 1; 5 copy 2; 6 copy 5; 0 copy 6; ret",
+        );
         const locals = try a.dupe(g.LocalInfo, body.locals);
         body.locals = locals;
         for (locals[0..3]) |*l| l.ty = elem;
@@ -339,7 +391,10 @@ test "rust.code array aggregate repeat indexed mutation and copy" {
         locals[6].ty = arr;
         const statements = try a.dupe(g.Statement, body.statements);
         body.statements = statements;
-        body.projections = &.{ .{ .constant_index = .{ .min_len = 2, .offset = 1, .from_end = true } }, .{ .index = @fromBackingInt(4) } };
+        body.projections = &.{
+            .{ .constant_index = .{ .min_len = 2, .offset = 1, .from_end = true } },
+            .{ .index = @fromBackingInt(4) },
+        };
         statements[2].assign.value = .{ .repeat = .{ .value = .{ .copy = .of(@fromBackingInt(1)) }, .len = len } };
         statements[3].assign.place.path.len = 1;
         statements[5].assign.value.use.copy.path = .{ .start = 1, .len = 1 };
@@ -354,7 +409,7 @@ test "rust.code array aggregate repeat indexed mutation and copy" {
 test "rust.code by-value array parameters and indirect returns share no writable storage" {
     const native = @import("native_test.zig");
     const calling = @import("../../codegen/tests/calling.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -366,7 +421,11 @@ test "rust.code by-value array parameters and indirect returns share no writable
     for ([_]u32{ 1, 2, 3, 31, 129 }) |n| {
         const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
         const arr = try ts.make(.{ .array = .{ .elem = word, .len = len } });
-        const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, arr), .of(.ty, word), .of(.ty, arr) }), .abi = .empty, .flags = .{} } });
+        const sig = try ts.make(.{ .sig = .{
+            .tys = try ts.list(&.{ .of(.ty, arr), .of(.ty, word), .of(.ty, arr) }),
+            .abi = .empty,
+            .flags = .{},
+        } });
         var caller = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; goto 1; 0 sub 3 4; ret");
         var callee = try native.parse(a, "2 u64 u64 u64; 1 copy 2; 0 copy 1; ret");
         const locals = try a.dupe(g.LocalInfo, caller.locals);
@@ -391,7 +450,13 @@ test "rust.code by-value array parameters and indirect returns share no writable
         const blocks = try a.dupe(g.BlockInfo, caller.blocks);
         caller.blocks = blocks;
         caller.operands = &.{ .{ .copy = .of(@fromBackingInt(3)) }, .{ .copy = .of(@fromBackingInt(2)) } };
-        blocks[0].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .len = 2 }, .dest = .of(@fromBackingInt(4)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
+        blocks[0].terminator = .{ .call = .{
+            .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } },
+            .args = .{ .len = 2 },
+            .dest = .of(@fromBackingInt(4)),
+            .target = @fromBackingInt(1),
+            .unwind = .unreachable_,
+        } };
         var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lower(a, ts, &callee));
         var instances: lower.calls.Instances = .{};
@@ -402,7 +467,7 @@ test "rust.code by-value array parameters and indirect returns share no writable
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
         var bodies: lower.evaluator.Bodies = .{};
         try bodies.put(a, item, &callee);
-        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var scratch = heap.ArenaAllocator.init(testing.allocator);
         defer scratch.deinit();
         var random = std.Random.DefaultPrng.init(n);
         const rng = random.random();
@@ -410,9 +475,16 @@ test "rust.code by-value array parameters and indirect returns share no writable
             defer _ = scratch.reset(.retain_capacity);
             const x = rng.int(u64);
             const y = rng.int(u64);
-            const expected = try lower.evaluator.evalProgram(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, 4096);
-            try std.testing.expectEqual(@as(u128, x -% y), expected);
-            try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+            const expected = try lower.evaluator.evalProgram(
+                scratch.allocator(),
+                ts,
+                &caller,
+                &.{ x, y },
+                &bodies,
+                4096,
+            );
+            try testing.expectEqual(@as(u128, x -% y), expected);
+            try testing.expectEqual(expected, @as(u128, run(x, y)));
         }
     }
 }
@@ -426,9 +498,11 @@ pub fn element(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) 
     if (@import("slices.zig").fat(ts, table, t)) return error.GapUnsizedElement;
     return elem;
 }
+
 fn counts(t: ty.Ty) bool {
     return t == ty.Ty.prim(.isize) or t == ty.Ty.prim(.usize);
 }
+
 pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
     const elem = try element(c.ts, c.records, t);
     if (try c.operandType(lhs) != t or !counts(try c.operandType(rhs))) return error.PointerTypeMismatch;
@@ -436,8 +510,9 @@ pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
     const int = try c.integer(rhs);
     const to = try c.b.add(try c.operand(lhs), try c.b.mul(size, try int.extend(c.b, try c.operand(rhs))));
     // `arith_offset` may wrap around the end of a memory of four gigabytes.
-    return if (c.ts.word() == 4) c.b.bitAnd(to, try c.b.constU64(std.math.maxInt(u32))) else to;
+    return if (c.ts.word() == 4) c.b.bitAnd(to, try c.b.constU64(math.maxInt(u32))) else to;
 }
+
 pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Operand, inside: bool) !void {
     const elem = try element(frame.ts, frame.table, dst.t);
     const src = try frame.pointerOperand(lhs);
@@ -447,19 +522,36 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     const index = try frame.operand(rhs);
     if (!counts(index.t)) return error.PointerTypeMismatch;
     const word: u64 = @truncate(index.bits);
-    const n: i128 = if (index.t != ty.Ty.prim(.isize)) word else if (frame.mem.word == 4) @as(i32, @bitCast(@as(u32, @truncate(word)))) else @as(i64, @bitCast(word));
+    const n: i128 = if (index.t != ty.Ty.prim(.isize))
+        word
+    else if (frame.mem.word == 4)
+        @as(i32, @bitCast(@as(u32, @truncate(word))))
+    else
+        @as(i64, @bitCast(word));
     const bytes = n * (try frame.shape(elem)).size;
-    const to = if (inside and bytes != 0) try frame.mem.offset(base, std.math.cast(i64, bytes) orelse return error.OutOfBounds) else base.wrapping(@truncate(bytes));
+    const to = if (inside and bytes != 0)
+        try frame.mem.offset(base, math.cast(i64, bytes) orelse return error.OutOfBounds)
+    else
+        base.wrapping(@truncate(bytes));
     try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), to);
 }
 
 fn copyType(ts: ty.Types, table: ?*const places.records_api.Table, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
     const elem = try element(ts, table, from);
-    if (try element(ts, table, to) != elem or ts.get(to).ptr.mutability != .mut or count != ty.Ty.prim(.usize)) return error.InvalidCopy;
+    if (try element(ts, table, to) != elem or ts.get(to).ptr.mutability != .mut or count != ty.Ty.prim(.usize)) {
+        return error.InvalidCopy;
+    }
     return elem;
 }
+
 pub fn copyNonoverlapping(c: *C, op: Copy) !void {
-    const elem = try copyType(c.ts, c.records, try c.operandType(op.from), try c.operandType(op.to), try c.operandType(op.count));
+    const elem = try copyType(
+        c.ts,
+        c.records,
+        try c.operandType(op.from),
+        try c.operandType(op.to),
+        try c.operandType(op.count),
+    );
     const size = (try values.layoutOf(c.ts, c.records, elem)).size;
     const b = c.b;
     const src = try c.operand(op.from);
@@ -471,6 +563,7 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
     if (!isShort(b, bytes) and try transfer.called(c, .memcpy, dst, src, bytes)) return;
     try transferBytes(c, dst, unitOf(size), bytes, .{ .copy = src }, .{ .ascending = true });
 }
+
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);
     const from = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
@@ -481,14 +574,14 @@ pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const n = try frame.operand(op.count);
     const elem = try copyType(frame.ts, frame.table, src.t, dst.t, n.t);
     const info = try frame.shape(elem);
-    const bytes = std.math.mul(u64, info.size, @intCast(n.bits)) catch return error.OutOfBounds;
+    const bytes = math.mul(u64, info.size, @intCast(n.bits)) catch return error.OutOfBounds;
     try frame.charge(bytes);
     try frame.mem.copy(to, from, bytes, info.alignment, true);
 }
 
 test "rust.code scaled offsets and zero or one element nonoverlapping copies" {
     const native = @import("native_test.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -499,7 +592,10 @@ test "rust.code scaled offsets and zero or one element nonoverlapping copies" {
     for ([_]ty.Prim{ .u8, .u16, .u32, .u64 }) |prim| {
         const elem = ty.Ty.prim(prim);
         const ptr = try ts.make(.{ .ptr = .{ .ty = elem, .mutability = .mut } });
-        var body = try native.parse(a, "2 u64 u64 u64 bool usize isize u64 u64 u64; 3 lt 1 2; 4 cast 3; 5 cast 3; 6 copy 1; 7 copy 6; 8 copy 2; 7 add 7 5; 0 copy 1; 0 copy 6; ret");
+        var body = try native.parse(
+            a,
+            "2 u64 u64 u64 bool usize isize u64 u64 u64; 3 lt 1 2; 4 cast 3; 5 cast 3; 6 copy 1; 7 copy 6; 8 copy 2; 7 add 7 5; 0 copy 1; 0 copy 6; ret",
+        );
         const locals = try a.dupe(g.LocalInfo, body.locals);
         body.locals = locals;
         for (locals[0..3]) |*l| l.ty = elem;
@@ -516,10 +612,14 @@ test "rust.code scaled offsets and zero or one element nonoverlapping copies" {
         }
         st[4].assign.value.raw_ref.place.path.len = 1;
         st[6].assign.value.binary.op = .offset;
-        st[7] = .{ .copy_nonoverlapping = .{ .from = .{ .copy = .of(@fromBackingInt(8)) }, .to = .{ .copy = .of(@fromBackingInt(7)) }, .count = .{ .copy = .of(@fromBackingInt(4)) } } };
+        st[7] = .{ .copy_nonoverlapping = .{
+            .from = .{ .copy = .of(@fromBackingInt(8)) },
+            .to = .{ .copy = .of(@fromBackingInt(7)) },
+            .count = .{ .copy = .of(@fromBackingInt(4)) },
+        } };
         st[8].assign.value.use.copy = .{ .local = @fromBackingInt(7), .path = .{ .start = 1, .len = 1 } };
         try native.runCases(ts, &body, false);
         st[7].copy_nonoverlapping.from = st[7].copy_nonoverlapping.to;
-        try std.testing.expectError(error.OverlappingCopy, eval.eval(a, ts, &body, &.{ 1, 2 }));
+        try testing.expectError(error.OverlappingCopy, eval.eval(a, ts, &body, &.{ 1, 2 }));
     }
 }

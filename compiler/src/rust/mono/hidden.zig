@@ -1,7 +1,6 @@
 //! What a trait's method hides with `impl Trait` is what the method that `Self` selects returns there.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
-const fold = @import("../types/fold.zig");
 const query = @import("../types/query.zig");
 const hidden = @import("../types/hidden.zig");
 const solving = @import("../types/mod.zig");

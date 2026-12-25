@@ -46,7 +46,21 @@ fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts, kind: query.Coroutin
 
 /// The body of a coroutine, over the tuple of what it captured. `value` is what it runs. That of a
 /// call captured `binds` arguments first, and its body binds them: as `params` for a closure.
-pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, record: *const typed.Closure, at: T, output: T, value: hir.Expr, binds: usize, params: []const hir.Param, overflow: bool, facts: *Facts) !g.Body {
+pub fn body(
+    a: A,
+    ts: ty.Types,
+    q: anytype,
+    h: *const hir.Body,
+    t: *const typed.Typed,
+    record: *const typed.Closure,
+    at: T,
+    output: T,
+    value: hir.Expr,
+    binds: usize,
+    params: []const hir.Param,
+    overflow: bool,
+    facts: *Facts,
+) !g.Body {
     try facts.linear.deferred(record.captures);
     try configure(a, ts, q, facts, record.coroutine orelse return error.GapCoroutineKind, at);
     var view = h.*;
@@ -73,7 +87,10 @@ pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.
         op.* = .{ .move = .of(@fromBackingInt(@as(u32, @intCast(i)))) };
     }
     const c = ts.get(at).coroutine;
-    const value: g.Rvalue = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .len = @intCast(operands.len) } } };
+    const value: g.Rvalue = .{ .aggregate = .{
+        .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } },
+        .fields = .{ .len = @intCast(operands.len) },
+    } };
     return .{
         .phase = .built,
         .owner = h.owner,
@@ -94,7 +111,15 @@ pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.
 /// What an async closure itself does: it moves the arguments into the future, and then lends or gives
 /// what `taken` says. Nothing else is in this body, so `future` in check/constrain.zig relates the lifetimes where the
 /// closure is made and at each call.
-pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure, at: T, o: hir.Origin, facts: *const Facts) !g.Body {
+pub fn call(
+    a: A,
+    ts: ty.Types,
+    h: *const hir.Body,
+    record: *const typed.Closure,
+    at: T,
+    o: hir.Origin,
+    facts: *const Facts,
+) !g.Body {
     const task = &record.task[0];
     const output = ts.items(ts.get(record.signature.sig).sig.tys);
     const made = try @import("../../types/fold.zig").erase(ts, output[output.len - 1].term());
@@ -123,7 +148,10 @@ pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure
             .deref => .deref,
             .field => |index| .{ .field = .{ .index = index, .ty = path[path.len - (from.path.len - k)].field.ty } },
         });
-        const place: g.Place = .{ .local = @fromBackingInt(1), .path = .{ .start = start, .len = @intCast(projections.items.len - start) } };
+        const place: g.Place = .{
+            .local = @fromBackingInt(1),
+            .path = .{ .start = start, .len = @intCast(projections.items.len - start) },
+        };
         if (!lends) {
             std.debug.assert(projections.items.len == whole);
             op.* = if (facts.behavior.get(cap.ty) == .copy) .{ .copy = place } else .{ .move = place };
@@ -131,15 +159,28 @@ pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure
         }
         const temp: g.Local = @fromBackingInt(@as(u32, @intCast(2 + params + i)));
         locals[@backingInt(temp)] = .{ .ty = cap.ty, .mutable = false, .origin = o };
-        statements[i] = .{ .assign = .{ .place = .of(temp), .value = .{ .ref = .{ .region = @fromBackingInt(@as(u32, @intCast(i + 1))), .place = place, .kind = switch (cap.mode.by_ref) {
-            .shared => .shared,
-            .mutable => .mutable,
-            .unique_immutable => .unique_capture,
-        } } } } };
+        statements[i] = .{ .assign = .{
+            .place = .of(temp),
+            .value = .{ .ref = .{
+                .region = @fromBackingInt(@as(u32, @intCast(i + 1))),
+                .place = place,
+                .kind = switch (cap.mode.by_ref) {
+                    .shared => .shared,
+                    .mutable => .mutable,
+                    .unique_immutable => .unique_capture,
+                },
+            } },
+        } };
         op.* = .{ .move = .of(temp) };
     }
     const c = ts.get(made).coroutine;
-    statements[statements.len - 1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .len = @intCast(operands.len) } } } } };
+    statements[statements.len - 1] = .{ .assign = .{
+        .place = .of(.ret),
+        .value = .{ .aggregate = .{
+            .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } },
+            .fields = .{ .len = @intCast(operands.len) },
+        } },
+    } };
     const origins = try a.alloc(hir.Origin, statements.len);
     @memset(origins, o);
     return .{
@@ -147,7 +188,10 @@ pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure
         .owner = record.def,
         .args = @intCast(params + 1),
         .locals = locals,
-        .blocks = try a.dupe(g.BlockInfo, &.{.{ .origin = o, .statements = .{ .len = @intCast(statements.len) }, .terminator = .return_ }}),
+        .blocks = try a.dupe(
+            g.BlockInfo,
+            &.{.{ .origin = o, .statements = .{ .len = @intCast(statements.len) }, .terminator = .return_ }},
+        ),
         .statements = statements,
         .statement_origins = origins,
         .operands = operands,
@@ -163,7 +207,15 @@ pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure
 const machine = @import("../drops/coroutine.zig");
 
 /// How the coroutine `self`, which makes a `payload`, is resumed: `poll` for a task, `next` for `gen`.
-pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payload: T, origin: hir.Origin) !machine.Answer {
+pub fn answer(
+    a: A,
+    ts: ty.Types,
+    q: anytype,
+    facts: *const Facts,
+    self: T,
+    payload: T,
+    origin: hir.Origin,
+) !machine.Answer {
     const task = facts.context != null;
     const yields = try if (task) variant(q, .Pending) else variant(q, .Some);
     const returns = try if (task) variant(q, .Ready) else variant(q, .None);
@@ -174,7 +226,13 @@ pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payl
         else => return error.GapCoroutineAnswer,
     };
     const by = try ts.make(.{ .ref = .{ .ty = self, .mutability = .mut, .region = .re_erased } });
-    const pinned = if (task) try ts.make(.{ .adt = .{ .def = facts.pin orelse return error.GapPinLayout, .args = try ts.list(&.{.of(.ty, by)}) } }) else by;
+    const pinned = if (task)
+        try ts.make(.{ .adt = .{
+            .def = facts.pin orelse return error.GapPinLayout,
+            .args = try ts.list(&.{.of(.ty, by)}),
+        } })
+    else
+        by;
     const path: []const g.Projection = &.{ .{ .field = .{ .index = 0, .ty = by } }, .deref };
     return .{
         .ty = try ts.make(.{ .adt = .{ .def = yields.adt, .args = try ts.list(args) } }),
@@ -189,10 +247,13 @@ pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payl
 }
 
 const Named = struct { adt: ids.Def, variant: machine.Variant };
+
 fn variant(q: anytype, comptime item: query.LangItem) !Named {
     const def = q.lang(item) orelse return error.GapCoroutineAnswer;
     const adt = q.parent(def) orelse return error.GapCoroutineAnswer;
-    for ((try q.adt(adt)).variants, 0..) |v, i| if (v.def == def) return .{ .adt = adt, .variant = .{ .def = adt, .index = @intCast(i) } };
+    for ((try q.adt(adt)).variants, 0..) |v, i| {
+        if (v.def == def) return .{ .adt = adt, .variant = .{ .def = adt, .index = @intCast(i) } };
+    }
     return error.GapCoroutineAnswer;
 }
 

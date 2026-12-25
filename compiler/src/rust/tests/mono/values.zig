@@ -4,28 +4,41 @@ const check = @import("../../check.zig");
 const Session = @import("../../session.zig").Session;
 const S = []const u8;
 const Rows = @import("../programs.zig").Rows;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 
 threadlocal var text: S = "";
-fn read(_: std.mem.Allocator, _: S) !S {
+
+fn read(_: mem.Allocator, _: S) !S {
     return text;
 }
+
 const prelude = @import("../programs.zig").items ++
     \\#[lang="copy"] trait Copy {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
     \\#[lang="panic_fmt"] const fn stop() -> ! { loop {} }
     \\
 ;
 
-fn report(a: std.mem.Allocator, more: S, source: S) !check.Report {
-    text = try std.mem.concat(a, u8, &.{ prelude, more, source });
+fn report(a: mem.Allocator, more: S, source: S) !check.Report {
+    text = try mem.concat(a, u8, &.{ prelude, more, source });
     var s: Session = try .init(a, &.{});
-    const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+    const c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = read,
+        .edition = .rust2024,
+    });
     var db = try s.queries(1);
-    return check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    return check.program(a, testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
 }
 
 /// The codes, in the order of the reports.
-fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !void {
-    const t = std.testing;
+fn expectCodes(a: mem.Allocator, more: S, source: S, want: []const u16) !void {
+    const t = testing;
     errdefer std.debug.print("{s}\n", .{source});
     const found = try report(a, more, source);
     errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
@@ -36,25 +49,35 @@ fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !voi
 }
 
 test "rust.mono a failed associated constant names the dependency and cause" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const found = try report(arena.allocator(), "", "struct Root; impl Root { const SCHEMA: u8 = 1 / 0; } const TABLE: u8 = Root::SCHEMA;");
-    try std.testing.expectEqual(1, found.faults.len);
+    const found = try report(
+        arena.allocator(),
+        "",
+        "struct Root; impl Root { const SCHEMA: u8 = 1 / 0; } const TABLE: u8 = Root::SCHEMA;",
+    );
+    try testing.expectEqual(1, found.faults.len);
     const reason = found.faults[0].reason;
-    try std.testing.expect(std.mem.startsWith(u8, reason, "E0080 "));
-    try std.testing.expect(std.mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
+    try testing.expect(mem.startsWith(u8, reason, "E0080 "));
+    try testing.expect(mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
 }
 
 test "rust.mono every constant and static has a value, used or not" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
     for ([_]struct { []const u16, S }{
-        .{ &.{}, "const A: u8 = 254 + 1; static B: u8 = A; const C: &u8 = &A; const D: (u8, bool) = (A, true); const E: fn() -> u8 = f; fn f() -> u8 { 1 }" },
+        .{
+            &.{},
+            "const A: u8 = 254 + 1; static B: u8 = A; const C: &u8 = &A; const D: (u8, bool) = (A, true); const E: fn() -> u8 = f; fn f() -> u8 { 1 }",
+        },
         .{ &.{80}, "const A: u8 = 255 + 1;" },
         .{ &.{80}, "static A: u8 = 1 / 0;" },
-        .{ &.{80}, "#[lang=\"begin_panic\"] #[rustc_do_not_const_check] const fn begin<M>(m: M) -> ! { report() } fn report() -> ! { loop {} } const A: u8 = begin(\"a\");" },
+        .{
+            &.{80},
+            "#[lang=\"begin_panic\"] #[rustc_do_not_const_check] const fn begin<M>(m: M) -> ! { report() } fn report() -> ! { loop {} } const A: u8 = begin(\"a\");",
+        },
         .{ &.{80}, "const A: &u8 = &(255 + 1);" },
         .{ &.{80}, "const A: usize = [1usize, 2][3];" },
         .{ &.{80}, "const A: () = stop();" },
@@ -73,7 +96,10 @@ test "rust.mono every constant and static has a value, used or not" {
         .{ &.{80}, "const A: &[&[u8]] = &[&[1 / 0]];" },
         .{ &.{80}, "const fn r(n: u32) -> u32 { r(n + 1) } const A: u32 = r(0);" },
         .{ &.{}, "const fn r(n: u32) -> u32 { if n == 0 { 0 } else { r(n - 1) } } const A: u32 = r(120);" },
-        .{ &.{}, "#[repr(u8)] enum E { A = 254, B, C = 0 } enum F { A = E::B as isize, B = -1 } struct S([u8; 2 + 1]); type T = [u8; 1 / 0];" },
+        .{
+            &.{},
+            "#[repr(u8)] enum E { A = 254, B, C = 0 } enum F { A = E::B as isize, B = -1 } struct S([u8; 2 + 1]); type T = [u8; 1 / 0];",
+        },
         .{ &.{80}, "enum E { A = 1 / 0 }" },
         .{ &.{81}, "enum E { A = 1, B = 0, C }" },
         .{ &.{370}, "#[repr(u8)] enum E { A = 255, B }" },
@@ -83,8 +109,14 @@ test "rust.mono every constant and static has a value, used or not" {
         .{ &.{80}, "fn g<const N: u8>() {} fn f() { g::<{ 1 / 0 }>() }" },
         // An address is no value.
         .{ &.{}, "struct N(&'static N); static A: N = N(&B); static B: N = N(&A);" },
-        .{ &.{80}, "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; const A: ! = unsafe { transmute(()) };" },
-        .{ &.{}, "#[rustc_intrinsic] const fn mul_with_overflow<T: Copy>(a: T, b: T) -> (T, bool); const fn m(a: usize, b: usize) -> (usize, bool) { let (x, y) = mul_with_overflow(a as usize, b as usize); (x as usize, y) } const A: (usize, bool) = m(3, 4);" },
+        .{
+            &.{80},
+            "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; const A: ! = unsafe { transmute(()) };",
+        },
+        .{
+            &.{},
+            "#[rustc_intrinsic] const fn mul_with_overflow<T: Copy>(a: T, b: T) -> (T, bool); const fn m(a: usize, b: usize) -> (usize, bool) { let (x, y) = mul_with_overflow(a as usize, b as usize); (x as usize, y) } const A: (usize, bool) = m(3, 4);",
+        },
         .{ &.{}, "const A: u8 = if false { 255 + 1 } else { 0 };" },
         .{ &.{80}, "const A: u8 = if true { 255 + 1 } else { 0 };" },
     }) |case| {
@@ -95,52 +127,86 @@ test "rust.mono every constant and static has a value, used or not" {
 }
 
 test "rust.mono the memory of a constant or static is a value of its type" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
-    const more = "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; union U<T: Copy> { a: (), b: T } impl Copy for u8 {} impl Copy for usize {}" ++
+    const more =
+        "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; union U<T: Copy> { a: (), b: T } impl Copy for u8 {} impl Copy for usize {}" ++
         "#[lang=\"unsize\"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T> {} impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'a T {} " ++
         "#[lang=\"freeze\"] unsafe auto trait Freeze {} impl<T> !Freeze for Cell<T> {} #[lang=\"unsafe_cell\"] struct Cell<T>(T); #[lang=\"maybe_dangling\"] struct Md<T>(T); struct S<T>(T); unsafe impl<T> Sync for S<T> {} static mut M: u8 = 1; static I: u8 = 1; static T: u8 = 2; enum No {} " ++
         "#[repr(u8)] enum E { A = 1, B(No) = 2, C(bool) = 5 } struct P(u8, bool); trait O { fn m(&self); } impl O for bool { fn m(&self) {} } const fn w(x: &'static bool) -> &'static dyn O { x } ";
     for ([_]struct { u16, S, S }{
-        .{ 0, "bool", "1u8" },                                         .{ 80, "bool", "2u8" },
-        .{ 0, "char", "0x10ffffu32" },                                 .{ 80, "char", "0xd800u32" },
-        .{ 0, "[bool; 3]", "[0u8, 1, 0]" },                            .{ 80, "[bool; 3]", "[0u8, 1, 2]" },
-        .{ 0, "E", "[1u8, 9]" },                                       .{ 80, "E", "[2u8, 0]" },
-        .{ 0, "E", "[5u8, 1]" },                                       .{ 80, "E", "[5u8, 7]" },
-        .{ 80, "E", "[3u8, 0]" },                                      .{ 80, "&'static u8", "0usize" },
-        .{ 80, "&'static u8", "8usize" },                              .{ 80, "&'static u32", "&[1u8, 2, 3, 4]" },
-        .{ 0, "&'static ()", "8usize" },                               .{ 80, "&'static ()", "0usize" },
-        .{ 0, "*const u8", "0usize" },                                 .{ 0, "*const u32", "&1u8" },
-        .{ 80, "usize", "&1u8" },                                      .{ 80, "(usize, bool)", "(&1u8, true)" },
-        .{ 80, "fn()", "0usize" },                                     .{ 80, "fn()", "&1u8" },
-        .{ 0, "&'static bool", "&1u8" },                               .{ 80, "&'static bool", "&5u8" },
-        .{ 80, "&'static P", "&[5u8, 5]" },                            .{ 80, "&'static [u8; 2]", "&1u8" },
-        .{ 80, "&'static No", "f as fn()" },                           .{ 80, "S<&'static No>", "&1u8" },
-        .{ 0, "&'static [u8]", "(&[1u8, 2], 2usize)" },                .{ 80, "&'static [u8]", "(&[1u8, 2], 3usize)" },
-        .{ 80, "&'static [bool]", "(&[1u8, 2], 2usize)" },             .{ 80, "&'static [u8]", "(&1u8, 0usize - 1 + 1 + 0x8000_0000_0000_0000)" },
-        .{ 0, "*const [u8]", "(1usize, 0x8000_0000_0000_0000usize)" }, .{ 80, "&'static str", "(&[1u8, 2], 3usize)" },
-        .{ 80, "&'static dyn O", "(&1u8, 0usize)" },                   .{ 80, "*const dyn O", "(&1u8, &1u8)" },
-        .{ 0, "&'static dyn O", "w(&true)" },                          .{ 80, "&'static dyn O", "w(transmute(&3u8))" },
-        .{ 80, "&'static Cell<u8>", "&1u8" },                          .{ 0, "S<Cell<u8>>", "1u8" },
-        .{ 80, "&'static mut u8", "&1u8" },                            .{ 80, "&'static mut [u8; 0]", "&1u8" },
-        .{ 0, "&'static mut [u8; 0]", "8usize" },                      .{ 80, "&'static mut ()", "&raw const I" },
-        .{ 80, "&'static Cell<u8>", "&raw const I" },                  .{ 0, "&'static Cell<()>", "&raw const I" },
-        .{ 0, "&'static mut ()", "&raw mut M" },                       .{ 0, "&'static bool", "&raw const M" },
-        .{ 0, "&'static bool", "&raw const I" },                       .{ 80, "&'static bool", "&raw const T" },
-        .{ 0, "Md<&'static u8>", "8usize" },                           .{ 80, "Md<&'static u8>", "0usize" },
-        .{ 80, "S<u8>", "U::<u8> { a: () }" },                         .{ 0, "S<U<u8>>", "U::<u8> { a: () }" },
+        .{ 0, "bool", "1u8" },
+        .{ 80, "bool", "2u8" },
+        .{ 0, "char", "0x10ffffu32" },
+        .{ 80, "char", "0xd800u32" },
+        .{ 0, "[bool; 3]", "[0u8, 1, 0]" },
+        .{ 80, "[bool; 3]", "[0u8, 1, 2]" },
+        .{ 0, "E", "[1u8, 9]" },
+        .{ 80, "E", "[2u8, 0]" },
+        .{ 0, "E", "[5u8, 1]" },
+        .{ 80, "E", "[5u8, 7]" },
+        .{ 80, "E", "[3u8, 0]" },
+        .{ 80, "&'static u8", "0usize" },
+        .{ 80, "&'static u8", "8usize" },
+        .{ 80, "&'static u32", "&[1u8, 2, 3, 4]" },
+        .{ 0, "&'static ()", "8usize" },
+        .{ 80, "&'static ()", "0usize" },
+        .{ 0, "*const u8", "0usize" },
+        .{ 0, "*const u32", "&1u8" },
+        .{ 80, "usize", "&1u8" },
+        .{ 80, "(usize, bool)", "(&1u8, true)" },
+        .{ 80, "fn()", "0usize" },
+        .{ 80, "fn()", "&1u8" },
+        .{ 0, "&'static bool", "&1u8" },
+        .{ 80, "&'static bool", "&5u8" },
+        .{ 80, "&'static P", "&[5u8, 5]" },
+        .{ 80, "&'static [u8; 2]", "&1u8" },
+        .{ 80, "&'static No", "f as fn()" },
+        .{ 80, "S<&'static No>", "&1u8" },
+        .{ 0, "&'static [u8]", "(&[1u8, 2], 2usize)" },
+        .{ 80, "&'static [u8]", "(&[1u8, 2], 3usize)" },
+        .{ 80, "&'static [bool]", "(&[1u8, 2], 2usize)" },
+        .{ 80, "&'static [u8]", "(&1u8, 0usize - 1 + 1 + 0x8000_0000_0000_0000)" },
+        .{ 0, "*const [u8]", "(1usize, 0x8000_0000_0000_0000usize)" },
+        .{ 80, "&'static str", "(&[1u8, 2], 3usize)" },
+        .{ 80, "&'static dyn O", "(&1u8, 0usize)" },
+        .{ 80, "*const dyn O", "(&1u8, &1u8)" },
+        .{ 0, "&'static dyn O", "w(&true)" },
+        .{ 80, "&'static dyn O", "w(transmute(&3u8))" },
+        .{ 80, "&'static Cell<u8>", "&1u8" },
+        .{ 0, "S<Cell<u8>>", "1u8" },
+        .{ 80, "&'static mut u8", "&1u8" },
+        .{ 80, "&'static mut [u8; 0]", "&1u8" },
+        .{ 0, "&'static mut [u8; 0]", "8usize" },
+        .{ 80, "&'static mut ()", "&raw const I" },
+        .{ 80, "&'static Cell<u8>", "&raw const I" },
+        .{ 0, "&'static Cell<()>", "&raw const I" },
+        .{ 0, "&'static mut ()", "&raw mut M" },
+        .{ 0, "&'static bool", "&raw const M" },
+        .{ 0, "&'static bool", "&raw const I" },
+        .{ 80, "&'static bool", "&raw const T" },
+        .{ 0, "Md<&'static u8>", "8usize" },
+        .{ 80, "Md<&'static u8>", "0usize" },
+        .{ 80, "S<u8>", "U::<u8> { a: () }" },
+        .{ 0, "S<U<u8>>", "U::<u8> { a: () }" },
     }) |case| {
         const a = arena.allocator();
-        const source = try std.fmt.allocPrint(a, "const A: {s} = unsafe {{ transmute({s}) }}; fn f() {{}}", .{ case[1], case[2] });
+        const source = try fmt.allocPrint(a, "const A: {s} = unsafe {{ transmute({s}) }}; fn f() {{}}", .{
+            case[1],
+            case[2],
+        });
         rows.check(expectCodes(a, more, source, if (case[0] == 0) &.{} else &.{case[0]}));
         _ = arena.reset(.retain_capacity);
     }
     for ([_]struct { u16, S }{
         // What a static holds is looked at once, by its own check, and one can point at itself.
         .{ 0, "struct N(&'static N, bool); static A: N = N(&B, true); static B: N = N(&A, false);" },
-        .{ 0, "static A: S<&'static mut u8> = S(unsafe { &mut *(&raw mut M) }); static B: S<&'static u8> = S(unsafe { &*(&raw const M) });" },
+        .{
+            0,
+            "static A: S<&'static mut u8> = S(unsafe { &mut *(&raw mut M) }); static B: S<&'static u8> = S(unsafe { &*(&raw const M) });",
+        },
         .{ 80, "static A: S<&'static mut u8> = S(unsafe { transmute(&raw const I) });" },
         .{ 0, "static mut A: &'static mut [u8] = &mut [1, 2];" },
         .{ 80, "static mut A: &'static mut u8 = unsafe { transmute(&5u8) };" },
@@ -148,13 +214,26 @@ test "rust.mono the memory of a constant or static is a value of its type" {
         // Only a constant looks behind a reference to a static, also when that static was found good.
         .{ 0, "static A: &'static bool = unsafe { transmute(&T) };" },
         .{ 80, "static A: &'static bool = unsafe { transmute(&T) }; const B: &'static &'static bool = &A;" },
-        .{ 80, "static A: &'static &'static bool = &unsafe { transmute::<&'static u8, &'static bool>(&T) }; const B: &'static &'static &'static bool = &A;" },
+        .{
+            80,
+            "static A: &'static &'static bool = &unsafe { transmute::<&'static u8, &'static bool>(&T) }; const B: &'static &'static &'static bool = &A;",
+        },
         .{ 0, "static A: S<Cell<u8>> = S(Cell(1)); const B: &'static bool = unsafe { transmute(&raw const A) };" },
         .{ 391, "struct F(u8, &'static F); static A: F = F(1, B); const B: &'static F = &A;" },
-        .{ 0, "struct F(u8, *const F); unsafe impl Sync for F {} static A: F = F(1, B); const B: *const F = &raw const A;" },
-        .{ 0, "struct F(Cell<u8>, &'static F); unsafe impl Sync for F {} static A: F = F(Cell(1), B); const B: &'static F = &A;" },
-        // An address of what can change is fine. Only a static reads it, and nobody writes to it before the program does.
-        .{ 0, "static A: S<*const u8> = S(&raw const M); const B: *const u8 = &raw const M; static C: u8 = unsafe { M };" },
+        .{
+            0,
+            "struct F(u8, *const F); unsafe impl Sync for F {} static A: F = F(1, B); const B: *const F = &raw const A;",
+        },
+        .{
+            0,
+            "struct F(Cell<u8>, &'static F); unsafe impl Sync for F {} static A: F = F(Cell(1), B); const B: &'static F = &A;",
+        },
+        // An address of what can change is fine. Only a static reads it, and nobody writes to it before the program
+        // does.
+        .{
+            0,
+            "static A: S<*const u8> = S(&raw const M); const B: *const u8 = &raw const M; static C: u8 = unsafe { M };",
+        },
         .{ 80, "const A: u8 = unsafe { M };" },
         .{ 80, "static A: () = unsafe { M = 2 };" },
         .{ 80, "static C: S<Cell<u8>> = S(Cell(1)); const A: u8 = unsafe { *(&raw const C as *const u8) };" },
@@ -172,11 +251,12 @@ test "rust.mono the memory of a constant or static is a value of its type" {
 }
 
 test "rust.mono a constant keeps memory it asked for only when it makes it global" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
-    const more = "#[rustc_intrinsic] const unsafe fn const_allocate(a: usize, b: usize) -> *mut u8 { loop {} } #[rustc_intrinsic] const unsafe fn const_deallocate(p: *mut u8, a: usize, b: usize) {} #[rustc_intrinsic] const unsafe fn const_make_global(p: *mut u8) -> *const u8 { p } " ++
+    const more =
+        "#[rustc_intrinsic] const unsafe fn const_allocate(a: usize, b: usize) -> *mut u8 { loop {} } #[rustc_intrinsic] const unsafe fn const_deallocate(p: *mut u8, a: usize, b: usize) {} #[rustc_intrinsic] const unsafe fn const_make_global(p: *mut u8) -> *const u8 { p } " ++
         "impl Copy for u8 {} impl Copy for usize {} impl<T: PointeeSized> Copy for *mut T {} const B: &u8 = &3; static S: u8 = 1; fn g() {} " ++
         "const fn al(a: usize, b: usize) -> *mut u8 { unsafe { const_allocate(a, b) } } const unsafe fn de(p: *mut u8, a: usize, b: usize) { const_deallocate(p, a, b) } const unsafe fn mg(p: *mut u8) -> *const u8 { const_make_global(p) } ";
     for ([_]struct { ?u16, S, S }{
@@ -208,7 +288,7 @@ test "rust.mono a constant keeps memory it asked for only when it makes it globa
         .{ null, "&'static [u8; 0]", "&*(mg(al(0, 4)) as *const [u8; 0])" },
     }) |case| {
         const a = arena.allocator();
-        const source = try std.fmt.allocPrint(a, "const A: {s} = unsafe {{ {s} }};", .{ case[1], case[2] });
+        const source = try fmt.allocPrint(a, "const A: {s} = unsafe {{ {s} }};", .{ case[1], case[2] });
         rows.check(expectCodes(a, more, source, if (case[0]) |code| &.{code} else &.{}));
         _ = arena.reset(.retain_capacity);
     }
@@ -216,14 +296,18 @@ test "rust.mono a constant keeps memory it asked for only when it makes it globa
 }
 
 test "rust.mono a constant takes what the library computes with the C library, and nothing else that is not const" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
-    const more = "impl Copy for f64 {} impl Copy for f32 {} unsafe extern \"C\" { safe fn slow(x: f64) -> f64; } trait Float: Copy { fn cut(self) -> Self; } impl Float for f64 { fn cut(self) -> f64 { slow(self) } } impl Float for f32 { fn cut(self) -> f32 { self } } " ++
+    const more =
+        "impl Copy for f64 {} impl Copy for f32 {} unsafe extern \"C\" { safe fn slow(x: f64) -> f64; } trait Float: Copy { fn cut(self) -> Self; } impl Float for f64 { fn cut(self) -> f64 { slow(self) } } impl Float for f32 { fn cut(self) -> f32 { self } } " ++
         "#[rustc_intrinsic] #[rustc_do_not_const_check] const fn floor<T: Float>(x: T) -> T { x.cut() } #[rustc_intrinsic] #[rustc_do_not_const_check] const fn fma<T: Float>(x: T, y: T, z: T) -> T { x.cut() } ";
     for ([_]struct { []const u16, S }{
-        .{ &.{}, "const A: [u8; floor(2.5f64) as usize] = [0; 2]; const B: [u8; fma(2.0f32, 1.5, 1.0) as usize] = [0; 4];" },
+        .{
+            &.{},
+            "const A: [u8; floor(2.5f64) as usize] = [0; 2]; const B: [u8; fma(2.0f32, 1.5, 1.0) as usize] = [0; 4];",
+        },
         .{ &.{15}, "const fn f(x: f64) -> f64 { x.cut() }" },
     }) |case| {
         rows.check(expectCodes(arena.allocator(), more, case[1], case[0]));
@@ -233,11 +317,12 @@ test "rust.mono a constant takes what the library computes with the C library, a
 }
 
 test "rust.mono nothing writes through a pointer that comes from a shared reference" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
-    const more = "#[lang = \"freeze\"] unsafe auto trait Freeze {} #[lang = \"unsafe_cell\"] struct Cell<T: ?Sized>(T); impl<T: ?Sized> !Freeze for Cell<T> {} unsafe impl<T: PointeeSized> Freeze for *const T {} unsafe impl<T: PointeeSized> Freeze for *mut T {} unsafe impl<T: PointeeSized> Freeze for &T {} unsafe impl<T: PointeeSized> Freeze for &mut T {} " ++
+    const more =
+        "#[lang = \"freeze\"] unsafe auto trait Freeze {} #[lang = \"unsafe_cell\"] struct Cell<T: ?Sized>(T); impl<T: ?Sized> !Freeze for Cell<T> {} unsafe impl<T: PointeeSized> Freeze for *const T {} unsafe impl<T: PointeeSized> Freeze for *mut T {} unsafe impl<T: PointeeSized> Freeze for &T {} unsafe impl<T: PointeeSized> Freeze for &mut T {} " ++
         "impl Copy for i32 {} impl<T: PointeeSized> Copy for *mut T {} impl<T: PointeeSized> Copy for *const T {} impl<T: PointeeSized> Copy for &T {} struct S(i32); impl S { const fn p(&self) -> *mut i32 { &self.0 as *const i32 as *mut i32 } } ";
     for ([_]struct { bool, S }{
         .{ false, "let mut x = 0i32; let p = &x as *const i32 as *mut i32; *p = 1;" },
@@ -255,7 +340,7 @@ test "rust.mono nothing writes through a pointer that comes from a shared refere
         .{ true, "let mut x = (); let p = &x as *const () as *mut (); *p = ();" },
     }) |case| {
         const a = arena.allocator();
-        const source = try std.fmt.allocPrint(a, "const A: () = unsafe {{ {s} }};", .{case[1]});
+        const source = try fmt.allocPrint(a, "const A: () = unsafe {{ {s} }};", .{case[1]});
         rows.check(expectCodes(a, more, source, if (case[0]) &.{} else &.{80}));
         _ = arena.reset(.retain_capacity);
     }
@@ -263,11 +348,12 @@ test "rust.mono nothing writes through a pointer that comes from a shared refere
 }
 
 test "rust.mono a constant reads no value of a type that has none" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
-    const more = "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; impl<T: PointeeSized> Copy for *const T {} enum No {} impl Copy for No {} struct H { n: No } impl Copy for H {} struct K { n: No, v: u8 } impl Copy for K {} impl Copy for u8 {} impl<T: Copy, const N: usize> Copy for [T; N] {} enum O { N, S(No) } impl Copy for O {} union U { a: H, b: (), c: No, d: [No; 0], e: [No; 2], f: O, g: u8, k: K } ";
+    const more =
+        "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; impl<T: PointeeSized> Copy for *const T {} enum No {} impl Copy for No {} struct H { n: No } impl Copy for H {} struct K { n: No, v: u8 } impl Copy for K {} impl Copy for u8 {} impl<T: Copy, const N: usize> Copy for [T; N] {} enum O { N, S(No) } impl Copy for O {} union U { a: H, b: (), c: No, d: [No; 0], e: [No; 2], f: O, g: u8, k: K } ";
     for ([_]struct { bool, S }{
         .{ false, "let x = u.a;" },
         .{ false, "let x = u.a.n;" },
@@ -285,7 +371,7 @@ test "rust.mono a constant reads no value of a type that has none" {
         .{ false, "let H { n } = u.a;" },
     }) |case| {
         const a = arena.allocator();
-        const source = try std.fmt.allocPrint(a, "const A: () = unsafe {{ let u = U {{ b: () }}; {s} }};", .{case[1]});
+        const source = try fmt.allocPrint(a, "const A: () = unsafe {{ let u = U {{ b: () }}; {s} }};", .{case[1]});
         rows.check(expectCodes(a, more, source, if (case[0]) &.{} else &.{80}));
         _ = arena.reset(.retain_capacity);
     }
@@ -293,11 +379,12 @@ test "rust.mono a constant reads no value of a type that has none" {
 }
 
 test "rust.mono a constant reads numbers only from memory that holds them" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
-    const more = "impl Copy for i32 {} impl Copy for i64 {} impl Copy for u8 {} impl Copy for usize {} impl<T: PointeeSized> Copy for &T {} impl<T: PointeeSized> Copy for *const T {} union U { a: i32, b: i64, p: &'static u8, n: usize } ";
+    const more =
+        "impl Copy for i32 {} impl Copy for i64 {} impl Copy for u8 {} impl Copy for usize {} impl<T: PointeeSized> Copy for &T {} impl<T: PointeeSized> Copy for *const T {} union U { a: i32, b: i64, p: &'static u8, n: usize } ";
     for ([_]struct { bool, S }{
         .{ false, "let x = U { a: 1 }; let y = x.b;" },
         .{ true, "let x = U { a: 1 }; let _ = x.b;" },
@@ -309,7 +396,7 @@ test "rust.mono a constant reads numbers only from memory that holds them" {
         .{ true, "let x = U { a: 1 }; let p = &raw const x as *const [i64; 1]; let y = *p;" },
     }) |case| {
         const a = arena.allocator();
-        const source = try std.fmt.allocPrint(a, "const A: () = unsafe {{ {s} }};", .{case[1]});
+        const source = try fmt.allocPrint(a, "const A: () = unsafe {{ {s} }};", .{case[1]});
         rows.check(expectCodes(a, more, source, if (case[0]) &.{} else &.{80}));
         _ = arena.reset(.retain_capacity);
     }
@@ -318,8 +405,8 @@ test "rust.mono a constant reads numbers only from memory that holds them" {
 
 // Every row was run through the pinned rustc.
 test "rust.mono a constant inside the types of an item has a value, whatever parameters are in scope" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var rows: Rows = .{};
     const more = "struct N<const X: usize>; struct W<T>(T); trait I<T> {} trait K { type X; } ";
@@ -335,15 +422,36 @@ test "rust.mono a constant inside the types of an item has a value, whatever par
         .{ &.{80}, "impl K for u8 { type X = [u8; 0usize - 1]; }" },
         .{ &.{80}, "struct S<const M: usize = { 0usize - 1 }>;" },
         .{ &.{80}, "struct S<T = [u8; 0usize - 1]>(T);" },
-        .{ &.{}, "trait T<X> { fn f(a: [X; 2 + 1]) -> N<{ 2 + 1 }>; } struct S<T, const M: usize = { 2 + 1 }>([T; M]);" },
+        .{
+            &.{},
+            "trait T<X> { fn f(a: [X; 2 + 1]) -> N<{ 2 + 1 }>; } struct S<T, const M: usize = { 2 + 1 }>([T; M]);",
+        },
         // A constant inside the constant has the same parameters in scope.
-        .{ &.{}, "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }" },
-        .{ &.{119}, "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 - 1 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }" },
-        .{ &.{}, "trait Le { const L: usize; } unsafe trait Me<const L: usize>: Le {} const fn lol(n: usize) -> usize { if n < 56 { 1 } else { 1 + 8 - n / 8 } } unsafe impl Me<{ { lol(8) + 8 } }> for usize {} impl Le for usize { const L: usize = { lol(8) + 8 }; } unsafe impl Me<{ { <usize as Le>::L } }> for bool {} impl Le for bool { const L: usize = { <usize as Le>::L }; }" },
+        .{
+            &.{},
+            "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }",
+        },
+        .{
+            &.{119},
+            "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 - 1 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }",
+        },
+        .{
+            &.{},
+            "trait Le { const L: usize; } unsafe trait Me<const L: usize>: Le {} const fn lol(n: usize) -> usize { if n < 56 { 1 } else { 1 + 8 - n / 8 } } unsafe impl Me<{ { lol(8) + 8 } }> for usize {} impl Le for usize { const L: usize = { lol(8) + 8 }; } unsafe impl Me<{ { <usize as Le>::L } }> for bool {} impl Le for bool { const L: usize = { <usize as Le>::L }; }",
+        },
         // A borrow in the constant of a header does not ask for the header.
-        .{ &.{}, "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { ln(&Us::MAX.tb()) + ln(&[0; 8]) } }> for Us {}" },
-        .{ &.{}, "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { l8(&Us(9).tb()) } }> for Us {}" },
-        .{ &.{80}, "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { l8(&Us(9).tb()) - 9 } }> for Us {}" },
+        .{
+            &.{},
+            "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { ln(&Us::MAX.tb()) + ln(&[0; 8]) } }> for Us {}",
+        },
+        .{
+            &.{},
+            "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { l8(&Us(9).tb()) } }> for Us {}",
+        },
+        .{
+            &.{80},
+            "trait Le {} unsafe trait Me<const L: usize>: Le {} struct Us(usize); impl Us { const MAX: Us = Us(9); const fn tb(self) -> [u8; 4 + 4] { [0; 4 + 4] } } const fn ln(x: &[u8]) -> usize { 8 } const fn l8(x: &[u8; 8]) -> usize { 8 } impl Le for Us {} unsafe impl Me<{ { l8(&Us(9).tb()) - 9 } }> for Us {}",
+        },
         // An alias is not evaluated, but its types have to be right.
         .{ &.{}, "type A = [u8; 0usize - 1]; type B<T = [u8; 0usize - 1]> = T;" },
         .{ &.{308}, "type A = [u8; { let x: u8 = 1u16; 1 }];" },
@@ -357,8 +465,8 @@ test "rust.mono a constant inside the types of an item has a value, whatever par
 }
 
 test "rust.mono generated tables can outlast the scalar budget but endless constants stop" {
-    const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    const t = testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try expectCodes(a, "",
@@ -371,6 +479,6 @@ test "rust.mono generated tables can outlast the scalar budget but endless const
         \\const CHECK: usize = 1 / ((T[341] == 2000001) as usize);
     , &.{});
     const endless = try report(a, "", "const FOREVER: () = loop {};");
-    for (endless.faults) |f| if (std.mem.eql(u8, f.reason, "EvalLimit")) return;
+    for (endless.faults) |f| if (mem.eql(u8, f.reason, "EvalLimit")) return;
     return error.MissingEvalLimit;
 }

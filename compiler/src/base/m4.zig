@@ -7,6 +7,10 @@ const regex = @import("regex.zig");
 const S = tool.S;
 const eql = tool.eql;
 const Error = tool.Error;
+const ArrayList = std.ArrayList;
+const ascii = std.ascii;
+const fmt = std.fmt;
+const mem = std.mem;
 
 const Builtin = enum {
     __file__,
@@ -55,7 +59,33 @@ const Builtin = enum {
     /// A name that stands for itself unless a parenthesis follows.
     fn shy(b: Builtin) bool {
         return switch (b) {
-            .builtin, .decr, .define, .defn, .esyscmd, .eval, .format, .ifdef, .ifelse, .include, .incr, .index, .indir, .len, .m4wrap, .maketemp, .mkstemp, .patsubst, .popdef, .pushdef, .regexp, .sinclude, .substr, .syscmd, .translit, .undefine => true,
+            .builtin,
+            .decr,
+            .define,
+            .defn,
+            .esyscmd,
+            .eval,
+            .format,
+            .ifdef,
+            .ifelse,
+            .include,
+            .incr,
+            .index,
+            .indir,
+            .len,
+            .m4wrap,
+            .maketemp,
+            .mkstemp,
+            .patsubst,
+            .popdef,
+            .pushdef,
+            .regexp,
+            .sinclude,
+            .substr,
+            .syscmd,
+            .translit,
+            .undefine,
+            => true,
             else => false,
         };
     }
@@ -72,7 +102,7 @@ const Value = union(enum) {
 };
 
 const Frame = struct { value: Value, at: usize = 0, file: ?S = null, line: usize = 1 };
-const Buffer = std.ArrayList(u8);
+const Buffer = ArrayList(u8);
 
 /// The most that one input may expand to, so that a macro that calls itself without end is refused and not killed.
 const most_steps = 50_000_000;
@@ -81,16 +111,16 @@ const deepest = 2000;
 const M4 = struct {
     t: *tool.Tool,
     a: tool.A,
-    macros: std.StringHashMapUnmanaged(std.ArrayList(Value)) = .empty,
-    input: std.ArrayList(Frame) = .empty,
+    macros: std.StringHashMapUnmanaged(ArrayList(Value)) = .empty,
+    input: ArrayList(Frame) = .empty,
     open: S = "`",
     close: S = "'",
     comment: S = "#",
     comment_end: S = "\n",
     diversion: i64 = 0,
     diverted: std.array_hash_map.Auto(i64, Buffer) = .empty,
-    wrapped: std.ArrayList(S) = .empty,
-    dirs: std.ArrayList(S) = .empty,
+    wrapped: ArrayList(S) = .empty,
+    dirs: ArrayList(S) = .empty,
     file: S = "NONE",
     line: usize = 0,
     status: u8 = 0,
@@ -175,7 +205,8 @@ const M4 = struct {
 
     // -- reading
 
-    /// Reads up to the end of the input. In an argument it ends at a comma or at the closing parenthesis, which it returns.
+    /// Reads up to the end of the input. In an argument it ends at a comma or at the closing parenthesis, which it
+    /// returns.
     fn read(m: *M4, to: ?*Buffer, whole: ?*?Builtin) Error!u8 {
         var deep: usize = 0;
         while (!m.exit) {
@@ -188,16 +219,18 @@ const M4 = struct {
             if (f.value == .own) {
                 const own = f.value.own;
                 _ = m.input.pop();
-                if (whole) |w| if (to.?.items.len == 0) {
-                    w.* = own;
-                };
+                if (whole) |w| {
+                    if (to.?.items.len == 0) {
+                        w.* = own;
+                    }
+                }
                 continue;
             }
             const start = f.value.text[f.at];
-            if (std.ascii.isAlphabetic(start) or start == '_') {
+            if (ascii.isAlphabetic(start) or start == '_') {
                 var word: Buffer = .empty;
                 while (m.peek()) |b| {
-                    if (!std.ascii.isAlphanumeric(b) and b != '_') break;
+                    if (!ascii.isAlphanumeric(b) and b != '_') break;
                     try word.append(m.a, b);
                     m.skip();
                 }
@@ -262,7 +295,7 @@ const M4 = struct {
         if (value == .own and value.own.shy() and !has) return false;
         const file = m.file;
         const line = m.line;
-        var args: std.ArrayList(Value) = .empty;
+        var args: ArrayList(Value) = .empty;
         try args.append(m.a, .{ .text = name });
         if (has) {
             m.skip();
@@ -270,12 +303,15 @@ const M4 = struct {
             defer m.depth -= 1;
             if (m.depth > deepest) return m.t.unsupported("so deep a nest of calls", .{});
             while (true) {
-                while (m.peek()) |b| if (std.ascii.isWhitespace(b)) m.skip() else break;
+                while (m.peek()) |b| if (ascii.isWhitespace(b)) m.skip() else break;
                 var text: Buffer = .empty;
                 var own: ?Builtin = null;
                 const end = try m.read(&text, &own);
                 if (m.exit) return true;
-                try args.append(m.a, if (own != null and text.items.len == 0) .{ .own = own.? } else .{ .text = text.items });
+                try args.append(
+                    m.a,
+                    if (own != null and text.items.len == 0) .{ .own = own.? } else .{ .text = text.items },
+                );
                 if (end == ')') break;
             }
         }
@@ -292,7 +328,7 @@ const M4 = struct {
     }
 
     fn filled(m: *M4, body: S, args: []const Value) Error!S {
-        if (std.mem.findScalar(u8, body, '$') == null) return body;
+        if (mem.findScalar(u8, body, '$') == null) return body;
         var out: Buffer = .empty;
         var i: usize = 0;
         while (i < body.len) {
@@ -306,7 +342,9 @@ const M4 = struct {
             switch (x) {
                 '0'...'9' => {
                     var n: usize = x - '0';
-                    while (i < body.len and std.ascii.isDigit(body[i])) : (i += 1) n = @min(n * 10 + body[i] - '0', args.len);
+                    while (i < body.len and ascii.isDigit(body[i])) : (i += 1) {
+                        n = @min(n * 10 + body[i] - '0', args.len);
+                    }
                     if (n < args.len) try out.appendSlice(m.a, args[n].bytes());
                 },
                 '#' => try out.print(m.a, "{d}", .{args.len - 1}),
@@ -333,34 +371,40 @@ const M4 = struct {
 
     fn number(m: *M4, args: []const Value, i: usize, usual: i64) i64 {
         if (i >= args.len) return usual;
-        const text = std.mem.trimStart(u8, args[i].bytes(), " \t\n\r");
+        const text = mem.trimStart(u8, args[i].bytes(), " \t\n\r");
         if (text.len == 0) {
             if (args[i].bytes().len == 0 and usual != 0) return usual;
             m.fault("empty string treated as 0 in builtin `{s}'", .{args[0].text});
             return 0;
         }
-        return std.fmt.parseInt(i32, text, 10) catch blk: {
+        return fmt.parseInt(i32, text, 10) catch blk: {
             m.fault("non-numeric argument to builtin `{s}'", .{args[0].text});
             var end: usize = @intFromBool(text[0] == '-' or text[0] == '+');
-            while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
-            break :blk std.fmt.parseInt(i32, text[0..end], 10) catch 0;
+            while (end < text.len and ascii.isDigit(text[end])) end += 1;
+            break :blk fmt.parseInt(i32, text[0..end], 10) catch 0;
         };
     }
 
     fn result(m: *M4, n: i64) Error!void {
-        try m.push(.{ .text = try std.fmt.allocPrint(m.a, "{d}", .{n}) });
+        try m.push(.{ .text = try fmt.allocPrint(m.a, "{d}", .{n}) });
     }
 
     fn set(m: *M4, name: S, value: Value, more: bool) Error!void {
         const slot = try m.macros.getOrPut(m.a, name);
         if (!slot.found_existing) slot.value_ptr.* = .empty;
-        if (more or slot.value_ptr.items.len == 0) try slot.value_ptr.append(m.a, value) else slot.value_ptr.items[slot.value_ptr.items.len - 1] = value;
+        if (more or slot.value_ptr.items.len == 0) {
+            try slot.value_ptr.append(m.a, value);
+        } else {
+            slot.value_ptr.items[slot.value_ptr.items.len - 1] = value;
+        }
     }
 
     fn include(m: *M4, name: S, quiet: bool) Error!void {
         const text = found: {
             if (try m.contents(name)) |text| break :found text;
-            if (name.len != 0 and name[0] != '/') for (m.dirs.items) |dir| if (try m.contents(try tool.join(m.a, dir, name))) |text| break :found text;
+            if (name.len != 0 and name[0] != '/') {
+                for (m.dirs.items) |dir| if (try m.contents(try tool.join(m.a, dir, name))) |text| break :found text;
+            }
             if (quiet) return;
             m.fault("cannot open `{s}': {s}", .{ name, tool.reason() });
             m.status = 1;
@@ -384,7 +428,7 @@ const M4 = struct {
 
     fn releaseAll(m: *M4) Error!void {
         const list = try m.a.dupe(i64, m.diverted.keys());
-        std.mem.sort(i64, list, {}, std.sort.asc(i64));
+        mem.sort(i64, list, {}, std.sort.asc(i64));
         for (list) |n| try m.release(n);
     }
 
@@ -394,7 +438,7 @@ const M4 = struct {
         const two: S = if (args.len > 2) args[2].bytes() else "";
         switch (b) {
             .__file__ => {
-                const text = try std.mem.concat(a, u8, &.{ m.open, m.file, m.close });
+                const text = try mem.concat(a, u8, &.{ m.open, m.file, m.close });
                 try m.push(.{ .text = text });
             },
             .__line__ => try m.result(@intCast(m.line)),
@@ -419,7 +463,10 @@ const M4 = struct {
                     const list = m.macros.get(args[i].bytes()) orelse continue;
                     const value = list.items[list.items.len - 1];
                     if (value == .own and args.len > 2) return m.t.unsupported("defn of a builtin among others", .{});
-                    try m.push(if (value == .own) value else .{ .text = try std.mem.concat(a, u8, &.{ m.open, value.text, m.close }) });
+                    try m.push(if (value == .own)
+                        value
+                    else
+                        .{ .text = try mem.concat(a, u8, &.{ m.open, value.text, m.close }) });
                 }
             },
             .ifdef => {
@@ -443,11 +490,13 @@ const M4 = struct {
                 try m.push(.{ .text = out.items });
             },
             .len => try m.result(@intCast(one.len)),
-            .index => try m.result(if (std.mem.find(u8, one, two)) |i| @intCast(i) else -1),
+            .index => try m.result(if (mem.find(u8, one, two)) |i| @intCast(i) else -1),
             .substr => {
                 const from = m.number(args, 2, 0);
                 const count = if (args.len > 3) m.number(args, 3, 0) else @as(i64, @intCast(one.len));
-                if (args.len < 3 or from < 0 or count <= 0 or from >= one.len) return if (args.len < 3) m.push(.{ .text = one });
+                if (args.len < 3 or from < 0 or count <= 0 or from >= one.len) {
+                    return if (args.len < 3) m.push(.{ .text = one });
+                }
                 const rest = one[@intCast(from)..];
                 try m.push(.{ .text = rest[0..@intCast(@min(count, @as(i64, @intCast(rest.len))))] });
             },
@@ -459,10 +508,12 @@ const M4 = struct {
                 var map: [256]?u8 = undefined;
                 for (&map, 0..) |*x, i| x.* = @intCast(i);
                 var seen: [256]bool = @splat(false);
-                for (from, 0..) |x, i| if (!seen[x]) {
-                    seen[x] = true;
-                    map[x] = if (i < to.len) to[i] else null;
-                };
+                for (from, 0..) |x, i| {
+                    if (!seen[x]) {
+                        seen[x] = true;
+                        map[x] = if (i < to.len) to[i] else null;
+                    }
+                }
                 var out: Buffer = .empty;
                 for (one) |x| if (map[x]) |y| try out.append(a, y);
                 try m.push(.{ .text = out.items });
@@ -484,7 +535,7 @@ const M4 = struct {
             .undivert => {
                 if (args.len < 2) return m.releaseAll();
                 for (args[1..]) |arg| {
-                    if (std.fmt.parseInt(i64, arg.bytes(), 10)) |n| {
+                    if (fmt.parseInt(i64, arg.bytes(), 10)) |n| {
                         try m.release(n);
                     } else |_| if (try m.contents(arg.bytes())) |text| try m.put(null, text) else {
                         m.fault("cannot undivert `{s}': {s}", .{ arg.bytes(), tool.reason() });
@@ -515,7 +566,8 @@ const M4 = struct {
                 try m.wrapped.append(a, out.items);
             },
             .builtin => {
-                const own = std.meta.stringToEnum(Builtin, one) orelse return m.fault("undefined builtin `{s}'", .{one});
+                const own = std.meta.stringToEnum(Builtin, one) orelse
+                    return m.fault("undefined builtin `{s}'", .{one});
                 try m.builtin(own, args[1..]);
             },
             .indir => {
@@ -526,12 +578,17 @@ const M4 = struct {
                 }
             },
             .format => {
-                var list: std.ArrayList(printf.Arg) = .empty;
-                for (args[@min(args.len, 2)..]) |arg| try list.append(a, .{ .text = arg.bytes(), .number = std.fmt.parseFloat(f64, arg.bytes()) catch 0 });
+                var list: ArrayList(printf.Arg) = .empty;
+                for (args[@min(args.len, 2)..]) |arg| {
+                    try list.append(a, .{ .text = arg.bytes(), .number = fmt.parseFloat(f64, arg.bytes()) catch 0 });
+                }
                 try m.push(.{ .text = try printf.format(a, one, list.items) });
             },
             .regexp, .patsubst => try m.matched(b == .patsubst, args, one, two),
-            .dumpdef, .esyscmd, .maketemp, .mkstemp, .syscmd, .traceoff, .traceon => return m.t.unsupported("the builtin {s}", .{@tagName(b)}),
+            .dumpdef, .esyscmd, .maketemp, .mkstemp, .syscmd, .traceoff, .traceon => return m.t.unsupported(
+                "the builtin {s}",
+                .{@tagName(b)},
+            ),
         }
     }
 
@@ -560,7 +617,7 @@ const M4 = struct {
                     continue;
                 }
                 i += 1;
-                const group: ?usize = if (to[i] == '&') 0 else if (std.ascii.isDigit(to[i])) to[i] - '0' else null;
+                const group: ?usize = if (to[i] == '&') 0 else if (ascii.isDigit(to[i])) to[i] - '0' else null;
                 if (group) |g| {
                     if (caps[g]) |s| try out.appendSlice(m.a, text[s.from..s.to]);
                 } else try out.append(m.a, to[i]);
@@ -586,9 +643,11 @@ const M4 = struct {
                 var end = i + 1;
                 if (end < what.len and what[end] == '^') end += 1;
                 if (end < what.len and what[end] == ']') end += 1;
-                while (end < what.len and what[end] != ']') : (end += 1) if (what[end] == '[' and end + 1 < what.len and what[end + 1] == ':') {
-                    end = (std.mem.findPos(u8, what, end, ":]") orelse what.len - 1) + 1;
-                };
+                while (end < what.len and what[end] != ']') : (end += 1) {
+                    if (what[end] == '[' and end + 1 < what.len and what[end + 1] == ':') {
+                        end = (mem.findPos(u8, what, end, ":]") orelse what.len - 1) + 1;
+                    }
+                }
                 if (end >= what.len) return error.InvalidRegex;
                 try out.appendSlice(m.a, what[i .. end + 1]);
                 i = end;
@@ -602,7 +661,7 @@ const M4 = struct {
                     'W' => try out.appendSlice(m.a, "[^[:alnum:]_]"),
                     'b', '<', '>' => |x| try out.appendSlice(m.a, &.{ '\\', x }),
                     'B', '`', '\'', '1'...'9' => |x| return m.t.unsupported("`\\{c}` in an expression", .{x}),
-                    else => |x| try out.appendSlice(m.a, if (std.ascii.isAlphanumeric(x)) &.{x} else &.{ '\\', x }),
+                    else => |x| try out.appendSlice(m.a, if (ascii.isAlphanumeric(x)) &.{x} else &.{ '\\', x }),
                 }
             },
             else => |x| try out.append(m.a, x),
@@ -618,7 +677,7 @@ const M4 = struct {
         if (radix == 1) return m.t.unsupported("eval in radix 1", .{});
         if (width < 0 or width > 4096) return m.fault("negative width to builtin `eval'", .{});
         var sum: Sum = .{ .text = text };
-        const n = if (std.mem.trim(u8, text, " \t\n").len == 0) 0 else sum.whole() catch |err| {
+        const n = if (mem.trim(u8, text, " \t\n").len == 0) 0 else sum.whole() catch |err| {
             switch (err) {
                 error.Divide => m.fault("divide by zero in eval: {s}", .{text}),
                 error.Modulo => m.fault("modulo by zero in eval: {s}", .{text}),
@@ -627,7 +686,7 @@ const M4 = struct {
             return;
         };
         var digits: [40]u8 = undefined;
-        const plain = digits[0..std.fmt.printInt(&digits, @abs(n), @intCast(radix), .lower, .{})];
+        const plain = digits[0..fmt.printInt(&digits, @abs(n), @intCast(radix), .lower, .{})];
         var out: Buffer = .empty;
         if (n < 0) try out.append(m.a, '-');
         if (plain.len < width) try out.appendNTimes(m.a, '0', @as(usize, @intCast(width)) - plain.len);
@@ -638,7 +697,7 @@ const M4 = struct {
 
 /// `a-e`, and `e-a` backwards.
 fn ranges(a: tool.A, text: S) Error!S {
-    if (std.mem.findScalar(u8, text, '-') == null) return text;
+    if (mem.findScalar(u8, text, '-') == null) return text;
     var out: Buffer = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -666,7 +725,11 @@ const Sum = struct {
     dead: usize = 0,
 
     const Fault = error{ Divide, Modulo, Syntax };
-    const levels = [_][]const S{ &.{"||"}, &.{"&&"}, &.{"|"}, &.{"^"}, &.{"&"}, &.{ "==", "!=" }, &.{ "<=", ">=", "<", ">" }, &.{ "<<", ">>" }, &.{ "+", "-" }, &.{ "*", "/", "%" }, &.{"**"} };
+    const levels = [_][]const S{
+        &.{"||"},       &.{"&&"},            &.{"|"},                    &.{"^"},
+        &.{"&"},        &.{ "==", "!=" },    &.{ "<=", ">=", "<", ">" }, &.{ "<<", ">>" },
+        &.{ "+", "-" }, &.{ "*", "/", "%" }, &.{"**"},
+    };
 
     fn whole(s: *Sum) Fault!i32 {
         const n = try s.level(0);
@@ -675,12 +738,12 @@ const Sum = struct {
     }
 
     fn blank(s: *Sum) void {
-        while (s.at < s.text.len and std.ascii.isWhitespace(s.text[s.at])) s.at += 1;
+        while (s.at < s.text.len and ascii.isWhitespace(s.text[s.at])) s.at += 1;
     }
 
     fn is(s: *Sum, op: S) bool {
         const rest = s.text[s.at..];
-        if (!std.mem.startsWith(u8, rest, op)) return false;
+        if (!mem.startsWith(u8, rest, op)) return false;
         const next: u8 = if (rest.len > op.len) rest[op.len] else 0;
         return switch (op[0]) {
             '|', '&', '*' => op.len == 2 or next != op[0],
@@ -710,13 +773,29 @@ const Sum = struct {
                 3 => left ^ right,
                 4 => left & right,
                 5 => @intFromBool((left == right) == (op[0] == '=')),
-                6 => @intFromBool(if (eql(op, "<")) left < right else if (eql(op, "<=")) left <= right else if (eql(op, ">")) left > right else left >= right),
+                6 => @intFromBool(if (eql(op, "<"))
+                    left < right
+                else if (eql(op, "<="))
+                    left <= right
+                else if (eql(op, ">"))
+                    left > right
+                else
+                    left >= right),
                 7 => blk: {
                     const by: u5 = @truncate(@as(u32, @bitCast(right)));
                     break :blk if (op[0] == '<') left << by else left >> by;
                 },
                 8 => if (op[0] == '+') left +% right else left -% right,
-                9 => if (op[0] == '*') left *% right else if (right == 0) (if (s.dead != 0) 0 else if (op[0] == '/') return error.Divide else return error.Modulo) else if (right == -1) (if (op[0] == '/') 0 -% left else 0) else if (op[0] == '/') @divTrunc(left, right) else @rem(left, right),
+                9 => if (op[0] == '*')
+                    left *% right
+                else if (right == 0)
+                    (if (s.dead != 0) 0 else if (op[0] == '/') return error.Divide else return error.Modulo)
+                else if (right == -1)
+                    (if (op[0] == '/') 0 -% left else 0)
+                else if (op[0] == '/')
+                    @divTrunc(left, right)
+                else
+                    @rem(left, right),
                 10 => power(left, right) orelse if (s.dead != 0) 0 else return error.Divide,
                 else => unreachable,
             };
@@ -759,26 +838,26 @@ const Sum = struct {
             },
             '0'...'9' => {
                 const start = s.at - 1;
-                while (s.at < s.text.len and std.ascii.isAlphanumeric(s.text[s.at])) s.at += 1;
+                while (s.at < s.text.len and ascii.isAlphanumeric(s.text[s.at])) s.at += 1;
                 var word = s.text[start..s.at];
                 var radix: u32 = 10;
                 if (word.len > 1 and word[0] == '0') {
-                    const kind = std.ascii.toLower(word[1]);
+                    const kind = ascii.toLower(word[1]);
                     radix = if (kind == 'x') 16 else if (kind == 'b') 2 else 8;
                     word = word[if (radix == 8) 1 else 2..];
                     if (kind == 'r') {
                         const end = s.at;
                         if (end == s.text.len or s.text[end] != ':') return error.Syntax;
-                        radix = std.fmt.parseInt(u32, word[1..], 10) catch return error.Syntax;
+                        radix = fmt.parseInt(u32, word[1..], 10) catch return error.Syntax;
                         if (radix < 1 or radix > 36) return error.Syntax;
                         s.at += 1;
-                        while (s.at < s.text.len and std.ascii.isAlphanumeric(s.text[s.at])) s.at += 1;
+                        while (s.at < s.text.len and ascii.isAlphanumeric(s.text[s.at])) s.at += 1;
                         word = s.text[end + 1 .. s.at];
                     }
                 }
                 var n: u32 = 0;
                 for (word) |x| {
-                    const digit = std.fmt.charToDigit(x, 36) catch return error.Syntax;
+                    const digit = fmt.charToDigit(x, 36) catch return error.Syntax;
                     if (digit >= radix) return error.Syntax;
                     n = n *% radix +% digit;
                 }
@@ -791,8 +870,8 @@ const Sum = struct {
 
 pub fn run(t: *tool.Tool) Error!u8 {
     var m: M4 = .{ .t = t, .a = t.a };
-    var files: std.ArrayList(S) = .empty;
-    var defined: std.ArrayList(struct { S, ?S }) = .empty;
+    var files: ArrayList(S) = .empty;
+    var defined: ArrayList(struct { S, ?S }) = .empty;
     var prefix: S = "";
     var rest: tool.Letters = .{ .args = t.args };
     // Options may stand after files.
@@ -800,7 +879,7 @@ pub fn run(t: *tool.Tool) Error!u8 {
         while (rest.next()) |x| switch (x) {
             'D' => {
                 const v = try rest.value();
-                const end = std.mem.findScalar(u8, v, '=') orelse v.len;
+                const end = mem.findScalar(u8, v, '=') orelse v.len;
                 try defined.append(t.a, .{ v[0..end], if (end == v.len) "" else v[end + 1 ..] });
             },
             'U' => try defined.append(t.a, .{ try rest.value(), null }),
@@ -817,11 +896,13 @@ pub fn run(t: *tool.Tool) Error!u8 {
     for (std.enums.values(Builtin)) |b| {
         const name = @tagName(b);
         // The marks of the system and of GNU keep their names.
-        try m.set(if (name[0] == '_') name else try std.mem.concat(t.a, u8, &.{ prefix, name }), .{ .own = b }, false);
+        try m.set(if (name[0] == '_') name else try mem.concat(t.a, u8, &.{ prefix, name }), .{ .own = b }, false);
     }
-    for (defined.items) |d| if (d[1]) |text| try m.set(d[0], .{ .text = text }, false) else {
-        _ = m.macros.remove(d[0]);
-    };
+    for (defined.items) |d| {
+        if (d[1]) |text| try m.set(d[0], .{ .text = text }, false) else {
+            _ = m.macros.remove(d[0]);
+        }
+    }
     if (files.items.len == 0) try files.append(t.a, "-");
     for (files.items) |file| {
         const text = try t.read(file) orelse {
@@ -836,8 +917,8 @@ pub fn run(t: *tool.Tool) Error!u8 {
     while (!m.exit and m.wrapped.items.len != 0) {
         m.file = "NONE";
         m.line = 0;
-        std.mem.reverse(S, m.wrapped.items);
-        const all = try std.mem.concat(t.a, u8, m.wrapped.items);
+        mem.reverse(S, m.wrapped.items);
+        const all = try mem.concat(t.a, u8, m.wrapped.items);
         m.wrapped = .empty;
         try m.push(.{ .text = all });
         _ = try m.read(null, null);

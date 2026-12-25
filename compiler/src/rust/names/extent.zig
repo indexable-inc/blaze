@@ -149,13 +149,15 @@ fn closed(v: tt.View, close: u32) u32 {
     return close + 1 + @intFromBool(more);
 }
 
-/// The end of an item whose members are in braces. A constant argument in front of them can have braces too, so they are
-/// the ones around the first member; without a member the parser says where the item ends.
+/// The end of an item whose members are in braces. A constant argument in front of them can have braces too, so they
+/// are the ones around the first member; without a member the parser says where the item ends.
 fn braces(scratch: A, t: *const tree.Tree, v: tt.View, at: u32, first: u32, members: tree.List) Error!u32 {
     if (members.len != 0) {
         const inside = @backingInt(t.token(t.list(members)[0]));
         var i = at;
-        while (i < inside) : (i = after(v, i)) if (v.tokens.tags[i] == .l_brace and v.mate(i) > inside) return v.mate(i) + 1;
+        while (i < inside) : (i = after(v, i)) {
+            if (v.tokens.tags[i] == .l_brace and v.mate(i) > inside) return v.mate(i) + 1;
+        }
         return error.ItemDoesNotParse;
     }
     return parsedEnd(scratch, v, first);

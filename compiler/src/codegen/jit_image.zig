@@ -6,6 +6,8 @@ const types = @import("aarch64/types.zig");
 const DataPointer = @import("common.zig").DataPointer;
 const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const mem = std.mem;
 const magic = "BZJIT05";
 pub const FnSummary = @import("fn_summary.zig").FnSummary;
 
@@ -21,30 +23,30 @@ pub const Image = struct {
     summaries: []const FnSummary = &.{},
 };
 
-pub fn put(w: *std.Io.Writer, value: usize) !void {
+pub fn put(w: *Io.Writer, value: usize) !void {
     var b: [4]u8 = undefined;
-    std.mem.writeInt(u32, &b, std.math.cast(u32, value) orelse return error.ImageTooLarge, .little);
+    mem.writeInt(u32, &b, std.math.cast(u32, value) orelse return error.ImageTooLarge, .little);
     try w.writeAll(&b);
 }
 
-pub fn get(r: *std.Io.Reader) !u32 {
-    return std.mem.readInt(u32, (try r.take(4))[0..4], .little);
+pub fn get(r: *Io.Reader) !u32 {
+    return mem.readInt(u32, (try r.take(4))[0..4], .little);
 }
 
-fn writeSlice(w: *std.Io.Writer, items: anytype) !void {
+fn writeSlice(w: *Io.Writer, items: anytype) !void {
     try put(w, items.len);
     try w.writeAll(dense.bytes(items));
 }
 
-fn readSlice(comptime T: type, a: Allocator, r: *std.Io.Reader) ![]T {
+fn readSlice(comptime T: type, a: Allocator, r: *Io.Reader) ![]T {
     const n: usize = try get(r);
     if (n > r.bufferedLen() / @sizeOf(T)) return error.Corrupt;
     const items = try a.alloc(T, n);
-    @memcpy(std.mem.sliceAsBytes(items), try r.take(n * @sizeOf(T)));
+    @memcpy(mem.sliceAsBytes(items), try r.take(n * @sizeOf(T)));
     return items;
 }
 
-fn writePatches(w: *std.Io.Writer, patches: anytype) !void {
+fn writePatches(w: *Io.Writer, patches: anytype) !void {
     try put(w, patches.len);
     for (patches) |p| {
         if (p.part != .site) return error.UnsupportedOp;
@@ -55,7 +57,7 @@ fn writePatches(w: *std.Io.Writer, patches: anytype) !void {
 }
 
 /// Which case of the union, then its number.
-fn writeTarget(w: *std.Io.Writer, target: anytype) !void {
+fn writeTarget(w: *Io.Writer, target: anytype) !void {
     try put(w, @backingInt(std.meta.activeTag(target)));
     switch (target) {
         inline else => |value| if (@TypeOf(value) == ssa.ImportAddress) {
@@ -64,15 +66,23 @@ fn writeTarget(w: *std.Io.Writer, target: anytype) !void {
         } else try put(w, value),
     }
 }
-fn readTarget(comptime T: type, r: *std.Io.Reader) !T {
+
+fn readTarget(comptime T: type, r: *Io.Reader) !T {
     const tag = try get(r);
     const value = try get(r);
     return switch (std.enums.fromInt(std.meta.Tag(T), tag) orelse return error.Corrupt) {
-        inline else => |t| @unionInit(T, @tagName(t), if (@FieldType(T, @tagName(t)) == ssa.ImportAddress) .{ .sym = value, .distance = @bitCast(try get(r)) } else value),
+        inline else => |t| @unionInit(
+            T,
+            @tagName(t),
+            if (@FieldType(T, @tagName(t)) == ssa.ImportAddress)
+                .{ .sym = value, .distance = @bitCast(try get(r)) }
+            else
+                value,
+        ),
     };
 }
 
-fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize) ![]T {
+fn readPatches(comptime T: type, a: Allocator, r: *Io.Reader, words: usize) ![]T {
     const n = try get(r);
     if (n > r.bufferedLen() / (if (T == types.GlobalPatch) 16 else 12)) return error.Corrupt;
     const items = try a.alloc(T, n);
@@ -91,7 +101,7 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize) 
 
 /// The globals before any address is in them: `JitArena.load` fills in the addresses of its own mapping,
 /// and only then makes the block of each thread from the last bytes.
-fn writeData(w: *std.Io.Writer, m: types.CompiledModule) !void {
+fn writeData(w: *Io.Writer, m: types.CompiledModule) !void {
     if (ssa.Section.needLoader(m.sections)) return error.NeedsLoader;
     try writeSlice(w, m.globals);
     try put(w, m.globals_alignment);
@@ -101,10 +111,12 @@ fn writeData(w: *std.Io.Writer, m: types.CompiledModule) !void {
         try writeTarget(w, p.target);
     }
     try writeSlice(w, m.threads.offsets);
-    if (m.threads.offsets.len != 0) for ([_]u32{ m.threads.at, m.threads.size, m.threads.alignment }) |value| try put(w, value);
+    if (m.threads.offsets.len != 0) {
+        for ([_]u32{ m.threads.at, m.threads.size, m.threads.alignment }) |value| try put(w, value);
+    }
 }
 
-fn readData(a: Allocator, r: *std.Io.Reader, m: *types.CompiledModule) !void {
+fn readData(a: Allocator, r: *Io.Reader, m: *types.CompiledModule) !void {
     m.globals = try readSlice(u8, a, r);
     m.globals_alignment = try get(r);
     if (!ssa.Module.validGlobalAlignment(m.globals_alignment)) return error.Corrupt;
@@ -131,7 +143,7 @@ fn readData(a: Allocator, r: *std.Io.Reader, m: *types.CompiledModule) !void {
 }
 
 pub fn encode(a: Allocator, image: Image) ![]const u8 {
-    var buf = std.Io.Writer.Allocating.init(a);
+    var buf = Io.Writer.Allocating.init(a);
     errdefer buf.deinit();
     const w = &buf.writer;
     try w.writeAll(magic);
@@ -157,9 +169,9 @@ pub fn encode(a: Allocator, image: Image) ![]const u8 {
 }
 
 pub fn decode(a: Allocator, bytes: []const u8) !Image {
-    var reader = std.Io.Reader.fixed(bytes);
+    var reader = Io.Reader.fixed(bytes);
     const r = &reader;
-    if (!std.mem.eql(u8, try r.take(magic.len), magic)) return error.Corrupt;
+    if (!mem.eql(u8, try r.take(magic.len), magic)) return error.Corrupt;
     var out: Image = undefined;
     out.opt_tier = try r.takeByte();
     if (out.opt_tier > 2) return error.Corrupt;
@@ -181,7 +193,14 @@ pub fn decode(a: Allocator, bytes: []const u8) !Image {
     m.fn_byte_offsets = .fromOwnedSlice(try readSlice(u32, a, r));
     m.fn_frame_sizes = .fromOwnedSlice(try readSlice(u32, a, r));
     const offsets = m.fn_byte_offsets.items;
-    if (m.code_words > m.words.items.len or out.main >= offsets.len or offsets.len != m.fn_frame_sizes.items.len or offsets[out.main] / 4 >= m.code_words or (out.summaries.len != 0 and out.summaries.len != offsets.len)) return error.Corrupt;
+    if (m.code_words > m.words.items.len or
+        out.main >= offsets.len or
+        offsets.len != m.fn_frame_sizes.items.len or
+        offsets[out.main] / 4 >= m.code_words or
+        (out.summaries.len != 0 and out.summaries.len != offsets.len))
+    {
+        return error.Corrupt;
+    }
     for (offsets) |off| if (off % 4 != 0 or off / 4 > m.code_words) return error.Corrupt;
     try readData(a, r, m);
     const symbols = try get(r);
@@ -202,7 +221,14 @@ pub fn decode(a: Allocator, bytes: []const u8) !Image {
 }
 
 const host = @import("builtin");
-pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/" ++ magic ++ "/" ++ @import("sources").version;
+pub const target_tag = "aarch64-" ++
+    @tagName(host.os.tag) ++
+    "-" ++
+    @tagName(host.abi) ++
+    "/" ++
+    magic ++
+    "/" ++
+    @import("sources").version;
 
 test "store.store_tests. BZJIT05 module summary table and checked boundaries" {
     const t = std.testing;
@@ -213,7 +239,21 @@ test "store.store_tests. BZJIT05 module summary table and checked boundaries" {
     try m.words.append(a, 0xd65f03c0);
     try m.fn_byte_offsets.append(a, 0);
     try m.fn_frame_sizes.append(a, 16);
-    const image: Image = .{ .main = 0, .kind = .scalar, .size = 8, .compiled = m, .opt_tier = 1, .summaries = &.{.{ .fn_valid = @splat(7), .clobber_mask = 3, .flags = .{ .has_const_ret = true, .readonly = true, .nounwind = true, .cold = true }, .param_noalias_mask = 1 << 31, .inline_cost = 65538, .const_ret = 42 }} };
+    const image: Image = .{
+        .main = 0,
+        .kind = .scalar,
+        .size = 8,
+        .compiled = m,
+        .opt_tier = 1,
+        .summaries = &.{.{
+            .fn_valid = @splat(7),
+            .clobber_mask = 3,
+            .flags = .{ .has_const_ret = true, .readonly = true, .nounwind = true, .cold = true },
+            .param_noalias_mask = 1 << 31,
+            .inline_cost = 65538,
+            .const_ret = 42,
+        }},
+    };
     const bytes = try encode(a, image);
     try t.expectEqualStrings("BZJIT05", bytes[0..7]);
     const old = try a.dupe(u8, bytes);

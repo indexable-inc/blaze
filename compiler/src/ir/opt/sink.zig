@@ -69,7 +69,9 @@ fn use(tree: *const ssa.DomInfo, uses: []Block, id: Id, at: Block) void {
 /// never goes into a loop.
 fn side(f: *const F, tree: *const ssa.DomInfo, uses: []const Block, b: Block, id: Id, x: ssa.Inst) Block {
     // A slot has its place in the frame wherever it is named, and nothing is in it yet.
-    if (!x.op.isPureValue() and x.op != .stack_alloc or x.op == .const_u64 or uses[id] == NONE or uses[id] == b) return b;
+    if (!x.op.isPureValue() and x.op != .stack_alloc or x.op == .const_u64 or uses[id] == NONE or uses[id] == b) {
+        return b;
+    }
     if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return b;
     var at = b;
     for (0..cost.sink_steps) |_| {
@@ -199,7 +201,10 @@ fn checkCounter(compare_at_end: bool, split: bool) !void {
     try t.expect(try run(a, &f, &tree, a));
     try ssa.validateFunc(a, &f, null);
     const info = f.blocks.items[join];
-    const ops: []const ssa.Op = if (compare_at_end) &.{ .store64, .add, .cmp_ult, .branch } else &.{ .store64, .add, .jump };
+    const ops: []const ssa.Op = if (compare_at_end)
+        &.{ .store64, .add, .cmp_ult, .branch }
+    else
+        &.{ .store64, .add, .jump };
     try t.expectEqualSlices(ssa.Op, ops, f.insts.items(.op)[f.bodyOf(join)..info.inst_end]);
     try t.expect(!try run(a, &f, &tree, a));
 }
@@ -233,7 +238,11 @@ test "a value that one side of a branch uses is made there, with what it is made
     try t.expect(try run(a, &f, &tree, a));
     try ssa.validateFunc(a, &f, null);
     const info = f.blocks.items[1];
-    try t.expectEqualSlices(ssa.Op, &.{ .block, .add, .mul, .add, .ret }, f.insts.items(.op)[info.inst_start..info.inst_end]);
+    try t.expectEqualSlices(
+        ssa.Op,
+        &.{ .block, .add, .mul, .add, .ret },
+        f.insts.items(.op)[info.inst_start..info.inst_end],
+    );
     try t.expect(!try run(a, &f, &tree, a));
 }
 
@@ -267,5 +276,8 @@ test "the slot of a message is made where the message is" {
     try ssa.validateFunc(a, &f, null);
     // The one that the entry writes stays there.
     for ([_]usize{ 1, 0, 1 }, f.blocks.items) |slots, info|
-        try t.expectEqual(slots, std.mem.countScalar(ssa.Op, f.insts.items(.op)[info.inst_start..info.inst_end], .stack_alloc));
+        try t.expectEqual(
+            slots,
+            std.mem.countScalar(ssa.Op, f.insts.items(.op)[info.inst_start..info.inst_end], .stack_alloc),
+        );
 }

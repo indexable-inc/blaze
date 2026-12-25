@@ -88,7 +88,10 @@ pub const functions = std.StaticStringMap(Rule).initComptime(.{
     .{ "hash_map.remove set", Rule{ .text = "$0.remove(&$1)" } },
     .{ "hash_map.count", Rule{ .text = "($0.len() as u32)", .reads = true, .any_kind = true } },
     .{ "hash_map.clearRetainingCapacity", Rule{ .text = "$0.clear()", .any_kind = true } },
-    .{ "hash_map.ensureUnusedCapacity", Rule{ .text = "$0.try_reserve($2 as usize).map_err(|_| {oom})", .any_kind = true } },
+    .{
+        "hash_map.ensureUnusedCapacity",
+        Rule{ .text = "$0.try_reserve($2 as usize).map_err(|_| {oom})", .any_kind = true },
+    },
     .{ "hash_map.putAssumeCapacity", Rule{ .text = "$0.insert($1, $2)" } },
     .{ "hash_map.deinit", Rule{ .text = "$0.free()", .any_kind = true } },
     .{ "array_hash_map.count", Rule{ .text = "$0.len()", .reads = true } },
@@ -96,9 +99,24 @@ pub const functions = std.StaticStringMap(Rule).initComptime(.{
 });
 
 pub const support = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "trim", "pub fn trim<'a, T: Copy + PartialEq>(s: &'a [T], set: &[T]) -> &'a [T] {\n    trim_end(trim_start(s, set), set)\n}\n" },
-    .{ "trim_start", "pub fn trim_start<'a, T: Copy + PartialEq>(s: &'a [T], set: &[T]) -> &'a [T] {\n    let mut i = 0;\n    while i < s.len() && set.contains(&s[i]) {\n        i += 1;\n    }\n    &s[i..]\n}\n" },
-    .{ "trim_end", "pub fn trim_end<'a, T: Copy + PartialEq>(s: &'a [T], set: &[T]) -> &'a [T] {\n    let mut i = s.len();\n    while i > 0 && set.contains(&s[i - 1]) {\n        i -= 1;\n    }\n    &s[..i]\n}\n" },
-    .{ "cut", "pub fn cut<'a, T: Copy + PartialEq>(s: &'a [T], at: T) -> Option<(&'a [T], &'a [T])> {\n    let i = s.iter().position(|x| *x == at)?;\n    Some((&s[..i], &s[i + 1..]))\n}\n" },
-    .{ "find", "pub fn find<T: Copy + PartialEq>(s: &[T], part: &[T]) -> Option<usize> {\n    if part.len() > s.len() {\n        return None;\n    }\n    (0..s.len() - part.len() + 1).find(|i| &s[*i..*i + part.len()] == part)\n}\n" },
+    .{
+        "trim",
+        "pub fn trim<'a, T: Copy + PartialEq>(s: &'a [T], set: &[T]) -> &'a [T] {\n    trim_end(trim_start(s, set), set)\n}\n",
+    },
+    .{
+        "trim_start",
+        "pub fn trim_start<'a, T: Copy + PartialEq>(s: &'a [T], set: &[T]) -> &'a [T] {\n    let mut i = 0;\n    while i < s.len() && set.contains(&s[i]) {\n        i += 1;\n    }\n    &s[i..]\n}\n",
+    },
+    .{
+        "trim_end",
+        "pub fn trim_end<'a, T: Copy + PartialEq>(s: &'a [T], set: &[T]) -> &'a [T] {\n    let mut i = s.len();\n    while i > 0 && set.contains(&s[i - 1]) {\n        i -= 1;\n    }\n    &s[..i]\n}\n",
+    },
+    .{
+        "cut",
+        "pub fn cut<'a, T: Copy + PartialEq>(s: &'a [T], at: T) -> Option<(&'a [T], &'a [T])> {\n    let i = s.iter().position(|x| *x == at)?;\n    Some((&s[..i], &s[i + 1..]))\n}\n",
+    },
+    .{
+        "find",
+        "pub fn find<T: Copy + PartialEq>(s: &[T], part: &[T]) -> Option<usize> {\n    if part.len() > s.len() {\n        return None;\n    }\n    (0..s.len() - part.len() + 1).find(|i| &s[*i..*i + part.len()] == part)\n}\n",
+    },
 });

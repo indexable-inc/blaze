@@ -3,6 +3,7 @@ const std = @import("std");
 const Reader = @import("literal.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
+const mem = std.mem;
 
 pub const Package = struct {
     limit: @import("../effect.zig").PackageLimit = .{},
@@ -32,16 +33,21 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
     var seen = std.EnumArray(Field, bool).initFill(false);
     var out: Package = .{};
     while (r.field(Field, &seen) catch |err| {
-        if (err == error.UnknownField) if (why) |text| if (std.mem.startsWith(u8, text.*, "unknown field 'edition'")) {
-            text.* = "a package has no edition: there is one Blaze. `older` in project.bl lists the packages that are not moved to it yet";
-        };
+        if (err == error.UnknownField) {
+            if (why) |text| {
+                if (mem.startsWith(u8, text.*, "unknown field 'edition'")) {
+                    text.* =
+                        "a package has no edition: there is one Blaze. `older` in project.bl lists the packages that are not moved to it yet";
+                }
+            }
+        }
         return err;
     }) |field| {
         switch (field) {
             .limit => {
                 const effect = @import("../effect.zig");
                 const offset = r.lexed.tokens.items(.start)[r.i - 2];
-                out.limit.line = @intCast(1 + std.mem.countScalar(u8, bytes[0..offset], '\n'));
+                out.limit.line = @intCast(1 + mem.countScalar(u8, bytes[0..offset], '\n'));
                 if (!r.take(.l_bracket)) return error.GapEffectArguments;
                 while (!r.take(.r_bracket)) {
                     const word = r.name() orelse return error.UnknownEffect;
@@ -63,7 +69,7 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
     }
     if (out.bin) |bin| if (bin.len == 0) return error.InvalidBin;
     try r.finish();
-    if (std.mem.findScalar(bool, &seen.values, true) == null) {
+    if (mem.findScalar(bool, &seen.values, true) == null) {
         if (why) |text| text.* = "it says nothing: delete the file";
         return error.EmptyPackage;
     }
@@ -119,16 +125,19 @@ test "package.bl holds a pin or the facts of a source package" {
     try t.expectEqualStrings("std", p.default[0]);
     try t.expectEqualStrings("h-3", p.@"test"[0]);
     try t.expectError(error.UnknownField, parse(a, "name: \"x\"", &why));
-    try t.expect(std.mem.find(u8, why, "summary") != null);
+    try t.expect(mem.find(u8, why, "summary") != null);
     try t.expectError(error.UnknownField, parse(a, "edition: \"2024\"", &why));
-    try t.expect(std.mem.startsWith(u8, why, "a package has no edition"));
+    try t.expect(mem.startsWith(u8, why, "a package has no edition"));
     try t.expectError(error.DuplicateField, parse(a, "features: (a: [], a: [])", &why));
     try t.expectError(error.EmptyPackage, parse(a, "// Nothing.", &why));
     try t.expectError(error.ExpectedRecord, parse(a, "Package { default: [] }", &why));
-    try t.expectEqualStrings("write only the fields, as in a call: name: \"value\", with no type and no bracket around them", why);
+    try t.expectEqualStrings(
+        "write only the fields, as in a call: name: \"value\", with no type and no bracket around them",
+        why,
+    );
     try t.expectError(error.ExpectedRecord, parse(a, "{ default: [] }", &why));
     try t.expectError(error.ExpectedRecord, parse(a, "features: { a: [] }", &why));
     try t.expectEqualStrings("write a record in ( ): { } holds code", why);
     try t.expectError(error.ExpectedEndOfFile, parse(a, "default: [], ..", &why));
-    try t.expect(std.mem.startsWith(u8, why, "remove `..`"));
+    try t.expect(mem.startsWith(u8, why, "remove `..`"));
 }

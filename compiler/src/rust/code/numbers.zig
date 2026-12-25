@@ -9,11 +9,12 @@ const traces = @import("traces.zig");
 const constants = @import("constants.zig");
 const Int = @import("scalar_eval.zig").Int;
 const A = std.mem.Allocator;
+const enums = std.enums;
 
 pub const Register = struct {
     bits: u128 = 0,
-    /// `pointer`: part of an address, which is no number. rustc refuses to copy either of the two without bits; here the
-    /// copies that only our own bodies have look the same, so the first use is what fails.
+    /// `pointer`: part of an address, which is no number. rustc refuses to copy either of the two without bits; here
+    /// the copies that only our own bodies have look the same, so the first use is what fails.
     state: enum(u8) { dead, uninitialized, pointer, number } = .dead,
     /// What a checked operation says beside its result.
     overflow: enum(u8) { no, yes, absent } = .absent,
@@ -22,6 +23,7 @@ pub const Register = struct {
         r.state = .uninitialized;
         r.overflow = .absent;
     }
+
     /// What copying a number whose read gave `found` leaves here.
     pub fn put(r: *Register, found: anyerror!u128) !void {
         if (r.state == .dead) return error.DeadLocal;
@@ -34,6 +36,7 @@ pub const Register = struct {
             else => return err,
         };
     }
+
     fn fault(r: *const Register) error{ DeadLocal, Uninitialized, PointerAsInteger } {
         return switch (r.state) {
             .dead => error.DeadLocal,
@@ -103,7 +106,28 @@ pub const Quick = struct {
     kind: Kind = .wraps,
     does: Does,
 
-    const Does = enum { use, cast, not, neg, add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge };
+    const Does = enum {
+        use,
+        cast,
+        not,
+        neg,
+        add,
+        sub,
+        mul,
+        div,
+        rem,
+        bit_and,
+        bit_or,
+        bit_xor,
+        shl,
+        shr,
+        eq,
+        ne,
+        lt,
+        le,
+        gt,
+        ge,
+    };
     pub const Source = union(enum) { held: Held, bits: u64 };
 
     fn of(c: Compute) ?Quick {
@@ -114,7 +138,12 @@ pub const Quick = struct {
             .binary => |b| b.int,
         };
         if (from.bytes > 8 or from.spare != 0 or c.holds.spare != 0) return null;
-        var q: Quick = .{ .to = c.to.register, .a = source(c.a) orelse return null, .mask = @intCast(c.holds.mask()), .does = .use };
+        var q: Quick = .{
+            .to = c.to.register,
+            .a = source(c.a) orelse return null,
+            .mask = @intCast(c.holds.mask()),
+            .does = .use,
+        };
         if (from.signed) {
             q.signed = true;
             q.up = @intCast(64 - from.bytes * 8);
@@ -156,6 +185,7 @@ pub const Quick = struct {
         }
         return q;
     }
+
     fn source(arg: Arg) ?Source {
         return switch (arg) {
             .held => |h| .{ .held = h },
@@ -163,12 +193,14 @@ pub const Quick = struct {
             .operand => null,
         };
     }
+
     inline fn get(s: Source, registers: []Register) !u64 {
         return switch (s) {
             .held => |h| @truncate(try h.take(registers)),
             .bits => |bits| bits,
         };
     }
+
     inline fn wide(q: *const Quick, x: u64) i64 {
         return @as(i64, @bitCast(x << q.up)) >> q.up;
     }
@@ -223,10 +255,12 @@ pub const Quick = struct {
         r.state = .number;
         if (q.kind == .checked) r.overflow = if (overflow) .yes else .no;
     }
+
     /// The largest amount of a shift, whose result is as wide as what it shifts.
     inline fn last(q: *const Quick) u64 {
         return @as(u64, @popCount(q.mask)) - 1;
     }
+
     inline fn with(comptime op: Does, x: anytype, y: @TypeOf(x)) struct { @TypeOf(x), u1 } {
         return switch (op) {
             .add => @addWithOverflow(x, y),
@@ -284,17 +318,32 @@ pub const Numbers = struct {
     const nothing = none - 1;
     const placed = 1 << 31;
 
-    pub fn create(a: A, ts: ty.Types, pool: ?*const constants.Pool, body: *const graph.Body, entry: Entry) A.Error!Numbers {
+    pub fn create(
+        a: A,
+        ts: ty.Types,
+        pool: ?*const constants.Pool,
+        body: *const graph.Body,
+        entry: Entry,
+    ) A.Error!Numbers {
         const steps = try a.alloc(Step, body.statements.len);
         defer a.free(steps);
         const of = try a.alloc(u32, body.locals.len);
         errdefer a.free(of);
         for (of, body.locals, 0..) |*r, local, i| {
             const own = i > body.args;
-            r.* = if (!own and entry == .outermost) none else if (local.ty == ty.Ty.unit) nothing else if (number(ts, local.ty) != null or (own and pair(ts, local.ty) != null)) 0 else none;
+            r.* = if (!own and entry == .outermost)
+                none
+            else if (local.ty == ty.Ty.unit)
+                nothing
+            else if (number(ts, local.ty) != null or (own and pair(ts, local.ty) != null))
+                0
+            else
+                none;
         }
         var d: Decoder = .{ .ts = ts, .pool = pool, .body = body, .of = of };
-        for (body.statements, steps, 0..) |stmt, *step, i| step.* = if (d.statement(stmt)) |c| .{ .compute = c } else .{ .other = @intCast(i) };
+        for (body.statements, steps, 0..) |stmt, *step, i| {
+            step.* = if (d.statement(stmt)) |c| .{ .compute = c } else .{ .other = @intCast(i) };
+        }
         for (body.blocks) |block| d.terminator(block.terminator);
         const targets = try a.dupe(graph.Target, body.targets);
         errdefer a.free(targets);
@@ -320,7 +369,11 @@ pub const Numbers = struct {
                     .memory => {},
                 },
                 .assign => |s| if (s.place.path.len == 0) switch (self.home(s.place.local)) {
-                    .nothing => step.* = if (s.value == .use or (s.value == .aggregate and s.value.aggregate.fields.len == 0)) .nothing else .{ .put = .{ .to = .nothing, .statement = @intCast(i) } },
+                    .nothing => step.* = if (s.value == .use or
+                        (s.value == .aggregate and s.value.aggregate.fields.len == 0))
+                        .nothing
+                    else
+                        .{ .put = .{ .to = .nothing, .statement = @intCast(i) } },
                     .register => |r| step.* = .{ .put = .{ .to = .{ .register = r }, .statement = @intCast(i) } },
                     .memory => {},
                 },
@@ -328,17 +381,23 @@ pub const Numbers = struct {
             },
             .compute => |*c| {
                 const p = stmt.assign.place;
-                if (p.path.len == 0) if (self.register(p.local)) |r| {
-                    c.to = .{ .register = r };
-                };
+                if (p.path.len == 0) {
+                    if (self.register(p.local)) |r| {
+                        c.to = .{ .register = r };
+                    }
+                }
                 // Only a register holds a pair.
                 if (c.does == .binary and c.does.binary.kind == .checked and c.to == .place) {
                     step.* = .{ .other = @intCast(i) };
                     continue;
                 }
-                inline for (.{ &c.a, &c.b }) |arg| if (arg.* == .operand) if (self.held(body, arg.operand)) |known| {
-                    arg.* = .{ .held = known };
-                };
+                inline for (.{ &c.a, &c.b }) |arg| {
+                    if (arg.* == .operand) {
+                        if (self.held(body, arg.operand)) |known| {
+                            arg.* = .{ .held = known };
+                        }
+                    }
+                }
                 // From memory to memory go bytes, which may be no number.
                 if (c.does == .use and c.to == .place and c.a == .operand) {
                     step.* = .{ .other = @intCast(i) };
@@ -357,7 +416,10 @@ pub const Numbers = struct {
                 for (all) |*x| x.value = int.word(x.value);
                 break :pick .{ .pick = .{ .of = known, .targets = all, .otherwise = s.otherwise } };
             },
-            .assert => |x| if (self.held(body, x.cond)) |known| .{ .check = .{ .of = known, .expected = x.expected, .target = x.target } } else .other,
+            .assert => |x| if (self.held(body, x.cond)) |known|
+                .{ .check = .{ .of = known, .expected = x.expected, .target = x.target } }
+            else
+                .other,
             .goto => |target| .{ .goto = target },
             else => .other,
         };
@@ -375,8 +437,9 @@ pub const Numbers = struct {
         self.traces = built.traces;
         return self;
     }
-    /// Where a jump to `b` ends up, past the blocks that only jump on. Each cycle that is left still has a jump that does
-    /// not go forward, and so uses fuel.
+
+    /// Where a jump to `b` ends up, past the blocks that only jump on. Each cycle that is left still has a jump that
+    /// does not go forward, and so uses fuel.
     fn past(body: *const graph.Body, ends: []End, b: graph.Block) graph.Block {
         const on = struct {
             fn on(to: *const graph.Body, all: []const End, i: usize) bool {
@@ -394,6 +457,7 @@ pub const Numbers = struct {
         }
         return at;
     }
+
     pub fn destroy(self: Numbers, a: A) void {
         a.free(self.traces);
         a.free(self.targets);
@@ -407,10 +471,12 @@ pub const Numbers = struct {
         const r = self.of[i];
         return if (r < placed) .{ .register = r } else if (r == nothing) .nothing else .{ .memory = r - placed };
     }
+
     pub fn register(self: *const Numbers, l: graph.Local) ?u32 {
         const h = self.home(l);
         return if (h == .register) h.register else null;
     }
+
     /// The register that an operand reads.
     pub fn held(self: *const Numbers, body: *const graph.Body, op: graph.Operand) ?Held {
         const p = switch (op) {
@@ -430,6 +496,7 @@ pub const Numbers = struct {
 pub fn number(ts: ty.Types, t: ty.Ty) ?Int {
     return if (ty.primOf(t)) |p| Int.integer(ts, p) else null;
 }
+
 fn pair(ts: ty.Types, t: ty.Ty) ?ty.Ty {
     if (ts.tag(t) != .tuple) return null;
     const fields = ts.items(ts.get(t).tuple.elems);
@@ -447,23 +514,29 @@ const Decoder = struct {
     fn into(d: *Decoder, p: graph.Place) void {
         const i = @backingInt(p.local);
         // `Frame.put` takes a whole number, and only a step decoded here makes a pair.
-        if (p.path.len != 0 or (i < d.of.len and d.of[i] == 0 and number(d.ts, d.body.locals[i].ty) == null)) d.touch(p);
+        if (p.path.len != 0 or (i < d.of.len and d.of[i] == 0 and number(d.ts, d.body.locals[i].ty) == null)) {
+            d.touch(p);
+        }
     }
+
     /// Something needs the local to have an address.
     fn touch(d: *Decoder, p: graph.Place) void {
         const i = @backingInt(p.local);
         if (i < d.of.len) d.of[i] = Numbers.none;
     }
+
     fn touchOperand(d: *Decoder, op: graph.Operand) void {
         switch (op) {
             .copy, .move => |p| d.touch(p),
             .constant => {},
         }
     }
+
     fn readAll(d: *Decoder, r: graph.Range) void {
         if (r.start > d.body.operands.len or r.len > d.body.operands.len - r.start) return;
         for (d.body.operands[r.start..][0..r.len]) |op| d.read(op);
     }
+
     /// An operand that is read as one number, by `Frame.operand`, `Frame.assign`, `Frame.slotOperand` or here.
     fn read(d: *Decoder, op: graph.Operand) void {
         const p = switch (op) {
@@ -490,25 +563,37 @@ const Decoder = struct {
 
     fn typeOf(d: *Decoder, op: graph.Operand) ?ty.Ty {
         switch (op) {
-            .copy, .move => |p| if (@backingInt(p.local) >= d.body.locals.len or p.path.start > d.body.projections.len or p.path.len > d.body.projections.len - p.path.start) return null,
+            .copy, .move => |p| if (@backingInt(p.local) >= d.body.locals.len or
+                p.path.start > d.body.projections.len or
+                p.path.len > d.body.projections.len - p.path.start) return null,
             .constant => |c| return c.ty,
         }
         // The frame says what is wrong with the place when it gets there.
         return graph.operandType(d.ts, d.body.locals, d.body.projections, op) catch null;
     }
+
     fn arg(d: *Decoder, op: graph.Operand) Arg {
         // A constant without a value yet fails where it is used.
-        if (op == .constant) if (constants.bits(d.ts, d.pool, op.constant)) |bits| {
-            const int = number(d.ts, op.constant.ty).?;
-            const word = int.word(bits);
-            if (valid(op.constant.ty, word)) return .{ .number = word };
-        } else |_| {};
+        if (op == .constant) {
+            if (constants.bits(d.ts, d.pool, op.constant)) |bits| {
+                const int = number(d.ts, op.constant.ty).?;
+                const word = int.word(bits);
+                if (valid(op.constant.ty, word)) return .{ .number = word };
+            } else |_| {}
+        }
         return .{ .operand = op };
     }
 
     fn compute(d: *Decoder, to: graph.Place, value: graph.Rvalue) ?Compute {
         const t = d.typeOf(.{ .copy = to }) orelse return null;
-        var out: Compute = .{ .to = .{ .place = to }, .t = t, .holds = undefined, .checks = false, .does = .use, .a = undefined };
+        var out: Compute = .{
+            .to = .{ .place = to },
+            .t = t,
+            .holds = undefined,
+            .checks = false,
+            .does = .use,
+            .a = undefined,
+        };
         switch (value) {
             .use => |op| {
                 if (number(d.ts, t) == null or d.typeOf(op) != t) return null;
@@ -546,7 +631,16 @@ const Decoder = struct {
                 out.a = d.arg(b.lhs);
                 out.b = d.arg(b.rhs);
             },
-            .repeat, .ref, .raw_ref, .thread_local, .discriminant, .aggregate, .size_of, .align_of, .runtime_check => return null,
+            .repeat,
+            .ref,
+            .raw_ref,
+            .thread_local,
+            .discriminant,
+            .aggregate,
+            .size_of,
+            .align_of,
+            .runtime_check,
+            => return null,
         }
         out.holds = number(d.ts, out.t).?;
         out.checks = out.t == ty.Ty.bool or out.t == ty.Ty.prim(.char);
@@ -601,6 +695,7 @@ const Decoder = struct {
         }
         return null;
     }
+
     fn terminator(d: *Decoder, end: graph.Terminator) void {
         switch (end) {
             .switch_int => |s| switch (s.names) {
@@ -623,7 +718,15 @@ const Decoder = struct {
                 d.touchOperand(x.value);
                 d.touch(x.resume_arg);
             },
-            .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
+            .goto,
+            .return_,
+            .unwind_resume,
+            .unwind_terminate,
+            .unreachable_,
+            .canceled,
+            .false_edge,
+            .false_unwind,
+            => {},
         }
     }
 };
@@ -643,7 +746,13 @@ inline fn load(frame: anytype, arg: Arg) !u128 {
 
 pub fn run(frame: anytype, c: *const Compute) !void {
     const slot = if (c.to == .place) try frame.place(c.to.place) else null;
-    const x = load(frame, c.a) catch |err| return if (c.does == .use and c.to == .register and (c.a != .operand or frame.ours(if (c.a.operand == .copy) c.a.operand.copy else c.a.operand.move))) frame.registers[c.to.register].put(err) else err;
+    const x = load(frame, c.a) catch |err|
+        return if (c.does == .use and
+            c.to == .register and
+            (c.a != .operand or frame.ours(if (c.a.operand == .copy) c.a.operand.copy else c.a.operand.move)))
+            frame.registers[c.to.register].put(err)
+        else
+            err;
     var overflow = false;
     const bits = switch (c.does) {
         .use => x,
@@ -676,40 +785,59 @@ test "rust.code.eval a quick step computes what the full one does" {
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
     var known: usize = 0;
-    for (std.enums.values(ty.Prim)) |p| {
+    for (enums.values(ty.Prim)) |p| {
         const int = Int.integer(ts, p) orelse continue;
         if (int.bytes > 8 or p == .bool or p == .char) continue;
         const top = @as(u128, 1) << @intCast(int.bytes * 8 - 1);
         const values = [_]u128{ 0, 1, 2, 7, top - 1, top, top + 1, int.mask() - 1, int.mask() };
-        for (std.enums.values(graph.BinaryOp)) |op| for (std.enums.values(Kind)) |kind| {
-            const compares = switch (op) {
-                .eq, .ne, .lt, .le, .gt, .ge => true,
-                else => false,
-            };
-            const to: ty.Ty = if (compares) .bool else .prim(p);
-            for (values) |x| for (values) |y| {
-                const q = Quick.of(.{ .to = .{ .register = 0 }, .t = to, .holds = number(ts, to).?, .checks = false, .does = .{ .binary = .{ .op = op, .int = int, .kind = kind } }, .a = .{ .number = x }, .b = .{ .number = y } }) orelse continue;
-                known += 1;
-                var r = [_]Register{.{ .state = .uninitialized }};
-                const got = q.run(&r);
-                const full = int.binary(op, x, y) catch |err| {
-                    try t.expectError(err, got);
-                    continue;
+        for (enums.values(graph.BinaryOp)) |op| {
+            for (enums.values(Kind)) |kind| {
+                const compares = switch (op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => true,
+                    else => false,
                 };
-                if (kind == .unchecked and full.overflow) {
-                    try t.expectError(error.UncheckedOverflow, got);
-                    continue;
+                const to: ty.Ty = if (compares) .bool else .prim(p);
+                for (values) |x| {
+                    for (values) |y| {
+                        const q = Quick.of(.{
+                            .to = .{ .register = 0 },
+                            .t = to,
+                            .holds = number(ts, to).?,
+                            .checks = false,
+                            .does = .{ .binary = .{ .op = op, .int = int, .kind = kind } },
+                            .a = .{ .number = x },
+                            .b = .{ .number = y },
+                        }) orelse continue;
+                        known += 1;
+                        var r = [_]Register{.{ .state = .uninitialized }};
+                        const got = q.run(&r);
+                        const full = int.binary(op, x, y) catch |err| {
+                            try t.expectError(err, got);
+                            continue;
+                        };
+                        if (kind == .unchecked and full.overflow) {
+                            try t.expectError(error.UncheckedOverflow, got);
+                            continue;
+                        }
+                        try got;
+                        try t.expectEqual(number(ts, to).?.word(full.bits), r[0].bits);
+                        if (kind == .checked) try t.expectEqual(full.overflow, r[0].overflow == .yes);
+                    }
                 }
-                try got;
-                try t.expectEqual(number(ts, to).?.word(full.bits), r[0].bits);
-                if (kind == .checked) try t.expectEqual(full.overflow, r[0].overflow == .yes);
-            };
-        };
-        for (std.enums.values(ty.Prim)) |to| {
+            }
+        }
+        for (enums.values(ty.Prim)) |to| {
             const holds = Int.integer(ts, to) orelse continue;
             if (to == .bool or to == .char) continue;
             for (values) |x| {
-                const q = Quick.of(.{ .to = .{ .register = 0 }, .t = .prim(to), .holds = holds, .checks = false, .does = .{ .cast = int }, .a = .{ .number = x } }) orelse continue;
+                const q = Quick.of(.{
+                    .to = .{ .register = 0 },
+                    .t = .prim(to),
+                    .holds = holds,
+                    .checks = false,
+                    .does = .{ .cast = int },
+                    .a = .{ .number = x },
+                }) orelse continue;
                 var r = [_]Register{.{ .state = .uninitialized }};
                 try q.run(&r);
                 try t.expectEqual(holds.word(int.extend(x)), r[0].bits);
@@ -727,23 +855,40 @@ test "rust.code.eval a register behaves as its place in memory" {
     defer g.deinit();
     const ts: ty.Types = .{ .global = g };
     const two = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, .i32), .of(.ty, .bool) }) } });
-    const origin: @import("../body/hir.zig").Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
-    const types = [_]ty.Ty{ .i32, .i32, .i32, .i32, two, .bool, try ts.make(.{ .ptr = .{ .ty = .i32, .mutability = .mut } }), try ts.make(.{ .ptr = .{ .ty = two, .mutability = .mut } }), try ts.make(.{ .ptr = .{ .ty = .bool, .mutability = .mut } }) };
+    const origin: @import("../body/hir.zig").Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = .none },
+        .token = @fromBackingInt(0),
+    };
+    const types = [_]ty.Ty{
+        .i32,
+        .i32,
+        .i32,
+        .i32,
+        two,
+        .bool,
+        try ts.make(.{ .ptr = .{ .ty = .i32, .mutability = .mut } }),
+        try ts.make(.{ .ptr = .{ .ty = two, .mutability = .mut } }),
+        try ts.make(.{ .ptr = .{ .ty = .bool, .mutability = .mut } }),
+    };
     var locals: [types.len]graph.LocalInfo = undefined;
     for (&locals, types) |*l, x| l.* = .{ .ty = x, .mutable = true, .origin = origin };
     const place = struct {
         fn at(i: u32) graph.Place {
             return .of(@fromBackingInt(i));
         }
+
         fn part(i: u32) graph.Place {
             return .{ .local = @fromBackingInt(4), .path = .{ .start = i, .len = 1 } };
         }
+
         fn set(to: graph.Place, value: graph.Rvalue) graph.Statement {
             return .{ .assign = .{ .place = to, .value = value } };
         }
+
         fn copy(to: graph.Place, from: graph.Place) graph.Statement {
             return set(to, .{ .use = .{ .copy = from } });
         }
+
         fn move(to: graph.Place, from: graph.Place) graph.Statement {
             return set(to, .{ .use = .{ .move = from } });
         }
@@ -765,47 +910,82 @@ test "rust.code.eval a register behaves as its place in memory" {
         .{ &.{ start, init, end, place.copy(ret, x) }, error.DeadLocal },
         .{ &.{ init, start }, error.DeadLocal },
         .{ &.{ start, init, end, start, place.copy(ret, x) }, error.Uninitialized },
-        .{ &.{ start, place.set(x, .{ .binary = .{ .op = .add, .lhs = a, .rhs = b } }), place.copy(ret, x) }, 0x80000001 },
+        .{
+            &.{ start, place.set(x, .{ .binary = .{ .op = .add, .lhs = a, .rhs = b } }), place.copy(ret, x) },
+            0x80000001,
+        },
         .{ &.{ start, place.set(x, .{ .unchecked = .{ .op = .add, .lhs = a, .rhs = b } }) }, error.UncheckedOverflow },
         .{ &.{ start, place.set(x, .{ .unary = .{ .op = .neg, .value = b } }), place.copy(ret, x) }, 0xfffffffe },
         .{ &.{ start, place.set(x, .{ .unary = .{ .op = .not, .value = b } }), place.copy(ret, x) }, 0xfffffffd },
-        .{ &.{ place.set(p, .{ .checked = .{ .op = .add, .lhs = a, .rhs = b } }), place.move(y, place.part(1)), .{ .assume = .{ .copy = y } }, place.copy(ret, place.part(0)) }, 0x80000001 },
-        .{ &.{ place.set(p, .{ .checked = .{ .op = .sub, .lhs = a, .rhs = b } }), .{ .assume = .{ .copy = place.part(1) } } }, error.AssumptionViolated },
-        .{ &.{ place.set(p, .{ .checked = .{ .op = .add, .lhs = a, .rhs = b } }), place.move(y, place.part(1)), place.copy(y, place.part(1)) }, error.Uninitialized },
-        .{ &.{ place.set(y, .{ .binary = .{ .op = .lt, .lhs = b, .rhs = a } }), place.set(ret, .{ .cast = .{ .kind = .int_to_int, .value = .{ .copy = y }, .ty = .i32 } }) }, 1 },
-    }) |case| for ([_]bool{ false, true }) |exposed| {
-        const code, const want = case;
-        // A pointer that nobody makes keeps the locals in memory.
-        const taken = [_]graph.Statement{
-            place.set(place.at(6), .{ .raw_ref = .{ .mutability = .mut, .place = x } }),
-            place.set(place.at(7), .{ .raw_ref = .{ .mutability = .mut, .place = p } }),
-            place.set(place.at(8), .{ .raw_ref = .{ .mutability = .mut, .place = y } }),
-        };
-        const all = try std.mem.concat(t.allocator, graph.Statement, &.{ code, &taken });
-        defer t.allocator.free(all);
-        const n: u32 = @intCast(code.len);
-        const body: graph.Body = .{
-            .phase = .lowered,
-            .owner = .none,
-            .args = 2,
-            .locals = &locals,
-            .blocks = &.{
-                .{ .origin = origin, .statements = .{ .len = n }, .terminator = .return_ },
-                .{ .origin = origin, .statements = .{ .start = n, .len = taken.len }, .terminator = .return_ },
+        .{
+            &.{
+                place.set(p, .{ .checked = .{ .op = .add, .lhs = a, .rhs = b } }),
+                place.move(y, place.part(1)),
+                .{ .assume = .{ .copy = y } },
+                place.copy(ret, place.part(0)),
             },
-            .statements = all[0..if (exposed) all.len else n],
-            .statement_origins = &@as([16]@TypeOf(origin), @splat(origin)),
-            .projections = &.{ .{ .field = .{ .index = 0, .ty = .i32 } }, .{ .field = .{ .index = 1, .ty = .bool } } },
-            .targets = &.{},
-            .operands = &.{},
-            .promoted = &.{},
-            .asms = &.{},
-            .annotations = &.{},
-        };
-        const known: Numbers = try .create(t.allocator, ts, null, &body, .outermost);
-        defer known.destroy(t.allocator);
-        try t.expectEqual(@as(u32, if (exposed) 0 else 3), known.count);
-        const got = @import("eval.zig").eval(t.allocator, ts, &body, &.{ 0x7fffffff, 2 });
-        if (want) |bits| try t.expectEqual(bits, try got) else |err| try t.expectError(err, got);
-    };
+            0x80000001,
+        },
+        .{
+            &.{
+                place.set(p, .{ .checked = .{ .op = .sub, .lhs = a, .rhs = b } }),
+                .{ .assume = .{ .copy = place.part(1) } },
+            },
+            error.AssumptionViolated,
+        },
+        .{
+            &.{
+                place.set(p, .{ .checked = .{ .op = .add, .lhs = a, .rhs = b } }),
+                place.move(y, place.part(1)),
+                place.copy(y, place.part(1)),
+            },
+            error.Uninitialized,
+        },
+        .{
+            &.{
+                place.set(y, .{ .binary = .{ .op = .lt, .lhs = b, .rhs = a } }),
+                place.set(ret, .{ .cast = .{ .kind = .int_to_int, .value = .{ .copy = y }, .ty = .i32 } }),
+            },
+            1,
+        },
+    }) |case| {
+        for ([_]bool{ false, true }) |exposed| {
+            const code, const want = case;
+            // A pointer that nobody makes keeps the locals in memory.
+            const taken = [_]graph.Statement{
+                place.set(place.at(6), .{ .raw_ref = .{ .mutability = .mut, .place = x } }),
+                place.set(place.at(7), .{ .raw_ref = .{ .mutability = .mut, .place = p } }),
+                place.set(place.at(8), .{ .raw_ref = .{ .mutability = .mut, .place = y } }),
+            };
+            const all = try std.mem.concat(t.allocator, graph.Statement, &.{ code, &taken });
+            defer t.allocator.free(all);
+            const n: u32 = @intCast(code.len);
+            const body: graph.Body = .{
+                .phase = .lowered,
+                .owner = .none,
+                .args = 2,
+                .locals = &locals,
+                .blocks = &.{
+                    .{ .origin = origin, .statements = .{ .len = n }, .terminator = .return_ },
+                    .{ .origin = origin, .statements = .{ .start = n, .len = taken.len }, .terminator = .return_ },
+                },
+                .statements = all[0..if (exposed) all.len else n],
+                .statement_origins = &@as([16]@TypeOf(origin), @splat(origin)),
+                .projections = &.{
+                    .{ .field = .{ .index = 0, .ty = .i32 } },
+                    .{ .field = .{ .index = 1, .ty = .bool } },
+                },
+                .targets = &.{},
+                .operands = &.{},
+                .promoted = &.{},
+                .asms = &.{},
+                .annotations = &.{},
+            };
+            const known: Numbers = try .create(t.allocator, ts, null, &body, .outermost);
+            defer known.destroy(t.allocator);
+            try t.expectEqual(@as(u32, if (exposed) 0 else 3), known.count);
+            const got = @import("eval.zig").eval(t.allocator, ts, &body, &.{ 0x7fffffff, 2 });
+            if (want) |bits| try t.expectEqual(bits, try got) else |err| try t.expectError(err, got);
+        }
+    }
 }

@@ -1,5 +1,6 @@
 //! Dense ids shared by every stage. Zero is a real id unless the type has `none`.
 const std = @import("std");
+const math = std.math;
 
 /// Interned text. The interner is append-only and shared by the session.
 pub const Symbol = enum(u32) {
@@ -21,12 +22,12 @@ pub const Def = packed struct(u32) {
     index: u21,
     crate: u11,
 
-    pub const none: Def = @bitCast(@as(u32, std.math.maxInt(u32)));
+    pub const none: Def = @bitCast(@as(u32, math.maxInt(u32)));
 
     pub fn init(crate: Crate, index: u32) error{TooManyDefinitions}!Def {
         // The last value is `none`.
-        const c = std.math.cast(u11, @backingInt(crate)) orelse return error.TooManyDefinitions;
-        const i = std.math.cast(u21, index) orelse return error.TooManyDefinitions;
+        const c = math.cast(u11, @backingInt(crate)) orelse return error.TooManyDefinitions;
+        const i = math.cast(u21, index) orelse return error.TooManyDefinitions;
         const def: Def = .{ .index = i, .crate = c };
         return if (def == none) error.TooManyDefinitions else def;
     }
@@ -83,11 +84,13 @@ test "rust.ids definitions keep their crate and refuse overflow" {
 
 pub fn Opt(comptime T: type) type {
     return enum(u32) {
-        none = std.math.maxInt(u32),
+        none = math.maxInt(u32),
         _,
+
         pub fn of(v: T) @This() {
             return @fromBackingInt(@backingInt(v));
         }
+
         pub fn unwrap(self: @This()) ?T {
             return if (self == .none) null else @fromBackingInt(@backingInt(self));
         }

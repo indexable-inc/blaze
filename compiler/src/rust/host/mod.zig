@@ -1,5 +1,6 @@
 pub const directives = @import("directives.zig");
 pub const bridge = @import("bridge.zig");
+
 test {
     _ = directives;
     _ = bridge;
@@ -11,6 +12,12 @@ const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
+const cache = @import("cache.zig");
+const Io = std.Io;
+const fmt = std.fmt;
+const fs = std.fs;
+const mem = std.mem;
+const process = std.process;
 
 pub const Output = struct {
     digest: [32]u8,
@@ -70,8 +77,8 @@ pub const Limits = struct {
     cpu: u64,
     /// Bytes of one written file.
     file: u64 = 64 << 20,
-    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run that
-    /// waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
+    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run
+    /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
     /// Resident bytes. The worker waits until the Mac has as many.
@@ -90,19 +97,25 @@ pub const Limits = struct {
 
     /// The worker's first argument.
     pub fn text(l: Limits, a: A) !S {
-        return std.fmt.allocPrint(a, "{d},{d},{d},{d},{d}", .{ l.cpu, l.file, l.wall * std.time.ns_per_s, l.all * std.time.ns_per_s, l.memory });
+        return fmt.allocPrint(a, "{d},{d},{d},{d},{d}", .{
+            l.cpu,                     l.file,   l.wall * std.time.ns_per_s,
+            l.all * std.time.ns_per_s, l.memory,
+        });
     }
 
     /// The limit that ended a run, with its size. Null when none did.
-    pub fn met(l: Limits, a: A, term: std.process.Child.Term) !?S {
+    pub fn met(l: Limits, a: A, term: process.Child.Term) !?S {
         return switch (term) {
             .exited => |code| switch (code) {
-                73 => try std.fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{ l.wall, l.all }),
-                74 => try std.fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
+                73 => try fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{
+                    l.wall,
+                    l.all,
+                }),
+                74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
                 75 => "this machine had no room for more processes or memory",
                 76 => "the limit of 16 processes",
-                78 => try std.fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
-                79 => try std.fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
+                78 => try fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
+                79 => try fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
                 else => null,
             },
             else => null,
@@ -111,7 +124,7 @@ pub const Limits = struct {
 };
 
 pub const Runner = struct {
-    io: std.Io,
+    io: Io,
     worker: S,
     /// Null for those of `program`, or of a library without one.
     limits: ?Limits = null,
@@ -130,9 +143,9 @@ pub const Runner = struct {
         if (self.program) |p| if (p != .script) return error.ExpectedScriptRuntime;
         // The script's TMPDIR. Its files are no output.
         const temporary = try @import("environment.zig").temporary(a, out);
-        try std.Io.Dir.cwd().createDirPath(self.io, temporary);
+        try Io.Dir.cwd().createDirPath(self.io, temporary);
         const result = try self.spawn(a, image, source, out, env, .none);
-        try std.Io.Dir.cwd().deleteTree(self.io, temporary);
+        try Io.Dir.cwd().deleteTree(self.io, temporary);
         return self.parse(a, out, result.stdout, result.stderr) catch |err| {
             if (err == error.BuildScriptDiagnostic) try self.lacks(a);
             return err;
@@ -142,25 +155,27 @@ pub const Runner = struct {
     /// A script that failed after `pkg-config` named no library failed for want of it, as far as anyone can say.
     fn lacks(self: *Runner, a: A) !void {
         if (self.missing.len == 0) return;
-        self.diagnostic = try std.mem.concat(a, u8, &.{ try std.mem.join(a, ", ", self.missing), ": ", self.diagnostic });
+        self.diagnostic = try mem.concat(a, u8, &.{ try mem.join(a, ", ", self.missing), ": ", self.diagnostic });
         return error.MissingSystemLibrary;
     }
 
     pub fn parse(self: *Runner, a: A, out: S, stdout: S, stderr: S) !Output {
         const items = try directives.parse(a, stdout);
-        for (items) |item| if (item == .err) {
-            self.diagnostic = item.err;
-            return error.BuildScriptDiagnostic;
-        };
+        for (items) |item| {
+            if (item == .err) {
+                self.diagnostic = item.err;
+                return error.BuildScriptDiagnostic;
+            }
+        }
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(stdout, &digest, .{});
         return .{ .digest = digest, .ordered = items, .stdout = stdout, .stderr = stderr, .out_dir = out };
     }
 
-    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S) !std.process.RunResult {
+    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S) !process.RunResult {
         // A library entry can serve either protocol and has no command grant.
         if (self.program) |p| if (p != .macro_library) return error.ExpectedMacroRuntime;
-        var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
+        var dir = try Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
         if (try it.next(self.io) != null) return error.ExpectedFreshOutput;
@@ -168,7 +183,15 @@ pub const Runner = struct {
         return self.spawn(a, image, source, out, env, .none);
     }
 
-    fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
+    fn spawn(
+        self: *Runner,
+        a: A,
+        image: S,
+        source: S,
+        out: S,
+        env: []const Env,
+        timeout: Io.Timeout,
+    ) !process.RunResult {
         // windows_box.zig could hold them, but they also need tools, a macro library and their limits there.
         if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
         if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.HostConfinementUnavailable;
@@ -179,9 +202,11 @@ pub const Runner = struct {
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
-            if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;
-            const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
-            if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
+            if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
+                return error.InvalidHostPath;
+            }
+            const real = try Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
+            if (!mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
             if (i == 0) try args.append(a, try limits.text(a));
         }
@@ -192,37 +217,74 @@ pub const Runner = struct {
             switch (program) {
                 .macro_library => |path| {
                     self.diagnostic = path;
-                    if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
+                    if (!fs.path.isAbsolute(path) or
+                        !mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a)))
+                    {
+                        return error.NonCanonicalHostPath;
+                    }
                     try args.appendSlice(a, &.{ "+library", path });
                 },
                 .script => |maybe| if (maybe) |tools| {
-                    broker = try .init(a, self.io, .{ .worker = self.worker, .tools = tools, .source = source, .out = out, .reads = self.reads, .env = env, .probes = self.probes });
+                    broker = try .init(a, self.io, .{
+                        .worker = self.worker,
+                        .tools = tools,
+                        .source = source,
+                        .out = out,
+                        .reads = self.reads,
+                        .env = env,
+                        .probes = self.probes,
+                    });
                 },
             }
         }
         if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
         for ([_]S{ source, image, self.worker }) |path| {
-            if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
+            if (mem.eql(u8, path, out) or (mem.startsWith(u8, path, out) and fs.path.isSep(path[out.len]))) {
+                return error.OverlappingHostPaths;
+            }
         }
-        if (std.mem.startsWith(u8, out, source) and std.fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
+        if (mem.startsWith(u8, out, source) and fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
         for (self.reads) |path| {
             self.diagnostic = path;
-            if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidDependencyGrant;
-            if (!std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
-            if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and path[out.len] == '/') or (std.mem.startsWith(u8, out, path) and out[path.len] == '/')) return error.OverlappingHostPaths;
+            if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
+                return error.InvalidDependencyGrant;
+            }
+            if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
+                return error.NonCanonicalHostPath;
+            }
+            if (mem.eql(u8, path, out) or
+                (mem.startsWith(u8, path, out) and path[out.len] == '/') or
+                (mem.startsWith(u8, out, path) and out[path.len] == '/'))
+            {
+                return error.OverlappingHostPaths;
+            }
             try args.append(a, path);
         }
         for (env) |v| {
-            if (v.name.len == 0 or v.name[0] == '/' or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
-            if (self.program != null and (std.mem.startsWith(u8, v.name, "DYLD_") or std.mem.startsWith(u8, v.name, "LD_"))) return error.InvalidScriptVariable;
-            try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
+            if (v.name.len == 0 or
+                v.name[0] == '/' or
+                mem.findAny(u8, v.name, "=\x00") != null or
+                mem.findScalar(u8, v.value, 0) != null)
+            {
+                return error.InvalidScriptVariable;
+            }
+            if (self.program != null and (mem.startsWith(u8, v.name, "DYLD_") or mem.startsWith(u8, v.name, "LD_"))) {
+                return error.InvalidScriptVariable;
+            }
+            try args.append(a, try fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
-        var clean = std.process.Environ.Map.init(a);
+        var clean = process.Environ.Map.init(a);
         defer clean.deinit();
         self.diagnostic = self.worker;
-        const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
+        const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else process.run;
         if (broker) |*b| try b.start();
-        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(@import("bridge.zig").most_output), .stderr_limit = .limited(1 << 20) });
+        const ran = launch(a, self.io, .{
+            .argv = args.items,
+            .timeout = timeout,
+            .environ_map = &clean,
+            .stdout_limit = .limited(bridge.most_output),
+            .stderr_limit = .limited(1 << 20),
+        });
         if (broker) |*b| {
             b.finish();
             const well = if (ran) |r| b.failed == null and std.meta.eql(r.term, .{ .exited = 0 }) else |_| false;
@@ -238,13 +300,15 @@ pub const Runner = struct {
         }
         var result = try ran;
         // cc-rs prints this among its directives, where no refusal looks.
-        if (broker) |b| if (b.said.len != 0 and !std.meta.eql(result.term, .{ .exited = 0 })) {
-            result.stderr = try std.mem.concat(a, u8, &.{ result.stderr, "\n", b.said });
-        };
+        if (broker) |b| {
+            if (b.said.len != 0 and !std.meta.eql(result.term, .{ .exited = 0 })) {
+                result.stderr = try mem.concat(a, u8, &.{ result.stderr, "\n", b.said });
+            }
+        }
         // A script such as those of system-deps names the reason on its last directive.
-        self.diagnostic = if (std.mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
-        if (std.mem.trim(u8, self.diagnostic, " \n").len == 0) self.diagnostic = switch (result.term) {
-            .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
+        self.diagnostic = if (mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
+        if (mem.trim(u8, self.diagnostic, " \n").len == 0) self.diagnostic = switch (result.term) {
+            .exited => |code| try fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
         if (try limits.met(a, result.term)) |limit| self.diagnostic = limit;
@@ -256,7 +320,7 @@ pub const Runner = struct {
     }
 
     /// What the worker's status says about the guest.
-    pub fn ended(term: std.process.Child.Term) !void {
+    pub fn ended(term: process.Child.Term) !void {
         switch (term) {
             .exited => |code| switch (code) {
                 0 => {},
@@ -283,71 +347,95 @@ test "rust.host confined program runs only itself and the shims" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const shims = try std.fs.path.join(a, &.{ root, "shims" });
-    const rustc = try std.fs.path.join(a, &.{ shims, "rustc" });
+    const shims = try fs.path.join(a, &.{ root, "shims" });
+    const rustc = try fs.path.join(a, &.{ shims, "rustc" });
     const Fake = struct {
         fn answer(_: *anyopaque, _: A, q: probes.Question) !probes.Answer {
-            if (std.mem.eql(u8, q.args[0], "--version")) return .{ .stdout = "rustc 1.2.3\n" };
-            for (q.files) |f| if (std.mem.eql(u8, f.name, "-") or std.mem.eql(u8, f.name, "/out/probe.rs")) {
-                return if (std.mem.eql(u8, f.text, "good")) .{ .stdout = "" } else .{ .rejected = "E0658" };
-            };
+            if (mem.eql(u8, q.args[0], "--version")) return .{ .stdout = "rustc 1.2.3\n" };
+            for (q.files) |f| {
+                if (mem.eql(u8, f.name, "-") or mem.eql(u8, f.name, "/out/probe.rs")) {
+                    return if (mem.eql(u8, f.text, "good")) .{ .stdout = "" } else .{ .rejected = "E0658" };
+                }
+            }
             return .{ .gap = "no source" };
         }
     };
     var temp = t.tmpDir(.{});
     defer temp.cleanup();
     var fake: u8 = 0;
-    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }), .program = .{ .script = .{ .zig = root, .shims = shims, .digest = @splat(0) } }, .probes = .{ .io = t.io, .dir = temp.dir, .compiler = .{ .context = &fake, .answer = Fake.answer }, .by = @splat(0) } };
-    const image = try std.fs.path.join(a, &.{ root, "program" });
-    const src = try std.fs.path.join(a, &.{ root, "src" });
+    var runner = Runner{
+        .io = t.io,
+        .worker = try fs.path.join(a, &.{ root, "worker" }),
+        .program = .{ .script = .{ .zig = root, .shims = shims, .digest = @splat(0) } },
+        .probes = .{
+            .io = t.io,
+            .dir = temp.dir,
+            .compiler = .{ .context = &fake, .answer = Fake.answer },
+            .by = @splat(0),
+        },
+    };
+    const image = try fs.path.join(a, &.{ root, "program" });
+    const src = try fs.path.join(a, &.{ root, "src" });
     const triple = "aarch64-apple-darwin";
-    const env = [_]Env{ .{ .name = "RUSTC", .value = rustc }, .{ .name = "HOST", .value = triple }, .{ .name = "TARGET", .value = triple }, .{ .name = "LAST", .value = try std.fs.path.join(a, &.{ root, "grants", "299", "data" }) }, .{ .name = "CASE", .value = "gap" } };
+    const env = [_]Env{
+        .{ .name = "RUSTC", .value = rustc },
+        .{ .name = "HOST", .value = triple },
+        .{ .name = "TARGET", .value = triple },
+        .{ .name = "LAST", .value = try fs.path.join(a, &.{ root, "grants", "299", "data" }) },
+        .{ .name = "CASE", .value = "gap" },
+    };
     // No number bounds the libraries of a script.
     const grants = try a.alloc(S, 300);
     for (grants, 0..) |*grant, i| {
-        grant.* = try std.fmt.allocPrint(a, "{s}/grants/{d}", .{ root, i });
-        try std.Io.Dir.cwd().createDirPath(t.io, grant.*);
+        grant.* = try fmt.allocPrint(a, "{s}/grants/{d}", .{ root, i });
+        try Io.Dir.cwd().createDirPath(t.io, grant.*);
     }
-    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = env[3].value, .data = "last" });
+    try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = env[3].value, .data = "last" });
     runner.reads = grants;
     var outs: [2]S = undefined;
     for (&outs, [_]S{ "program_out", "gap_out" }) |*out, name| {
-        out.* = try std.fs.path.join(a, &.{ root, name });
-        try std.Io.Dir.cwd().deleteTree(t.io, out.*);
-        try std.Io.Dir.cwd().createDir(t.io, out.*, .default_dir);
+        out.* = try fs.path.join(a, &.{ root, name });
+        try Io.Dir.cwd().deleteTree(t.io, out.*);
+        try Io.Dir.cwd().createDir(t.io, out.*, .default_dir);
     }
     const result = runner.run(a, image, src, outs[0], env[0..4]) catch |err| {
         std.debug.print("{s}\n", .{runner.diagnostic});
         return err;
     };
     try t.expectEqual(2, result.ordered.len);
-    try t.expect(std.mem.find(u8, result.stdout, "VERSION=1.2.3") != null);
+    try t.expect(mem.find(u8, result.stdout, "VERSION=1.2.3") != null);
     // The version, and a source that is good and one that is not.
     try t.expectEqual(3, runner.asked.len);
     try t.expectError(error.UnansweredCompilerProbe, runner.run(a, image, src, outs[1], &env));
-    try t.expect(std.mem.startsWith(u8, runner.diagnostic, "no source"));
-    try t.expectError(error.InvalidScriptVariable, runner.run(a, image, src, outs[0], &.{ env[1], env[2], .{ .name = "DYLD_INSERT_LIBRARIES", .value = rustc } }));
+    try t.expect(mem.startsWith(u8, runner.diagnostic, "no source"));
+    try t.expectError(
+        error.InvalidScriptVariable,
+        runner.run(a, image, src, outs[0], &.{ env[1], env[2], .{ .name = "DYLD_INSERT_LIBRARIES", .value = rustc } }),
+    );
 }
 
 pub const server = @import("server.zig");
+
 test {
     _ = server;
 }
+
 test {
     if (builtin.os.tag == .linux) _ = @import("linux_worker.zig");
     _ = @import("windows_box.zig");
 }
 
-pub const Cache = @import("cache.zig").Cache;
-pub const Final = @import("cache.zig").Final;
-pub const Image = @import("cache.zig").Image;
-pub const Published = @import("cache.zig").Published;
+pub const Cache = cache.Cache;
+pub const Final = cache.Final;
+pub const Image = cache.Image;
+pub const Published = cache.Published;
 pub const apple_sdk = @import("apple_sdk.zig");
 pub const tool_broker = @import("tool_broker.zig");
 pub const probes = @import("probes.zig");
 pub const libraries = @import("libraries.zig");
 pub const undecided = @import("undecided.zig");
 pub const causes = @import("causes.zig");
+
 test {
     _ = causes;
     _ = undecided;
@@ -355,21 +443,26 @@ test {
     _ = tool_broker;
     _ = probes;
 }
+
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");
 pub const known = @import("known.zig");
 pub const reruns = @import("reruns.zig");
 pub const macros = @import("macros.zig");
 pub const expander = @import("expander.zig");
+
 test {
     _ = macros;
 }
+
 test {
     _ = images;
 }
+
 test {
     _ = modules;
 }
+
 pub const expansion = @import("expansion.zig");
 
 pub const batch = @import("batch.zig");

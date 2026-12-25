@@ -41,7 +41,16 @@ const Pair = struct {
         errdefer std.debug.print("{t} -> {t} {s} {?s}\n", .{ pair.from, pair.to, src, product.fault });
         const root = try rust.compile.add(&session, src, &product, pair.to, &.{.{ .name = "dep", .crate = dep }});
         var db = try session.queries(1);
-        const report = try rust.check.program(a, t.allocator, &db, &.{ .{ .crate = dep }, .{ .crate = root } }, .{}, null, pair.depth, null);
+        const report = try rust.check.program(
+            a,
+            t.allocator,
+            &db,
+            &.{ .{ .crate = dep }, .{ .crate = root } },
+            .{},
+            null,
+            pair.depth,
+            null,
+        );
         errdefer for (report.faults) |f| std.debug.print("{s} {s}\n", .{ f.reason, f.left });
         if (pair.flow) |code| {
             for (report.faults) |f| if (f.cause == .flow and f.cause.flow == code) return;
@@ -85,7 +94,11 @@ test "rust.ext_named an older caller of a function with named lengths leaves the
     pair.flow = null;
     // Its own subscript is what the proof is for.
     pair.to = .rust2024;
-    try pair.check("pub fn f(i: usize) -> usize { let _n = dep::pair(&[1, 2, 3, 4], &[1, 2, 3]); [5, 6][i] }", null, null);
+    try pair.check(
+        "pub fn f(i: usize) -> usize { let _n = dep::pair(&[1, 2, 3, 4], &[1, 2, 3]); [5, 6][i] }",
+        null,
+        null,
+    );
 }
 
 const open =
@@ -127,7 +140,11 @@ const start = "use dep::{Buffer,Data}; fn f() { let mut buf = Buffer::new(); ";
 
 test "rust.sealed reads, borrows and patterns preserve the owner's control of a field" {
     const pair: Pair = .{ .dep = buffer };
-    try pair.check(start ++ "let _n = buf.len; let _d = &buf.data; let Buffer { len, .. } = buf; buf.clear(); }", null, null);
+    try pair.check(
+        start ++ "let _n = buf.len; let _d = &buf.data; let Buffer { len, .. } = buf; buf.clear(); }",
+        null,
+        null,
+    );
     try pair.check(start ++ "buf.len = 1; }", .sealed_field, "clear");
     try pair.check(start ++ "let _n = buf.data.0; let _m = buf.data.get(); }", null, null);
     try pair.check(start ++ "buf.data.0 = 1; }", .sealed_field, "reset_data");
@@ -141,7 +158,13 @@ test "rust.sealed reads, borrows and patterns preserve the owner's control of a 
         "match mut buf { Buffer { len, .. } => len = 1 }",
         "match move buf { Buffer { data, .. } => { let _d = data; } }",
         "mem::take(&mut buf.data);",
-    }) |body| try pair.check(start ++ body ++ "} mod mem { pub fn take<T>(_: &mut T) -> T { loop {} } }", .sealed_field, null);
+    }) |body| {
+        try pair.check(
+            start ++ body ++ "} mod mem { pub fn take<T>(_: &mut T) -> T { loop {} } }",
+            .sealed_field,
+            null,
+        );
+    }
     try (Pair{ .dep = buffer, .to = .rust2021 }).check(start ++ "let _n = buf.len; }", .private, null);
 }
 
@@ -181,7 +204,11 @@ test "rust.sealed Rust 2021 field privacy survives macro expansion at either cal
         try pair.check("fn f(x: dep::X) -> usize { x.hidden }", .private, null);
         const call = "fn f(x: dep::X) -> usize { dep::hidden!(x) }";
         // Blaze 2027 refuses the call before it expands.
-        if (to == .rust2021) try pair.check(call, .private, null) else try t.expectError(error.NameFault, pair.check(call, null, null));
+        if (to == .rust2021) {
+            try pair.check(call, .private, null);
+        } else {
+            try t.expectError(error.NameFault, pair.check(call, null, null));
+        }
     }
 }
 
@@ -261,7 +288,11 @@ test "rust.sealed a failed written condition cannot be bypassed by fields" {
         \\type Restricted<T>(T)
         \\impl<T: Allowed> Label for Restricted<T> {}
     };
-    try pair.check("fn need<T: dep::Label>() {} fn f() { need::<dep::Restricted<usize>>(); }", .unsatisfied_bound, null);
+    try pair.check(
+        "fn need<T: dep::Label>() {} fn f() { need::<dep::Restricted<usize>>(); }",
+        .unsatisfied_bound,
+        null,
+    );
 }
 
 test "rust.sealed a recursive field does not hide a missing sibling bound" {

@@ -42,23 +42,33 @@ fn judge(q: anytype, d: Def, i: *const query.Impl, need: Def, item: Item) anyerr
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &memo, try ts.list(env));
     // The library's own impls need the feature too.
     const whole = q.langOf(need) == .const_param_ty and !try q.enables(d, "unsized_const_params");
-    for ((try q.adt(self.def)).variants) |variant| for (variant.fields) |f| {
-        const t = try types.fold.substEraseFree(ts, try q.typeOf(f), self.args);
-        if (whole and @import("wf.zig").unsizes(ts, t)) return .{ .at = f, .code = code };
-        const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = need, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = constness } });
-        table.owed.clearRetainingCapacity();
-        switch ((try solver.prove(goal)).status) {
-            // `impl Copy for F<'static>` is there for one lifetime. No impl gives `Destruct`.
-            .yes => if (item != .drop) for (table.owed.items) |o| if (!o.open) {
-                const full = try types.fold.subst(q.types, try q.typeOf(f), self.args);
-                const lasts = try q.types.traitGoal(need, try q.types.list(&.{.of(.ty, full)}));
-                if (try @import("methods.zig").lasting(q, d, d, &.{lasts}) != null) return .{ .at = f, .code = code };
-                break;
-            },
-            .no => return .{ .at = f, .code = code },
-            .ambiguous, .overflow => return error.GapFieldwiseImpl,
+    for ((try q.adt(self.def)).variants) |variant| {
+        for (variant.fields) |f| {
+            const t = try types.fold.substEraseFree(ts, try q.typeOf(f), self.args);
+            if (whole and @import("wf.zig").unsizes(ts, t)) return .{ .at = f, .code = code };
+            const goal = try ts.make(.{ .is_trait = .{
+                .regions = 0,
+                .trait = need,
+                .args = try ts.list(&.{.of(.ty, t)}),
+                .polarity = .positive,
+                .constness = constness,
+            } });
+            table.owed.clearRetainingCapacity();
+            switch ((try solver.prove(goal)).status) {
+                // `impl Copy for F<'static>` is there for one lifetime. No impl gives `Destruct`.
+                .yes => if (item != .drop) for (table.owed.items) |o| if (!o.open) {
+                    const full = try types.fold.subst(q.types, try q.typeOf(f), self.args);
+                    const lasts = try q.types.traitGoal(need, try q.types.list(&.{.of(.ty, full)}));
+                    if (try @import("methods.zig").lasting(q, d, d, &.{lasts}) != null) {
+                        return .{ .at = f, .code = code };
+                    }
+                    break;
+                },
+                .no => return .{ .at = f, .code = code },
+                .ambiguous, .overflow => return error.GapFieldwiseImpl,
+            }
         }
-    };
+    }
     // A copy of a value with a destructor would run it twice.
     const drop = if (item == .copy) q.lang(.drop) orelse return null else return null;
     const args = try ts.list(&.{.of(.ty, try types.fold.eraseFree(ts, i.self))});

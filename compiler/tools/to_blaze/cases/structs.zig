@@ -8,13 +8,16 @@ const Point = struct {
     fn init(x: i32) Point {
         return .{ .x = x };
     }
+
     fn add(self: Point, other: Point) Point {
         return .{ .x = self.x + other.x, .y = self.y + other.y };
     }
+
     fn move(self: *Point, by: i32) void {
         self.x += by;
         self.y -= by;
     }
+
     fn dist(self: *const Point) i64 {
         const x: i64 = self.x;
         const y: i64 = self.y;
@@ -33,6 +36,7 @@ const Stack = struct {
         self.len += 1;
         return true;
     }
+
     fn pop(self: *Stack) ?u32 {
         if (self.len == 0) return null;
         self.len -= 1;

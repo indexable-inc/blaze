@@ -11,9 +11,11 @@ const Io = std.Io;
 const S = []const u8;
 const path = std.fs.path;
 const Tag = lexer.TokenTag;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
 
 pub const Place = struct {
@@ -23,10 +25,10 @@ pub const Place = struct {
 
     pub fn format(p: Place, w: *Io.Writer) Io.Writer.Error!void {
         // A person sees `/` on every system.
-        var parts = std.mem.splitScalar(u8, p.file, path.sep);
+        var parts = mem.splitScalar(u8, p.file, path.sep);
         try w.writeAll(parts.first());
         while (parts.next()) |part| try w.print("/{s}", .{part});
-        try w.print(":{d}", .{1 + std.mem.count(u8, p.bytes[0..p.at], "\n")});
+        try w.print(":{d}", .{1 + mem.count(u8, p.bytes[0..p.at], "\n")});
     }
 };
 /// Each name with the first place that uses it.
@@ -47,6 +49,7 @@ const Reader = struct {
         const self = current orelse return error.NoSourceRoot;
         return Io.Dir.cwd().readFileAlloc(self.io, try self.canonical(a, file), a, .limited(64 << 20));
     }
+
     fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
         const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
         _ = try self.reach.check(real);
@@ -55,6 +58,7 @@ const Reader = struct {
 };
 /// `Dir.child` takes a plain function.
 threadlocal var current: ?Reader = null;
+
 fn enter(reader: ?Reader) ?Reader {
     defer current = reader;
     return current;
@@ -77,12 +81,13 @@ pub fn of(a: A, io: Io, reach: Reach, dir: S, files: []const S, flags: []const S
     return out;
 }
 
-const Scope = struct { parent: ?usize, module: bool, globs: std.ArrayList([]const S) = .empty };
+const Scope = struct { parent: ?usize, module: bool, globs: ArrayList([]const S) = .empty };
 const Key = struct { scope: usize, name: S };
 const Keys = struct {
     pub fn hash(_: Keys, k: Key) u64 {
         return std.hash.Wyhash.hash(k.scope, k.name);
     }
+
     pub fn eql(_: Keys, x: Key, y: Key) bool {
         return x.scope == y.scope and eq(x.name, y.name);
     }
@@ -94,12 +99,13 @@ const Walk = struct {
     a: A,
     reader: Reader,
     flags: []const S,
-    scopes: std.ArrayList(Scope) = .empty,
+    scopes: ArrayList(Scope) = .empty,
     declared: std.HashMapUnmanaged(Key, Declared, Keys, 80) = .empty,
     used: std.ArrayHashMapUnmanaged(Key, Place, struct {
         pub fn hash(_: @This(), k: Key) u32 {
             return @truncate(Keys.hash(.{}, k));
         }
+
         pub fn eql(_: @This(), x: Key, y: Key, _: usize) bool {
             return Keys.eql(.{}, x, y);
         }
@@ -122,15 +128,24 @@ const Walk = struct {
         if (depth >= 128) return error.ModuleDepthExceeded;
         _ = try w.reader.canonical(w.a, name);
         const lexed = try lexer.lex(w.a, bytes);
-        const source: Source = .{ .w = w, .name = name, .bytes = bytes, .lexed = lexed, .tags = lexed.tokens.items(.tag), .starts = lexed.tokens.items(.start) };
+        const source: Source = .{
+            .w = w,
+            .name = name,
+            .bytes = bytes,
+            .lexed = lexed,
+            .tags = lexed.tokens.items(.tag),
+            .starts = lexed.tokens.items(.start),
+        };
         try source.scan(dir, in, depth);
     }
 
     fn finish(w: *Walk, out: *Names) !void {
         for (w.absolute.keys(), w.absolute.values()) |name, at| _ = try out.getOrPutValue(w.a, name, at);
-        for (w.used.keys(), w.used.values()) |use, at| if (!w.local(use.scope, use.name)) {
-            _ = try out.getOrPutValue(w.a, use.name, at);
-        };
+        for (w.used.keys(), w.used.values()) |use, at| {
+            if (!w.local(use.scope, use.name)) {
+                _ = try out.getOrPutValue(w.a, use.name, at);
+            }
+        }
     }
 
     /// The names in a macro belong to where it is used, which can be any module of the crate.
@@ -198,7 +213,10 @@ const Source = struct {
     fn use(s: Source, in: ?usize, i: usize) !void {
         const w = s.w;
         const name = s.word(i);
-        const place = if (in) |scope| (try w.used.getOrPutValue(w.a, .{ .scope = scope, .name = name }, .{})).value_ptr else (try w.absolute.getOrPutValue(w.a, name, .{})).value_ptr;
+        const place = if (in) |scope|
+            (try w.used.getOrPutValue(w.a, .{ .scope = scope, .name = name }, .{})).value_ptr
+        else
+            (try w.absolute.getOrPutValue(w.a, name, .{})).value_ptr;
         if (place.file.len == 0) place.* = .{ .file = s.name, .bytes = s.bytes, .at = s.starts[i] };
     }
 
@@ -237,7 +255,22 @@ const Source = struct {
         }
         // A comma can also stand between generic parameters.
         const item = switch (s.tags[first]) {
-            .kw_fn, .kw_impl, .kw_struct, .kw_enum, .kw_trait, .kw_type, .kw_unsafe, .kw_const, .kw_static, .kw_use, .kw_mod, .kw_extern, .kw_async, .kw_macro_rules, .kw_let => true,
+            .kw_fn,
+            .kw_impl,
+            .kw_struct,
+            .kw_enum,
+            .kw_trait,
+            .kw_type,
+            .kw_unsafe,
+            .kw_const,
+            .kw_static,
+            .kw_use,
+            .kw_mod,
+            .kw_extern,
+            .kw_async,
+            .kw_macro_rules,
+            .kw_let,
+            => true,
             else => s.tags[first].isIdentLike() and s.tags[first + 1].isAnyKeywordOrIdent(),
         };
         while (s.tags[i] != .eof) switch (s.tags[i]) {
@@ -272,7 +305,7 @@ const Source = struct {
     fn tree(s: Source, in: usize, start: usize, before: []const S, absolute: bool) anyerror!usize {
         const w = s.w;
         var i = start;
-        var names: std.ArrayList(S) = .empty;
+        var names: ArrayList(S) = .empty;
         try names.appendSlice(w.a, before);
         var all = absolute;
         if (s.tags[i] == .colon_colon) {
@@ -312,7 +345,9 @@ const Source = struct {
                 return i + 2;
             }
             // `use json;` and `use json::json;` leave the crate its name.
-            if (names.items.len != 0 and !eq(names.items[0], text)) try w.declare(in, if (tag == .kw_self) names.items[names.items.len - 1] else text, null);
+            if (names.items.len != 0 and !eq(names.items[0], text)) {
+                try w.declare(in, if (tag == .kw_self) names.items[names.items.len - 1] else text, null);
+            }
             return i;
         }
     }
@@ -332,7 +367,7 @@ const Source = struct {
         const tags = s.tags;
         const Where = struct { dir: modules.Dir, scope: usize };
         var here: Where = .{ .dir = root, .scope = top };
-        var parents: std.ArrayList(Where) = .empty;
+        var parents: ArrayList(Where) = .empty;
         var explicit: ?S = null;
         var macro_end: usize = 0;
         var i: usize = 0;
@@ -358,9 +393,13 @@ const Source = struct {
                             // A condition that is not understood is reported where the crate is read.
                             const yes = cfg.holds(s.bytes[s.starts[open + 3]..s.starts[end - 1]], w.flags) catch true;
                             if (attr) {
-                                if (yes) for (open + 3..end) |j| {
-                                    if (s.is(j, "path") and tags[j + 1] == .eq) explicit = try s.string(j + 2) orelse explicit;
-                                };
+                                if (yes) {
+                                    for (open + 3..end) |j| {
+                                        if (s.is(j, "path") and tags[j + 1] == .eq) {
+                                            explicit = try s.string(j + 2) orelse explicit;
+                                        }
+                                    }
+                                }
                                 i = if (yes) open + 3 else end;
                             } else i = if (yes) end else if (inner) s.blockEnd(end) else s.afterItem(end);
                             continue;
@@ -372,8 +411,10 @@ const Source = struct {
                         } else false) end else s.afterItem(end);
                         continue;
                     }
-                    if (s.is(open + 1, "path") and tags[open + 2] == .eq) explicit = try s.string(open + 3) orelse explicit;
-                    if (depth == 0 and std.mem.startsWith(u8, s.word(open + 1), "proc_macro")) w.proc_macro = true;
+                    if (s.is(open + 1, "path") and tags[open + 2] == .eq) {
+                        explicit = try s.string(open + 3) orelse explicit;
+                    }
+                    if (depth == 0 and mem.startsWith(u8, s.word(open + 1), "proc_macro")) w.proc_macro = true;
                     i = open + 1;
                     continue;
                 },
@@ -409,7 +450,8 @@ const Source = struct {
                     } else try w.file(child.file.?, child.source.?, child.dir, inside, depth + 1);
                     continue;
                 },
-                .kw_struct, .kw_enum, .kw_trait, .kw_type, .kw_union => if (tags[i + 1].isIdentLike()) try w.declare(here.scope, s.word(i + 1), null),
+                .kw_struct, .kw_enum, .kw_trait, .kw_type, .kw_union => if (tags[i + 1].isIdentLike())
+                    try w.declare(here.scope, s.word(i + 1), null),
                 .l_brace => {
                     try parents.append(a, here);
                     here.scope = try w.scope(here.scope, false);
@@ -423,27 +465,44 @@ const Source = struct {
                 else => {},
             }
             // What these hold is code of the crate that uses the macro.
-            if (tag.isIdentLike() and tags[i + 1] == .bang) if (std.mem.find(u8, s.word(i), "quote") != null or s.is(i, "stringify")) {
-                i = s.closed(i + 2);
-                continue;
-            };
+            if (tag.isIdentLike() and tags[i + 1] == .bang) {
+                if (mem.find(u8, s.word(i), "quote") != null or s.is(i, "stringify")) {
+                    i = s.closed(i + 2);
+                    continue;
+                }
+            }
             if (tag.isIdentLike() and tags[i + 1] == .colon_colon and tags[i + 2] != .lt) {
                 const after = i != 0 and tags[i - 1] == .colon_colon;
                 if (after and (i < 2 or !(tags[i - 2].isAnyKeywordOrIdent() or tags[i - 2] == .gt))) {
                     try s.use(null, i);
-                } else if (!after and (i == 0 or tags[i - 1] != .dollar)) try s.use(if (i < macro_end) Walk.anywhere else here.scope, i);
+                } else if (!after and (i == 0 or tags[i - 1] != .dollar)) {
+                    try s.use(if (i < macro_end) Walk.anywhere else here.scope, i);
+                }
             }
-            if (tag.isIdentLike() and tags[i + 1] == .bang and s.is(i, "include") and tags[i + 2] == .l_paren) if (try s.string(i + 3)) |name| {
-                const file = try path.join(a, &.{ path.dirname(s.name) orelse ".", name });
-                if (Reader.read(a, file)) |bytes| try w.file(file, bytes, here.dir, here.scope, depth + 1) else |err| if (err != error.FileNotFound and refused(err) == null) return err;
-            };
+            if (tag.isIdentLike() and tags[i + 1] == .bang and s.is(i, "include") and tags[i + 2] == .l_paren) {
+                if (try s.string(i + 3)) |name| {
+                    const file = try path.join(a, &.{ path.dirname(s.name) orelse ".", name });
+                    if (Reader.read(a, file)) |bytes| {
+                        try w.file(file, bytes, here.dir, here.scope, depth + 1);
+                    } else |err| if (err != error.FileNotFound and refused(err) == null) {
+                        return err;
+                    }
+                }
+            }
             i += 1;
         }
     }
 };
 
 fn expectNames(a: A, io: Io, dir: S, flags: []const S, want: []const S) !void {
-    const got = (try of(a, io, .{ .dirs = &.{try Io.Dir.cwd().realPathFileAlloc(io, dir, a)} }, dir, &.{"lib.rs"}, flags)).names.keys();
+    const got = (try of(
+        a,
+        io,
+        .{ .dirs = &.{try Io.Dir.cwd().realPathFileAlloc(io, dir, a)} },
+        dir,
+        &.{"lib.rs"},
+        flags,
+    )).names.keys();
     for (want) |name| {
         for (got) |x| {
             if (eq(x, name)) break;
@@ -495,11 +554,14 @@ test "rust.package references leave out what the crate declares and what its con
     };
     for (files) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const both = [_]S{ "alias", "a", "d", "e", "outside", "json", "nix", "posix", "g", "text", "every", "made", "Tr", "rooted", "type", "parts" };
+    const both = [_]S{
+        "alias", "a",    "d",  "e",      "outside", "json",  "nix", "posix", "g", "text",
+        "every", "made", "Tr", "rooted", "type",    "parts",
+    };
     // `Tr` follows no path, so it is not among them.
-    const want = try std.mem.concat(a, S, &.{ both[0..12], both[13..] });
-    try expectNames(a, t.io, root, &.{ "unix", "feature=\"fast\"" }, try std.mem.concat(a, S, &.{ want, &.{"quick"} }));
-    try expectNames(a, t.io, root, &.{"unix"}, try std.mem.concat(a, S, &.{ want, &.{"slowly"} }));
+    const want = try mem.concat(a, S, &.{ both[0..12], both[13..] });
+    try expectNames(a, t.io, root, &.{ "unix", "feature=\"fast\"" }, try mem.concat(a, S, &.{ want, &.{"quick"} }));
+    try expectNames(a, t.io, root, &.{"unix"}, try mem.concat(a, S, &.{ want, &.{"slowly"} }));
 }
 
 test "rust.package references know a crate of macros by its exports" {
@@ -509,7 +571,10 @@ test "rust.package references know a crate of macros by its exports" {
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "macros.rs", .data = "#[proc_macro_derive(Row, attributes(row))] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "macros.rs",
+        .data = "#[proc_macro_derive(Row, attributes(row))] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+    });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "plain.rs", .data = "fn f(x: proc_macro::TokenStream) {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try t.expect((try of(a, t.io, .{ .dirs = &.{root} }, root, &.{"macros.rs"}, &.{})).proc_macro);

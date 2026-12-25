@@ -1,10 +1,11 @@
-//! `--rung=syntax --oracle`: what rustc's parser says of each file that ours refuses. It parses the one file and expands
-//! nothing. The output is `src/rust/syntax/corpus.txt`; a file that rustc accepts is our defect.
+//! `--rung=syntax --oracle`: what rustc's parser says of each file that ours refuses. It parses the one file and
+//! expands nothing. The output is `src/rust/syntax/corpus.txt`; a file that rustc accepts is our defect.
 const std = @import("std");
 const rustc = @import("../rust/rustc.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
+const mem = std.mem;
 
 pub const Refused = struct {
     path: S,
@@ -25,9 +26,9 @@ pub fn run(a: A, io: Io, refused: []Refused, w: *Io.Writer) !u8 {
         \\
         \\
     );
-    std.mem.sort(Refused, refused, {}, struct {
+    mem.sort(Refused, refused, {}, struct {
         fn before(_: void, x: Refused, y: Refused) bool {
-            return std.mem.lessThan(u8, x.path, y.path);
+            return mem.lessThan(u8, x.path, y.path);
         }
     }.before);
     var wrong: usize = 0;
@@ -36,7 +37,11 @@ pub fn run(a: A, io: Io, refused: []Refused, w: *Io.Writer) !u8 {
         const path = try cwd.realPathFileAlloc(io, r.path, a);
         const confined: rustc.Confined = try .init(a, io, top, &.{root});
         const done = try confined.run(a, io, try rustc.command(a, .unwind, &.{
-            "-Zparse-crate-root-only", try std.fmt.allocPrint(a, "--edition={s}", .{r.edition}), "--crate-name=probe", "--error-format=short", path,
+            "-Zparse-crate-root-only",
+            try std.fmt.allocPrint(a, "--edition={s}", .{r.edition}),
+            "--crate-name=probe",
+            "--error-format=short",
+            path,
         }, &.{}));
         const parent = std.fs.path.dirname(root) orelse return error.PackageIsARoot;
         const name = path[parent.len + 1 ..];
@@ -58,12 +63,12 @@ pub fn run(a: A, io: Io, refused: []Refused, w: *Io.Writer) !u8 {
 
 /// Line and column, and the message, of the first error in the file.
 fn first(said: S, path: S) ?struct { S, S } {
-    var lines = std.mem.splitScalar(u8, said, '\n');
+    var lines = mem.splitScalar(u8, said, '\n');
     while (lines.next()) |line| {
-        const rest = std.mem.cutPrefix(u8, std.mem.cutPrefix(u8, line, path) orelse continue, ":") orelse continue;
-        const place, const kind = std.mem.cut(u8, rest, ": ") orelse continue;
-        if (!std.mem.startsWith(u8, kind, "error")) continue;
-        _, const text = std.mem.cut(u8, kind, ": ") orelse continue;
+        const rest = mem.cutPrefix(u8, mem.cutPrefix(u8, line, path) orelse continue, ":") orelse continue;
+        const place, const kind = mem.cut(u8, rest, ": ") orelse continue;
+        if (!mem.startsWith(u8, kind, "error")) continue;
+        _, const text = mem.cut(u8, kind, ": ") orelse continue;
         return .{ place, text };
     }
     return null;
@@ -71,7 +76,10 @@ fn first(said: S, path: S) ?struct { S, S } {
 
 test "rust.ladder the first error of a file, past those of others" {
     const t = std.testing;
-    const place, const text = first("/b.rs:1:1: error: other\n/a.rs:2:3: warning: w\n/a.rs:58:11: error[E0001]: expected `x`: found y\n", "/a.rs").?;
+    const place, const text = first(
+        "/b.rs:1:1: error: other\n/a.rs:2:3: warning: w\n/a.rs:58:11: error[E0001]: expected `x`: found y\n",
+        "/a.rs",
+    ).?;
     try t.expectEqualStrings("58:11", place);
     try t.expectEqualStrings("expected `x`: found y", text);
     try t.expect(first("error: no toolchain\n", "/a.rs") == null);

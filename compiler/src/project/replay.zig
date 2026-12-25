@@ -10,7 +10,8 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-/// Changes with what the store in `home` gives for one id, but not when it gives something for more of them: `Uses` tells that.
+/// Changes with what the store in `home` gives for one id, but not when it gives something for more of them: `Uses`
+/// tells that.
 pub fn identity(a: A, io: Io, home: S) !S {
     return (try storeOf(a, io, home) orelse return "").makers(a);
 }
@@ -54,9 +55,17 @@ pub const Place = struct {
     probes: Io.Dir,
 
     pub fn open(a: A, store: host.images.Store) !Place {
-        const records = try Io.Dir.cwd().createDirPathOpen(store.io, try path.join(a, &.{ store.home, "records" }), .{});
+        const records = try Io.Dir.cwd().createDirPathOpen(
+            store.io,
+            try path.join(a, &.{ store.home, "records" }),
+            .{},
+        );
         errdefer records.close(store.io);
-        return .{ .store = store, .records = records, .probes = try Io.Dir.cwd().createDirPathOpen(store.io, try path.join(a, &.{ store.home, "probes" }), .{}) };
+        return .{
+            .store = store,
+            .records = records,
+            .probes = try Io.Dir.cwd().createDirPathOpen(store.io, try path.join(a, &.{ store.home, "probes" }), .{}),
+        };
     }
 
     /// `corpus` is the store of published packages, and `base` the library.
@@ -64,7 +73,13 @@ pub const Place = struct {
         const result = try a.create(host.reruns.Reruns);
         const src = try path.join(a, &.{ path.dirname(corpus.home) orelse return error.InvalidHostStore, "src" });
         const dir = try Io.Dir.cwd().createDirPathOpen(p.store.io, try path.join(a, &.{ p.store.home, "reruns" }), .{});
-        result.* = .{ .a = a, .io = p.store.io, .dir = dir, .published = try a.dupe(S, &.{ src, base }), .known = p.store.known };
+        result.* = .{
+            .a = a,
+            .io = p.store.io,
+            .dir = dir,
+            .published = try a.dupe(S, &.{ src, base }),
+            .known = p.store.known,
+        };
         return result;
     }
 
@@ -91,7 +106,16 @@ pub fn homes(a: A, published: Place, own: ?Place) ![]const S {
 
 /// What runs the macros that `units` call. An answer holds the text of the crate that asked, so it lies where the
 /// outputs of that crate do.
-pub fn expanders(a: A, published: Place, own: ?Place, base: S, units: []const Unit, ids: []const ?[32]u8, why: []const S, given: ?*host.expander.Macros.Given) !*const host.expander.Macros {
+pub fn expanders(
+    a: A,
+    published: Place,
+    own: ?Place,
+    base: S,
+    units: []const Unit,
+    ids: []const ?[32]u8,
+    why: []const S,
+    given: ?*host.expander.Macros.Given,
+) !*const host.expander.Macros {
     const shared = try a.create(host.expander.Macros);
     shared.* = try .stored(a, published.store, published.records, ids);
     shared.why = why;
@@ -157,16 +181,20 @@ pub const Replay = struct {
     fn used(self: *const Replay, a: A, found: host.Cache.Collected) !Uses {
         var programs: std.ArrayList(std.meta.Elem(@FieldType(Uses, "programs"))) = .empty;
         var unsettled = false;
-        for (found.scripts, found.outputs, 0..) |script, output, i| if (script) |id| {
-            const by = try self.store.compiled(a, id);
-            const without_output = by != null and output == null;
-            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output, .unit = @intCast(i) });
-            unsettled = unsettled or without_output;
-        };
-        for (found.macros, 0..) |crate, i| if (crate) |digest| {
-            const id = host.images.macroProgram(digest);
-            try programs.append(a, .{ .id = id, .by = try self.store.compiled(a, id), .unit = @intCast(i) });
-        };
+        for (found.scripts, found.outputs, 0..) |script, output, i| {
+            if (script) |id| {
+                const by = try self.store.compiled(a, id);
+                const without_output = by != null and output == null;
+                try programs.append(a, .{ .id = id, .by = by, .without_output = without_output, .unit = @intCast(i) });
+                unsettled = unsettled or without_output;
+            }
+        }
+        for (found.macros, 0..) |crate, i| {
+            if (crate) |digest| {
+                const id = host.images.macroProgram(digest);
+                try programs.append(a, .{ .id = id, .by = try self.store.compiled(a, id), .unit = @intCast(i) });
+            }
+        }
         return .{ .programs = programs.items, .unsettled = if (unsettled) try self.store.readyText(a) else null };
     }
 };
@@ -177,7 +205,11 @@ test "rust.check outputs lie with published sources only when the package is pub
     defer arena.deinit();
     const a = arena.allocator();
     const root = if (@import("builtin").os.tag == .windows) "C:\\h" else "/h";
-    const store: host.images.Store = .{ .io = t.io, .home = try path.join(a, &.{ root, "corpus", "host" }), .tools = "" };
+    const store: host.images.Store = .{
+        .io = t.io,
+        .home = try path.join(a, &.{ root, "corpus", "host" }),
+        .tools = "",
+    };
     var unit: Unit = undefined;
     for ([_]struct { []const S, bool }{
         .{ &.{ root, "corpus", "src", "serde-1.0.0" }, true },

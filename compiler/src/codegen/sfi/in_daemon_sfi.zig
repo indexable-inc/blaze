@@ -2,13 +2,24 @@
 //! images have automatic loop metering. Only the requested heap prefix is reset.
 const std = @import("std");
 const builtin = @import("builtin");
+const os_fast = @import("../../fast/os_fast.zig");
+const testing = std.testing;
 pub const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const active = 65536;
 const Mapping = []align(std.heap.page_size_min) u8;
 const encoding = @import("../../accel/inproc_sfi_exec.zig");
 const gate = encoding.gate;
 const leave = encoding.leave;
-pub const SfiVerifyError = error{ ReservedGate, EmptyCode, ForbiddenInstruction, ForbiddenRegisterClobber, UnconfinedMemoryAccess, BranchOutOfBounds, UnsupportedOpcode, Fallthrough };
+pub const SfiVerifyError = error{
+    ReservedGate,
+    EmptyCode,
+    ForbiddenInstruction,
+    ForbiddenRegisterClobber,
+    UnconfinedMemoryAccess,
+    BranchOutOfBounds,
+    UnsupportedOpcode,
+    Fallthrough,
+};
 
 const exhausted = 0xd61f02e0;
 const trap = 0xd4200000;
@@ -17,6 +28,7 @@ const Policy = enum { capabilities, fuel, batch };
 fn reserved(comptime policy: Policy, r: u5) bool {
     return r == 18 or r >= (if (policy == .capabilities) @as(u5, 24) else 23);
 }
+
 fn source(r: u5) bool {
     return !reserved(.capabilities, r) or r == 31;
 }
@@ -27,7 +39,9 @@ const Branch = struct {
     delta: i32,
 
     fn decode(w: u32) ?Branch {
-        if (w & 0xfc000000 == 0x14000000) return .{ .direct = true, .delta = @as(i26, @bitCast(@as(u26, @truncate(w)))) };
+        if (w & 0xfc000000 == 0x14000000) {
+            return .{ .direct = true, .delta = @as(i26, @bitCast(@as(u26, @truncate(w)))) };
+        }
         if (w & 0x7e000000 == 0x34000000 or w & 0xff000010 == 0x54000000)
             return .{ .direct = false, .delta = @as(i19, @bitCast(@as(u19, @truncate(w >> 5)))) };
         return null;
@@ -57,8 +71,12 @@ pub fn verify(comptime policy: Policy, words: []const u32) SfiVerifyError!void {
             if (target < 0 or target >= words.len) return error.BranchOutOfBounds;
             if (branch.direct) continue;
         } else if (w & 0x7f800000 == 0x52800000 or w & 0x7f800000 == 0x72800000) {
-            if (reserved(policy, rd) and !(caps and rd == 31 and w & 0x60000000 == 0x60000000)) return error.ForbiddenRegisterClobber;
-            if (rd == 31 or w & 0x80400000 == 0x00400000) return if (caps) error.ForbiddenInstruction else error.UnsupportedOpcode;
+            if (reserved(policy, rd) and !(caps and rd == 31 and w & 0x60000000 == 0x60000000)) {
+                return error.ForbiddenRegisterClobber;
+            }
+            if (rd == 31 or w & 0x80400000 == 0x00400000) {
+                return if (caps) error.ForbiddenInstruction else error.UnsupportedOpcode;
+            }
         } else if (caps) {
             if (w & 0x3b000000 == 0x38000000) {
                 if (w & 0x3fa0fc00 != 0x38204800 or rn != 26 or !source(rm)) return error.UnconfinedMemoryAccess;
@@ -74,13 +92,20 @@ pub fn verify(comptime policy: Policy, words: []const u32) SfiVerifyError!void {
             }
         } else if (w & 0x1f800000 == 0x11000000) {
             if (!debit and (reserved(policy, rd) or rn == 31)) return error.ForbiddenRegisterClobber;
-        } else if (shifted == 0x0b000000 or shifted == 0x4b000000 or shifted == 0x0a000000 or shifted == 0x2a000000 or shifted == 0x4a000000) {
+        } else if (shifted == 0x0b000000 or
+            shifted == 0x4b000000 or
+            shifted == 0x0a000000 or
+            shifted == 0x2a000000 or
+            shifted == 0x4a000000)
+        {
             if (reserved(policy, rd)) return error.ForbiddenRegisterClobber;
             if (w & 0x80008000 == 0x8000 or w & 0x01c00000 == 0x01c00000) return error.UnsupportedOpcode;
         } else if (w & 0x0a000000 == 0x08000000) {
             const mem = w & 0xffe0fc00;
             const wide = w & 0xbfe0fc00;
-            if (rn != 26 or (mem != 0x38604800 and mem != 0x38204800 and wide != 0xb8604800 and wide != 0xb8204800)) return error.UnconfinedMemoryAccess;
+            if (rn != 26 or (mem != 0x38604800 and mem != 0x38204800 and wide != 0xb8604800 and wide != 0xb8204800)) {
+                return error.UnconfinedMemoryAccess;
+            }
             if (w & 0x00400000 != 0 and reserved(policy, rd)) return error.ForbiddenRegisterClobber;
         } else return error.UnsupportedOpcode;
         if (pc + 1 == words.len) return if (caps) error.Fallthrough else error.BranchOutOfBounds;
@@ -92,9 +117,11 @@ const RingBuf = struct {
     const Storage = [4096]u8;
     buf: *Storage,
     cursor: *usize,
+
     pub fn slice(self: RingBuf) []const u8 {
         return self.buf[0..self.cursor.*];
     }
+
     fn write(self: RingBuf, bytes: []const u8) i64 {
         const tail = self.buf[self.cursor.*..];
         const n = @min(tail.len, bytes.len);
@@ -114,13 +141,16 @@ pub const SfiHostCtx = extern struct {
     stdout_len: usize = 0,
     stderr_buf: RingBuf.Storage = undefined,
     stderr_len: usize = 0,
+
     fn out(self: *SfiHostCtx) RingBuf {
         return .{ .buf = &self.stdout_buf, .cursor = &self.stdout_len };
     }
+
     fn err(self: *SfiHostCtx) RingBuf {
         return .{ .buf = &self.stderr_buf, .cursor = &self.stderr_len };
     }
 };
+
 fn hostWrite(ctx: *SfiHostCtx, fd: u64, ptr_off: u64, len: u64) callconv(.c) i64 {
     if (ptr_off > ctx.committed_len or len > ctx.committed_len - ptr_off) return -14;
     const stream = switch (fd) {
@@ -132,6 +162,7 @@ fn hostWrite(ctx: *SfiHostCtx, fd: u64, ptr_off: u64, len: u64) callconv(.c) i64
 }
 
 const denied = std.math.maxInt(u64);
+
 export fn blaze_sfi_host(ctx: *SfiHostCtx, id: u64, offset: u64, length: u64) callconv(.c) u64 {
     if (!supported) return denied;
     if (ctx.strict != 0) return @bitCast(hostWrite(ctx, id, offset, length));
@@ -161,7 +192,12 @@ export fn blaze_sfi_host(ctx: *SfiHostCtx, id: u64, offset: u64, length: u64) ca
 
 extern fn blaze_sfi_enter(entry: usize, ctx: *SfiHostCtx, base: usize, fuel: u64) u64;
 comptime {
-    if (@offsetOf(SfiHostCtx, "exiting") != 0 or @offsetOf(SfiHostCtx, "fuel_exhausted") != 8 or @offsetOf(SfiHostCtx, "strict") != 16) @compileError("SFI trampoline ABI mismatch");
+    if (@offsetOf(SfiHostCtx, "exiting") != 0 or
+        @offsetOf(SfiHostCtx, "fuel_exhausted") != 8 or
+        @offsetOf(SfiHostCtx, "strict") != 16)
+    {
+        @compileError("SFI trampoline ABI mismatch");
+    }
     if (supported) asm (
         \\.text
         \\.p2align 2
@@ -274,22 +310,38 @@ pub const GuestHandle = struct {
     fn init(comptime policy: Policy) !GuestHandle {
         if (!supported) return error.UnsupportedPlatform;
         const guard = if (policy == .batch) std.heap.pageSize() else 0;
-        const slab = try @import("../../fast/os_fast.zig").mmap(null, (1 << 32) + active + guard, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer @import("../../fast/os_fast.zig").munmap(slab);
+        const slab = try os_fast.mmap(
+            null,
+            (1 << 32) + active + guard,
+            .{},
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        errdefer os_fast.munmap(slab);
         const base = slab.ptr + guard;
-        if (@import("../../fast/os_fast.zig").mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) return error.GuestCommitFailed;
+        if (os_fast.mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) {
+            return error.GuestCommitFailed;
+        }
         const code = try jit.mapJitSlab(active);
-        return .{ .slab = slab, .code = code, .ctx = .{ .guest_base = base, .committed_len = active, .strict = @intFromBool(policy != .capabilities) } };
+        return .{
+            .slab = slab,
+            .code = code,
+            .ctx = .{ .guest_base = base, .committed_len = active, .strict = @intFromBool(policy != .capabilities) },
+        };
     }
+
     pub fn heap(self: *GuestHandle) []u8 {
         return self.ctx.guest_base[0..active];
     }
+
     pub fn deinit(self: *GuestHandle) void {
         if (!supported) return;
-        @import("../../fast/os_fast.zig").munmap(self.code);
-        @import("../../fast/os_fast.zig").munmap(self.slab);
+        os_fast.munmap(self.code);
+        os_fast.munmap(self.slab);
         self.* = undefined;
     }
+
     fn reset(self: *GuestHandle, reset_bytes: usize) void {
         @memset(self.heap()[0..reset_bytes], 0);
         self.ctx.stdout_len = 0;
@@ -297,12 +349,14 @@ pub const GuestHandle = struct {
         self.ctx.fuel_exhausted = 0;
         self.ctx.exiting = 0;
     }
+
     fn enter(self: *GuestHandle, fuel: u64) u64 {
         return blaze_sfi_enter(@intFromPtr(self.code.ptr), &self.ctx, @intFromPtr(self.ctx.guest_base), fuel);
     }
 };
 
 const Staging = [active / 4]u32;
+
 fn snapshot(comptime policy: Policy, staging: *Staging, words: []const u32) ![]u32 {
     if (words.len > staging.len) return if (policy == .batch) error.ImageTooLarge else error.CodeTooLarge;
     const image = staging[0..words.len];
@@ -319,7 +373,9 @@ pub fn loadGuest(words: []const u32) !GuestHandle {
     jit.publishJitBytes(guest.code, std.mem.sliceAsBytes(image));
     return guest;
 }
+
 pub const Result = struct { stdout: []const u8, value: u64, exit_code: i32 };
+
 /// stdout is borrowed until the next invocation or deinit.
 pub fn invoke(handle: *GuestHandle, caps: u32, reset_bytes: usize) !Result {
     if (!supported) return error.UnsupportedPlatform;
@@ -346,9 +402,11 @@ pub const SfiEngine = struct {
         if (policy == .capabilities) @compileError("use loadGuest for capability images");
         return .{ .guest = try GuestHandle.init(policy) };
     }
+
     pub fn deinit(self: *SfiEngine) void {
         self.guest.deinit();
     }
+
     pub fn execute(self: *SfiEngine, words: []const u32, fuel: u64) !ExecResult {
         if (!supported) return error.UnsupportedPlatform;
         const image = try snapshot(.fuel, &self.staging, words);
@@ -356,8 +414,14 @@ pub const SfiEngine = struct {
         jit.publishJitBytes(g.code, std.mem.sliceAsBytes(image));
         g.reset(active);
         const result = g.enter(fuel);
-        return .{ .exit_code = result, .stdout = g.ctx.out().slice(), .stderr = g.ctx.err().slice(), .fuel_exhausted = g.ctx.fuel_exhausted != 0 };
+        return .{
+            .exit_code = result,
+            .stdout = g.ctx.out().slice(),
+            .stderr = g.ctx.err().slice(),
+            .fuel_exhausted = g.ctx.fuel_exhausted != 0,
+        };
     }
+
     // Every cycle takes a non-forward branch. A verified batch cannot write
     // x27, call the host or jump into the appended thunks. CBNZ and SUB
     // preserve guest flags. Even zero fuel permits a straight-line guest.
@@ -389,7 +453,7 @@ pub const SfiEngine = struct {
     }
 };
 
-const clock_gettime_nsec_np = @import("../../fast/os_fast.zig").clock_gettime_nsec_np;
+const clock_gettime_nsec_np = os_fast.clock_gettime_nsec_np;
 
 test "in-daemon SFI write and fuel exit" {
     if (!supported) return error.SkipZigTest;
@@ -410,21 +474,23 @@ test "in-daemon SFI write and fuel exit" {
     try b.movz(0, 42);
     try b.emit(leave);
     const empty = try engine.execute(b.words(), 0);
-    try std.testing.expect(empty.fuel_exhausted and empty.exit_code == 0 and empty.stdout.len == 0);
+    try testing.expect(empty.fuel_exhausted and empty.exit_code == 0 and empty.stdout.len == 0);
     const start = clock_gettime_nsec_np(.UPTIME_RAW);
     const result = try engine.execute(b.words(), 1);
     const ns = clock_gettime_nsec_np(.UPTIME_RAW) - start;
     std.debug.print("warm SFI execution {d:.3} µs\n", .{@as(f64, @floatFromInt(ns)) / 1000.0});
-    try std.testing.expectEqual(@as(u64, 42), result.exit_code);
-    try std.testing.expectEqualStrings(msg, result.stdout);
-    try std.testing.expect(!result.fuel_exhausted and result.stderr.len == 0);
+    try testing.expectEqual(@as(u64, 42), result.exit_code);
+    try testing.expectEqualStrings(msg, result.stdout);
+    try testing.expect(!result.fuel_exhausted and result.stderr.len == 0);
 }
 
 test "reject before mapping executable memory" {
-    const reject = std.testing.expectError;
+    const reject = testing.expectError;
     try reject(error.EmptyCode, verify(.fuel, &.{}));
     try reject(error.ForbiddenInstruction, verify(.fuel, &.{0xd4000001}));
-    for ([_]u32{ 18, 23, 24, 25, 26, 27, 28, 29, 30, 31 }) |r| try reject(error.ForbiddenRegisterClobber, verify(.fuel, &.{0xd2800020 | r}));
+    for ([_]u32{ 18, 23, 24, 25, 26, 27, 28, 29, 30, 31 }) |r| {
+        try reject(error.ForbiddenRegisterClobber, verify(.fuel, &.{0xd2800020 | r}));
+    }
     try reject(error.UnconfinedMemoryAccess, verify(.fuel, &.{0xf9400020}));
     try reject(error.BranchOutOfBounds, verify(.fuel, &.{0x17ffffff}));
     try reject(error.BranchOutOfBounds, verify(.fuel, &.{gate}));
@@ -436,20 +502,20 @@ test "SFI policies keep fuel and capability gates separate" {
     try verify(.fuel, &.{ gate, exhausted });
     try verify(.capabilities, &.{ 0xd2800017, gate, leave });
     for ([_]u32{ gate, exhausted, 0xf100077b }) |w| {
-        try std.testing.expectError(error.ReservedGate, verify(.batch, &.{ w, leave }));
+        try testing.expectError(error.ReservedGate, verify(.batch, &.{ w, leave }));
     }
-    try std.testing.expectError(error.ForbiddenInstruction, verify(.capabilities, &.{exhausted}));
-    try std.testing.expectError(error.ForbiddenInstruction, verify(.fuel, &.{trap}));
+    try testing.expectError(error.ForbiddenInstruction, verify(.capabilities, &.{exhausted}));
+    try testing.expectError(error.ForbiddenInstruction, verify(.fuel, &.{trap}));
     for ([_]u32{ 0xd2800017, 0xd280001b, 0xd100077b }) |w|
-        try std.testing.expectError(error.ForbiddenRegisterClobber, verify(.batch, &.{ w, leave }));
+        try testing.expectError(error.ForbiddenRegisterClobber, verify(.batch, &.{ w, leave }));
 }
 
 test "bounded stderr and overflow-safe guest range" {
     var bytes: [4097]u8 = @splat('a');
     var ctx = SfiHostCtx{ .guest_base = &bytes, .committed_len = bytes.len };
-    try std.testing.expect(hostWrite(&ctx, 2, 0, bytes.len) == 4096);
-    try std.testing.expect(hostWrite(&ctx, 2, 0, 1) == 0);
-    try std.testing.expect(hostWrite(&ctx, 1, 1, std.math.maxInt(u64)) == -14);
-    try std.testing.expect(hostWrite(&ctx, 1, bytes.len, 0) == 0);
-    try std.testing.expectEqualStrings(bytes[0..4096], ctx.err().slice());
+    try testing.expect(hostWrite(&ctx, 2, 0, bytes.len) == 4096);
+    try testing.expect(hostWrite(&ctx, 2, 0, 1) == 0);
+    try testing.expect(hostWrite(&ctx, 1, 1, std.math.maxInt(u64)) == -14);
+    try testing.expect(hostWrite(&ctx, 1, bytes.len, 0) == 0);
+    try testing.expectEqualStrings(bytes[0..4096], ctx.err().slice());
 }

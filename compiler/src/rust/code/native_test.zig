@@ -10,22 +10,32 @@ const lower = @import("lower.zig").lower;
 const eval = @import("eval.zig").eval;
 const A = std.mem.Allocator;
 const t = std.testing;
+const ArrayList = std.ArrayList;
+const Random = std.Random;
+const debug = std.debug;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 const Words = struct {
-    tokens: @TypeOf(std.mem.tokenizeScalar(u8, "", ' ')),
+    tokens: @TypeOf(mem.tokenizeScalar(u8, "", ' ')),
 
     fn init(line: []const u8) Words {
-        return .{ .tokens = std.mem.tokenizeScalar(u8, line, ' ') };
+        return .{ .tokens = mem.tokenizeScalar(u8, line, ' ') };
     }
+
     fn next(self: *Words) ![]const u8 {
         return self.tokens.next() orelse error.MissingOperand;
     }
+
     fn number(self: *Words) !u32 {
-        return std.fmt.parseInt(u32, try self.next(), 10);
+        return fmt.parseInt(u32, try self.next(), 10);
     }
+
     fn block(self: *Words) !g.Block {
         return @fromBackingInt(try self.number());
     }
+
     fn copy(self: *Words, n: usize) !g.Operand {
         const id = try self.number();
         if (id >= n) return error.BadLocal;
@@ -35,33 +45,33 @@ const Words = struct {
 
 pub fn parse(arena: A, input: []const u8) !g.Body {
     const origin: Origin = .{ .token = @fromBackingInt(0), .place = .{ .buffer = @fromBackingInt(0), .node = .none } };
-    var lines = std.mem.splitScalar(u8, input, ';');
+    var lines = mem.splitScalar(u8, input, ';');
     var head = Words.init(lines.next() orelse return error.NoHeader);
     const args = try head.number();
-    var locals: std.ArrayList(g.LocalInfo) = .empty;
+    var locals: ArrayList(g.LocalInfo) = .empty;
     while (head.tokens.next()) |word| {
         const p = std.meta.stringToEnum(ty.Prim, word) orelse return error.BadPrimitive;
         try locals.append(arena, .{ .ty = .prim(p), .mutable = true, .origin = origin });
     }
     const n = locals.items.len;
     if (n <= args) return error.MissingLocals;
-    var blocks: std.ArrayList(g.BlockInfo) = .empty;
-    var statements: std.ArrayList(g.Statement) = .empty;
-    var targets: std.ArrayList(g.Target) = .empty;
+    var blocks: ArrayList(g.BlockInfo) = .empty;
+    var statements: ArrayList(g.Statement) = .empty;
+    var targets: ArrayList(g.Target) = .empty;
     var start: u32 = 0;
     while (lines.next()) |line| {
         var words = Words.init(line);
         const first = try words.next();
-        const term: g.Terminator = if (std.mem.eql(u8, first, "ret"))
+        const term: g.Terminator = if (mem.eql(u8, first, "ret"))
             .return_
-        else if (std.mem.eql(u8, first, "goto"))
+        else if (mem.eql(u8, first, "goto"))
             .{ .goto = try words.block() }
-        else if (std.mem.eql(u8, first, "switch")) blk: {
+        else if (mem.eql(u8, first, "switch")) blk: {
             const value = try words.copy(n);
             const otherwise = try words.block();
             const offset: u32 = @intCast(targets.items.len);
             while (words.tokens.next()) |k| {
-                try targets.append(arena, .{ .value = try std.fmt.parseInt(u128, k, 10), .block = try words.block() });
+                try targets.append(arena, .{ .value = try fmt.parseInt(u128, k, 10), .block = try words.block() });
             }
             break :blk .{ .switch_int = .{
                 .value = value,
@@ -70,20 +80,20 @@ pub fn parse(arena: A, input: []const u8) !g.Body {
                 .otherwise = otherwise,
             } };
         } else {
-            const id = try std.fmt.parseInt(u32, first, 10);
+            const id = try fmt.parseInt(u32, first, 10);
             if (id >= n) return error.BadLocal;
             const opname = try words.next();
-            const value: g.Rvalue = if (std.mem.eql(u8, opname, "copy"))
+            const value: g.Rvalue = if (mem.eql(u8, opname, "copy"))
                 .{ .use = try words.copy(n) }
-            else if (std.mem.eql(u8, opname, "cast"))
+            else if (mem.eql(u8, opname, "cast"))
                 .{ .cast = .{
                     .kind = .int_to_int,
                     .ty = locals.items[id].ty,
                     .value = try words.copy(n),
                 } }
-            else if (std.mem.eql(u8, opname, "neg") or std.mem.eql(u8, opname, "not"))
+            else if (mem.eql(u8, opname, "neg") or mem.eql(u8, opname, "not"))
                 .{ .unary = .{
-                    .op = if (std.mem.eql(u8, opname, "neg")) .neg else .not,
+                    .op = if (mem.eql(u8, opname, "neg")) .neg else .not,
                     .value = try words.copy(n),
                 } }
             else
@@ -166,7 +176,12 @@ pub fn dump(w: *std.Io.Writer, ts: ty.Types, body: *const g.Body) !void {
                     if (u.op == .ptr_metadata) return error.GapMetadata;
                     try w.print("; {d} {s} {d}", .{ dest, @tagName(u.op), try operand(u.value) });
                 },
-                .binary => |b| try w.print("; {d} {s} {d} {d}", .{ dest, @tagName(b.op), try operand(b.lhs), try operand(b.rhs) }),
+                .binary => |b| try w.print("; {d} {s} {d} {d}", .{
+                    dest,
+                    @tagName(b.op),
+                    try operand(b.lhs),
+                    try operand(b.rhs),
+                }),
                 else => return error.GapRvalue,
             }
         }
@@ -186,8 +201,8 @@ pub fn dump(w: *std.Io.Writer, ts: ty.Types, body: *const g.Body) !void {
 }
 
 fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
-    errdefer std.debug.print("graph {s}\n", .{source});
-    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    errdefer debug.print("graph {s}\n", .{source});
+    var storage = heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const body = try parse(storage.allocator(), source);
     var buf: [512]u8 = undefined;
@@ -200,6 +215,7 @@ fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
 pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
     return runSome(ts, body, division, 2048);
 }
+
 /// Every pair of edge values, then `count` random pairs.
 pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) !void {
     var module: ssa.Module = .{};
@@ -211,9 +227,9 @@ pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) 
     var guard = code.installCrashBacktrace();
     defer guard.deinit();
     const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
-    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    var scratch = heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
-    var prng = std.Random.DefaultPrng.init(923485);
+    var prng = Random.DefaultPrng.init(923485);
     const rng = prng.random();
     const width = 8 * @import("../layout/mod.zig").primitive(ts.get(body.locals[1].ty).prim, 8).size;
     const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - width));
@@ -225,7 +241,7 @@ pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) 
         const x = if (i < boundary) edges[i / edges.len] else rng.int(u64);
         var y = if (i < boundary) edges[i % edges.len] else rng.int(u64);
         if (division and (y & mask == 0 or (x & mask == high and y & mask == mask))) y = 1;
-        errdefer std.debug.print("inputs {x}, {x}\n", .{ x, y });
+        errdefer debug.print("inputs {x}, {x}\n", .{ x, y });
         const expected = try eval(scratch.allocator(), ts, body, &.{ x, y });
         const actual = run(x, y);
         if (@import("scalar_eval.zig").Float.of(body.locals[0].ty)) |ft| {
@@ -249,14 +265,18 @@ test "rust.code lowered scalar graphs agree with native code" {
                 .shl, .shr, .add, .sub, .mul, .div, .rem, .bit_and, .bit_xor, .bit_or => kind,
             };
             var buf: [128]u8 = undefined;
-            const text = try std.fmt.bufPrint(&buf, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ out, kind, kind, @tagName(op) });
+            const text = try fmt.bufPrint(&buf, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ out, kind, kind, @tagName(op) });
             try compare(ts, text, op == .div or op == .rem);
         }
     }
     for ([_][]const u8{ "i", "u" }) |sign| {
         for ([_][]const u8{ "add", "sub", "mul", "shl", "shr", "bit_xor", "bit_or", "bit_and" }) |op| {
             var buf: [180]u8 = undefined;
-            const text = try std.fmt.bufPrint(&buf, "2 u64 {s}64 {s}64 {s}128 {s}128; 3 cast 1; 4 cast 2; 3 {s} 3 4; 3 shr 3 2; 0 cast 3; ret", .{ sign, sign, sign, sign, op });
+            const text = try fmt.bufPrint(
+                &buf,
+                "2 u64 {s}64 {s}64 {s}128 {s}128; 3 cast 1; 4 cast 2; 3 {s} 3 4; 3 shr 3 2; 0 cast 3; ret",
+                .{ sign, sign, sign, sign, op },
+            );
             try compare(ts, text, false);
         }
     }
@@ -272,7 +292,7 @@ test "rust.code lowered scalar graphs agree with native code" {
 }
 
 test "rust.code graph text faults and lowering refusals" {
-    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    var storage = heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const a = storage.allocator();
     const global = try t.allocator.create(ty.Global);
@@ -312,7 +332,7 @@ test "rust.code checked integer overflow flags agree with native code" {
     try global.init(t.allocator);
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]ty.Prim{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 }) |p| {
@@ -329,8 +349,12 @@ test "rust.code checked integer overflow flags agree with native code" {
         body.projections = &.{.{ .field = .{ .index = 1, .ty = .bool } }};
         statements[1].assign.value.use.copy.path.len = 1;
         for ([_]g.BinaryOp{ .add, .sub, .mul, .shl, .shr }) |op| {
-            errdefer std.debug.print("checked {s} {s}\n", .{ @tagName(p), @tagName(op) });
-            statements[0].assign.value = .{ .checked = .{ .op = op, .lhs = .{ .copy = .of(@fromBackingInt(1)) }, .rhs = .{ .copy = .of(@fromBackingInt(2)) } } };
+            errdefer debug.print("checked {s} {s}\n", .{ @tagName(p), @tagName(op) });
+            statements[0].assign.value = .{ .checked = .{
+                .op = op,
+                .lhs = .{ .copy = .of(@fromBackingInt(1)) },
+                .rhs = .{ .copy = .of(@fromBackingInt(2)) },
+            } };
             try runCases(ts, &body, false);
         }
     }
@@ -338,7 +362,7 @@ test "rust.code checked integer overflow flags agree with native code" {
 
 test "rust.code direct calls pass word tails and return both limbs" {
     const api = @import("lower.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -368,10 +392,23 @@ test "rust.code direct calls pass word tails and return both limbs" {
         for (args, 0..) |*arg, i| {
             arg.* = .{ .copy = .of(@fromBackingInt(@as(u32, @intCast(i % 2)) + 1)) };
             if (i == 0) continue;
-            statements[i - 1] = .{ .assign = .{ .place = first, .value = .{ .binary = .{ .op = .add, .lhs = .{ .copy = first }, .rhs = .{ .copy = .of(@fromBackingInt(@as(u32, @intCast(i)) + 1)) } } } } };
+            statements[i - 1] = .{ .assign = .{
+                .place = first,
+                .value = .{ .binary = .{
+                    .op = .add,
+                    .lhs = .{ .copy = first },
+                    .rhs = .{ .copy = .of(@fromBackingInt(@as(u32, @intCast(i)) + 1)) },
+                } },
+            } };
         }
-        statements[count - 1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .cast = .{ .kind = .int_to_int, .value = .{ .copy = first }, .ty = locals[0].ty } } } };
-        statements[count] = .{ .assign = .{ .place = .of(.ret), .value = .{ .binary = .{ .op = .mul, .lhs = .{ .copy = .of(.ret) }, .rhs = .{ .copy = .of(.ret) } } } } };
+        statements[count - 1] = .{ .assign = .{
+            .place = .of(.ret),
+            .value = .{ .cast = .{ .kind = .int_to_int, .value = .{ .copy = first }, .ty = locals[0].ty } },
+        } };
+        statements[count] = .{ .assign = .{
+            .place = .of(.ret),
+            .value = .{ .binary = .{ .op = .mul, .lhs = .{ .copy = .of(.ret) }, .rhs = .{ .copy = .of(.ret) } } },
+        } };
         callee.statements = statements;
         callee.statement_origins = origins;
         callee.blocks = &.{.{ .origin = origin, .statements = .{ .len = count + 1 }, .terminator = .return_ }};
@@ -398,13 +435,15 @@ test "rust.code direct calls pass word tails and return both limbs" {
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u128, entry);
         var bodies: api.evaluator.Bodies = .{};
         try bodies.put(a, item, &callee);
-        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        var scratch = heap.ArenaAllocator.init(t.allocator);
         defer scratch.deinit();
         try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 0));
         if (count == 1) {
             var repeated = caller;
             var blocks: [10]g.BlockInfo = @splat(caller.blocks[0]);
-            for (blocks[0..9], 1..) |*block, next| block.terminator.call.target = @fromBackingInt(@as(u32, @intCast(next)));
+            for (blocks[0..9], 1..) |*block, next| {
+                block.terminator.call.target = @fromBackingInt(@as(u32, @intCast(next)));
+            }
             blocks[9] = caller.blocks[1];
             repeated.blocks = &blocks;
             try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 1));
@@ -412,7 +451,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
             blocks[8].terminator.call.target = .entry;
             try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 2));
         }
-        var prng = std.Random.DefaultPrng.init(count);
+        var prng = Random.DefaultPrng.init(count);
         const rng = prng.random();
         for (0..2048) |_| {
             const x = rng.int(u64);
@@ -420,7 +459,14 @@ test "rust.code direct calls pass word tails and return both limbs" {
             const result = run(x, y);
             const sum: u128 = x *% ((count + 1) / 2) +% y *% (count / 2);
             defer _ = scratch.reset(.retain_capacity);
-            const expected = try api.evaluator.evalProgram(scratch.allocator(), ts, &native_caller, &.{ x, y }, &bodies, count + 4 + @as(u32, @intCast(native_caller.statements.len)));
+            const expected = try api.evaluator.evalProgram(
+                scratch.allocator(),
+                ts,
+                &native_caller,
+                &.{ x, y },
+                &bodies,
+                count + 4 + @as(u32, @intCast(native_caller.statements.len)),
+            );
             try t.expectEqual(sum * sum, expected);
             try t.expectEqual(expected, result);
         }
@@ -434,7 +480,7 @@ const host_abi = native.host_abi;
 // Keep the generated C, symbol table and object out of the normal build.
 pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: []const ty.Prim, seed: u64) !void {
     const api = @import("lower.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var caller = try parse(a, "3 u64 u64 u64 u64; goto 1; ret");
@@ -453,7 +499,14 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
         locals[4 + i] = .{ .ty = term, .origin = origins[i], .mutable = true };
         types[i] = .of(.ty, term);
         operands[i] = .{ .copy = place };
-        stmts[i] = .{ .assign = .{ .place = place, .value = .{ .cast = .{ .kind = .int_to_int, .value = .{ .copy = .of(@fromBackingInt(@as(u32, if (int.signed) 2 else 3))) }, .ty = term } } } };
+        stmts[i] = .{ .assign = .{
+            .place = place,
+            .value = .{ .cast = .{
+                .kind = .int_to_int,
+                .value = .{ .copy = .of(@fromBackingInt(@as(u32, if (int.signed) 2 else 3))) },
+                .ty = term,
+            } },
+        } };
     }
     caller.statements = stmts;
     caller.statement_origins = origins;
@@ -475,11 +528,14 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
     } };
     try t.expectError(error.GapAbi, lower(a, ts, &caller));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }));
+    const id = try module.addFunction(
+        a,
+        try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }),
+    );
     var code = try native.publishAbi(a, &module, convention);
     defer code.deinit();
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(native.callerConvention(convention)) u64, id);
-    var prng = std.Random.DefaultPrng.init(seed);
+    var prng = Random.DefaultPrng.init(seed);
     const rng = prng.random();
     for (0..2048) |_| {
         const x = rng.int(u64);
@@ -505,7 +561,9 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
 
 fn cWords(a: i64, b: u64, c: i64, d: u64, e: u64, f: i64, h: u64, i: u64, j: i64, k: u64) callconv(.c) u64 {
     var value: u64 = 1;
-    for ([_]u64{ @bitCast(a), b, @bitCast(c), d, e, @bitCast(f), h, i, @bitCast(j), k }) |word| value = value *% 31 +% word;
+    for ([_]u64{ @bitCast(a), b, @bitCast(c), d, e, @bitCast(f), h, i, @bitCast(j), k }) |word| {
+        value = value *% 31 +% word;
+    }
     return value;
 }
 
@@ -516,17 +574,26 @@ test "rust.code indirect C word calls cross the register boundary" {
     defer global.deinit();
     const api = @import("lower.zig");
     const ts: ty.Types = .{ .global = global };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = try parse(a, "12 i16 u64 u64 u64 u64 u64 u64 u64 u64 i8 u8 i16 i32 i16 i16; 0 cast 9; 13 cast 10; 0 add 0 13; 0 add 0 11; 14 cast 12; 0 add 0 14; ret");
+    const body = try parse(
+        a,
+        "12 i16 u64 u64 u64 u64 u64 u64 u64 u64 i8 u8 i16 i32 i16 i16; 0 cast 9; 13 cast 10; 0 add 0 13; 0 add 0 11; 14 cast 12; 0 add 0 14; ret",
+    );
     try t.expectError(error.GapCTarget, api.lowerWith(a, ts, &body, .{ .export_c = .sysv }));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &body, .{ .export_c = host_abi, .target = host_abi }));
+    const id = try module.addFunction(
+        a,
+        try api.lowerWith(a, ts, &body, .{ .export_c = host_abi, .target = host_abi }),
+    );
     var image = try native.publish(a, &module);
     defer image.deinit();
-    const run = try image.getFn(*const fn (u64, u64, u64, u64, u64, u64, u64, u64, i8, u8, i16, i32) callconv(.c) i16, id);
-    var prng = std.Random.DefaultPrng.init(32);
+    const run = try image.getFn(
+        *const fn (u64, u64, u64, u64, u64, u64, u64, u64, i8, u8, i16, i32) callconv(.c) i16,
+        id,
+    );
+    var prng = Random.DefaultPrng.init(32);
     const rng = prng.random();
     for (0..2048) |_| {
         const x = rng.int(i8);
@@ -535,7 +602,13 @@ test "rust.code indirect C word calls cross the register boundary" {
         const w = rng.int(i32);
         try t.expectEqual(@as(i16, x) +% y +% z +% @as(i16, @truncate(w)), run(0, 1, 2, 3, 4, 5, 6, 7, x, y, z, w));
     }
-    try checkC(host_abi, .{ .global = global }, @intFromPtr(&cWords), &.{ .i64, .u64, .i64, .u64, .u64, .i64, .u64, .u64, .i64, .u64 }, 9834);
+    try checkC(
+        host_abi,
+        .{ .global = global },
+        @intFromPtr(&cWords),
+        &.{ .i64, .u64, .i64, .u64, .u64, .i64, .u64, .u64, .i64, .u64 },
+        9834,
+    );
 }
 
 test "rust.code native float casts agree with the evaluator" {
@@ -544,7 +617,7 @@ test "rust.code native float casts agree with the evaluator" {
     try global.init(t.allocator);
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]ty.Prim{ .f32, .f64 }) |float| {
@@ -553,8 +626,13 @@ test "rust.code native float casts agree with the evaluator" {
                 .add, .sub, .mul, .div, .rem => float,
                 else => ty.Prim.bool,
             };
-            const source = try std.fmt.allocPrint(a, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ @tagName(out), @tagName(float), @tagName(float), @tagName(op) });
-            errdefer std.debug.print("{s}\n", .{source});
+            const source = try fmt.allocPrint(a, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{
+                @tagName(out),
+                @tagName(float),
+                @tagName(float),
+                @tagName(op),
+            });
+            errdefer debug.print("{s}\n", .{source});
             const graph = try parse(a, source);
             try runCases(ts, &graph, false);
         }
@@ -570,9 +648,14 @@ test "rust.code native float casts agree with the evaluator" {
                 body.locals = locals;
                 const stmt = try a.dupe(g.Statement, body.statements);
                 stmt[0].assign.value.cast.ty = locals[0].ty;
-                stmt[0].assign.value.cast.kind = if (other == .f32 or other == .f64) .float_to_float else if (to_float) .int_to_float else .float_to_int;
+                stmt[0].assign.value.cast.kind = if (other == .f32 or other == .f64)
+                    .float_to_float
+                else if (to_float)
+                    .int_to_float
+                else
+                    .float_to_int;
                 body.statements = stmt;
-                errdefer std.debug.print("{s} -> {s}\n", .{ @tagName(src), @tagName(dst) });
+                errdefer debug.print("{s} -> {s}\n", .{ @tagName(src), @tagName(dst) });
                 try runCases(ts, &body, false);
             }
         }

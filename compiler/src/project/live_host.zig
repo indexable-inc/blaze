@@ -8,6 +8,7 @@ const os = @import("../fast/os_fast.zig");
 const wire = @import("live_wire.zig");
 const limits = @import("cell_limits.zig");
 const Status = wire.Status;
+const posix = std.posix;
 const history = 8;
 const undo_code = 42;
 const Report = extern struct { ptr: [*]u8, capacity: usize, len: usize };
@@ -59,6 +60,7 @@ var fork_attempt = false;
 fn beforeFork() callconv(.c) void {
     if (in_cell) fork_attempt = true;
 }
+
 fn afterFork() callconv(.c) void {
     if (in_cell) c._exit(1);
 }
@@ -68,9 +70,11 @@ fn pipe() ![2]c_int {
     if (c.pipe(&pair) != 0) return error.HostPipe;
     return pair;
 }
+
 fn close(fd: c_int) void {
     _ = c.close(fd);
 }
+
 fn byte(fd: c_int, b: u8) !void {
     while (true) {
         const n = c.write(fd, &.{b}, 1);
@@ -78,6 +82,7 @@ fn byte(fd: c_int, b: u8) !void {
         if (n >= 0 or c.errno(n) != .INTR) return error.HostPipe;
     }
 }
+
 fn wait(pid: c_int) !u32 {
     var code: c_int = undefined;
     while (true) {
@@ -111,11 +116,22 @@ pub fn start() !void {
     try @import("confined.zig").verifyHost();
     try limits.single();
     const linux = std.os.linux;
-    if (@import("builtin").os.tag == .linux and linux.errno(linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0)) != .SUCCESS) return error.HostPipe;
-    std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
-    std.posix.sigaction(.CHLD, &.{ .handler = .{ .handler = null }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+    if (@import("builtin").os.tag == .linux and
+        linux.errno(linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0)) != .SUCCESS)
+    {
+        return error.HostPipe;
+    }
+    posix.sigaction(.PIPE, &.{ .handler = .{ .handler = c.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+    posix.sigaction(.CHLD, &.{ .handler = .{ .handler = null }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     if (c.pthread_atfork(beforeFork, null, afterFork) != 0) return error.HostPipe;
-    const pages = try os.mmap(null, @sizeOf(Shared), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    const pages = try os.mmap(
+        null,
+        @sizeOf(Shared),
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED, .ANONYMOUS = true },
+        -1,
+        0,
+    );
     shared = @ptrCast(pages.ptr);
     shared.result = 1;
     // The launcher's child stays waitable even after the oldest snapshot leaves.
@@ -166,9 +182,23 @@ fn serve() !void {
                 const path = try frame.string();
                 var new: [wire.max_slots]wire.Slot = undefined;
                 const added = try frame.slots(&new);
-                const cap: wire.Limits = .{ .cpu_ms = try frame.get(u32), .wall_ms = try frame.get(u32), .memory = try frame.get(u64), .output = try frame.get(u32) };
+                const cap: wire.Limits = .{
+                    .cpu_ms = try frame.get(u32),
+                    .wall_ms = try frame.get(u32),
+                    .memory = try frame.get(u64),
+                    .output = try frame.get(u32),
+                };
                 try frame.finish();
-                if (path.len == 0 or path.len >= 4096 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null or cap.output > wire.max_output or cap.cpu_ms == 0 or cap.memory == 0) return error.HostFrame;
+                if (path.len == 0 or
+                    path.len >= 4096 or
+                    path[0] != '/' or
+                    std.mem.findScalar(u8, path, 0) != null or
+                    cap.output > wire.max_output or
+                    cap.cpu_ms == 0 or
+                    cap.memory == 0)
+                {
+                    return error.HostFrame;
+                }
                 var name: [4096]u8 = undefined;
                 @memcpy(name[0..path.len], path);
                 name[path.len] = 0;
@@ -182,8 +212,12 @@ fn serve() !void {
 // A new name alone can alias a loaded file. Reject a repeated loader handle.
 const Image = struct { handle: *anyopaque, previous: ?*Image };
 var images: ?*Image = null;
+
 fn open(path: [:0]const u8) ?Cell {
-    const handle = c.dlopen(path.ptr, if (@import("builtin").os.tag == .macos) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true }) orelse return null;
+    const handle = c.dlopen(
+        path.ptr,
+        if (@import("builtin").os.tag == .macos) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true },
+    ) orelse return null;
     var it = images;
     while (it) |image| : (it = image.previous) if (image.handle == handle) return null;
     const image = std.heap.page_allocator.create(Image) catch return null;
@@ -221,10 +255,10 @@ const Sampler = struct {
         if (!enabled) return;
         used_bytes = 0;
         count = 0;
-        std.posix.sigaction(.VTALRM, &.{
+        posix.sigaction(.VTALRM, &.{
             .handler = .{ .sigaction = tick },
-            .mask = std.posix.sigemptyset(),
-            .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART,
+            .mask = posix.sigemptyset(),
+            .flags = posix.SA.SIGINFO | posix.SA.RESTART,
         }, null);
         _ = timer(10000);
     }
@@ -243,7 +277,8 @@ const Sampler = struct {
 };
 
 fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, report: *Report) Status {
-    limits.begin(cap.cpu_ms, cap.wall_ms, cap.memory) catch |err| return if (err == error.CellLimit) .memory else .system;
+    limits.begin(cap.cpu_ms, cap.wall_ms, cap.memory) catch |err|
+        return if (err == error.CellLimit) .memory else .system;
     if (added.len > slots.len - used) return .slots;
     for (added) |s| {
         const a = s.alignment;
@@ -252,7 +287,14 @@ fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, repor
         if (size > cap.memory -| reserved or a - 1 > cap.memory - reserved - size) return .memory;
         const len = size + (a - 1);
         if (len > std.math.maxInt(isize)) return .memory;
-        const bytes = os.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return .memory;
+        const bytes = os.mmap(
+            null,
+            len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        ) catch return .memory;
         slots[used] = @ptrFromInt(std.mem.alignForward(usize, @intFromPtr(bytes.ptr), a));
         descriptors[used] = s;
         used += 1;
@@ -269,7 +311,8 @@ fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, repor
     limits.single() catch return .threads;
     if (!Sampler.finish(entry)) return .system;
     if (os.fflush(null) != 0) return .system;
-    limits.end() catch |err| return if (err == error.CellThreads) .threads else if (err == error.CellLimit) .memory else .system;
+    limits.end() catch |err|
+        return if (err == error.CellThreads) .threads else if (err == error.CellLimit) .memory else .system;
     in_cell = false;
     if (fork_attempt) return .threads;
     if (report.len > cap.output) return .output_limit;
@@ -279,11 +322,20 @@ fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, repor
 fn redirect(from: c_int, to: c_int) !void {
     if (c.dup2(from, to) < 0) return error.HostPipe;
 }
+
 fn prune() void {
     while (first < shared.floor) : (first += 1) close(ancestors[first % history]);
 }
 
-fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_int, err: c_int, control: c_int, ack: c_int) !void {
+fn child(
+    path: [:0]const u8,
+    added: []const wire.Slot,
+    cap: wire.Limits,
+    out: c_int,
+    err: c_int,
+    control: c_int,
+    ack: c_int,
+) !void {
     var saved: [3]c_int = undefined;
     for (&saved, 0..) |*fd, i| {
         fd.* = c.dup(@intCast(i));
@@ -361,7 +413,12 @@ fn capture(pid: c_int, out: c_int, stderr: c_int, cap: wire.Limits, guarded: boo
             const chunk = buf[0..@intCast(got)];
             if (shared.streaming) {
                 const bytes = chunk[0..@min(chunk.len, cap.output - shared.count())];
-                if (bytes.len != 0) try frame.reply(if (stream == 0) .{ .status = .piece, .output = bytes } else .{ .status = .piece, .stderr = bytes });
+                if (bytes.len != 0) {
+                    try frame.reply(if (stream == 0)
+                        .{ .status = .piece, .output = bytes }
+                    else
+                        .{ .status = .piece, .stderr = bytes });
+                }
                 shared.counts[stream] += bytes.len;
                 if (bytes.len != chunk.len) return .output_limit;
             } else if (!shared.append(stream, chunk, cap.output)) return .output_limit;
@@ -374,7 +431,9 @@ fn capture(pid: c_int, out: c_int, stderr: c_int, cap: wire.Limits, guarded: boo
 fn failure(code: u32, cap: wire.Limits) wire.Reply {
     if (c.W.IFEXITED(code)) {
         if (shared.failed) |status| {
-            if (status == .panic_cell and shared.len > cap.output - shared.count()) return shared.captured(.output_limit);
+            if (status == .panic_cell and shared.len > cap.output - shared.count()) {
+                return shared.captured(.output_limit);
+            }
             return shared.captured(status);
         }
         var r = shared.captured(.crash);
@@ -386,6 +445,7 @@ fn failure(code: u32, cap: wire.Limits) wire.Reply {
     r.signal = @intCast(@backingInt(sig));
     return r;
 }
+
 fn stop(pid: c_int) !void {
     if (c.kill(pid, .KILL) != 0 and c.errno(-1) != .SRCH) return error.HostPipe;
     _ = try wait(pid);

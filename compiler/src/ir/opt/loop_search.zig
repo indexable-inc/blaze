@@ -1,14 +1,14 @@
 //! Loops that look for a byte, 16 bytes at first and then 64 at once, up or down. For wider words see `prefix`.
 //!
-//! A turn reads the byte next to the one before, goes on or leaves by what that byte is, and ends when a counter says so.
-//! `loop_form.zig` tells all that. The loop stays as it was. Vector code goes before it, passes over the turns that would
-//! not have left, and enters the loop for the turn that may. So the loop still decides every way out and every value
-//! behind it.
+//! A turn reads the byte next to the one before, goes on or leaves by what that byte is, and ends when a counter says
+//! so. `loop_form.zig` tells all that. The loop stays as it was. Vector code goes before it, passes over the turns that
+//! would not have left, and enters the loop for the turn that may. So the loop still decides every way out and every
+//! value behind it.
 //!
 //! Passing over a turn changes nothing that the program can see:
 //! - Nothing in the loop writes, calls or traps.
-//! - What a turn leaves for the next one is a counter, or a word that is the same in every turn that goes on. So the state
-//!   after any number of turns is known without them.
+//! - What a turn leaves for the next one is a counter, or a word that is the same in every turn that goes on. So the
+//!   state after any number of turns is known without them.
 //! - Whether a turn leaves the loop is a function of its byte alone, or of its byte and values that the loop does not
 //!   change. A turn may take different ways through its blocks, as `x < 32 && x != 9` does, and each byte is followed
 //!   on all ways it may take. `Stops` holds at least all bytes that stop it. A byte that only looks as if it did costs
@@ -17,10 +17,11 @@
 //! The reads are `peek128`, which asks for two things and promises little:
 //! - Its page must hold a byte that may be read. It always holds the one that the loop would read next: the first turn
 //!   reads its byte, and a later one is read as no byte before it stopped the loop and the counters let it come so far.
-//!   The counters alone would not prove it: `while i < most && p[i] != 0` may end long before `most`, in front of a page
-//!   that is not there.
+//!   The counters alone would not prove it: `while i < most && p[i] != 0` may end long before `most`, in front of a
+//!   page that is not there.
 //! - All 16 bytes must lie in that page. An aligned block does, and so do the four of an aligned 64. The first 16 and
-//!   the first 64 are not aligned, so they ask, and take the aligned block that holds their byte where the answer is no.
+//!   the first 64 are not aligned, so they ask, and take the aligned block that holds their byte where the answer is
+//!   no.
 //! What lies outside of what the program may read has no value to rely on. Bytes before the first are shifted out of
 //! the mask. Those behind the last may only look like a hit: a hit behind the last turn becomes the last turn, which
 //! the loop takes by itself, and no hit is missed for them, since the nearest one counts.
@@ -43,6 +44,7 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const math = std.math;
 
 const narrow = 16;
 const wide = 64;
@@ -101,7 +103,9 @@ const Masked = struct {
     fn read(r: *loop_form.Reader, form: *const loop_form.Form, load: *const loop_form.Access) Error!Masked {
         // The header compares exactly the offset used by the load. All
         // other ways out must depend on that byte, as checked by leaves.
-        if (form.accesses.len != 1 or load.block == form.head or r.f.insts.items(.op)[load.inst] != .load8) return keep(.access);
+        if (form.accesses.len != 1 or load.block == form.head or r.f.insts.items(.op)[load.inst] != .load8) {
+            return keep(.access);
+        }
         for (form.exits) |e| if (e.from != form.head and e.asks.onlyCount()) return keep(.exit);
         const guard = for (form.exits) |e| {
             if (e.from == form.head) break e;
@@ -119,7 +123,7 @@ const Masked = struct {
         if (mask < narrow or mask & (mask +% 1) != 0) return keep(.access);
         const cursor = form.sums.get(x.lhs) orelse return keep(.access);
         if (!form.regular(r, cursor) or cursor.turn.by != null) return keep(.stride);
-        const base = load.place.plus(.of(offset), std.math.maxInt(u64)) orelse return keep(.access);
+        const base = load.place.plus(.of(offset), math.maxInt(u64)) orelse return keep(.access);
         if (!form.regular(r, base) or !base.turn.none()) return keep(.access);
         return .{ .cursor = cursor, .base = base, .mask = mask, .end = end };
     }
@@ -176,9 +180,11 @@ const Stops = struct {
             };
             high.* = @as(u8, 1) << @intCast(kind);
         }
-        for (&both[0], 0..) |*low, k| for (kinds[0..len], 0..) |row, kind| {
-            low.* |= @as(u8, @intFromBool(row >> @intCast(k) & 1 != 0)) << @intCast(kind);
-        };
+        for (&both[0], 0..) |*low, k| {
+            for (kinds[0..len], 0..) |row, kind| {
+                low.* |= @as(u8, @intFromBool(row >> @intCast(k) & 1 != 0)) << @intCast(kind);
+            }
+        }
         return both;
     }
 };
@@ -253,12 +259,21 @@ const Search = struct {
         // If the expected value has bits outside the mask or the loaded width, no word could match.
         // Otherwise (word & mask) ^ expected == (word ^ expected) & mask. Apply the mask once per group.
         if (bits < 64 or comparison.mask != NONE) {
-            const low = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - bits);
-            const allowed = if (comparison.mask == NONE) try d.word(low) else if (bits == 64) comparison.mask else try d.immediate(.bit_and, comparison.mask, low);
-            const fits = try d.binary(.cmp_eq, try d.binary(.bit_and, comparison.expected, allowed), comparison.expected);
+            const low = @as(u64, math.maxInt(u64)) >> @intCast(64 - bits);
+            const allowed = if (comparison.mask == NONE)
+                try d.word(low)
+            else if (bits == 64)
+                comparison.mask
+            else
+                try d.immediate(.bit_and, comparison.mask, low);
+            const fits = try d.binary(
+                .cmp_eq,
+                try d.binary(.bit_and, comparison.expected, allowed),
+                comparison.expected,
+            );
             turns = try d.select(fits, turns, try d.word(0));
         }
-        const groups = try d.immediate(.lsr, turns, std.math.log2_int(u32, group));
+        const groups = try d.immediate(.lsr, turns, math.log2_int(u32, group));
         const base = try d.sumAt(access.place);
         const expected = try d.splat(comparison.expected, bits);
         const masked = if (comparison.mask == NONE) NONE else try d.splat(comparison.mask, bits);
@@ -274,7 +289,9 @@ const Search = struct {
 
         d.now = read;
         var parts: [wide / narrow]Id = undefined;
-        for (&parts, 0..) |*v, k| v.* = try d.put(.{ .op = .peek128, .ty = .u8x16, .lhs = address, .rhs = @intCast(k * narrow) });
+        for (&parts, 0..) |*v, k| {
+            v.* = try d.put(.{ .op = .peek128, .ty = .u8x16, .lhs = address, .rhs = @intCast(k * narrow) });
+        }
         var diff: Id = NONE;
         for (parts) |v| {
             const changed = try d.v128(.vxor128, v, expected);
@@ -320,7 +337,9 @@ const Search = struct {
             for ([_]Block{ end.rhs, end.aux }, [_]bool{ true, false }) |to, yes| {
                 var some = here[i];
                 if (place(blocks, to)) |k| {
-                    if (known.at(end.lhs)) |v| some.setIntersection(if (yes) known.truth[v] else known.truth[v].complement());
+                    if (known.at(end.lhs)) |v| {
+                        some.setIntersection(if (yes) known.truth[v] else known.truth[v].complement());
+                    }
                     here[k].setUnion(some);
                     continue;
                 }
@@ -354,14 +373,27 @@ const Search = struct {
         const d = s.d;
         if (!s.few()) {
             const both = s.stops.tables().?;
-            s.tables = .{ .low = try d.packet(@bitCast(both[0])), .high = try d.packet(@bitCast(both[1])), .half = try d.every(15, 8), .zero = try d.every(0, 8) };
+            s.tables = .{
+                .low = try d.packet(@bitCast(both[0])),
+                .high = try d.packet(@bitCast(both[1])),
+                .half = try d.every(15, 8),
+                .zero = try d.every(0, 8),
+            };
         } else {
             var room: [cost.searched_tests]Span = undefined;
             for (s.stops.spans(&room).?) |x| {
-                // `x - first <= more` over words without a sign is `x - (first + 128) < more - 127` over words with one.
+                // `x - first <= more` over words without a sign is `x - (first + 128) < more - 127` over words with
+                // one.
                 const single = x.more == 0;
                 // From 128 on there is nothing to take away.
-                s.tests[s.len] = .{ .value = if (single) try d.every(x.first, 8) else if (x.first == 128) NONE else try d.every(x.first +% 128, 8) };
+                s.tests[s.len] = .{
+                    .value = if (single)
+                        try d.every(x.first, 8)
+                    else if (x.first == 128)
+                        NONE
+                    else
+                        try d.every(x.first +% 128, 8),
+                };
                 if (!single) s.tests[s.len].limit = try d.every(x.more +% 129, 8);
                 s.len += 1;
             }
@@ -379,11 +411,18 @@ const Search = struct {
         var all: Id = NONE;
         if (s.tables) |t| {
             const high = try d.turned(.vshri, x, 8, 4);
-            const common = try d.v128(.vand128, try d.v128(.tbl, t.low, try d.v128(.vand128, x, t.half)), try d.v128(.tbl, t.high, high));
+            const common = try d.v128(
+                .vand128,
+                try d.v128(.tbl, t.low, try d.v128(.vand128, x, t.half)),
+                try d.v128(.tbl, t.high, high),
+            );
             all = try d.v128(.vgt_i8x16, common, t.zero);
         }
         for (s.tests[0..s.len]) |t| {
-            const found = if (t.limit == NONE) try d.v128(.veq_u8x16, x, t.value) else try d.v128(.vgt_i8x16, t.limit, if (t.value == NONE) x else try d.v128(.vsub_u8x16, x, t.value));
+            const found = if (t.limit == NONE)
+                try d.v128(.veq_u8x16, x, t.value)
+            else
+                try d.v128(.vgt_i8x16, t.limit, if (t.value == NONE) x else try d.v128(.vsub_u8x16, x, t.value));
             all = if (all == NONE) found else try d.v128(.vor128, all, found);
         }
         return all;
@@ -394,8 +433,8 @@ const Search = struct {
         return s.d.v128(.shrn, try s.stopping(address, 0), try s.d.word(4));
     }
 
-    /// A bit for each of the 64 bytes, the first byte lowest. Bit `i % 8` of each byte stays, and three times the sum of
-    /// neighbours brings the eight of a byte together.
+    /// A bit for each of the 64 bytes, the first byte lowest. Bit `i % 8` of each byte stays, and three times the sum
+    /// of neighbours brings the eight of a byte together.
     fn mask64(s: *const Search, weights: Id, address: Id) Error!Id {
         const d = s.d;
         var parts: [wide / narrow]Id = undefined;
@@ -417,7 +456,11 @@ const Search = struct {
     fn from(s: *const Search, seen: Id, address: Id, comptime size: u32, comptime each: u32) Error!Id {
         const d = s.d;
         const at = try d.immediate(.bit_and, address, size - 1);
-        const far = try d.immediate(.shl, if (s.down) try d.binary(.sub, try d.word(size - 1), at) else at, std.math.log2_int(u32, each));
+        const far = try d.immediate(
+            .shl,
+            if (s.down) try d.binary(.sub, try d.word(size - 1), at) else at,
+            math.log2_int(u32, each),
+        );
         return d.binary(if (s.down) .shl else .lsr, seen, far);
     }
 
@@ -425,7 +468,10 @@ const Search = struct {
     fn crosses(s: *const Search, address: Id, comptime size: u32) Error!Id {
         const d = s.d;
         const at = try d.immediate(.bit_and, address, page - 1);
-        return if (s.down) d.binary(.cmp_ult, at, try d.word(size - 1)) else d.binary(.cmp_ult, try d.word(page - size), at);
+        return if (s.down)
+            d.binary(.cmp_ult, at, try d.word(size - 1))
+        else
+            d.binary(.cmp_ult, try d.word(page - size), at);
     }
 
     /// The first of the `size` bytes that end or start at `address`.
@@ -500,7 +546,11 @@ const Search = struct {
         const hit = d.block();
         // Back to the loop, for the turn that reads a given address.
         const back = d.block();
-        try d.branch(if (plant(.page)) try d.word(0) else try s.crosses(address, narrow), d.number(edge), d.number(first));
+        try d.branch(
+            if (plant(.page)) try d.word(0) else try s.crosses(address, narrow),
+            d.number(edge),
+            d.number(first),
+        );
 
         d.now = edge;
         const whole = try s.mask(try d.immediate(.bit_and, address, ~@as(u64, narrow - 1)));
@@ -519,8 +569,8 @@ const Search = struct {
         try s.turn(if (plant(.behind)) passed else try s.least(passed, most));
 
         d.now = on;
-        // A bound such as the largest number of all lies behind the last address. The blocks end before it then, and the
-        // loop, which keeps its bound, goes on from there.
+        // A bound such as the largest number of all lies behind the last address. The blocks end before it then, and
+        // the loop, which keeps its bound, goes on from there.
         const sum = try d.binary(if (s.down) .sub else .add, address, most);
         const wraps = if (s.down) try d.binary(.cmp_ult, address, sum) else try d.binary(.cmp_ult, sum, address);
         const final = try d.select(wraps, try d.word(if (s.down) wide else 0 -% @as(u64, wide + 1)), sum);
@@ -529,7 +579,11 @@ const Search = struct {
             const word = try d.word(0x80402010_08040201);
             break :weights try d.v128(.vsplat64, word, word);
         };
-        try d.branch(if (plant(.page64)) try d.word(0) else try s.crosses(address, wide), d.number(edge64), d.number(first64));
+        try d.branch(
+            if (plant(.page64)) try d.word(0) else try s.crosses(address, wide),
+            d.number(edge64),
+            d.number(first64),
+        );
 
         d.now = edge64;
         const whole64 = try s.mask64(weights, try d.immediate(.bit_and, address, ~@as(u64, wide - 1)));
@@ -545,13 +599,21 @@ const Search = struct {
         try d.give(mask_seen, d.number(edge64), mask_edge64);
         try d.give(mask_seen, d.number(first64), mask_first64);
         // The byte next to the aligned block that holds the first, on the side to which the loop goes.
-        const next_block = try d.immediate(.add, try d.immediate(.bit_and, address, ~@as(u64, wide - 1)), if (s.down) std.math.maxInt(u64) else wide);
+        const next_block = try d.immediate(
+            .add,
+            try d.immediate(.bit_and, address, ~@as(u64, wide - 1)),
+            if (s.down) math.maxInt(u64) else wide,
+        );
         try d.branch(mask_seen, d.number(hit), d.number(choose));
 
         d.now = choose;
         const next = try d.phi(.u64);
         try d.give(next, d.number(seen64), next_block);
-        try d.branch(if (s.down) try d.binary(.cmp_ule, final, next) else try d.binary(.cmp_ule, next, final), d.number(turn64), d.number(back));
+        try d.branch(
+            if (s.down) try d.binary(.cmp_ule, final, next) else try d.binary(.cmp_ule, next, final),
+            d.number(turn64),
+            d.number(back),
+        );
 
         d.now = turn64;
         const mask_next = try s.mask64(weights, try s.lowest(next, wide));
@@ -566,7 +628,12 @@ const Search = struct {
         try d.give(mask_hit, d.number(seen64), mask_seen);
         try d.give(mask_hit, d.number(turn64), mask_next);
         const found = try d.binary(if (s.down) .sub else .add, block, try s.nearest(mask_hit));
-        const before = if (plant(.behind64)) found else if (s.down) try d.select(try d.binary(.cmp_ult, final, found), found, final) else try s.least(found, final);
+        const before = if (plant(.behind64))
+            found
+        else if (s.down)
+            try d.select(try d.binary(.cmp_ult, final, found), found, final)
+        else
+            try s.least(found, final);
         try d.jump(d.number(back));
 
         // The loop takes the turn that may stop, or the last one of all.
@@ -601,13 +668,19 @@ const Known = struct {
                 const own = switch (x.op) {
                     .load8 => true,
                     .phi, .nop, .const_u64, .gep => false,
-                    .reinterpret => x.ty.isIntOrPtr() and f.insts.items(.ty)[x.lhs].isIntOrPtr() and k.at(x.lhs) != null,
+                    .reinterpret => x.ty.isIntOrPtr() and
+                        f.insts.items(.ty)[x.lhs].isIntOrPtr() and
+                        k.at(x.lhs) != null,
                     else => blk: {
                         if (!harmless(x.op)) break :blk false;
                         var some = false;
                         var inputs = x.directOperands();
                         while (inputs.next()) |input| {
-                            if (k.at(input.value) != null) some = true else if (f.insts.items(.op)[input.value] != .const_u64) break :blk false;
+                            if (k.at(input.value) != null) {
+                                some = true;
+                            } else if (f.insts.items(.op)[input.value] != .const_u64) {
+                                break :blk false;
+                            }
                         }
                         break :blk some;
                     },

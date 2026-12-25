@@ -12,6 +12,9 @@ const subtype = @import("subtype.zig");
 const Error = query.Error;
 const Member = overlap.Member;
 const Members = overlap.Members;
+const ArrayList = std.ArrayList;
+
+const method_mismatch = "E0053";
 
 pub fn hasDefaults(q: anytype, member: Def) bool {
     const node = q.node(member);
@@ -36,26 +39,43 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
     const x = q.types.get(sig.sig).sig;
     const y = q.types.get(expected.sig).sig;
     if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
-    if (sig.implicit != expected.implicit) return q.fail(member, "the trait and the impl hide different parameters behind `using`");
-    if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
+    if (sig.implicit != expected.implicit) {
+        return q.fail(member, "the trait and the impl hide different parameters behind `using`");
+    }
+    if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) {
+        return q.fail(member, method_mismatch);
+    }
     // The caller proves the hazards the trait names, and no others.
     const named = q.node(decl).item_fn;
     if (named.flags.names_hazard) {
         const own = q.node(member).item_fn;
-        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
+        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, method_mismatch);
     }
     try parameters(q, member, decl);
-    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
+    var c: Compare(@TypeOf(q)) = .{
+        .q = q,
+        .member = member,
+        .decl = decl,
+        .trait_args = args,
+        .projections = projections,
+    };
     const asked = c.demands(.{ sig.sig, expected.sig }) catch |err| return overlap.propagate(q, member, err);
     if (asked) |code| return q.fail(member, code);
-    const fault = c.run(.{ x.tys, y.tys }, .{ sig.regions, expected.regions }) catch |err| return overlap.propagate(q, member, err);
+    const fault = c.run(.{ x.tys, y.tys }, .{ sig.regions, expected.regions }) catch |err|
+        return overlap.propagate(q, member, err);
     if (fault) |code| return q.fail(member, code);
 }
 
 /// An associated type of an impl against the one that its trait declares. `wf.zig` proves the bounds of its value.
 pub fn checkType(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
     try parameters(q, member, decl);
-    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
+    var c: Compare(@TypeOf(q)) = .{
+        .q = q,
+        .member = member,
+        .decl = decl,
+        .trait_args = args,
+        .projections = projections,
+    };
     const asked = c.demands(null) catch |err| return overlap.propagate(q, member, err);
     if (asked) |code| return q.fail(member, code);
 }
@@ -63,10 +83,20 @@ pub fn checkType(q: anytype, member: Def, decl: Def, args: ty.List, projections:
 /// An associated constant of an impl against the one that its trait declares: a function without inputs, as types go.
 pub fn checkConst(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
     try parameters(q, member, decl);
-    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections, .mismatch = "E0326" };
+    var c: Compare(@TypeOf(q)) = .{
+        .q = q,
+        .member = member,
+        .decl = decl,
+        .trait_args = args,
+        .projections = projections,
+        .mismatch = "E0326",
+    };
     const asked = c.demands(null) catch |err| return overlap.propagate(q, member, err);
     if (asked) |code| return q.fail(member, code);
-    const tys = .{ try q.types.list(&.{.of(.ty, try q.typeOf(member))}), try q.types.list(&.{.of(.ty, try q.typeOf(decl))}) };
+    const tys = .{
+        try q.types.list(&.{.of(.ty, try q.typeOf(member))}),
+        try q.types.list(&.{.of(.ty, try q.typeOf(decl))}),
+    };
     const fault = c.run(tys, .{ 0, 0 }) catch |err| return overlap.propagate(q, member, err);
     if (fault) |code| return q.fail(member, code);
 }
@@ -82,14 +112,19 @@ fn parameters(q: anytype, member: Def, decl: Def) Error!void {
     const required_g = try q.generics(decl);
     const lifetimes = regions(g);
     if (lifetimes != regions(required_g)) {
-        return q.fail(member, if (g.own.len - lifetimes != required_g.own.len - regions(required_g)) "E0049" else "E0195");
+        return q.fail(
+            member,
+            if (g.own.len - lifetimes != required_g.own.len - regions(required_g)) "E0049" else "E0195",
+        );
     }
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
     for (g.own, required_g.own) |actual, formal| {
-        if (actual.sort != formal.sort) return q.fail(member, "E0053");
+        if (actual.sort != formal.sort) return q.fail(member, method_mismatch);
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
-        if (actual.sort == .const_ and try actual.constType(q) != try formal.constType(q)) return q.fail(member, "E0053");
+        if (actual.sort == .const_ and try actual.constType(q) != try formal.constType(q)) {
+            return q.fail(member, method_mismatch);
+        }
     }
 }
 
@@ -109,10 +144,10 @@ fn Compare(comptime Q: type) type {
         trait_args: ty.List,
         projections: *MethodTypes(Q),
         /// The code for types that differ in more than lifetimes.
-        mismatch: []const u8 = "E0053",
+        mismatch: []const u8 = method_mismatch,
 
-        /// Null when the item can stand in for the trait's; otherwise rustc's code. `tys` are the types of the inputs and
-        /// the result, the item's own and the trait's, and `bound` how many lifetimes each binds.
+        /// Null when the item can stand in for the trait's; otherwise rustc's code. `tys` are the types of the inputs
+        /// and the result, the item's own and the trait's, and `bound` how many lifetimes each binds.
         fn run(c: *S, tys: [2]ty.List, bound: [2]u32) !?[]const u8 {
             const q = c.q;
             const g = try q.generics(c.member);
@@ -138,7 +173,7 @@ fn Compare(comptime Q: type) type {
             defer values.deinit();
             var y = try values.visit(try subtype.open(&table, wanted, bound[1], true));
             var x = try subtype.open(&table, given, bound[0], false);
-            var formed: std.ArrayList(ty.Term) = .empty;
+            var formed: ArrayList(ty.Term) = .empty;
             defer formed.deinit(a);
             try formed.append(a, y);
             const aliased = table.ts.flags(x).has_alias or table.ts.flags(y).has_alias;
@@ -154,7 +189,10 @@ fn Compare(comptime Q: type) type {
             for ([_]*ty.Term{ &x, &y }) |t| {
                 const done = try solver.normalize(t);
                 if (done.status == .yes) continue;
-                return if (try @import("wf.zig").unexpanded(q, table.ts, done.failed orelse t.*)) error.GapUnexpandedMacro else error.MethodNormalization;
+                return if (try @import("wf.zig").unexpanded(q, table.ts, done.failed orelse t.*))
+                    error.GapUnexpandedMacro
+                else
+                    error.MethodNormalization;
             }
             try formed.append(a, y);
             return c.attempt(&solver, x, y, formed.items, &values);
@@ -166,21 +204,28 @@ fn Compare(comptime Q: type) type {
             const member = try c.q.predicates(c.decl);
             const out = try a.alloc(ty.Arg, own.len + member.len);
             for (out[0..own.len], own) |*slot, p| slot.* = .of(.ty, p);
-            for (out[own.len..], member) |*slot, p| slot.* = .of(.ty, try c.projections.visit(try types.fold.subst(ts, p, subst)));
+            for (out[own.len..], member) |*slot, p| {
+                slot.* = .of(.ty, try c.projections.visit(try types.fold.subst(ts, p, subst)));
+            }
             return out;
         }
 
-        /// Null when the member asks for nothing that the trait's does not. `signatures` are the member's and the trait's.
+        /// Null when the member asks for nothing that the trait's does not. `signatures` are the member's and the
+        /// trait's.
         fn demands(c: *S, signatures: ?[2]ty.Term) !?[]const u8 {
             const q = c.q;
             const own = try q.predicates(c.member);
             if (own.len == 0) return null;
             const a = q.query_scratch orelse q.types.allocator();
             const g = try q.generics(c.member);
-            const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), q.types.items(try q.identity(c.member))[g.start..]);
+            const subst = try types.solve.concat(
+                q.types,
+                q.types.items(c.trait_args),
+                q.types.items(try q.identity(c.member))[g.start..],
+            );
             const env = try c.assumed(a, q.types, subst);
             defer a.free(env);
-            var left: std.ArrayList(ty.Term) = .empty;
+            var left: ArrayList(ty.Term) = .empty;
             defer left.deinit(a);
             for (own) |p| {
                 const pred = try c.projections.visit(p);
@@ -238,7 +283,7 @@ fn Compare(comptime Q: type) type {
             var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local }, owner.owner());
             defer table.deinit();
             var cache: types.solve.Cache = .{};
-            var env: std.ArrayList(ty.Arg) = .empty;
+            var env: ArrayList(ty.Arg) = .empty;
             defer env.deinit(a);
             for (try q.predicates(owner)) |p| try env.append(a, .of(.ty, p));
             if (item != owner) for (try q.predicates(item)) |p| try env.append(a, .of(.ty, p));
@@ -279,9 +324,11 @@ fn Compare(comptime Q: type) type {
                     reached.clearRetainingCapacity();
                     try reached.put(a, from, {});
                     var i: usize = 0;
-                    while (i < reached.count()) : (i += 1) for (edges) |e| {
-                        if (e.long == reached.keys()[i]) try reached.put(a, e.short, {});
-                    };
+                    while (i < reached.count()) : (i += 1) {
+                        for (edges) |e| {
+                            if (e.long == reached.keys()[i]) try reached.put(a, e.short, {});
+                        }
+                    }
                     // What `from` outlives and what is one with it: it leads back.
                     var name = from;
                     if (reached.contains(.re_static)) name = .re_static else for (reached.keys()[1..]) |k| {
@@ -312,7 +359,12 @@ fn Compare(comptime Q: type) type {
         };
 
         /// Null when what is known says of each lifetime that has to outlive another that it does.
-        fn refused(table: *types.infer.Table, relation: *subtype.Relation(Q), env: ty.Term, granted: []const outlives.Bound) !?[]const u8 {
+        fn refused(
+            table: *types.infer.Table,
+            relation: *subtype.Relation(Q),
+            env: ty.Term,
+            granted: []const outlives.Bound,
+        ) !?[]const u8 {
             const a = table.a;
             const known = try knownEdges(table, env, granted);
             defer a.free(known);
@@ -322,7 +374,7 @@ fn Compare(comptime Q: type) type {
         /// Which lifetimes the clauses and the types in scope say outlive which.
         fn knownEdges(table: *types.infer.Table, env: ty.Term, granted: []const outlives.Bound) ![]subtype.Edge {
             const a = table.a;
-            var known: std.ArrayList(subtype.Edge) = .empty;
+            var known: ArrayList(subtype.Edge) = .empty;
             errdefer known.deinit(a);
             for (table.ts.items(env)) |p| switch (table.ts.get(p.term())) {
                 .outlives_region => {
@@ -336,7 +388,14 @@ fn Compare(comptime Q: type) type {
             return known.toOwnedSlice(a);
         }
 
-        fn attempt(c: *S, solver: *types.solve.Solver(Q), x: ty.List, y: ty.List, formed: []const ty.Term, values: *Values) !?[]const u8 {
+        fn attempt(
+            c: *S,
+            solver: *types.solve.Solver(Q),
+            x: ty.List,
+            y: ty.List,
+            formed: []const ty.Term,
+            values: *Values,
+        ) !?[]const u8 {
             const table = solver.table;
             const debts = table.owed.items.len;
             const snap = table.snapshot();
@@ -344,15 +403,29 @@ fn Compare(comptime Q: type) type {
             var relation: subtype.Relation(Q) = .{ .table = table, .q = c.q, .cache = solver.cache };
             defer relation.deinit();
             if (!try relation.function(x, y, 0)) return c.mismatch;
-            const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0) &.{} else try wellFormed(c.q, c.projections.owner, table, solver.env, formed);
+            const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0)
+                &.{}
+            else
+                try wellFormed(c.q, c.projections.owner, table, solver.env, formed);
             for (0..debts) |i| try pays(c.q, solver, &relation, granted, table.owed.items[i]);
             if (try values.bounds(solver, &relation, granted)) |code| return code;
             if (relation.edges.count() == 0 or try relation.refusal(&.{}) == null) return null;
-            return refused(table, &relation, solver.env, try wellFormed(c.q, c.projections.owner, table, solver.env, formed));
+            return refused(
+                table,
+                &relation,
+                solver.env,
+                try wellFormed(c.q, c.projections.owner, table, solver.env, formed),
+            );
         }
 
         /// Normalizing the signatures used an impl that asks for this. What it takes goes to `relation`.
-        fn pays(q: Q, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, debt: outlives.Owed) !void {
+        fn pays(
+            q: Q,
+            solver: *types.solve.Solver(Q),
+            relation: *subtype.Relation(Q),
+            granted: []const outlives.Bound,
+            debt: outlives.Owed,
+        ) !void {
             const ts = solver.ts;
             const said: outlives.Said = switch (debt.need) {
                 .predicate => |i| try outlives.instance(ts, (try outlives.declared(q, debt.def))[i], debt.args),
@@ -364,9 +437,16 @@ fn Compare(comptime Q: type) type {
             return Parts.outlive(solver, relation, granted, said);
         }
 
-        /// What the caller proved to name the trait's signature and the header of the impl, and what `env` says of the parts of a type.
-        fn wellFormed(q: Q, owner: Def, table: *types.infer.Table, env: ty.Term, formed: []const ty.Term) ![]const outlives.Bound {
-            var terms: std.ArrayList(ty.Term) = .empty;
+        /// What the caller proved to name the trait's signature and the header of the impl, and what `env` says of the
+        /// parts of a type.
+        fn wellFormed(
+            q: Q,
+            owner: Def,
+            table: *types.infer.Table,
+            env: ty.Term,
+            formed: []const ty.Term,
+        ) ![]const outlives.Bound {
+            var terms: ArrayList(ty.Term) = .empty;
             defer terms.deinit(table.a);
             try terms.appendSlice(table.a, formed);
             const imp = try q.impl(owner);
@@ -394,7 +474,7 @@ fn Compare(comptime Q: type) type {
             q: Q,
             table: *types.infer.Table,
             decl: Def,
-            found: std.ArrayList(Found) = .empty,
+            found: ArrayList(Found) = .empty,
             seen: IdMap(ty.Term, ty.Term) = .empty,
 
             fn deinit(v: *Values) void {
@@ -419,7 +499,12 @@ fn Compare(comptime Q: type) type {
             }
 
             /// Null when each value meets the bounds that the trait gives it.
-            fn bounds(v: *Values, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound) !?[]const u8 {
+            fn bounds(
+                v: *Values,
+                solver: *types.solve.Solver(Q),
+                relation: *subtype.Relation(Q),
+                granted: []const outlives.Bound,
+            ) !?[]const u8 {
                 const ts = v.table.ts;
                 const mark = v.found.items.len;
                 const debts = v.table.owed.items.len;
@@ -448,9 +533,14 @@ fn Compare(comptime Q: type) type {
                         const answer = try solver.prove(try ts.make(goal));
                         switch (answer.status) {
                             .yes => {},
-                            .no => return if (try @import("wf.zig").unexpanded(v.q, ts, answer.failed orelse pred)) error.GapUnexpandedMacro else "E0277",
+                            .no => return if (try @import("wf.zig").unexpanded(v.q, ts, answer.failed orelse pred))
+                                error.GapUnexpandedMacro
+                            else
+                                "E0277",
                             // `impl It<Item = u8, Item = u16>` gives two answers, and each clause has its own.
-                            .ambiguous => if (term == null or ts.flags(pred).has_region or (try solver.prove(pred)).status != .yes) return error.GapTraitOpaque else continue,
+                            .ambiguous => if (term == null or
+                                ts.flags(pred).has_region or
+                                (try solver.prove(pred)).status != .yes) return error.GapTraitOpaque else continue,
                             .overflow => return error.GapTraitOpaque,
                         }
                         const wanted = term orelse continue;
@@ -471,7 +561,12 @@ fn Compare(comptime Q: type) type {
             bound: ty.Term,
 
             /// Tells `relation` what `said` asks of lifetimes and type parameters.
-            fn outlive(solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, said: outlives.Said) !void {
+            fn outlive(
+                solver: *types.solve.Solver(Q),
+                relation: *subtype.Relation(Q),
+                granted: []const outlives.Bound,
+                said: outlives.Said,
+            ) !void {
                 const bound = try solver.table.resolve(said.bound);
                 var parts: Parts = .{ .solver = solver, .relation = relation, .granted = granted, .bound = bound };
                 _ = try parts.visit(try solver.table.resolve(said.subject));
@@ -479,7 +574,12 @@ fn Compare(comptime Q: type) type {
 
             fn better(p: *Parts, best: *?ty.Term, t: ty.Term, said: outlives.Said) void {
                 if (said.binder or said.subject != t) return;
-                if (best.* == null or said.bound == ty.Term.re_static or said.bound == p.bound and best.*.? != ty.Term.re_static) best.* = said.bound;
+                if (best.* == null or
+                    said.bound == ty.Term.re_static or
+                    said.bound == p.bound and best.*.? != ty.Term.re_static)
+                {
+                    best.* = said.bound;
+                }
             }
 
             /// The value of projection `t` that a clause gives. One of an impl would owe what that impl asks.
@@ -511,9 +611,15 @@ fn Compare(comptime Q: type) type {
                         const alias = ts.get(t).alias;
                         var facts: evidence.Facts = .empty;
                         defer facts.deinit(p.solver.table.a);
-                        for (try p.solver.q.itemBounds(alias.def)) |b| try evidence.note(ts, p.solver.table.a, &facts, try types.fold.subst(ts, b, alias.args));
-                        for (ts.items(try asked(p.solver.q, p.solver.table, &facts))) |b| if (outlives.is(ts, b.term())) p.better(&best, t, try outlives.read(ts, b.term()));
-                        for (p.granted) |b| p.better(&best, t, .{ .subject = b.subject, .bound = b.bound, .binder = false });
+                        for (try p.solver.q.itemBounds(alias.def)) |b| {
+                            try evidence.note(ts, p.solver.table.a, &facts, try types.fold.subst(ts, b, alias.args));
+                        }
+                        for (ts.items(try asked(p.solver.q, p.solver.table, &facts))) |b| {
+                            if (outlives.is(ts, b.term())) p.better(&best, t, try outlives.read(ts, b.term()));
+                        }
+                        for (p.granted) |b| {
+                            p.better(&best, t, .{ .subject = b.subject, .bound = b.bound, .binder = false });
+                        }
                         if (best) |r| {
                             try p.relation.longer(r, p.bound);
                             return t;
@@ -598,7 +704,9 @@ pub fn MethodTypes(comptime Q: type) type {
                 const p = q.types.get(t).alias;
                 if (p.kind == .projection and p.args == v.args and q.parent(p.def) == v.trait) {
                     if (v.members.get(Member.key(q, p.def))) |def| {
-                        if (!q.node(def).item_type.flags.is_default and (try q.generics(def)).own.len == 0) return q.typeOf(def);
+                        if (!q.node(def).item_type.flags.is_default and (try q.generics(def)).own.len == 0) {
+                            return q.typeOf(def);
+                        }
                     }
                 }
             }

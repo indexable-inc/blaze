@@ -1,4 +1,5 @@
-//! The tests of the optimizer and the code generators, apart from the languages above them. `lists.zig` writes this list.
+//! The tests of the optimizer and the code generators, apart from the languages above them. `lists.zig` writes this
+//! list.
 comptime {
     _ = @import("codegen/aarch64/asm.zig");
     _ = @import("codegen/aarch64/enc.zig");

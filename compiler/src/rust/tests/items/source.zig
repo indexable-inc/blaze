@@ -2,9 +2,13 @@ const std = @import("std");
 const t = std.testing;
 const items = @import("../../items/mod.zig");
 const ty = @import("../../types/ty.zig");
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 
 test "rust.items overlap relies only on impls that no other crate may add" {
-    const Session = @import("../../session.zig").Session;
+    const Session = sessions.Session;
     const Input = struct {
         const Case = struct { source: []const u8, fault: ?[]const u8 = null };
         const conversion = "trait Sem { type T; } struct Ended<T>(T); struct Unmade<S: Sem>(S); ";
@@ -14,7 +18,10 @@ test "rust.items overlap relies only on impls that no other crate may add" {
             .{ .source = wrapped },
             .{ .source = wrapped ++ " impl<S: Sem> dep::From<Unmade<S>> for Ended<S::T> {}", .fault = "E0119" },
             // A downstream crate can own the unwrapped S::T and implement the conversion.
-            .{ .source = conversion ++ "impl<S: Sem, E: dep::Into<S::T>> dep::From<E> for Unmade<S> {}", .fault = "E0119" },
+            .{
+                .source = conversion ++ "impl<S: Sem, E: dep::Into<S::T>> dep::From<E> for Unmade<S> {}",
+                .fault = "E0119",
+            },
             .{ .source = "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {}" },
             .{ .source = "trait B {} struct W<T>(T); impl<T:dep::A> B for T {} impl<U> B for W<U> {}" },
             .{ .source = "trait B {} impl<T:dep::A+dep::F> B for T {} impl B for u8 {}" },
@@ -23,39 +30,75 @@ test "rust.items overlap relies only on impls that no other crate may add" {
             // The crate below cannot tell, but it is not asked.
             .{ .source = "struct W; struct X; impl dep::E<X> for W {}" },
             // A downstream crate may write `P<Theirs> for W`.
-            .{ .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}", .fault = "E0119" },
-            .{ .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}" },
+            .{
+                .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}",
+                .fault = "E0119",
+            },
+            .{
+                .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}",
+            },
             .{ .source = "trait B {} struct W; impl<T> B for T where <T as dep::I>::O:B, T:dep::I {} impl B for W {}" },
             .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "E0119" },
-            .{ .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}" },
-            .{ .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=T; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}", .fault = "E0119" },
+            .{
+                .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}",
+            },
+            .{
+                .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=T; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}",
+                .fault = "E0119",
+            },
             // One goal down it is the same rule.
-            .{ .source = "trait B {} trait C {} impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for u8 {}", .fault = "E0119" },
-            .{ .source = "trait B {} trait C {} struct W; impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for W {}" },
+            .{
+                .source = "trait B {} trait C {} impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for u8 {}",
+                .fault = "E0119",
+            },
+            .{
+                .source = "trait B {} trait C {} struct W; impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for W {}",
+            },
             .{ .source = "trait B {} trait C {} impl C for u16 {} impl<T:C> B for T {} impl B for u8 {}" },
             // An impl that is there keeps nothing apart either if another crate could have had it.
             .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for dep::V {}", .fault = "E0119" },
-            .{ .source = "trait B {} trait C {} impl<T:dep::I<O=u16>> C for T {} impl<T:C> B for T {} impl B for dep::V {}", .fault = "E0119" },
+            .{
+                .source = "trait B {} trait C {} impl<T:dep::I<O=u16>> C for T {} impl<T:C> B for T {} impl B for dep::V {}",
+                .fault = "E0119",
+            },
         };
         threadlocal var source: []const u8 = "";
-        fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub struct V; impl I for V { type O=u8; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}" ++
-                " pub trait From<T> {} impl<T> From<T> for T {} pub trait Into<T> {} impl<T,U:From<T>> Into<U> for T {}";
+
+        fn read(_: Allocator, file: []const u8) ![]const u8 {
+            if (mem.eql(u8, file, "a.rs")) {
+                return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub struct V; impl I for V { type O=u8; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}" ++
+                    " pub trait From<T> {} impl<T> From<T> for T {} pub trait Into<T> {} impl<T,U:From<T>> Into<U> for T {}";
+            }
             return source;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for (Input.cases) |case| {
         Input.source = case.source;
         var s = try Session.init(a, &.{});
-        const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
-        const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
+        const dep = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .file = "a.rs",
+            .name = "dep",
+            .read = Input.read,
+            .edition = .rust2021,
+        });
+        const root = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(1),
+            .file = "b.rs",
+            .name = "input",
+            .read = Input.read,
+            .edition = .rust2021,
+            .deps = &.{.{ .name = "dep", .crate = dep }},
+        });
         try t.expectEqual(0, root.faults().len);
         var db = try s.queries(1);
         var q = db.worker(a, 0);
-        errdefer std.debug.print("{s}\n", .{case.source});
+        errdefer debug.print("{s}\n", .{case.source});
         try q.buildIndex();
         for (db.definitions) |d| {
             if (q.kind(d) == .impl) items.check.coherence(&q, d) catch |err| if (err != error.Reported) return err;
@@ -66,21 +109,28 @@ test "rust.items overlap relies only on impls that no other crate may add" {
 }
 
 test "rust.items infer inline constant types from the enclosing body" {
-    const Session = @import("../../session.zig").Session;
+    const Session = sessions.Session;
     const Input = struct {
-        fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
+        fn read(_: Allocator, _: []const u8) ![]const u8 {
             return "fn f()->u16 { const { 3 } } fn g()->bool { const { 3 } }";
         }
     };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s = try Session.init(a, &.{});
-    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "input.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
+    const root = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .file = "input.rs",
+        .name = "input",
+        .read = Input.read,
+        .edition = .rust2021,
+    });
     try t.expectEqual(0, root.faults().len);
     var db = try s.queries(1);
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var count: usize = 0;
     for (db.definitions) |d| {
@@ -99,16 +149,32 @@ const modesLang = "#[lang=\"sized\"] trait Sized{} ";
 
 const ModesInput = struct {
     threadlocal var source: []const u8 = "";
-    fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-        if (std.mem.eql(u8, file, "dep.rs")) return "pub trait Compare { fn cmp(&self, other:&Self)->u8; }";
+
+    fn read(_: Allocator, file: []const u8) ![]const u8 {
+        if (mem.eql(u8, file, "dep.rs")) return "pub trait Compare { fn cmp(&self, other:&Self)->u8; }";
         return source;
     }
 
-    fn database(a: std.mem.Allocator, edition: Edition, text: []const u8) !sessions.Database {
+    fn database(a: Allocator, edition: Edition, text: []const u8) !sessions.Database {
         source = text;
         var s = try sessions.Session.init(a, &.{});
-        const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "dep.rs", .name = "dep", .read = read, .edition = .rust2024 });
-        const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "input.rs", .name = "input", .read = read, .edition = edition, .deps = &.{.{ .name = "dep", .crate = dep }} });
+        const dep = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(0),
+            .file = "dep.rs",
+            .name = "dep",
+            .read = read,
+            .edition = .rust2024,
+        });
+        const root = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(1),
+            .file = "input.rs",
+            .name = "input",
+            .read = read,
+            .edition = edition,
+            .deps = &.{.{ .name = "dep", .crate = dep }},
+        });
         try t.expectEqual(0, dep.faults().len);
         try t.expectEqual(0, root.faults().len);
         return s.queries(1);
@@ -118,20 +184,24 @@ const ModesInput = struct {
 // Parse the expected Rust spelling as a function pointer. Compare the whole interned signature,
 // including binder indices, default object lifetimes and mutability.
 fn expectSignature(edition: Edition, source: []const u8, expected: []const u8) !void {
-    errdefer std.debug.print("{t} {s} -> {s}\n", .{ edition, source, expected });
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    errdefer debug.print("{t} {s} -> {s}\n", .{ edition, source, expected });
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const text = try std.mem.concat(a, u8, &.{ modesLang, "struct X; type Number=u32; trait Tr{} ", source, " type Expected=", expected, ";" });
+    const text = try mem.concat(
+        a,
+        u8,
+        &.{ modesLang, "struct X; type Number=u32; trait Tr{} ", source, " type Expected=", expected, ";" },
+    );
     var db = try ModesInput.database(a, edition, try @import("../../syntax/spelled.zig").spelled(a, edition, text));
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     const want = for (db.definitions) |d| {
-        if (std.mem.eql(u8, q.text(q.name(d)), "Expected")) break q.types.get(try q.typeOf(d)).fn_ptr;
+        if (mem.eql(u8, q.text(q.name(d)), "Expected")) break q.types.get(try q.typeOf(d)).fn_ptr;
     } else return error.MissingExpectedType;
     for (db.definitions) |d| {
-        if (!std.mem.eql(u8, q.text(q.name(d)), "f")) continue;
+        if (!mem.eql(u8, q.text(q.name(d)), "f")) continue;
         const got = try q.signature(d);
         try t.expectEqual(want.regions, got.regions);
         try t.expectEqual(want.sig, got.sig);
@@ -144,12 +214,21 @@ test "rust.items modes parameter and result signatures" {
     const p = "type P(text:&str) ";
     for ([_][2][]const u8{
         .{ "fn f(a:X,mut b:X,move c:X,move mut d:X){}", "fn(&X,&mut X,X,X)" },
-        .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:extern \"C\" fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,extern \"C\" fn(X))" },
-        .{ "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:unsafe fn(X)){}", "fn(u32,f32,bool,char,(),!,&X,*const X,unsafe fn(X))" },
+        .{
+            "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:extern \"C\" fn(X)){}",
+            "fn(u32,f32,bool,char,(),!,&X,*const X,extern \"C\" fn(X))",
+        },
+        .{
+            "fn f(a:u32,b:f32,c:bool,d:char,e:(),g:!,h:&X,i:*const X,j:unsafe fn(X)){}",
+            "fn(u32,f32,bool,char,(),!,&X,*const X,unsafe fn(X))",
+        },
         .{ "fn f(a:Number, mut b:u8, c:(X,X)){}", "fn(&u32,&mut u8,&(X,X))" },
         .{ "fn f(a:str,b:[u8],c:dyn Tr){}", "fn(&str,&[u8],&dyn Tr)" },
         .{ "extern \"C\" fn f(x:X){}", "extern \"C\" fn(X)" },
-        .{ "type Pin<T>(T) impl X{fn f(self:Pin<&mut Self>,x:X)->&X{loop{}}}", "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X" },
+        .{
+            "type Pin<T>(T) impl X{fn f(self:Pin<&mut Self>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X",
+        },
         .{ "impl X{fn f(self,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
         .{ "impl X{fn f(mut self,x:X)->&X from self{loop{}}}", "for<'a,'b> fn(&'a mut X,&'b X)->&'a X" },
         .{ "impl X{fn f(self,x:X)->&X from x{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'b X" },
@@ -172,7 +251,7 @@ test "rust.items modes parameter and result signatures" {
 }
 
 test "rust.items modes trait method agrees with a Rust trait and an opaque input stays Sized" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try ModesInput.database(a, .blaze2027, modesLang ++
@@ -183,7 +262,7 @@ test "rust.items modes trait method agrees with a Rust trait and an opaque input
         \\fn opaque(x:impl Tr){}
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var methods: usize = 0;
     var sized_input = false;
@@ -207,7 +286,7 @@ test "rust.items modes trait method agrees with a Rust trait and an opaque input
         try t.expectEqual(.param, q.types.tag(underlying));
         for (try q.predicates(d)) |pred| {
             const k = q.types.get(pred);
-            if (k == .is_trait and std.mem.eql(u8, q.text(q.name(k.is_trait.trait)), "Sized")) {
+            if (k == .is_trait and mem.eql(u8, q.text(q.name(k.is_trait.trait)), "Sized")) {
                 try t.expectEqual(underlying, q.types.items(k.is_trait.args)[0].term());
                 sized_input = true;
             }
@@ -218,7 +297,7 @@ test "rust.items modes trait method agrees with a Rust trait and an opaque input
 }
 
 test "rust.items modes hidden region precedes type parameters and survives constructors and impls" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try ModesInput.database(a, .blaze2027, modesLang ++
@@ -232,7 +311,7 @@ test "rust.items modes hidden region precedes type parameters and survives const
         \\impl Tr for Parser {}
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
+    errdefer for (q.faults.items) |f| debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var cache: @import("../../types/mod.zig").solve.Cache = .{};
     var types: usize = 0;
@@ -247,7 +326,7 @@ test "rust.items modes hidden region precedes type parameters and survives const
             try t.expect(own[0].synthetic and own[0].sort == .region);
             const ways = try @import("../../types/variance.zig").of(a, q.types, &q, &cache, d);
             try t.expectEqual(.co, ways.at(0));
-            if (std.mem.eql(u8, q.text(q.name(d)), "P")) {
+            if (mem.eql(u8, q.text(q.name(d)), "P")) {
                 try t.expectEqual(2, own.len);
                 try t.expectEqual(.co, ways.at(1));
                 const inferred = try q.inferredOutlives(d);
@@ -271,7 +350,7 @@ test "rust.items modes hidden region precedes type parameters and survives const
             try t.expectEqual(0, q.types.get(q.types.items(q.types.get(self).adt.args)[0].term()).re_param.index);
             impls += 1;
         }
-        if (kind == .assoc_fn and std.mem.eql(u8, q.text(q.name(d)), "word")) {
+        if (kind == .assoc_fn and mem.eql(u8, q.text(q.name(d)), "word")) {
             const sig = try q.signature(d);
             const args = q.types.items(q.types.get(sig.sig).sig.tys);
             const receiver = q.types.get(args[0].term()).ref;

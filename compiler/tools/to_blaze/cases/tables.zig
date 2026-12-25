@@ -10,6 +10,7 @@ const Table = struct {
         try self.rows.put(gpa, key, value);
         try self.seen.put(gpa, key + 1, {});
     }
+
     fn sum(self: *const Table, keys: []const u32) u64 {
         var n: u64 = 0;
         for (keys) |k| {
@@ -18,6 +19,7 @@ const Table = struct {
         }
         return n;
     }
+
     fn deinit(self: *Table, gpa: A) void {
         self.rows.deinit(gpa);
         self.seen.deinit(gpa);

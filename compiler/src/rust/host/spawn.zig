@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("../../fast/os_fast.zig").Spawn;
 const Io = std.Io;
+
 fn pipe() ![2]c_int {
     var pair: [2]c_int = undefined;
     if (std.os.linux.pipe2(&pair, .{ .CLOEXEC = true }) != 0) return error.HostPipeFailed;
@@ -26,11 +27,24 @@ fn start(a: std.mem.Allocator, args: []const []const u8) !std.process.Child {
     var actions: c.posix_spawn_file_actions_t = undefined;
     if (c.posix_spawn_file_actions_init(&actions) != 0) return error.HostSpawnActions;
     defer _ = c.posix_spawn_file_actions_destroy(&actions);
-    if (c.posix_spawn_file_actions_adddup2(&actions, out[1], 1) != 0 or c.posix_spawn_file_actions_adddup2(&actions, err[1], 2) != 0) return error.HostSpawnActions;
+    if (c.posix_spawn_file_actions_adddup2(&actions, out[1], 1) != 0 or
+        c.posix_spawn_file_actions_adddup2(&actions, err[1], 2) != 0)
+    {
+        return error.HostSpawnActions;
+    }
     var pid: c.pid_t = undefined;
     const env = [_]?[*:0]const u8{null};
-    if (c.posix_spawn(&pid, argv[0].?, &actions, null, @ptrCast(argv.ptr), @ptrCast(&env)) != 0) return error.HostSpawnFailed;
-    return .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = .{ .handle = out[0], .flags = .{ .nonblocking = false } }, .stderr = .{ .handle = err[0], .flags = .{ .nonblocking = false } }, .request_resource_usage_statistics = false };
+    if (c.posix_spawn(&pid, argv[0].?, &actions, null, @ptrCast(argv.ptr), @ptrCast(&env)) != 0) {
+        return error.HostSpawnFailed;
+    }
+    return .{
+        .id = pid,
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = .{ .handle = out[0], .flags = .{ .nonblocking = false } },
+        .stderr = .{ .handle = err[0], .flags = .{ .nonblocking = false } },
+        .request_resource_usage_statistics = false,
+    };
 }
 
 pub fn run(a: std.mem.Allocator, io: Io, opts: std.process.RunOptions) !std.process.RunResult {
@@ -43,7 +57,9 @@ pub fn run(a: std.mem.Allocator, io: Io, opts: std.process.RunOptions) !std.proc
     const out = mr.reader(0);
     const err = mr.reader(1);
     while (mr.fill(4096, opts.timeout)) |_| {
-        if (out.buffered().len > opts.stdout_limit.toInt().? or err.buffered().len > opts.stderr_limit.toInt().?) return error.StreamTooLong;
+        if (out.buffered().len > opts.stdout_limit.toInt().? or err.buffered().len > opts.stderr_limit.toInt().?) {
+            return error.StreamTooLong;
+        }
     } else |e| switch (e) {
         error.EndOfStream => {},
         else => return e,

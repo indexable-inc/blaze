@@ -73,14 +73,23 @@ pub const Closure = struct {
     /// Lets the solver call it.
     pub fn record(cl: Closure, table: *Table) !void {
         var short: [8]ty.Arg = undefined;
-        const args = if (cl.captures.len <= short.len) short[0..cl.captures.len] else try table.a.alloc(ty.Arg, cl.captures.len);
+        const args = if (cl.captures.len <= short.len)
+            short[0..cl.captures.len]
+        else
+            try table.a.alloc(ty.Arg, cl.captures.len);
         defer if (cl.captures.len > short.len) table.a.free(args);
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try table.setClosure(cl.def, .{
             .kind = cl.kind,
             .known = cl.known,
             .moved = cl.moved,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false },
+            .signature = .{
+                .regions = cl.signature.regions,
+                .sig = cl.signature.sig,
+                .constness = cl.signature.constness,
+                .bound = cl.signature.bound,
+                .has_self = false,
+            },
             .captures = try table.ts.list(args),
         });
     }
@@ -163,7 +172,17 @@ pub const Typed = struct {
     /// `owner` has the type that a path names before a constructor or the member of an inherent impl.
     /// `constructor` has the type whose constructor a pattern names.
     /// `signature` has a closure's inputs and result, with what the source leaves out inferred.
-    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, constructor: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr, signature: hir.Expr } };
+    pub const Annotation = struct {
+        ty: ty.Term,
+        on: union(enum) {
+            pat: hir.Pat,
+            constructor: hir.Pat,
+            expr: hir.Expr,
+            args: hir.Expr,
+            owner: hir.Expr,
+            signature: hir.Expr,
+        },
+    };
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
@@ -193,10 +212,16 @@ pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reaso
         const at = s.text.place(s.offset);
         break :blk print(queue.scratch, " ({s}:{d}:{d})", .{ s.file, at.line, at.column }) catch |err| return err;
     } else "";
-    queue.out.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{ @tagName(Code.bad_code), pos, reason, location }) catch |err| return err;
+    queue.out.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{
+        @tagName(Code.bad_code),
+        pos,
+        reason,
+        location,
+    }) catch |err| return err;
     queue.out.step = .bodies;
     return error.BodyFault;
 }
+
 /// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
 pub const Code = enum(u16) {
     gap = 0,
@@ -238,7 +263,8 @@ pub const Code = enum(u16) {
     return_outside_function = 572,
     /// `become` of something other than a call.
     tail_call_operand = 60025,
-    /// `yield` where no turn of a loop waits for a value: outside a function that says `yields T`, or in a closure in one.
+    /// `yield` where no turn of a loop waits for a value: outside a function that says `yields T`, or in a closure in
+    /// one.
     yield_outside_walk = 627,
     /// The ends of a range pattern are neither numbers nor characters.
     unordered_range = 29,
@@ -333,7 +359,23 @@ pub const Code = enum(u16) {
     pub fn typeless(code: Code) bool {
         return switch (code) {
             .newer_method => true,
-            .argument_count, .closure_argument_count, .variadic_argument_count, .call_arity, .wrong_generic_count, .write_the_type, .invalid_place, .invalid_changed_place, .return_outside_function, .tail_call_operand, .yield_outside_walk, .named_destructor, .literal_panic, .counterexample, .unproved, .sealed_field => true,
+            .argument_count,
+            .closure_argument_count,
+            .variadic_argument_count,
+            .call_arity,
+            .wrong_generic_count,
+            .write_the_type,
+            .invalid_place,
+            .invalid_changed_place,
+            .return_outside_function,
+            .tail_call_operand,
+            .yield_outside_walk,
+            .named_destructor,
+            .literal_panic,
+            .counterexample,
+            .unproved,
+            .sealed_field,
+            => true,
             else => false,
         };
     }
@@ -342,7 +384,94 @@ pub const Code = enum(u16) {
         return switch (code) {
             .bad_code, .fallible_static, .counterexample, .newer_method => .wrong,
             .gap, .unproved => .gap,
-            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .tail_call_operand, .yield_outside_walk, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_type, .private_member, .private_constructor, .sealed_field, .end_error, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .added_auto_trait, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .missing_capability, .ambiguous_capability, .unmarked_change, .unmarked_keep, .needless_change, .not_const, .member_escapes, .no_object, .opaque_parameters, .literal_panic, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .argument_count,
+            .closure_argument_count,
+            .variadic_argument_count,
+            .unpromoted_variadic,
+            .wrong_generic_count,
+            .not_a_struct_field,
+            .unsatisfied_bound,
+            .unsized_move,
+            .endless_goal,
+            .endless_deref,
+            .projection_mismatch,
+            .type_annotations_needed,
+            .undecided_bound,
+            .undecided_projection,
+            .undecided_self,
+            .call_inputs,
+            .call_arity,
+            .closure_kind,
+            .closure_in_itself,
+            .missing_else,
+            .missing_return_value,
+            .return_outside_function,
+            .tail_call_operand,
+            .yield_outside_walk,
+            .unordered_range,
+            .object_return,
+            .moved_capture,
+            .mismatched_types,
+            .cast_to_bool,
+            .cast_to_char,
+            .non_primitive_cast,
+            .invalid_cast,
+            .no_field,
+            .no_method,
+            .not_callable,
+            .ambiguous_method,
+            .ambiguous_member_type,
+            .not_dereferencable,
+            .unary_operand,
+            .not_indexable,
+            .not_iterable,
+            .private,
+            .private_item,
+            .private_type,
+            .private_member,
+            .private_constructor,
+            .sealed_field,
+            .end_error,
+            .non_exhaustive,
+            .refutable,
+            .duplicate_field,
+            .missing_field,
+            .array_pattern_length,
+            .array_pattern_minimum,
+            .array_pattern_open,
+            .expected_sequence,
+            .thin_to_wide,
+            .added_auto_trait,
+            .invalid_operand,
+            .assigned_operand,
+            .integer_out_of_range,
+            .misplaced_assembly,
+            .naked_parameter,
+            .naked_body,
+            .naked_attribute,
+            .invalid_place,
+            .invalid_changed_place,
+            .fixed_borrow,
+            .fixed_assignment,
+            .needs_unsafe,
+            .named_destructor,
+            .wildcard_enum_arm,
+            .write_the_type,
+            .no_such_member,
+            .missing_capability,
+            .ambiguous_capability,
+            .unmarked_change,
+            .unmarked_keep,
+            .needless_change,
+            .not_const,
+            .member_escapes,
+            .no_object,
+            .opaque_parameters,
+            .literal_panic,
+            .open_constant,
+            .other,
+            .thread_local_in_constant,
+            => .wrong,
         };
     }
 };

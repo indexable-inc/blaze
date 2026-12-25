@@ -2,15 +2,16 @@
 const std = @import("std");
 const Alignment = std.mem.Alignment;
 const A = std.mem.Allocator;
+const MultiArrayList = std.MultiArrayList;
 
 /// A copy with room for `spare` more rows.
-pub fn exact(comptime T: type, keep: A, list: std.MultiArrayList(T), spare: usize) A.Error!std.MultiArrayList(T) {
-    var out: std.MultiArrayList(T) = .empty;
+pub fn exact(comptime T: type, keep: A, list: MultiArrayList(T), spare: usize) A.Error!MultiArrayList(T) {
+    var out: MultiArrayList(T) = .empty;
     try out.setCapacity(keep, list.len + spare);
     out.len = list.len;
     const from = list.slice();
     const to = out.slice();
-    inline for (comptime std.enums.values(std.MultiArrayList(T).Field)) |f| @memcpy(to.items(f), from.items(f));
+    inline for (comptime std.enums.values(MultiArrayList(T).Field)) |f| @memcpy(to.items(f), from.items(f));
     return out;
 }
 
@@ -101,7 +102,8 @@ pub const Scratch = struct {
     fn resize(ctx: *anyopaque, memory: []u8, _: Alignment, len: usize, _: usize) bool {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         const chunk = s.chunks.items[s.top.chunk];
-        // The chunk before can end where this one starts, so its last allocation ends there too while this one is empty.
+        // The chunk before can end where this one starts, so its last allocation ends there too while this one is
+        // empty.
         if (memory.len > s.top.used or memory.ptr + memory.len != chunk.ptr + s.top.used) return len <= memory.len;
         const start = s.top.used - memory.len;
         if (len > chunk.len - start) return false;

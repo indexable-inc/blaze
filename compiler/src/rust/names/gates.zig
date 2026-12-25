@@ -10,13 +10,23 @@ const tt = @import("tt.zig");
 const stability = @import("stability.zig");
 const Crate = @import("crate.zig").Crate;
 const Str = []const u8;
+const ArrayList = std.ArrayList;
+const StaticStringMap = std.StaticStringMap;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+
+const register_tool = "register_tool";
+const cfg_word = "cfg";
+const doc = "doc";
+const rustdoc_internals = "rustdoc_internals";
+const receiver_type = "receiver type";
 
 /// `feature` names the missing feature. Without one, `what` is not judged here.
 pub const Use = struct { place: defs.Place, what: Str, feature: bool };
 
 const Gate = struct { Str, Str };
 
-const attributes = std.StaticStringMap(Str).initComptime([_]Gate{
+const attributes = StaticStringMap(Str).initComptime([_]Gate{
     .{ "allow_internal_unsafe", "allow_internal_unsafe" },
     .{ "allow_internal_unstable", "allow_internal_unstable" },
     .{ "cfi_encoding", "cfi_encoding" },
@@ -49,9 +59,9 @@ const attributes = std.StaticStringMap(Str).initComptime([_]Gate{
     .{ "prelude_import", "prelude_import" },
     .{ "profiler_runtime", "profiler_runtime" },
     .{ "reexport_test_harness_main", "custom_test_frameworks" },
-    .{ "register_attribute_tool", "register_tool" },
-    .{ "register_lint_tool", "register_tool" },
-    .{ "register_tool", "register_tool" },
+    .{ "register_attribute_tool", register_tool },
+    .{ "register_lint_tool", register_tool },
+    .{ register_tool, register_tool },
     .{ "rustc_align", "fn_align" },
     .{ "rustc_align_static", "static_align" },
     .{ "rustc_always_gca", "gca_min_const_items" },
@@ -66,30 +76,32 @@ const attributes = std.StaticStringMap(Str).initComptime([_]Gate{
     .{ "thread_local", "thread_local" },
     .{ "unstable", "staged_api" },
 });
-const stable_attributes = std.StaticStringMap(void).initComptime(.{
-    .{"allow"},              .{"automatically_derived"}, .{"cfg"},                 .{"cfg_attr"},       .{"cold"},
-    .{"crate_name"},         .{"crate_type"},            .{"debugger_visualizer"}, .{"deny"},           .{"deprecated"},
-    .{"derive"},             .{"doc"},                   .{"expect"},              .{"export_name"},    .{"feature"},
-    .{"forbid"},             .{"global_allocator"},      .{"ignore"},              .{"inline"},         .{"instruction_set"},
-    .{"link"},               .{"link_name"},             .{"link_ordinal"},        .{"link_section"},   .{"macro_export"},
-    .{"macro_use"},          .{"must_use"},              .{"naked"},               .{"no_builtins"},    .{"no_implicit_prelude"},
-    .{"no_link"},            .{"no_main"},               .{"no_mangle"},           .{"no_std"},         .{"non_exhaustive"},
-    .{"optimize"},           .{"panic_handler"},         .{"path"},                .{"proc_macro"},     .{"proc_macro_attribute"},
-    .{"recursion_limit"},    .{"repr"},                  .{"should_panic"},        .{"target_feature"}, .{"test"},
-    .{"track_caller"},       .{"type_length_limit"},     .{"used"},                .{"warn"},           .{"windows_subsystem"},
-    .{"collapse_debuginfo"}, .{"proc_macro_derive"},
+const stable_attributes = StaticStringMap(void).initComptime(.{
+    .{"allow"},            .{"automatically_derived"}, .{cfg_word},             .{"cfg_attr"},
+    .{"cold"},             .{"crate_name"},            .{"crate_type"},         .{"debugger_visualizer"},
+    .{"deny"},             .{"deprecated"},            .{"derive"},             .{doc},
+    .{"expect"},           .{"export_name"},           .{"feature"},            .{"forbid"},
+    .{"global_allocator"}, .{"ignore"},                .{"inline"},             .{"instruction_set"},
+    .{"link"},             .{"link_name"},             .{"link_ordinal"},       .{"link_section"},
+    .{"macro_export"},     .{"macro_use"},             .{"must_use"},           .{"naked"},
+    .{"no_builtins"},      .{"no_implicit_prelude"},   .{"no_link"},            .{"no_main"},
+    .{"no_mangle"},        .{"no_std"},                .{"non_exhaustive"},     .{"optimize"},
+    .{"panic_handler"},    .{"path"},                  .{"proc_macro"},         .{"proc_macro_attribute"},
+    .{"recursion_limit"},  .{"repr"},                  .{"should_panic"},       .{"target_feature"},
+    .{"test"},             .{"track_caller"},          .{"type_length_limit"},  .{"used"},
+    .{"warn"},             .{"windows_subsystem"},     .{"collapse_debuginfo"}, .{"proc_macro_derive"},
 });
 /// Words inside the arguments of one attribute.
 const arguments = [_]struct { Str, Str, Str }{
-    .{ "repr", "simd", "repr_simd" },                 .{ "link", "cfg", "link_cfg" },
-    .{ "used", "linker", "used_with_arg" },           .{ "used", "compiler", "used_with_arg" },
-    .{ "doc", "cfg", "doc_cfg" },                     .{ "doc", "auto_cfg", "doc_cfg" },
-    .{ "doc", "notable_trait", "doc_notable_trait" }, .{ "doc", "masked", "doc_masked" },
-    .{ "doc", "fake_variadic", "rustdoc_internals" }, .{ "doc", "search_unbox", "rustdoc_internals" },
-    .{ "doc", "keyword", "rustdoc_internals" },       .{ "doc", "attribute", "rustdoc_internals" },
+    .{ "repr", "simd", "repr_simd" },               .{ "link", cfg_word, "link_cfg" },
+    .{ "used", "linker", "used_with_arg" },         .{ "used", "compiler", "used_with_arg" },
+    .{ doc, cfg_word, "doc_cfg" },                  .{ doc, "auto_cfg", "doc_cfg" },
+    .{ doc, "notable_trait", "doc_notable_trait" }, .{ doc, "masked", "doc_masked" },
+    .{ doc, "fake_variadic", rustdoc_internals },   .{ doc, "search_unbox", rustdoc_internals },
+    .{ doc, "keyword", rustdoc_internals },         .{ doc, "attribute", rustdoc_internals },
 };
-const abis = std.StaticStringMap(void).initComptime(.{ .{"Rust"}, .{"C"}, .{"C-unwind"}, .{"system"}, .{"system-unwind"} });
-const unstable_abis = std.StaticStringMap(Str).initComptime([_]Gate{
+const abis = StaticStringMap(void).initComptime(.{ .{"Rust"}, .{"C"}, .{"C-unwind"}, .{"system"}, .{"system-unwind"} });
+const unstable_abis = StaticStringMap(Str).initComptime([_]Gate{
     .{ "avr-interrupt", "abi_avr_interrupt" },
     .{ "avr-non-blocking-interrupt", "abi_avr_interrupt" },
     .{ "cmse-nonsecure-call", "abi_cmse_nonsecure_call" },
@@ -111,33 +123,42 @@ const unstable_abis = std.StaticStringMap(Str).initComptime([_]Gate{
     .{ "x86-interrupt", "abi_x86_interrupt" },
 });
 /// A node that is behind a feature wherever it stands.
-const syntax = std.enums.directEnumArrayDefault(tree.Tag, ?Str, @as(?Str, null), @typeInfo(tree.Tag).@"enum".field_names.len, .{
-    .item_macro = "decl_macro",
-    .item_reuse = "fn_delegation",
-    .item_trait_alias = "trait_alias",
-    .pat_box = "box_patterns",
-    .pat_guard = "guard_patterns",
-    .pat_never = "never_patterns",
-    .rtn_args = "return_type_notation",
-    .ty_unsafe_binder = "unsafe_binders",
-    .expr_become = "explicit_tail_calls",
-    .expr_yeet = "yeet_expr",
-    .expr_yield = "yield_expr",
-});
+const syntax = std.enums.directEnumArrayDefault(
+    tree.Tag,
+    ?Str,
+    @as(?Str, null),
+    @typeInfo(tree.Tag).@"enum".field_names.len,
+    .{
+        .item_macro = "decl_macro",
+        .item_reuse = "fn_delegation",
+        .item_trait_alias = "trait_alias",
+        .pat_box = "box_patterns",
+        .pat_guard = "guard_patterns",
+        .pat_never = "never_patterns",
+        .rtn_args = "return_type_notation",
+        .ty_unsafe_binder = "unsafe_binders",
+        .expr_become = "explicit_tail_calls",
+        .expr_yeet = "yeet_expr",
+        .expr_yield = "yield_expr",
+    },
+);
 /// The nodes that `judge` looks at.
 const judged = blk: {
     var set: std.EnumSet(tree.Tag) = .initMany(&.{
-        .attr,        .item_fn,    .item_foreign_mod, .item_impl, .item_const, .item_trait, .item_type,  .item_union,   .bound_trait, .block, .field,
-        .param_const, .param_self, .path,             .pat_slice, .stmt_expr,  .stmt_let,   .expr_attrs, .expr_closure, .expr_for,    .lit,   .ty_fn,
+        .attr,       .item_fn,     .item_foreign_mod, .item_impl,    .item_const,
+        .item_trait, .item_type,   .item_union,       .bound_trait,  .block,
+        .field,      .param_const, .param_self,       .path,         .pat_slice,
+        .stmt_expr,  .stmt_let,    .expr_attrs,       .expr_closure, .expr_for,
+        .lit,        .ty_fn,
     });
     for (std.enums.values(tree.Tag)) |tag| if (syntax[@backingInt(tag)] != null) set.insert(tag);
     break :blk set;
 };
 
 const Walk = struct {
-    a: std.mem.Allocator,
+    a: Allocator,
     c: *const Crate,
-    out: *std.ArrayList(Use),
+    out: *ArrayList(Use),
     at: defs.Place,
     /// A probe must also know of what it cannot judge.
     probing: bool,
@@ -150,21 +171,26 @@ const Walk = struct {
         const s = try w.c.symbols.intern(feature);
         return w.c.enables(s) or stability.allowed(w.c, w.at, token, s);
     }
+
     fn needs(w: Walk, token: tree.Token, feature: Str) !void {
         if (!try w.enabled(token, feature)) try w.out.append(w.a, .{ .place = w.at, .what = feature, .feature = true });
     }
+
     fn unknown(w: Walk, what: Str) !void {
         if (!w.probing) return;
         try w.out.append(w.a, .{ .place = w.at, .what = what, .feature = false });
     }
+
     fn word(w: Walk, token: tree.Token) Str {
         return w.c.text(w.c.symbol(w.at, token));
     }
+
     fn abi(w: Walk, token: tree.OptToken) !void {
-        const name = std.mem.trim(u8, w.word(token.unwrap() orelse return), "\"");
+        const name = mem.trim(u8, w.word(token.unwrap() orelse return), "\"");
         if (unstable_abis.get(name)) |feature| return w.needs(token.unwrap().?, feature);
         if (!abis.has(name)) try w.unknown("abi");
     }
+
     fn attribute(w: Walk, node: @FieldType(tree.Node, "attr")) !void {
         const t = w.c.ast(w.at.buffer);
         const path = t.list(t.as(.path, node.path).segments);
@@ -173,20 +199,25 @@ const Walk = struct {
         const token = t.token(path[0]);
         const name = w.word(token);
         if (attributes.get(name)) |feature| return w.needs(token, feature);
-        if (std.mem.startsWith(u8, name, "rustc_")) return w.needs(token, "rustc_attrs");
+        if (mem.startsWith(u8, name, "rustc_")) return w.needs(token, "rustc_attrs");
         if (!stable_attributes.has(name)) return w.unknown("attribute");
         const v = w.c.view(w.at.buffer);
-        for (arguments) |gate| if (std.mem.eql(u8, name, gate[0])) {
-            const start = @backingInt(node.args.start);
-            const end = @backingInt(node.args.end);
-            // Of `doc = concat!(..)` nothing is an argument.
-            if (start == end or v.tokens.tags[start] != .l_paren) continue;
-            for (start + 1..end) |i| {
-                if (v.tokens.tags[i - 1] != .l_paren and v.tokens.tags[i - 1] != .comma) continue;
-                if (tt.ident(v.tokens.tags[i]) and std.mem.eql(u8, v.word(@intCast(i)), gate[1])) try w.needs(token, gate[2]);
+        for (arguments) |gate| {
+            if (mem.eql(u8, name, gate[0])) {
+                const start = @backingInt(node.args.start);
+                const end = @backingInt(node.args.end);
+                // Of `doc = concat!(..)` nothing is an argument.
+                if (start == end or v.tokens.tags[start] != .l_paren) continue;
+                for (start + 1..end) |i| {
+                    if (v.tokens.tags[i - 1] != .l_paren and v.tokens.tags[i - 1] != .comma) continue;
+                    if (tt.ident(v.tokens.tags[i]) and mem.eql(u8, v.word(@intCast(i)), gate[1])) {
+                        try w.needs(token, gate[2]);
+                    }
+                }
             }
-        };
+        }
     }
+
     /// Closures and async blocks may not have `#[track_caller]` where any expression may have attributes.
     fn tracked(w: Walk, attrs: tree.List, value: tree.Index) !void {
         const t = w.c.ast(w.at.buffer);
@@ -202,15 +233,19 @@ const Walk = struct {
         for (t.list(attrs)) |n| {
             if (t.tag(n) != .attr) continue;
             const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-            if (path.len == 1 and std.mem.eql(u8, w.word(t.token(path[0])), "track_caller")) try w.needs(t.token(n), "closure_track_caller");
+            if (path.len == 1 and mem.eql(u8, w.word(t.token(path[0])), "track_caller")) {
+                try w.needs(t.token(n), "closure_track_caller");
+            }
         }
     }
+
     /// Integers, `bool` and `char` are the stable types of a constant parameter.
     fn constParam(w: Walk, ty: tree.Index) !void {
         const t = w.c.ast(w.at.buffer);
         if (t.tag(ty) == .ty_path) {
             const path = t.as(.ty_path, ty).path;
-            const r = w.c.path(.{ .buffer = w.at.buffer, .node = path }) orelse return w.unknown("constant parameter type");
+            const r = w.c.path(.{ .buffer = w.at.buffer, .node = path }) orelse
+                return w.unknown("constant parameter type");
             if (r.res == .prim) switch (r.res.prim) {
                 .str, .f16, .f32, .f64, .f128, .never => {},
                 else => return,
@@ -218,6 +253,7 @@ const Walk = struct {
         }
         try w.unknown("constant parameter type");
     }
+
     /// The methods of other receivers depend on what their types implement.
     fn receiver(w: Walk, ty: tree.Index) !void {
         if (ty == .none) return;
@@ -228,23 +264,32 @@ const Walk = struct {
             .ty_ref => |x| return w.receiver(x.ty),
             .ty_path => |x| {
                 const place: defs.Place = .{ .buffer = w.at.buffer, .node = x.path };
-                const r = w.c.path(place) orelse return w.unknown("receiver type");
+                const r = w.c.path(place) orelse return w.unknown(receiver_type);
                 if (r.res == .self_type and r.unresolved == 0) return;
-                if (r.res == .def and r.unresolved == 0) for (w.c.options.libraries) |h| for (h.langItems()) |item| {
-                    const name = w.c.text(item.name);
-                    if (item.def != r.res.def or !(std.mem.eql(u8, name, "owned_box") or std.mem.eql(u8, name, "pin"))) continue;
-                    const segments = t.list(t.as(.path, x.path).segments);
-                    const args = t.as(.segment, segments[segments.len - 1]).args;
-                    if (args == .none or t.tag(args) != .angle_args) return w.unknown("receiver type");
-                    const list = t.list(t.as(.angle_args, args).args);
-                    if (list.len != 1) return w.unknown("receiver type");
-                    return w.receiver(list[0]);
-                };
+                if (r.res == .def and r.unresolved == 0) {
+                    for (w.c.options.libraries) |h| {
+                        for (h.langItems()) |item| {
+                            const name = w.c.text(item.name);
+                            if (item.def != r.res.def or
+                                !(mem.eql(u8, name, "owned_box") or mem.eql(u8, name, "pin")))
+                            {
+                                continue;
+                            }
+                            const segments = t.list(t.as(.path, x.path).segments);
+                            const args = t.as(.segment, segments[segments.len - 1]).args;
+                            if (args == .none or t.tag(args) != .angle_args) return w.unknown(receiver_type);
+                            const list = t.list(t.as(.angle_args, args).args);
+                            if (list.len != 1) return w.unknown(receiver_type);
+                            return w.receiver(list[0]);
+                        }
+                    }
+                }
             },
             else => {},
         }
-        try w.unknown("receiver type");
+        try w.unknown(receiver_type);
     }
+
     /// Only `F(A) -> B` is stable for the traits that have it, and only for them.
     fn callable(w: Walk, path: @FieldType(tree.Node, "path")) !void {
         const t = w.c.ast(w.at.buffer);
@@ -263,7 +308,9 @@ const Walk = struct {
             .angle_args => false,
             else => return,
         };
-        if (parens != (stability.attribute(w.c, r.res.def, "rustc_paren_sugar") != null)) try w.needs(t.token(segment), "unboxed_closures");
+        if (parens != (stability.attribute(w.c, r.res.def, "rustc_paren_sugar") != null)) {
+            try w.needs(t.token(segment), "unboxed_closures");
+        }
     }
 
     fn float(w: Walk, path: @FieldType(tree.Node, "path")) !void {
@@ -272,7 +319,7 @@ const Walk = struct {
         if (segments.len == 0) return;
         const token = t.token(segments[0]);
         const name = w.word(token);
-        if (!std.mem.eql(u8, name, "f16") and !std.mem.eql(u8, name, "f128")) return;
+        if (!mem.eql(u8, name, "f16") and !mem.eql(u8, name, "f128")) return;
         const r = w.c.path(w.at) orelse return;
         if (r.res == .prim and (r.res.prim == .f16 or r.res.prim == .f128)) try w.needs(token, @tagName(r.res.prim));
     }
@@ -315,10 +362,12 @@ const Walk = struct {
                 if (t.tag(n) != .attr) continue;
                 const attr = t.as(.attr, n);
                 const path = t.list(t.as(.path, attr.path).segments);
-                if (path.len != 1 or !std.mem.eql(u8, w.word(t.token(path[0])), "repr")) continue;
+                if (path.len != 1 or !mem.eql(u8, w.word(t.token(path[0])), "repr")) continue;
                 const v = w.c.view(w.at.buffer);
                 for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
-                    if (tt.ident(v.tokens.tags[i]) and std.mem.eql(u8, v.word(@intCast(i)), "transparent")) try w.needs(t.token(n), "transparent_unions");
+                    if (tt.ident(v.tokens.tags[i]) and mem.eql(u8, v.word(@intCast(i)), "transparent")) {
+                        try w.needs(t.token(n), "transparent_unions");
+                    }
                 }
             },
             .ty_fn => |x| try w.abi(x.abi),
@@ -346,14 +395,18 @@ const Walk = struct {
             .pat_slice => |x| for (t.list(x.elems)) |n| {
                 if (t.tag(n) != .pat_range) continue;
                 const range = t.as(.pat_range, n);
-                if (range.start != .none and range.end == .none) try w.needs(t.token(n), "half_open_range_patterns_in_slices");
+                if (range.start != .none and range.end == .none) {
+                    try w.needs(t.token(n), "half_open_range_patterns_in_slices");
+                }
             },
             .expr_closure => |x| if (t.list(x.binder).len != 0) try w.needs(token, "closure_lifetime_binder"),
             .expr_for => |x| if (x.kind == .await) try w.needs(token, "async_for_loop"),
-            .lit => if (w.c.view(w.at.buffer).tokens.tags[@backingInt(token)] == .float_lit or w.c.view(w.at.buffer).tokens.tags[@backingInt(token)] == .int_lit) {
+            .lit => if (w.c.view(w.at.buffer).tokens.tags[@backingInt(token)] == .float_lit or
+                w.c.view(w.at.buffer).tokens.tags[@backingInt(token)] == .int_lit)
+            {
                 const word_ = w.word(token);
                 inline for (.{ "f16", "f128" }) |f| {
-                    if (std.mem.endsWith(u8, word_, f) and !std.mem.startsWith(u8, word_, "0x")) try w.needs(token, f);
+                    if (mem.endsWith(u8, word_, f) and !mem.startsWith(u8, word_, "0x")) try w.needs(token, f);
                 }
             },
             .stmt_expr => |x| {
@@ -367,26 +420,33 @@ const Walk = struct {
             else => {},
         }
     }
+
     fn tail(w: Walk, x: @FieldType(tree.Node, "stmt_expr")) !void {
         const t = w.c.ast(w.at.buffer);
-        if (x.semi == .no) for (t.list(x.attrs)) |n| {
-            if (t.tag(n) != .attr) continue;
-            const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-            if (!std.mem.eql(u8, w.word(t.token(path[path.len - 1])), "cfg")) return w.unknown("attribute of an expression");
-        };
+        if (x.semi == .no) {
+            for (t.list(x.attrs)) |n| {
+                if (t.tag(n) != .attr) continue;
+                const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
+                if (!mem.eql(u8, w.word(t.token(path[path.len - 1])), cfg_word)) {
+                    return w.unknown("attribute of an expression");
+                }
+            }
+        }
     }
+
     fn specializes(w: Walk, token: tree.Token) !void {
         if (!try w.enabled(token, "min_specialization")) try w.needs(token, "specialization");
     }
 };
 
 /// Refuses what the crate writes without its feature.
-pub fn check(a: std.mem.Allocator, c: *Crate) !void {
+pub fn check(a: Allocator, c: *Crate) !void {
     return checkFrom(a, c, .{});
 }
+
 /// Refuses what was written behind `from`.
-pub fn checkFrom(a: std.mem.Allocator, c: *Crate, from: From) !void {
-    var out: std.ArrayList(Use) = .empty;
+pub fn checkFrom(a: Allocator, c: *Crate, from: From) !void {
+    var out: ArrayList(Use) = .empty;
     try scan(a, c, &out, false, from);
     for (out.items) |use| {
         const token = c.ast(use.place.buffer).token(use.place.node);
@@ -400,18 +460,18 @@ pub const From = struct {
     nodes: []const usize = &.{},
     rows: usize = 0,
 
-    pub fn now(a: std.mem.Allocator, c: *const Crate) !From {
+    pub fn now(a: Allocator, c: *const Crate) !From {
         const nodes = try a.alloc(usize, c.sources().len);
         for (nodes, c.sources()) |*n, *source| n.* = source.tree.len();
         return .{ .nodes = nodes, .rows = c.rows.len };
     }
 };
 
-pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
+pub fn uses(a: Allocator, c: *const Crate, out: *ArrayList(Use)) !void {
     return scan(a, c, out, true, .{});
 }
 
-fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing: bool, from: From) !void {
+fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from: From) !void {
     var free: Free = .{};
     const floats = [_]ids.Symbol{ try c.symbols.intern("f16"), try c.symbols.intern("f128") };
     for (c.sources(), 0..) |*source, b| {
@@ -429,7 +489,16 @@ fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing
             const tag = t.tag(node);
             if (tag == .angle_args or tag == .paren_args) args = true;
             if (!judged.contains(tag) or tag == .path and !args and !float) continue;
-            const w: Walk = .{ .a = a, .c = c, .out = out, .at = .{ .buffer = buffer, .node = node }, .probing = probing, .free = &free, .arguments = args, .floats = float };
+            const w: Walk = .{
+                .a = a,
+                .c = c,
+                .out = out,
+                .at = .{ .buffer = buffer, .node = node },
+                .probing = probing,
+                .free = &free,
+                .arguments = args,
+                .floats = float,
+            };
             if (tag == .path) args = false;
             try w.judge();
         }
@@ -441,20 +510,26 @@ fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing
             if (!c.active(at)) try bury(a, t, at.node, &dead);
         }
         var kept = before;
-        for (out.items[before..]) |use| if (!dead.isSet(@backingInt(use.place.node))) {
-            out.items[kept] = use;
-            kept += 1;
-        };
+        for (out.items[before..]) |use| {
+            if (!dead.isSet(@backingInt(use.place.node))) {
+                out.items[kept] = use;
+                kept += 1;
+            }
+        }
         out.shrinkRetainingCapacity(kept);
     }
-    for (c.rows.items(.kind)[from.rows..], c.rows.items(.place)[from.rows..], c.rows.items(.parent)[from.rows..]) |kind, place, parent| {
+    for (c.rows.items(.kind)[from.rows..], c.rows.items(.place)[from.rows..], c.rows.items(
+        .parent,
+    )[from.rows..]) |kind, place, parent| {
         if (kind != .assoc_type or c.ast(place.buffer).tag(place.node) != .item_type) continue;
         const t = c.ast(place.buffer);
         const w: Walk = .{ .a = a, .c = c, .out = out, .at = place, .probing = probing, .free = &free };
         const row = c.row(parent);
         if (row.kind == .trait) {
             if (t.as(.item_type, place.node).ty != .none) try w.needs(t.token(place.node), "associated_type_defaults");
-        } else if (c.ast(row.place.buffer).tag(row.place.node) == .item_impl and c.ast(row.place.buffer).as(.item_impl, row.place.node).trait == .none) {
+        } else if (c.ast(row.place.buffer).tag(row.place.node) == .item_impl and
+            c.ast(row.place.buffer).as(.item_impl, row.place.node).trait == .none)
+        {
             try w.needs(t.token(place.node), "inherent_associated_types");
         }
     }
@@ -466,7 +541,7 @@ const Free = struct {
     /// Those of a buffer that was asked about.
     buffers: std.AutoHashMapUnmanaged(ids.Buffer, std.AutoHashMapUnmanaged(tree.Index, void)) = .empty,
 
-    fn has(f: *Free, a: std.mem.Allocator, c: *const Crate, from: defs.Place) !bool {
+    fn has(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !bool {
         var at = from;
         while (true) {
             const t = c.ast(at.buffer);
@@ -487,7 +562,13 @@ const Free = struct {
             at = call;
         }
     }
-    fn collect(a: std.mem.Allocator, t: *const tree.Tree, tags: []const Token, out: *std.AutoHashMapUnmanaged(tree.Index, void)) !void {
+
+    fn collect(
+        a: Allocator,
+        t: *const tree.Tree,
+        tags: []const Token,
+        out: *std.AutoHashMapUnmanaged(tree.Index, void),
+    ) !void {
         for (0..t.len()) |i| {
             const list: []const tree.Index = switch (t.get(@fromBackingInt(@as(u32, @intCast(i))))) {
                 .expr_call => |x| t.list(x.args),
@@ -504,20 +585,25 @@ const Free = struct {
             };
             for (list) |n| {
                 const value = bare(t, tags, n);
-                if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro or t.tag(value) == .expr_text) try out.put(a, value, {});
+                if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro or t.tag(value) == .expr_text) {
+                    try out.put(a, value, {});
+                }
             }
         }
     }
+
     /// What a macro was given is in parentheses that nobody wrote.
     fn bare(t: *const tree.Tree, tags: []const Token, from: tree.Index) tree.Index {
         var n = from;
-        while (n != .none and t.tag(n) == .expr_paren and tags[@backingInt(t.token(n))] == .open_none) n = t.as(.expr_paren, n).value;
+        while (n != .none and t.tag(n) == .expr_paren and tags[@backingInt(t.token(n))] == .open_none) {
+            n = t.as(.expr_paren, n).value;
+        }
         return n;
     }
 };
 
-fn bury(a: std.mem.Allocator, t: *const tree.Tree, from: tree.Index, dead: *std.DynamicBitSetUnmanaged) !void {
-    var stack: std.ArrayList(tree.Index) = .empty;
+fn bury(a: Allocator, t: *const tree.Tree, from: tree.Index, dead: *std.DynamicBitSetUnmanaged) !void {
+    var stack: ArrayList(tree.Index) = .empty;
     try stack.append(a, from);
     while (stack.pop()) |n| {
         if (n == .none and from != .none or dead.isSet(@backingInt(n))) continue;

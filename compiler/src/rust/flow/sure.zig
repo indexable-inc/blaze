@@ -12,7 +12,19 @@ pub fn sure(q: anytype, b: *const g.Body) bool {
         switch (block.terminator) {
             .return_ => return true,
             .goto => |to| at = to,
-            .switch_int, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .drop, .call, .tail_call, .assert, .yield, .false_edge, .false_unwind => return false,
+            .switch_int,
+            .unwind_resume,
+            .unwind_terminate,
+            .unreachable_,
+            .canceled,
+            .drop,
+            .call,
+            .tail_call,
+            .assert,
+            .yield,
+            .false_edge,
+            .false_unwind,
+            => return false,
         }
     }
     return false;
@@ -27,7 +39,18 @@ fn statement(q: anytype, b: *const g.Body, s: g.Statement) bool {
             .ref => |v| named(q, b, v.place),
             .raw_ref => |v| named(q, b, v.place),
             .cast => |v| switch (v.kind) {
-                .int_to_int, .float_to_int, .int_to_float, .float_to_float, .ptr_to_ptr, .fn_ptr_to_ptr, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .member => operand(q, b, v.value),
+                .int_to_int,
+                .float_to_int,
+                .int_to_float,
+                .float_to_float,
+                .ptr_to_ptr,
+                .fn_ptr_to_ptr,
+                .reify_fn,
+                .unsafe_fn,
+                .closure_fn,
+                .unsize,
+                .member,
+                => operand(q, b, v.value),
                 .expose_address, .with_exposed_provenance, .transmute, .dyn_star => false,
             },
             .binary => |v| v.op != .offset and operand(q, b, v.lhs) and operand(q, b, v.rhs),
@@ -60,7 +83,12 @@ fn place(b: *const g.Body, p: g.Place) bool {
 fn whole(q: anytype, b: *const g.Body, p: g.Place) bool {
     var t = b.locals[@backingInt(p.local)].ty;
     for (b.projection(p)) |x| {
-        if (x == .field and q.types.tag(t) == .adt and (q.adt(q.types.get(t).adt.def) catch return false).kind == .union_) return false;
+        if (x == .field and
+            q.types.tag(t) == .adt and
+            (q.adt(q.types.get(t).adt.def) catch return false).kind == .union_)
+        {
+            return false;
+        }
         t = g.stepType(q.types, t, x) catch return false;
     }
     return true;

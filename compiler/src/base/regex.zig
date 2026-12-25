@@ -3,6 +3,8 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 pub const Error = error{ OutOfMemory, InvalidRegex, UnsupportedRegex, RegexTooHard };
 
@@ -28,7 +30,11 @@ const Op = union(enum) {
     done,
 };
 
-pub const Options = struct { extended: bool = false, fold: bool = false, escapes: enum { none, newline, all } = .newline };
+pub const Options = struct {
+    extended: bool = false,
+    fold: bool = false,
+    escapes: enum { none, newline, all } = .newline,
+};
 
 pub const Span = struct { from: usize, to: usize };
 
@@ -46,7 +52,7 @@ pub const Regex = struct {
     pub fn search(re: Regex, a: A, text: S, from: usize, line_start: bool, caps: []?Span) Error!bool {
         var at = from;
         while (at <= text.len) : (at += 1) {
-            if (re.first) |c| at = std.mem.findScalarPos(u8, text, at, c) orelse return false;
+            if (re.first) |c| at = mem.findScalarPos(u8, text, at, c) orelse return false;
             if (try re.here(a, text, at, line_start, caps)) return true;
             if (re.ops[0] == .start) return false;
         }
@@ -61,7 +67,7 @@ pub const Regex = struct {
         defer a.free(slots);
         @memset(slots, none);
         const loops = slots[2 * re.groups ..];
-        var stack: std.ArrayList(Back) = .empty;
+        var stack: ArrayList(Back) = .empty;
         defer stack.deinit(a);
         var pc: u32 = 0;
         var at = from;
@@ -71,7 +77,8 @@ pub const Regex = struct {
             steps += 1;
             if (steps > 50_000_000) return error.RegexTooHard;
             const ok = switch (re.ops[pc]) {
-                .char => |c| at < text.len and (text[at] == c or re.fold and std.ascii.toLower(text[at]) == std.ascii.toLower(c)),
+                .char => |c| at < text.len and
+                    (text[at] == c or re.fold and std.ascii.toLower(text[at]) == std.ascii.toLower(c)),
                 .any => at < text.len,
                 .set => |i| at < text.len and re.sets[i].isSet(text[at]),
                 .split => |to| {
@@ -104,14 +111,21 @@ pub const Regex = struct {
                 .again => |g| same: {
                     if (slots[2 * g] == none or slots[2 * g + 1] == none) break :same false;
                     const part = text[slots[2 * g]..slots[2 * g + 1]];
-                    if (!std.mem.startsWith(u8, text[at..], part)) break :same false;
+                    if (!mem.startsWith(u8, text[at..], part)) break :same false;
                     at += part.len;
                     break :same true;
                 },
                 .done => {
                     if (best == null or at > best.?) {
                         best = at;
-                        for (caps, 0..) |*cap, i| cap.* = if (i == 0) .{ .from = from, .to = at } else if (i < re.groups and slots[2 * i] != none and slots[2 * i + 1] != none) .{ .from = slots[2 * i], .to = slots[2 * i + 1] } else null;
+                        for (caps, 0..) |*cap, i| {
+                            cap.* = if (i == 0)
+                                .{ .from = from, .to = at }
+                            else if (i < re.groups and slots[2 * i] != none and slots[2 * i + 1] != none)
+                                .{ .from = slots[2 * i], .to = slots[2 * i + 1] }
+                            else
+                                null;
+                        }
                     }
                     if (!re.longest or at == text.len) return true;
                     if (!back(&stack, slots, &pc, &at)) return true;
@@ -128,7 +142,7 @@ pub const Regex = struct {
         }
     }
 
-    fn back(stack: *std.ArrayList(Back), slots: []usize, pc: *u32, at: *usize) bool {
+    fn back(stack: *ArrayList(Back), slots: []usize, pc: *u32, at: *usize) bool {
         while (stack.pop()) |top| switch (top) {
             .slot => |s| slots[s.i] = s.old,
             .state => |s| {
@@ -150,15 +164,15 @@ const Parser = struct {
     text: S,
     o: Options,
     at: usize = 0,
-    ops: std.ArrayList(Op) = .empty,
-    sets: std.ArrayList(Set) = .empty,
+    ops: ArrayList(Op) = .empty,
+    sets: ArrayList(Set) = .empty,
     groups: u32 = 1,
     loops: u32 = 0,
     depth: usize = 0,
     either: bool = false,
 
     fn looking(p: *const Parser, token: S) bool {
-        return std.mem.startsWith(u8, p.text[p.at..], token);
+        return mem.startsWith(u8, p.text[p.at..], token);
     }
 
     fn bar(p: *const Parser) S {
@@ -286,7 +300,11 @@ const Parser = struct {
             },
             'w', 'W', 's', 'S' => {
                 var set: Set = .empty;
-                for (0..256) |i| if (if (std.ascii.toLower(c) == 'w') word(@intCast(i)) else std.ascii.isWhitespace(@intCast(i))) set.set(i);
+                for (0..256) |i| {
+                    if (if (std.ascii.toLower(c) == 'w') word(@intCast(i)) else std.ascii.isWhitespace(@intCast(i))) {
+                        set.set(i);
+                    }
+                }
                 if (std.ascii.isUpper(c)) set.toggleAll();
                 try p.setOp(set);
                 return false;
@@ -311,7 +329,7 @@ const Parser = struct {
             if (p.at >= p.text.len) return error.InvalidRegex;
             if (p.text[p.at] == ']' and !first) break;
             if (p.looking("[:")) {
-                const end = std.mem.findPos(u8, p.text, p.at, ":]") orelse return error.InvalidRegex;
+                const end = mem.findPos(u8, p.text, p.at, ":]") orelse return error.InvalidRegex;
                 const class = p.text[p.at + 2 .. end];
                 p.at = end + 2;
                 for (0..256) |i| if (try member(class, @intCast(i))) set.set(i);
@@ -327,10 +345,14 @@ const Parser = struct {
             } else set.set(from);
         }
         p.at += 1;
-        if (p.o.fold) for ('a'..'z' + 1) |c| if (set.isSet(c) or set.isSet(c - 32)) {
-            set.set(c);
-            set.set(c - 32);
-        };
+        if (p.o.fold) {
+            for ('a'..'z' + 1) |c| {
+                if (set.isSet(c) or set.isSet(c - 32)) {
+                    set.set(c);
+                    set.set(c - 32);
+                }
+            }
+        }
         if (not) set.toggleAll();
         try p.setOp(set);
     }
@@ -363,12 +385,18 @@ const Parser = struct {
                 most = 1;
             } else if (p.looking(if (plain) "{" else "\\{")) {
                 p.at += if (plain) 1 else 2;
-                const end = std.mem.findPos(u8, p.text, p.at, if (plain) "}" else "\\}") orelse return error.InvalidRegex;
+                const end = mem.findPos(u8, p.text, p.at, if (plain) "}" else "\\}") orelse return error.InvalidRegex;
                 const text = p.text[p.at..end];
                 p.at = end + if (plain) @as(usize, 1) else 2;
-                const comma = std.mem.findScalar(u8, text, ',');
+                const comma = mem.findScalar(u8, text, ',');
                 least = std.fmt.parseInt(u8, text[0 .. comma orelse text.len], 10) catch return error.InvalidRegex;
-                most = if (comma) |i| (if (i + 1 == text.len) null else std.fmt.parseInt(u8, text[i + 1 ..], 10) catch return error.InvalidRegex) else least;
+                most = if (comma) |i|
+                    (if (i + 1 == text.len)
+                        null
+                    else
+                        std.fmt.parseInt(u8, text[i + 1 ..], 10) catch return error.InvalidRegex)
+                else
+                    least;
                 if (most) |m| if (m < least) return error.InvalidRegex;
             } else return;
             _ = groups;
@@ -377,7 +405,7 @@ const Parser = struct {
             for (0..least) |_| try p.copy(body, start);
             if (most) |m| {
                 // Each further one only after the one before.
-                var exits: std.ArrayList(usize) = .empty;
+                var exits: ArrayList(usize) = .empty;
                 for (least..m) |_| {
                     try exits.append(p.a, p.ops.items.len);
                     try p.ops.append(p.a, .{ .split = .{ @intCast(p.ops.items.len + 1), 0 } });
@@ -493,7 +521,7 @@ test "base.regex the leftmost match, and what its groups hold" {
         const found = try re.search(a, case[2], 0, true, &caps);
         try t.expectEqual(case[3] != null, found);
         if (case[3]) |want| {
-            var got: std.ArrayList(u8) = .empty;
+            var got: ArrayList(u8) = .empty;
             for (caps[0..re.groups]) |cap| {
                 try got.append(a, '[');
                 if (cap) |s| try got.appendSlice(a, case[2][s.from..s.to]);

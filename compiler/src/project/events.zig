@@ -4,6 +4,11 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Writer = std.Io.Writer;
 const Json = std.json.Value;
+const heap = std.heap;
+const json = std.json;
+const mem = std.mem;
+const meta = std.meta;
+const testing = std.testing;
 
 pub const Request = union(enum) {
     Cell: Started,
@@ -86,14 +91,14 @@ pub fn line(a: A, value: Event) !S {
 }
 
 fn binary(comptime T: type, comptime key: S) bool {
-    return (T == Output and std.mem.eql(u8, key, "bytes")) or (T == Bytes and std.mem.eql(u8, key, "start"));
+    return (T == Output and mem.eql(u8, key, "bytes")) or (T == Bytes and mem.eql(u8, key, "start"));
 }
 
 pub fn write(w: *Writer, v: anytype, comptime bytes: bool) (Writer.Error || error{InvalidSessionData})!void {
     const T = @TypeOf(v);
     if (T == S and !bytes) {
         if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidSessionData;
-        return std.json.Stringify.value(v, .{}, w);
+        return json.Stringify.value(v, .{}, w);
     }
     if (@typeInfo(T) == .optional) {
         if (v) |some| return write(w, some, false);
@@ -109,7 +114,7 @@ pub fn write(w: *Writer, v: anytype, comptime bytes: bool) (Writer.Error || erro
     }
     if (@typeInfo(T) == .@"struct") {
         try w.writeByte('{');
-        inline for (comptime std.meta.fieldNames(T), 0..) |name, i| {
+        inline for (comptime meta.fieldNames(T), 0..) |name, i| {
             if (i != 0) try w.writeByte(',');
             try w.writeAll("\"" ++ name ++ "\":");
             try write(w, @field(v, name), comptime binary(T, name));
@@ -117,8 +122,8 @@ pub fn write(w: *Writer, v: anytype, comptime bytes: bool) (Writer.Error || erro
         return w.writeByte('}');
     }
     if (@typeInfo(T) == .@"union") {
-        inline for (comptime std.meta.fieldNames(T)) |name| {
-            if (std.mem.eql(u8, @tagName(v), name)) {
+        inline for (comptime meta.fieldNames(T)) |name| {
+            if (mem.eql(u8, @tagName(v), name)) {
                 if (@FieldType(T, name) == void) return w.writeAll("\"" ++ name ++ "\"");
                 try w.writeAll("{\"" ++ name ++ "\":");
                 try write(w, @field(v, name), false);
@@ -127,7 +132,7 @@ pub fn write(w: *Writer, v: anytype, comptime bytes: bool) (Writer.Error || erro
         }
         unreachable;
     }
-    return std.json.Stringify.value(v, .{}, w);
+    return json.Stringify.value(v, .{}, w);
 }
 
 /// Supply a request arena. Strings and slices live until the arena is reset.
@@ -146,9 +151,9 @@ pub fn sample(a: A, raw: S) !Sample {
 fn decode(comptime T: type, a: A, raw: S) !T {
     // Drop the dynamic tree after each frame. A long stream would otherwise
     // keep a JSON node per byte until the end of the cell.
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var scratch = heap.ArenaAllocator.init(heap.page_allocator);
     defer scratch.deinit();
-    const j = try std.json.parseFromSliceLeaky(Json, scratch.allocator(), raw, .{ .parse_numbers = false });
+    const j = try json.parseFromSliceLeaky(Json, scratch.allocator(), raw, .{ .parse_numbers = false });
     return read(T, a, j, false, 256);
 }
 
@@ -165,7 +170,7 @@ fn read(comptime T: type, a: A, j: Json, comptime bytes: bool, depth: u16) ReadE
     }
     if (@typeInfo(T) == .@"enum") {
         if (j != .string) return invalid;
-        return std.meta.stringToEnum(T, j.string) orelse invalid;
+        return meta.stringToEnum(T, j.string) orelse invalid;
     }
     if (@typeInfo(T) == .optional) {
         if (j == .null) return null;
@@ -181,7 +186,7 @@ fn read(comptime T: type, a: A, j: Json, comptime bytes: bool, depth: u16) ReadE
     if (@typeInfo(T) == .@"struct") {
         if (j != .object) return invalid;
         var value: T = undefined;
-        inline for (comptime std.meta.fieldNames(T)) |name| {
+        inline for (comptime meta.fieldNames(T)) |name| {
             const field = j.object.get(name) orelse return invalid;
             @field(value, name) = try read(@FieldType(T, name), a, field, comptime binary(T, name), depth - 1);
         }
@@ -191,8 +196,8 @@ fn read(comptime T: type, a: A, j: Json, comptime bytes: bool, depth: u16) ReadE
         const unit = j == .string;
         if (!unit and (j != .object or j.object.count() != 1)) return invalid;
         const tag = if (unit) j.string else j.object.keys()[0];
-        inline for (comptime std.meta.fieldNames(T)) |name| {
-            if (std.mem.eql(u8, tag, name)) {
+        inline for (comptime meta.fieldNames(T)) |name| {
+            if (mem.eql(u8, tag, name)) {
                 const Payload = @FieldType(T, name);
                 if (unit != (Payload == void)) return invalid;
                 if (Payload == void) return @unionInit(T, name, {});
@@ -205,12 +210,17 @@ fn read(comptime T: type, a: A, j: Json, comptime bytes: bool, depth: u16) ReadE
 }
 
 test "session wire matches recorded JSON lines from packages/session" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     inline for (.{ Event, Request, Ask }, .{ "events", "requests", "asks" }) |T, file| {
-        const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "../packages/session/samples/" ++ file ++ ".jsonl", a, .limited(1 << 20));
-        var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+        const raw = try std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            "../packages/session/samples/" ++ file ++ ".jsonl",
+            a,
+            .limited(1 << 20),
+        );
+        var lines = mem.tokenizeScalar(u8, raw, '\n');
         var out: Writer.Allocating = .init(a);
         defer out.deinit();
         while (lines.next()) |data| {
@@ -222,27 +232,31 @@ test "session wire matches recorded JSON lines from packages/session" {
                 try out.writer.writeByte('\n');
             }
         }
-        try std.testing.expect(raw.len > 0);
-        try std.testing.expectEqualStrings(raw, out.written());
+        try testing.expect(raw.len > 0);
+        try testing.expectEqualStrings(raw, out.written());
     }
 }
 
 test "session output is always bytes even across a UTF-8 boundary" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const text = "é!";
     for (text, 0..) |_, i| {
         const bytes = text[i..][0..1];
-        const encoded = try line(a, .{ .cell = 1, .seq = i + 2, .what = .{ .Output = .{ .at = i, .stream = .Err, .bytes = bytes } } });
+        const encoded = try line(a, .{
+            .cell = 1,
+            .seq = i + 2,
+            .what = .{ .Output = .{ .at = i, .stream = .Err, .bytes = bytes } },
+        });
         const output = (try event(a, encoded)).what.Output;
-        try std.testing.expectEqualStrings(bytes, output.bytes);
-        try std.testing.expectEqual(@as(u64, i), output.at);
+        try testing.expectEqualStrings(bytes, output.bytes);
+        try testing.expectEqual(@as(u64, i), output.at);
     }
 }
 
 test "session request rejects missing fields, multiple variants and overflowing cell numbers" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for ([_]S{
         \\{"Sample":{"cell":1,"ask":{}}}
@@ -251,5 +265,5 @@ test "session request rejects missing fields, multiple variants and overflowing 
         ,
         \\{"Undo":{"cell":4294967296}}
         ,
-    }) |data| try std.testing.expectError(error.InvalidSessionData, request(arena.allocator(), data));
+    }) |data| try testing.expectError(error.InvalidSessionData, request(arena.allocator(), data));
 }

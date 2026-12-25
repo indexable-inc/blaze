@@ -81,10 +81,27 @@ pub const To = struct {
     module: ?*const ssa.Module = null,
 };
 
-pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: *ssa.jobs.Scratch, callees: ssa.CalleeFacts, to: To, trace: ?*Trace) !OptStats {
+pub fn optimize(
+    comptime level: OptLevel,
+    allocator: Allocator,
+    func: *Function,
+    scratch: *ssa.jobs.Scratch,
+    callees: ssa.CalleeFacts,
+    to: To,
+    trace: ?*Trace,
+) !OptStats {
     if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
-    var passes: Passes = .{ .allocator = allocator, .func = func, .scratch = scratch, .callees = callees, .module = to.module, .layout = to.layout, .vectors = to.vectors, .trace = trace };
+    var passes: Passes = .{
+        .allocator = allocator,
+        .func = func,
+        .scratch = scratch,
+        .callees = callees,
+        .module = to.module,
+        .layout = to.layout,
+        .vectors = to.vectors,
+        .trace = trace,
+    };
     if (!to.settled) {
         try passes.straighten();
         _ = try passes.short();
@@ -116,16 +133,18 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
     if (told) try passes.narrow(3);
     // Only now do the call and all reads name the same pointer without borrow copies.
-    if (to.last and runs(.temporary)) if (to.module) |m| {
-        passes.begin();
-        const borrowed = try @import("temporary.zig").run(scratch.allocator(), m, func);
-        try passes.done("temporary", borrowed);
-        if (borrowed) {
-            try passes.scalar();
-            if (try passes.blocks()) try passes.scalar();
-            try passes.narrow(2);
+    if (to.last and runs(.temporary)) {
+        if (to.module) |m| {
+            passes.begin();
+            const borrowed = try @import("temporary.zig").run(scratch.allocator(), m, func);
+            try passes.done("temporary", borrowed);
+            if (borrowed) {
+                try passes.scalar();
+                if (try passes.blocks()) try passes.scalar();
+                try passes.narrow(2);
+            }
         }
-    };
+    }
     if (to.last) try passes.wide();
     return passes.stats;
 }
@@ -133,13 +152,15 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
 /// A phi that gets another name of a constant gets the constant, which needs no register of its own on the way.
 pub fn unname(f: *Function, scratch: Allocator) !void {
     const ops = f.insts.items(.op);
-    for (ops, 0..) |op, phi| if (op == .phi) {
-        for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*arg| {
-            var v = arg.value;
-            while (ops[v] == .copy) v = f.insts.items(.lhs)[v];
-            if (ops[v] == .const_u64) arg.value = v;
+    for (ops, 0..) |op, phi| {
+        if (op == .phi) {
+            for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*arg| {
+                var v = arg.value;
+                while (ops[v] == .copy) v = f.insts.items(.lhs)[v];
+                if (ops[v] == .const_u64) arg.value = v;
+            }
         }
-    };
+    }
     // Dead code went before this. A name that nobody reads would still be written to a register.
     var read = try Bitset.init(scratch, f.insts.len);
     defer read.deinit(scratch);
@@ -197,7 +218,15 @@ const Passes = struct {
     }
 
     fn scalar(p: *Passes) !void {
-        p.stats.merge(try optimizePass(.release, p.allocator, p.func, p.scratch.allocator(), p.callees, p.layout, p.trace));
+        p.stats.merge(try optimizePass(
+            .release,
+            p.allocator,
+            p.func,
+            p.scratch.allocator(),
+            p.callees,
+            p.layout,
+            p.trace,
+        ));
         p.scratch.reset();
     }
 
@@ -217,7 +246,8 @@ const Passes = struct {
         const lent = runs(.lent) and try @import("lent.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
         try p.done("lent", lent);
         p.begin();
-        const kept = runs(.loop_fields) and try @import("loop_fields.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        const kept = runs(.loop_fields) and
+            try @import("loop_fields.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
         try p.done("loop_fields", kept);
         p.begin();
         const changed = try sroa.runTracked(p.allocator, p.func, p.scratch.allocator(), p.trace);
@@ -239,7 +269,15 @@ const Passes = struct {
         const searched = !p.vectors and runs(.whole_search) and @import("whole_search.zig").run(p.func);
         try p.done("whole_search", searched);
         if (p.func.insts.len > 32768) {
-            p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
+            p.stats.merge(try optimizePass(
+                .dev,
+                p.allocator,
+                p.func,
+                p.scratch.allocator(),
+                p.callees,
+                false,
+                p.trace,
+            ));
             p.scratch.reset();
         }
         try p.scalar();
@@ -247,7 +285,9 @@ const Passes = struct {
         const joined = try p.blocks();
         // Seven shift/OR pairs plus a block and terminator need at least
         // 16 ops. Smaller bodies can only benefit from stack forwarding.
-        const candidate = p.func.insts.len >= 16 or (p.func.param_noalias_mask != 0 and p.func.blocks.items.len > 1) or p.hasSlots();
+        const candidate = p.func.insts.len >= 16 or
+            (p.func.param_noalias_mask != 0 and p.func.blocks.items.len > 1) or
+            p.hasSlots();
         const promoted = candidate and try p.slots();
         if (!joined and !promoted) return;
         try p.scalar();
@@ -278,7 +318,8 @@ const Passes = struct {
 
     fn once(p: *Passes) !bool {
         p.begin();
-        const joined = runs(.one_test) and try @import("one_test.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
+        const joined = runs(.one_test) and
+            try @import("one_test.zig").run(p.allocator, p.func, p.callees, p.scratch.allocator());
         try p.done("one_test", joined);
         if (!joined) return false;
         try p.scalar();
@@ -314,10 +355,14 @@ const Passes = struct {
 
     fn loads(p: *Passes) !bool {
         p.begin();
-        const known = runs(.loads) and try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
+        const known = runs(.loads) and
+            try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
         try p.done("loads", known);
         p.begin();
-        const lanes = if (p.module) |m| runs(.first_lanes) and try @import("first_lane.zig").run(p.allocator, p.func, m, p.scratch.allocator()) else false;
+        const lanes = if (p.module) |m|
+            runs(.first_lanes) and try @import("first_lane.zig").run(p.allocator, p.func, m, p.scratch.allocator())
+        else
+            false;
         try p.done("first_lane", lanes);
         return known or lanes;
     }
@@ -336,8 +381,8 @@ const Passes = struct {
         return true;
     }
 
-    /// A loop is changed once, when nothing moves into it or out of it any more. All other passes see it as it is written,
-    /// and none of them has to look at the blocks that come before it here.
+    /// A loop is changed once, when nothing moves into it or out of it any more. All other passes see it as it is
+    /// written, and none of them has to look at the blocks that come before it here.
     fn wide(p: *Passes) !void {
         if (!p.vectors) return;
         p.begin();
@@ -350,7 +395,8 @@ const Passes = struct {
         try p.done("halves", joined);
         // The new blocks have their constants inside.
         p.begin();
-        const moved = runs(.hoisting) and try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
+        const moved = runs(.hoisting) and
+            try licm.runLicmWithFacts(p.allocator, p.func, p.scratch.allocator(), p.callees);
         try p.done("licm", moved);
         try p.scalar();
     }

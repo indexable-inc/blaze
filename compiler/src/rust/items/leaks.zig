@@ -2,7 +2,6 @@
 //! clauses name nothing that is more private (E0446). A broader function declaration may be linted,
 //! but using its signature outside the visibility of a named type is an error.
 const std = @import("std");
-const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const IdMap = @import("../map.zig").Map;
@@ -109,7 +108,9 @@ fn Walk(comptime Q: type) type {
 
         pub fn visit(w: *W, t: Term) anyerror!Term {
             const ts = w.q.types;
-            if (w.leaked != null or (try w.seen[@intFromBool(w.opaques)].getOrPut(w.scratch, t)).found_existing) return t;
+            if (w.leaked != null or (try w.seen[@intFromBool(w.opaques)].getOrPut(w.scratch, t)).found_existing) {
+                return t;
+            }
             if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
@@ -124,7 +125,10 @@ fn Walk(comptime Q: type) type {
                         for (try w.q.itemBounds(x.def)) |p| _ = try w.visit(p);
                     },
                     // The types that an impl is for say nothing with the arguments of a projection.
-                    .projection => if (w.narrow) return t else try w.name(w.q.parent(x.def) orelse return error.MissingProjectionParent),
+                    .projection => if (w.narrow)
+                        return t
+                    else
+                        try w.name(w.q.parent(x.def) orelse return error.MissingProjectionParent),
                     .free => if (w.use_site) {
                         _ = try w.visit(try w.q.typeOf(x.def));
                     },

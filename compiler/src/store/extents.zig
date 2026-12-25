@@ -7,6 +7,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Id = @import("../cas.zig").ContentId;
 const B = []const u8;
+const mem = std.mem;
 const magic = "BZEX01Z1";
 const fs_caps = @import("fs_caps.zig");
 // Bundles can move between mounts. Only the common alignment is a wire invariant.
@@ -18,8 +19,9 @@ const Row = extern struct {
     stored: u64,
     size: u64,
     flags: u64,
+
     fn less(_: void, l: Row, r: Row) bool {
-        return std.mem.lessThan(u8, &l.id, &r.id);
+        return mem.lessThan(u8, &l.id, &r.id);
     }
 };
 pub const Entry = struct {
@@ -42,6 +44,7 @@ pub const Identified = struct {
     }
 };
 pub const hash = @import("../cas.zig").hashRaw;
+
 pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
     try writeEntries(a, io, dir, path, .{ .batch = entries });
 }
@@ -69,7 +72,7 @@ fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, input: Entries, strateg
     const index = dense.bytes(rows);
     try buf.resize(a, 48 + index.len);
     @memcpy(buf.items[0..8], magic);
-    std.mem.writeInt(u64, buf.items[40..48], count, .little);
+    mem.writeInt(u64, buf.items[40..48], count, .little);
     for (rows, 0..) |*row, i| {
         const item = switch (input) {
             .single => |one| one,
@@ -89,32 +92,41 @@ fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, input: Entries, strateg
             try buf.appendSlice(a, e.bytes);
             stored = size;
         }
-        row.* = .{ .id = item.id, .offset = buf.items.len - stored, .stored = stored, .size = size, .flags = @bitCast(Flags{ .compressed = compressed }) };
+        row.* = .{
+            .id = item.id,
+            .offset = buf.items.len - stored,
+            .stored = stored,
+            .size = size,
+            .flags = @bitCast(Flags{ .compressed = compressed }),
+        };
     }
-    std.mem.sortUnstable(Row, rows, {}, Row.less);
+    mem.sortUnstable(Row, rows, {}, Row.less);
     for (rows, 0..) |row, i| if (i != 0 and !Row.less({}, rows[i - 1], row)) return error.DuplicateId;
     @memcpy(buf.items[48..][0..index.len], index);
     buf.items[8..40].* = hash(buf.items[40..]);
     try tmp.file.writeStreamingAll(io, buf.items);
     try @import("publication.zig").replace(io, tmp, !strategy.skip_fsync);
 }
+
 pub const Extent = struct {
     mapping: []align(std.heap.page_size_min) const u8,
     rows: []const Row,
     values: []B,
     arena: std.heap.ArenaAllocator,
+
     pub fn deinit(self: *Extent) void {
         os_fast.releaseMapping(self.mapping);
         self.arena.deinit();
         self.* = undefined;
     }
+
     /// Borrowed until deinit. Verification is paid once at open.
     pub fn lookup(self: *const Extent, id: Id) ?B {
         var lo: usize = 0;
         var hi = self.rows.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            switch (std.mem.order(u8, &self.rows[mid].id, &id)) {
+            switch (mem.order(u8, &self.rows[mid].id, &id)) {
                 .eq => return self.values[mid],
                 .lt => lo = mid + 1,
                 .gt => hi = mid,
@@ -123,6 +135,7 @@ pub const Extent = struct {
         return null;
     }
 };
+
 pub fn open(a: A, io: Io, dir: Io.Dir, path: B) !Extent {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
@@ -133,20 +146,29 @@ pub fn open(a: A, io: Io, dir: Io.Dir, path: B) !Extent {
     }
     const b = try os_fast.mapReadOnly(file, io, len);
     errdefer os_fast.releaseMapping(b);
-    if (!std.mem.eql(u8, b[0..8], magic) or !std.mem.eql(u8, b[8..40], &hash(b[40..]))) return error.Corrupt;
-    const count = std.mem.readInt(u64, b[40..48], .little);
+    if (!mem.eql(u8, b[0..8], magic) or !mem.eql(u8, b[8..40], &hash(b[40..]))) return error.Corrupt;
+    const count = mem.readInt(u64, b[40..48], .little);
     if (count > (len - 48) / @sizeOf(Row)) return error.Corrupt;
     const end = 48 + count * @sizeOf(Row);
-    const rows = std.mem.bytesAsSlice(Row, b[48..end]);
+    const rows = mem.bytesAsSlice(Row, b[48..end]);
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const values = try arena.allocator().alloc(B, count);
     for (rows, values, 0..) |row, *value, i| {
         const flags: Flags = @bitCast(row.flags);
-        if (flags.reserved != 0 or (i > 0 and !Row.less({}, rows[i - 1], row)) or row.offset < end or row.offset > len or row.stored > len - row.offset) return error.Corrupt;
+        if (flags.reserved != 0 or
+            (i > 0 and !Row.less({}, rows[i - 1], row)) or
+            row.offset < end or
+            row.offset > len or
+            row.stored > len - row.offset)
+        {
+            return error.Corrupt;
+        }
         const block = b[row.offset..][0..row.stored];
         if (flags.compressed) {
-            if (row.size > std.math.maxInt(u32) or row.size <= row.stored or row.size / 256 > row.stored) return error.Corrupt;
+            if (row.size > std.math.maxInt(u32) or row.size <= row.stored or row.size / 256 > row.stored) {
+                return error.Corrupt;
+            }
             const out = try arena.allocator().alloc(u8, row.size);
             try decompress(block, out);
             value.* = out;
@@ -154,7 +176,7 @@ pub fn open(a: A, io: Io, dir: Io.Dir, path: B) !Extent {
             if (row.offset % min_alignment != 0 or row.size != row.stored) return error.Corrupt;
             value.* = block;
         }
-        if (!std.mem.eql(u8, &row.id, &hash(value.*))) return error.Corrupt;
+        if (!mem.eql(u8, &row.id, &hash(value.*))) return error.Corrupt;
     }
     return .{ .mapping = b, .arena = arena, .rows = rows, .values = values };
 }
@@ -168,7 +190,13 @@ test "store extents retain mount alignment and tmpfs bypasses compression" {
         const strategy = fs_caps.strategyFor(kind);
         var file = try tmp.dir.createFileAtomic(t.io, "pack", .{ .replace = true });
         defer file.deinit(t.io);
-        try writeWithStrategy(t.allocator, t.io, &file, .{ .batch = &.{.{ .bytes = &body, .compress = kind == .tmpfs }} }, strategy);
+        try writeWithStrategy(
+            t.allocator,
+            t.io,
+            &file,
+            .{ .batch = &.{.{ .bytes = &body, .compress = kind == .tmpfs }} },
+            strategy,
+        );
         var pack = try open(t.allocator, t.io, tmp.dir, "pack");
         defer pack.deinit();
         try t.expectEqual(@as(u64, strategy.preferred_io_align), pack.rows[0].offset);
@@ -190,7 +218,7 @@ fn putLength(dst: []u8, pos: *usize, len: usize) bool {
     return true;
 }
 
-fn emitLiterals(dst: []u8, pos: *usize, literals: []const u8, match: usize) bool {
+fn emitLiterals(dst: []u8, pos: *usize, literals: B, match: usize) bool {
     if (pos.* == dst.len) return false;
     dst[pos.*] = @intCast(@as(u8, @min(literals.len, 15)) * 16 + @min(match, 15));
     pos.* += 1;
@@ -201,20 +229,21 @@ fn emitLiterals(dst: []u8, pos: *usize, literals: []const u8, match: usize) bool
 }
 
 fn bucketAt(src: B, i: usize) usize {
-    return (std.mem.readInt(u64, src[i..][0..8], .little) *% 889523592379 << 24) >> 50;
+    return (mem.readInt(u64, src[i..][0..8], .little) *% 889523592379 << 24) >> 50;
 }
+
 /// Independent block, no dictionary. Provide n + n/255 + 16 bytes for worst case.
-pub fn compress(src: []const u8, dst: []u8) ?usize {
+pub fn compress(src: B, dst: []u8) ?usize {
     var table: [16384]u16 = @splat(0);
     var anchor: usize = 0;
     var i: usize = 1;
     var pos: usize = 0;
     while (i <= src.len -| 12) {
-        const word = std.mem.readInt(u32, src[i..][0..4], .little);
+        const word = mem.readInt(u32, src[i..][0..4], .little);
         const bucket = bucketAt(src, i);
         const distance = @as(u16, @truncate(i)) -% table[bucket];
         table[bucket] = @truncate(i);
-        if (distance == 0 or std.mem.readInt(u32, src[i - distance ..][0..4], .little) != word) {
+        if (distance == 0 or mem.readInt(u32, src[i - distance ..][0..4], .little) != word) {
             i += 1 + ((i - anchor) >> 6);
             continue;
         }
@@ -223,7 +252,11 @@ pub fn compress(src: []const u8, dst: []u8) ?usize {
         i += 4;
         const end = src.len - 5;
         while (end - i >= 8) : (i += 8) {
-            const diff = std.mem.readInt(u64, src[i..][0..8], .little) ^ std.mem.readInt(u64, src[i - distance ..][0..8], .little);
+            const diff = mem.readInt(u64, src[i..][0..8], .little) ^ mem.readInt(
+                u64,
+                src[i - distance ..][0..8],
+                .little,
+            );
             if (diff != 0) {
                 i += @ctz(diff) / 8;
                 break;
@@ -232,7 +265,7 @@ pub fn compress(src: []const u8, dst: []u8) ?usize {
         while (i < end and src[i] == src[i - distance]) i += 1;
         const match = i - start - 4;
         if (!emitLiterals(dst, &pos, src[anchor..start], match) or dst.len - pos < 2) return null;
-        std.mem.writeInt(u16, dst[pos..][0..2], @intCast(distance), .little);
+        mem.writeInt(u16, dst[pos..][0..2], @intCast(distance), .little);
         pos += 2;
         if (!putLength(dst, &pos, match)) return null;
         anchor = i;
@@ -241,19 +274,21 @@ pub fn compress(src: []const u8, dst: []u8) ?usize {
     return pos;
 }
 
-fn getLength(src: []const u8, pos: *usize, nibble: u8) !usize {
+fn getLength(src: B, pos: *usize, nibble: u8) !usize {
     var len: usize = nibble;
-    if (len == 15) while (true) {
-        if (pos.* == src.len) return error.Corrupt;
-        const b = src[pos.*];
-        pos.* += 1;
-        len = std.math.add(usize, len, b) catch return error.Corrupt;
-        if (b != 255) break;
-    };
+    if (len == 15) {
+        while (true) {
+            if (pos.* == src.len) return error.Corrupt;
+            const b = src[pos.*];
+            pos.* += 1;
+            len = std.math.add(usize, len, b) catch return error.Corrupt;
+            if (b != 255) break;
+        }
+    }
     return len;
 }
 
-pub fn decompress(src: []const u8, dst: []u8) !void {
+pub fn decompress(src: B, dst: []u8) !void {
     var pos: usize = 0;
     var out: usize = 0;
     while (pos < src.len) {
@@ -266,7 +301,7 @@ pub fn decompress(src: []const u8, dst: []u8) !void {
         out += n;
         if (pos == src.len and out == dst.len and token & 15 == 0) return;
         if (src.len - pos < 2) return error.Corrupt;
-        const offset = std.mem.readInt(u16, src[pos..][0..2], .little);
+        const offset = mem.readInt(u16, src[pos..][0..2], .little);
         pos += 2;
         if (offset == 0 or offset > out) return error.Corrupt;
         const extra = try getLength(src, &pos, token & 15);

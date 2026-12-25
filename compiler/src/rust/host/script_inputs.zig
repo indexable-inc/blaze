@@ -4,6 +4,8 @@ const std = @import("std");
 const paths = @import("../paths.zig");
 const Unit = @import("../package/units.zig").Unit;
 const file_hash = @import("../../store/file_hash.zig");
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 const Digest = [32]u8;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -39,11 +41,11 @@ const Script = struct {
 };
 
 fn relative(a: A, root: S, path: S) !?S {
-    if (std.mem.eql(u8, root, path)) return ".";
+    if (mem.eql(u8, root, path)) return ".";
     const suffix = paths.below(root, path) orelse return null;
     if (std.fs.path.isAbsolute(suffix) or !std.unicode.utf8ValidateSlice(suffix)) return null;
-    var parts = std.mem.splitAny(u8, suffix, "/\\");
-    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
+    var parts = mem.splitAny(u8, suffix, "/\\");
+    while (parts.next()) |part| if (mem.eql(u8, part, "..")) return null;
     return try paths.slashed(a, suffix);
 }
 
@@ -55,10 +57,10 @@ pub const Report = struct {
     a: A,
     out: *std.Io.Writer,
     options: S = "",
-    current: std.ArrayList(Observation) = .empty,
+    current: ArrayList(Observation) = .empty,
     runs: std.AutoHashMapUnmanaged(usize, Run) = .empty,
     watches: std.AutoHashMapUnmanaged(Digest, Watch) = .empty,
-    scripts: std.ArrayList(Script) = .empty,
+    scripts: ArrayList(Script) = .empty,
     build: ?S = null,
     omitted: usize = 0,
 
@@ -68,7 +70,13 @@ pub const Report = struct {
     }
 
     pub fn ran(r: *Report, index: usize, module: Digest, config: Digest, seed: ?Digest, executed: bool) !void {
-        try r.runs.put(r.a, index, .{ .module = module, .config = config, .seed = seed, .executed = executed, .trees = try r.current.toOwnedSlice(r.a) });
+        try r.runs.put(r.a, index, .{
+            .module = module,
+            .config = config,
+            .seed = seed,
+            .executed = executed,
+            .trees = try r.current.toOwnedSlice(r.a),
+        });
     }
 
     pub fn watch(r: *Report, seed: Digest, values: []const Observation, reused: bool) !void {
@@ -85,13 +93,18 @@ pub const Report = struct {
         var h = std.crypto.hash.Blake3.init(.{});
         file_hash.add(&h, r.options);
         for (keys, needed) |*key, yes| if (yes) file_hash.add(&h, key);
-        var consumers: std.AutoHashMapUnmanaged(usize, std.ArrayList(Consumer)) = .empty;
+        var consumers: std.AutoHashMapUnmanaged(usize, ArrayList(Consumer)) = .empty;
         for (units, needed, host) |unit, target, used| {
             if (!target and !used) continue;
             const script = unit.build_script orelse continue;
             const slot = try consumers.getOrPut(a, script);
             if (!slot.found_existing) slot.value_ptr.* = .empty;
-            try slot.value_ptr.append(a, .{ .name = try a.dupe(u8, unit.target.name), .kind = @tagName(unit.target.kind), .host = unit.host, .triple = try a.dupe(u8, unit.triple) });
+            try slot.value_ptr.append(a, .{
+                .name = try a.dupe(u8, unit.target.name),
+                .kind = @tagName(unit.target.kind),
+                .host = unit.host,
+                .triple = try a.dupe(u8, unit.triple),
+            });
         }
         for (units, host, 0..) |unit, used, i| {
             if (!used or unit.target.kind != .build) continue;
@@ -99,7 +112,12 @@ pub const Report = struct {
                 r.omitted += 1;
                 continue;
             };
-            var item = Script{ .package = try a.dupe(u8, unit.package.name), .version = try a.dupe(u8, unit.package.version), .path = path, .consumers = if (consumers.get(i)) |list| list.items else &.{} };
+            var item = Script{
+                .package = try a.dupe(u8, unit.package.name),
+                .version = try a.dupe(u8, unit.package.version),
+                .path = path,
+                .consumers = if (consumers.get(i)) |list| list.items else &.{},
+            };
             file_hash.add(&h, path);
             if (r.runs.get(i)) |run| {
                 file_hash.add(&h, &run.config);
@@ -112,14 +130,18 @@ pub const Report = struct {
                 // Its validated watches, not that old tree, are the evidence.
                 const narrow = if (watch_set) |set| set.reused else false;
                 const trees = if (narrow and run.trees.len != 0) run.trees[1..] else run.trees;
-                var subjects: std.ArrayList(Subject) = .empty;
+                var subjects: ArrayList(Subject) = .empty;
                 for ([_][]const Observation{ trees, if (watch_set) |set| set.values else &.{} }) |observations| {
                     for (observations) |observation| {
                         const local = try relative(a, root, observation.path) orelse {
                             item.evidence = .partial;
                             continue;
                         };
-                        try subjects.append(a, .{ .path = local, .kind = observation.kind, .answer = try hex(a, observation.digest) });
+                        try subjects.append(a, .{
+                            .path = local,
+                            .kind = observation.kind,
+                            .answer = try hex(a, observation.digest),
+                        });
                     }
                 }
                 item.subjects = subjects.items;
@@ -179,11 +201,17 @@ test "rust.host 5015 script inputs on a run, a hit and a missing transcript" {
             @memset(grant, 'x');
             try r.tree("/workspace-other/private", @splat(5));
             try r.ran(0, @splat(2), @splat(6), seed, result == .executed);
-            try r.watch(seed, &.{.{ .path = "/workspace/pkg/absent", .kind = .missing, .digest = @splat(7) }}, result == .reused);
+            try r.watch(
+                seed,
+                &.{.{ .path = "/workspace/pkg/absent", .kind = .missing, .digest = @splat(7) }},
+                result == .reused,
+            );
         }
         try r.plan("/workspace", &.{ script, app }, &.{ false, true }, &.{ @splat(0), @splat(1) });
         try r.finish(if (result == .unavailable) 2 else 0);
-        for ([_]S{ "/workspace", "private", "secret" }) |private| try t.expect(std.mem.find(u8, out.written(), private) == null);
+        for ([_]S{ "/workspace", "private", "secret" }) |private| {
+            try t.expect(mem.find(u8, out.written(), private) == null);
+        }
         const json = (try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{})).object;
         try t.expectEqual(result != .unavailable, json.get("complete").?.bool);
         const row = json.get("scripts").?.array.items[0].object;
@@ -194,7 +222,11 @@ test "rust.host 5015 script inputs on a run, a hit and a missing transcript" {
             try t.expectEqualStrings("unavailable", row.get("evidence").?.string);
             continue;
         }
-        if (first) |id| try t.expectEqualStrings(id, json.get("build").?.string) else first = json.get("build").?.string;
+        if (first) |id| {
+            try t.expectEqualStrings(id, json.get("build").?.string);
+        } else {
+            first = json.get("build").?.string;
+        }
         try t.expectEqualStrings("partial", row.get("evidence").?.string);
         const subjects = row.get("subjects").?.array.items;
         try t.expectEqual(@as(usize, if (result == .reused) 2 else 3), subjects.len);

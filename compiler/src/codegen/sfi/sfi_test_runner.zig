@@ -13,6 +13,7 @@ pub const BatchReport = struct {
     allocator: std.mem.Allocator,
     outcomes: []Outcome,
     total_ns: u64,
+
     pub fn deinit(self: BatchReport) void {
         self.allocator.free(self.outcomes);
     }
@@ -88,7 +89,9 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, fuel: u16) !Outcome {
     slot.* = &frame;
     defer slot.* = null;
     var result: u64 = undefined;
-    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr), fuel, &result) != 0) return .trapped;
+    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr), fuel, &result) != 0) {
+        return .trapped;
+    }
     if (guest.ctx.fuel_exhausted != 0) return .fuel_exhausted;
     return if (result == 0) .passed else .failed;
 }
@@ -115,6 +118,7 @@ const Worker = struct {
         errdefer self.engine.deinit();
         self.thread = try std.Thread.spawn(.{}, work, .{self});
     }
+
     fn stop(self: *Worker) void {
         sync(c.pthread_mutex_lock(&self.mutex));
         self.state = .stop;
@@ -125,6 +129,7 @@ const Worker = struct {
         sync(c.pthread_mutex_destroy(&self.mutex));
         self.engine.deinit();
     }
+
     fn work(self: *Worker) void {
         var mask = p.sigemptyset();
         for (signals) |sig| p.sigaddset(&mask, sig);
@@ -170,11 +175,13 @@ pub const SfiTestPool = struct {
         }
         return .{ .allocator = allocator, .workers = workers };
     }
+
     pub fn deinit(self: *SfiTestPool) void {
         if (!supported) return;
         for (self.workers) |*w| w.stop();
         self.allocator.destroy(self.workers);
     }
+
     /// One unit per taken backward branch or self-loop, per guest. A u16
     /// bounds the number of straight-line runs through the 16K-word image.
     pub fn runBatch(self: *SfiTestPool, tests: []const TestEntry, fuel: u16) !BatchReport {
@@ -185,7 +192,13 @@ pub const SfiTestPool = struct {
         const outcomes = try self.allocator.alloc(Outcome, tests.len);
         errdefer self.allocator.free(outcomes);
         for (signals, &previous) |sig, *old| p.sigaction(sig, null, old);
-        for (signals) |sig| p.sigaction(sig, &.{ .handler = .{ .sigaction = fault }, .mask = p.sigemptyset(), .flags = p.SA.SIGINFO }, null);
+        for (signals) |sig| {
+            p.sigaction(
+                sig,
+                &.{ .handler = .{ .sigaction = fault }, .mask = p.sigemptyset(), .flags = p.SA.SIGINFO },
+                null,
+            );
+        }
         defer for (signals, &previous) |sig, *old| p.sigaction(sig, old, null);
         for (self.workers) |*w| {
             sync(c.pthread_mutex_lock(&w.mutex));

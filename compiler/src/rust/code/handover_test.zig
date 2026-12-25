@@ -1,9 +1,10 @@
-//! Tests of `handover.zig` on graphs made by hand. The builder of graphs gives a call's result a temporary of its own, so
-//! source text never makes `x = f(&x)` one call.
+//! Tests of `handover.zig` on graphs made by hand. The builder of graphs gives a call's result a temporary of its own,
+//! so source text never makes `x = f(&x)` one call.
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const handover = @import("handover.zig");
+const testing = std.testing;
 
 const Test = struct {
     arena: std.heap.ArenaAllocator,
@@ -15,7 +16,7 @@ const Test = struct {
     const native = @import("native_test.zig");
 
     fn init(s: *Test) !void {
-        s.arena = .init(std.testing.allocator);
+        s.arena = .init(testing.allocator);
         errdefer s.arena.deinit();
         const global = try s.arena.allocator().create(ty.Global);
         try global.init(s.arena.allocator());
@@ -23,6 +24,7 @@ const Test = struct {
         const len = try s.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 3, .w1 = 0, .w2 = 0, .w3 = 0 } });
         s.array = try s.ts.make(.{ .array = .{ .elem = .prim(.u64), .len = len } });
     }
+
     fn deinit(s: *Test) void {
         s.ts.global.deinit();
         s.arena.deinit();
@@ -53,8 +55,15 @@ test "rust.code handover a destination is new until it is written or lent, and a
     const write: g.Statement = .{ .assign = .{ .place = at(3), .value = .{ .use = .{ .copy = at(1) } } } };
     const away: g.Statement = .{ .assign = .{ .place = at(4), .value = .{ .use = .{ .move = at(3) } } } };
     const read: g.Statement = .{ .assign = .{ .place = at(4), .value = .{ .use = .{ .copy = at(3) } } } };
-    const lend: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } } } };
-    const Row = struct { bool, []const g.Statement, struct { dest: u32 = 3, arg: ?g.Operand = null, again: bool = false, pad: bool = false } };
+    const lend: g.Statement = .{ .assign = .{
+        .place = at(5),
+        .value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } },
+    } };
+    const Row = struct {
+        bool,
+        []const g.Statement,
+        struct { dest: u32 = 3, arg: ?g.Operand = null, again: bool = false, pad: bool = false },
+    };
     for ([_]Row{
         .{ true, &.{live}, .{} },
         .{ true, &.{}, .{} },
@@ -89,12 +98,18 @@ test "rust.code handover a destination is new until it is written or lent, and a
         const blocks = @constCast(b.blocks);
         blocks[0].statements.len = @intCast(row[1].len);
         blocks[3].statements = .{ .start = @intCast(row[1].len), .len = 1 };
-        blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = at(2) }, .args = .{ .len = @intCast(args.len) }, .dest = at(row[2].dest), .target = @fromBackingInt(if (row[2].again) 1 else 2), .unwind = if (row[2].pad) .{ .cleanup = @fromBackingInt(3) } else .resume_ } };
-        var l = (try @import("lives.zig").of(std.testing.allocator, s.ts, null, &b)).?;
+        blocks[0].terminator = .{ .call = .{
+            .callee = .{ .copy = at(2) },
+            .args = .{ .len = @intCast(args.len) },
+            .dest = at(row[2].dest),
+            .target = @fromBackingInt(if (row[2].again) 1 else 2),
+            .unwind = if (row[2].pad) .{ .cleanup = @fromBackingInt(3) } else .resume_,
+        } };
+        var l = (try @import("lives.zig").of(testing.allocator, s.ts, null, &b)).?;
         defer l.deinit();
-        var h = try handover.plan(std.testing.allocator, &l);
-        defer h.deinit(std.testing.allocator);
-        try std.testing.expectEqual(row[0], h.results.isSet(0));
+        var h = try handover.plan(testing.allocator, &l);
+        defer h.deinit(testing.allocator);
+        try testing.expectEqual(row[0], h.results.isSet(0));
     }
 }
 
@@ -104,8 +119,14 @@ test "rust.code handover an argument is the caller's own place only if nobody se
     defer s.deinit();
     const write: g.Statement = .{ .assign = .{ .place = at(3), .value = .{ .use = .{ .copy = at(1) } } } };
     const read: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .discriminant = at(3) } } };
-    const raw: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } } } };
-    const lend: g.Statement = .{ .assign = .{ .place = at(5), .value = .{ .ref = .{ .kind = .shared, .region = undefined, .place = at(3) } } } };
+    const raw: g.Statement = .{ .assign = .{
+        .place = at(5),
+        .value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } },
+    } };
+    const lend: g.Statement = .{ .assign = .{
+        .place = at(5),
+        .value = .{ .ref = .{ .kind = .shared, .region = undefined, .place = at(3) } },
+    } };
     const Row = struct {
         gives: bool,
         /// Null: it is written.
@@ -141,12 +162,18 @@ test "rust.code handover an argument is the caller's own place only if nobody se
             blocks[k].statements = .{ .start = start, .len = @intCast(list.len) };
             start += @intCast(list.len);
         }
-        blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = at(2) }, .args = .{ .len = @intCast(row.args.len) }, .dest = at(4), .target = @fromBackingInt(1), .unwind = .{ .cleanup = @fromBackingInt(3) } } };
-        var l = (try @import("lives.zig").of(std.testing.allocator, s.ts, null, &b)).?;
+        blocks[0].terminator = .{ .call = .{
+            .callee = .{ .copy = at(2) },
+            .args = .{ .len = @intCast(row.args.len) },
+            .dest = at(4),
+            .target = @fromBackingInt(1),
+            .unwind = .{ .cleanup = @fromBackingInt(3) },
+        } };
+        var l = (try @import("lives.zig").of(testing.allocator, s.ts, null, &b)).?;
         defer l.deinit();
-        var h = try handover.plan(std.testing.allocator, &l);
-        defer h.deinit(std.testing.allocator);
-        try std.testing.expectEqual(row.gives, h.arguments.isSet(0));
+        var h = try handover.plan(testing.allocator, &l);
+        defer h.deinit(testing.allocator);
+        try testing.expectEqual(row.gives, h.arguments.isSet(0));
     }
 }
 
@@ -160,7 +187,11 @@ test "rust.code handover a callee that writes its result first still reads what 
     const item = try s.ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
     const pointer = try s.ts.make(.{ .ptr = .{ .ty = s.array, .mutability = .mut } });
     const three = s.ts.get(s.array).array.len;
-    const steps = [_]g.Projection{ .deref, .{ .constant_index = .{ .min_len = 3, .offset = 0, .from_end = false } }, .{ .constant_index = .{ .min_len = 3, .offset = 1, .from_end = false } } };
+    const steps = [_]g.Projection{
+        .deref,
+        .{ .constant_index = .{ .min_len = 3, .offset = 0, .from_end = false } },
+        .{ .constant_index = .{ .min_len = 3, .offset = 1, .from_end = false } },
+    };
     // The array itself or its address goes to the callee: `x = f(x, y)` and `x = f(&raw x, y)`.
     for ([_]bool{ false, true }) |lent| {
         const given = if (lent) pointer else s.array;
@@ -181,19 +212,35 @@ test "rust.code handover a callee that writes its result first still reads what 
         outer[1].assign.value = .{ .raw_ref = .{ .mutability = .mut, .place = at(3) } };
         outer[2].assign.value.use.copy.path = .{ .start = 2, .len = 1 };
         caller.operands = &.{ .{ .copy = at(if (lent) 4 else 3) }, .{ .copy = at(2) } };
-        @constCast(caller.blocks)[0].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .len = 2 }, .dest = at(3), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
+        @constCast(caller.blocks)[0].terminator = .{ .call = .{
+            .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } },
+            .args = .{ .len = 2 },
+            .dest = at(3),
+            .target = @fromBackingInt(1),
+            .unwind = .unreachable_,
+        } };
 
-        const sig = try s.ts.make(.{ .sig = .{ .tys = try s.ts.list(&.{ .of(.ty, given), .of(.ty, .prim(.u64)), .of(.ty, s.array) }), .abi = .empty, .flags = .{} } });
+        const sig = try s.ts.make(.{ .sig = .{
+            .tys = try s.ts.list(&.{ .of(.ty, given), .of(.ty, .prim(.u64)), .of(.ty, s.array) }),
+            .abi = .empty,
+            .flags = .{},
+        } });
         var module: @import("../../ir/ssa/mod.zig").Module = .{};
         var instances: Test.lower.calls.Instances = .{};
-        try instances.put(a, item, .{ .id = try module.addFunction(a, try Test.lower.lower(a, s.ts, &callee)), .signature = try .ofSig(s.ts, sig) });
-        const entry = try module.addFunction(a, try Test.lower.lowerWith(a, s.ts, &caller, .{ .instances = &instances }));
+        try instances.put(a, item, .{
+            .id = try module.addFunction(a, try Test.lower.lower(a, s.ts, &callee)),
+            .signature = try .ofSig(s.ts, sig),
+        });
+        const entry = try module.addFunction(
+            a,
+            try Test.lower.lowerWith(a, s.ts, &caller, .{ .instances = &instances }),
+        );
         var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
         var bodies: eval.Bodies = .{};
         try bodies.put(a, item, &callee);
-        try std.testing.expectEqual(5, try eval.evalProgram(a, s.ts, &caller, &.{ 5, 9 }, &bodies, 1000));
-        try std.testing.expectEqual(5, run(5, 9));
+        try testing.expectEqual(5, try eval.evalProgram(a, s.ts, &caller, &.{ 5, 9 }, &bodies, 1000));
+        try testing.expectEqual(5, run(5, 9));
     }
 }

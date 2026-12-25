@@ -28,7 +28,10 @@ test "explain accepts a printed code or number and refuses unknown codes without
     for ([_]S{ "E0308", "308" }) |arg| {
         var w: std.Io.Writer = .fixed(&buf);
         try t.expect(try run(&.{arg}, &w) == 0);
-        try t.expectEqualStrings("E0308: this does not have the type that is expected here\nExample: let x: u8 = true;\n", w.buffered());
+        try t.expectEqualStrings(
+            "E0308: this does not have the type that is expected here\nExample: let x: u8 = true;\n",
+            w.buffered(),
+        );
     }
     var w: std.Io.Writer = .fixed(&buf);
     try t.expect(!try report.explain(&w, 9999));

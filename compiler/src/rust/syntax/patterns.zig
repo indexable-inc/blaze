@@ -107,7 +107,10 @@ pub fn singleRestricted(p: *P, restricted: bool) E!t.Index {
     const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
     return switch (p.tag()) {
         .l_paren => sequence(p, at, path),
-        .l_brace => if (restricted and !plain_record and !(omitted and p.tree.as(.path, path).segments.len == 0) and try bodyBrace(p, 0))
+        .l_brace => if (restricted and
+            !plain_record and
+            !(omitted and p.tree.as(.path, path).segments.len == 0) and
+            try bodyBrace(p, 0))
             p.add(at, .{ .pat_path = .{ .path = path } })
         else
             record(p, at, path),
@@ -239,7 +242,10 @@ fn field(p: *P, close: Tag) E!t.Index {
         return p.add(at, .{ .pat_field = .{
             .attrs = annotations,
             .name = name,
-            .pat = if (shorthand) try p.add(name, .{ .pat_bind = .{ .flags = .{}, .name = name, .sub = .none } }) else try guarded(p),
+            .pat = if (shorthand)
+                try p.add(name, .{ .pat_bind = .{ .flags = .{}, .name = name, .sub = .none } })
+            else
+                try guarded(p),
             .shorthand = if (shorthand) .yes else .no,
         } });
     }

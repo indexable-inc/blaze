@@ -6,6 +6,12 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const F = ssa.Function;
 const W = std.Io.Writer;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+
+const unknown = "unknown";
+const same = "same";
+const scalar_kind = "scalar";
 const Id = i64;
 
 pub const Explanation = struct {
@@ -42,8 +48,12 @@ const Snapshot = struct {
 
 fn identical(x: *const F, y: *const F) bool {
     if (x.insts.len != y.insts.len) return false;
-    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |k| if (!std.mem.eql(@TypeOf(x.insts.items(k)[0]), x.insts.items(k), y.insts.items(k))) return false;
-    inline for (.{ "blocks", "block_preds", "call_args", "phi_incomings" }) |k| if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(x, k).items), std.mem.sliceAsBytes(@field(y, k).items))) return false;
+    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |k| {
+        if (!mem.eql(@TypeOf(x.insts.items(k)[0]), x.insts.items(k), y.insts.items(k))) return false;
+    }
+    inline for (.{ "blocks", "block_preds", "call_args", "phi_incomings" }) |k| {
+        if (!mem.eql(u8, mem.sliceAsBytes(@field(x, k).items), mem.sliceAsBytes(@field(y, k).items))) return false;
+    }
     return true;
 }
 
@@ -55,6 +65,7 @@ pub const Rule = struct {
     a: ?u64,
     b: ?u64,
     c: ?u64,
+
     fn emit(r: Rule, w: *W, s: Snapshot) !void {
         try json(w, .{ "rule", r.text, .{
             .x = if (r.x != ssa.NONE and !r.flag) s.id(r.x) else null,
@@ -69,8 +80,8 @@ pub const Rule = struct {
 
 pub const Scalar = struct {
     a: A,
-    order: std.ArrayList(u32) = .empty,
-    events: std.ArrayList(Event) = .empty,
+    order: ArrayList(u32) = .empty,
+    events: ArrayList(Event) = .empty,
     canonical: []const u32 = &.{},
     const Event = struct { i: u32, from: ssa.Inst, proof: ?Rule, alias: ?u32 };
 
@@ -82,12 +93,12 @@ pub const Scalar = struct {
     pub fn finish(log: *Scalar, t: *Trace, f: *const F, added: anytype, canonical: []const u32) !void {
         const n = f.insts.len;
         const prev = t.states.items.len;
-        try t.record(f, "scalar");
+        try t.record(f, scalar_kind);
         if (prev == t.states.items.len) {
             for (canonical[0..n], 0..) |v, i| {
                 if (v != i) break;
             } else if (added.len == 0 and log.events.items.len == 0) return;
-            try t.append(f, "scalar");
+            try t.append(f, scalar_kind);
         }
         const s = &t.states.items[t.states.items.len - 1];
         log.canonical = try log.a.dupe(u32, canonical[0..n]);
@@ -110,39 +121,51 @@ pub const Scalar = struct {
             const memory = from.op.accessWidth() != 0 or from.op == .nop;
             if (memory and (!std.meta.eql(from, to) or log.canonical[i] != i)) {
                 try comma(w, first);
-                try json(w, .{ left, y.id(i), .{ "unknown", "memory" } });
+                try json(w, .{ left, y.id(i), .{ unknown, "memory" } });
                 if (log.canonical[i] != i) {
                     try comma(w, first);
-                    try json(w, .{ y.id(i), y.id(log.canonical[i]), .{ "unknown", "memory" } });
+                    try json(w, .{ y.id(i), y.id(log.canonical[i]), .{ unknown, "memory" } });
                 }
                 continue;
             }
             var alias = false;
             if (start != k) {
                 try comma(w, first);
-                try json(w, .{ left, y.id(base + start), .{"same"} });
+                try json(w, .{ left, y.id(base + start), .{same} });
                 for (start..k) |j| {
                     const ev = log.events.items[j];
                     left = y.id(base + j);
                     const right = if (ev.alias) |v| y.id(v) else if (j + 1 < k) y.id(base + j + 1) else y.id(i);
                     try comma(w, first);
                     try w.print("[{d},{d},", .{ left, right });
-                    if (ev.proof) |proof| try proof.emit(w, y) else try json(w, .{ "unknown", "scalar" });
+                    if (ev.proof) |proof| try proof.emit(w, y) else try json(w, .{ unknown, scalar_kind });
                     try w.writeByte(']');
                     if (ev.alias != null) {
                         try comma(w, first);
-                        try json(w, .{ left, y.id(i), .{"same"} });
+                        try json(w, .{ left, y.id(i), .{same} });
                         alias = true;
                     }
                 }
             } else {
                 try comma(w, first);
-                if (from.op == to.op) try json(w, .{ left, y.id(i), .{"same"} }) else if (to.op == .const_u64 and from.op.isPureValue()) try json(w, .{ left, y.id(i), .{"fold"} }) else try json(w, .{ left, y.id(i), .{ "unknown", "scalar" } });
+                if (from.op == to.op) {
+                    try json(w, .{ left, y.id(i), .{same} });
+                } else if (to.op == .const_u64 and from.op.isPureValue()) {
+                    try json(w, .{ left, y.id(i), .{"fold"} });
+                } else {
+                    try json(w, .{ left, y.id(i), .{ unknown, scalar_kind } });
+                }
             }
             if (log.canonical[i] != i and !alias) {
                 const v = log.canonical[i];
                 try comma(w, first);
-                if (from.op == .phi) try json(w, .{ y.id(i), y.id(v), .{"phi"} }) else if (from.op == .copy or std.meta.eql(to, y.f.insts.get(v))) try json(w, .{ y.id(i), y.id(v), .{"same"} }) else try json(w, .{ y.id(i), y.id(v), .{ "unknown", "scalar" } });
+                if (from.op == .phi) {
+                    try json(w, .{ y.id(i), y.id(v), .{"phi"} });
+                } else if (from.op == .copy or std.meta.eql(to, y.f.insts.get(v))) {
+                    try json(w, .{ y.id(i), y.id(v), .{same} });
+                } else {
+                    try json(w, .{ y.id(i), y.id(v), .{ unknown, scalar_kind } });
+                }
             }
         }
     }
@@ -160,11 +183,31 @@ const Site = struct {
 };
 
 pub const Trace = struct {
-    pub fn insert(t: *Trace, m: *const ssa.Module, callee: u32, site: usize, f: *const F, start: usize, end: usize, result: u32, linear: bool) !void {
+    pub fn insert(
+        t: *Trace,
+        m: *const ssa.Module,
+        callee: u32,
+        site: usize,
+        f: *const F,
+        start: usize,
+        end: usize,
+        result: u32,
+        linear: bool,
+    ) !void {
         const a = t.arena.allocator();
         const orig = m.traces.?[callee].original;
-        try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try f.clone(a), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
+        try t.sites.append(a, .{
+            .stage = t.states.items.len,
+            .callee = callee,
+            .site = site,
+            .body = try f.clone(a),
+            .start = start,
+            .end = end,
+            .result = result,
+            .known = linear and orig != null and identical(orig.?, f),
+        });
     }
+
     pub fn mapped(t: *Trace, f: *const F, map: []const u32, blocks: []const u32, pass: S) !void {
         try t.append(f, pass);
         const s = &t.states.items[t.states.items.len - 1];
@@ -172,11 +215,12 @@ pub const Trace = struct {
         s.remap = try a.dupe(u32, map);
         s.blocks = try a.dupe(u32, blocks);
     }
+
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
-    states: std.ArrayList(Snapshot) = .empty,
+    states: ArrayList(Snapshot) = .empty,
     next: Id = 0,
     original: ?*const F = null,
-    sites: std.ArrayList(Site) = .empty,
+    sites: ArrayList(Site) = .empty,
     /// The last word on each function that the inliner left a call to.
     refused: std.array_hash_map.Auto(u32, Refused) = .empty,
     /// What became of the calls to this function, if its source says `inline(always)` or `inline(never)`.
@@ -221,6 +265,7 @@ pub const Trace = struct {
         if (t.states.getLastOrNull()) |s| if (identical(&s.f, f)) return;
         try t.append(f, pass);
     }
+
     fn append(t: *Trace, f: *const F, pass: S) !void {
         const a = t.arena.allocator();
         try t.states.append(a, .{ .f = try f.clone(a), .base = t.next, .pass = pass });
@@ -247,6 +292,7 @@ pub const Trace = struct {
 fn json(w: *W, v: anytype) !void {
     try std.json.Stringify.value(v, .{}, w);
 }
+
 fn comma(w: *W, first: *bool) !void {
     if (!first.*) try w.writeByte(',');
     first.* = false;
@@ -276,10 +322,12 @@ fn operands(w: *W, s: Snapshot, i: usize) !void {
         .lhs, .pair, .triple => |kind| {
             const count: usize = if (kind == .triple) 3 else if (kind == .pair) 2 else 1;
             const fields = [_]u32{ v.lhs, v.rhs, v.aux };
-            for (fields[0..count]) |arg| if (arg != ssa.NONE) {
-                try comma(w, &first);
-                try json(w, s.id(arg));
-            };
+            for (fields[0..count]) |arg| {
+                if (arg != ssa.NONE) {
+                    try comma(w, &first);
+                    try json(w, s.id(arg));
+                }
+            }
         },
     }
     try w.writeByte(']');
@@ -345,19 +393,31 @@ fn leaf(m: *const ssa.Module, id: u32) ?*const F {
     return f;
 }
 
-fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site, stage: usize, m: *const ssa.Module) !void {
-    if (std.mem.eql(u8, y.pass, "unwind")) {
+fn transition(
+    w: *W,
+    x: Snapshot,
+    y: Snapshot,
+    first: *bool,
+    sites: []const Site,
+    stage: usize,
+    m: *const ssa.Module,
+) !void {
+    if (mem.eql(u8, y.pass, "unwind")) {
         for (x.f.insts.items(.op), 0..) |op, i| {
             if (op == .block) continue;
             try comma(w, first);
             if (op == .unwind and y.f.insts.items(.op)[i] == .jump) {
                 const callee = x.f.insts.items(.aux)[i - 1];
-                if (leaf(m, callee) != null) try json(w, .{ x.id(i), y.id(i), .{ "no_unwind", callee } }) else try json(w, .{ x.id(i), y.id(i), .{ "unknown", "unwind" } });
-            } else try json(w, .{ x.id(i), y.id(i), .{"same"} });
+                if (leaf(m, callee) != null) {
+                    try json(w, .{ x.id(i), y.id(i), .{ "no_unwind", callee } });
+                } else {
+                    try json(w, .{ x.id(i), y.id(i), .{ unknown, "unwind" } });
+                }
+            } else try json(w, .{ x.id(i), y.id(i), .{same} });
         }
         return;
     }
-    if (std.mem.eql(u8, y.pass, "inline") and sites.len != 0) {
+    if (mem.eql(u8, y.pass, "inline") and sites.len != 0) {
         var j: usize = 0;
         while (j < sites.len and sites[j].stage < stage) j += 1;
         if (j < sites.len and sites[j].stage == stage) {
@@ -367,14 +427,18 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
                 if (j < sites.len and sites[j].stage == stage and sites[j].site == i) {
                     const site = sites[j];
                     const result = if (site.result == ssa.NONE) null else y.id(site.result);
-                    if (site.known) try json(w, .{ x.id(i), result, .{ "inline", j } }) else try json(w, .{ x.id(i), result, .{ "unknown", "inline" } });
+                    if (site.known) {
+                        try json(w, .{ x.id(i), result, .{ "inline", j } });
+                    } else {
+                        try json(w, .{ x.id(i), result, .{ unknown, "inline" } });
+                    }
                     j += 1;
-                } else try json(w, .{ x.id(i), y.id(if (y.remap.len == 0) i else y.remap[i]), .{"same"} });
+                } else try json(w, .{ x.id(i), y.id(if (y.remap.len == 0) i else y.remap[i]), .{same} });
             }
             return;
         }
     }
-    const cfg = std.mem.eql(u8, y.pass, "cfg") or std.mem.eql(u8, y.pass, "join");
+    const cfg = mem.eql(u8, y.pass, "cfg") or mem.eql(u8, y.pass, "join");
     if (y.compacted or cfg) {
         const count = if (y.remap.len == 0) y.f.insts.len else y.remap.len;
         // Constants materialised during the walk have high local IDs,
@@ -388,12 +452,16 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
             if (dst == ssa.NONE) {
                 if (!cfg and op.isSideEffecting()) {
                     try comma(w, first);
-                    try json(w, .{ x.id(i), null, .{ "unknown", if (op == .call) "effects" else "memory" } });
+                    try json(w, .{ x.id(i), null, .{ unknown, if (op == .call) "effects" else "memory" } });
                 }
                 continue;
             }
             try comma(w, first);
-            if (cfg and (op.isTerminator() or op == .phi)) try json(w, .{ x.id(i), y.id(dst), .{ "cfg", stage } }) else try json(w, .{ x.id(i), y.id(dst), .{"same"} });
+            if (cfg and (op.isTerminator() or op == .phi)) {
+                try json(w, .{ x.id(i), y.id(dst), .{ "cfg", stage } });
+            } else {
+                try json(w, .{ x.id(i), y.id(dst), .{same} });
+            }
         }
         return;
     }
@@ -404,7 +472,11 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
         const r = i < y.f.insts.len and y.f.insts.items(.op)[i] != .block;
         if (!l and !r) continue;
         try comma(w, first);
-        if (unchanged) try json(w, .{ x.id(i), y.id(i), .{"same"} }) else try json(w, .{ if (l) x.id(i) else null, if (r) y.id(i) else null, .{ "unknown", y.pass } });
+        if (unchanged) {
+            try json(w, .{ x.id(i), y.id(i), .{same} });
+        } else {
+            try json(w, .{ if (l) x.id(i) else null, if (r) y.id(i) else null, .{ unknown, y.pass } });
+        }
     }
 }
 
@@ -421,19 +493,29 @@ const Calls = struct {
     w: *W,
     m: *const ssa.Module,
     symbols: []const S,
+
     fn add(c: *Calls, i: u32) !void {
         if ((try c.seen.getOrPut(c.a, i)).found_existing) return;
         if (c.seen.count() > 1) try c.w.writeByte(',');
         const f = &c.m.functions.items[i];
         try json(c.w, .{ .id = i, .function = c.symbols[i], .signature = f.signature() });
     }
+
     fn scan(c: *Calls, f: *const F) !void {
         for (f.insts.items(.op), f.insts.items(.aux)) |op, i| if (op == .call or op == .fn_ptr) try c.add(i);
         if (f.machine) |machine| for (machine.refs) |*ref| if (ref.target()) |p| try c.add(p.*);
     }
 };
 
-pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, image: anytype) !void {
+pub fn write(
+    a: A,
+    out: *W.Allocating,
+    ex: *Explanation,
+    m: *const ssa.Module,
+    goal: S,
+    target: S,
+    image: anytype,
+) !void {
     ex.functions_at = out.written().len;
     const w = &out.writer;
     for (m.functions.items, 0..) |*f, i| {
@@ -460,12 +542,14 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
         try graph(w, after);
         try w.writeAll(",\"terms\":[");
         var first = true;
-        for (states) |s| if (s.scalar != null) {
-            for (s.extra..s.f.insts.len) |j| {
-                try comma(w, &first);
-                try inst(w, s, j);
+        for (states) |s| {
+            if (s.scalar != null) {
+                for (s.extra..s.f.insts.len) |j| {
+                    try comma(w, &first);
+                    try inst(w, s, j);
+                }
             }
-        };
+        }
         try w.writeAll("],\"stages\":[");
         for (states[1..], 0..) |s, j| {
             if (j != 0) try w.writeByte(',');
@@ -474,14 +558,35 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
         try w.writeAll("],\"inlines\":[");
         for (t.sites.items, 0..) |site, k| {
             if (k != 0) try w.writeByte(',');
-            try w.print("{{\"stage\":{d},\"site\":{d},\"callee\":{d},\"range\":[{d},{d}],\"result\":{d},\"before\":", .{ site.stage, site.site, site.callee, site.start, site.end, site.result });
-            if (m.traces.?[site.callee].original) |orig| try graph(w, .{ .f = orig.*, .base = 0, .pass = "input" }) else try w.writeAll("null");
+            try w.print("{{\"stage\":{d},\"site\":{d},\"callee\":{d},\"range\":[{d},{d}],\"result\":{d},\"before\":", .{
+                site.stage,
+                site.site,
+                site.callee,
+                site.start,
+                site.end,
+                site.result,
+            });
+            if (m.traces.?[site.callee].original) |orig| {
+                try graph(w, .{ .f = orig.*, .base = 0, .pass = "input" });
+            } else {
+                try w.writeAll("null");
+            }
             try w.writeAll(",\"body\":");
             try graph(w, .{ .f = site.body, .base = 0, .pass = "inline" });
             try w.writeByte('}');
         }
         try w.writeAll("],\"asked\":");
-        try json(w, if (f.attrs.inlining == .always or f.attrs.inlining == .never) @as(?Asked, .{ .inlining = @tagName(f.attrs.inlining), .decisions = t.asked.decisions, .changed = t.asked.changed }) else null);
+        try json(
+            w,
+            if (f.attrs.inlining == .always or f.attrs.inlining == .never)
+                @as(?Asked, .{
+                    .inlining = @tagName(f.attrs.inlining),
+                    .decisions = t.asked.decisions,
+                    .changed = t.asked.changed,
+                })
+            else
+                null,
+        );
         try w.writeAll(",\"refused\":[");
         first = true;
         for (t.refused.keys(), t.refused.values()) |callee, no| {
@@ -494,7 +599,7 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
         var leaves: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer leaves.deinit(a);
         for (states[1..], 0..) |s, k| {
-            if (!std.mem.eql(u8, s.pass, "unwind")) continue;
+            if (!mem.eql(u8, s.pass, "unwind")) continue;
             const input = &states[k].f;
             for (input.insts.items(.op), 0..) |op, j| {
                 if (op != .unwind or s.f.insts.items(.op)[j] != .jump) continue;
@@ -522,7 +627,12 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
         try w.writeAll(",\"maps\":[");
         for (states[1..], 0..) |s, k| {
             if (k > 0) try w.writeByte(',');
-            try json(w, .{ .pass = s.pass, .blocks = s.blocks, .values = s.remap, .extra = s.f.insts.len - (if (s.scalar != null) s.extra else s.f.insts.len) });
+            try json(w, .{
+                .pass = s.pass,
+                .blocks = s.blocks,
+                .values = s.remap,
+                .extra = s.f.insts.len - (if (s.scalar != null) s.extra else s.f.insts.len),
+            });
         }
         try w.writeAll("]}");
         if (t.lowered) |body| {
@@ -535,7 +645,10 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
         }
         const offset = image.fn_byte_offsets.items[i];
         try w.print(",\"offset\":{d},\"frame\":{d},\"words\":[", .{ offset, image.fn_frame_sizes.items[i] });
-        const units = if (@hasField(@TypeOf(image), "words")) image.words.items[offset / 4 ..][0..if (f.machine) |body| body.code.len / 4 else t.length] else image.bytes.items[offset..][0..image.fn_byte_lens.items[i]];
+        const units = if (@hasField(@TypeOf(image), "words"))
+            image.words.items[offset / 4 ..][0..if (f.machine) |body| body.code.len / 4 else t.length]
+        else
+            image.bytes.items[offset..][0..image.fn_byte_lens.items[i]];
         for (units, 0..) |word, k| {
             if (k > 0) try w.writeByte(',');
             try json(w, word);

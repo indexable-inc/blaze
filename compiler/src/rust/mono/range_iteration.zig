@@ -42,7 +42,11 @@ pub fn lower(queue: *Queue, index: u32, f: *ssa.Function) !void {
     }
     const rec = queue.records.get(receiver) orelse return;
     if (rec.fields.len != 2 or rec.fields[0] != elem or rec.fields[1] != elem or
-        rec.info.offsets.len != 2 or rec.info.offsets[0] != 0 or rec.info.offsets[1] != size or rec.info.size != 2 * size) return;
+        rec.info.offsets.len != 2 or rec.info.offsets[0] != 0 or rec.info.offsets[1] !=
+        size or rec.info.size != 2 * size)
+    {
+        return;
+    }
     const option = (queue.records.get(result) orelse return).enumeration orelse return;
     if (option.memory or option.words() != 2 or option.count != 2 or option.values.len != 0 or
         option.payload != 1 or option.elem() != elem) return;

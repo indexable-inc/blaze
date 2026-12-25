@@ -1,20 +1,20 @@
 const support = @import("support.zig");
 const std = @import("std");
-const gpa = std.testing.allocator;
 const os_fast = @import("../../fast/os_fast.zig");
-const extents = @import("../extents.zig");
+const mem = std.mem;
+const testing = std.testing;
 
 test "os_fast clone never replaces an existing destination" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = ".zig-cache/tmp/" ++ tmp.sub_path;
     try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "original" });
     try os_fast.cloneOrCopyFile(io, base ++ "/source", base ++ "/copy");
     try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "changed" });
-    try std.testing.expectError(error.PathAlreadyExists, os_fast.cloneOrCopyFile(io, base ++ "/source", base ++ "/copy"));
+    try testing.expectError(error.PathAlreadyExists, os_fast.cloneOrCopyFile(io, base ++ "/source", base ++ "/copy"));
     var buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("original", try tmp.dir.readFile(io, "copy", &buf));
+    try testing.expectEqualStrings("original", try tmp.dir.readFile(io, "copy", &buf));
 }
 
 const StdScan = struct {
@@ -26,10 +26,10 @@ const StdScan = struct {
         inode: ?std.Io.File.INode,
 
         fn less(_: void, a: Row, b: Row) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
+            return mem.lessThan(u8, a.path, b.path);
         }
     };
-    alloc: std.mem.Allocator,
+    alloc: mem.Allocator,
     parent: []const u8 = "",
     dirs: std.ArrayList([]const u8) = .empty,
     files: std.ArrayList(Row) = .empty,
@@ -38,10 +38,16 @@ const StdScan = struct {
 
     fn visit(self: *StdScan, e: os_fast.Entry) anyerror!void {
         const dir = e.kind == .directory;
-        if (!dir and (e.kind != .file or !std.mem.endsWith(u8, e.name, ".rs"))) return;
+        if (!dir and (e.kind != .file or !mem.endsWith(u8, e.name, ".rs"))) return;
         const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.parent, e.name });
         if (dir) return self.dirs.append(self.alloc, path);
-        try self.files.append(self.alloc, .{ .path = path, .size = e.size, .mtime_ns = e.mtime_ns, .ctime_ns = e.ctime_ns, .inode = e.inode });
+        try self.files.append(self.alloc, .{
+            .path = path,
+            .size = e.size,
+            .mtime_ns = e.mtime_ns,
+            .ctime_ns = e.ctime_ns,
+            .inode = e.inode,
+        });
     }
 
     // Use the same Darwin readdir primitive as std.Io.Dir.Iterator, counting
@@ -59,16 +65,23 @@ const StdScan = struct {
                 const e: *align(1) const std.c.dirent = @ptrCast(&buf[offset]);
                 offset += e.reclen;
                 const name = @as([*]const u8, @ptrCast(&e.name))[0..e.namlen];
-                if (e.ino == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-                const stat = try dir.statFile(std.testing.io, name, .{ .follow_symlinks = false });
+                if (e.ino == 0 or mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) continue;
+                const stat = try dir.statFile(testing.io, name, .{ .follow_symlinks = false });
                 self.calls += 1;
-                try self.visit(.{ .name = name, .kind = stat.kind, .size = stat.size, .mtime_ns = stat.mtime.nanoseconds, .ctime_ns = stat.ctime.nanoseconds, .inode = @intCast(stat.inode) });
+                try self.visit(.{
+                    .name = name,
+                    .kind = stat.kind,
+                    .size = stat.size,
+                    .mtime_ns = stat.mtime.nanoseconds,
+                    .ctime_ns = stat.ctime.nanoseconds,
+                    .inode = @intCast(stat.inode),
+                });
             }
         }
     }
 
-    fn run(alloc: std.mem.Allocator, comptime bulk: bool, roots: []const []const u8) !StdScan {
-        const io = std.testing.io;
+    fn run(alloc: mem.Allocator, comptime bulk: bool, roots: []const []const u8) !StdScan {
+        const io = testing.io;
         var scan = StdScan{ .alloc = alloc };
         try scan.dirs.appendSlice(alloc, roots);
         const start = support.now();
@@ -84,7 +97,7 @@ const StdScan = struct {
             } else try scan.posixScan(dir);
         }
         scan.ns = support.elapsed(start);
-        std.mem.sort(Row, scan.files.items, {}, Row.less);
+        mem.sort(Row, scan.files.items, {}, Row.less);
         return scan;
     }
 };
@@ -97,16 +110,26 @@ test "os_fast getattrlistbulk exact path, size and nanosecond mtime parity" {
     try compareStd(alloc, &.{"src"});
 }
 
-fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8) !void {
+fn compareStd(alloc: mem.Allocator, roots: []const []const u8) !void {
     _ = try StdScan.run(alloc, false, roots); // warm the same directory tree for both timed walks
     const bulk = try StdScan.run(alloc, true, roots);
     const posix = try StdScan.run(alloc, false, roots);
-    try std.testing.expect(posix.files.items.len > 0);
-    try std.testing.expectEqualDeep(posix.files.items, bulk.files.items);
-    try std.testing.expectEqual(posix.dirs.items.len, bulk.dirs.items.len);
+    try testing.expect(posix.files.items.len > 0);
+    try testing.expectEqualDeep(posix.files.items, bulk.files.items);
+    try testing.expectEqual(posix.dirs.items.len, bulk.dirs.items.len);
     const p: f64 = @floatFromInt(posix.ns);
     const b: f64 = @floatFromInt(bulk.ns);
-    std.debug.print("\nsrc {d} .rs, {d} dirs | readdir+stat {d} calls {d:.4} ms | getattrlistbulk {d} calls {d:.4} ms | {d:.2}x fewer enumeration+stat calls, {d:.2}x speedup\n", .{
-        posix.files.items.len, posix.dirs.items.len, posix.calls, p / 1e6, bulk.calls, b / 1e6, @as(f64, @floatFromInt(posix.calls)) / @as(f64, @floatFromInt(bulk.calls)), p / b,
-    });
+    std.debug.print(
+        "\nsrc {d} .rs, {d} dirs | readdir+stat {d} calls {d:.4} ms | getattrlistbulk {d} calls {d:.4} ms | {d:.2}x fewer enumeration+stat calls, {d:.2}x speedup\n",
+        .{
+            posix.files.items.len,
+            posix.dirs.items.len,
+            posix.calls,
+            p / 1e6,
+            bulk.calls,
+            b / 1e6,
+            @as(f64, @floatFromInt(posix.calls)) / @as(f64, @floatFromInt(bulk.calls)),
+            p / b,
+        },
+    );
 }

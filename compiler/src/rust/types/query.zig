@@ -36,7 +36,7 @@ const Def = ids.Def;
 
 pub const Literal = union(enum) { text: ids.Symbol, number: u128 };
 
-pub const Error = @import("ty.zig").Error || error{
+pub const Error = ty.Error || error{
     /// A definition needs its own answer. The implementation recorded where.
     Cycle,
     /// The definition is wrong or uses a construct without support. Recorded.
@@ -64,6 +64,7 @@ pub const Closure = struct {
     def: Def,
     value: Callable,
     coroutine: ?Coroutine,
+
     pub fn before(_: void, l: Closure, r: Closure) bool {
         return l.def.raw() < r.def.raw();
     }
@@ -139,14 +140,14 @@ pub fn definer(q: anytype, def: Def) ?Def {
 pub fn defines(q: anytype, owner: Def, def: Def) bool {
     const at = definer(q, def) orelse return false;
     if (at == owner) return true;
-    if (comptime !@hasDecl(@import("std").meta.Child(@TypeOf(q)), "definesOpaque")) return false;
+    if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "definesOpaque")) return false;
     if (q.kind(at) != .type_alias) return false;
-    return @import("std").mem.indexOfScalar(Def, q.definesOpaque(owner), at) != null;
+    return std.mem.indexOfScalar(Def, q.definesOpaque(owner), at) != null;
 }
 
 /// The signature of a function as its own body may ask for it: the errors that it leaves to its body are not known yet.
 pub fn outline(q: anytype, d: Def) !Signature {
-    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "outline")) q.outline(d) else q.signature(d);
+    return if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "outline")) q.outline(d) else q.signature(d);
 }
 
 /// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
@@ -217,7 +218,8 @@ pub const Coroutine = struct {
     yield_ty: ty.Term,
     output: ty.Term,
     captures: ty.List = .no_args,
-    /// Of a call of an async closure by reference: where its last captures come from. The first are the arguments of the call.
+    /// Of a call of an async closure by reference: where its last captures come from. The first are the arguments of
+    /// the call.
     taken: []const Taken = &.{},
 
     pub const Kind = enum { future, gen, async_gen, plain };
@@ -233,7 +235,16 @@ pub const Adt = struct {
     /// A struct or union has exactly one.
     variants: []const Variant,
     repr: Repr,
-    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, maybe_dangling: bool = false, non_exhaustive: bool = false, unsafe_fields: bool = false } = .{},
+    flags: packed struct(u8) {
+        fundamental: bool = false,
+        phantom_data: bool = false,
+        owned_box: bool = false,
+        manually_drop: bool = false,
+        unsafe_cell: bool = false,
+        maybe_dangling: bool = false,
+        non_exhaustive: bool = false,
+        unsafe_fields: bool = false,
+    } = .{},
 
     pub const Variant = struct {
         def: Def,
@@ -243,7 +254,15 @@ pub const Adt = struct {
         fields: []const Def,
         discriminant: union(enum) { previous_plus_one, explicit: Def },
     };
-    pub const Repr = struct { int: ?ty.Prim = null, c: bool = false, transparent: bool = false, simd: bool = false, scalable: bool = false, pack: ?u32 = null, alignment: ?u32 = null };
+    pub const Repr = struct {
+        int: ?ty.Prim = null,
+        c: bool = false,
+        transparent: bool = false,
+        simd: bool = false,
+        scalable: bool = false,
+        pack: ?u32 = null,
+        alignment: ?u32 = null,
+    };
 };
 
 pub const Trait = struct {
@@ -537,7 +556,8 @@ pub const LangItem = enum {
     blaze_preserves_count,
 };
 
-/// The one definition that code made by the compiler names as `item`. `drop_with` is never one: a program can have several.
+/// The one definition that code made by the compiler names as `item`. `drop_with` is never one: a program can have
+/// several.
 pub fn named(q: anytype, item: LangItem) error{MissingLangItem}!Def {
     return switch (item) {
         .drop_with => error.MissingLangItem,
@@ -558,6 +578,7 @@ pub const Answer = union(enum) {
 pub const Held = struct {
     def: ids.Def,
     types: union(enum) { known: ty.List, refused: @import("../state.zig").Kept },
+
     pub fn before(_: void, l: Held, r: Held) bool {
         return l.def.raw() < r.def.raw();
     }

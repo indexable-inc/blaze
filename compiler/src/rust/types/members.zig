@@ -11,7 +11,8 @@ const solver = @import("solve/root.zig");
 const T = ty.Term;
 
 pub fn domainOf(ts: ty.Types, q: anytype, container: T, variants: bool) !T {
-    const def = (if (variants) q.lang(.blaze_variants) else q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
+    const def = (if (variants) q.lang(.blaze_variants) else q.lang(.blaze_fields)) orelse
+        return error.MissingMemberDomain;
     const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
     return ts.make(.{ .adt = .{ .def = def, .args = try ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
 }
@@ -29,12 +30,14 @@ pub const Unroll = struct {
     first: Mark,
     last: Mark,
     pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+
     pub fn borrowedDomain(x: *const Unroll, ts: ty.Types, q: anytype, pointee: T) !T {
         if (!x.from_value) return domainOf(ts, q, pointee, true);
         var base = pointee;
         while (ts.tag(base) == .ref) base = ts.field(base, .ref, .ty);
         return domainOf(ts, q, base, false);
     }
+
     pub fn holds(x: *const Unroll, e: ids.Expr) bool {
         return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
     }
@@ -68,6 +71,7 @@ pub const Loops = struct {
         for (l.items.items) |*loop| if (loop.key == key) return loop;
         return null;
     }
+
     /// Whether the type depends on a member.
     pub fn inside(l: *const Loops, ts: ty.Types, t: T) !bool {
         for (l.items.items) |loop| if (try mentions(ts, t, .{ .key = loop.key, .value = loop.value })) return true;
@@ -76,15 +80,20 @@ pub const Loops = struct {
 };
 
 pub const Params = struct { key: T, value: T };
+
 pub fn params(ts: ty.Types, base: u32, index: u32) !Params {
     const at = try std.math.add(u32, base, try std.math.mul(u32, index, 2));
-    return .{ .key = try ts.make(.{ .param = .{ .index = at, .name = .empty } }), .value = try ts.make(.{ .param = .{ .index = at + 1, .name = .empty } }) };
+    return .{
+        .key = try ts.make(.{ .param = .{ .index = at, .name = .empty } }),
+        .value = try ts.make(.{ .param = .{ .index = at + 1, .name = .empty } }),
+    };
 }
 
 const Mentions = struct {
     ts: ty.Types,
     loop: Params,
     found: bool = false,
+
     pub fn visit(m: *Mentions, t: T) anyerror!T {
         if (m.found or !m.ts.flags(t).has_param) return t;
         if (t == m.loop.key or t == m.loop.value) {
@@ -94,6 +103,7 @@ const Mentions = struct {
         return fold.mapChildren(m.ts, t, m);
     }
 };
+
 pub fn mentions(ts: ty.Types, t: T, loop: Params) !bool {
     if (!ts.flags(t).has_param) return false;
     var m: Mentions = .{ .ts = ts, .loop = loop };
@@ -103,12 +113,23 @@ pub fn mentions(ts: ty.Types, t: T, loop: Params) !bool {
 
 pub fn assign(ts: ty.Types, t: T, loop: Params, to: Params) !T {
     if (!ts.flags(t).has_param) return t;
-    return fold.replaceFree(ts, try fold.replaceFree(ts, t, loop.key, .of(.ty, to.key)), loop.value, .of(.ty, to.value));
+    return fold.replaceFree(
+        ts,
+        try fold.replaceFree(ts, t, loop.key, .of(.ty, to.key)),
+        loop.value,
+        .of(.ty, to.value),
+    );
 }
 
 /// The variant of an enum that a `VariantOf` or a variant's own type names.
 pub const Chosen = struct { base: T, index: u32 };
-pub fn variant(ts: ty.Types, q: anytype, t: T, which: enum { blaze_variant_of, blaze_variant_representing_type }) !?Chosen {
+
+pub fn variant(
+    ts: ty.Types,
+    q: anytype,
+    t: T,
+    which: enum { blaze_variant_of, blaze_variant_representing_type },
+) !?Chosen {
     if (ts.tag(t) != .adt) return null;
     const x = ts.get(t).adt;
     const lang = switch (which) {
@@ -138,6 +159,7 @@ pub const Members = struct {
         const container = ts.items(d.args)[0].term();
         return ofContainer(ts, q, container, q.lang(.blaze_variants) == d.def);
     }
+
     pub fn ofContainer(ts: ty.Types, q: anytype, container: T, variants: bool) !?Members {
         const view = try variant(ts, q, container, .blaze_variant_of);
         const owner = if (view) |v| v.base else container;
@@ -146,15 +168,22 @@ pub const Members = struct {
             .adt => |x| {
                 const adt = try q.adt(x.def);
                 if (variants)
-                    return if (adt.kind == .enum_) .{ .container = container, .kind = .{ .variants = adt.variants } } else null;
+                    return if (adt.kind == .enum_)
+                        .{ .container = container, .kind = .{ .variants = adt.variants } }
+                    else
+                        null;
                 if (adt.kind != @as(@TypeOf(adt.kind), if (view == null) .struct_ else .enum_)) return null;
                 const index = if (view) |v| v.index else 0;
                 if (index >= adt.variants.len) return error.MemberVariant;
-                return .{ .container = container, .kind = .{ .fields = .{ .defs = adt.variants[index].fields, .args = x.args, .variant = view } } };
+                return .{
+                    .container = container,
+                    .kind = .{ .fields = .{ .defs = adt.variants[index].fields, .args = x.args, .variant = view } },
+                };
             },
             else => return null,
         }
     }
+
     pub fn count(f: Members, ts: ty.Types) u32 {
         return @intCast(switch (f.kind) {
             .tuple => |elems| ts.items(elems).len,
@@ -162,6 +191,7 @@ pub const Members = struct {
             .variants => |v| v.len,
         });
     }
+
     pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
         switch (f.kind) {
@@ -182,12 +212,19 @@ pub const Members = struct {
         var digits: [10]u8 = undefined;
         return q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount);
     }
+
     pub fn at(f: Members, ts: ty.Types, q: anytype, i: u32) !Params {
         if (f.kind == .variants) {
             const args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, try number(ts, i)) });
             return .{
-                .key = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_representing_type) orelse return error.MissingVariantType, .args = args } }),
-                .value = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_of) orelse return error.MissingVariantView, .args = args } }),
+                .key = try ts.make(.{ .adt = .{
+                    .def = q.lang(.blaze_variant_representing_type) orelse return error.MissingVariantType,
+                    .args = args,
+                } }),
+                .value = try ts.make(.{ .adt = .{
+                    .def = q.lang(.blaze_variant_of) orelse return error.MissingVariantView,
+                    .args = args,
+                } }),
             };
         }
         return .{
@@ -195,22 +232,36 @@ pub const Members = struct {
             .value = try f.fieldType(ts, q, i),
         };
     }
+
     pub fn fieldType(f: Members, ts: ty.Types, q: anytype, i: u32) !T {
         return f.fieldTypeWithRegions(ts, q, i, .erase);
     }
-    pub fn fieldTypeWithRegions(f: Members, ts: ty.Types, q: anytype, i: u32, comptime regions: enum { keep, erase }) !T {
+
+    pub fn fieldTypeWithRegions(
+        f: Members,
+        ts: ty.Types,
+        q: anytype,
+        i: u32,
+        comptime regions: enum { keep, erase },
+    ) !T {
         return switch (f.kind) {
             .tuple => |elems| ts.items(elems)[i].term(),
-            .fields => |s| try (if (regions == .keep) fold.subst else fold.substErase)(ts, try q.typeOf(s.defs[i]), s.args),
+            .fields => |s| try (if (regions == .keep) fold.subst else fold.substErase)(
+                ts,
+                try q.typeOf(s.defs[i]),
+                s.args,
+            ),
             .variants => unreachable,
         };
     }
 };
+
 pub fn fieldKey(ts: ty.Types, q: anytype, base: T, v: u32, i: u32) !T {
     const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
     const args = try ts.list(&.{ .of(.ty, base), .of(.const_, try number(ts, v)), .of(.const_, try number(ts, i)) });
     return ts.make(.{ .adt = .{ .def = def, .args = args } });
 }
+
 fn number(ts: ty.Types, n: u32) !T {
     return ts.make(.{ .ct_int = .{ .ty = .prim(.u32), .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
 }
@@ -246,7 +297,13 @@ const Each = @FieldType(ty.Kind, "each_field");
 
 pub fn instance(ts: ty.Types, p: Each, value: T) !T {
     const args = try solver.concat(ts, &.{.of(.ty, value)}, ts.items(p.args)[1..]);
-    return ts.make(.{ .is_trait = .{ .trait = p.trait, .args = args, .regions = 0, .polarity = .positive, .constness = .not } });
+    return ts.make(.{ .is_trait = .{
+        .trait = p.trait,
+        .args = args,
+        .regions = 0,
+        .polarity = .positive,
+        .constness = .not,
+    } });
 }
 
 pub const Failure = struct { name: ids.Symbol, ty: T, goal: T };
@@ -352,7 +409,8 @@ fn each(s: anytype, input: T) anyerror!?solver.Result {
         loops.culprit = before;
         if (result.status == .yes) continue;
         if (result.status == .no and (if (before) |c| c.index < i else true)) {
-            loops.culprit = inner orelse .{ .loop = loop.origin, .index = 0, .field = try all.name(s.q, @intCast(i)), .ty = member.value };
+            loops.culprit = inner orelse
+                .{ .loop = loop.origin, .index = 0, .field = try all.name(s.q, @intCast(i)), .ty = member.value };
             loops.culprit.?.index = @intCast(i);
         }
         return .{ .status = result.status, .failed = if (result.status == .no) input else null };

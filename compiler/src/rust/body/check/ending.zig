@@ -15,7 +15,12 @@ pub fn collect(c: anytype) !void {
     const owner = c.b.owner;
     const kind = c.q.kind(owner);
     if (kind != .fn_ and kind != .assoc_fn and kind != .static) return;
-    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
+    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(
+        c.q,
+        &c.table,
+        c.cache,
+        try @import("calls.zig").environment(c),
+    );
     var walk: Walk = .{};
     var parts: @import("../../types/ending.zig").Parts = .{};
     if (kind == .static) {
@@ -28,18 +33,22 @@ pub fn collect(c: anytype) !void {
         const errors = (try parts.get(&solver, t, 0)).errors;
         if (errors.len == 0 or (errors.len == 1 and errors[0] == T.never)) continue;
         if (info.kind == .self) {
-            if (c.q.parent(owner)) |p| if (c.q.kind(p) == .impl) {
-                if ((try c.q.impl(p)).trait) |tr| if (tr.def == c.q.lang(.end)) continue;
-            };
+            if (c.q.parent(owner)) |p| {
+                if (c.q.kind(p) == .impl) {
+                    if ((try c.q.impl(p)).trait) |tr| if (tr.def == c.q.lang(.end)) continue;
+                }
+            }
         }
         walk.local = @fromBackingInt(@as(u32, @intCast(index)));
         var input = info.kind == .self;
-        if (info.kind == .param) for (c.b.params) |p| {
-            if (try walk.binds(c, p, 0)) {
-                input = true;
-                break;
+        if (info.kind == .param) {
+            for (c.b.params) |p| {
+                if (try walk.binds(c, p, 0)) {
+                    input = true;
+                    break;
+                }
             }
-        };
+        }
         try walk.owned(c, &solver, &parts, t, input, index);
     }
     for (c.b.stmts) |stmt| {
@@ -67,15 +76,25 @@ fn include(c: anytype, solver: anytype, err: T, origin: h.Origin, name: @import(
     if (k == .adt and k.adt.def == result) {
         const written = ts.items(k.adt.args)[1].term();
         if (written == err) return;
-        if (c.q.lang(.error_union)) |u| if (try @import("../../types/unions.zig").injection(ts, u, written, err) != null) return;
+        if (c.q.lang(.error_union)) |u| {
+            if (try @import("../../types/unions.zig").injection(ts, u, written, err) != null) return;
+        }
     } else if (c.q.lang(.from_residual)) |method| {
-        if (result) |r| if (c.q.parent(method)) |tr| {
-            const residual = try ts.make(.{ .adt = .{ .def = r, .args = try ts.list(&.{ .of(.ty, .never), .of(.ty, err) }) } });
-            if (c.q.lang(.Try)) |branch| {
-                if (try solver.selectImpl(branch, try ts.list(&.{.of(.ty, output)})) != null and
-                    try solver.selectImpl(tr, try ts.list(&.{ .of(.ty, output), .of(.ty, residual) })) != null) return;
+        if (result) |r| {
+            if (c.q.parent(method)) |tr| {
+                const residual = try ts.make(.{ .adt = .{
+                    .def = r,
+                    .args = try ts.list(&.{ .of(.ty, .never), .of(.ty, err) }),
+                } });
+                if (c.q.lang(.Try)) |branch| {
+                    if (try solver.selectImpl(branch, try ts.list(&.{.of(.ty, output)})) != null and
+                        try solver.selectImpl(tr, try ts.list(&.{ .of(.ty, output), .of(.ty, residual) })) != null)
+                    {
+                        return;
+                    }
+                }
             }
-        };
+        }
     }
     return c.add(.{ .origin = origin, .code = .end_error, .name = name, .a = err, .b = output });
 }

@@ -15,6 +15,17 @@ const Index = tree.Index;
 const Str = []const u8;
 const builtin_attrs = @import("builtin/attributes.zig");
 const proc = @import("proc.zig");
+const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
+const meta = std.meta;
+
+const path_word = "path";
+const cfg_attr = "cfg_attr";
+const blaze = "blaze";
+const lang_word = "lang";
+const macro_use_word = "macro_use";
+const macro_export_word = "macro_export";
 const Attr = @FieldType(tree.Node, "attr");
 
 pub const Transparency = enum { transparent, semiopaque, @"opaque" };
@@ -114,10 +125,10 @@ pub const Attrs = struct {
     no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
-    macro_names: std.ArrayList(ids.Symbol) = .empty,
+    macro_names: ArrayList(ids.Symbol) = .empty,
     macro_export: bool = false,
     /// The crate's `#![feature(..)]`.
-    features: std.ArrayList(ids.Symbol) = .empty,
+    features: ArrayList(ids.Symbol) = .empty,
     /// `#[stable]` ends what an unstable parent hands down.
     stability: Stability = .inherited,
     local_inner_macros: bool = false,
@@ -125,22 +136,30 @@ pub const Attrs = struct {
     /// The function is a procedural macro.
     procedural: ?proc.Macro = null,
 
-    const single = .{ "places", "path", "macro_names", "features", "procedural", "no_given" };
+    const single = .{ "places", path_word, "macro_names", "features", "procedural", "no_given" };
 
     /// Whether other definitions can have the same but for `places`.
     fn common(m: *const Attrs) bool {
-        return m.path == null and m.macro_names.items.len == 0 and m.features.items.len == 0 and m.procedural == null and m.no_given.len == 0;
+        return m.path == null and
+            m.macro_names.items.len == 0 and
+            m.features.items.len == 0 and
+            m.procedural == null and
+            m.no_given.len == 0;
     }
 
     const Common = struct {
         pub fn hash(_: Common, m: *const Attrs) u64 {
             var h = std.hash.Wyhash.init(0);
-            inline for (comptime std.meta.fieldNames(Attrs)) |name| if (comptime !isSingle(name)) std.hash.autoHash(&h, @field(m, name));
+            inline for (comptime meta.fieldNames(Attrs)) |name| {
+                if (comptime !isSingle(name)) std.hash.autoHash(&h, @field(m, name));
+            }
             return h.final();
         }
 
         pub fn eql(_: Common, x: *const Attrs, y: *const Attrs) bool {
-            inline for (comptime std.meta.fieldNames(Attrs)) |name| if (comptime !isSingle(name)) if (!std.meta.eql(@field(x, name), @field(y, name))) return false;
+            inline for (comptime meta.fieldNames(Attrs)) |name| {
+                if (comptime !isSingle(name)) if (!meta.eql(@field(x, name), @field(y, name))) return false;
+            }
             return true;
         }
 
@@ -157,10 +176,12 @@ pub const Attrs = struct {
         defer known_ones.deinit(scratch);
         for (all, out) |m, *to| {
             const e = if (m.common()) try known_ones.getOrPut(scratch, m) else null;
-            if (e) |slot| if (slot.found_existing) {
-                to.* = slot.key_ptr.*;
-                continue;
-            };
+            if (e) |slot| {
+                if (slot.found_existing) {
+                    to.* = slot.key_ptr.*;
+                    continue;
+                }
+            }
             const one = try a.create(Attrs);
             one.* = m.*;
             one.places = &.{};
@@ -180,7 +201,7 @@ const removed: std.StaticStringMap(Str) = .initComptime(.{
 });
 
 fn eq(a: Str, b: Str) bool {
-    return std.mem.eql(u8, a, b);
+    return mem.eql(u8, a, b);
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
@@ -199,9 +220,9 @@ pub fn decided(c: *Crate, place: Place, list: tree.List) !?[]const Place {
 fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
-    var places: std.ArrayList(Place) = .empty;
+    var places: ArrayList(Place) = .empty;
     try places.ensureTotalCapacity(temp, list.len);
-    var ranges: std.ArrayList(cfg.Range) = .empty;
+    var ranges: ArrayList(cfg.Range) = .empty;
     for (0..list.len) |i| {
         // Re-fetch extra after each insertion of generated nodes.
         const n = t.list(list)[i];
@@ -219,21 +240,33 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
         if (path.global == .no and path.segments.len == 1) {
             const start = @backingInt(t.token(t.list(path.segments)[0]));
             const word = v.tokens.text.at(start);
-            if (word == known("cfg") or word == known("cfg_attr")) {
+            if (word == known("cfg") or word == known(cfg_attr)) {
                 const name = v.word(start);
                 ranges.clearRetainingCapacity();
                 var needs: cfg.Needs = .{};
-                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.unkeyed.cfg, &ranges, &needs) catch |err| {
+                const keep = cfg.appendActive(
+                    temp,
+                    v,
+                    start,
+                    @backingInt(attr.args.end),
+                    c.unkeyed.cfg,
+                    &ranges,
+                    &needs,
+                ) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => |e| try c.fault(at, cfg.code(e), if (e == error.EscapedCfgLiteralTooLong) @errorName(e) else name),
+                        else => |e| try c.fault(
+                            at,
+                            cfg.code(e),
+                            if (e == error.EscapedCfgLiteralTooLong) @errorName(e) else name,
+                        ),
                     }
                     return null;
                 };
                 // The attributes of the crate decide which features it has, so none of them needs one.
                 if (@backingInt(place.buffer) != 0 or place.node != .none) try c.gate(at, &needs);
                 if (!keep) return null;
-                if (word == known("cfg_attr")) {
+                if (word == known(cfg_attr)) {
                     for (ranges.items) |r| {
                         const node = synthetic(c.a, t, v, attr.inner, r) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
@@ -249,7 +282,13 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
             }
             if (word == known("link")) {
                 var needs: cfg.Needs = .{};
-                const holds = links(v, @backingInt(attr.args.start), @backingInt(attr.args.end), c.unkeyed.cfg, &needs) catch |err| {
+                const holds = links(
+                    v,
+                    @backingInt(attr.args.start),
+                    @backingInt(attr.args.end),
+                    c.unkeyed.cfg,
+                    &needs,
+                ) catch |err| {
                     try c.fault(at, cfg.code(err), v.word(start));
                     return null;
                 };
@@ -262,13 +301,13 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
     return places.items;
 }
 
-/// Whether the condition in a `#[link(..)]` holds, such as `cfg(not(target_feature = "crt-static"))` in std. Where it does
-/// not, the attribute says nothing.
+/// Whether the condition in a `#[link(..)]` holds, such as `cfg(not(target_feature = "crt-static"))` in std. Where it
+/// does not, the attribute says nothing.
 fn links(v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Needs) cfg.Error!bool {
     if (end - start < 2 or v.tokens.tags[start] != .l_paren) return true;
     var i = start + 1;
     while (i + 1 < end) : (i += 1) {
-        const condition = v.tokens.tags[i + 1] == .l_paren and std.mem.eql(u8, v.word(i), "cfg");
+        const condition = v.tokens.tags[i + 1] == .l_paren and mem.eql(u8, v.word(i), "cfg");
         if (condition and !try cfg.eval(v, i + 2, v.mate(i + 1), set, needs)) return false;
         switch (v.tokens.tags[i + 1]) {
             .l_paren, .l_bracket, .l_brace, .open_none => i = v.mate(i + 1),
@@ -278,7 +317,14 @@ fn links(v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Needs) cfg.
     return true;
 }
 
-pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict: ?*builtin_attrs.Verdict, last: bool) !?Attrs {
+pub fn readIn(
+    c: *Crate,
+    place: Place,
+    list: tree.List,
+    scope: ?ids.Def,
+    verdict: ?*builtin_attrs.Verdict,
+    last: bool,
+) !?Attrs {
     if (list.len == 0) return Attrs{};
     const mark = c.scratch.mark();
     defer c.scratch.rewind(mark);
@@ -288,13 +334,16 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
     const places = try decide(c, temp, place, list) orelse return null;
     // Resolve once, but delay attribute effects until all guards hold.
     var small: [8]?builtin_attrs.Resolved = undefined;
-    const resolved = if (places.len <= small.len) small[0..places.len] else try temp.alloc(?builtin_attrs.Resolved, places.len);
+    const resolved = if (places.len <= small.len)
+        small[0..places.len]
+    else
+        try temp.alloc(?builtin_attrs.Resolved, places.len);
     if (verdict) |v_out| {
         v_out.* = try builtin_attrs.guard(c, scope.?, place, places, resolved, last);
         if (v_out.* != .now) return null;
     }
     var helpers: IdMap(ids.Symbol, void) = .empty;
-    var blocked: std.ArrayList(ids.Symbol) = .empty;
+    var blocked: ArrayList(ids.Symbol) = .empty;
     var out: Attrs = .{};
     for (places, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
@@ -309,7 +358,12 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
             }
             if (helpers.count() != 0) {
                 const path = t.as(.path, t.as(.attr, at.node).path);
-                if (path.global == .no and path.segments.len == 1 and helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0])))) continue;
+                if (path.global == .no and
+                    path.segments.len == 1 and
+                    helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0]))))
+                {
+                    continue;
+                }
             }
         }
         if (c.macros.refused_attrs.contains(at)) continue;
@@ -329,15 +383,27 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
 fn promised(c: *Crate, t: *const tree.Tree, v: tt.View, place: Place, at: Place) !void {
     const f = t.as(.item_fn, place.node);
     switch (t.get(at.node)) {
-        .clause => |x| _ = @import("../effect.zig").clause(c.symbols, v.tokens, x.words) catch |err| return c.fault(at, .syntax, switch (err) {
-            error.DuplicateEffect => "an effect may appear only once after `never` and after `may`",
-            error.UnknownEffect => "`never` and `may` name effects, such as `panic`, `alloc`, `block` and `io`",
-            error.GapEffectArguments => "a comma stands between two effects, as in `never panic, alloc`",
-        }),
+        .clause => |x| _ = @import("../effect.zig").clause(c.symbols, v.tokens, x.words) catch |err|
+            return c.fault(at, .syntax, switch (err) {
+                error.DuplicateEffect => "an effect may appear only once after `never` and after `may`",
+                error.UnknownEffect => "`never` and `may` name effects, such as `panic`, `alloc`, `block` and `io`",
+                error.GapEffectArguments => "a comma stands between two effects, as in `never panic, alloc`",
+            }),
         .condition => |x| {
-            if (f.body == .none and t.tag(if (x.kind == .ensures) t.as(.expr_closure, x.value).body else x.value) == .expr_within)
-                return c.fault(at, .syntax, "a range in a signature needs a function body to check: a declaration takes the integer type");
-            if (f.body == .none) return c.fault(at, .syntax, "`requires` and `ensures` need a function body to check: a declaration cannot have them yet");
+            if (f.body == .none and
+                t.tag(if (x.kind == .ensures) t.as(.expr_closure, x.value).body else x.value) == .expr_within)
+                return c.fault(
+                    at,
+                    .syntax,
+                    "a range in a signature needs a function body to check: a declaration takes the integer type",
+                );
+            if (f.body == .none) {
+                return c.fault(
+                    at,
+                    .syntax,
+                    "`requires` and `ensures` need a function body to check: a declaration cannot have them yet",
+                );
+            }
             try c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = x.kind == .ensures, .native = true });
         },
         else => unreachable,
@@ -349,12 +415,20 @@ pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
     var n: usize = 0;
     const tags = (t.grown orelse return 0).rows.items(.tag);
     var at: usize = 0;
-    while (std.mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
+    while (mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
         at = i + 1;
         const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
         const path = t.as(.path, x.path);
-        if (path.segments.len != 1 or v.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))) != known("cfg_attr")) continue;
-        n += std.mem.countScalar(@import("../syntax/tokens.zig").Tag, v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)], .comma);
+        if (path.segments.len != 1 or
+            v.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))) != known(cfg_attr))
+        {
+            continue;
+        }
+        n += mem.countScalar(
+            @import("../syntax/tokens.zig").Tag,
+            v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)],
+            .comma,
+        );
     }
     return n;
 }
@@ -365,7 +439,9 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     const tags = v.tokens.tags;
     const wrapped = tags[start] == .kw_unsafe;
     if (wrapped) {
-        if (end - start < 4 or tags[start + 1] != .l_paren or v.mate(start + 1) != end - 1) return error.InvalidAttribute;
+        if (end - start < 4 or tags[start + 1] != .l_paren or v.mate(start + 1) != end - 1) {
+            return error.InvalidAttribute;
+        }
         start += 2;
         end -= 1;
     }
@@ -402,7 +478,15 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     } });
 }
 
-fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs, blocked: *std.ArrayList(ids.Symbol)) !void {
+fn inspect(
+    c: *Crate,
+    t: *tree.Tree,
+    v: tt.View,
+    place: Place,
+    at: Place,
+    out: *Attrs,
+    blocked: *ArrayList(ids.Symbol),
+) !void {
     const attr = t.as(.attr, at.node);
     const path = t.as(.path, attr.path);
     const segments = t.list(path.segments);
@@ -413,7 +497,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        if (path.global == .no and word == known("blaze") and segments.len == 2) {
+        if (path.global == .no and word == known(blaze) and segments.len == 2) {
             const clause = v.word(@backingInt(t.token(segments[1])));
             if (eq(clause, "law")) {
                 if (attr.inner == .inner or attr.is_unsafe != .no or start != end or place.node == .none or
@@ -429,45 +513,82 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = ensures, .native = true });
             }
         }
-        if (word == known("blaze") and segments.len == 2) if (removed.get(v.word(@backingInt(t.token(segments[1]))))) |instead| return c.fault(at, .invalid_attribute, instead);
-        if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
-            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+        if (word == known(blaze) and segments.len == 2) {
+            if (removed.get(v.word(@backingInt(t.token(segments[1]))))) |instead| {
+                return c.fault(at, .invalid_attribute, instead);
+            }
+        }
+        if (word == known(blaze) and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
+            if (path.global != .no or
+                segments.len != 2 or
+                attr.inner != .outer or
+                attr.is_unsafe != .no or
+                place.node == .none or
+                t.tag(place.node) != .item_trait)
                 return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");
             if (out.given != null) return c.fault(at, .duplicate, "#[blaze::given]");
             const args = tags[start..end];
             if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
                 return c.fault(at, .invalid_attribute, "expected #[blaze::given(recipe)]");
-            out.given = std.meta.stringToEnum(Given, v.word(start + 1)) orelse
+            out.given = meta.stringToEnum(Given, v.word(start + 1)) orelse
                 return c.fault(at, .invalid_attribute, "unknown given trait recipe");
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (c.options.edition.isBlaze() and path.global == .no and word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "intercept")) {
+        if (c.options.edition.isBlaze() and
+            path.global == .no and
+            word == known(blaze) and
+            segments.len == 2 and
+            eq(v.word(@backingInt(t.token(segments[1]))), "intercept"))
+        {
             // `builtin/derive.zig` reads the argument and writes the impl.
-            if (attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+            if (attr.inner != .outer or
+                attr.is_unsafe != .no or
+                place.node == .none or
+                t.tag(place.node) != .item_trait)
                 return c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {
-            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or
+        if (c.options.edition == .blaze2027 and
+            word == known(blaze) and
+            segments.len >= 2 and
+            eq(v.word(@backingInt(t.token(segments[1]))), "no"))
+        {
+            if (path.global != .no or
+                segments.len != 2 or
+                attr.inner != .outer or
+                attr.is_unsafe != .no or
+                place.node == .none or
                 (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))
                 return c.fault(at, .invalid_attribute, "#[blaze::no] requires a struct or enum");
             const args = tags[start..end];
             if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
                 return c.fault(at, .invalid_attribute, "expected one trait, as in #[blaze::no(Debug)]");
             const trait = try c.intern(v.word(start + 1));
-            if (std.mem.findScalar(ids.Symbol, blocked.items, trait) != null) return c.fault(at, .duplicate, c.text(trait));
+            if (mem.findScalar(ids.Symbol, blocked.items, trait) != null) return c.fault(at, .duplicate, c.text(trait));
             try blocked.append(c.scratch.allocator(), trait);
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "tag") and v.tokens.editionAt(start).isBlaze()) {
-            if (path.global != .no or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .variant)
+        if (word == known(blaze) and
+            segments.len == 2 and
+            eq(v.word(@backingInt(t.token(segments[1]))), "tag") and
+            v.tokens.editionAt(start).isBlaze())
+        {
+            if (path.global != .no or
+                attr.inner != .outer or
+                attr.is_unsafe != .no or
+                place.node == .none or
+                t.tag(place.node) != .variant)
                 return c.fault(at, .invalid_attribute, "#[blaze::tag] requires an enum variant");
             if (out.variant_tag != null) return c.fault(at, .duplicate, "#[blaze::tag]");
             const args = tags[start..end];
             if (!((args.len == 3 and args[0] == .l_paren and args[2] == .r_paren) or
                 (args.len == 2 and args[0] == .eq)) or (args[1] != .str_lit and args[1] != .raw_str_lit))
                 return c.fault(at, .invalid_attribute, "#[blaze::tag] requires one string");
-            const value = lexer.unescapeStringLit(c.a, v.word(start + 1), @fromBackingInt(@backingInt(args[1]))) catch |err| switch (err) {
+            const value = lexer.unescapeStringLit(
+                c.a,
+                v.word(start + 1),
+                @fromBackingInt(@backingInt(args[1])),
+            ) catch |err| switch (err) {
                 error.InvalidLiteral => return c.fault(at, .invalid_attribute, "invalid variant tag"),
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -475,8 +596,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             out.variant_tag = try c.symbols.intern(value);
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "literal")) {
-            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or start != end)
+        if (word == known(blaze) and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "literal")) {
+            if (path.global != .no or
+                segments.len != 2 or
+                attr.inner != .outer or
+                attr.is_unsafe != .no or
+                start != end)
                 return c.fault(at, .invalid_attribute, "expected #[blaze::literal]");
             if (place.node == .none or t.tag(place.node) != .item_fn)
                 return c.fault(at, .invalid_attribute, "#[blaze::literal] requires an inherent fn");
@@ -484,19 +609,32 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             out.literal = true;
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../effect.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
+        const effect = if (path.global == .no and segments.len == 2 and word == known(blaze))
+            @import("../effect.zig").mark(v.word(@backingInt(t.token(segments[1]))))
+        else
+            null;
         // Sources written for the older compiler still opt in; the widths are always on.
-        const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
+        const widths = path.global == .no and
+            attr.inner == .inner and
+            segments.len == 2 and
+            word == known(blaze) and
+            eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and
+            start == end;
         if (effect) |m| {
             const effects = @import("../effect.zig");
             if (c.options.edition == .blaze2027 and effects.limit(m) != effects.all)
-                return c.fault(at, .invalid_attribute, "use blaze::limit with the forbidden effects, for example #[blaze::limit(alloc, panic)]");
+                return c.fault(
+                    at,
+                    .invalid_attribute,
+                    "use blaze::limit with the forbidden effects, for example #[blaze::limit(alloc, panic)]",
+                );
             if (m == .limit or m == .may) {
-                const list = effects.arguments(c.symbols, v.tokens, attr.args, m) catch |err| return c.fault(at, .invalid_attribute, switch (err) {
-                    error.DuplicateEffect => "an effect may appear only once in this list",
-                    error.UnknownEffect => "unknown effect in this list",
-                    error.GapEffectArguments => "expected a list of effects such as (panic, alloc, block)",
-                });
+                const list = effects.arguments(c.symbols, v.tokens, attr.args, m) catch |err|
+                    return c.fault(at, .invalid_attribute, switch (err) {
+                        error.DuplicateEffect => "an effect may appear only once in this list",
+                        error.UnknownEffect => "unknown effect in this list",
+                        error.GapEffectArguments => "expected a list of effects such as (panic, alloc, block)",
+                    });
                 if (m == .may and (attr.inner == .inner or t.tag(place.node) != .item_fn))
                     return c.fault(at, .invalid_attribute, "#[blaze::may] requires a function");
                 if (list.trust != null and attr.inner == .inner)
@@ -504,11 +642,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             }
             if (m == .linear or m == .must_handle) c.obligations = true;
             if (m == .drop_with) {
-                if (out.lang != null) return c.fault(at, .duplicate, "lang");
+                if (out.lang != null) return c.fault(at, .duplicate, lang_word);
                 out.lang = try c.symbols.intern("drop_with");
             }
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (widths or isTool(word) or word == known("blaze") or c.builtins.attributes.tools.contains(name)) {
+        } else if (widths or isTool(word) or word == known(blaze) or c.builtins.attributes.tools.contains(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
@@ -534,26 +672,40 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     } else if (shapes.check(v, name, start, end, &c.unchecked_lints)) |code| return c.fault(at, code, name);
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
-    if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item") or word == known("link_name") or word == known("export_name") or word == known("link_section")) {
+    if (limit or
+        transparency or
+        word == known(path_word) or
+        word == known(lang_word) or
+        word == known("rustc_diagnostic_item") or
+        word == known("link_name") or
+        word == known("export_name") or
+        word == known("link_section"))
+    {
         if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
-        if (r.end - r.start != 1 and !limit and !transparency and word != known("path")) {
+        if (r.end - r.start != 1 and !limit and !transparency and word != known(path_word)) {
             out.deferred = true;
             return;
         }
         if (r.end - r.start != 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit))
             return c.fault(at, .invalid_attribute, name);
-        const value = lexer.unescapeStringLit(c.a, v.word(r.start), @fromBackingInt(@backingInt(tags[r.start]))) catch |e| switch (e) {
+        const value = lexer.unescapeStringLit(
+            c.a,
+            v.word(r.start),
+            @fromBackingInt(@backingInt(tags[r.start])),
+        ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
         if (limit) {
             const slot = &c.builtins.attributes.recursion_limit;
-            if (slot.* == null) slot.* = std.fmt.parseUnsigned(usize, value, 10) catch return c.fault(at, .invalid_attribute, name);
+            if (slot.* == null) {
+                slot.* = std.fmt.parseUnsigned(usize, value, 10) catch return c.fault(at, .invalid_attribute, name);
+            }
         } else if (transparency) {
             if (out.transparency != null) return c.fault(at, .duplicate, name);
-            out.transparency = std.meta.stringToEnum(Transparency, value).?;
-        } else if (word == known("path")) {
+            out.transparency = meta.stringToEnum(Transparency, value).?;
+        } else if (word == known(path_word)) {
             if (out.path != null) return c.fault(at, .duplicate, name);
             out.path = value;
         } else if (word == known("link_name")) {
@@ -565,7 +717,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             if (value.len == 0) return c.fault(at, .invalid_attribute, name);
             if (out.link_section == null) out.link_section = try c.symbols.intern(value);
         } else {
-            const slot = if (word == known("lang")) &out.lang else &out.diagnostic;
+            const slot = if (word == known(lang_word)) &out.lang else &out.diagnostic;
             if (slot.* != null) return c.fault(at, .duplicate, name);
             slot.* = try c.symbols.intern(value);
         }
@@ -587,7 +739,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             const last = if (tags[first] == .open_none) v.mate(first) else first;
             const r = (cfg.Range{ .start = first, .end = last + 1 }).ungroup(v);
             if (r.end != r.start + 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit)) break;
-            const value = lexer.unescapeStringLit(c.scratch.allocator(), v.word(r.start), @fromBackingInt(@backingInt(tags[r.start]))) catch |err| switch (err) {
+            const value = lexer.unescapeStringLit(
+                c.scratch.allocator(),
+                v.word(r.start),
+                @fromBackingInt(@backingInt(tags[r.start])),
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidLiteral => break,
             };
@@ -602,10 +758,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.features.append(c.a, v.tokens.text.at(i));
             return;
         }
-        while (i + 2 < end) : (i += 1) if (v.tokens.text.at(i) == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
-            out.stability = .{ .unstable = try c.symbols.intern(std.mem.trim(u8, v.word(i + 2), "\"")) };
-            return;
-        };
+        while (i + 2 < end) : (i += 1) {
+            if (v.tokens.text.at(i) == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
+                out.stability = .{ .unstable = try c.symbols.intern(mem.trim(u8, v.word(i + 2), "\"")) };
+                return;
+            }
+        }
         return c.fault(at, .invalid_attribute, name);
     }
     if (word == known("rustc_builtin_macro")) {
@@ -617,7 +775,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try c.builtins.attributes.tools.put(c.a, v.word(i), {});
         return;
     }
-    if (word == known("macro_use") or word == known("macro_export") or word == known("macro_escape")) {
+    if (word == known(macro_use_word) or word == known(macro_export_word) or word == known("macro_escape")) {
         _ = try c.macroRefused(at, v, @backingInt(t.token(segments[0])), null, false);
     }
     // The old spelling of macro_use on a module; it never took arguments.
@@ -626,8 +784,8 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         out.macro_use = true;
         return;
     }
-    if (word == known("macro_use") or word == known("macro_export")) {
-        if (word == known("macro_use")) {
+    if (word == known(macro_use_word) or word == known(macro_export_word)) {
+        if (word == known(macro_use_word)) {
             if (start == end) {
                 out.macro_use = true;
                 return;
@@ -637,14 +795,22 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             if (target != .item_extern_crate and target != .item_mod) return;
             if (target == .item_mod) return c.fault(at, .invalid_attribute, name);
             var i = start + 1;
-            while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.macro_names.append(c.a, try c.symbols.intern(v.word(i)));
+            while (i < end - 1) : (i += 1) {
+                if (tt.ident(tags[i])) try out.macro_names.append(c.a, try c.symbols.intern(v.word(i)));
+            }
             return;
         }
         out.macro_export = true;
         if (start == end) return;
-        if (out.macro_export and word == known("macro_export") and tags[start] == .l_paren and v.mate(start) == end - 1) {
+        if (out.macro_export and
+            word == known(macro_export_word) and
+            tags[start] == .l_paren and
+            v.mate(start) == end - 1)
+        {
             if (end - start == 2) return;
-            if ((end - start == 3 or (end - start == 4 and tags[start + 2] == .comma)) and eq(v.word(start + 1), "local_inner_macros")) {
+            if ((end - start == 3 or (end - start == 4 and tags[start + 2] == .comma)) and
+                eq(v.word(start + 1), "local_inner_macros"))
+            {
                 out.local_inner_macros = true;
                 return;
             }
@@ -658,10 +824,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             out.procedural = if (word == known("proc_macro")) .function else .attribute;
             return;
         }
-        var helpers: std.ArrayList(ids.Symbol) = .empty;
+        var helpers: ArrayList(ids.Symbol) = .empty;
         var i = start + 2;
         // `, attributes(` stands before them.
-        while (i < end - 1) : (i += 1) if (tt.ident(tags[i]) and i > start + 3) try helpers.append(c.a, v.tokens.text.at(i));
+        while (i < end - 1) : (i += 1) {
+            if (tt.ident(tags[i]) and i > start + 3) try helpers.append(c.a, v.tokens.text.at(i));
+        }
         out.procedural = .{ .derive = .{ .name = try c.symbols.intern(v.word(start + 1)), .helpers = helpers.items } };
         return;
     }
@@ -674,7 +842,8 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     const tag = c.ast(p.buffer).tag(p.node);
     if (tag == .item_struct or tag == .item_enum or tag == .item_union)
         return c.builtins.attributes.unresolved.put(c.a, at, name);
-    if (c.unkeyed.expander != null and (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
+    if (c.unkeyed.expander != null and
+        (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
         return proc.candidate(c, p, at, name);
     if (tag == .item_foreign_mod) {
         const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
@@ -693,9 +862,17 @@ pub fn own(c: *const Crate, at: Place) bool {
     const v = c.view(at.buffer);
     const word = v.tokens.text.at(token);
     const name = v.word(token);
-    if (path.segments.len != 1) return isTool(word) or word == known("blaze") or c.builtins.attributes.tools.contains(name);
+    if (path.segments.len != 1) {
+        return isTool(word) or word == known(blaze) or c.builtins.attributes.tools.contains(name);
+    }
     if (isInert(name) or @import("builtin.zig").deferred(name)) return true;
-    inline for (.{ "cfg_attr", "path", "lang", "prelude_import", "register_tool", "macro_escape", "macro_use", "macro_export", "proc_macro", "proc_macro_attribute", "proc_macro_derive" }) |s| if (word == known(s)) return true;
+    inline for (.{
+        cfg_attr,        path_word,              lang_word,           "prelude_import",
+        "register_tool", "macro_escape",         macro_use_word,      macro_export_word,
+        "proc_macro",    "proc_macro_attribute", "proc_macro_derive",
+    }) |s| {
+        if (word == known(s)) return true;
+    }
     return false;
 }
 
@@ -705,7 +882,7 @@ fn isTool(word: ids.Symbol) bool {
 }
 
 fn isInert(name: Str) bool {
-    return std.mem.startsWith(u8, name, "rustc_") or std.meta.stringToEnum(Inert, name) != null;
+    return mem.startsWith(u8, name, "rustc_") or meta.stringToEnum(Inert, name) != null;
 }
 
 const Inert = enum {
@@ -784,7 +961,7 @@ const Inert = enum {
 
 test "rust.names generated attributes preserve paths, arguments and safety" {
     const testing = std.testing;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
@@ -843,7 +1020,7 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
@@ -868,10 +1045,19 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
     }
     var names: usize = 0;
     for (c.rows.items(.name), c.metadata.items) |name, m| {
-        const given: ?Str = if (eq(c.text(name), "fourth")) "made_out" else if (eq(c.text(name), "fifth")) "given" else null;
+        const given: ?Str = if (eq(c.text(name), "fourth"))
+            "made_out"
+        else if (eq(c.text(name), "fifth"))
+            "given"
+        else
+            null;
         try t.expectEqual(given == null, m.export_name == null);
         if (given) |x| try t.expectEqualStrings(x, c.text(m.export_name.?));
-        if (eq(c.text(name), "SIXTH")) try t.expectEqualStrings("made_at", c.text(m.link_section.?)) else try t.expectEqual(null, m.link_section);
+        if (eq(c.text(name), "SIXTH")) {
+            try t.expectEqualStrings("made_at", c.text(m.link_section.?));
+        } else {
+            try t.expectEqual(null, m.link_section);
+        }
         const expected = if (eq(c.text(name), "first")) "plain" else if (eq(c.text(name), "second")) "made_up" else {
             try t.expectEqual(null, m.link_name);
             continue;
@@ -900,8 +1086,8 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
         if (path.global != .no or path.segments.len != 1) continue;
         const v = c.view(at.buffer);
         const name = v.word(@backingInt(t.token(t.list(path.segments)[0])));
-        const lang = eq(name, "lang");
-        const names = std.meta.stringToEnum(Name, name);
+        const lang = eq(name, lang_word);
+        const names = meta.stringToEnum(Name, name);
         if (!lang and names == null and !eq(name, "rustc_diagnostic_item")) continue;
         if (names) |n| {
             if (seen.contains(n)) continue;
@@ -944,7 +1130,7 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(tt.Symbols);
@@ -963,7 +1149,14 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
         .{ "#[macro_escape(make)] mod m {}", &.{"macro_escape"} },
         .{ "#![register_tool = \"prove\"] fn f(){}", &.{"register_tool"} },
     }) |case| {
-        const c = try @import("crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        const c = try @import("crate.zig").build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = case[0],
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
         try t.expectEqual(case[1].len, c.faults().len);
         for (case[1], c.faults()) |want, fault| try t.expectEqualStrings(want, fault.text);
     }
@@ -977,7 +1170,7 @@ test "rust.names what no path names, or only a procedural macro uses to run, is 
             return source;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(front.Symbols);
@@ -986,7 +1179,12 @@ test "rust.names what no path names, or only a procedural macro uses to run, is 
     const Made = struct { name: Str, text: Str = "", deps: []const usize = &.{}, sees: ?bool = null };
     const crates = [_]Made{
         .{ .name = "used", .text = "pub struct S;" },
-        .{ .name = "macros", .text = "use used::S; #[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
+        .{
+            .name = "macros",
+            .text = "use used::S; #[proc_macro] pub fn build(i: S) -> S { i }",
+            .deps = &.{0},
+            .sees = true,
+        },
         .{ .name = "plain", .text = "fn f() { let _ = used::S; }", .deps = &.{0}, .sees = true },
         .{ .name = "only", .text = "use macros::build;", .deps = &.{1}, .sees = false },
         .{ .name = "above", .text = "extern crate only;", .deps = &.{3}, .sees = false },
@@ -1000,7 +1198,15 @@ test "rust.names what no path names, or only a procedural macro uses to run, is 
         errdefer std.debug.print("{s}\n", .{x.name});
         const deps = try a.alloc(front.Dependency, x.deps.len);
         for (deps, x.deps) |*dep, at| dep.* = .{ .name = crates[at].name, .crate = &built[at] };
-        c.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(@as(u32, @intCast(i))), .name = x.name, .file = x.text, .read = fixture.read, .edition = .rust2021, .deps = deps });
+        c.* = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(@as(u32, @intCast(i))),
+            .name = x.name,
+            .file = x.text,
+            .read = fixture.read,
+            .edition = .rust2021,
+            .deps = deps,
+        });
         if (x.sees) |want| try testing.expectEqual(want, c.sees(built[0].options.id));
     }
 }
@@ -1013,7 +1219,8 @@ test "rust.names a procedural macro is imported by name, and a call waits for it
             return source;
         }
     };
-    const macros = "pub struct S; #[proc_macro] pub fn build(i: S) -> S { i } #[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i } #[proc_macro_derive(Show, attributes(show))] pub fn derive_show(i: S) -> S { i }";
+    const macros =
+        "pub struct S; #[proc_macro] pub fn build(i: S) -> S { i } #[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i } #[proc_macro_derive(Show, attributes(show))] pub fn derive_show(i: S) -> S { i }";
     for ([_]struct { Str, ?Str }{
         .{ "pub use m::{Show, build, wrap}; pub use m::*;", null },
         .{ "#[macro_use] extern crate m;", null },
@@ -1025,16 +1232,31 @@ test "rust.names a procedural macro is imported by name, and a call waits for it
         .{ "use m::wrap; #[wrap] fn f() {}", "wrap" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(front.Symbols);
         try syms.init(a);
         defer syms.deinit();
         const m = try a.create(Crate);
-        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = macros, .read = fixture.read, .edition = .rust2021 });
+        m.* = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "m",
+            .file = macros,
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
         try testing.expectEqual(0, m.faults().len);
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = m }} });
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "sample",
+            .file = case[0],
+            .read = fixture.read,
+            .edition = .rust2021,
+            .deps = &.{.{ .name = "m", .crate = m }},
+        });
         errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
         try testing.expectEqual(@as(usize, @intFromBool(case[1] != null)), c.faults().len);
         if (case[1]) |text| try testing.expectEqualStrings(text, c.faults()[0].text);

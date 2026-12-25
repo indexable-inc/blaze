@@ -14,6 +14,13 @@ const Tag = @import("../rust/syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
 const S = []const u8;
 const I = t.Index;
+const mem = std.mem;
+
+const is_const = "is_const";
+const is_unsafe = "is_unsafe";
+const const_word = "const";
+const unsafe_word = "unsafe";
+const mut_word = "mut ";
 
 /// What becomes of a node. `child` prints its n-th child of the same class.
 pub const Edit = union(enum) { keep, drop, text: S, child: I };
@@ -112,9 +119,11 @@ pub const Render = struct {
     }
 
     fn name(r: *Render, n: I, tok: t.Token) Error!void {
-        if (r.want) |p| if (p.node == n and p.buffer == r.buffer) {
-            r.at = r.out.items.len;
-        };
+        if (r.want) |p| {
+            if (p.node == n and p.buffer == r.buffer) {
+                r.at = r.out.items.len;
+            }
+        }
         try r.word(tok);
     }
 
@@ -147,11 +156,13 @@ pub const Render = struct {
 
     fn list(r: *Render, l: t.List, sep: S) Error!void {
         var some = false;
-        for (r.tree.list(l)) |n| if (!r.gone(n)) {
-            if (some) try r.w(sep);
-            some = true;
-            try r.node(n);
-        };
+        for (r.tree.list(l)) |n| {
+            if (!r.gone(n)) {
+                if (some) try r.w(sep);
+                some = true;
+                try r.node(n);
+            }
+        }
     }
 
     fn count(r: *const Render, l: t.List) usize {
@@ -182,17 +193,19 @@ pub const Render = struct {
 
     fn lines(r: *Render, l: t.List, end: S) Error!void {
         r.depth += 1;
-        for (r.tree.list(l)) |n| if (!r.gone(n)) {
-            try r.line();
-            try r.node(n);
-            try r.w(end);
-        };
+        for (r.tree.list(l)) |n| {
+            if (!r.gone(n)) {
+                try r.line();
+                try r.node(n);
+                try r.w(end);
+            }
+        }
         r.depth -= 1;
         try r.line();
     }
 
     fn eq(r: *const Render, tok: t.Token, s: S) bool {
-        return std.mem.eql(u8, r.view.word(@backingInt(tok)), s);
+        return mem.eql(u8, r.view.word(@backingInt(tok)), s);
     }
 
     /// Tokens nobody parsed, with the crates in them renamed.
@@ -209,18 +222,36 @@ pub const Render = struct {
                 (last == .ident and tag == .str_lit and r.eq(@fromBackingInt(i - 1), "f"));
             const glue = if (spaced and r.modes(i - 1)) r.view.tokens.touchesNext(i - 1) else switch (tag) {
                 .comma, .semi, .dot, .r_paren, .r_bracket, .question => last != .comma,
-                .colon_colon, .l_paren, .l_bracket => tt.ident(last) or last == .bang or last == .colon_colon or last == .gt,
+                .colon_colon, .l_paren, .l_bracket => tt.ident(last) or
+                    last == .bang or
+                    last == .colon_colon or
+                    last == .gt,
                 .bang => tt.ident(last) and i + 1 < tags.len and tags[i + 1] != .eq,
-                else => last == .l_paren or last == .l_bracket or last == .colon_colon or last == .dot or last == .dollar,
+                else => last == .l_paren or
+                    last == .l_bracket or
+                    last == .colon_colon or
+                    last == .dot or
+                    last == .dollar,
             };
             // `$` binds to a name; two other marks stay apart, as `> >=` must.
             if (last != .eof and !glue) try r.w(" ");
             const next: Tag = if (i + 1 < @backingInt(x.end)) tags[i + 1] else .eof;
-            if (tag == .kw_crate) try r.crateWord(i) else if (next == .colon_colon and last != .colon_colon and last != .dot and last != .dollar and r.dependency(i) != null) {
+            if (tag == .kw_crate) {
+                try r.crateWord(i);
+            } else if (next == .colon_colon and
+                last != .colon_colon and
+                last != .dot and
+                last != .dollar and
+                r.dependency(i) != null)
+            {
                 try r.w(r.dependency(i).?);
-            } else if (last != .dot and r.made.contains(.{ .name = r.view.tokens.text.at(i), .context = r.view.tokens.context(i) })) {
+            } else if (last != .dot and
+                r.made.contains(.{ .name = r.view.tokens.text.at(i), .context = r.view.tokens.context(i) }))
+            {
                 try r.local(r.view, @fromBackingInt(i));
-            } else try r.word(@as(t.Token, @fromBackingInt(i)));
+            } else {
+                try r.word(@as(t.Token, @fromBackingInt(i)));
+            }
             last = tag;
         }
     }
@@ -228,7 +259,7 @@ pub const Render = struct {
     fn dependency(r: *const Render, i: u32) ?S {
         const f = r.flat orelse return null;
         for (f.crate.options.deps) |d| {
-            if (std.mem.eql(u8, d.name, r.view.word(i))) return f.home(d.crate.options.id);
+            if (mem.eql(u8, d.name, r.view.word(i))) return f.home(d.crate.options.id);
         }
         return null;
     }
@@ -236,7 +267,10 @@ pub const Render = struct {
     fn crateWord(r: *Render, i: u32) Error!void {
         const f = r.flat orelse return r.w("crate");
         const ctx = @backingInt(r.view.tokens.context(i));
-        const of = if (ctx != 0 and ctx <= f.crate.contexts.items.len) f.crate.contexts.items[ctx - 1].macro.owner() else f.crate.options.id;
+        const of = if (ctx != 0 and ctx <= f.crate.contexts.items.len)
+            f.crate.contexts.items[ctx - 1].macro.owner()
+        else
+            f.crate.options.id;
         try r.w(f.home(of) orelse "::std");
     }
 
@@ -246,8 +280,8 @@ pub const Render = struct {
         if (r.flat != null) {
             const s = r.view.word(@backingInt(r.tree.token(first)));
             for (kept) |k| {
-                if (std.mem.eql(u8, k, s)) break;
-            } else if (!std.mem.startsWith(u8, s, "rustc_")) return;
+                if (mem.eql(u8, k, s)) break;
+            } else if (!mem.startsWith(u8, s, "rustc_")) return;
         }
         try r.w(if (inner) "#![" else "#[");
         if (x.is_unsafe == .yes) try r.w("unsafe(");
@@ -262,16 +296,26 @@ pub const Render = struct {
     }
 
     /// What decides meaning. Lints, documentation and code generation hints go.
-    const kept = [_]S{ "derive", "repr", "default", "non_exhaustive", "no_std", "no_core", "feature", "recursion_limit", "no_implicit_prelude", "macro_use", "macro_export", "lang", "fundamental", "target_feature", "may_dangle", "marker", "const_trait" };
+    const kept = [_]S{
+        "derive",              "repr",           "default",      "non_exhaustive",
+        "no_std",              "no_core",        "feature",      "recursion_limit",
+        "no_implicit_prelude", "macro_use",      "macro_export", "lang",
+        "fundamental",         "target_feature", "may_dangle",   "marker",
+        "const_trait",
+    };
 
     fn attrs(r: *Render, owner: I, l: t.List) Error!void {
-        if (r.flat) |f| if (f.owners.get(.{ .buffer = r.buffer, .node = owner })) |d| {
-            // After cfg_attr. A derive's own output can hold one, in another buffer.
-            for (f.crate.attrs(d)) |p| if (p.buffer == r.buffer) {
-                if (r.tree.tag(p.node) == .attr) try r.attr(p.node, owner == .none);
-            };
-            return;
-        };
+        if (r.flat) |f| {
+            if (f.owners.get(.{ .buffer = r.buffer, .node = owner })) |d| {
+                // After cfg_attr. A derive's own output can hold one, in another buffer.
+                for (f.crate.attrs(d)) |p| {
+                    if (p.buffer == r.buffer) {
+                        if (r.tree.tag(p.node) == .attr) try r.attr(p.node, owner == .none);
+                    }
+                }
+                return;
+            }
+        }
         for (r.tree.list(l)) |n| if (!r.gone(n) and r.tree.tag(n) == .attr) try r.attr(n, owner == .none);
     }
 
@@ -286,6 +330,7 @@ pub const Render = struct {
     }
 
     const Mark = struct { tree: *const t.Tree, view: tt.View, buffer: ids.Buffer };
+
     fn enter(r: *Render, b: ids.Buffer) Mark {
         const m: Mark = .{ .tree = r.tree, .view = r.view, .buffer = r.buffer };
         const c = r.flat.?.crate;
@@ -294,6 +339,7 @@ pub const Render = struct {
         r.buffer = b;
         return m;
     }
+
     fn leave(r: *Render, m: Mark) void {
         r.tree = m.tree;
         r.view = m.view;
@@ -320,11 +366,13 @@ pub const Render = struct {
 
     fn statements(r: *Render, l: t.List, last_semi: bool) Error!void {
         const all = r.tree.list(l);
-        for (all, 0..) |n, i| if (!r.gone(n)) {
-            try r.line();
-            try r.node(n);
-            if (last_semi and i + 1 == all.len and r.tree.tag(n) == .stmt_expr) try r.w(";");
-        };
+        for (all, 0..) |n, i| {
+            if (!r.gone(n)) {
+                try r.line();
+                try r.node(n);
+                if (last_semi and i + 1 == all.len and r.tree.tag(n) == .stmt_expr) try r.w(";");
+            }
+        }
     }
 
     fn block(r: *Render, n: I) Error!void {
@@ -439,10 +487,12 @@ pub const Render = struct {
         const m = r.enter(b);
         defer r.leave(m);
         if (r.tree.tag(n) != .root) return r.node(n);
-        for (r.tree.list(r.tree.as(.root, n).items)) |i| if (!r.gone(i)) {
-            try r.line();
-            try r.node(i);
-        };
+        for (r.tree.list(r.tree.as(.root, n).items)) |i| {
+            if (!r.gone(i)) {
+                try r.line();
+                try r.node(i);
+            }
+        }
     }
 
     fn file(r: *Render, n: I) ?ids.Buffer {
@@ -460,10 +510,12 @@ pub const Render = struct {
     pub fn root(r: *Render) Error!void {
         const x = r.tree.as(.root, .none);
         try r.attrs(.none, x.attrs);
-        for (r.tree.list(x.items)) |n| if (!r.gone(n)) {
-            try r.line();
-            try r.node(n);
-        };
+        for (r.tree.list(x.items)) |n| {
+            if (!r.gone(n)) {
+                try r.line();
+                try r.node(n);
+            }
+        }
         try r.w("\n");
     }
 
@@ -471,7 +523,15 @@ pub const Render = struct {
         try r.attrs(n, x.attrs);
         try r.vis(x.vis);
         if (@hasField(@TypeOf(x), "impl_vis") and x.impl_vis != .none) return error.UnprintableConstruct;
-        if (@hasField(@TypeOf(x), "flags")) try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_const", "const" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_auto", "auto" } });
+        if (@hasField(@TypeOf(x), "flags")) {
+            try r.flags(
+                x.flags,
+                &.{
+                    .{ "is_default", "default" }, .{ is_const, const_word }, .{ is_unsafe, unsafe_word },
+                    .{ "is_safe", "safe" },       .{ "is_auto", "auto" },
+                },
+            );
+        }
         try r.w(keyword);
         try r.name(n, x.name);
         if (@hasField(@TypeOf(x), "generics")) try r.generics(x.generics);
@@ -488,7 +548,14 @@ pub const Render = struct {
         try r.vis(x.vis);
         var said = x.flags;
         said.is_gen = said.is_gen and !said.yields;
-        try r.flags(said, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
+        try r.flags(
+            said,
+            &.{
+                .{ "is_default", "default" }, .{ "is_final", "final" },   .{ is_const, const_word },
+                .{ "is_async", "async" },     .{ "is_gen", "gen" },       .{ is_unsafe, unsafe_word },
+                .{ "is_safe", "safe" },       .{ "is_extern", "extern" },
+            },
+        );
         try r.optWord(x.abi, " ");
         if (x.flags.pure) try r.w("pure ");
         try r.w("fn ");
@@ -544,7 +611,13 @@ pub const Render = struct {
             .attr => try r.attr(n, false),
             .doc, .clause, .condition => {},
             // It prints for rustc.
-            .ty_fails, .ty_maybe, .expr_fail, .expr_before, .expr_within, .expr_handle => return error.UnprintableConstruct,
+            .ty_fails,
+            .ty_maybe,
+            .expr_fail,
+            .expr_before,
+            .expr_within,
+            .expr_handle,
+            => return error.UnprintableConstruct,
             .visibility => |x| switch (x.kind) {
                 .public => try r.w("pub"),
                 .crate => try r.w("pub(crate)"),
@@ -562,11 +635,17 @@ pub const Render = struct {
                 try r.w(" {");
                 r.depth += 1;
                 if (x.inline_ == .inline_) {
-                    for (tr.list(x.items)) |i| if (!r.gone(i)) {
-                        try r.line();
-                        try r.node(i);
-                    };
-                } else if (r.file(n)) |b| try r.module(.none, b) else if (r.flat == null) return error.UnprintableConstruct;
+                    for (tr.list(x.items)) |i| {
+                        if (!r.gone(i)) {
+                            try r.line();
+                            try r.node(i);
+                        }
+                    }
+                } else if (r.file(n)) |b| {
+                    try r.module(.none, b);
+                } else if (r.flat == null) {
+                    return error.UnprintableConstruct;
+                }
                 r.depth -= 1;
                 try r.line();
                 try r.w("}");
@@ -575,7 +654,10 @@ pub const Render = struct {
                 if (r.dependency(@backingInt(x.name))) |p| {
                     // At the file's root the module already has this name.
                     const f = r.flat.?;
-                    const at_root = f.crate.options.id == f.root and x.rename == .none and f.crate.row(f.owners.get(.{ .buffer = r.buffer, .node = n }) orelse return error.InvalidTree).parent.index == 0;
+                    const at_root = f.crate.options.id == f.root and
+                        x.rename == .none and
+                        f.crate.row(f.owners.get(.{ .buffer = r.buffer, .node = n }) orelse
+                            return error.InvalidTree).parent.index == 0;
                     if (at_root) return;
                     try r.vis(x.vis);
                     try r.w("use ");
@@ -594,7 +676,7 @@ pub const Render = struct {
             },
             .item_foreign_mod => |x| {
                 try r.attrs(n, x.attrs);
-                try r.flags(x.flags, &.{.{ "is_unsafe", "unsafe" }});
+                try r.flags(x.flags, &.{.{ is_unsafe, unsafe_word }});
                 try r.w("extern ");
                 try r.optWord(x.abi, " ");
                 try r.w("{");
@@ -637,11 +719,11 @@ pub const Render = struct {
             .item_impl => |x| {
                 try r.attrs(n, x.attrs);
                 try r.vis(x.vis);
-                try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_unsafe", "unsafe" } });
+                try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ is_unsafe, unsafe_word } });
                 try r.w("impl");
                 try r.generics(x.generics);
                 try r.w(" ");
-                try r.flags(x.flags, &.{.{ "is_const", "const" }});
+                try r.flags(x.flags, &.{.{ is_const, const_word }});
                 if (x.flags.is_negative) try r.w("!");
                 if (!r.gone(x.trait)) {
                     try r.pathNode(x.trait, false);
@@ -661,7 +743,11 @@ pub const Render = struct {
                 try r.w(";");
             },
             inline .item_const, .item_static => |x, tag| {
-                try r.header(n, x, if (tag == .item_const) "const " else if (x.flags.is_mut) "static mut " else "static ");
+                try r.header(
+                    n,
+                    x,
+                    if (tag == .item_const) "const " else if (x.flags.is_mut) "static mut " else "static ",
+                );
                 try r.opt(": ", x.ty);
                 try r.opt(" = ", x.value);
                 try r.w(";");
@@ -698,14 +784,16 @@ pub const Render = struct {
                 const whole = x.kind == .simple and x.prefix != .none;
                 if (whole) {
                     const segs = tr.list(tr.as(.path, x.prefix).segments);
-                    if (segs.len == 1) if (r.dependency(@backingInt(tr.token(segs[0])))) |p| {
-                        try r.w(p);
-                        if (x.rename != .none) {
-                            try r.w(" as ");
-                            try r.word(x.rename);
+                    if (segs.len == 1) {
+                        if (r.dependency(@backingInt(tr.token(segs[0])))) |p| {
+                            try r.w(p);
+                            if (x.rename != .none) {
+                                try r.w(" as ");
+                                try r.word(x.rename);
+                            }
+                            return;
                         }
-                        return;
-                    };
+                    }
                 }
                 if (x.prefix != .none) {
                     if (tr.as(.path, x.prefix).segments.len == 0) {
@@ -714,7 +802,9 @@ pub const Render = struct {
                         const p = tr.as(.path, x.prefix);
                         // The separator that follows a one-name prefix makes it a crate path.
                         const segs = tr.list(p.segments);
-                        if (segs.len == 1 and x.kind != .simple and r.dependency(@backingInt(tr.token(segs[0]))) != null)
+                        if (segs.len == 1 and
+                            x.kind != .simple and
+                            r.dependency(@backingInt(tr.token(segs[0]))) != null)
                             try r.w(r.dependency(@backingInt(tr.token(segs[0]))).?)
                         else
                             try r.node(x.prefix);
@@ -767,7 +857,7 @@ pub const Render = struct {
             },
             .bound_trait => |x| {
                 try r.binder(x.binder);
-                try r.flags(x.flags, &.{ .{ "is_const", "const" }, .{ "maybe_const", "[const]" } });
+                try r.flags(x.flags, &.{ .{ is_const, const_word }, .{ "maybe_const", "[const]" } });
                 if (x.flags.maybe) try r.w("?");
                 if (x.flags.negative) try r.w("!");
                 try r.flags(x.flags, &.{.{ "is_async", "async" }});
@@ -794,7 +884,7 @@ pub const Render = struct {
             .field => |x| {
                 try r.attrs(n, x.attrs);
                 try r.vis(x.vis);
-                try r.flags(x.flags, &.{.{ "is_unsafe", "unsafe" }});
+                try r.flags(x.flags, &.{.{ is_unsafe, unsafe_word }});
                 try r.optWord(x.name, ": ");
                 try r.node(x.ty);
                 try r.opt(" = ", x.default);
@@ -809,13 +899,17 @@ pub const Render = struct {
                 try r.attrs(n, x.attrs);
                 try r.w(switch (x.mode) {
                     .rust, .look => "",
-                    .change => "mut ",
+                    .change => mut_word,
                     .keep => "move ",
                 });
                 try r.opt("", x.pat);
                 if (x.ty == .none) {
                     // Closures leave the type out; so does `...`.
-                    if (r.view.tokens.tags[@backingInt(tr.token(n))] == .dot_dot_dot) try r.w("...") else if (x.pat != .none and variadic(r, x.pat)) try r.w(": ...");
+                    if (r.view.tokens.tags[@backingInt(tr.token(n))] == .dot_dot_dot) {
+                        try r.w("...");
+                    } else if (x.pat != .none and variadic(r, x.pat)) {
+                        try r.w(": ...");
+                    }
                 } else try r.wrapped(if (r.gone(x.pat)) "" else ": ", x.ty, "");
             },
             .param_self => |x| {
@@ -828,7 +922,7 @@ pub const Render = struct {
                     try r.w("&");
                     try r.optWord(x.lifetime, " ");
                 }
-                if (x.mutability == .mut) try r.w("mut ");
+                if (x.mutability == .mut) try r.w(mut_word);
                 try r.w("self");
                 if (tr.tag(x.ty) != .ty_self_implicit) try r.wrapped(": ", x.ty, "");
             },
@@ -864,7 +958,7 @@ pub const Render = struct {
             .ty_ref => |x| {
                 try r.w("&");
                 try r.optWord(x.lifetime, " ");
-                if (x.mutability == .mut) try r.w("mut ");
+                if (x.mutability == .mut) try r.w(mut_word);
                 try r.node(x.ty);
             },
             .ty_ptr => |x| try r.wrapped(if (x.mutability == .mut) "*mut " else "*const ", x.ty, ""),
@@ -888,7 +982,7 @@ pub const Render = struct {
             },
             .ty_fn => |x| {
                 try r.binder(x.binder);
-                try r.flags(x.flags, &.{ .{ "is_unsafe", "unsafe" }, .{ "is_extern", "extern" } });
+                try r.flags(x.flags, &.{ .{ is_unsafe, unsafe_word }, .{ "is_extern", "extern" } });
                 try r.optWord(x.abi, " ");
                 if (x.flags.pure) try r.w("pure ");
                 try r.w("fn(");
@@ -908,9 +1002,9 @@ pub const Render = struct {
             .pat_rest => try r.w(".."),
             .pat_never => try r.w("!"),
             .pat_bind => |x| {
-                if (x.flags.is_mut) try r.w("mut ");
+                if (x.flags.is_mut) try r.w(mut_word);
                 if (x.flags.by_ref) try r.w("ref ");
-                if (x.flags.ref_mut) try r.w("mut ");
+                if (x.flags.ref_mut) try r.w(mut_word);
                 try r.binding(n, x.name);
                 try r.opt(" @ ", x.sub);
             },
@@ -927,7 +1021,11 @@ pub const Render = struct {
             .pat_tuple => |x| {
                 // `(..)` and `(a, ..)` have no last comma to keep.
                 const all = tr.list(x.elems);
-                if (r.count(x.elems) == 1 and all.len == 1 and tr.tag(all[0]) == .pat_rest) try r.w("(..)") else try r.tuple(x.elems);
+                if (r.count(x.elems) == 1 and all.len == 1 and tr.tag(all[0]) == .pat_rest) {
+                    try r.w("(..)");
+                } else {
+                    try r.tuple(x.elems);
+                }
             },
             .pat_slice => |x| {
                 try r.w("[");
@@ -979,7 +1077,9 @@ pub const Render = struct {
                 if (r.output(n, x.path)) |out| {
                     const m = r.enter(out.buffer);
                     defer r.leave(m);
-                    if (r.tree.tag(out.node) == .block) return r.statements(r.tree.as(.block, out.node).stmts, x.semi == .yes);
+                    if (r.tree.tag(out.node) == .block) {
+                        return r.statements(r.tree.as(.block, out.node).stmts, x.semi == .yes);
+                    }
                     try r.node(out.node);
                     if (x.semi == .yes) try r.w(";");
                     return;
@@ -1014,7 +1114,7 @@ pub const Render = struct {
                 .raw_mut => "&raw mut ",
             }, x.value, ""),
             .expr_mode => |x| try r.wrapped(switch (x.mode) {
-                .change => "mut ",
+                .change => mut_word,
                 .keep => "move ",
                 .rust, .look => return error.InvalidTree,
             }, x.value, ""),
@@ -1064,7 +1164,7 @@ pub const Render = struct {
             .expr_field => |x| {
                 try r.wrapped("", x.value, ".");
                 const s = r.view.word(@backingInt(x.name));
-                const dot = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+                const dot = mem.indexOfScalar(u8, s, '.') orelse s.len;
                 switch (x.part) {
                     .whole => try r.word(x.name),
                     .first => try r.w(s[0..dot]),
@@ -1149,7 +1249,13 @@ pub const Render = struct {
             },
             .expr_closure => |x| if (x.flags.row) try r.node(x.body) else {
                 try r.binder(x.binder);
-                try r.flags(x.flags, &.{ .{ "is_const", "const" }, .{ "is_static", "static" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_move", "move" } });
+                try r.flags(
+                    x.flags,
+                    &.{
+                        .{ is_const, const_word }, .{ "is_static", "static" }, .{ "is_async", "async" },
+                        .{ "is_gen", "gen" },      .{ "is_move", "move" },
+                    },
+                );
                 try r.w("|");
                 try r.list(x.params, ", ");
                 try r.w("|");
@@ -1206,7 +1312,9 @@ pub const Render = struct {
     fn variadic(r: *const Render, pat: I) bool {
         const tags = r.view.tokens.tags;
         var i: u32 = @backingInt(r.tree.token(pat));
-        while (i < tags.len and tags[i] != .comma and tags[i] != .r_paren and tags[i] != .pipe) : (i += 1) if (tags[i] == .dot_dot_dot) return true;
+        while (i < tags.len and tags[i] != .comma and tags[i] != .r_paren and tags[i] != .pipe) : (i += 1) {
+            if (tags[i] == .dot_dot_dot) return true;
+        }
         return false;
     }
 };
@@ -1298,8 +1406,8 @@ test "reduce.print using, where and effects in one order without losing hidden p
         try T.expectEqual(0, one.tree.faults().len);
         var r: Render = .init(a, &one.tree, first);
         try r.root();
-        try T.expect(std.mem.indexOf(u8, r.out.items, "pure fn g(x: pure fn(T))") != null);
-        try T.expect(std.mem.indexOf(u8, r.out.items, "fn f<T>(x: T) -> T where T: X using alloc: A / { io }") != null);
+        try T.expect(mem.indexOf(u8, r.out.items, "pure fn g(x: pure fn(T))") != null);
+        try T.expect(mem.indexOf(u8, r.out.items, "fn f<T>(x: T) -> T where T: X using alloc: A / { io }") != null);
         const again = try tt.lex(a, syms, r.out.items, .blaze);
         const two = try parse.parse(a, &again.tokens, .file, 0);
         try T.expectEqual(0, two.tree.faults().len);

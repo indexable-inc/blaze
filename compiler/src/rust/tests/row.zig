@@ -33,7 +33,10 @@ const accepted = [_]struct { i32, []const u8 }{
     .{ 8, "fn f()->i32 { pick(._extra + .r#type) }" },
     .{ -7, "fn f()->i32 { pick(-.size) }" },
     .{ 11, "fn f()->i32 { pick(if !(.is_dir) { 11 } else { 2 }) }" },
-    .{ 14, "trait Twice { fn twice(self)->i32; } impl Twice for i32 { fn twice(self)->i32 { self+self } } fn f()->i32 { pick(.size.twice()) }" },
+    .{
+        14,
+        "trait Twice { fn twice(self)->i32; } impl Twice for i32 { fn twice(self)->i32 { self+self } } fn f()->i32 { pick(.size.twice()) }",
+    },
     .{ 12, "fn f()->i32 { pick(.size + One(Point { a: 5 }).map(.a)) }" },
     .{ 7, "fn pass(n:i32)->i32 { n } fn f()->i32 { pass(pick(.size)) }" },
     .{ 18, "fn f()->i32 { let row = 11; pick(row + .size) }" },
@@ -68,6 +71,12 @@ test "rust.ext_row a field argument to a non-callable parameter is a type mismat
         \\fn integer(n: i32) -> i32 { n }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { integer(.size) }
     ;
-    const got = if (rust.compile.single(arena.allocator(), source, null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
-    try std.testing.expectEqualStrings("mismatched_types", got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
+    const got = if (rust.compile.single(arena.allocator(), source, null, &out)) |_|
+        "accepted"
+    else |err|
+        out.fault orelse @errorName(err);
+    try std.testing.expectEqualStrings(
+        "mismatched_types",
+        got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len],
+    );
 }

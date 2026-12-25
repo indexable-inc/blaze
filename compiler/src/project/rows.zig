@@ -110,7 +110,10 @@ pub const Rows = struct {
 
     pub fn hint(self: *const Rows, w: *std.Io.Writer, json: bool, ci: bool) !void {
         if (json or ci or self.total <= 20) return;
-        try w.print("hint: blaze eval 'project.check().where(.code == \"{s}\")' filters these; blaze repl keeps the session\n", .{self.best});
+        try w.print(
+            "hint: blaze eval 'project.check().where(.code == \"{s}\")' filters these; blaze repl keeps the session\n",
+            .{self.best},
+        );
     }
 };
 
@@ -127,7 +130,10 @@ test "project hint counts diagnostics across codes and stays silent for JSON and
     try rows.hint(&out.writer, false, true);
     try t.expectEqual(0, out.written().len);
     try rows.hint(&out.writer, false, false);
-    try t.expectEqualStrings("hint: blaze eval 'project.check().where(.code == \"E0308\")' filters these; blaze repl keeps the session\n", out.written());
+    try t.expectEqualStrings(
+        "hint: blaze eval 'project.check().where(.code == \"E0308\")' filters these; blaze repl keeps the session\n",
+        out.written(),
+    );
 }
 
 test "project fix trials share the run limit across files" {

@@ -80,8 +80,13 @@ pub fn Walk(comptime Context: type) type {
                     const p = ts.get(bound).is_projection;
                     if (p.term.sort != .ty or !ts.flags(p.term.term()).has_alias) continue;
                     const named = try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } });
-                    // The hidden type itself would answer with this same bound. Its value is in the caller's parameters.
-                    const known = try (Known{ .ts = ts, .hidden = try fold.subst(ts, x.hidden, s.args), .value = x.value }).visit(try fold.subst(ts, named, s.args));
+                    // The hidden type itself would answer with this same bound. Its value is in the caller's
+                    // parameters.
+                    const known = try (Known{
+                        .ts = ts,
+                        .hidden = try fold.subst(ts, x.hidden, s.args),
+                        .value = x.value,
+                    }).visit(try fold.subst(ts, named, s.args));
                     try s.pair(p.term.term(), try s.context.normalized(known, .no_args));
                 }
             }
@@ -91,6 +96,7 @@ pub fn Walk(comptime Context: type) type {
             const List = struct {
                 a: std.mem.Allocator,
                 out: std.ArrayList(T) = .empty,
+
                 pub fn visit(l: *@This(), x: T) anyerror!T {
                     try l.out.append(l.a, x);
                     return x;
@@ -107,6 +113,7 @@ const Known = struct {
     ts: ty.Types,
     hidden: T,
     value: T,
+
     pub fn visit(k: Known, t: T) anyerror!T {
         if (t == k.hidden) return k.value;
         return if (k.ts.flags(t).has_alias) fold.mapChildren(k.ts, t, k) else t;

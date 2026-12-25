@@ -12,6 +12,9 @@ const Budget = @import("../../../fast/budget.zig").Budget;
 const work = @import("../../../fast/work_pool.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+const heap = std.heap;
+const math = std.math;
+const mem = std.mem;
 
 /// Every way in which a type, trait or impl of a program could reach an instance that does not name it.
 const shared =
@@ -53,7 +56,7 @@ const middle =
 const whole = 10 + 21 + 1 + 50 + 3 + 41 + 6 + 31;
 
 const Library = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: heap.ArenaAllocator,
     front: session.Session,
     db: session.Database,
     /// The crates that programs use beside the library, `middle` first, and what they share about them.
@@ -86,10 +89,22 @@ const Library = struct {
 
     fn addBeside(l: *Library, source: S) !void {
         const a = l.arena.allocator();
-        var front: session.Session = try .init(a, try std.mem.concat(a, *const names.Crate, &.{ l.front.crates.items, l.beside.items }));
+        var front: session.Session = try .init(
+            a,
+            try mem.concat(a, *const names.Crate, &.{ l.front.crates.items, l.beside.items }),
+        );
         front.base = &l.db;
         var none: mono.Product = .{};
-        try l.beside.append(a, try compile.add(&front, source, &none, .rust2024, try a.dupe(names.Dependency, &.{.{ .name = "entry", .crate = l.front.crates.items[0] }})));
+        try l.beside.append(
+            a,
+            try compile.add(
+                &front,
+                source,
+                &none,
+                .rust2024,
+                try a.dupe(names.Dependency, &.{.{ .name = "entry", .crate = l.front.crates.items[0] }}),
+            ),
+        );
     }
 
     fn deinit(l: *Library) void {
@@ -101,35 +116,67 @@ const Library = struct {
     fn program(l: *Library, a: A, source: S, product: *mono.Product) !void {
         return l.measured(a, source, product, null);
     }
+
     fn measured(l: *Library, a: A, source: S, product: *mono.Product, coverage: ?*mono.Coverage) !void {
         const library = l.front.crates.items[0];
         const n = l.beside.items.len;
-        var front: session.Session = try .init(a, try std.mem.concat(a, *const names.Crate, &.{ &.{library}, l.beside.items }));
+        var front: session.Session = try .init(
+            a,
+            try mem.concat(a, *const names.Crate, &.{ &.{library}, l.beside.items }),
+        );
         front.base = &l.db;
         if (l.common) |of| {
             front.common = .{ .of = of, .own = .full };
             for (l.beside.items) |c| front.common.?.own.unset(@backingInt(c.options.id));
         }
         if (l.unused) |none| try front.crates.appendNTimes(a, none, session.most_crates - 1 - front.crates.items.len);
-        const text = try std.mem.concat(a, u8, &.{ "#![feature(coroutines,extern_types,negative_impls,specialization)] #![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
-        const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
+        const text = try mem.concat(
+            a,
+            u8,
+            &.{
+                "#![feature(coroutines,extern_types,negative_impls,specialization)] #![no_main] use entry::*; ",
+                if (n != 0) "use middle::*; " else "",
+                "struct L(i32); ",
+                source,
+                " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }",
+            },
+        );
+        const root = try compile.add(
+            &front,
+            text,
+            product,
+            .rust2024,
+            (&[_]names.Dependency{
+                .{ .name = "entry", .crate = library },
+                .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library },
+            })[0..@min(2, n + 1)],
+        );
         var db = try front.queries(1);
         // As in a score: the program frees what it has read.
         const judged = try a.alloc(bool, db.offsets.len);
         @memset(judged, false);
         var waiting: @TypeOf(db.passing.?).Memory = .init(t.allocator);
         defer waiting.deinit();
-        if (l.pool == null) db.passing = .{ .until = .{ .readers = .{ .memory = &waiting, .judged = judged, .programs = 1 } } };
+        if (l.pool == null) {
+            db.passing = .{ .until = .{ .readers = .{ .memory = &waiting, .judged = judged, .programs = 1 } } };
+        }
         var q = db.worker(a, 0);
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.
         q.buildIndex() catch |err| if (err != error.Reported) return err;
         if (coverage) |c| c.* = .{ .root = root.options.id };
-        return mono.fromDatabase(a, &db, root, l.pool, product, if (coverage) |c| .{ .backing = t.allocator, .coverage = c } else null);
+        return mono.fromDatabase(
+            a,
+            &db,
+            root,
+            l.pool,
+            product,
+            if (coverage) |c| .{ .backing = t.allocator, .coverage = c } else null,
+        );
     }
 
     fn expect(l: *Library, source: S, expected: i32) !void {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var product: mono.Product = .{ .compare = true };
@@ -147,9 +194,11 @@ const Library = struct {
 
     fn count(store: *record.Store) usize {
         var n: usize = 0;
-        for (store.variants.items) |v| for (&v.shards) |*s| {
-            n += s.made.count();
-        };
+        for (store.variants.items) |v| {
+            for (&v.shards) |*s| {
+                n += s.made.count();
+            }
+        }
         return n;
     }
 };
@@ -167,16 +216,22 @@ test "rust.mono an impl of a program changes no instance that the library owns" 
         .{ "impl Rank for L { fn rank(&self)->i32 {self.0} } fn f()->i32{rank(L(100))+each()}", 100 + each },
         .{ "impl Size for L { fn size(&self)->i32 {self.0} } fn f()->i32{size(L(100))+each()}", 100 + each },
         .{ "impl<'a> Size for &'a L { fn size(&self)->i32 {self.0} } fn f()->i32{size(&L(100))+each()}", 100 + each },
-        .{ "impl Size for Own<L> { fn size(&self)->i32 {self.0.0} } fn f()->i32{size(Own(L(100)))+each()}", 100 + each },
+        .{
+            "impl Size for Own<L> { fn size(&self)->i32 {self.0.0} } fn f()->i32{size(Own(L(100)))+each()}",
+            100 + each,
+        },
         .{ "impl !Plain for L {} fn f()->i32{let l=L(100); l.0+each()}", 100 + each },
-        .{ "trait Mine { fn mine(&self)->i32; } impl<T:Size> Mine for T { fn mine(&self)->i32 {self.size()} } fn f()->i32{hidden().mine()+each()}", 2 + each },
+        .{
+            "trait Mine { fn mine(&self)->i32; } impl<T:Size> Mine for T { fn mine(&self)->i32 {self.size()} } fn f()->i32{hidden().mine()+each()}",
+            2 + each,
+        },
         .{ "fn f()->i32{rank(L(1))+plain(L(2))+each()}", 7 + each },
-    }) |row| rows.check(l.expect(try std.mem.concat(l.arena.allocator(), u8, &.{ local, row[0] }), row[1]));
+    }) |row| rows.check(l.expect(try mem.concat(l.arena.allocator(), u8, &.{ local, row[0] }), row[1]));
     try rows.end();
 }
 
 test "rust.mono programs share the instances of the crates that all of them use, and nothing of their own" {
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     // With no room each program makes the records again.
     for ([_]usize{ 1 << 30, 0 }) |room| {
         var l: Library = undefined;
@@ -192,8 +247,14 @@ test "rust.mono programs share the instances of the crates that all of them use,
         for ([_]struct { S, i32 }{
             .{ "fn f()->i32{middle()}", whole },
             .{ "impl Size for L { fn size(&self)->i32 {self.0} } fn f()->i32{near(L(100))+middle()}", 100 + whole },
-            .{ "impl Size for L { fn size(&self)->i32 {self.0+1} } impl Near for L { fn near(&self)->i32 {7} } fn f()->i32{near(L(100))+size(L(1))+middle()}", 9 + whole },
-            .{ "impl Rank for Own<L> { fn rank(&self)->i32 {self.0.0} } fn f()->i32{rank(Own(L(60)))+middle()}", 60 + whole },
+            .{
+                "impl Size for L { fn size(&self)->i32 {self.0+1} } impl Near for L { fn near(&self)->i32 {7} } fn f()->i32{near(L(100))+size(L(1))+middle()}",
+                9 + whole,
+            },
+            .{
+                "impl Rank for Own<L> { fn rank(&self)->i32 {self.0.0} } fn f()->i32{rank(Own(L(60)))+middle()}",
+                60 + whole,
+            },
         }) |row| rows.check(l.expect(row[0], row[1]));
         try t.expectEqual(before, Library.count(store));
         try rows.end();
@@ -204,7 +265,7 @@ test "rust.mono programs share the instances of the crates that all of them use,
 test "rust.mono threads make the instances of a program, and number them as one does" {
     const lease = try work.acquirePool(t.io, 4);
     defer lease.release();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // More instances of the program than are made one by one, a constant, a closure, an address and one more wave.
@@ -216,8 +277,17 @@ test "rust.mono threads make the instances of a program, and number them as one 
         \\fn a6()->i32{let g:fn()->i32=a5; g()} fn a7()->i32{one(Own(1i32))} fn a8()->i32{one(G(G(1u8)))} fn a9()->i32{each()}
         \\fn f()->i32{a0()+a1()+a2()+a3()+a4()+a5()+a6()+a7()+a8()+a9()}
     ;
-    const value = (2 + 1 + 11) + (3 + 1 + 11) + (2 + 2 + 11) + (3 + 2 + 11) + 3 + 2 + 2 + (5 + 1 + 11) + (3 + 3 + 11) + each;
-    var images: [2][]const u8 = undefined;
+    const value = (2 + 1 + 11) +
+        (3 + 1 + 11) +
+        (2 + 2 + 11) +
+        (3 + 2 + 11) +
+        3 +
+        2 +
+        2 +
+        (5 + 1 + 11) +
+        (3 + 3 + 11) +
+        each;
+    var images: [2]S = undefined;
     for (&images, [_]?*work.WorkPool{ null, lease.pool }) |*to, pool| {
         var l: Library = undefined;
         try l.init(shared, 8);
@@ -234,13 +304,15 @@ test "rust.mono threads make the instances of a program, and number them as one 
 // Reduced from a score of many crates. An impl for a refused type could be one for any type, so a search in a program
 // with such an impl fails, and the record of the failure does not name the crate that has it.
 test "rust.mono what fails in one program is made again in the next" {
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     var l: Library = undefined;
     try l.init(shared, 4);
     defer l.deinit();
     try l.addMiddle(middle, &budget, 1 << 30);
-    try l.addBeside("#![feature(no_core,specialization)] #![no_core] use entry::*; struct G<T>(T); type Bad=G; impl Size for Bad { fn size(&self)->i32 {0} }");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    try l.addBeside(
+        "#![feature(no_core,specialization)] #![no_core] use entry::*; struct G<T>(T); type Bad=G; impl Size for Bad { fn size(&self)->i32 {0} }",
+    );
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var product: mono.Product = .{};
     try t.expectError(error.Reported, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
@@ -250,16 +322,20 @@ test "rust.mono what fails in one program is made again in the next" {
 
 // A crate can be a dependency of many programs and the root of none, so a dependent has to say what is wrong with it.
 test "rust.mono every program on a shared layer reports the borrows that are wrong in a crate that it shares" {
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     // With room the second program finds the record of the failure, and without it finds the fault again.
     for ([_]usize{ 1 << 30, 0 }) |room| {
         var l: Library = undefined;
         try l.init(shared, 4);
         defer l.deinit();
-        try l.addMiddle("#![feature(no_core,specialization)] #![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}", &budget, room);
+        try l.addMiddle(
+            "#![feature(no_core,specialization)] #![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}",
+            &budget,
+            room,
+        );
         for (0..2) |_| {
             try l.expect("fn f()->i32{sound()}", 4);
-            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            var arena = heap.ArenaAllocator.init(t.allocator);
             defer arena.deinit();
             var product: mono.Product = .{};
             try t.expectError(error.FlowFault, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
@@ -268,7 +344,7 @@ test "rust.mono every program on a shared layer reports the borrows that are wro
 }
 
 test "rust.mono a recorded move fault points at the second use" {
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     for ([_]usize{ 1 << 30, 0 }) |room| {
         var l: Library = undefined;
         try l.init(shared, 4);
@@ -285,7 +361,7 @@ test "rust.mono a recorded move fault points at the second use" {
         , &budget, room);
         const crates = [_]*const names.Crate{ l.front.crates.items[0], l.beside.items[0] };
         for (0..2) |_| {
-            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            var arena = heap.ArenaAllocator.init(t.allocator);
             defer arena.deinit();
             var product: mono.Product = .{};
             var coverage: mono.Coverage = undefined;
@@ -317,12 +393,16 @@ test "rust.mono the last crate that has a number can use a function that the com
 // first to evaluate the constant in the type, so the program's answer had words in the lane's memory. `t.allocator`
 // fills what is freed.
 test "rust.mono what a refused constant says outlives the lane that evaluated it" {
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     var l: Library = undefined;
     try l.init(shared, 4);
     defer l.deinit();
-    try l.addMiddle("#![feature(no_core,specialization)] #![no_core] use entry::*; const BAD:usize=1u8; pub fn holds()->i32{ let x:&[u8;BAD]; 1 }", &budget, 1 << 30);
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    try l.addMiddle(
+        "#![feature(no_core,specialization)] #![no_core] use entry::*; const BAD:usize=1u8; pub fn holds()->i32{ let x:&[u8;BAD]; 1 }",
+        &budget,
+        1 << 30,
+    );
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var found: [2]mono.Coverage = undefined;
@@ -333,18 +413,31 @@ test "rust.mono what a refused constant says outlives the lane that evaluated it
     for (found) |coverage| {
         errdefer for (coverage.failures.items) |f| std.debug.print("{t} {s} {?}\n", .{ f.step, f.reason, f.why });
         try t.expectEqual(1, coverage.failures.items.len);
-        for (coverage.failures.items) |f| try t.expectEqualStrings("mismatched_types u8", l.front.symbols.get((f.why orelse return error.NoCause).reason));
+        for (coverage.failures.items) |f| {
+            try t.expectEqualStrings(
+                "mismatched_types u8",
+                l.front.symbols.get((f.why orelse return error.NoCause).reason),
+            );
+        }
     }
 }
 
 // Reduced from tokio's semaphore: the function of a coroutine has the name of the coroutine's owner, and a record can
 // name it to a lane that never met the coroutine. With no room each instance gets such a lane.
 test "rust.mono a coroutine's functions are found by the name that a record has" {
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     var l: Library = undefined;
-    try l.init(@import("coroutine.zig").prelude ++ "struct Sem; impl Sem { async fn get<T>(&self,x:T)->T {Tick(1).await; x} } async fn free<T>(x:T)->T {x} pub fn wait<T>(x:T)->T {run(free(run(Sem.get(x))))}", 4);
+    try l.init(
+        @import("coroutine.zig").prelude ++
+            "struct Sem; impl Sem { async fn get<T>(&self,x:T)->T {Tick(1).await; x} } async fn free<T>(x:T)->T {x} pub fn wait<T>(x:T)->T {run(free(run(Sem.get(x))))}",
+        4,
+    );
     defer l.deinit();
-    try l.addMiddle("#![feature(no_core,specialization)] #![no_core] use entry::*; pub struct M(pub i32); pub fn middle()->i32 {wait(M(8)).0}", &budget, 0);
+    try l.addMiddle(
+        "#![feature(no_core,specialization)] #![no_core] use entry::*; pub struct M(pub i32); pub fn middle()->i32 {wait(M(8)).0}",
+        &budget,
+        0,
+    );
     try l.expect("fn f()->i32{middle()}", 8);
 }
 
@@ -354,12 +447,16 @@ test "rust.mono a record can name a function by a foreign static" {
     const builtin = @import("builtin");
     const label = (if (builtin.os.tag == .macos) "_" else "") ++ "mark";
     const code = if (builtin.cpu.arch == .aarch64) "\"mov w0, #9\"" else "\"mov eax, 9\"";
-    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var budget: Budget = .init(t.allocator, math.maxInt(usize));
     var l: Library = undefined;
     try l.init(shared, 4);
     defer l.deinit();
-    try l.addMiddle("#![feature(no_core,rustc_attrs)] #![no_core] use entry::*; #[rustc_builtin_macro] macro_rules! global_asm{()=>{}} global_asm!(\".text\", \".globl " ++ label ++ "\", \".p2align 4\", \"" ++ label ++ ":\", " ++ code ++ ", \"ret\"); " ++
-        "unsafe extern \"C\" { static mark:u8; #[link_name=\"mark\"] fn call()->i32; } pub fn at_mark()->usize { &raw const mark as usize } pub fn middle()->i32 { (at_mark() & 3) as i32 + unsafe{call()} }", &budget, 1 << 30);
+    try l.addMiddle(
+        "#![feature(no_core,rustc_attrs)] #![no_core] use entry::*; #[rustc_builtin_macro] macro_rules! global_asm{()=>{}} global_asm!(\".text\", \".globl " ++ label ++ "\", \".p2align 4\", \"" ++ label ++ ":\", " ++ code ++ ", \"ret\"); " ++
+            "unsafe extern \"C\" { static mark:u8; #[link_name=\"mark\"] fn call()->i32; } pub fn at_mark()->usize { &raw const mark as usize } pub fn middle()->i32 { (at_mark() & 3) as i32 + unsafe{call()} }",
+        &budget,
+        1 << 30,
+    );
     for (0..2) |_| try l.expect("fn f()->i32{let n=at_mark(); if n==0 {0} else {middle()}}", 9);
 }
 
@@ -430,7 +527,7 @@ test "rust.mono unsigned range next lowers from a cached library instance" {
     const source = "fn f()->i32{first()}";
     try l.expect(source, 7);
     try t.expect(try l.made() != 0);
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var product: mono.Product = .{};
     try l.program(arena.allocator(), source, &product);

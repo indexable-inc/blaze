@@ -27,7 +27,12 @@ fn unmarked(tree: *const syntax.Tree, node: syntax.Index) syntax.Index {
 
 // A terminator carries the call's origin for all its operands. Only use
 // that origin when the moved local identifies one written argument.
-fn moveSite(tree: *const syntax.Tree, view: tt.View, node: syntax.Index, name: @import("../rust/ids.zig").Symbol) ?syntax.Index {
+fn moveSite(
+    tree: *const syntax.Tree,
+    view: tt.View,
+    node: syntax.Index,
+    name: @import("../rust/ids.zig").Symbol,
+) ?syntax.Index {
     const tag = tree.tag(node);
     if (tag == .expr_assign) return tree.as(.expr_assign, node).rhs;
     if (tag == .stmt_let) return tree.as(.stmt_let, node).pat;
@@ -37,7 +42,10 @@ fn moveSite(tree: *const syntax.Tree, view: tt.View, node: syntax.Index, name: @
     var found: ?syntax.Index = null;
     const receiver = tag == .expr_method;
     for (0..args.len + @as(usize, @intFromBool(receiver))) |i| {
-        const arg = if (receiver and i == 0) tree.as(.expr_method, node).receiver else args[i - @as(usize, @intFromBool(receiver))];
+        const arg = if (receiver and i == 0)
+            tree.as(.expr_method, node).receiver
+        else
+            args[i - @as(usize, @intFromBool(receiver))];
         const value = unmarked(tree, arg);
         if (view.tokens.text.at(@backingInt(tree.token(value))) != name) continue;
         if (found != null) return null;
@@ -46,7 +54,15 @@ fn moveSite(tree: *const syntax.Tree, view: tt.View, node: syntax.Index, name: @
     return found;
 }
 
-fn edit(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, file: S, bytes: S, size: u64) ![]const check.Fix {
+fn edit(
+    a: A,
+    tree: *const syntax.Tree,
+    view: tt.View,
+    node: syntax.Index,
+    file: S,
+    bytes: S,
+    size: u64,
+) ![]const check.Fix {
     var value = unmarked(tree, node);
     var changes = false;
     // Binding initialization can be attributed to either side of the let.
@@ -61,7 +77,9 @@ fn edit(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, file:
             changes = tree.as(.pat_bind, binding.pat).flags.is_mut;
             break;
         }
-        if (tree.tag(parent) == .expr_assign and unmarked(tree, tree.as(.expr_assign, parent).rhs) == value) changes = true;
+        if (tree.tag(parent) == .expr_assign and unmarked(tree, tree.as(.expr_assign, parent).rhs) == value) {
+            changes = true;
+        }
         if (tree.tag(parent) == .expr_mode) {
             const mode = tree.as(.expr_mode, parent);
             if (mode.mode == .change and mode.value == value) changes = true;
@@ -83,22 +101,42 @@ fn edit(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, file:
     }
     // Parsing a receiver on its own would swallow a following method.
     // Fields have an explicit last token even in a row closure like .name.
-    const last = if (tag == .expr_field) @backingInt(tree.as(.expr_field, value).name) else if (tag == .expr_path) first else blk: {
+    const last = if (tag == .expr_field)
+        @backingInt(tree.as(.expr_field, value).name)
+    else if (tag == .expr_path)
+        first
+    else blk: {
         var parsed = try @import("../rust/syntax/parse.zig").parse(a, &view.tokens, .expr, first);
         defer parsed.tree.deinit(a);
-        if (parsed.node == .none or parsed.tree.tag(parsed.node) != tag or parsed.remainder != null or parsed.end <= first) return &.{};
+        if (parsed.node == .none or
+            parsed.tree.tag(parsed.node) != tag or
+            parsed.remainder != null or
+            parsed.end <= first)
+        {
+            return &.{};
+        }
         break :blk parsed.end - 1;
     };
     const start: usize = starts.at(first);
-    const end = @as(usize, starts.at(last)) + view.word(last).len + @as(usize, if (view.tokens.tags[last] == .raw_ident) 2 else 0);
+    const end = @as(usize, starts.at(last)) + view.word(last).len + @as(
+        usize,
+        if (view.tokens.tags[last] == .raw_ident) 2 else 0,
+    );
     if (start >= end or end > bytes.len) return &.{};
     const before = bytes[start..end];
-    const text = if (deref) try std.fmt.allocPrint(a, "({s}).clone()", .{before}) else try std.fmt.allocPrint(a, "{s}.clone()", .{before});
+    const text = if (deref)
+        try std.fmt.allocPrint(a, "({s}).clone()", .{before})
+    else
+        try std.fmt.allocPrint(a, "{s}.clone()", .{before});
     const edits = try a.alloc(check.Edit, 1);
     edits[0] = .{ .file = file, .start = start, .end = end, .text = text };
     const fixes = try a.alloc(check.Fix, 1);
     fixes[0] = .{
-        .name = try std.fmt.allocPrint(a, "clone {s} ({d} bytes inline){s}", .{ before, size, if (changes) ", changes affect only the copy" else "" }),
+        .name = try std.fmt.allocPrint(a, "clone {s} ({d} bytes inline){s}", .{
+            before,
+            size,
+            if (changes) ", changes affect only the copy" else "",
+        }),
         .kind = if (changes) .choice else .sure,
         .edits = edits,
     };
@@ -167,7 +205,10 @@ test "cell clone requires proof and edits the move instead of the later use" {
         const site: check.Site = .{ .crate = &c, .place = .{ .buffer = @fromBackingInt(0), .node = later } };
         var f: check.Fault = .{ .at = site, .state = .wrong, .reason = "moved", .cause = .{ .flow = .moved } };
         try t.expectEqual(0, (try propose(a, f, src)).len);
-        f.copy = .{ .origin = .{ .place = .{ .buffer = site.place.buffer, .node = init }, .token = tree.token(init) }, .size = 1 };
+        f.copy = .{
+            .origin = .{ .place = .{ .buffer = site.place.buffer, .node = init }, .token = tree.token(init) },
+            .size = 1,
+        };
         f.certain = true;
         var rows: @import("rows.zig").Rows = .{ .a = a };
         var out = std.Io.Writer.Allocating.init(a);

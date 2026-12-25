@@ -11,6 +11,8 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Fault = rust.items.Fault;
 const hash = std.hash.Wyhash.hash;
+const heap = std.heap;
+const mem = std.mem;
 
 /// A refusal whose cause we lost. The plan lists the crates that have one.
 pub const unexplained = "uses a refused item";
@@ -46,22 +48,25 @@ pub const Keys = struct {
         if (k.made[crate] != null) return;
         const c = k.crates[crate];
         const out = try k.a.alloc(u64, c.rows.len);
-        var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var scratch = heap.ArenaAllocator.init(heap.smp_allocator);
         defer scratch.deinit();
-        var header = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var header = heap.ArenaAllocator.init(heap.smp_allocator);
         defer header.deinit();
         var twins: std.AutoHashMapUnmanaged(u64, u32) = .empty;
         try twins.ensureTotalCapacity(scratch.allocator(), @intCast(c.rows.len));
         for (c.rows.items(.kind), c.rows.items(.parent), c.rows.items(.name), out, 0..) |kind, parent, name, *key, i| {
             const above = if (parent == Def.none) hash(0, c.options.name) else out[parent.index];
-            const text = if (kind == .impl) try implHeader(header.allocator(), c, c.rows.get(i).place) else c.text(name);
+            const text = if (kind == .impl)
+                try implHeader(header.allocator(), c, c.rows.get(i).place)
+            else
+                c.text(name);
             var h = hash(hash(above, @tagName(kind)), text);
             _ = header.reset(.retain_capacity);
             // Items under one name, such as the closures of one function, are told apart by their order.
             const twin = twins.getOrPutAssumeCapacity(h);
             if (!twin.found_existing) twin.value_ptr.* = 0 else {
                 twin.value_ptr.* += 1;
-                h = hash(h, std.mem.asBytes(twin.value_ptr));
+                h = hash(h, mem.asBytes(twin.value_ptr));
             }
             key.* = h;
         }
@@ -76,7 +81,11 @@ pub const Keys = struct {
         const c = k.crates[f.def.crate];
         const item = c.row(f.def);
         const node = c.ast(item.place.buffer).get(item.place.node);
-        return std.fmt.allocPrint(a, "{s} ({t}/{t})", .{ c.options.symbols.get(f.reason), item.kind, std.meta.activeTag(node) });
+        return std.fmt.allocPrint(a, "{s} ({t}/{t})", .{
+            c.options.symbols.get(f.reason),
+            item.kind,
+            std.meta.activeTag(node),
+        });
     }
 
     /// What a row says whose item uses one that was refused before. Names have their own rows, in this
@@ -128,15 +137,30 @@ pub const Keys = struct {
         const order = try scratch.alloc(u32, sums.count());
         defer scratch.free(order);
         for (order, 0..) |*x, i| x.* = @intCast(i);
-        std.mem.sortUnstable(u32, order, sums.values(), struct {
+        mem.sortUnstable(u32, order, sums.values(), struct {
             fn before(values: @TypeOf(sums.values()), x: u32, y: u32) bool {
-                return if (values[x].instructions != values[y].instructions) values[x].instructions > values[y].instructions else x < y;
+                return if (values[x].instructions != values[y].instructions)
+                    values[x].instructions > values[y].instructions
+                else
+                    x < y;
             }
         }.before);
         for (order[0..@min(ledger.Cost.kept, order.len)]) |i| {
             const unit, const sum = .{ sums.keys()[i], sums.values()[i] };
-            const at = try bodies.excerpt(k.crates[unit.def.crate], k.crates[unit.def.crate].row(unit.def).place, null, .{});
-            try out.append(a, .{ .rung = unit.rung, .path = try k.path(a, unit.def), .file = try a.dupe(u8, at.path), .line = at.line, .instructions = sum.instructions, .n = sum.n });
+            const at = try bodies.excerpt(
+                k.crates[unit.def.crate],
+                k.crates[unit.def.crate].row(unit.def).place,
+                null,
+                .{},
+            );
+            try out.append(a, .{
+                .rung = unit.rung,
+                .path = try k.path(a, unit.def),
+                .file = try a.dupe(u8, at.path),
+                .line = at.line,
+                .instructions = sum.instructions,
+                .n = sum.n,
+            });
         }
     }
 
@@ -154,7 +178,7 @@ pub const Keys = struct {
         try w.writeAll("::");
         if (item.kind == .impl) {
             const text = try implHeader(a, c, item.place);
-            return w.print("<{s}>", .{text[0 .. std.mem.indexOf(u8, text, " where ") orelse text.len]});
+            return w.print("<{s}>", .{text[0 .. mem.indexOf(u8, text, " where ") orelse text.len]});
         }
         const name = c.text(item.name);
         if (name.len != 0) try w.writeAll(name) else try w.print("{{{t}}}", .{item.kind});
@@ -164,6 +188,6 @@ pub const Keys = struct {
 fn implHeader(a: A, c: *const Crate, place: rust.defs.Place) !S {
     const view = c.view(place.buffer);
     const start = @backingInt(c.ast(place.buffer).token(place.node));
-    const end = std.mem.indexOfScalarPos(rust.tokens.Tag, view.tokens.tags, start, .l_brace) orelse start + 1;
+    const end = mem.indexOfScalarPos(rust.tokens.Tag, view.tokens.tags, start, .l_brace) orelse start + 1;
     return @import("../rust/names/builtin.zig").stringify(a, view, start, @intCast(end));
 }

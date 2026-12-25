@@ -13,6 +13,7 @@ const Def = ids.Def;
 const S = []const u8;
 const A = std.mem.Allocator;
 const W = std.Io.Writer;
+const mem = std.mem;
 
 pub const Record = struct {
     file: S,
@@ -25,10 +26,10 @@ pub const Record = struct {
     traits: ?S = null,
 
     pub fn before(_: void, x: Record, y: Record) bool {
-        return switch (std.mem.order(u8, x.file, y.file)) {
+        return switch (mem.order(u8, x.file, y.file)) {
             .lt => true,
             .gt => false,
-            .eq => if (x.line != y.line) x.line < y.line else std.mem.lessThan(u8, x.rust, y.rust),
+            .eq => if (x.line != y.line) x.line < y.line else mem.lessThan(u8, x.rust, y.rust),
         };
     }
 
@@ -49,13 +50,22 @@ pub fn describe(a: A, dir: S, q: *Worker, d: Def) !Record {
     const spot = try c.find(place, null) orelse return error.MissingSourceLocation;
     if (q.kind(d) == .macro) {
         const prefix: S = if (q.node(d) == .item_macro_rules) "macro_rules!" else "macro";
-        return .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = try std.fmt.allocPrint(a, "{s} {s}", .{ prefix, q.text(q.name(d)) }) };
+        return .{
+            .file = try paths.shown(a, dir, spot.file),
+            .line = spot.line(),
+            .rust = try std.fmt.allocPrint(a, "{s} {s}", .{ prefix, q.text(q.name(d)) }),
+        };
     }
     const g = try q.generics(d);
     const fun = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
     const sig = if (fun) try q.signature(d) else null;
     var rust: W.Allocating = .init(a);
-    var p: Printer = .{ .q = q, .d = d, .w = &rust.writer, .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0) };
+    var p: Printer = .{
+        .q = q,
+        .d = d,
+        .w = &rust.writer,
+        .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0),
+    };
     if (c.options.edition == .blaze2027) try p.qualify(a);
     var rec: Record = .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = "" };
     if (sig) |s| {
@@ -96,6 +106,7 @@ const Names = struct {
         failure.* = null;
         return .{ .q = q, .g = g, .early = early, .base = count, .end = count + late, .failure = failure };
     }
+
     pub fn synthetic(s: Names, i: u32) bool {
         return i < s.g.count() and s.g.at(i).synthetic;
     }
@@ -135,12 +146,15 @@ const Names = struct {
     pub fn text(s: Names, sym: ids.Symbol) S {
         return s.q.text(sym);
     }
+
     pub fn name(s: Names, d: Def) ids.Symbol {
         return s.qualified.get(d) orelse s.q.name(d);
     }
+
     pub fn parent(s: Names, d: Def) ?Def {
         return s.q.parent(d);
     }
+
     pub fn lifetime(s: Names, w: *W, t: ty.Term) W.Error!void {
         const k = s.q.types.get(t);
         if (k == .re_param) {
@@ -151,6 +165,7 @@ const Names = struct {
         for (0..k.re_bound.depth) |_| at = (at.outer orelse return s.refuse(error.UnknownLifetime)).*;
         try region(w, at.base + k.re_bound.index);
     }
+
     pub fn bind(s: *const Names, w: *W, n: u32) W.Error!Names {
         var inner = s.*;
         inner.outer = s;
@@ -194,12 +209,14 @@ const Printer = struct {
             var full: W.Allocating = .init(a);
             if (rest.len != 0) {
                 try full.writer.writeAll(path);
-                for (rest) |segment| try full.writer.print("::{s}", .{c.view(at.buffer).word(@backingInt(t.token(segment)))});
+                for (rest) |segment| {
+                    try full.writer.print("::{s}", .{c.view(at.buffer).word(@backingInt(t.token(segment)))});
+                }
             }
             const spelling_ = if (rest.len == 0) path else full.written();
             // Two spellings may have lowered to the same type.
             const hit = try p.names.qualified.getOrPut(a, r.res.def);
-            if (!hit.found_existing or std.mem.lessThan(u8, spelling_, p.q.text(hit.value_ptr.*)))
+            if (!hit.found_existing or mem.lessThan(u8, spelling_, p.q.text(hit.value_ptr.*)))
                 hit.value_ptr.* = try p.q.symbol(spelling_);
         }
     }
@@ -215,20 +232,25 @@ const Printer = struct {
         for (start..end) |at| {
             const i: u32 = @intCast(at);
             if (i != start and !v.adjacent(i - 1)) try w.writeByte(' ');
-            if (d == p.d) if (p.tokens.get(i)) |path| {
-                try w.writeAll(path);
-                continue;
-            };
+            if (d == p.d) {
+                if (p.tokens.get(i)) |path| {
+                    try w.writeAll(path);
+                    continue;
+                }
+            }
             if (v.tokens.tags[i] == .raw_ident) try w.writeAll("r#");
             try w.writeAll(v.word(i));
         }
     }
+
     fn visibility(p: Printer, d: Def, vis: tree.Index) !void {
         const q = p.q;
         if (q.db.crates.unkept[d.crate].options.edition == .blaze2027) {
             if (q.parent(d)) |owner| {
                 const kind = q.kind(owner);
-                if (kind == .variant or kind == .trait or (kind == .impl and q.node(owner).item_impl.trait != .none)) return;
+                if (kind == .variant or kind == .trait or (kind == .impl and q.node(owner).item_impl.trait != .none)) {
+                    return;
+                }
             }
             return p.w.writeAll("pub ");
         }
@@ -237,10 +259,12 @@ const Printer = struct {
         try p.spelling(p.w, d, start, p.afterVisibility(d, vis, start));
         try p.w.writeByte(' ');
     }
+
     fn afterVisibility(p: Printer, d: Def, vis: tree.Index, start: u32) u32 {
         const v = p.q.db.crates.unkept[d.crate].view(p.q.bufferOf(d));
         return if (p.q.source(d).tree.as(.visibility, vis).kind == .public) start + 1 else v.mate(start + 1) + 1;
     }
+
     fn source(p: Printer, a: A, sig: query.Signature, effects: S, per_callback: bool) !S {
         const q = p.q;
         const f = q.node(p.d).item_fn;
@@ -271,10 +295,15 @@ const Printer = struct {
         if (try error_set.hole(q, p.d)) |hole| {
             const at = @backingInt(src.tree.token(hole));
             try p.spelling(&out.writer, p.d, start, at);
-            if (at != start and !q.db.crates.unkept[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) try out.writer.writeByte(' ');
+            if (at != start and !q.db.crates.unkept[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) {
+                try out.writer.writeByte(' ');
+            }
             const errors = try q.errorSet(p.d);
             const one = [_]ty.Arg{.of(.ty, errors)};
-            const members = if (q.lang(.error_union)) |def| @import("../rust/types/unions.zig").members(q.types, def, errors) else null;
+            const members = if (q.lang(.error_union)) |def|
+                @import("../rust/types/unions.zig").members(q.types, def, errors)
+            else
+                null;
             const to: Printer = .{ .q = q, .d = p.d, .w = &out.writer, .names = p.names };
             for (members orelse &one, 0..) |member, i| {
                 if (i != 0) try out.writer.writeAll(" | ");
@@ -383,13 +412,14 @@ const Printer = struct {
             }
         } else if (k != .type_alias) {
             for (try p.q.inferredOutlives(p.d)) |pred| {
-                if (std.mem.findScalar(ty.Term, try p.q.predicates(p.d), pred) != null) continue;
+                if (mem.findScalar(ty.Term, try p.q.predicates(p.d), pred) != null) continue;
                 try p.w.writeAll(sep);
                 sep = ", ";
                 try p.term(pred);
             }
         }
     }
+
     fn clauses(p: Printer, d: Def, sep: *S) !void {
         for (try p.q.predicates(d)) |pred| {
             if (p.q.types.tag(pred) == .const_has_type) continue;
@@ -412,7 +442,9 @@ const Printer = struct {
         const params = try q.active(p.d, f.params);
         const parts = q.types.items(sig.tys);
         const inputs = parts[0 .. parts.len - 1];
-        if (inputs.len + @as(usize, @intFromBool(sig.flags.variadic)) != params.len) return error.SignatureParameterCount;
+        if (inputs.len + @as(usize, @intFromBool(sig.flags.variadic)) != params.len) {
+            return error.SignatureParameterCount;
+        }
         try p.visibility(p.d, f.vis);
         if (s.constness == .const_) try p.w.writeAll("const ");
         if (s.is_async) try p.w.writeAll("async ");
@@ -441,7 +473,10 @@ const Printer = struct {
         }
         if (sig.flags.variadic) try p.w.writeAll(if (inputs.len == 0) "..." else ", ...");
         try p.w.writeByte(')');
-        const result = if (s.is_async) try @import("../rust/items/signature.zig").declared(q, p.d) else parts[inputs.len].term();
+        const result = if (s.is_async)
+            try @import("../rust/items/signature.zig").declared(q, p.d)
+        else
+            parts[inputs.len].term();
         if (result != ty.Term.unit or f.ret != .none) {
             try p.w.writeAll(" -> ");
             try p.term(result);
@@ -518,12 +553,18 @@ const Printer = struct {
             });
         }
         if (tuple) try p.bounds();
-        if (info.kind == .enum_) try p.w.writeAll(" }") else if (info.variants[0].shape != .record) try p.w.writeByte(';');
+        if (info.kind == .enum_) {
+            try p.w.writeAll(" }");
+        } else if (info.variants[0].shape != .record) {
+            try p.w.writeByte(';');
+        }
         const c = q.db.crates.unkept[p.d.crate];
         const place = q.column(p.d, .place);
         const first = @backingInt(c.ast(place.buffer).token(place.node));
         const keyword = if (vis == .none) first else p.afterVisibility(p.d, vis, first);
-        if (info.kind != .union_ and c.view(place.buffer).tokens.tags[keyword + @as(u32, @intFromBool(info.sealed))] == .kw_type) {
+        if (info.kind != .union_ and
+            c.view(place.buffer).tokens.tags[keyword + @as(u32, @intFromBool(info.sealed))] == .kw_type)
+        {
             // Preserve field defaults, variant tags and the written generic bounds.
             var out: W.Allocating = .init(a);
             try p.spelling(&out.writer, p.d, keyword, try c.itemEnd(a, place));

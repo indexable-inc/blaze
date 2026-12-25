@@ -51,7 +51,9 @@ fn skip(a: A, f: *F, scratch: A) !bool {
         const map = try s.alloc(Id, info.inst_end - info.inst_start);
         @memset(map, ssa.NONE);
         for (try s.dupe(Block, f.predsOf(b))) |from| {
-            for (info.inst_start + 1..info.inst_end - 1) |v| map[v - info.inst_start] = thread.incoming(f, f.insts.get(v), from);
+            for (info.inst_start + 1..info.inst_end - 1) |v| {
+                map[v - info.inst_start] = thread.incoming(f, f.insts.get(v), from);
+            }
             try thread.arrive(a, f, to, b, from, map, info.inst_start);
             thread.retarget(f, from, b, to);
         }
@@ -79,7 +81,9 @@ fn elsewhere(f: *const F, s: A) !Bitset {
     const homes = f.insts.items(.aux);
     for (0..f.insts.len) |user| {
         if (ops[user] == .phi) {
-            for (f.phiArgsOf(user)) |arg| if (ops[arg.value] == .phi and homes[arg.value] != arg.block) read.set(arg.value);
+            for (f.phiArgsOf(user)) |arg| {
+                if (ops[arg.value] == .phi and homes[arg.value] != arg.block) read.set(arg.value);
+            }
             continue;
         }
         var inputs = @constCast(f).operands(user);
@@ -103,7 +107,10 @@ fn choose(a: A, f: *F, scratch: A) !bool {
             for (f.phi_incomings.items[c.lhs..][0..c.rhs]) |arg| {
                 const taken = if (f.constValueAt(arg.value) != 0) x.rhs else x.aux;
                 const inside = taken > info.inst_start and taken < info.inst_end;
-                f.phi_incomings.appendAssumeCapacity(.{ .block = arg.block, .value = if (inside) thread.incoming(f, f.insts.get(taken), arg.block) else taken });
+                f.phi_incomings.appendAssumeCapacity(.{
+                    .block = arg.block,
+                    .value = if (inside) thread.incoming(f, f.insts.get(taken), arg.block) else taken,
+                });
             }
             const phi = try plan.emit(.{ .op = .phi, .ty = x.ty, .lhs = at, .rhs = c.rhs, .aux = c.aux });
             try plan.stage(info.inst_start + 1, .insert);

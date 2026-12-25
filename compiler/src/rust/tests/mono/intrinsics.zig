@@ -1,9 +1,14 @@
 const std = @import("std");
+const debug = std.debug;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 /// The language items, without the program that follows them.
 const core = blk: {
     @setEvalBranchQuota(100_000);
     const all = @import("../../mono/mod.zig").fixture;
-    break :blk all[0..std.mem.find(u8, all, "fn leaf").?];
+    break :blk all[0..mem.find(u8, all, "fn leaf").?];
 };
 
 test "rust.code atomics of every width and pointers, and addresses as numbers" {
@@ -32,7 +37,7 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         \\
     ;
     var failed: usize = 0;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{
@@ -54,33 +59,43 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         "fn g()->i32{37} let f:fn()->i32=g; let n=f as usize; if n!=0 && n as u8==f as u8 {f()} else {0}",
         "let p=37usize as *const u8; let q=-1i8 as *const u8; let w=(1u128<<64|5) as *const u8; if q as usize==!0 && w as usize==5 {arith_offset(p,5) as usize as i32-5} else {0}",
     }) |case| {
-        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}} " }), 37) catch |err| {
-            std.debug.print("case {t}: {s}\n", .{ err, case });
+        dispatch.expectSource(
+            try mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}} " }),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
             failed += 1;
         };
     }
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
     // A target that declares no sixteen byte atomics gets no instruction for them, but for the exchange that
     // the library's `cmpxchg16b` is.
     const mono = @import("../../mono/mod.zig");
     var product: mono.Product = .{};
-    const wide = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let x=5u128; atomic_load::<_,{O::Acquire},false>(&raw const x) as i32}}";
-    try std.testing.expectError(error.GapAtomicWidth, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, wide }), null, &product));
+    const wide =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let x=5u128; atomic_load::<_,{O::Acquire},false>(&raw const x) as i32}}";
+    try testing.expectError(
+        error.GapAtomicWidth,
+        @import("../../compile.zig").single(a, try mem.concat(a, u8, &.{ core, prelude, wide }), null, &product),
+    );
 
     product = .{ .target = .sysv };
-    const swap = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let mut x=5u128; let (o,_)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(&raw mut x,5u128,6u128); o as i32}}";
-    try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, swap }), null, &product);
+    const swap =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let mut x=5u128; let (o,_)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(&raw mut x,5u128,6u128); o as i32}}";
+    try @import("../../compile.zig").single(a, try mem.concat(a, u8, &.{ core, prelude, swap }), null, &product);
 
     // Neither a lost update nor half of one: every call sees another count.
     product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
-    const add = "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
-    try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, add }), null, &product);
+    const add =
+        "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
+    try @import("../../compile.zig").single(a, try mem.concat(a, u8, &.{ core, prelude, add }), null, &product);
     var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     const Shared = struct {
         run: *const fn () callconv(.c) i32,
         sum: std.atomic.Value(i64) = .init(0),
         torn: std.atomic.Value(u32) = .init(0),
+
         fn work(x: *@This()) void {
             for (0..20_000) |_| {
                 const n = x.run();
@@ -92,8 +107,8 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
     var threads: [4]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
     for (threads) |t| t.join();
-    try std.testing.expectEqual(0, shared.torn.load(.monotonic));
-    try std.testing.expectEqual(80_000 * 79_999 / 2, shared.sum.load(.monotonic));
+    try testing.expectEqual(0, shared.torn.load(.monotonic));
+    try testing.expectEqual(80_000 * 79_999 / 2, shared.sum.load(.monotonic));
 }
 
 test "rust.code three way comparison gives the ordering enum" {
@@ -128,7 +143,7 @@ test "rust.code fills, overlapping copies and volatile accesses" {
         \\struct Pair(u64,u8,u16);
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -151,12 +166,24 @@ test "rust.code fills, overlapping copies and volatile accesses" {
         "let mut a=[1u64;40]; a[0]=30; a[39]=7; let p=&raw mut a; let q=p; *p=*q; let b=a; (b[0]+b[39]) as i32",
         "let mut x=1u128<<100; volatile_store(&raw mut x,1u128<<90|37); let y=volatile_load(&raw const x); if (y>>90) as i32==1 {y as i32} else {0}",
     }) |case| {
-        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
-            std.debug.print("case {t}: {s}\n", .{ err, case });
+        dispatch.expectSource(
+            try mem.concat(
+                a,
+                u8,
+                &.{
+                    prelude,
+                    "const fn run()->i32{unsafe{",
+                    case,
+                    "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}",
+                },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
             failed += 1;
         };
     }
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a copy into room moves the values, and a constant refuses room that is not there" {
@@ -166,31 +193,47 @@ test "rust.code a copy into room moves the values, and a constant refuses room t
         \\#[rustc_intrinsic] const unsafe fn copy_into_room<T>(s:*const T,d:*mut T,n:usize,room:usize);
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const start = "const fn run(n:usize,room:usize)->i32{unsafe{let s=[7u16,8,9]; let mut d=[1u16;20]; copy_into_room(&raw const s[0],&raw mut d[2],n,room); (d[0]+d[1]+d[2]+d[3]) as i32}} ";
+    const start =
+        "const fn run(n:usize,room:usize)->i32{unsafe{let s=[7u16,8,9]; let mut d=[1u16;20]; copy_into_room(&raw const s[0],&raw mut d[2],n,room); (d[0]+d[1]+d[2]+d[3]) as i32}} ";
     for ([_]struct { []const u8, ?i32 }{
         .{ "2,18", 17 },   .{ "3,3", 17 },   .{ "2,2", 17 },                     .{ "3,18", 17 },
         // One more than the array has, fewer than there are values, and more bytes than an address can say.
         .{ "2,19", null }, .{ "3,2", null }, .{ "2,9223372036854775809", null },
     }) |case| {
-        errdefer std.debug.print("copy {s}\n", .{case[0]});
-        const source = try std.mem.concat(a, u8, &.{ prelude, start, "const K:i32=run(", case[0], "); fn f()->i32{K}" });
+        errdefer debug.print("copy {s}\n", .{case[0]});
+        const source = try mem.concat(a, u8, &.{ prelude, start, "const K:i32=run(", case[0], "); fn f()->i32{K}" });
         if (case[1]) |want| {
             try dispatch.expectSource(source, want);
             // The same in the program.
-            try dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, start, "fn f()->i32{run(", case[0], ")}" }), want);
+            try dispatch.expectSource(
+                try mem.concat(a, u8, &.{ prelude, start, "fn f()->i32{run(", case[0], ")}" }),
+                want,
+            );
         } else {
             var product: @import("../../mono/mod.zig").Product = .{};
-            try std.testing.expectError(error.OutOfBounds, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ dispatch.items, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" }), null, &product));
+            try testing.expectError(
+                error.OutOfBounds,
+                @import("../../compile.zig").single(
+                    a,
+                    try mem.concat(
+                        a,
+                        u8,
+                        &.{ dispatch.items, source, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{f()}" },
+                    ),
+                    null,
+                    &product,
+                ),
+            );
         }
     }
 }
 
 test "rust.code copies and fills of every short length, at every distance, touch their range alone" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const most = 72;
@@ -206,7 +249,16 @@ test "rust.code copies and fills of every short length, at every distance, touch
         \\  match kind { 0=>copy_nonoverlapping(s,d,n), 1=>copy(s,d,n), 2=>write_bytes(d,v,n), 3=>copy(s as *const u32,d as *mut u32,n/4),
     );
     // The same lengths where the compiler sees them.
-    for (0..most) |n| try src.writer.print("{d}=>copy_nonoverlapping(s,d,{d}),{d}=>copy(s,d,{d}),{d}=>write_bytes(d,v,{d}),\n", .{ 100 + n, n, 200 + n, n, 300 + n, n });
+    for (0..most) |n| {
+        try src.writer.print("{d}=>copy_nonoverlapping(s,d,{d}),{d}=>copy(s,d,{d}),{d}=>write_bytes(d,v,{d}),\n", .{
+            100 + n,
+            n,
+            200 + n,
+            n,
+            300 + n,
+            n,
+        });
+    }
     try src.writer.writeAll("_=>{} } } 37 }");
     var out: @import("../../mono/mod.zig").Product = .{};
     try @import("../../compile.zig").single(a, src.written(), null, &out);
@@ -228,11 +280,15 @@ test "rust.code copies and fills of every short length, at every distance, touch
                 if (!apart and (kind == 0 or kind == 100)) continue;
                 var got = start;
                 var want = start;
-                if (kind == 2 or kind == 300) @memset(want[to..][0..n], 0xa5) else @memcpy(want[to..][0..n], start[from..][0..n]);
+                if (kind == 2 or kind == 300) {
+                    @memset(want[to..][0..n], 0xa5);
+                } else {
+                    @memcpy(want[to..][0..n], start[from..][0..n]);
+                }
                 var job: Job = .{ .dst = got[to..].ptr, .src = got[from..].ptr, .n = n, .v = 0xa5 };
                 try t.expectEqual(37, run(if (kind >= 100) kind + @as(i32, @intCast(n)) else kind, &job));
                 t.expectEqualSlices(u8, &want, &got) catch |err| {
-                    std.debug.print("kind {d} length {d} from {d} to {d}\n", .{ kind, n, from, to });
+                    debug.print("kind {d} length {d} from {d} to {d}\n", .{ kind, n, from, to });
                     return err;
                 };
             }
@@ -241,7 +297,7 @@ test "rust.code copies and fills of every short length, at every distance, touch
 }
 
 test "rust.code array repeats hold the encoded element across the fill loop" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = core ++
@@ -259,7 +315,10 @@ test "rust.code array repeats hold the encoded element across the fill loop" {
         \\    0
         \\}
     ;
-    var out: @import("../../mono/mod.zig").Product = .{ .roots = &.{.{ .name = "check", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }} };
+    var out: @import("../../mono/mod.zig").Product = .{ .roots = &.{.{
+        .name = "check",
+        .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } },
+    }} };
     try @import("../../compile.zig").single(a, src, null, &out);
     const f = out.module.functions.items[0];
     // A fill never has to read the previous iteration's result.
@@ -268,24 +327,24 @@ test "rust.code array repeats hold the encoded element across the fill loop" {
         const end = f.terminator(@intCast(id));
         if (end.op != .branch or end.rhs != id) continue;
         for (f.insts.items(.op)[block.inst_start..block.inst_end]) |op| {
-            try std.testing.expect(!op.isLoad());
+            try testing.expect(!op.isLoad());
             if (op == .store8 or op == .store32) fills += 1;
         }
     }
-    try std.testing.expectEqual(2, fills);
+    try testing.expectEqual(2, fills);
     var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const run = try image.getFn(*const fn (i32) callconv(.c) i32, 0);
-    for ([_]i32{ 0, -1, 0x1234, 0x81f7 }) |x| try std.testing.expectEqual(0, run(x));
+    for ([_]i32{ 0, -1, 0x1234, 0x81f7 }) |x| try testing.expectEqual(0, run(x));
 }
 
 test "rust.code an array repeats an element of several words, short and long" {
     const dispatch = @import("../programs.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     for ([_]usize{ 1, 2, 3, 5, 7, 8, 9, 40 }) |n| {
         // The elements have 24 bytes, 12 with a tail, and 3. Each field of each element is looked at.
-        const src = try std.fmt.allocPrint(arena.allocator(),
+        const src = try fmt.allocPrint(arena.allocator(),
             \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
             \\struct A(u64,u64,u32); struct B(u32,u32,u8); struct C(u8,u8,u8); impl Duplicable for A {{}} impl Duplicable for B {{}} impl Duplicable for C {{}}
             \\fn all(x:u64)->i32{{ let a=[A(x,x+1,2);{0d}]; let b=[B(3,x as u32,5);{0d}]; let c=[C(6,7,x as u8);{0d}]; let mut i=0usize;
@@ -297,8 +356,8 @@ test "rust.code an array repeats an element of several words, short and long" {
 }
 
 test "rust.code whole array copies preserve every byte" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = core ++
@@ -317,7 +376,7 @@ test "rust.code whole array copies preserve every byte" {
     try @import("../../compile.zig").single(a, src, null, &out);
     const f = out.module.functions.items[out.entry];
     // One word-copy loop, no intermediate array copy or self-assignment.
-    try t.expectEqual(1, std.mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store64));
+    try t.expectEqual(1, mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store64));
     var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
     defer image.deinit();
     const Buffers = extern struct { dst: [1027]u8, src: [1027]u8 };
@@ -329,8 +388,8 @@ test "rust.code whole array copies preserve every byte" {
 }
 
 test "rust.code array assignment snapshots possibly overlapping pointees" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = core ++
@@ -381,7 +440,7 @@ const reflective =
 
 test "rust.code types have identities and names" {
     const dispatch = @import("../programs.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -400,8 +459,15 @@ test "rust.code types have identities and names" {
         // Two items with one name, in two blocks of one function.
         "({struct L;id::<L>()})!=({struct L;id::<L>()})",
     }) |case| {
-        dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const K:bool=", case, "; fn f()->i32{if K&&", case, "{37} else {0}}" }), 37) catch |err| {
-            std.debug.print("case {t}: {s}\n", .{ err, case });
+        dispatch.expectSource(
+            try mem.concat(
+                a,
+                u8,
+                &.{ reflective, "const K:bool=", case, "; fn f()->i32{if K&&", case, "{37} else {0}}" },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
             failed += 1;
         };
     }
@@ -416,11 +482,30 @@ test "rust.code types have identities and names" {
         .{ "dyn Both<X=u8,Y=i8>", "dyn entry::Both<Y = i8>" },
         .{ "N<{-3}>", "entry::N<-3>" },
     }) |case| {
-        const call = "{let t:Text=unsafe{transmute(type_name::<{s}>())}; let want=b\"{s}\"; let mut i=0; let mut ok=t.len=={d}; while ok&&i<{d}{ok=unsafe{(*t.at)[i]==want[i]}; i+=1;} ok}";
-        const body = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, call, "::<{s}>", try std.fmt.allocPrint(a, "::<{s}>", .{case[0]})), "{s}", case[1]);
-        const text = try std.mem.replaceOwned(u8, a, body, "{d}", try std.fmt.allocPrint(a, "{d}", .{case[1].len}));
-        dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const fn run()->bool", text, " const K:bool=run(); fn f()->i32{if K&&run(){37} else {0}}" }), 37) catch |err| {
-            std.debug.print("case {t}: {s}\n", .{ err, case[0] });
+        const call =
+            "{let t:Text=unsafe{transmute(type_name::<{s}>())}; let want=b\"{s}\"; let mut i=0; let mut ok=t.len=={d}; while ok&&i<{d}{ok=unsafe{(*t.at)[i]==want[i]}; i+=1;} ok}";
+        const body = try mem.replaceOwned(
+            u8,
+            a,
+            try mem.replaceOwned(u8, a, call, "::<{s}>", try fmt.allocPrint(a, "::<{s}>", .{case[0]})),
+            "{s}",
+            case[1],
+        );
+        const text = try mem.replaceOwned(u8, a, body, "{d}", try fmt.allocPrint(a, "{d}", .{case[1].len}));
+        dispatch.expectSource(
+            try mem.concat(
+                a,
+                u8,
+                &.{
+                    reflective,
+                    "const fn run()->bool",
+                    text,
+                    " const K:bool=run(); fn f()->i32{if K&&run(){37} else {0}}",
+                },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case[0] });
             failed += 1;
         };
     }
@@ -428,29 +513,40 @@ test "rust.code types have identities and names" {
         "unsafe{float_to_int_unchecked::<f64,i32>(37.9)}",
         "unsafe{float_to_int_unchecked::<f32,i64>(-3.5) as i32+40}",
         "fsub_algebraic(40.0f64,3.0) as i32",
-    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "fn f()->i32{", case, "}" }), 37) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    }) |case| {
+        dispatch.expectSource(try mem.concat(a, u8, &.{ reflective, "fn f()->i32{", case, "}" }), 37) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a type's identity does not depend on what else a build holds" {
     const mono = @import("../../mono/mod.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var ids: [2]i32 = undefined;
-    for (&ids, [_][]const u8{ "auto trait X{} auto trait Y{}", "struct Extra; mod other{pub struct Deep;} auto trait Y{} auto trait X{} impl Shape for Extra{}" }) |*id, items| {
-        const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{struct L; id::<(W<inner::Deep>,&'static (dyn Shape+X+Y),L,Opt<u8>)>() as i32}";
+    for (&ids, [_][]const u8{
+        "auto trait X{} auto trait Y{}",
+        "struct Extra; mod other{pub struct Deep;} auto trait Y{} auto trait X{} impl Shape for Extra{}",
+    }) |*id, items| {
+        const main =
+            " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{struct L; id::<(W<inner::Deep>,&'static (dyn Shape+X+Y),L,Opt<u8>)>() as i32}";
         var product: mono.Product = .{};
-        errdefer std.debug.print("{?s}: {s}\n", .{ product.fault, items });
-        try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, items, reflective, main }), null, &product);
+        errdefer debug.print("{?s}: {s}\n", .{ product.fault, items });
+        try @import("../../compile.zig").single(
+            a,
+            try mem.concat(a, u8, &.{ core, items, reflective, main }),
+            null,
+            &product,
+        );
         var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
         defer code.deinit();
         id.* = (try code.getFn(*const fn () callconv(.c) i32, 0))();
     }
-    try std.testing.expectEqual(ids[0], ids[1]);
+    try testing.expectEqual(ids[0], ids[1]);
 }
 
 test "rust.code places of fields, counts, masks, boxes and caught panics" {
@@ -470,7 +566,7 @@ test "rust.code places of fields, counts, masks, boxes and caught panics" {
         \\unsafe fn run(p:*mut i32){unsafe{*p=37;}} unsafe fn caught(p:*mut i32,_:*mut u8){unsafe{*p=1;}}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -485,12 +581,12 @@ test "rust.code places of fields, counts, masks, boxes and caught panics" {
         "let mut t=Trio(0,0,0); let b=write_box_via_move(Hold(&raw mut t),Trio(1,2,37)); (*b.0).2",
         "let mut n=0; if catch_unwind(run,&raw mut n,caught) {0} else {n}",
     }) |case| {
-        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
-            std.debug.print("case {t}: {s}\n", .{ err, case });
+        dispatch.expectSource(try mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
             failed += 1;
         };
     }
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code integers of odd widths in memory, enums, calls and intrinsics" {
@@ -515,7 +611,7 @@ test "rust.code integers of odd widths in memory, enums, calls and intrinsics" {
         \\const fn over()->bool{unsafe{mul_with_overflow(4194304i24,2i24).1}}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -535,45 +631,62 @@ test "rust.code integers of odd widths in memory, enums, calls and intrinsics" {
         "fn least<'a>(a:&'a i72,b:&'a i72)->&'a i72{if w(*a)<w(*b) {a} else {b}} let mut x=n::<i72>(-9); let y=n(4); let p=&raw mut x; *p=n(-3); let q=&mut x; *q=wrapping_add(*q,n(-2)); if w(*least(&y,&x))== -5 {37} else {0}",
         "let big=1e9f64; let low= -1e30f64; let x=n::<i24>(-3); let y=n::<i72>(-3); if w(big as i24)==8388607&&w(low as i72)== -(1i128<<71)&&w(low as u72)==0&&x as f64== -3.0&&y as f32== -3.0 {37} else {0}",
     }) |case| {
-        dispatch.expectProgram("#![blaze::arbitrary_ints] " ++ dispatch.items, try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
-            std.debug.print("case {t}: {s}\n", .{ err, case });
+        dispatch.expectProgram(
+            "#![blaze::arbitrary_ints] " ++ dispatch.items,
+            try mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
             failed += 1;
         };
     }
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code refuses the filled values that rustc refuses" {
     const mono = @import("../../mono/mod.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
     // Whether zeroes and ones pass, as a program that rustc built answered.
     for ([_]struct { []const u8, u1, u1 }{
-        .{ "u32", 1, 1 },                .{ "bool", 1, 1 },            .{ "char", 1, 0 },             .{ "&'static u8", 0, 0 },
-        .{ "&'static ()", 0, 1 },        .{ "&'static [u8]", 0, 1 },   .{ "&'static [u32]", 0, 0 },   .{ "&'static str", 0, 1 },
-        .{ "&'static dyn Shape", 0, 0 }, .{ "*const u8", 1, 1 },       .{ "*const [u8]", 1, 1 },      .{ "*const dyn Shape", 0, 0 },
-        .{ "fn()", 0, 1 },               .{ "S", 0, 1 },               .{ "Fine", 1, 0 },             .{ "U", 1, 1 },
-        .{ "One", 0, 1 },                .{ "Gap", 1, 1 },             .{ "Two", 1, 1 },              .{ "Solo", 0, 1 },
-        .{ "Big", 0, 1 },                .{ "[&'static u8;1]", 1, 1 }, .{ "Opt<&'static u8>", 1, 1 }, .{ "Opt<bool>", 1, 1 },
-        .{ "Opt<One>", 1, 1 },           .{ "(u8,fn())", 0, 1 },       .{ "()", 1, 1 },               .{ "Void", 0, 0 },
-    }) |case| for ([_][]const u8{ "assert_zero_valid", "assert_mem_uninitialized_valid", "assert_inhabited" }, [_]bool{ case[1] == 1, case[2] == 1, !std.mem.eql(u8, case[0], "Void") }) |name, want| {
-        const text = try std.fmt.allocPrint(a, "{s}{s}const K:()={s}::<{s}>(); #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{K; {s}::<{s}>(); 37}}", .{ core, reflective, name, case[0], name, case[0] });
-        var product: mono.Product = .{};
-        const got = if (@import("../../compile.zig").single(a, text, null, &product)) true else |err| switch (err) {
-            error.UnreachableExecuted => false,
-            else => {
-                std.debug.print("{t} {?s}: {s} {s}\n", .{ err, product.fault, name, case[0] });
-                failed += 1;
-                continue;
-            },
-        };
-        if (got == want) continue;
-        std.debug.print("{s}::<{s}> passed: {}\n", .{ name, case[0], got });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+        .{ "u32", 1, 1 },             .{ "bool", 1, 1 },             .{ "char", 1, 0 },
+        .{ "&'static u8", 0, 0 },     .{ "&'static ()", 0, 1 },      .{ "&'static [u8]", 0, 1 },
+        .{ "&'static [u32]", 0, 0 },  .{ "&'static str", 0, 1 },     .{ "&'static dyn Shape", 0, 0 },
+        .{ "*const u8", 1, 1 },       .{ "*const [u8]", 1, 1 },      .{ "*const dyn Shape", 0, 0 },
+        .{ "fn()", 0, 1 },            .{ "S", 0, 1 },                .{ "Fine", 1, 0 },
+        .{ "U", 1, 1 },               .{ "One", 0, 1 },              .{ "Gap", 1, 1 },
+        .{ "Two", 1, 1 },             .{ "Solo", 0, 1 },             .{ "Big", 0, 1 },
+        .{ "[&'static u8;1]", 1, 1 }, .{ "Opt<&'static u8>", 1, 1 }, .{ "Opt<bool>", 1, 1 },
+        .{ "Opt<One>", 1, 1 },        .{ "(u8,fn())", 0, 1 },        .{ "()", 1, 1 },
+        .{ "Void", 0, 0 },
+    }) |case| {
+        for ([_][]const u8{
+            "assert_zero_valid",
+            "assert_mem_uninitialized_valid",
+            "assert_inhabited",
+        }, [_]bool{ case[1] == 1, case[2] == 1, !mem.eql(u8, case[0], "Void") }) |name, want| {
+            const text = try fmt.allocPrint(
+                a,
+                "{s}{s}const K:()={s}::<{s}>(); #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{K; {s}::<{s}>(); 37}}",
+                .{ core, reflective, name, case[0], name, case[0] },
+            );
+            var product: mono.Product = .{};
+            const got = if (@import("../../compile.zig").single(a, text, null, &product)) true else |err| switch (err) {
+                error.UnreachableExecuted => false,
+                else => {
+                    debug.print("{t} {?s}: {s} {s}\n", .{ err, product.fault, name, case[0] });
+                    failed += 1;
+                    continue;
+                },
+            };
+            if (got == want) continue;
+            debug.print("{s}::<{s}> passed: {}\n", .{ name, case[0], got });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a niche of sixteen bytes in each half and across both" {
@@ -603,41 +716,92 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
     const Barrier = @import("../../../ir/ssa/mod.zig").Barrier;
     // From `rustc -O`, for each option that the library names.
     inline for (.{
-        .{ Barrier.Kind.dmb, [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 }, [_]u32{ 0xd50331bf, 0xd50332bf, 0xd50333bf, 0xd50335bf, 0xd50336bf, 0xd50337bf, 0xd50339bf, 0xd5033abf, 0xd5033bbf, 0xd5033dbf, 0xd5033ebf, 0xd5033fbf } },
-        .{ Barrier.Kind.dsb, [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 }, [_]u32{ 0xd503319f, 0xd503329f, 0xd503339f, 0xd503359f, 0xd503369f, 0xd503379f, 0xd503399f, 0xd5033a9f, 0xd5033b9f, 0xd5033d9f, 0xd5033e9f, 0xd5033f9f } },
+        .{
+            Barrier.Kind.dmb,
+            [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 },
+            [_]u32{
+                0xd50331bf, 0xd50332bf, 0xd50333bf, 0xd50335bf, 0xd50336bf, 0xd50337bf, 0xd50339bf, 0xd5033abf,
+                0xd5033bbf, 0xd5033dbf, 0xd5033ebf, 0xd5033fbf,
+            },
+        },
+        .{
+            Barrier.Kind.dsb,
+            [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 },
+            [_]u32{
+                0xd503319f, 0xd503329f, 0xd503339f, 0xd503359f, 0xd503369f, 0xd503379f, 0xd503399f, 0xd5033a9f,
+                0xd5033b9f, 0xd5033d9f, 0xd5033e9f, 0xd5033f9f,
+            },
+        },
         .{ Barrier.Kind.isb, [_]u8{15}, [_]u32{0xd5033fdf} },
-        .{ Barrier.Kind.hint, [_]u8{ 0, 1, 2, 3, 4, 5 }, [_]u32{ 0xd503201f, 0xd503203f, 0xd503205f, 0xd503207f, 0xd503209f, 0xd50320bf } },
+        .{
+            Barrier.Kind.hint,
+            [_]u8{ 0, 1, 2, 3, 4, 5 },
+            [_]u32{ 0xd503201f, 0xd503203f, 0xd503205f, 0xd503207f, 0xd503209f, 0xd50320bf },
+        },
         // `brk #0xf000`.
         .{ Barrier.Kind.breakpoint, [_]u8{0}, [_]u32{0xd43e0000} },
-    }) |row| for (row[1], row[2]) |option, word| try std.testing.expectEqual(word, (Barrier{ .kind = row[0], .option = option }).aarch64().?);
-    inline for (.{ .{ Barrier.Kind.pause, "\xf3\x90" }, .{ Barrier.Kind.lfence, "\x0f\xae\xe8" }, .{ Barrier.Kind.mfence, "\x0f\xae\xf0" }, .{ Barrier.Kind.sfence, "\x0f\xae\xf8" }, .{ Barrier.Kind.breakpoint, "\xcc" } }) |row|
-        try std.testing.expectEqualStrings(row[1], (Barrier{ .kind = row[0] }).x86_64().?);
+    }) |row| {
+        for (row[1], row[2]) |option, word| {
+            try testing.expectEqual(word, (Barrier{ .kind = row[0], .option = option }).aarch64().?);
+        }
+    }
+    inline for (.{
+        .{ Barrier.Kind.pause, "\xf3\x90" },      .{ Barrier.Kind.lfence, "\x0f\xae\xe8" },
+        .{ Barrier.Kind.mfence, "\x0f\xae\xf0" }, .{ Barrier.Kind.sfence, "\x0f\xae\xf8" },
+        .{ Barrier.Kind.breakpoint, "\xcc" },
+    }) |row|
+        try testing.expectEqualStrings(row[1], (Barrier{ .kind = row[0] }).x86_64().?);
 
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const native: std.meta.Tag(@FieldType(Barrier.Row, "code")) = if (@import("builtin").cpu.arch == .aarch64) .aarch64 else .x86_64;
+    const native: std.meta.Tag(@FieldType(Barrier.Row, "code")) = if (@import("builtin").cpu.arch == .aarch64)
+        .aarch64
+    else
+        .x86_64;
     var declared: std.ArrayList(u8) = .empty;
     var calls: std.ArrayList(u8) = .empty;
-    try declared.appendSlice(a, "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} const SY:i32=15; unsafe extern \"llvm-intrinsic\"{");
-    for (Barrier.rows) |row| if (row.code == native) if (row.link) |link| {
-        const n = Barrier.options(row.kind);
-        try declared.print(a, "#[link_name=\"{s}\"] fn {t}({s});", .{ link, row.kind, if (n == 0) "" else "_:i32" });
-        if (n == 0) try calls.print(a, "{t}();", .{row.kind});
-        // `wfe` and `wfi` wait for something that may not come.
-        for (0..n) |option| if (row.kind != .hint or (option != 2 and option != 3)) try calls.print(a, "{t}({d});", .{ row.kind, option });
-        if (n == 16) try calls.print(a, "{t}(SY);", .{row.kind});
-    };
+    try declared.appendSlice(
+        a,
+        "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} const SY:i32=15; unsafe extern \"llvm-intrinsic\"{",
+    );
+    for (Barrier.rows) |row| {
+        if (row.code == native) {
+            if (row.link) |link| {
+                const n = Barrier.options(row.kind);
+                try declared.print(a, "#[link_name=\"{s}\"] fn {t}({s});", .{
+                    link,
+                    row.kind,
+                    if (n == 0) "" else "_:i32",
+                });
+                if (n == 0) try calls.print(a, "{t}();", .{row.kind});
+                // `wfe` and `wfi` wait for something that may not come.
+                for (0..n) |option| {
+                    if (row.kind != .hint or (option != 2 and option != 3)) {
+                        try calls.print(a, "{t}({d});", .{ row.kind, option });
+                    }
+                }
+                if (n == 16) try calls.print(a, "{t}(SY);", .{row.kind});
+            }
+        }
+    }
     try declared.appendSlice(a, "} ");
     const programs = @import("../programs.zig");
-    try programs.expectSource(try std.mem.concat(a, u8, &.{ declared.items, "fn f()->i32{let x=37; unsafe{", calls.items, "} x}" }), 37);
+    try programs.expectSource(
+        try mem.concat(a, u8, &.{ declared.items, "fn f()->i32{let x=37; unsafe{", calls.items, "} x}" }),
+        37,
+    );
 
     // The library calculates what the instruction holds from its own constant.
-    try programs.expectSource("unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.prefetch.p0\"] fn fetch(p:*const i32,w:i32,near:i32,data:i32);} " ++
-        "fn hint<const S:i32>(p:*const i32){unsafe{fetch(p,(S>>2)&1,S&3,1)}} fn f()->i32{let x=37; hint::<7>(&raw const x); hint::<0>(&raw const x); x}", 37);
+    try programs.expectSource(
+        "unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.prefetch.p0\"] fn fetch(p:*const i32,w:i32,near:i32,data:i32);} " ++
+            "fn hint<const S:i32>(p:*const i32){unsafe{fetch(p,(S>>2)&1,S&3,1)}} fn f()->i32{let x=37; hint::<7>(&raw const x); hint::<0>(&raw const x); x}",
+        37,
+    );
 
     const mono = @import("../../mono/mod.zig");
-    const other = "#[lang=\"copy\"] trait Duplicable {} unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.aarch64.hint\"] fn hint(_:i32); #[link_name=\"llvm.aarch64.crc32b\"] fn crc(_:i32);} fn wait(n:i32){unsafe{hint(n)}} ";
+    const other =
+        "#[lang=\"copy\"] trait Duplicable {} unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.aarch64.hint\"] fn hint(_:i32); #[link_name=\"llvm.aarch64.crc32b\"] fn crc(_:i32);} fn wait(n:i32){unsafe{hint(n)}} ";
     inline for (.{
         // Hint 25 signs the return address: it changes a register.
         .{ error.GapBarrierOption, "hint(25);" },
@@ -645,8 +809,12 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         .{ error.GapVendorIntrinsic, "crc(1);" },
     }) |case| {
         var product: mono.Product = .{};
-        const source = try std.mem.concat(a, u8, &.{ core, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" });
-        try std.testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
+        const source = try mem.concat(
+            a,
+            u8,
+            &.{ core, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" },
+        );
+        try testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
     }
 }
 
@@ -762,7 +930,7 @@ test "rust.code reflected fields preserve identity, declaration order and padded
 }
 
 test "rust.code reflected indices never wrap or select another variant" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{
@@ -770,9 +938,19 @@ test "rust.code reflected indices never wrap or select another variant" {
         "type_id_fields(type_id::<Row<u32>>(),4294967296)",
         "field_representing_type_offset(type_id_field_representing_type(type_id::<Big>(),1,1))",
     }) |call| {
-        const source = try std.mem.concat(a, u8, &.{ core, reflected_fields, "const K:usize=", call, "; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}" });
+        const source = try mem.concat(
+            a,
+            u8,
+            &.{
+                core,
+                reflected_fields,
+                "const K:usize=",
+                call,
+                "; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}",
+            },
+        );
         var out: @import("../../mono/mod.zig").Product = .{};
-        try std.testing.expectError(error.ReflectionIndex, @import("../../compile.zig").single(a, source, null, &out));
+        try testing.expectError(error.ReflectionIndex, @import("../../compile.zig").single(a, source, null, &out));
     }
 }
 

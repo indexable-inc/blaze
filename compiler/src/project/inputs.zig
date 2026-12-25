@@ -1,6 +1,6 @@
 //! What blaze builds with and does not hold itself: the source of the standard library, and Zig for the C compiler that
-//! build scripts call. store/pins.zig pins both, and the first command that finds one missing fetches it, so every way of
-//! installing the program gives the same ones.
+//! build scripts call. store/pins.zig pins both, and the first command that finds one missing fetches it, so every way
+//! of installing the program gives the same ones.
 const std = @import("std");
 const builtin = @import("builtin");
 const fetch = @import("../rust/package/fetch.zig");
@@ -10,6 +10,8 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
+const compress = std.compress;
+const heap = std.heap;
 
 /// Null where blaze does not run build scripts yet.
 pub const zig: ?pins.Input = for (pins.zigs) |one| {
@@ -68,14 +70,14 @@ fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
         const how: std.tar.ExtractOptions = .{ .strip_components = 1, .mode_mode = .executable_bit_only };
         switch (input.form) {
             .xz => {
-                var xz = try std.compress.xz.Decompress.init(&in, a, &.{});
+                var xz = try compress.xz.Decompress.init(&in, a, &.{});
                 defer xz.deinit();
                 try std.tar.extract(io, dir, &xz.reader, how);
             },
             .gz => {
-                const window = try a.alloc(u8, std.compress.flate.max_window_len);
+                const window = try a.alloc(u8, compress.flate.max_window_len);
                 defer a.free(window);
-                var gzip: std.compress.flate.Decompress = .init(&in, .gzip, window);
+                var gzip: compress.flate.Decompress = .init(&in, .gzip, window);
                 try std.tar.extract(io, dir, &gzip.reader, how);
             },
         }
@@ -87,15 +89,18 @@ fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
     };
 }
 
-/// Refuses an edit of a file in place, which `unpacked` in library_names.zig would not see. The directories stay as they
-/// are, because `rm -r ~/.blaze`, which packages/site-web/guides/install.md gives for uninstalling, cannot empty one that is read-only.
+/// Refuses an edit of a file in place, which `unpacked` in library_names.zig would not see. The directories stay as
+/// they are, because `rm -r ~/.blaze`, which packages/site-web/guides/install.md gives for uninstalling, cannot empty
+/// one that is read-only.
 fn protect(a: A, io: Io, dir: S) !void {
     if (builtin.os.tag == .windows) return;
     const root = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer root.close(io);
     var walk = try root.walk(a);
     defer walk.deinit();
-    while (try walk.next(io)) |entry| if (entry.kind == .file) try entry.dir.setFilePermissions(io, entry.basename, .fromMode(0o444), .{});
+    while (try walk.next(io)) |entry| {
+        if (entry.kind == .file) try entry.dir.setFilePermissions(io, entry.basename, .fromMode(0o444), .{});
+    }
 }
 
 test "inputs: an archive with another checksum changes nothing" {
@@ -113,7 +118,12 @@ test "inputs: an archive with another checksum changes nothing" {
 /// A library of one file, and what pins it.
 fn small(a: A) !struct { bytes: S, input: pins.Input } {
     var packed_: Io.Writer.Allocating = try .initCapacity(a, 1 << 16);
-    var gzip: std.compress.flate.Compress = try .init(&packed_.writer, try a.alloc(u8, std.compress.flate.max_window_len), .gzip, .fastest);
+    var gzip: compress.flate.Compress = try .init(
+        &packed_.writer,
+        try a.alloc(u8, compress.flate.max_window_len),
+        .gzip,
+        .fastest,
+    );
     var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
     try tar.writeFileBytes("library/core/lib.rs", "one", .{ .mode = 0o644 });
     try gzip.finish();
@@ -128,7 +138,7 @@ fn small(a: A) !struct { bytes: S, input: pins.Input } {
 
 test "inputs: without a network the message names what is missing, and the next command fetches it" {
     const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -137,6 +147,7 @@ test "inputs: without a network the message names what is missing, and the next 
     const packed_ = try small(a);
     var net: struct {
         bytes: ?S,
+
         fn get(n: *@This(), allocator: A, _: S) !S {
             return allocator.dupe(u8, n.bytes orelse return error.NetworkUnreachable);
         }
@@ -144,12 +155,21 @@ test "inputs: without a network the message names what is missing, and the next 
     var said: Io.Writer.Allocating = .init(a);
     for (0..2) |_| {
         said.clearRetainingCapacity();
-        try t.expectError(error.NetworkUnreachable, once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net));
-        try t.expectEqualStrings("  fetching the source of the standard library\nnot fetched: https://host/library: NetworkUnreachable\n", said.written());
+        try t.expectError(
+            error.NetworkUnreachable,
+            once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net),
+        );
+        try t.expectEqualStrings(
+            "  fetching the source of the standard library\nnot fetched: https://host/library: NetworkUnreachable\n",
+            said.written(),
+        );
         try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "digest/library", .{}));
     }
     net.bytes = "not it";
-    try t.expectError(error.InputChecksumMismatch, once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net));
+    try t.expectError(
+        error.InputChecksumMismatch,
+        once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net),
+    );
     net.bytes = packed_.bytes;
     try once(a, t.io, packed_.input, "https://host/library", to, &said.writer, &net);
     try t.expectEqualStrings("one", try tmp.dir.readFileAlloc(t.io, "digest/library/core/lib.rs", a, .limited(8)));
@@ -157,7 +177,7 @@ test "inputs: without a network the message names what is missing, and the next 
 
 test "inputs: commands that start at once fetch once" {
     const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -176,15 +196,20 @@ test "inputs: commands that start at once fetch once" {
             try Io.sleep(t.io, .fromMilliseconds(100), .awake);
             return allocator.dupe(u8, c.bytes);
         }
+
         fn run(c: *@This()) void {
             var ignored: Io.Writer.Discarding = .init(&.{});
-            once(std.heap.page_allocator, t.io, c.input, "https://host/library", c.to, &ignored.writer, c) catch |err| {
+            once(heap.page_allocator, t.io, c.input, "https://host/library", c.to, &ignored.writer, c) catch |err| {
                 std.debug.print("fetch: {t}\n", .{err});
                 _ = c.failed.fetchAdd(1, .monotonic);
             };
         }
     };
-    var command: Command = .{ .input = packed_.input, .bytes = packed_.bytes, .to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "digest", "library" }) };
+    var command: Command = .{
+        .input = packed_.input,
+        .bytes = packed_.bytes,
+        .to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "digest", "library" }),
+    };
     var threads: [4]std.Thread = undefined;
     for (&threads) |*thread| thread.* = try .spawn(.{}, Command.run, .{&command});
     for (threads) |thread| thread.join();
@@ -196,7 +221,7 @@ test "inputs: commands that start at once fetch once" {
 test "inputs: a placed library refuses an edit, and placing it again leaves no staging directory" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const packed_ = try small(a);

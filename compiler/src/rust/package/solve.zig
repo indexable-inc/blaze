@@ -5,6 +5,9 @@ const S = m.S;
 const sv = @import("semver.zig");
 const Record = @import("index.zig").Record;
 const Lock = @import("lock.zig").Lock;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const mem = std.mem;
 pub const Inputs = struct {
     roots: []const m.Package,
     patches: []const m.Patch = &.{},
@@ -25,53 +28,62 @@ const State = struct {
     queued: bool = false,
     requested: std.StringArrayHashMapUnmanaged(void) = .empty,
     enabled: []const S = &.{},
-    edges: std.ArrayList(m.Edge) = .empty,
+    edges: ArrayList(m.Edge) = .empty,
     choice: ?usize = null,
 };
 const Selection = struct { v: sv.Version, id: usize };
 const Decision = struct { skip: usize = 0, more: bool = false };
+
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
+
 fn newer(x: S, y: S) !bool {
-    var a = std.mem.splitScalar(u8, x, '.');
-    var b = std.mem.splitScalar(u8, y, '.');
+    var a = mem.splitScalar(u8, x, '.');
+    var b = mem.splitScalar(u8, y, '.');
     for (0..3) |_| {
-        const l = try std.fmt.parseInt(u64, a.next() orelse "0", 10);
-        const r = try std.fmt.parseInt(u64, b.next() orelse "0", 10);
+        const l = try fmt.parseInt(u64, a.next() orelse "0", 10);
+        const r = try fmt.parseInt(u64, b.next() orelse "0", 10);
         if (l != r) return l > r;
     }
     return false;
 }
+
 const Solver = struct {
     a: A,
     in: Inputs,
-    decisions: *std.ArrayList(Decision),
+    decisions: *ArrayList(Decision),
     next: usize = 0,
-    nodes: std.ArrayList(State) = .empty,
-    queue: std.ArrayList(usize) = .empty,
+    nodes: ArrayList(State) = .empty,
+    queue: ArrayList(usize) = .empty,
     locals: std.StringHashMapUnmanaged(usize) = .empty,
-    registry: std.StringHashMapUnmanaged(std.ArrayList(Selection)) = .empty,
+    registry: std.StringHashMapUnmanaged(ArrayList(Selection)) = .empty,
     links: std.StringHashMapUnmanaged(usize) = .empty,
-    conflict: std.ArrayList(usize) = .empty,
+    conflict: ArrayList(usize) = .empty,
+
     fn enqueue(s: *Solver, id: usize) !void {
         if (s.nodes.items[id].queued) return;
         s.nodes.items[id].queued = true;
         try s.queue.append(s.a, id);
     }
+
     fn request(s: *Solver, id: usize, fs: []const S, defaults: bool) !void {
         const n = &s.nodes.items[id];
         var changed = defaults and !n.defaults;
         n.defaults = n.defaults or defaults;
-        for (fs) |f| if (!(try n.requested.getOrPut(s.a, f)).found_existing) {
-            changed = true;
-        };
+        for (fs) |f| {
+            if (!(try n.requested.getOrPut(s.a, f)).found_existing) {
+                changed = true;
+            }
+        }
         if (changed) try s.enqueue(id);
     }
+
     fn proc(p: m.Package) bool {
         for (p.targets) |t| if (t.kind == .proc_macro) return true;
         return false;
     }
+
     fn add(s: *Solver, p: m.Package, host: bool, root: bool, choice: ?usize) !usize {
         const id = s.nodes.items.len;
         try s.nodes.append(s.a, .{ .p = p, .host = host or proc(p), .root = root, .choice = choice });
@@ -87,11 +99,15 @@ const Solver = struct {
         try s.unite(id);
         return id;
     }
+
     fn unite(s: *Solver, id: usize) !void {
         const all = s.in.together orelse return;
         const p = s.nodes.items[id].p;
-        if (all.get(try std.fmt.allocPrint(s.a, "{s}-{s}", .{ p.name, p.version }))) |features| try s.request(id, features, false);
+        if (all.get(try fmt.allocPrint(s.a, "{s}-{s}", .{ p.name, p.version }))) |features| {
+            try s.request(id, features, false);
+        }
     }
+
     fn domain(s: *Solver, id: usize, host: bool) !usize {
         const n = s.nodes.items[id];
         if (n.host == host or proc(n.p)) return id;
@@ -104,6 +120,7 @@ const Solver = struct {
         if (s.in.roots[0].resolver == 1) try s.request(other, n.requested.keys(), n.defaults);
         return other;
     }
+
     fn choose(s: *Solver, provider: anytype, parent: usize, d: m.Dep, host: bool) !usize {
         const req = try sv.Req.parse(d.req);
         var path = d.path;
@@ -111,18 +128,20 @@ const Solver = struct {
             if (comptime !std.meta.hasMethod(@TypeOf(provider), "git")) return error.UnsupportedGitDependency;
             path = try provider.git(try s.in.lock.gitPin(d.package, source));
         }
-        if (path == null) for (s.in.patches) |patch| {
-            if (!eq(patch.package, d.package)) continue;
-            // Aliases can supply multiple patches for one package. Never silently
-            // substitute a local or registry version for an unresolved Git source.
-            switch (patch.source) {
-                .git => return error.UnsupportedPatchSource,
-                .path => |dir| if (path == null) {
-                    const p = try provider.local(dir);
-                    if (req.matches(try sv.Version.parse(p.version))) path = p.dir;
-                },
+        if (path == null) {
+            for (s.in.patches) |patch| {
+                if (!eq(patch.package, d.package)) continue;
+                // Aliases can supply multiple patches for one package. Never silently
+                // substitute a local or registry version for an unresolved Git source.
+                switch (patch.source) {
+                    .git => return error.UnsupportedPatchSource,
+                    .path => |dir| if (path == null) {
+                        const p = try provider.local(dir);
+                        if (req.matches(try sv.Version.parse(p.version))) path = p.dir;
+                    },
+                }
             }
-        };
+        }
         if (path) |dir| {
             const id = s.locals.get(dir) orelse blk: {
                 const i = try s.add(try provider.local(dir), host, false, null);
@@ -130,7 +149,9 @@ const Solver = struct {
                 break :blk i;
             };
             const p = s.nodes.items[id].p;
-            if (!eq(p.name, d.package) or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) return error.PathVersionMismatch;
+            if (!eq(p.name, d.package) or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) {
+                return error.PathVersionMismatch;
+            }
             return s.domain(id, host);
         }
         const entry = try s.registry.getOrPut(s.a, d.package);
@@ -138,10 +159,14 @@ const Solver = struct {
         const selected = entry.value_ptr;
         const from = s.nodes.items[parent].p;
         var reuse: ?usize = null;
-        for (selected.items) |prev| if (req.matches(prev.v)) {
-            reuse = prev.id;
-            if (s.in.lock.edge(from.name, from.version, d.package, s.nodes.items[prev.id].p.version)) return s.domain(prev.id, host);
-        };
+        for (selected.items) |prev| {
+            if (req.matches(prev.v)) {
+                reuse = prev.id;
+                if (s.in.lock.edge(from.name, from.version, d.package, s.nodes.items[prev.id].p.version)) {
+                    return s.domain(prev.id, host);
+                }
+            }
+        }
         if (reuse != null and s.in.lock.registry.count() == 0) return s.domain(reuse.?, host);
         const records = try provider.records(d.package);
         const idx = s.next;
@@ -160,11 +185,18 @@ const Solver = struct {
             // candidate suffices to establish that backtracking is possible.
             var later = false;
             candidates: for (records) |r| {
-                if (s.in.cutoff) |date| if (std.mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt) continue;
+                if (s.in.cutoff) |date| {
+                    if (mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt) continue;
+                }
                 if (!req.matches(r.version)) continue;
                 const locked = s.in.lock.contains(d.package, r.text);
                 if (r.yanked and !locked) continue;
-                const score: usize = if (locked) (if (s.in.lock.edge(from.name, from.version, d.package, r.text)) @as(usize, 0) else @as(usize, 1)) else if (msrv != null and r.rust_version != null and try newer(r.rust_version.?, msrv.?)) @as(usize, 3) else 2;
+                const score: usize = if (locked)
+                    (if (s.in.lock.edge(from.name, from.version, d.package, r.text)) @as(usize, 0) else @as(usize, 1))
+                else if (msrv != null and r.rust_version != null and try newer(r.rust_version.?, msrv.?))
+                    @as(usize, 3)
+                else
+                    2;
                 if (score < pass or (score > pass and reuse != null)) continue;
                 for (selected.items) |prev| if (prev.v.compatible(r.version)) continue :candidates;
                 if (score > pass) {
@@ -196,8 +228,15 @@ const Solver = struct {
             for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
             if (s.in.clash) |to| {
                 var out: std.Io.Writer.Allocating = .init(s.a);
-                out.writer.print("{s} {s} needs {s} {s}, which no version chosen for another package is:", .{ from.name, from.version, d.package, d.req }) catch return error.OutOfMemory;
-                for (selected.items) |prev| out.writer.print(" {s}", .{s.nodes.items[prev.id].p.version}) catch return error.OutOfMemory;
+                out.writer.print("{s} {s} needs {s} {s}, which no version chosen for another package is:", .{
+                    from.name,
+                    from.version,
+                    d.package,
+                    d.req,
+                }) catch return error.OutOfMemory;
+                for (selected.items) |prev| {
+                    out.writer.print(" {s}", .{s.nodes.items[prev.id].p.version}) catch return error.OutOfMemory;
+                }
                 to.* = out.written();
             }
             return error.VersionConflict;
@@ -209,12 +248,17 @@ const Solver = struct {
         try selected.append(s.a, .{ .v = r.version, .id = id });
         return id;
     }
+
     fn run(s: *Solver, provider: anytype) ![]m.Node {
         const opts = s.in.opts;
         for (s.in.roots) |root| {
             const id = try s.add(root, false, true, null);
             try s.locals.put(s.a, root.dir, id);
-            try s.request(id, if (opts.all_features) try @import("features.zig").every(s.a, root) else opts.features, opts.default_features);
+            try s.request(
+                id,
+                if (opts.all_features) try @import("features.zig").every(s.a, root) else opts.features,
+                opts.default_features,
+            );
         }
         var at: usize = 0;
         while (at < s.queue.items.len) : (at += 1) {
@@ -222,22 +266,43 @@ const Solver = struct {
             s.nodes.items[id].queued = false;
             const n = s.nodes.items[id];
             var unknown: S = "";
-            const exp = @import("features.zig").expand(s.a, n.p, n.requested.keys(), n.defaults, n.root and opts.testing, &unknown) catch |err| {
-                if (err == error.UnknownFeature) if (s.in.clash) |to| {
-                    to.* = try std.fmt.allocPrint(s.a, "{s} {s} has no feature {s}", .{ n.p.name, n.p.version, unknown });
-                };
+            const exp = @import("features.zig").expand(
+                s.a,
+                n.p,
+                n.requested.keys(),
+                n.defaults,
+                n.root and opts.testing,
+                &unknown,
+            ) catch |err| {
+                if (err == error.UnknownFeature) {
+                    if (s.in.clash) |to| {
+                        to.* = try fmt.allocPrint(s.a, "{s} {s} has no feature {s}", .{
+                            n.p.name,
+                            n.p.version,
+                            unknown,
+                        });
+                    }
+                }
                 try s.conflict.append(s.a, id);
                 return err;
             };
             s.nodes.items[id].enabled = exp.features;
-            var edges: std.ArrayList(m.Edge) = .empty;
+            var edges: ArrayList(m.Edge) = .empty;
             try edges.ensureTotalCapacity(s.a, exp.requests.len);
-            var active: std.ArrayList(m.Request) = .empty;
+            var active: ArrayList(m.Request) = .empty;
             try active.ensureTotalCapacity(s.a, exp.requests.len);
             for (exp.requests) |r| {
                 const d = n.p.deps[r.dep];
                 const host = n.host or d.kind == .build;
-                if (d.target) |expr| if (!try @import("cfg.zig").matches(expr, if (host) opts.host else opts.target, if (host) .host else .target)) continue;
+                if (d.target) |expr| {
+                    if (!try @import("cfg.zig").matches(
+                        expr,
+                        if (host) opts.host else opts.target,
+                        if (host) .host else .target,
+                    )) {
+                        continue;
+                    }
+                }
                 active.appendAssumeCapacity(r);
             }
             try provider.prepare(s.a, n.p.deps, active.items, s.in.patches);
@@ -251,18 +316,22 @@ const Solver = struct {
                 edges.appendAssumeCapacity(.{ .dep = r.dep, .node = child });
                 s.nodes.items[id].edges = edges;
                 try s.request(child, r.features, d.default_features);
-                if (s.in.roots[0].resolver == 1) if (s.nodes.items[child].peer) |peer| try s.request(peer, r.features, d.default_features);
+                if (s.in.roots[0].resolver == 1) {
+                    if (s.nodes.items[child].peer) |peer| try s.request(peer, r.features, d.default_features);
+                }
             }
         }
         const out = try s.a.alloc(m.Node, s.nodes.items.len);
-        for (out, s.nodes.items) |*o, n| o.* = .{ .pkg = n.p, .root = n.root, .host = n.host, .features = n.enabled, .edges = n.edges.items };
+        for (out, s.nodes.items) |*o, n| {
+            o.* = .{ .pkg = n.p, .root = n.root, .host = n.host, .features = n.enabled, .edges = n.edges.items };
+        }
         return out;
     }
 
     // Only decisions feeding the conflicting packages can change their requirements.
     // Learn the exhausted prefix and jump past unrelated branches.
     fn retry(s: *Solver) !bool {
-        const parents = try s.a.alloc(std.ArrayList(usize), s.nodes.items.len);
+        const parents = try s.a.alloc(ArrayList(usize), s.nodes.items.len);
         @memset(parents, .empty);
         for (s.nodes.items, 0..) |n, i| {
             for (n.edges.items) |e| try parents[e.node].append(s.a, i);
@@ -274,9 +343,11 @@ const Solver = struct {
         while (s.conflict.pop()) |id| {
             if (seen[id]) continue;
             seen[id] = true;
-            if (s.nodes.items[id].choice) |k| if (s.decisions.items[k].more) {
-                end = @max(end, k + 1);
-            };
+            if (s.nodes.items[id].choice) |k| {
+                if (s.decisions.items[k].more) {
+                    end = @max(end, k + 1);
+                }
+            }
             try s.conflict.appendSlice(s.a, parents[id].items);
         }
         if (end == 0) return false;
@@ -288,7 +359,7 @@ const Solver = struct {
 
 pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
     if (in.roots.len == 0) return error.EmptyWorkspace;
-    var decisions: std.ArrayList(Decision) = .empty;
+    var decisions: ArrayList(Decision) = .empty;
     for (0..256) |_| {
         var s: Solver = .{ .a = a, .in = in, .decisions = &decisions };
         return s.run(provider) catch |err| switch (err) {

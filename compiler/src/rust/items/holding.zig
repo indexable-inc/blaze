@@ -10,6 +10,7 @@ const reads = @import("../types/reads.zig");
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const Ty = ty.Ty;
+const ArrayList = std.ArrayList;
 
 pub const Bits = packed struct(u8) {
     linear: bool = false,
@@ -19,9 +20,11 @@ pub const Bits = packed struct(u8) {
     /// Some obligation is outside every field marked `#[blaze::consumes]`, so no `Drop` around it can take it over.
     loose: bool = false,
     _: u4 = 0,
+
     pub fn any(b: Bits) bool {
         return b.linear or b.must_handle;
     }
+
     pub fn join(a: Bits, b: Bits) Bits {
         return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
     }
@@ -53,6 +56,7 @@ const Node = struct {
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     /// What its marks and parts were read from, then those of its parts.
     from: reads.Ref = .none,
+
     fn inherit(n: *Node, part: Bits, field: bool) bool {
         // The destructor cannot answer for a caller's type argument or ignore an error.
         if (field and n.consumes_fields and !part.must_handle) return false;
@@ -62,6 +66,7 @@ const Node = struct {
         n.held = joined;
         return true;
     }
+
     pub fn bits(n: Node) Bits {
         return n.mark.join(n.held);
     }
@@ -80,8 +85,8 @@ pub const Holding = struct {
     /// instantiated End signature in this body's environment.
     contexts: IdMap(Ty, void) = .empty,
     ids: IdMap(Ty, u32) = .empty,
-    nodes: std.ArrayList(Node) = .empty,
-    list: std.ArrayList(Part) = .empty,
+    nodes: ArrayList(Node) = .empty,
+    list: ArrayList(Part) = .empty,
     sinks: IdMap(Def, Callee) = .empty,
     sinks_from: reads.Origins(Def) = .{},
 
@@ -89,9 +94,11 @@ pub const Holding = struct {
         const id = h.ids.get(t) orelse return null;
         return if (h.nodes.items[id].bits().any()) id else null;
     }
+
     pub fn marked(h: *const Holding, t: Ty) bool {
         return if (h.ids.get(t)) |id| h.nodes.items[id].mark.any() else false;
     }
+
     pub fn parts(h: *const Holding, id: u32) []const Part {
         const r = h.nodes.items[id].parts;
         return h.list.items[r.start..][0..r.len];
@@ -109,7 +116,9 @@ pub const Holding = struct {
     fn part(h: *Holding, solver: anytype, raw: Ty, variant: u32, field: u32, carried: bool) !void {
         const ts = solver.ts;
         var t = raw;
-        if (ts.flags(t).has_alias and !ts.flags(t).has_param and (try solver.normalize(&t)).status != .yes) return error.GapLinearProjection;
+        if (ts.flags(t).has_alias and !ts.flags(t).has_param and (try solver.normalize(&t)).status != .yes) {
+            return error.GapLinearProjection;
+        }
         t = try fold.erase(ts, t);
         switch (ts.tag(t)) {
             .adt, .tuple, .array, .slice => {},
@@ -117,23 +126,33 @@ pub const Holding = struct {
             // nothing, and a callable is refused where it captures an obligation.
             else => return,
         }
-        try h.list.append(solver.q.a, .{ .variant = variant, .field = field, .node = try h.intern(solver.q.a, t), .carried = carried });
+        try h.list.append(solver.q.a, .{
+            .variant = variant,
+            .field = field,
+            .node = try h.intern(solver.q.a, t),
+            .carried = carried,
+        });
     }
 
     /// The types that `t`, a field of an owner, carries in fields marked `#[blaze::consumes]`.
-    fn carries(solver: anytype, t: Ty, list: *std.ArrayList(Ty)) !void {
+    fn carries(solver: anytype, t: Ty, list: *ArrayList(Ty)) !void {
         const ts = solver.ts;
         if (ts.tag(t) != .adt) return;
         const x = ts.get(t).adt;
-        for ((try solver.q.adt(x.def)).variants) |variant| for (variant.fields) |field| {
-            if (!(try solver.q.marks(field)).contains(.consumes)) continue;
-            try list.append(solver.q.a, try fold.erase(ts, try fold.subst(ts, try solver.q.typeOf(field), x.args)));
-        };
+        for ((try solver.q.adt(x.def)).variants) |variant| {
+            for (variant.fields) |field| {
+                if (!(try solver.q.marks(field)).contains(.consumes)) continue;
+                try list.append(solver.q.a, try fold.erase(ts, try fold.subst(ts, try solver.q.typeOf(field), x.args)));
+            }
+        }
     }
+
     /// Whether `t` is a marker of nothing but what a field carries, which is then one value and not two.
     fn repeated(solver: anytype, t: Ty, list: []const Ty) !bool {
         const ts = solver.ts;
-        if (list.len == 0 or ts.tag(t) != .adt or !(try solver.q.adt(ts.get(t).adt.def)).flags.phantom_data) return false;
+        if (list.len == 0 or ts.tag(t) != .adt or !(try solver.q.adt(ts.get(t).adt.def)).flags.phantom_data) {
+            return false;
+        }
         for (ts.items(ts.get(t).adt.args)) |arg| {
             if (arg.sort != .ty) continue;
             if (std.mem.indexOfScalar(Ty, list, try fold.erase(ts, arg.term())) == null) return false;
@@ -159,16 +178,23 @@ pub const Holding = struct {
             .slice => |v| try h.part(solver, v.elem, 0, whole, false),
             .array => |v| {
                 const n = ts.get(v.len);
-                if (n != .ct_int or n.ct_int.w0 | n.ct_int.w1 | n.ct_int.w2 | n.ct_int.w3 != 0) try h.part(solver, v.elem, 0, whole, false);
+                if (n != .ct_int or n.ct_int.w0 | n.ct_int.w1 | n.ct_int.w2 | n.ct_int.w3 != 0) {
+                    try h.part(solver, v.elem, 0, whole, false);
+                }
             },
             .adt => |v| {
                 const marks = try q.marks(v.def);
                 const info = try q.adt(v.def);
-                var mark: Bits = .{ .linear = marks.contains(.linear) or h.contexts.contains(t), .must_handle = marks.contains(.must_handle) };
+                var mark: Bits = .{
+                    .linear = marks.contains(.linear) or h.contexts.contains(t),
+                    .must_handle = marks.contains(.must_handle),
+                };
                 mark.loose = mark.any();
                 if (mark.any()) {
                     const tr = q.lang(.drop) orelse return error.GapDropLangItem;
-                    mark.bound = !mark.linear or ts.flags(t).has_param or try solver.selectImpl(tr, try ts.list(&.{.of(.ty, t)})) == null;
+                    mark.bound = !mark.linear or
+                        ts.flags(t).has_param or
+                        try solver.selectImpl(tr, try ts.list(&.{.of(.ty, t)})) == null;
                 }
                 h.nodes.items[id].mark = mark;
                 h.nodes.items[id].is_enum = info.kind == .enum_;
@@ -181,14 +207,28 @@ pub const Holding = struct {
                     for (ts.items(v.args)) |arg| if (arg.sort == .ty) try h.part(solver, arg.term(), 0, whole, false);
                 }
                 if (!info.flags.phantom_data and info.kind != .union_) {
-                    var carried: std.ArrayList(Ty) = .empty;
-                    if (takes) for (info.variants) |variant| for (variant.fields) |field| {
-                        try carries(solver, try fold.subst(ts, try q.typeOf(field), v.args), &carried);
-                    };
-                    for (info.variants, 0..) |variant, i| for (variant.fields, 0..) |field, j| {
-                        const ft = try fold.subst(ts, try q.typeOf(field), v.args);
-                        if (!try repeated(solver, ft, carried.items)) try h.part(solver, ft, @intCast(i), @intCast(j), (try q.marks(field)).contains(.consumes));
-                    };
+                    var carried: ArrayList(Ty) = .empty;
+                    if (takes) {
+                        for (info.variants) |variant| {
+                            for (variant.fields) |field| {
+                                try carries(solver, try fold.subst(ts, try q.typeOf(field), v.args), &carried);
+                            }
+                        }
+                    }
+                    for (info.variants, 0..) |variant, i| {
+                        for (variant.fields, 0..) |field, j| {
+                            const ft = try fold.subst(ts, try q.typeOf(field), v.args);
+                            if (!try repeated(solver, ft, carried.items)) {
+                                try h.part(
+                                    solver,
+                                    ft,
+                                    @intCast(i),
+                                    @intCast(j),
+                                    (try q.marks(field)).contains(.consumes),
+                                );
+                            }
+                        }
+                    }
                 }
             },
             else => {},
@@ -202,7 +242,7 @@ pub const Holding = struct {
         const a = solver.q.a;
         errdefer h.* = .{};
         const base = h.nodes.items.len;
-        var owned: std.ArrayList(u32) = .empty;
+        var owned: ArrayList(u32) = .empty;
         if (receiver) |t| try owned.append(a, try h.intern(a, t));
         var it = types.iterator();
         while (it.next()) |entry| switch (solver.ts.tag(entry.key_ptr.*)) {
@@ -247,7 +287,9 @@ pub const Holding = struct {
             try h.expand(solver, i, reach);
         }
         if (reads.from(solver.q)) |x| {
-            for (h.nodes.items[base..], base..) |node, id| for (h.parts(@intCast(id))) |p| x.also(node.from, h.nodes.items[p.node].from);
+            for (h.nodes.items[base..], base..) |node, id| {
+                for (h.parts(@intCast(id))) |p| x.also(node.from, h.nodes.items[p.node].from);
+            }
             for (owned.items) |id| x.touch(h.nodes.items[id].from);
         }
         // Obligations flow from parts to owners. Recursive types need the
@@ -258,15 +300,20 @@ pub const Holding = struct {
         const none = std.math.maxInt(u32);
         const heads = try a.alloc(u32, n);
         @memset(heads, none);
-        var links: std.ArrayList(Link) = .empty;
-        var work: std.ArrayList(u32) = .empty;
+        var links: ArrayList(Link) = .empty;
+        var work: ArrayList(u32) = .empty;
         for (h.nodes.items[base..], base..) |*node, id| {
             for (h.parts(@intCast(id))) |p| {
                 if (p.node < base) {
                     _ = node.inherit(p.bits(h.nodes.items[p.node].bits()), p.field != whole);
                     continue;
                 }
-                try links.append(a, .{ .offset = @intCast(id - base), .field = p.field != whole, .carried = p.carried, .next = heads[p.node - base] });
+                try links.append(a, .{
+                    .offset = @intCast(id - base),
+                    .field = p.field != whole,
+                    .carried = p.carried,
+                    .next = heads[p.node - base],
+                });
                 heads[p.node - base] = @intCast(links.items.len - 1);
             }
             if (node.bits().any()) try work.append(a, @intCast(id));

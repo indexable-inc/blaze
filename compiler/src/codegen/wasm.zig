@@ -4,6 +4,9 @@ pub const VECTOR_VALUES = true;
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const Writer = struct {
     a: Allocator,
@@ -79,7 +82,7 @@ const compare_bytes = "\x01\x01\x7f" ++ // one more i32: the difference
     "\x0c\x00\x0b\x0b\x20\x03\x0b";
 
 fn size(n: usize) !u32 {
-    return std.math.cast(u32, n) orelse error.WasmTooLarge;
+    return math.cast(u32, n) orelse error.WasmTooLarge;
 }
 
 pub const i64_type = 0x7e;
@@ -91,7 +94,27 @@ pub fn valueType(t: ssa.IrType) !u8 {
         .f32 => 0x7d,
         .f64 => 0x7c,
         .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => 0x7b,
-        .void, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => error.UnsupportedWasmType,
+        .void,
+        .u8x8,
+        .u16x4,
+        .u32x2,
+        .u64x1,
+        .f32x2,
+        .f64x1,
+        .pair64,
+        .pair_ff,
+        .pair_if,
+        .pair_fi,
+        .pair_quad,
+        .floats3,
+        .floats4,
+        .quad_lo,
+        .quad_hi,
+        .arm_result,
+        .variadic_ptr,
+        .sysv_ptr,
+        .win64_ptr,
+        => error.UnsupportedWasmType,
     };
 }
 
@@ -109,9 +132,13 @@ pub const Signature = struct {
     }
 
     fn needsWrapper(s: Signature, f: *const ssa.Function) !bool {
-        if (s.params.len != f.param_count or s.signed_mask >> @intCast(s.params.len) != 0) return error.InvalidWasmSignature;
+        if (s.params.len != f.param_count or s.signed_mask >> @intCast(s.params.len) != 0) {
+            return error.InvalidWasmSignature;
+        }
         var wrap = s.result != f.ret_type;
-        if (wrap and !(f.ret_type == .u64 and (s.result == .u32 or s.result.isFloat()))) return error.InvalidWasmSignature;
+        if (wrap and !(f.ret_type == .u64 and (s.result == .u32 or s.result.isFloat()))) {
+            return error.InvalidWasmSignature;
+        }
         for (s.params, 0..) |p, i| {
             if (s.signed(i) and p != .u32 and p != .u64) return error.InvalidWasmSignature;
             if (p == f.param_types[i]) continue;
@@ -127,7 +154,11 @@ pub const Signature = struct {
             try out.byte(0x20); // local.get
             try out.uleb(@intCast(i));
             if (p == f.param_types[i]) continue;
-            if (p.isFloat()) try out.reinterpret(p, f.param_types[i]) else try out.byte(if (s.signed(i)) 0xac else 0xad);
+            if (p.isFloat()) {
+                try out.reinterpret(p, f.param_types[i]);
+            } else {
+                try out.byte(if (s.signed(i)) 0xac else 0xad);
+            }
         }
         if (stack) {
             try out.byte(0x42);
@@ -234,7 +265,7 @@ pub const Layout = struct {
     fn plan(m: *const ssa.Module) !Layout {
         if (m.sections.items.len != 0) return error.UnsupportedWasmData;
         if (!ssa.Module.validGlobalAlignment(m.globals_alignment) or m.rodata_alignment == 0 or
-            !std.math.isPowerOfTwo(m.rodata_alignment) or m.rodata_alignment > page) return error.InvalidWasmAlignment;
+            !math.isPowerOfTwo(m.rodata_alignment) or m.rodata_alignment > page) return error.InvalidWasmAlignment;
         var l: Layout = .{};
         var memory = m.rodata.items.len != 0 or m.globals.items.len != 0;
         for (m.functions.items) |*f| {
@@ -242,23 +273,32 @@ pub const Layout = struct {
             if (f.param_count > f.param_types.len) return error.InvalidWasmSignature;
             for (f.insts.items(.op), f.insts.items(.rhs)) |op, rhs| {
                 if (op == .stack_alloc) {
-                    if (rhs == 0 or !std.math.isPowerOfTwo(rhs) or rhs > page) return error.InvalidWasmAlignment;
+                    if (rhs == 0 or !math.isPowerOfTwo(rhs) or rhs > page) return error.InvalidWasmAlignment;
                     l.stack_align = @max(l.stack_align, rhs);
                 }
                 memory = memory or op.accessWidth() != 0 or switch (op) {
                     .global_addr, .str_ptr, .thread_addr, .extern_addr, .peek128, .memchr, .vector => true,
                     .atomic_load, .atomic_store, .atomic_cas => true,
-                    .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => true,
+                    .atomic_rmw_add,
+                    .atomic_rmw_sub,
+                    .atomic_rmw_xchg,
+                    .atomic_rmw_and,
+                    .atomic_rmw_or,
+                    .atomic_rmw_xor,
+                    => true,
                     else => false,
                 };
             }
         }
         l.rodata = if (l.stack()) stack_limit else page;
         const end = @as(u64, l.rodata) + try size(m.rodata.items.len);
-        l.globals = try size(std.mem.alignForward(u64, end, m.globals_alignment));
+        l.globals = try size(mem.alignForward(u64, end, m.globals_alignment));
         // There is one thread, so the first copy of its variables is the only one. Memory starts as zeros.
         if (m.threads.size != 0) _ = try m.threads.template(m.globals.items.len);
-        const limit = @as(u64, l.globals) + try size(@max(m.globals.items.len, @as(u64, m.threads.at) + m.threads.size));
+        const limit = @as(u64, l.globals) + try size(@max(
+            m.globals.items.len,
+            @as(u64, m.threads.at) + m.threads.size,
+        ));
         if (limit > 1 << 32) return error.WasmTooLarge;
         if (memory or l.stack()) l.pages = @intCast((limit + page - 1) / page);
         return l;
@@ -266,7 +306,7 @@ pub const Layout = struct {
 
     pub fn address(base: u32, bytes: usize, offset: u32, len: u32) !u32 {
         if (offset > bytes or len > bytes - offset) return error.InvalidDataPointer;
-        return std.math.add(u32, base, offset) catch error.InvalidDataPointer;
+        return math.add(u32, base, offset) catch error.InvalidDataPointer;
     }
 
     /// Memory starts as zeros, so a long run of them is left out.
@@ -274,9 +314,9 @@ pub const Layout = struct {
         const gap = 16; // more than another segment costs
         var count: u32 = 0;
         var at: usize = 0;
-        while (std.mem.findNonePos(u8, bytes, at, &.{0})) |start| {
+        while (mem.findNonePos(u8, bytes, at, &.{0})) |start| {
             var end = start + 1;
-            while (std.mem.findNonePos(u8, bytes, end, &.{0})) |next| {
+            while (mem.findNonePos(u8, bytes, end, &.{0})) |next| {
                 if (next - end > gap) break;
                 end = next + 1;
             }
@@ -302,21 +342,23 @@ pub const Layout = struct {
             if (offset % 4 != 0) return error.InvalidDataPointer;
             const addr = try address(l.rodata, ro.len, offset, 4);
             const delta = @as(i64, try calls.slot(entry.callee)) - addr;
-            const encoded = std.math.cast(i32, delta) orelse return error.WasmTooLarge;
-            std.mem.writeInt(i32, ro[offset..][0..4], encoded, .little);
+            const encoded = math.cast(i32, delta) orelse return error.WasmTooLarge;
+            mem.writeInt(i32, ro[offset..][0..4], encoded, .little);
         }
         if (m.word != 4 and m.word != 8) return error.InvalidDataPointer;
         var next: usize = 0;
         for (m.data_pointers.items) |p| {
-            if (p.at < next or p.at % m.word != 0 or @as(usize, p.at) + m.word > rw.len) return error.InvalidDataPointer;
+            if (p.at < next or p.at % m.word != 0 or @as(usize, p.at) + m.word > rw.len) {
+                return error.InvalidDataPointer;
+            }
             const value = switch (p.target) {
                 .rodata => |offset| try address(l.rodata, ro.len, offset, 0),
                 .global => |offset| try address(l.globals, rw.len, offset, 0),
                 .function => |id| try calls.slot(id),
                 .external => return error.UnsupportedWasmData,
             };
-            std.mem.writeInt(u32, rw[p.at..][0..4], value, .little);
-            if (m.word == 8) std.mem.writeInt(u32, rw[p.at + 4 ..][0..4], 0, .little);
+            mem.writeInt(u32, rw[p.at..][0..4], value, .little);
+            if (m.word == 8) mem.writeInt(u32, rw[p.at + 4 ..][0..4], 0, .little);
             next = @as(usize, p.at) + m.word;
         }
         return try segments(w, l.rodata, ro) + try segments(w, l.globals, rw);
@@ -340,7 +382,9 @@ pub const CompiledModule = struct {
 pub fn compileModule(a: Allocator, module: *const ssa.Module) !CompiledModule {
     const list = try a.alloc(Exported, module.exports.len);
     defer a.free(list);
-    for (list, module.exports) |*to, x| to.* = .{ .name = x.name, .function = x.function, .signature = .{ .params = x.params, .result = x.result } };
+    for (list, module.exports) |*to, x| {
+        to.* = .{ .name = x.name, .function = x.function, .signature = .{ .params = x.params, .result = x.result } };
+    }
     var out: CompiledModule = .{ .bytes = &.{} };
     errdefer out.deinit(a);
     out.bytes = try image(a, module, list, &out.fn_byte_offsets);
@@ -354,16 +398,32 @@ pub fn emit(a: Allocator, module: *const ssa.Module, exports: []const []const u8
 }
 
 /// Export `i` is function `i`.
-pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []const u8, signatures: []const Signature) ![]const u8 {
+pub fn emitTyped(
+    a: Allocator,
+    module: *const ssa.Module,
+    exports: []const []const u8,
+    signatures: []const Signature,
+) ![]const u8 {
     if (exports.len > module.functions.items.len) return error.InvalidWasmExport;
     if (signatures.len != 0 and signatures.len != exports.len) return error.InvalidWasmSignature;
     const list = try a.alloc(Exported, exports.len);
     defer a.free(list);
-    for (list, exports, 0..) |*to, name, i| to.* = .{ .name = name, .function = @intCast(i), .signature = if (signatures.len == 0) .internal(&module.functions.items[i]) else signatures[i] };
+    for (list, exports, 0..) |*to, name, i| {
+        to.* = .{
+            .name = name,
+            .function = @intCast(i),
+            .signature = if (signatures.len == 0) .internal(&module.functions.items[i]) else signatures[i],
+        };
+    }
     return image(a, module, list, null);
 }
 
-fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, offsets: ?*std.ArrayListUnmanaged(u32)) ![]const u8 {
+fn image(
+    a: Allocator,
+    module: *const ssa.Module,
+    exports: []const Exported,
+    offsets: ?*std.ArrayListUnmanaged(u32),
+) ![]const u8 {
     const functions = module.functions.items;
     if (exports.len == 0) return error.InvalidWasmExport;
     for (module.extern_syms.items) |text| {
@@ -420,7 +480,9 @@ fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, off
         const name = x.name;
         const f = &functions[x.function];
         const at = try calls.number(x.function);
-        if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidWasmExport;
+        if (name.len == 0 or mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) {
+            return error.InvalidWasmExport;
+        }
         if ((try names.getOrPut(a, name)).found_existing) return error.DuplicateWasmExport;
         try table.vector(name);
         try table.byte(0); // function
@@ -430,7 +492,7 @@ fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, off
             try code.vector(body.bytes.items);
             try declarations.uleb(try calls.typeId(x.signature, false));
             try table.uleb(count);
-            count = std.math.add(u32, count, 1) catch return error.WasmTooLarge;
+            count = math.add(u32, count, 1) catch return error.WasmTooLarge;
         } else try table.uleb(at);
     }
 
@@ -474,37 +536,37 @@ fn image(a: Allocator, module: *const ssa.Module, exports: []const Exported, off
 }
 
 test "wasm module rejects malformed export tables and imports" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
     _ = try m.addFunction(a, .{ .name = "a" });
     _ = try m.addFunction(a, .{ .name = "b" });
-    try std.testing.expectError(error.InvalidWasmExport, emit(a, &m, &.{}));
-    try std.testing.expectError(error.InvalidWasmExport, emit(a, &m, &.{ "a", "b", "c" }));
+    try testing.expectError(error.InvalidWasmExport, emit(a, &m, &.{}));
+    try testing.expectError(error.InvalidWasmExport, emit(a, &m, &.{ "a", "b", "c" }));
     for ([_][]const u8{ "", "\xff", "a\x00b" }) |bad| {
-        try std.testing.expectError(error.InvalidWasmExport, emit(a, &m, &.{bad}));
+        try testing.expectError(error.InvalidWasmExport, emit(a, &m, &.{bad}));
     }
-    try std.testing.expectError(error.DuplicateWasmExport, emit(a, &m, &.{ "a", "a" }));
+    try testing.expectError(error.DuplicateWasmExport, emit(a, &m, &.{ "a", "a" }));
     const sig: Signature = .{ .params = &.{.u64}, .result = .f64 };
-    try std.testing.expectError(error.InvalidWasmSignature, emitTyped(a, &m, &.{ "a", "b" }, &.{sig}));
-    try std.testing.expectError(error.InvalidWasmSignature, emitTyped(a, &m, &.{"a"}, &.{sig}));
+    try testing.expectError(error.InvalidWasmSignature, emitTyped(a, &m, &.{ "a", "b" }, &.{sig}));
+    try testing.expectError(error.InvalidWasmSignature, emitTyped(a, &m, &.{"a"}, &.{sig}));
     _ = try m.internExternSym(a, "host");
-    try std.testing.expectError(error.UnresolvedWasmExternal, emit(a, &m, &.{"a"}));
+    try testing.expectError(error.UnresolvedWasmExternal, emit(a, &m, &.{"a"}));
 }
 
 test "wasm an atomic value widens to its word without a sign and a word narrows to its low bits" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var out = Writer{ .a = a };
     defer out.deinit();
     try out.reinterpret(.u32, .u64);
     try out.reinterpret(.ptr, .u32);
     try out.reinterpret(.i1, .ptr);
     try out.reinterpret(.u64, .ptr);
-    try std.testing.expectEqualSlices(u8, &.{ 0xad, 0xa7, 0xad }, out.bytes.items);
+    try testing.expectEqualSlices(u8, &.{ 0xad, 0xa7, 0xad }, out.bytes.items);
 }
 
 test "wasm converts comparison results and unsigned narrow words directly to floats" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]ssa.IrType{ .f32, .f64 }) |result| {
         for ([_]bool{ false, true }) |signed| {
             var b = try ssa.SsaBuilder.init(a, "score", &.{.u32}, result);
@@ -520,7 +582,7 @@ test "wasm converts comparison results and unsigned narrow words directly to flo
             const bytes = try emit(a, &m, &.{"score"});
             defer a.free(bytes);
             // Neither input can have the sign bit of an SSA word set.
-            try std.testing.expectEqual(2, std.mem.countScalar(u8, bytes, if (result == .f32) 0xb3 else 0xb8));
+            try testing.expectEqual(2, mem.countScalar(u8, bytes, if (result == .f32) 0xb3 else 0xb8));
         }
     }
 }
@@ -534,13 +596,14 @@ test "wasm bit counts keep shared arithmetic and return the word width for zero"
         pub fn binary(e: *@This(), op: ssa.Op, x: u32, y: u32) !u32 {
             return e.b.binop(op, .u64, x, y);
         }
+
         pub fn immediate(e: *@This(), op: ssa.Op, x: u32, value: u64) !u32 {
             const result = try e.binary(op, x, try e.b.constU64(value));
             if (op == .sub and value == 1) e.predecessor = result;
             return result;
         }
     };
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const Case = enum { first, last, shared, zero };
     for ([_]Case{ .first, .last, .shared, .zero }) |case| {
         var b = try ssa.SsaBuilder.init(a, "bits", &.{.u64}, .u64);
@@ -556,30 +619,30 @@ test "wasm bit counts keep shared arithmetic and return the word width for zero"
         const bytes = try emit(a, &m, &.{"bits"});
         defer a.free(bytes);
         if (case == .last) {
-            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x20, 0, 0x79 }) != null);
+            try testing.expect(mem.indexOf(u8, bytes, &.{ 0x20, 0, 0x79 }) != null);
         } else {
             // i64.clz followed by i64.sub. The subtraction forming x-1
             // remains shared with the other reader of the predecessor.
-            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x79, 0x7d }) != null);
-            try std.testing.expectEqual(2, std.mem.countScalar(u8, bytes, 0x7d));
+            try testing.expect(mem.indexOf(u8, bytes, &.{ 0x79, 0x7d }) != null);
+            try testing.expectEqual(2, mem.countScalar(u8, bytes, 0x7d));
         }
         var multiplier = Writer{ .a = a };
         defer multiplier.deinit();
         try multiplier.sleb(0x0101_0101_0101_0101);
-        try std.testing.expect(std.mem.indexOf(u8, bytes, multiplier.bytes.items) == null);
+        try testing.expect(mem.indexOf(u8, bytes, multiplier.bytes.items) == null);
         var interp = ssa.Interp.init(a, &m, .{});
         const result = try interp.call(0, &.{.{ .word = 0 }});
-        try std.testing.expectEqual(@as(u64, if (case == .shared) 63 else 64), result.word);
+        try testing.expectEqual(@as(u64, if (case == .shared) 63 else 64), result.word);
     }
 }
 
 test "wasm bit counts take only the low word and require a truncated product" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]bool{ false, true }) |truncated| {
         var b = try ssa.SsaBuilder.init(a, "ones", &.{.u64}, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        const mask = try b.constU64(std.math.maxInt(u32));
+        const mask = try b.constU64(math.maxInt(u32));
         const x = try b.bitAnd(try b.param(0), mask);
         const halves = try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555));
         const pairs = try b.bitAnd(try b.sub(x, halves), mask);
@@ -597,13 +660,13 @@ test "wasm bit counts take only the low word and require a truncated product" {
         const image_bytes = try emit(a, &m, &.{"ones"});
         defer a.free(image_bytes);
         // local.get 0, i32.wrap_i64, i32.popcnt, i64.extend_i32_u.
-        const selected = std.mem.indexOf(u8, image_bytes, "\x20\x00\xa7\x69\xad") != null;
-        try std.testing.expectEqual(truncated, selected);
+        const selected = mem.indexOf(u8, image_bytes, "\x20\x00\xa7\x69\xad") != null;
+        try testing.expectEqual(truncated, selected);
     }
 }
 
 test "wasm module exports an i32 wrapper over wide slots with both extensions" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -616,28 +679,28 @@ test "wasm module exports an i32 wrapper over wide slots with both extensions" {
     defer a.free(bytes);
 
     var reader = std.Io.Reader.fixed(bytes);
-    try std.testing.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", try reader.take(8));
+    try testing.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", try reader.take(8));
     for ([_]u8{ 1, 3, 7, 10 }) |section| {
-        try std.testing.expectEqual(section, try reader.takeByte());
+        try testing.expectEqual(section, try reader.takeByte());
         const len = try reader.takeLeb128(u32);
         var payload = std.Io.Reader.fixed(try reader.take(len));
         const count = try payload.takeLeb128(u32);
-        try std.testing.expectEqual(@as(u32, if (section == 7) 1 else 2), count);
+        try testing.expectEqual(@as(u32, if (section == 7) 1 else 2), count);
         if (section == 7) {
-            try std.testing.expectEqualSlices(u8, "\x03sum\x00\x01", payload.buffered());
+            try testing.expectEqualSlices(u8, "\x03sum\x00\x01", payload.buffered());
         } else if (section == 10) {
             const first = try payload.takeLeb128(u32);
             _ = try payload.take(first);
             const second = try payload.takeLeb128(u32);
-            try std.testing.expectEqualSlices(u8, "\x00\x20\x00\xac\x20\x01\xad\x10\x00\xa7\x0b", try payload.take(second));
-            try std.testing.expectEqual(@as(usize, 0), payload.bufferedLen());
+            try testing.expectEqualSlices(u8, "\x00\x20\x00\xac\x20\x01\xad\x10\x00\xa7\x0b", try payload.take(second));
+            try testing.expectEqual(@as(usize, 0), payload.bufferedLen());
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), reader.bufferedLen());
+    try testing.expectEqual(@as(usize, 0), reader.bufferedLen());
 }
 
 test "wasm back edges read every incoming phi before assigning swapped locals" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "rotate", &.{ .u64, .u64, .u64 }, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -665,19 +728,19 @@ test "wasm back edges read every incoming phi before assigning swapped locals" {
     const bytes = try emit(a, &m, &.{"rotate"});
     defer a.free(bytes);
     // One loop, and no table of blocks.
-    try std.testing.expectEqual(1, std.mem.count(u8, bytes, &.{ 0x03, 0x40 }));
-    try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x0e, 4, 0, 1, 2, 3, 0 }) == null);
+    try testing.expectEqual(1, mem.count(u8, bytes, &.{ 0x03, 0x40 }));
+    try testing.expect(mem.indexOf(u8, bytes, &.{ 0x0e, 4, 0, 1, 2, 3, 0 }) == null);
     // Two sets of three reads followed by three writes, at entry and on the back edge.
     var moves: usize = 0;
     for (0..bytes.len - 11) |i| {
         if (bytes[i] == 0x20 and bytes[i + 2] == 0x20 and bytes[i + 4] == 0x20 and
             bytes[i + 6] == 0x21 and bytes[i + 8] == 0x21 and bytes[i + 10] == 0x21) moves += 1;
     }
-    try std.testing.expectEqual(2, moves);
+    try testing.expectEqual(2, moves);
 }
 
 test "wasm memory takes an address of 32 bits as it is and reserves the export only for memory users" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "move", &.{ .u64, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -689,18 +752,18 @@ test "wasm memory takes an address of 32 bits as it is and reserves the export o
     var m: ssa.Module = .{};
     defer m.deinit(a);
     _ = try m.addFunction(a, try b.finish());
-    try std.testing.expectError(error.DuplicateWasmExport, emit(a, &m, &.{"memory"}));
+    try testing.expectError(error.DuplicateWasmExport, emit(a, &m, &.{"memory"}));
     const bytes = try emit(a, &m, &.{"move"});
     defer a.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x06memory\x02\x00") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x06memory\x02\x00") != null);
     // No test before an access: a register holds no more than an address has.
-    try std.testing.expectEqual(0, std.mem.count(u8, bytes, "\x56\x04\x40\x00\x0b"));
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x33\x01\x03") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
+    try testing.expectEqual(0, mem.count(u8, bytes, "\x56\x04\x40\x00\x0b"));
+    try testing.expect(mem.indexOf(u8, bytes, "\x33\x01\x03") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
 }
 
 test "wasm unsigned vector comparisons require zero and matching unsigned widths" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const Case = struct {
         sub: ssa.VectorOp = .vqsub_u8x16,
         eq: ssa.VectorOp = .veq_u8x16,
@@ -712,7 +775,7 @@ test "wasm unsigned vector comparisons require zero and matching unsigned widths
         unsupported: bool = false,
         want: ?u8 = null,
     };
-    const all = std.math.maxInt(u64);
+    const all = math.maxInt(u64);
     for ([_]Case{
         .{ .want = 42 },
         .{ .invert = all, .want = 40 },
@@ -738,8 +801,14 @@ test "wasm unsigned vector comparisons require zero and matching unsigned widths
         const sub = try b.v128(case.sub, x, y);
         const zero = try b.v128(case.splat, try b.constU64(case.zero), ssa.NONE);
         const eq = try b.v128(case.eq, zero, sub);
-        const mask = if (case.invert) |bits| try b.v128(.vxor128, try b.v128(case.splat, try b.constU64(bits), ssa.NONE), eq) else eq;
-        const result = if (case.shared or case.retain_eq) try b.v128(.vor128, if (case.shared) sub else eq, mask) else mask;
+        const mask = if (case.invert) |bits|
+            try b.v128(.vxor128, try b.v128(case.splat, try b.constU64(bits), ssa.NONE), eq)
+        else
+            eq;
+        const result = if (case.shared or case.retain_eq)
+            try b.v128(.vor128, if (case.shared) sub else eq, mask)
+        else
+            mask;
         // An unrelated shift with a runtime count still needs the normal backend check.
         if (case.unsupported) _ = try b.v128(.shrn, x, first);
         try b.ret(try b.v128(.vword0, result, ssa.NONE));
@@ -751,22 +820,22 @@ test "wasm unsigned vector comparisons require zero and matching unsigned widths
             return err;
         };
         defer a.free(bytes);
-        try std.testing.expect(!case.unsupported);
+        try testing.expect(!case.unsupported);
         for ([_]u8{ 40, 42, 50, 52 }) |op| {
             const want = case.want == op or (case.retain_eq and op == 42);
-            try std.testing.expectEqual(want, std.mem.indexOf(u8, bytes, &.{ 0xfd, op }) != null);
+            try testing.expectEqual(want, mem.indexOf(u8, bytes, &.{ 0xfd, op }) != null);
         }
         if (case.want != null) {
             const subtract = if (case.sub == .vqsub_u16x8) "\xfd\x93\x01" else "\xfd\x73";
-            try std.testing.expectEqual(case.shared, std.mem.indexOf(u8, bytes, subtract) != null);
+            try testing.expectEqual(case.shared, mem.indexOf(u8, bytes, subtract) != null);
             const partial = case.invert != null and (case.want == 42 or case.want == 52);
-            try std.testing.expectEqual(partial, std.mem.indexOf(u8, bytes, "\xfd\x51") != null);
+            try testing.expectEqual(partial, mem.indexOf(u8, bytes, "\xfd\x51") != null);
         }
     }
 }
 
 test "wasm horizontal double sum adds the low lane to the high lane" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{.ptr}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -779,13 +848,13 @@ test "wasm horizontal double sum adds the low lane to the high lane" {
     _ = try m.addFunction(a, try b.finish());
     const bytes = try emit(a, &m, &.{"sum"});
     defer a.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x00\xbf") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x01\xbf\xa0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x14") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\xfd\x1d\x00\xbf") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\xfd\x1d\x01\xbf\xa0") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\xfd\x14") != null);
 }
 
 test "wasm a store reads the bits of a float that already left the operand stack" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "write", &.{ .u64, .f64 }, .void);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
@@ -799,11 +868,11 @@ test "wasm a store reads the bits of a float that already left the operand stack
     const bytes = try emit(a, &m, &.{"write"});
     defer a.free(bytes);
     // The negation has no local.set. The store must read the local that held its bits.
-    try std.testing.expect(std.mem.endsWith(u8, bytes, "\x9a\xbd\x21\x02\x20\x00\xa7\x20\x02\x37\x03\x00\x0b"));
+    try testing.expect(mem.endsWith(u8, bytes, "\x9a\xbd\x21\x02\x20\x00\xa7\x20\x02\x37\x03\x00\x0b"));
 }
 
 test "wasm nested frames pass the next aligned base privately and check exhaustion" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
     var outer = try ssa.SsaBuilder.init(a, "outer", &.{}, .u64);
@@ -826,19 +895,19 @@ test "wasm nested frames pass the next aligned base privately and check exhausti
     const bytes = try emit(a, &m, &.{"outer"});
     defer a.free(bytes);
     // 8-byte caller plus alignment padding before the call to inner.
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x20\x00\x42\x20\x7c\x10\x01") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x20\x00\x42\x20\x7c\x10\x01") != null);
     // The export wrapper takes no stack argument and starts at 65536.
-    try std.testing.expect(std.mem.endsWith(u8, bytes, "\x00\x42\x80\x80\x04\x10\x00\x0b"));
+    try testing.expect(mem.endsWith(u8, bytes, "\x00\x42\x80\x80\x04\x10\x00\x0b"));
     const f = &m.functions.items[2];
-    const id = std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?;
+    const id = mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc).?;
     f.insts.items(.lhs)[id] = Layout.stack_limit - Layout.page + 1;
-    try std.testing.expectError(error.WasmFrameTooLarge, emit(a, &m, &.{"outer"}));
+    try testing.expectError(error.WasmFrameTooLarge, emit(a, &m, &.{"outer"}));
     f.insts.items(.rhs)[id] = 0;
-    try std.testing.expectError(error.InvalidWasmAlignment, emit(a, &m, &.{"outer"}));
+    try testing.expectError(error.InvalidWasmAlignment, emit(a, &m, &.{"outer"}));
 }
 
 test "wasm data segments relocate static addresses without mutating the module" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
     const offset = try m.addRodata(a, "hi");
@@ -854,23 +923,23 @@ test "wasm data segments relocate static addresses without mutating the module" 
     _ = try m.addFunction(a, try b.finish());
     const bytes = try emit(a, &m, &.{"read"});
     defer a.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x00\x41\x80\x80\x04\x0b\x02hi") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x00\x41\x80\x80\x04\x0b\x02hi") != null);
     // The zeros before and behind the two addresses are not in the file.
     var words: [16]u8 = undefined;
-    std.mem.writeInt(u64, words[0..8], Layout.page + 1, .little);
-    std.mem.writeInt(u64, words[8..], Layout.page + 16 + slot, .little);
-    const kept = std.mem.trimEnd(u8, &words, "\x00");
-    try std.testing.expect(std.mem.endsWith(u8, bytes, kept));
-    try std.testing.expectEqual(kept.len, bytes[bytes.len - kept.len - 1]);
-    try std.testing.expect(std.mem.allEqual(u8, m.globals.items, 0));
+    mem.writeInt(u64, words[0..8], Layout.page + 1, .little);
+    mem.writeInt(u64, words[8..], Layout.page + 16 + slot, .little);
+    const kept = mem.trimEnd(u8, &words, "\x00");
+    try testing.expect(mem.endsWith(u8, bytes, kept));
+    try testing.expectEqual(kept.len, bytes[bytes.len - kept.len - 1]);
+    try testing.expect(mem.allEqual(u8, m.globals.items, 0));
     m.data_pointers.items[0].target = .{ .rodata = 3 };
-    try std.testing.expectError(error.InvalidDataPointer, emit(a, &m, &.{"read"}));
+    try testing.expectError(error.InvalidDataPointer, emit(a, &m, &.{"read"}));
     m.data_pointers.items[0].target = .{ .function = 1 };
-    try std.testing.expectError(error.InvalidWasmCall, emit(a, &m, &.{"read"}));
+    try testing.expectError(error.InvalidWasmCall, emit(a, &m, &.{"read"}));
 }
 
 test "wasm function pointers share a private table across globals and virtual calls" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
     const methods = try m.addVtable(a, &.{}, &.{2});
@@ -899,20 +968,20 @@ test "wasm function pointers share a private table across globals and virtual ca
     const bytes = try emit(a, &m, &.{"invoke"});
     defer a.free(bytes);
     // Only the null slot and increment. The export and its wrapper stay private to direct calls.
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x04\x04\x01\x70\x00\x02") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x09\x07\x01\x00\x41\x01\x0b\x01\x01") != null);
-    try std.testing.expectEqual(3, std.mem.count(u8, bytes, "\x11\x01\x00"));
+    try testing.expect(mem.indexOf(u8, bytes, "\x04\x04\x01\x70\x00\x02") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x09\x07\x01\x00\x41\x01\x0b\x01\x01") != null);
+    try testing.expectEqual(3, mem.count(u8, bytes, "\x11\x01\x00"));
     // One byte is all of the pointer that is not zero.
-    try std.testing.expect(std.mem.endsWith(u8, bytes, "\x0b\x01\x01"));
-    const offset = std.mem.toBytes(std.mem.nativeToLittle(i32, 1 - Layout.stack_limit));
-    try std.testing.expect(std.mem.indexOf(u8, bytes, &offset) != null);
-    try std.testing.expect(std.mem.allEqual(u8, m.rodata.items, 0));
+    try testing.expect(mem.endsWith(u8, bytes, "\x0b\x01\x01"));
+    const offset = mem.toBytes(mem.nativeToLittle(i32, 1 - Layout.stack_limit));
+    try testing.expect(mem.indexOf(u8, bytes, &offset) != null);
+    try testing.expect(mem.allEqual(u8, m.rodata.items, 0));
     m.vtable_entries.items[0].rodata_offset = 4;
-    try std.testing.expectError(error.InvalidDataPointer, emit(a, &m, &.{"invoke"}));
+    try testing.expectError(error.InvalidDataPointer, emit(a, &m, &.{"invoke"}));
 }
 
 test "wasm a dynamic call with no address-taken function still checks its table" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "invoke", &.{.u64}, .u64);
@@ -922,6 +991,6 @@ test "wasm a dynamic call with no address-taken function still checks its table"
     _ = try m.addFunction(a, try b.finish());
     const bytes = try emit(a, &m, &.{"invoke"});
     defer a.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x04\x04\x01\x70\x00\x01") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x20\x00\xa7\x11\x01\x00") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x04\x04\x01\x70\x00\x01") != null);
+    try testing.expect(mem.indexOf(u8, bytes, "\x20\x00\xa7\x11\x01\x00") != null);
 }

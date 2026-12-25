@@ -26,7 +26,15 @@ fn cast(index: usize, src: usize, op: g.CastKind, dst: ty.Ty) g.Statement {
     return assign(index, .{ .cast = .{ .value = copy(src), .ty = dst, .kind = op } });
 }
 
-pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize, kinds: []const ty.Prim, result: ty.Prim, seed: u64, variadic: bool) !void {
+pub fn check(
+    comptime convention: api.calls.Target,
+    ts: ty.Types,
+    target: usize,
+    kinds: []const ty.Prim,
+    result: ty.Prim,
+    seed: u64,
+    variadic: bool,
+) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -52,7 +60,9 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
             .u8, .u16, .u32, .u64, .u128 => cast(dst, 2, .int_to_int, term),
             else => return error.BadOracleType,
         });
-        if (kind == .u128) try statements.append(a, assign(dst, .{ .binary = .{ .op = .mul, .lhs = copy(dst), .rhs = copy(dst) } }));
+        if (kind == .u128) {
+            try statements.append(a, assign(dst, .{ .binary = .{ .op = .mul, .lhs = copy(dst), .rhs = copy(dst) } }));
+        }
     }
     types[kinds.len] = .of(.ty, .prim(result));
     const abi: @import("../ids.zig").Symbol = @fromBackingInt(1);
@@ -89,7 +99,11 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
                 .target = @fromBackingInt(1),
                 .unwind = .unreachable_,
             } } },
-            .{ .origin = origin, .statements = .{ .start = split, .len = @intCast(statements.items.len - split) }, .terminator = .return_ },
+            .{
+                .origin = origin,
+                .statements = .{ .start = split, .len = @intCast(statements.items.len - split) },
+                .terminator = .return_,
+            },
         },
         .operands = operands,
         .projections = &.{},
@@ -99,7 +113,10 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
         .annotations = &.{},
     };
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }));
+    const id = try module.addFunction(
+        a,
+        try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }),
+    );
     var code = try @import("../../codegen/tests/calling.zig").publishAbi(a, &module, convention);
     defer code.deinit();
     const cc = comptime @import("../../codegen/tests/calling.zig").callerConvention(convention);

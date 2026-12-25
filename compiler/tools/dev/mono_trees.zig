@@ -23,13 +23,29 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         try out.writer.print("{s}branch0() }}{s}", .{ before, after });
         for (0..count) |i| {
             // Every last branch asks for the same leaf.
-            if (2 * i + 1 < count) try out.writer.print("fn branch{d}() -> i32 {{ if true {{ branch{d}() }} else {{ branch{d}() }} }}\n", .{ i, 2 * i + 1, 2 * i + 2 }) else try out.writer.print("fn branch{d}() -> i32 {{ leaf() }}\n", .{i});
+            if (2 * i + 1 < count) {
+                try out.writer.print(
+                    "fn branch{d}() -> i32 {{ if true {{ branch{d}() }} else {{ branch{d}() }} }}\n",
+                    .{ i, 2 * i + 1, 2 * i + 2 },
+                );
+            } else {
+                try out.writer.print("fn branch{d}() -> i32 {{ leaf() }}\n", .{i});
+            }
         }
         try d.write(source, out.written());
-        const said = try d.text(.{ .argv = &.{ try d.path(&.{ d.compiler, "zig-out", "bin", "blaze" }), "mono", source, "-o", try d.path(&.{ dir, "tree" }) } });
+        const said = try d.text(.{ .argv = &.{
+            try d.path(&.{ d.compiler, "zig-out", "bin", "blaze" }),
+            "mono",
+            source,
+            "-o",
+            try d.path(&.{ dir, "tree" }),
+        } });
         try d.say("{d} bytes, {s}\n", .{ out.written().len, said });
         // The entry and the leaf too.
-        for ([_]S{ try d.fmt("{d} instances", .{count + 2}), try d.fmt("longest demand chain {d},", .{levels + 2}) }) |fact| {
+        for ([_]S{
+            try d.fmt("{d} instances", .{count + 2}),
+            try d.fmt("longest demand chain {d},", .{levels + 2}),
+        }) |fact| {
             if (r.has(said, fact)) continue;
             try d.note("mono-trees: expected {s}\n", .{fact});
             return .fail;

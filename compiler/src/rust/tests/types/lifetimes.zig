@@ -2,6 +2,7 @@
 //! The solver ignores lifetimes and owes them to `flow`; losing one anywhere on the way accepts a `broken` row.
 const std = @import("std");
 const solve = @import("../solve.zig");
+const testing = std.testing;
 
 const decl =
     \\#[lang="sized"] trait Sized{}
@@ -127,8 +128,8 @@ const broken = [_][]const u8{
 };
 
 fn verdict(row: []const u8) !bool {
-    const text = try std.mem.concat(std.testing.allocator, u8, &.{ row, "\n", decl });
-    defer std.testing.allocator.free(text);
+    const text = try std.mem.concat(testing.allocator, u8, &.{ row, "\n", decl });
+    defer testing.allocator.free(text);
     if (try solve.check(text) != null) return false;
     return solve.accepts(text);
 }
@@ -136,7 +137,7 @@ fn verdict(row: []const u8) !bool {
 test "rust.body a lifetime that a predicate needs is proved" {
     for (sound) |row| {
         errdefer std.debug.print("{s}\n", .{row});
-        try std.testing.expect(try verdict(row));
+        try testing.expect(try verdict(row));
     }
 }
 
@@ -144,7 +145,7 @@ test "rust.body a lifetime that a predicate needs and lacks is never accepted" {
     for (broken) |row| {
         errdefer std.debug.print("{s}\n", .{row});
         // A named gap also refuses.
-        try std.testing.expect(!(verdict(row) catch |err| switch (err) {
+        try testing.expect(!(verdict(row) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => false,
         }));
@@ -153,13 +154,21 @@ test "rust.body a lifetime that a predicate needs and lacks is never accepted" {
 
 test "rust.body choosing the only impl owes the lifetimes that its header compares" {
     // Reading `y.0` needs the impl's header while its condition on `V` is still open.
-    const tail = "{let y=any(); tw(x,y); let z=y.0; byte(z)} fn tw<T:Tw<'static,U>,U>(_:T,_:U){} fn any<T>()->T{loop{}} fn byte(_:u8){} trait Q{} impl Q for u8{} impl Q for u16{} trait Tw<'b,U>{} struct Lo<'a>(&'a u8); #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} ";
-    try std.testing.expectEqual(1, try solve.goals("fn f<'a>(x:Lo<'a>)" ++ tail ++ "impl<'a,V:Q> Tw<'a,(V,)> for Lo<'a>{}"));
-    try std.testing.expectEqual(0, try solve.goals("fn f<'a>(x:Lo<'a>)" ++ tail ++ "impl<'a,'b,V:Q> Tw<'b,(V,)> for Lo<'a>{}"));
+    const tail =
+        "{let y=any(); tw(x,y); let z=y.0; byte(z)} fn tw<T:Tw<'static,U>,U>(_:T,_:U){} fn any<T>()->T{loop{}} fn byte(_:u8){} trait Q{} impl Q for u8{} impl Q for u16{} trait Tw<'b,U>{} struct Lo<'a>(&'a u8); #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} ";
+    try testing.expectEqual(
+        1,
+        try solve.goals("fn f<'a>(x:Lo<'a>)" ++ tail ++ "impl<'a,V:Q> Tw<'a,(V,)> for Lo<'a>{}"),
+    );
+    try testing.expectEqual(
+        0,
+        try solve.goals("fn f<'a>(x:Lo<'a>)" ++ tail ++ "impl<'a,'b,V:Q> Tw<'b,(V,)> for Lo<'a>{}"),
+    );
 }
 
 test "rust.body an impl whose condition fails owes nothing for its other conditions" {
-    const tail = "{nn(x)} trait Nn{} impl<T:Rg+Q> Nn for Own<T>{} impl<'a> Nn for Own<&'a u8>{} struct Own<T>(T); trait Rg{} impl Rg for &'static u8{} impl Rg for &'static u16{} trait Q{} impl<'a> Q for &'a u16{} fn nn<T:Nn>(_:T){} #[lang=\"sized\"] trait Sized{} ";
-    try std.testing.expectEqual(0, try solve.goals("fn f<'a>(x:Own<&'a u8>)" ++ tail));
-    try std.testing.expectEqual(1, try solve.goals("fn f<'a>(x:Own<&'a u16>)" ++ tail));
+    const tail =
+        "{nn(x)} trait Nn{} impl<T:Rg+Q> Nn for Own<T>{} impl<'a> Nn for Own<&'a u8>{} struct Own<T>(T); trait Rg{} impl Rg for &'static u8{} impl Rg for &'static u16{} trait Q{} impl<'a> Q for &'a u16{} fn nn<T:Nn>(_:T){} #[lang=\"sized\"] trait Sized{} ";
+    try testing.expectEqual(0, try solve.goals("fn f<'a>(x:Own<&'a u8>)" ++ tail));
+    try testing.expectEqual(1, try solve.goals("fn f<'a>(x:Own<&'a u16>)" ++ tail));
 }

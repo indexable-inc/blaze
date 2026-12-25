@@ -1,35 +1,43 @@
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 const Module = struct {
-    a: std.mem.Allocator,
+    a: Allocator,
     w: std.ArrayList(u32) = .empty,
     next: u32 = 0,
+
     fn put(m: *Module, op: u32, args: []const u32) !void {
         if (args.len >= 65535) return error.KernelTooLarge;
         try m.w.append(m.a, (@as(u32, @intCast(args.len + 1)) << 16) | op);
         try m.w.appendSlice(m.a, args);
     }
+
     fn id(m: *Module) u32 {
         defer m.next += 1;
         return m.next;
     }
+
     fn read(m: *Module, v: u32) !u32 {
         const r = m.id();
         try m.put(61, &.{ 2, r, 64 + v });
         return r;
     }
+
     fn binary(m: *Module, op: u32, x: u32, y: u32) !u32 {
         const r = m.id();
         try m.put(op, &.{ if (op >= 170 and op <= 179) @as(u32, 3) else 2, r, x, y });
         return r;
     }
+
     fn choose(m: *Module, c: u32, x: u32, y: u32) !u32 {
         const r = m.id();
         try m.put(169, &.{ 2, r, c, x, y });
         return r;
     }
 };
-pub fn spirv(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
+
+pub fn spirv(a: Allocator, f: *const ssa.Function) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -48,7 +56,7 @@ pub fn spirv(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
     @memset(ep, 0);
     ep[0] = 5;
     ep[1] = 13;
-    @memcpy(std.mem.sliceAsBytes(ep[2..])[0..f.name.len], f.name);
+    @memcpy(mem.sliceAsBytes(ep[2..])[0..f.name.len], f.name);
     ep[2 + len] = 6;
     for (0..buffers) |i| ep[3 + len + i] = @intCast(32 + i);
     try h.put(15, ep);
@@ -111,7 +119,9 @@ pub fn spirv(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
         for (block.inst_start..block.inst_end) |i| {
             if (f.insts.items(.op)[i] != .phi) continue;
             var val: u32 = 21;
-            for (f.phiArgsOf(i)) |p| val = try b.choose(try b.binary(170, 27, base + p.block), try b.read(p.value), val);
+            for (f.phiArgsOf(i)) |p| {
+                val = try b.choose(try b.binary(170, 27, base + p.block), try b.read(p.value), val);
+            }
             try b.put(83, &.{ 2, @intCast(64 + n + i), val });
         }
         for (block.inst_start..block.inst_end) |i| {
@@ -155,7 +165,10 @@ pub fn spirv(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
                     break :blk v;
                 },
                 .jump, .branch => {
-                    const dest = if (t.op == .jump) base + x else try b.choose(try b.binary(171, try b.read(l), 21), base + r, base + x);
+                    const dest = if (t.op == .jump)
+                        base + x
+                    else
+                        try b.choose(try b.binary(171, try b.read(l), 21), base + r, base + x);
                     try b.put(62, &.{ 25, 26 });
                     try b.put(62, &.{ 15, dest });
                     try b.put(249, &.{20});
@@ -204,19 +217,21 @@ pub fn spirv(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
     try b.put(56, &.{});
     h.w.items[3] = b.next;
     try h.w.appendSlice(tmp, b.w.items);
-    const bytes = std.mem.sliceAsBytes(h.w.items);
+    const bytes = mem.sliceAsBytes(h.w.items);
     try validateWith(tmp, bytes);
     return a.dupe(u8, bytes);
 }
+
 // Validate the instruction grammar of this emitter's compute profile.
 pub fn validate(bytes: []const u8) !void {
     return validateWith(std.heap.page_allocator, bytes);
 }
-fn validateWith(alloc: std.mem.Allocator, bytes: []const u8) !void {
+
+fn validateWith(alloc: Allocator, bytes: []const u8) !void {
     const bad = error.InvalidSpirv;
 
     if (bytes.len < 40 or bytes.len % 4 != 0) return bad;
-    const w = std.mem.bytesAsSlice(u32, bytes);
+    const w = mem.bytesAsSlice(u32, bytes);
     if (w[0] != 0x07230203 or w[1] != 0x10600 or w[2] != 0 or w[3] < 64 or w[3] > 0x3fffff or w[4] != 0) return bad;
     const defs = try alloc.alloc(u8, w[3]);
     defer alloc.free(defs);
@@ -247,7 +262,7 @@ fn validateWith(alloc: std.mem.Allocator, bytes: []const u8) !void {
         };
         if (!valid) return bad;
         if (stage >= order.len) return bad;
-        if (op == order[stage]) stage += 1 else if (stage < 4 or std.mem.findScalar(u32, &order, op) != null) return bad;
+        if (op == order[stage]) stage += 1 else if (stage < 4 or mem.findScalar(u32, &order, op) != null) return bad;
         if (needs_label and op != 248 and op != 56) return bad;
         if (op == 248 and !needs_label) return bad;
         needs_label = op == 249 or op == 251 or op == 253 or op == 54;
@@ -255,7 +270,13 @@ fn validateWith(alloc: std.mem.Allocator, bytes: []const u8) !void {
             19, 20, 21, 23, 29, 30, 32, 33, 248 => a[1],
             43, 54, 59, 61, 65, 81, 83, 128, 130, 132, 134, 135, 137, 169, 170, 171, 176...179, 194...199 => a[2],
             else => continue_check: {
-                if ((op == 17 and a[1] != 1) or (op == 14 and (a[1] != 0 or a[2] != 1)) or (op == 15 and (a[1] != 5 or a[2] != 13)) or (op == 16 and (a[1] != 13 or a[2] != 17 or a[3] != 64 or a[4] != 1 or a[5] != 1))) return bad;
+                if ((op == 17 and a[1] != 1) or
+                    (op == 14 and (a[1] != 0 or a[2] != 1)) or
+                    (op == 15 and (a[1] != 5 or a[2] != 13)) or
+                    (op == 16 and (a[1] != 13 or a[2] != 17 or a[3] != 64 or a[4] != 1 or a[5] != 1)))
+                {
+                    return bad;
+                }
                 break :continue_check 0;
             },
         };
@@ -305,6 +326,7 @@ fn validateWith(alloc: std.mem.Allocator, bytes: []const u8) !void {
         i += a.len;
     }
 }
+
 // Storage pointers are a statically known binding plus a dynamic word index.
 fn wgBinding(f: *const ssa.Function, ptr: u32) !u32 {
     var id = ptr;
@@ -338,12 +360,16 @@ fn floatMapOutput(f: *const ssa.Function) ?u32 {
     return output;
 }
 
-pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
+pub fn wgsl(a: Allocator, f: *const ssa.Function) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     for (0..f.param_count - 1) |n|
         try out.print(a, "@group(0) @binding({d}) var<storage, read_write> buf{d}: array<u32>;\n", .{ n, n });
-    try out.print(a, "@compute @workgroup_size(64) fn {s}(@builtin(global_invocation_id) tid: vec3<u32>) {{\nvar pc:u32; var pred:u32;\n", .{f.name});
+    try out.print(
+        a,
+        "@compute @workgroup_size(64) fn {s}(@builtin(global_invocation_id) tid: vec3<u32>) {{\nvar pc:u32; var pred:u32;\n",
+        .{f.name},
+    );
     if (floatMapOutput(f)) |binding|
         try out.print(a, "if tid.x >= arrayLength(&buf{d}) {{ return; }}\n", .{binding});
     for (f.insts.items(.ty), 0..) |ty, i| {
@@ -405,7 +431,10 @@ pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
                 .branch => try out.print(a, "pred = pc; pc = select({d}u, {d}u, v{d} != 0u)", .{ k, r, l }),
                 .jump => try out.print(a, "pred = pc; pc = {d}u", .{k}),
                 .ret => try out.appendSlice(a, "return"),
-                .cmp_lt, .cmp_le => try out.print(a, "select(0u, 1u, i32(v{d}) {s} i32(v{d}))", .{ l, if (x.op == .cmp_lt) "<" else "<=", r }),
+                .cmp_lt, .cmp_le => try out.print(a, "select(0u, 1u, i32(v{d}) {s} i32(v{d}))", .{
+                    l, if (x.op == .cmp_lt) "<" else "<=",
+                    r,
+                }),
                 .sdiv => try out.print(a, "u32(i32(v{d}) / i32(v{d}))", .{ l, r }),
                 .asr => try out.print(a, "u32(i32(v{d}) >> v{d})", .{ l, r }),
                 else => {

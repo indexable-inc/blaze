@@ -12,6 +12,9 @@ const apple_sdk = @import("apple_sdk.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
+const fmt = std.fmt;
+const json = std.json;
+const mem = std.mem;
 const Digest = [32]u8;
 
 /// A file named by the arguments, or `-` for standard input.
@@ -36,7 +39,7 @@ pub const Question = struct {
     }
 
     fn place(a: A, text: S, source: S, out_dir: S) !S {
-        return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, text, out_dir, out), source, "/source");
+        return mem.replaceOwned(u8, a, try mem.replaceOwned(u8, a, text, out_dir, out), source, "/source");
     }
 };
 
@@ -75,14 +78,14 @@ pub const Records = struct {
     by: Digest,
 
     pub fn answer(r: Records, a: A, q: Question, asked: *Asked) !Answer {
-        const text = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(q, .{})});
+        const text = try fmt.allocPrint(a, "{f}", .{json.fmt(q, .{})});
         std.crypto.hash.Blake3.hash(text, &asked.question, .{});
-        const name = std.fmt.bytesToHex(asked.question, .lower);
+        const name = fmt.bytesToHex(asked.question, .lower);
         const given = r.stored(a, &name) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 const given = try r.compiler.answer(r.compiler.context, a, q);
-                try r.write(try std.mem.concat(a, u8, &.{ &name, ".json" }), text);
-                try r.write(try r.file(a, &name), try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(given, .{})}));
+                try r.write(try mem.concat(a, u8, &.{ &name, ".json" }), text);
+                try r.write(try r.file(a, &name), try fmt.allocPrint(a, "{f}", .{json.fmt(given, .{})}));
                 break :blk given;
             },
             else => return err,
@@ -93,44 +96,49 @@ pub const Records = struct {
 
     /// For a person who wants to know which SDK stands behind a record.
     pub fn named(r: Records, a: A, asked: Asked, version: S, build: S) !void {
-        try r.write(try std.mem.concat(a, u8, &.{ "apple-sdk-", std.fmt.bytesToHex(asked.answer, .lower)[0..16] }), try std.fmt.allocPrint(a, "{s} {s}\n", .{ version, build }));
+        try r.write(
+            try mem.concat(a, u8, &.{ "apple-sdk-", fmt.bytesToHex(asked.answer, .lower)[0..16] }),
+            try fmt.allocPrint(a, "{s} {s}\n", .{ version, build }),
+        );
     }
 
     /// Which library of this machine a question names, so that `current` can read it again.
     pub fn library(r: Records, a: A, asked: Asked, name: S) !void {
-        try r.write(try std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(asked.question, .lower), ".library" }), name);
+        try r.write(try mem.concat(a, u8, &.{ &fmt.bytesToHex(asked.question, .lower), ".library" }), name);
     }
 
     /// Whether the questions would be answered now as they were.
     pub fn same(r: Records, a: A, list: []const Asked) !bool {
-        for (list) |old| if (!std.mem.eql(u8, &try r.current(a, old.question), &old.answer)) return false;
+        for (list) |old| if (!mem.eql(u8, &try r.current(a, old.question), &old.answer)) return false;
         return true;
     }
 
     /// What a stored question is answered now.
     fn current(r: Records, a: A, question: Digest) !Digest {
-        if (std.mem.eql(u8, &question, &apple_sdk.question)) return apple_sdk.asked(try apple_sdk.installed(a, r.io)).answer;
-        const name = std.fmt.bytesToHex(question, .lower);
-        if (r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".library" }), a, .limited(4096))) |pc| {
+        if (mem.eql(u8, &question, &apple_sdk.question)) {
+            return apple_sdk.asked(try apple_sdk.installed(a, r.io)).answer;
+        }
+        const name = fmt.bytesToHex(question, .lower);
+        if (r.dir.readFileAlloc(r.io, try mem.concat(a, u8, &.{ &name, ".library" }), a, .limited(4096))) |pc| {
             const libraries = @import("libraries.zig");
             return (try libraries.machine(a, r.io, &libraries.places, pc)).digest;
         } else |err| if (err != error.FileNotFound) return err;
         if (r.stored(a, &name)) |given| return given.digest() else |err| if (err != error.FileNotFound) return err;
-        const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .unlimited);
-        const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
+        const text = try r.dir.readFileAlloc(r.io, try mem.concat(a, u8, &.{ &name, ".json" }), a, .unlimited);
+        const q = json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
         var now: Asked = undefined;
         _ = try r.answer(a, q, &now);
-        if (!std.mem.eql(u8, &now.question, &question)) return error.CorruptProbeRecord;
+        if (!mem.eql(u8, &now.question, &question)) return error.CorruptProbeRecord;
         return now.answer;
     }
 
     fn file(r: Records, a: A, name: S) !S {
-        return std.mem.concat(a, u8, &.{ name, "-", std.fmt.bytesToHex(r.by, .lower)[0..16] });
+        return mem.concat(a, u8, &.{ name, "-", fmt.bytesToHex(r.by, .lower)[0..16] });
     }
 
     fn stored(r: Records, a: A, name: S) !Answer {
         const text = try r.dir.readFileAlloc(r.io, try r.file(a, name), a, .unlimited);
-        return std.json.parseFromSliceLeaky(Answer, a, text, .{}) catch error.CorruptProbeRecord;
+        return json.parseFromSliceLeaky(Answer, a, text, .{}) catch error.CorruptProbeRecord;
     }
 
     /// Two drivers may write the same answer at once.
@@ -152,18 +160,32 @@ test "rust.host a probe is compiled once for every crate, and again by another c
     const Fake = struct {
         calls: usize = 0,
         accepts: bool = true,
+
         fn answer(context: *anyopaque, _: A, q: Question) !Answer {
             const f: *@This() = @ptrCast(@alignCast(context));
             f.calls += 1;
-            std.debug.assert(std.mem.eql(u8, q.args[0], "/out/x"));
+            std.debug.assert(mem.eql(u8, q.args[0], "/out/x"));
             return if (f.accepts) .{ .stdout = "" } else .{ .rejected = "E0658" };
         }
     };
     var fake: Fake = .{};
-    var records: Records = .{ .io = t.io, .dir = temp.dir, .compiler = .{ .context = &fake, .answer = Fake.answer }, .by = @splat(1) };
+    var records: Records = .{
+        .io = t.io,
+        .dir = temp.dir,
+        .compiler = .{ .context = &fake, .answer = Fake.answer },
+        .by = @splat(1),
+    };
     var asked: [2]Asked = undefined;
     for (&asked, [_]S{ "one", "two" }) |*to, crate| {
-        const q: Question = try .placed(a, "h", "t", &.{ try std.fmt.allocPrint(a, "/o/{s}/x", .{crate}), "-" }, &.{.{ .name = "-", .text = "fn f() {}" }}, "/s", try std.fmt.allocPrint(a, "/o/{s}", .{crate}));
+        const q: Question = try .placed(
+            a,
+            "h",
+            "t",
+            &.{ try fmt.allocPrint(a, "/o/{s}/x", .{crate}), "-" },
+            &.{.{ .name = "-", .text = "fn f() {}" }},
+            "/s",
+            try fmt.allocPrint(a, "/o/{s}", .{crate}),
+        );
         try t.expect((try records.answer(a, q, to)) == .stdout);
     }
     try t.expectEqual(1, fake.calls);

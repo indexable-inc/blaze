@@ -14,6 +14,7 @@ const Keys = @import("keys.zig").Keys;
 const Meter = @import("../fast/meter.zig").Meter;
 const Database = rust.session.Database;
 const Team = @import("../fast/team.zig").Team;
+const mem = std.mem;
 const Lane = struct {
     q: Database.Worker,
     /// Query answers outlive the lane, in the session's arena.
@@ -60,11 +61,22 @@ const Shared = struct {
 /// The result at `i`, unless an earlier crate of the same package had it.
 pub fn firstOf(targets: []const ?*ladder.Result, i: usize) ?*ladder.Result {
     const r = targets[i] orelse return null;
-    return if (std.mem.findScalar(?*ladder.Result, targets[0..i], r) == null) r else null;
+    return if (mem.findScalar(?*ladder.Result, targets[0..i], r) == null) r else null;
 }
 
 /// By crate: where its rows go. The programs of one package share a result.
-pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, triple: []const u8, team: Team, known: []const ?[]const u64, watch: ?*carry.Watch) !void {
+pub fn score(
+    s: *rust.session.Session,
+    db: *Database,
+    keep: A,
+    backing: A,
+    targets: []const ?*ladder.Result,
+    stage: ladder.Stage,
+    triple: []const u8,
+    team: Team,
+    known: []const ?[]const u64,
+    watch: ?*carry.Watch,
+) !void {
     const start = now();
     const meter = Meter.start(if (team.pool == null) .thread else .process);
     const lanes = try s.a.alloc(Lane, team.size());
@@ -100,28 +112,43 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         const elapsed = now() - start;
         const instructions = meter.spent();
         var count: usize = 0;
-        for (targets) |target| if (target != null) {
-            count += 1;
-        };
-        for (targets) |target| if (target) |r| {
-            r.query_ns += elapsed / count;
-            r.query_instructions += instructions / count;
-        };
-        for (targets, 0..) |target, i| if (target) |r| {
-            try r.rows.ok.getPtr(.items).appendSlice(keep, keys.made[i].?);
-        };
+        for (targets) |target| {
+            if (target != null) {
+                count += 1;
+            }
+        }
+        for (targets) |target| {
+            if (target) |r| {
+                r.query_ns += elapsed / count;
+                r.query_instructions += instructions / count;
+            }
+        }
+        for (targets, 0..) |target, i| {
+            if (target) |r| {
+                try r.rows.ok.getPtr(.items).appendSlice(keep, keys.made[i].?);
+            }
+        }
         for (lanes) |*l| {
             if (l.out_of_memory) return error.OutOfMemory;
-            for (targets, l.answered) |target, n| if (target) |r| {
-                r.answered += n;
-            };
+            for (targets, l.answered) |target, n| {
+                if (target) |r| {
+                    r.answered += n;
+                }
+            }
             for (l.refused.items) |x| {
-                try targets[x.def.crate].?.rows.bad.append(keep, try keys.row(keep, x.def, .items, .blocked, try keys.waits(keep, x.why), null));
+                try targets[x.def.crate].?.rows.bad.append(
+                    keep,
+                    try keys.row(keep, x.def, .items, .blocked, try keys.waits(keep, x.why), null),
+                );
             }
             for (l.q.faults.items) |f| {
                 const key = try keys.cause(keep, f);
                 const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
-                if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.rows.bad.append(keep, row);
+                if (targets[f.def.crate]) |r| {
+                    try r.rows.bad.append(keep, row);
+                } else for (0..targets.len) |i| {
+                    if (firstOf(targets, i)) |r| try r.rows.bad.append(keep, row);
+                }
                 if (targets[f.def.crate]) |r| {
                     try r.countAt(keep, key, db.crates.unkept[f.def.crate], l.q.row(f.def).place, null);
                 } else {
@@ -130,20 +157,28 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             }
         }
     }
-    for (targets) |target| if (target) |r| {
-        r.item_faults = r.counts.count();
-    };
-    if (ladder.depthOf(stage)) |depth| try @import("bodies.zig").score(s, db, keep, backing, targets, depth, team, &keys);
+    for (targets) |target| {
+        if (target) |r| {
+            r.item_faults = r.counts.count();
+        }
+    }
+    if (ladder.depthOf(stage)) |depth| {
+        try @import("bodies.zig").score(s, db, keep, backing, targets, depth, team, &keys);
+    }
     if (!ladder.covers(stage, .code)) return;
     const left = try s.a.dupe(?*ladder.Result, targets);
-    if (watch) |w| for (targets, 0..) |target, i| {
-        const r = target orelse continue;
-        if (firstOf(targets, i) == null or !try w.carry(&lanes[0].q, keep, r, &keys)) continue;
-        r.carried = true;
-        for (left) |*x| if (x.* == r) {
-            x.* = null;
-        };
-    };
+    if (watch) |w| {
+        for (targets, 0..) |target, i| {
+            const r = target orelse continue;
+            if (firstOf(targets, i) == null or !try w.carry(&lanes[0].q, keep, r, &keys)) continue;
+            r.carried = true;
+            for (left) |*x| {
+                if (x.* == r) {
+                    x.* = null;
+                }
+            }
+        }
+    }
     try @import("code.zig").score(db, keep, backing, left, stage, triple, team.pool, &keys);
 }
 
@@ -162,22 +197,38 @@ const Cluster = struct {
         if (x.sole != y.sole) return x.sole > y.sole;
         if (x.crates != y.crates) return x.crates > y.crates;
         if (x.faults != y.faults) return x.faults > y.faults;
-        return std.mem.lessThan(u8, x.key, y.key);
+        return mem.lessThan(u8, x.key, y.key);
     }
+
     // Most roots fail the code rung for several reasons, so rank its causes by instances.
     fn instances(_: void, x: Cluster, y: Cluster) bool {
         return if (x.faults != y.faults) x.faults > y.faults else before({}, x, y);
     }
 };
 
-pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Result, elapsed: u64, workers: usize, stage: ladder.Stage, planned: bool, corpus: bool, exceeded: bool, top: usize, failures: bool, w: *Io.Writer) !u8 {
+pub fn summarize(
+    a: A,
+    packages: []const ladder.Package,
+    results: []ladder.Result,
+    elapsed: u64,
+    workers: usize,
+    stage: ladder.Stage,
+    planned: bool,
+    corpus: bool,
+    exceeded: bool,
+    top: usize,
+    failures: bool,
+    w: *Io.Writer,
+) !u8 {
     const queries = stage == .items;
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
     var passed: usize = 0;
     var measured: usize = 0;
     var sum: ladder.Result = .{};
     for (packages, results) |pkg, *r| {
-        if (r.failed) |err| try r.count(a, if (err == error.OutOfMemory and exceeded) "CorpusMemoryLimit" else @errorName(err));
+        if (r.failed) |err| {
+            try r.count(a, if (err == error.OutOfMemory and exceeded) "CorpusMemoryLimit" else @errorName(err));
+        }
         sum.bodies.add(r.bodies);
         sum.flow.add(r.flow);
         sum.code.add(r.code);
@@ -210,10 +261,43 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         }
     }
     const code = stage == .code or stage == .twice;
-    if (code) std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances) else std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    if (code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
-        if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
-        try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
+    if (code) {
+        mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances);
+    } else {
+        mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
+    }
+    if (code) {
+        try sum.code.print(passed, results.len, w);
+    } else if (stage == .bodies) {
+        try sum.bodies.print(w, elapsed, workers);
+    } else if (stage == .flow) {
+        try sum.flow.print(w, elapsed, workers);
+    } else {
+        if (queries) {
+            try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{
+                passed,
+                results.len,
+                sum.resolved,
+                sum.total,
+                measured,
+            });
+        } else {
+            try w.print(
+                "names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n",
+                .{
+                    passed,
+                    results.len,
+                    sum.resolved,
+                    sum.total,
+                    measured,
+                    if (planned) "planned features" else "explicit packages",
+                },
+            );
+        }
+        try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{
+            @as(f64, @floatFromInt(elapsed)) / 1e6, workers,
+            sum.bytes,
+        });
         if (sum.ns != 0) {
             const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));
             try w.print(", {d:.2} MB/s per core\n", .{rate});
@@ -226,19 +310,44 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
             retries += @intFromBool(r.docs_retry);
             unresolved += @intFromBool(r.compile_error);
         }
-        try w.print("docs.rs features: {d} roots retried, {d} still blocked by compile_error\n", .{ retries, unresolved });
+        try w.print("docs.rs features: {d} roots retried, {d} still blocked by compile_error\n", .{
+            retries,
+            unresolved,
+        });
         for (packages, results) |pkg, r| {
             if (!r.compile_error and !r.docs_retry) continue;
-            const status = if (r.failed) |err| @errorName(err) else if (r.compile_error) "compile_error" else if (r.counts.count() != 0) "other faults" else "resolved";
-            try w.print("    {s} ({s}): {s}\n", .{ path.basename(pkg.root), if (r.docs_retry) "docs.rs" else "defaults", status });
+            const status = if (r.failed) |err|
+                @errorName(err)
+            else if (r.compile_error)
+                "compile_error"
+            else if (r.counts.count() != 0)
+                "other faults"
+            else
+                "resolved";
+            try w.print("    {s} ({s}): {s}\n", .{
+                path.basename(pkg.root),
+                if (r.docs_retry) "docs.rs" else "defaults",
+                status,
+            });
         }
     }
-    for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, if (stage == .bodies or stage == .flow) "failures" else "faults", c.key, c.example });
+    for (clusters.values()[0..@min(top, clusters.count())]) |c| {
+        try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{
+            c.sole,
+            c.crates,
+            c.faults,
+            if (stage == .bodies or stage == .flow) "failures" else "faults",
+            c.key,
+            c.example,
+        });
+    }
     if (stage == .bodies or stage == .flow) for (results) |*r| try r.bodies.examples(w);
-    if (failures and stage != .names) for (results) |*r| {
-        try r.rows.settle(a);
-        for (r.rows.bad.items) |row| try row.print(w);
-    };
+    if (failures and stage != .names) {
+        for (results) |*r| {
+            try r.rows.settle(a);
+            for (r.rows.bad.items) |row| try row.print(w);
+        }
+    }
     for (results) |r| {
         if (r.failed != null) continue;
         for (r.rows.bad.items) |row| {
@@ -274,8 +383,11 @@ test "rust.names ladder groups packages missing build targets" {
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(ladder.nothing_checked, try ladder.runStage(a, t.io, &.{base}, .{ .top = 5, .jobs = 1 }, .names, &out.writer));
-    try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
-    try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: NoBuildTargets") != null);
-    try t.expect(std.mem.endsWith(u8, out.written(), "error: nothing was checked: NoBuildTargets\n"));
+    try t.expectEqual(
+        ladder.nothing_checked,
+        try ladder.runStage(a, t.io, &.{base}, .{ .top = 5, .jobs = 1 }, .names, &out.writer),
+    );
+    try t.expect(mem.startsWith(u8, out.written(), "names: 0/2 crates"));
+    try t.expect(mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: NoBuildTargets") != null);
+    try t.expect(mem.endsWith(u8, out.written(), "error: nothing was checked: NoBuildTargets\n"));
 }

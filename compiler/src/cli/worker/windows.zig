@@ -5,6 +5,7 @@ const Io = std.Io;
 const allocator = std.heap.page_allocator;
 
 pub const marker = "--internal-jit-worker";
+
 pub fn entry(io: Io) !u8 {
     if ((try Io.File.stdin().stat(io)).kind != .named_pipe or
         (try Io.File.stdout().stat(io)).kind != .named_pipe) return 126;

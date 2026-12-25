@@ -3,6 +3,8 @@ const std = @import("std");
 const gpa = std.testing.allocator;
 
 const gc = @import("../gc.zig");
+const debug = std.debug;
+const heap = std.heap;
 
 fn gcEntry(index: u16) gc.Entry {
     var key: [32]u8 = @splat(0);
@@ -23,7 +25,7 @@ const roomy: gc.Volume = .{ .total = 100_000_000, .free = 90_000_000 };
 
 test "store gc: 500 one-hit scans lose to protected stdlib even with greater rebuild cost" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var entries: [503]gc.Entry = undefined;
     for (&entries, 0..) |*entry, i| {
@@ -40,7 +42,7 @@ test "store gc: 500 one-hit scans lose to protected stdlib even with greater reb
 
 test "store gc: cost per byte and immutable pins survive forced pressure" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var entries: [6]gc.Entry = undefined;
     for (&entries, 0..) |*entry, i| entry.* = gcEntry(@intCast(i));
@@ -56,7 +58,10 @@ test "store gc: cost per byte and immutable pins survive forced pressure" {
     entries[4].tier = .active_lease;
     entries[5].created_sec = 999;
     entries[5].last_access_sec = 999;
-    const weighted = try gc.plan(arena.allocator(), &entries, 1000, roomy, .{ .max_bytes = 8 * 4096, .reserve_free = 0 });
+    const weighted = try gc.plan(arena.allocator(), &entries, 1000, roomy, .{
+        .max_bytes = 8 * 4096,
+        .reserve_free = 0,
+    });
     try t.expectEqualSlices(usize, &.{0}, weighted.victims);
     const forced = try gc.plan(arena.allocator(), &entries, 1000, roomy, .{ .max_bytes = 1, .reserve_free = 0 });
     try t.expectEqualSlices(usize, &.{ 0, 1 }, forced.victims);
@@ -65,7 +70,7 @@ test "store gc: cost per byte and immutable pins survive forced pressure" {
 
 test "store gc: high water is inclusive, draining stops at low water, free space contracts budget" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const unit = 1024 * 1024 * 1024;
@@ -102,7 +107,7 @@ test "store gc: lease, dry run, stale PID and live sweep preserve toolchains and
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -129,7 +134,9 @@ test "store gc: lease, dry run, stale PID and live sweep preserve toolchains and
     inline for (targets) |tree| try t.expectError(error.FileNotFound, tmp.dir.access(io, tree ++ "/nested", .{}));
     try tmp.dir.access(io, "toolchains/nested/object", .{});
     try tmp.dir.access(io, "unrelated/nested/object", .{});
-    if (@import("builtin").os.tag != .windows) try t.expectError(error.FileNotFound, tmp.dir.access(io, ".gc-leases/2147483647-1", .{}));
+    if (@import("builtin").os.tag != .windows) {
+        try t.expectError(error.FileNotFound, tmp.dir.access(io, ".gc-leases/2147483647-1", .{}));
+    }
     const replay = try gc.run(a, io, root, cfg, .live);
     try t.expectEqual(0, replay.reclaimed_entries);
 }
@@ -141,7 +148,7 @@ test "store gc: slices revalidate a late lease, replacement and manifest" {
     defer tmp.cleanup();
     const root = try tmp.dir.openDir(io, ".", .{ .iterate = true });
     defer root.close(io);
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const cfg: gc.Config = .{ .max_bytes = 0, .reserve_free = 0, .min_age_secs = 0 };
     try root.createDirPath(io, "cache");
@@ -170,11 +177,19 @@ const fn_delta = @import("../fn_delta.zig");
 
 test "env.index sorted mapped lookup and checksum" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const entries = try a.alloc(env_index.Entry, 4096);
-    for (entries, 0..) |*e, i| e.* = .{ .tool_name = try std.fmt.allocPrint(a, "tool-{d}", .{entries.len - i}), .store_path = "/store/bin/tool", .blake3 = @splat(9), .exec_mode = .sfi_hostcall, .cap_flags = 7 };
+    for (entries, 0..) |*e, i| {
+        e.* = .{
+            .tool_name = try std.fmt.allocPrint(a, "tool-{d}", .{entries.len - i}),
+            .store_path = "/store/bin/tool",
+            .blake3 = @splat(9),
+            .exec_mode = .sfi_hostcall,
+            .cap_flags = 7,
+        };
+    }
     const bytes = try env_index.encode(a, entries);
     try env_index.verify(bytes);
     try t.expect(try env_index.lookup(bytes, "missing") == null);
@@ -186,17 +201,22 @@ test "env.index sorted mapped lookup and checksum" {
     }
     const ns = support.elapsed(start) / 16384;
     try t.expectEqual(7 * 16384, total);
-    std.debug.print("env.index lookup {d} ns\n", .{ns});
+    debug.print("env.index lookup {d} ns\n", .{ns});
     bytes[bytes.len - 1] ^= 1;
     try t.expectError(error.DigestMismatch, env_index.verify(bytes));
 }
+
 test "env.index generations branch rollback and integrity" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const store: env_index.Store = .{ .arena = arena.allocator(), .io = t.io, .root = ".zig-cache/tmp/" ++ tmp.sub_path };
+    const store: env_index.Store = .{
+        .arena = arena.allocator(),
+        .io = t.io,
+        .root = ".zig-cache/tmp/" ++ tmp.sub_path,
+    };
     var tools = [_]env_index.Entry{.{ .tool_name = "demo", .store_path = "/store/bin/demo", .blake3 = @splat(7) }};
     const bytes = try env_index.encode(store.arena, &tools);
     const first = try store.switchGeneration(bytes, "first");
@@ -204,7 +224,7 @@ test "env.index generations branch rollback and integrity" {
     _ = try store.switchGeneration(empty, "second");
     const start = support.now();
     const back = try store.rollback();
-    std.debug.print("env.index rollback {d} ns\n", .{support.elapsed(start)});
+    debug.print("env.index rollback {d} ns\n", .{support.elapsed(start)});
     try t.expectEqual(first.id, back.id);
     try t.expectError(error.NoPreviousGeneration, store.rollback());
     const third = try store.switchGeneration(empty, "third");
@@ -217,20 +237,24 @@ test "env.index generations branch rollback and integrity" {
         _ = try store.rollback();
         time.* = support.elapsed(tick);
     }
-    std.debug.print("env.index warm median rollback {d} ns\n", .{support.median(&times)});
+    debug.print("env.index warm median rollback {d} ns\n", .{support.median(&times)});
     try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try store.indexPath(first), .data = empty });
     try t.expectError(error.DigestMismatch, store.rollback());
     try t.expectEqual(third.id, (try store.current()).?.id);
 }
+
 test "env.index shell hooks" {
     try env_index.testHooks();
 }
+
 test "env.index FnValId patch and digest" {
     try fn_delta.testFunctions();
 }
+
 test "env.index foreign chunks" {
     try fn_delta.testChunks();
 }
+
 test "env.index directory deltas" {
     try fn_delta.testDirectories();
 }
@@ -239,9 +263,13 @@ test "env.index project pin and shell delta" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const store: env_index.Store = .{ .arena = arena.allocator(), .io = t.io, .root = ".zig-cache/tmp/" ++ tmp.sub_path };
+    const store: env_index.Store = .{
+        .arena = arena.allocator(),
+        .io = t.io,
+        .root = ".zig-cache/tmp/" ++ tmp.sub_path,
+    };
     var tools = [_]env_index.Entry{
         .{ .tool_name = "one", .store_path = "/a'b $(false)/one", .blake3 = @splat(1) },
         .{ .tool_name = "two", .store_path = "/a'b $(false)/two", .blake3 = @splat(2) },
@@ -253,8 +281,11 @@ test "env.index project pin and shell delta" {
         var out = std.Io.Writer.fixed(&buffer);
         const start = support.now();
         try env_index.computeEnvDelta(store.root, store, shell, &out);
-        std.debug.print("{s} delta {d} ns\n", .{ @tagName(shell), support.elapsed(start) });
-        const expected = if (shell == .fish) "'/a\\'b $(false)' $PATH\nset -gx BLAZE_ENV_GENERATION 1\n" else "'/a'\\''b $(false)':\"$PATH\"\nexport BLAZE_ENV_GENERATION=1\n";
+        debug.print("{s} delta {d} ns\n", .{ @tagName(shell), support.elapsed(start) });
+        const expected = if (shell == .fish)
+            "'/a\\'b $(false)' $PATH\nset -gx BLAZE_ENV_GENERATION 1\n"
+        else
+            "'/a'\\''b $(false)':\"$PATH\"\nexport BLAZE_ENV_GENERATION=1\n";
         try t.expect(std.mem.endsWith(u8, out.buffered(), expected));
         try t.expectEqual(1, std.mem.count(u8, out.buffered(), "$(false)"));
     }

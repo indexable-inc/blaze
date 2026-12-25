@@ -7,6 +7,8 @@ const Queue = @import("mod.zig").Queue;
 const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const math = std.math;
 
 pub const Slot = struct { id: u32, size: usize, alignment: usize };
 pub const Binding = struct { name: S, type_name: S, id: u32 };
@@ -45,7 +47,12 @@ pub const Cell = struct {
         var wrapper: Def = Def.none;
         c.entry = q.q.db.session_body;
         if (c.entry == Def.none) return error.MissingRoot;
-        for ([_]S{ "cell", "__blaze_begin", "__blaze_end", "__blaze_show" }, [_]*Def{ &wrapper, &c.begin, &c.end, &c.show }) |name, dest| {
+        for ([_]S{
+            "cell",
+            "__blaze_begin",
+            "__blaze_end",
+            "__blaze_show",
+        }, [_]*Def{ &wrapper, &c.begin, &c.end, &c.show }) |name, dest| {
             const path = [_]@import("../ids.zig").Symbol{try root.intern(name)};
             const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingRoot;
             if (found.unresolved != 0 or found.res != .def or q.q.kind(found.res.def) != .fn_) return error.InvalidRoot;
@@ -59,12 +66,12 @@ pub const Cell = struct {
         if (c.slots.len == 0) return error.InvalidBody;
     }
 
-    fn allocate(c: *Cell, q: *Queue, b: g.Body, init: *std.ArrayList(g.Statement)) !void {
+    fn allocate(c: *Cell, q: *Queue, b: g.Body, init: *ArrayList(g.Statement)) !void {
         const a = q.a;
-        var slots: std.ArrayList(Slot) = .empty;
+        var slots: ArrayList(Slot) = .empty;
         try slots.appendSlice(a, c.before.slots);
-        var bindings: std.ArrayList(Binding) = .empty;
-        var flags: std.ArrayList(Flag) = .empty;
+        var bindings: ArrayList(Binding) = .empty;
+        var flags: ArrayList(Flag) = .empty;
         const ids = try a.alloc(?u32, b.locals.len);
         @memset(ids, null);
         c.slots = ids;
@@ -77,7 +84,8 @@ pub const Cell = struct {
                 const path = try a.alloc(u64, place.path.len);
                 var parent = b.locals[@backingInt(place.local)].ty;
                 for (path, b.projection(place)) |*part, step| {
-                    const key = @import("../flow/paths.zig").Key.of(q.ts, parent, 0, step) orelse return error.InvalidBody;
+                    const key = @import("../flow/paths.zig").Key.of(q.ts, parent, 0, step) orelse
+                        return error.InvalidBody;
                     part.* = (@as(u64, @backingInt(key.kind)) << 32) | key.index;
                     parent = try g.stepType(q.ts, parent, step);
                 }
@@ -85,7 +93,12 @@ pub const Cell = struct {
                 const id = find(c.before.flags, owner, path) orelse blk: {
                     const fresh = try append(a, &slots, 1, 1);
                     const value: g.Operand = if (owner < c.before.slots.len and path.len != 0)
-                        .{ .copy = .of(by_slot[find(flags.items, owner, path[0 .. path.len - 1]) orelse return error.InvalidBody]) }
+                        .{
+                            .copy = .of(by_slot[
+                                find(flags.items, owner, path[0 .. path.len - 1]) orelse
+                                    return error.InvalidBody
+                            ]),
+                        }
                     else
                         try zero(q.ts, .bool);
                     try init.append(a, assignment(item.local, value));
@@ -108,7 +121,11 @@ pub const Cell = struct {
                 if (!std.mem.eql(u8, old.name, name) or !std.mem.eql(u8, old.type_name, text.written()) or
                     slot.size != layout.size or slot.alignment != layout.alignment)
                 {
-                    q.out.fault = try std.fmt.allocPrint(a, "This cell changes the type of `{s}` from `{s}` to `{s}`. Give it a type in its original cell.", .{ name, old.type_name, text.written() });
+                    q.out.fault = try std.fmt.allocPrint(
+                        a,
+                        "This cell changes the type of `{s}` from `{s}` to `{s}`. Give it a type in its original cell.",
+                        .{ name, old.type_name, text.written() },
+                    );
                     return error.InvalidRootType;
                 }
                 break :blk old.id;
@@ -143,7 +160,7 @@ pub const Cell = struct {
                 last = block;
             }
         }
-        var stmts: std.ArrayList(g.Statement) = .empty;
+        var stmts: ArrayList(g.Statement) = .empty;
         try stmts.appendSlice(a, b.statements);
         const start = stmts.items.len;
         try c.allocate(q, b.*, &stmts);
@@ -163,7 +180,10 @@ pub const Cell = struct {
                 // Only the marker sets the wrapper's completion flag. A ? or
                 // explicit return takes the normal exit and loses the trial.
                 end.terminator.call.dest = .of(.ret);
-                end.terminator.call.target = @as(g.Block, @fromBackingInt(std.math.cast(u32, blocks.len) orelse return error.GapBodySize));
+                end.terminator.call.target = @as(
+                    g.Block,
+                    @fromBackingInt(math.cast(u32, blocks.len) orelse return error.GapBodySize),
+                );
                 storage[blocks.len] = .{ .statements = .{}, .origin = end.origin, .terminator = .return_ };
             } else {
                 const at = stmts.items.len;
@@ -217,7 +237,10 @@ pub const Cell = struct {
 };
 
 fn range(start: usize, len: usize) !g.Range {
-    return .{ .start = std.math.cast(u32, start) orelse return error.GapBodySize, .len = std.math.cast(u32, len) orelse return error.GapBodySize };
+    return .{
+        .start = math.cast(u32, start) orelse return error.GapBodySize,
+        .len = math.cast(u32, len) orelse return error.GapBodySize,
+    };
 }
 
 fn find(flags: []const Flag, owner: u32, path: []const u64) ?u32 {
@@ -225,8 +248,8 @@ fn find(flags: []const Flag, owner: u32, path: []const u64) ?u32 {
     return null;
 }
 
-fn append(a: A, slots: *std.ArrayList(Slot), size: usize, alignment: usize) !u32 {
-    const id = std.math.cast(u32, slots.items.len) orelse return error.GapBodySize;
+fn append(a: A, slots: *ArrayList(Slot), size: usize, alignment: usize) !u32 {
+    const id = math.cast(u32, slots.items.len) orelse return error.GapBodySize;
     try slots.append(a, .{ .id = id, .size = size, .alignment = alignment });
     return id;
 }

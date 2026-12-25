@@ -1,9 +1,9 @@
 //! Random programs, and whether a change keeps what they do. For tests alone.
 //!
 //! A program has branches in branches, loops that end, exits from the middle, checked accesses to an array of its
-//! caller and to one of its own, and calls. Its constants and conditions repeat, so that many branches are decided
-//! by earlier ones and many checks can be proved. State machines jump into and between the arms of their loop, and
-//! an address is read again after a write that may or may not reach it. Every fourth program also asks whether a word is
+//! caller and to one of its own, and calls. Its constants and conditions repeat, so that many branches are decided by
+//! earlier ones and many checks can be proved. State machines jump into and between the arms of their loop, and an
+//! address is read again after a write that may or may not reach it. Every fourth program also asks whether a word is
 //! one of several constants. The others are what they were before that.
 //!
 //! Every function also gets a shared borrow of the first words of an object, and a pointer to what lies behind them.
@@ -14,6 +14,9 @@ const ssa = @import("mod.zig");
 const Op = ssa.Op;
 const Id = ssa.ValueId;
 const Allocator = std.mem.Allocator;
+const debug = std.debug;
+const math = std.math;
+const testing = std.testing;
 
 /// What a program does to the word and to the array it is given.
 pub const Outcome = struct {
@@ -38,7 +41,7 @@ pub fn program(a: Allocator, seed: u64) !ssa.Module {
     var bytes: [2 * table_bytes]u8 = undefined;
     for (&bytes, 0..) |*byte, k| byte.* = @truncate(k *% 29 +% seed);
     // Programs write to the second half.
-    std.debug.assert(try m.addGlobal(a, &bytes, 8) == table);
+    debug.assert(try m.addGlobal(a, &bytes, 8) == table);
     try m.fix(a, table, table_bytes);
     var random = std.Random.DefaultPrng.init(seed);
     for (0..functions) |id| {
@@ -59,14 +62,24 @@ pub threadlocal var watch: ?*ssa.Interp.Watch = null;
 
 /// Null when the program does what the interpreter cannot follow, such as a loop for longer than its fuel.
 /// `lie` is the claim of error.FalseClaim.
-pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u64, lie: *?ssa.Interp.Lie) error{ FalseClaim, OutOfMemory }!?Outcome {
+pub fn outcome(
+    a: Allocator,
+    m: *const ssa.Module,
+    id: ssa.FnId,
+    input: [words]u64,
+    lie: *?ssa.Interp.Lie,
+) error{ FalseClaim, OutOfMemory }!?Outcome {
     var i = ssa.Interp.init(a, m, .{ .fuel = steps });
     i.watch = watch;
     const array = i.allocate(array_bytes, 8) catch unreachable;
     const object = i.allocate(array_bytes, 8) catch unreachable;
     i.give() catch unreachable;
-    for (0..array_bytes) |k| i.store(.{ .slot = array }, @intCast(k), 1, .{ .word = k *% 37 +% input[0] }) catch unreachable;
-    for (0..array_bytes) |k| i.store(.{ .slot = object }, @intCast(k), 1, .{ .word = k *% 53 +% input[1] }) catch unreachable;
+    for (0..array_bytes) |k| {
+        i.store(.{ .slot = array }, @intCast(k), 1, .{ .word = k *% 37 +% input[0] }) catch unreachable;
+    }
+    for (0..array_bytes) |k| {
+        i.store(.{ .slot = object }, @intCast(k), 1, .{ .word = k *% 53 +% input[1] }) catch unreachable;
+    }
     var args: [params.len]ssa.Interp.Value = undefined;
     args[0] = .{ .slot = array };
     for (args[1..][0..words], input) |*arg, word| arg.* = .{ .word = word };
@@ -94,17 +107,19 @@ pub fn outcome(a: Allocator, m: *const ssa.Module, id: ssa.FnId, input: [words]u
 }
 
 fn inputs(seed: u64) [8][words]u64 {
-    const special = [_]u64{ 0, 1, 2, 3, 7, 8, 255, 1 << 31, std.math.maxInt(u32), 1 << 63, std.math.maxInt(u64) };
+    const special = [_]u64{ 0, 1, 2, 3, 7, 8, 255, 1 << 31, math.maxInt(u32), 1 << 63, math.maxInt(u64) };
     var random = std.Random.DefaultPrng.init(~seed);
     const r = random.random();
     var all: [8][words]u64 = undefined;
-    for (&all) |*input| for (input) |*word| {
-        word.* = switch (r.uintLessThan(u8, 4)) {
-            0 => r.int(u64),
-            1 => special[r.uintLessThan(usize, special.len)],
-            else => r.uintLessThan(u64, 10),
-        };
-    };
+    for (&all) |*input| {
+        for (input) |*word| {
+            word.* = switch (r.uintLessThan(u8, 4)) {
+                0 => r.int(u64),
+                1 => special[r.uintLessThan(usize, special.len)],
+                else => r.uintLessThan(u64, 10),
+            };
+        }
+    }
     return all;
 }
 
@@ -139,7 +154,7 @@ pub fn until(a: Allocator, least: usize, one: anytype, comptime complete: ?*cons
         if (complete) |done| if (done()) return;
     }
     // Most of the programs must say something.
-    try std.testing.expect(compared >= count * 4);
+    try testing.expect(compared >= count * 4);
     for (again) |seed| {
         _ = try single(a, seed, one, false);
         if (complete) |done| if (done()) return;
@@ -149,18 +164,21 @@ pub fn until(a: Allocator, least: usize, one: anytype, comptime complete: ?*cons
 test "a witness search stops after the first successful program" {
     const Probe = struct {
         var calls: usize = 0;
+
         fn one(_: Allocator, _: *ssa.Module, _: *const Run) !usize {
             calls += 1;
             return 0;
         }
+
         fn done() bool {
             return calls != 0;
         }
     };
     Probe.calls = 0;
-    try until(std.testing.allocator, 2, Probe.one, Probe.done);
-    try std.testing.expectEqual(1, Probe.calls);
+    try until(testing.allocator, 2, Probe.one, Probe.done);
+    try testing.expectEqual(1, Probe.calls);
 }
+
 /// Two values of BLAZE_SEED have no program in common, up to this many programs each.
 const stretch = 100_000;
 
@@ -182,7 +200,7 @@ fn single(a: Allocator, seed: u64, one: anytype, loud: bool) !usize {
     const runner = @import("root");
     if (@hasDecl(runner, "program")) runner.program.store(seed, .monotonic);
     defer if (@hasDecl(runner, "program")) runner.program.store(runner.no_program, .monotonic);
-    errdefer std.debug.print("random program {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
+    errdefer debug.print("random program {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
     var m = try program(a, seed);
     defer m.deinit(a);
     try ssa.validateModule(a, &m);
@@ -197,15 +215,15 @@ fn single(a: Allocator, seed: u64, one: anytype, loud: bool) !usize {
 }
 
 fn tell(x: ssa.Interp.Lie) void {
-    std.debug.print("false claim: %{d} of {s} says", .{ x.copy, x.in });
-    if (x.known.nonzero) std.debug.print(" not zero", .{});
-    if (x.known.below != 0) std.debug.print(" below {d}", .{x.known.below});
-    std.debug.print(" of %{d}, which is {d}\n", .{ x.of, x.word });
+    debug.print("false claim: %{d} of {s} says", .{ x.copy, x.in });
+    if (x.known.nonzero) debug.print(" not zero", .{});
+    if (x.known.below != 0) debug.print(" below {d}", .{x.known.below});
+    debug.print(" of %{d}, which is {d}\n", .{ x.of, x.word });
 }
 
-/// error.Different when a program returns, stores or stops differently after `change`, error.FalseClaim when a copy says
-/// of its value what is not so, and error.NotFollowed when the interpreter cannot say, though it could before.
-/// `change` keeps the number of the last function, and leaves a valid module.
+/// error.Different when a program returns, stores or stops differently after `change`, error.FalseClaim when a copy
+/// says of its value what is not so, and error.NotFollowed when the interpreter cannot say, though it could before. `change`
+/// keeps the number of the last function, and leaves a valid module.
 pub fn check(a: Allocator, least: usize, change: anytype) !void {
     return each(a, least, struct {
         fn one(gpa: Allocator, m: *ssa.Module, run: *const Run) !usize {
@@ -215,7 +233,7 @@ pub fn check(a: Allocator, least: usize, change: anytype) !void {
             var compared: usize = 0;
             for (run.input, run.outcome) |input, o| {
                 const want = o orelse continue;
-                errdefer std.debug.print("with {any}\n", .{input});
+                errdefer debug.print("with {any}\n", .{input});
                 var lie: ?ssa.Interp.Lie = null;
                 errdefer if (lie) |x| tell(x);
                 const got = try outcome(gpa, m, main, input, &lie) orelse return error.NotFollowed;
@@ -230,24 +248,26 @@ pub fn check(a: Allocator, least: usize, change: anytype) !void {
 /// A number from the environment, which only a test asks for.
 pub fn number(name: [:0]const u8) !?u64 {
     if (@import("builtin").os.tag == .windows) return null;
-    return try std.fmt.parseInt(u64, std.testing.environ.getPosix(name) orelse return null, 10);
+    return try std.fmt.parseInt(u64, testing.environ.getPosix(name) orelse return null, 10);
 }
 
 /// One line for each instruction, with its fields as they are.
 pub fn show(m: *const ssa.Module, when: []const u8) void {
     for (m.functions.items, 0..) |*f, n| {
-        std.debug.print("{s}: function {d}\n", .{ when, n });
+        debug.print("{s}: function {d}\n", .{ when, n });
         for (0..f.insts.len) |i| {
             const x = f.insts.get(i);
             if (x.op == .nop) continue;
-            std.debug.print("  %{d} {t} {t}", .{ i, x.op, x.ty });
-            if (x.op == .const_u64) std.debug.print(" {d}", .{x.constVal()}) else for ([_]Id{ x.lhs, x.rhs, x.aux }) |field| {
-                if (field == ssa.NONE) std.debug.print(" -", .{}) else std.debug.print(" {d}", .{field});
+            debug.print("  %{d} {t} {t}", .{ i, x.op, x.ty });
+            if (x.op == .const_u64) {
+                debug.print(" {d}", .{x.constVal()});
+            } else for ([_]Id{ x.lhs, x.rhs, x.aux }) |field| {
+                if (field == ssa.NONE) debug.print(" -", .{}) else debug.print(" {d}", .{field});
             }
-            if (ssa.Known.decode(x)) |k| std.debug.print(" (below {d}, nonzero {})", .{ k.below, k.nonzero });
-            if (x.op == .phi) for (f.phiArgsOf(i)) |arg| std.debug.print(" [{d}: %{d}]", .{ arg.block, arg.value });
-            if (x.op == .call) for (f.callArgsOf(i)) |arg| std.debug.print(" %{d}", .{arg});
-            std.debug.print("\n", .{});
+            if (ssa.Known.decode(x)) |k| debug.print(" (below {d}, nonzero {})", .{ k.below, k.nonzero });
+            if (x.op == .phi) for (f.phiArgsOf(i)) |arg| debug.print(" [{d}: %{d}]", .{ arg.block, arg.value });
+            if (x.op == .call) for (f.callArgsOf(i)) |arg| debug.print(" %{d}", .{arg});
+            debug.print("\n", .{});
         }
     }
 }
@@ -283,10 +303,19 @@ const Generator = struct {
     /// Each counter again, for a loop that counts the same in two values.
     const twins: u32 = state + 1;
     const compares = [_]Op{ .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ult };
-    const binaries = [_]Op{ .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .add, .sub, .add, .bit_and, .umulh, .udiv, .urem };
+    const binaries = [_]Op{
+        .add, .sub,     .mul,   .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .add, .sub,
+        .add, .bit_and, .umulh, .udiv,    .urem,
+    };
     const Operand = union(enum) { variable: u32, constant: u64 };
     const Question = struct { op: Op, l: Operand, r: Operand };
-    const Open = struct { kind: enum { then, otherwise, loop }, next: ssa.BlockId, exit: ssa.BlockId, counter: u32 = 0, step: u64 = 1 };
+    const Open = struct {
+        kind: enum { then, otherwise, loop },
+        next: ssa.BlockId,
+        exit: ssa.BlockId,
+        counter: u32 = 0,
+        step: u64 = 1,
+    };
 
     fn below(g: *Generator, n: u64) u64 {
         return g.r.uintLessThan(u64, n);
@@ -305,7 +334,12 @@ const Generator = struct {
         b.insts.items(.rhs)[g.array] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = array_bytes });
         for (0..words) |k| try b.writeVar(@intCast(k), g.block, try b.param(@intCast(k + 1)));
         g.borrowed = try b.param(1 + words);
-        b.insts.items(.rhs)[g.borrowed] = @bitCast(ssa.Borrow{ .input = 1 + words, .frozen = true, .alignment = 8, .bytes = borrowed_bytes });
+        b.insts.items(.rhs)[g.borrowed] = @bitCast(ssa.Borrow{
+            .input = 1 + words,
+            .frozen = true,
+            .alignment = 8,
+            .bytes = borrowed_bytes,
+        });
         g.behind = try b.param(2 + words);
         g.alone = g.below(2) == 0;
         for (words..twins + g.open.len) |v| try b.writeVar(@intCast(v), g.block, try b.constU64(v));
@@ -325,7 +359,11 @@ const Generator = struct {
     }
 
     fn operand(g: *Generator) Operand {
-        const constants = [_]u64{ 0, 1, 2, 3, 5, 8, 8, 9, 16, 63, 64, 0xff, 0xffff, std.math.maxInt(u32), 1 << 63, std.math.maxInt(u64) };
+        const constants = [_]u64{
+            0,      1,                2,       3,                5,  8,
+            8,      9,                16,      63,               64, 0xff,
+            0xffff, math.maxInt(u32), 1 << 63, math.maxInt(u64),
+        };
         return switch (g.below(8)) {
             0, 1 => .{ .constant = constants[g.below(constants.len)] },
             // The counters are among them, so some loops have an index that is used.
@@ -344,7 +382,10 @@ const Generator = struct {
     fn condition(g: *Generator) !Id {
         const q = &g.asked[g.below(g.asked.len)];
         if (g.below(2) == 0) q.* = .{ .op = compares[g.below(compares.len)], .l = g.operand(), .r = g.operand() };
-        const c = if (g.below(4) == 0) try g.b.cmp(q.op, try g.read(q.r), try g.read(q.l)) else try g.b.cmp(q.op, try g.read(q.l), try g.read(q.r));
+        const c = if (g.below(4) == 0)
+            try g.b.cmp(q.op, try g.read(q.r), try g.read(q.l))
+        else
+            try g.b.cmp(q.op, try g.read(q.l), try g.read(q.r));
         return if (g.below(6) == 0) g.b.cmp(.cmp_eq, c, try g.b.constU64(0)) else c;
     }
 
@@ -362,12 +403,21 @@ const Generator = struct {
         const wrapped = if (add) try b.cmp(.cmp_ult, v, if (g.below(2) == 0) x else y) else try b.cmp(.cmp_ult, x, y);
         try g.write(switch (g.below(3)) {
             0 => try b.select(.u64, wrapped, try g.read(g.operand()), v),
-            1 => try b.select(.u64, try b.cmp(.cmp_eq, wrapped, try b.constU64(0)), v, try b.constU64(std.math.maxInt(u64))),
-            else => if (add) try b.bitOr(v, try b.sub(try b.constU64(0), wrapped)) else try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))),
+            1 => try b.select(
+                .u64,
+                try b.cmp(.cmp_eq, wrapped, try b.constU64(0)),
+                v,
+                try b.constU64(math.maxInt(u64)),
+            ),
+            else => if (add)
+                try b.bitOr(v, try b.sub(try b.constU64(0), wrapped))
+            else
+                try b.bitAnd(v, try b.sub(wrapped, try b.constU64(1))),
         });
     }
 
-    /// Takes some of what is left, a few times, and asks each time whether there is enough. Else there is more, or an end.
+    /// Takes some of what is left, a few times, and asks each time whether there is enough. Else there is more, or an
+    /// end.
     fn filled(g: *Generator) !void {
         const b = g.b;
         const whole: u32 = @intCast(g.below(variables));
@@ -407,9 +457,18 @@ const Generator = struct {
             13 => try g.leave(),
             14, 15 => try g.checked(),
             16 => try g.write(try g.condition()),
-            17 => try g.write(try g.b.select(.u64, try g.condition(), try g.read(g.operand()), try g.read(g.operand()))),
+            17 => try g.write(try g.b.select(
+                .u64,
+                try g.condition(),
+                try g.read(g.operand()),
+                try g.read(g.operand()),
+            )),
             18 => if (g.callees != 0) {
-                try g.write(try g.call(([_]Id{ g.array, g.own, g.loan })[g.below(3)], .{ try g.read(g.operand()), try g.read(g.operand()), try g.read(g.operand()) }));
+                try g.write(try g.call(([_]Id{ g.array, g.own, g.loan })[g.below(3)], .{
+                    try g.read(g.operand()),
+                    try g.read(g.operand()),
+                    try g.read(g.operand()),
+                }));
             },
             19 => try g.access(try g.b.bitAnd(try g.read(g.operand()), try g.b.constU64(7))),
             20, 21 => try g.signed(),
@@ -447,7 +506,10 @@ const Generator = struct {
     fn signed(g: *Generator) !void {
         const b = g.b;
         const l = try g.near();
-        const r = if (g.below(3) == 0) try b.constU64(([_]u64{ 1, 3, 60, 0 -% @as(u64, 1), 0 -% @as(u64, 60), 1 << 62 })[g.below(6)]) else try g.near();
+        const r = if (g.below(3) == 0)
+            try b.constU64(([_]u64{ 1, 3, 60, 0 -% @as(u64, 1), 0 -% @as(u64, 60), 1 << 62 })[g.below(6)])
+        else
+            try g.near();
         const sign = try b.constU64(1 << 63);
         const kind = g.below(3);
         const v = switch (kind) {
@@ -458,7 +520,11 @@ const Generator = struct {
         const bad = if (kind == 2)
             try b.cmp(.cmp_ne, try b.binop(.smulh, .u64, l, r), try b.binop(.asr, .u64, v, try b.constU64(63)))
         else
-            try b.cmp(.cmp_ule, sign, try b.bitAnd(try b.bitXor(l, v), try b.bitXor(if (kind == 0) r else l, if (kind == 0) v else r)));
+            try b.cmp(
+                .cmp_ule,
+                sign,
+                try b.bitAnd(try b.bitXor(l, v), try b.bitXor(if (kind == 0) r else l, if (kind == 0) v else r)),
+            );
         if (g.below(2) == 0) {
             const over = try b.createBlock();
             const fits = try b.createBlock();
@@ -467,7 +533,10 @@ const Generator = struct {
             try b.trap();
             g.enter(fits);
         } else try g.write(bad);
-        try g.write(if (g.below(4) == 0) try b.binop(.asr, .u64, try b.shl(v, try b.constU64(32)), try b.constU64(32)) else v);
+        try g.write(if (g.below(4) == 0)
+            try b.binop(.asr, .u64, try b.shl(v, try b.constU64(32)), try b.constU64(32))
+        else
+            v);
     }
 
     /// A division with a sign, as it is or rounded down.
@@ -511,7 +580,10 @@ const Generator = struct {
     /// A product of something small, divided again.
     fn scaled(g: *Generator) !void {
         const b = g.b;
-        const small = try b.bitAnd(try g.read(g.operand()), try b.constU64(([_]u64{ 63, 1023, 0xffff, std.math.maxInt(u64) })[g.below(4)]));
+        const small = try b.bitAnd(
+            try g.read(g.operand()),
+            try b.constU64(([_]u64{ 63, 1023, 0xffff, math.maxInt(u64) })[g.below(4)]),
+        );
         const by = [_]u64{ 1, 2, 3, 10, 60, 120, 1000 };
         const product = try b.mul(small, try b.constU64(by[g.below(by.len)]));
         try g.write(try b.udiv(product, try b.constU64(by[g.below(by.len)])));
@@ -523,7 +595,7 @@ const Generator = struct {
         var r = try g.read(g.operand());
         if (op == .udiv or op == .urem) r = try g.b.add(try g.b.bitAnd(r, try g.b.constU64(15)), try g.b.constU64(1));
         const v = try g.b.binop(op, .u64, l, r);
-        const masks = [_]u64{ 0xff, 0xffff, std.math.maxInt(u32), 7 };
+        const masks = [_]u64{ 0xff, 0xffff, math.maxInt(u32), 7 };
         try g.write(if (g.below(3) == 0) try g.b.bitAnd(v, try g.b.constU64(masks[g.below(masks.len)])) else v);
     }
 
@@ -548,7 +620,10 @@ const Generator = struct {
         const at = try b.gep(if (g.below(2) == 0) g.far else g.own, index, 8);
         const v = if (g.below(2) == 0) try g.read(g.operand()) else null;
         switch (g.below(5)) {
-            0 => if (v) |x| try b.store8(at, x, @intCast(g.below(8))) else try g.write(try b.load8(at, @intCast(g.below(8)))),
+            0 => if (v) |x|
+                try b.store8(at, x, @intCast(g.below(8)))
+            else
+                try g.write(try b.load8(at, @intCast(g.below(8)))),
             1 => if (v) |x| try b.store32(at, x, 4) else try g.write(try b.load32(at, 0)),
             else => if (v) |x| try b.store64(at, x, 0) else try g.write(try b.load64(at, 0)),
         }
@@ -566,9 +641,18 @@ const Generator = struct {
         const join = ([_]Op{ .bit_or, .bit_or, .add, .bit_xor })[g.below(4)];
         var bytes: [8]Id = undefined;
         for (bytes[0..count], 0..) |*byte, k| {
-            if (k == store_at) try b.store8(if (g.below(2) == 0) g.far else g.own, try g.read(g.operand()), from + @as(u32, @intCast(g.below(count))));
+            if (k == store_at) {
+                try b.store8(
+                    if (g.below(2) == 0) g.far else g.own,
+                    try g.read(g.operand()),
+                    from + @as(u32, @intCast(g.below(count))),
+                );
+            }
             const at = from + @as(u32, @intCast(k));
-            byte.* = if (g.below(2) == 0) try b.load8(base, at) else try b.load8(try b.gep(base, try b.constU64(at), 1), 0);
+            byte.* = if (g.below(2) == 0)
+                try b.load8(base, at)
+            else
+                try b.load8(try b.gep(base, try b.constU64(at), 1), 0);
         }
         const first = g.below(count);
         var all: ?Id = null;
@@ -591,13 +675,20 @@ const Generator = struct {
         const b = g.b;
         const seven = try b.constU64(7);
         const known: ?u32 = if (g.below(3) != 0) @intCast(8 * g.below(array_bytes / 8)) else null;
-        const at = if (known) |n| (if (g.below(2) == 0) g.borrowed else try b.add(g.borrowed, try b.constU64(n))) else try b.gep(g.borrowed, try b.bitAnd(try g.read(g.operand()), seven), 8);
+        const at = if (known) |n|
+            (if (g.below(2) == 0) g.borrowed else try b.add(g.borrowed, try b.constU64(n)))
+        else
+            try b.gep(g.borrowed, try b.bitAnd(try g.read(g.operand()), seven), 8);
         const by = if (at == g.borrowed) known.? else 0;
         const first = try b.load64(at, by);
         const index = try b.bitAnd(try g.read(g.operand()), try b.constU64(3));
         switch (g.below(3)) {
             0 => try b.store64(try b.gep(g.behind, index, 8), try g.read(g.operand()), 0),
-            1 => try b.store32(g.behind, try g.read(g.operand()), @intCast(4 * g.below((array_bytes - borrowed_bytes) / 4))),
+            1 => try b.store32(
+                g.behind,
+                try g.read(g.operand()),
+                @intCast(4 * g.below((array_bytes - borrowed_bytes) / 4)),
+            ),
             else => try g.disturb(try b.gep(g.far, index, 8)),
         }
         try g.write(try b.add(try b.mul(first, try b.constU64(3)), try b.load64(at, by)));
@@ -649,7 +740,11 @@ const Generator = struct {
         const v = switch (g.below(4)) {
             0 => try b.v128(.vwords, try g.read(g.operand()), try g.read(g.operand())),
             1 => try b.v128(.vsplat64, try g.read(g.operand()), ssa.NONE),
-            else => try b.load128(.u8x16, if (g.below(2) == 0) g.far else g.own, @intCast(8 * g.below(array_bytes / 8 - 1))),
+            else => try b.load128(
+                .u8x16,
+                if (g.below(2) == 0) g.far else g.own,
+                @intCast(8 * g.below(array_bytes / 8 - 1)),
+            ),
         };
         const sum = switch (g.below(3)) {
             0 => v,
@@ -657,7 +752,10 @@ const Generator = struct {
             else => try b.v128(.vadd_u8x16, v, v),
         };
         if (g.below(2) == 0) try b.store128(base, sum, at);
-        try g.write(if (g.below(2) == 0) try b.v128(if (g.below(2) == 0) .vword0 else .vword1, sum, ssa.NONE) else try b.load8(base, at + @as(u32, @intCast(g.below(16)))));
+        try g.write(if (g.below(2) == 0)
+            try b.v128(if (g.below(2) == 0) .vword0 else .vword1, sum, ssa.NONE)
+        else
+            try b.load8(base, at + @as(u32, @intCast(g.below(16)))));
     }
 
     /// Data that nothing writes, and data beside it that every function may write.
@@ -677,7 +775,12 @@ const Generator = struct {
         const index = try b.bitAnd(try g.read(g.operand()), try b.constU64(7));
         const none = try b.reinterpret(zero, .ptr);
         const ptr = try b.select(.ptr, there, try b.gep(g.far, index, 8), none);
-        const tag = try b.select(.u64, try b.cmp(.cmp_ne, try b.reinterpret(ptr, .u64), zero), try b.constU64(1 + g.below(2)), zero);
+        const tag = try b.select(
+            .u64,
+            try b.cmp(.cmp_ne, try b.reinterpret(ptr, .u64), zero),
+            try b.constU64(1 + g.below(2)),
+            zero,
+        );
         const some = try b.createBlock();
         const otherwise = try b.createBlock();
         const both = try b.createBlock();
@@ -767,7 +870,10 @@ const Generator = struct {
         const both = try b.createBlock();
         const otherwise = if (g.below(2) == 0) both else try b.createBlock();
         try b.writeVar(answer, g.block, zero);
-        const holds = if (below_ != 0) try b.cmp(.cmp_ult, word, try b.constU64(below_)) else try b.cmp(.cmp_ne, word, zero);
+        const holds = if (below_ != 0)
+            try b.cmp(.cmp_ult, word, try b.constU64(below_))
+        else
+            try b.cmp(.cmp_ne, word, zero);
         try b.branch(holds, some, otherwise);
         g.enter(some);
         const known = try b.know(word, if (below_ != 0) .{ .below = below_ } else .{ .nonzero = true });
@@ -787,7 +893,10 @@ const Generator = struct {
     /// is read where no member was found: in a block of its own, or in a phi right behind the question.
     fn member(g: *Generator) !void {
         const b = g.b;
-        const x = if (g.below(3) == 0) try g.read(g.operand()) else try b.bitAnd(try g.read(g.operand()), try b.constU64(15));
+        const x = if (g.below(3) == 0)
+            try g.read(g.operand())
+        else
+            try b.bitAnd(try g.read(g.operand()), try b.constU64(15));
         const base = ([_]u64{ 0, 0, 1, 1 << 31, 0 -% @as(u64, 30) })[g.below(5)];
         const found = try b.createBlock();
         const both = try b.createBlock();
@@ -834,9 +943,20 @@ const Generator = struct {
         var arms: [4]ssa.BlockId = undefined;
         for (&arms) |*arm| arm.* = try b.createBlock();
         try b.writeVar(fuel, g.block, try b.constU64(1 + g.below(12)));
-        try b.writeVar(state, g.block, if (g.below(2) == 0) try b.constU64(g.below(5)) else try b.bitAnd(try g.read(g.operand()), try b.constU64(3)));
+        try b.writeVar(
+            state,
+            g.block,
+            if (g.below(2) == 0)
+                try b.constU64(g.below(5))
+            else
+                try b.bitAnd(try g.read(g.operand()), try b.constU64(3)),
+        );
         // Often a second way into the loop.
-        if (g.below(3) == 0) try b.branch(try g.condition(), arms[g.below(arms.len)], dispatch) else try b.jump(dispatch);
+        if (g.below(3) == 0) {
+            try b.branch(try g.condition(), arms[g.below(arms.len)], dispatch);
+        } else {
+            try b.jump(dispatch);
+        }
         g.enter(dispatch);
         for (arms, 0..) |arm, k| {
             const next = if (k + 1 == arms.len) exit else try b.createBlock();
@@ -899,10 +1019,21 @@ const Generator = struct {
         const signed_ = g.below(4) == 0;
         const first = try b.constU64(if (signed_) 0 -% g.below(6) else g.below(3));
         for ([_]u32{ counters, twins }) |which| try b.writeVar(which + g.depth, g.block, first);
-        const limit = if (g.below(2) == 0) try b.constU64(g.below(12)) else try b.bitAnd(try g.read(g.operand()), try b.constU64(7));
+        const limit = if (g.below(2) == 0)
+            try b.constU64(g.below(12))
+        else
+            try b.bitAnd(try g.read(g.operand()), try b.constU64(7));
         try b.jump(header);
         g.enter(header);
-        try b.branch(try b.cmp(if (g.below(3) == 0) if (signed_) .cmp_le else .cmp_ule else if (signed_) .cmp_lt else .cmp_ult, try b.readVar(counter, header), limit), body, exit);
+        try b.branch(
+            try b.cmp(
+                if (g.below(3) == 0) if (signed_) .cmp_le else .cmp_ule else if (signed_) .cmp_lt else .cmp_ult,
+                try b.readVar(counter, header),
+                limit,
+            ),
+            body,
+            exit,
+        );
         g.open[g.depth] = .{ .kind = .loop, .next = header, .exit = exit, .counter = counter, .step = step };
         g.depth += 1;
         g.loops += 1;
@@ -944,7 +1075,7 @@ const Generator = struct {
 };
 
 test "a random program does the same each time, and a wrong change of one is found" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     try check(a, 200, struct {
         fn nothing(_: Allocator, _: *ssa.Module) !void {}
     }.nothing);
@@ -959,9 +1090,11 @@ test "a random program does the same each time, and a wrong change of one is fou
             o.* = try outcome(a, &m, functions - 1, input, &lie);
         }
         // Every comparison with a bound lets one more through.
-        for (m.functions.items) |*f| for (f.insts.items(.op)) |*op| {
-            if (op.* == .cmp_ult) op.* = .cmp_ule;
-        };
+        for (m.functions.items) |*f| {
+            for (f.insts.items(.op)) |*op| {
+                if (op.* == .cmp_ult) op.* = .cmp_ule;
+            }
+        }
         for (all, before) |input, o| {
             const want = o orelse continue;
             // Some of those bounds are what a copy then says of the word.
@@ -973,5 +1106,5 @@ test "a random program does the same each time, and a wrong change of one is fou
             break;
         }
     }
-    try std.testing.expect(found >= 10);
+    try testing.expect(found >= 10);
 }

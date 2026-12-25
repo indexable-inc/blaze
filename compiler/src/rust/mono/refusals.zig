@@ -204,7 +204,9 @@ pub const Ours = error{
 };
 
 pub fn program(err: anyerror) ?Program {
-    inline for (@typeInfo(Program).error_set.error_names.?) |name| if (err == @field(anyerror, name)) return @field(Program, name);
+    inline for (@typeInfo(Program).error_set.error_names.?) |name| {
+        if (err == @field(anyerror, name)) return @field(Program, name);
+    }
     return null;
 }
 
@@ -212,7 +214,10 @@ pub const Said = struct { code: []const u8, text: []const u8 };
 
 pub fn said(err: Program) Said {
     const text = switch (err) {
-        error.BodyNeedsItself, error.ConstantCycle, error.Cycle => return .{ .code = "E0391", .text = "a constant needs its own value" },
+        error.BodyNeedsItself, error.ConstantCycle, error.Cycle => return .{
+            .code = "E0391",
+            .text = "a constant needs its own value",
+        },
         error.NonConstCall => return .{ .code = "E0015", .text = "a call of a function that is not const" },
         error.AssertionFailed => "an operation overflows, or an index is out of bounds",
         error.AssumptionViolated => "`assume` of something false",
@@ -235,7 +240,10 @@ pub fn said(err: Program) Said {
         error.NotAVtable => "a trait object without a vtable",
         // rustc has no code for these two.
         error.UnknownCode => return .{ .code = "", .text = "a digest of code that is not all known" },
-        error.NotMadeGlobal => return .{ .code = "", .text = "a constant keeps memory of `const_allocate` that was not made global" },
+        error.NotMadeGlobal => return .{
+            .code = "",
+            .text = "a constant keeps memory of `const_allocate` that was not made global",
+        },
         error.NotOnTheHeap => "a pointer that is not the start of memory of `const_allocate`, or that memory is global already",
         error.OutOfBounds => "a pointer outside its memory",
         error.OverlappingCopy => "a copy onto itself that must not overlap",
@@ -262,5 +270,8 @@ pub fn words(a: std.mem.Allocator, err: anyerror, more: ?[]const u8) error{OutOf
     const found = said(program(err) orelse return more orelse @errorName(err));
     const reason = more orelse found.text;
     // The words are those of a constant that this one uses.
-    return if (found.code.len == 0 or std.mem.startsWith(u8, reason, "E0")) reason else std.fmt.allocPrint(a, "{s} {s}", .{ found.code, reason });
+    return if (found.code.len == 0 or std.mem.startsWith(u8, reason, "E0"))
+        reason
+    else
+        std.fmt.allocPrint(a, "{s} {s}", .{ found.code, reason });
 }

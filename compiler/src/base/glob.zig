@@ -3,6 +3,7 @@ const std = @import("std");
 const tool = @import("tool.zig");
 const regex = @import("regex.zig");
 const S = []const u8;
+const mem = std.mem;
 
 pub fn match(pattern: S, text: S) bool {
     var p: usize = 0;
@@ -17,11 +18,13 @@ pub fn match(pattern: S, text: S) bool {
             continue;
         }
         if (i == text.len and p == pattern.len) return true;
-        if (i < text.len and p < pattern.len) if (one(pattern[p..], text[i])) |n| {
-            p += n;
-            i += 1;
-            continue;
-        };
+        if (i < text.len and p < pattern.len) {
+            if (one(pattern[p..], text[i])) |n| {
+                p += n;
+                i += 1;
+                continue;
+            }
+        }
         if (star == null or from == text.len) return false;
         from += 1;
         i = from;
@@ -48,11 +51,13 @@ fn set(p: S, c: u8) ?struct { bool, usize } {
     const first = i;
     var in = false;
     while (i < p.len and (p[i] != ']' or i == first)) {
-        if (std.mem.startsWith(u8, p[i..], "[:")) if (std.mem.findPos(u8, p, i, ":]")) |end| {
-            in = in or (regex.member(p[i + 2 .. end], c) catch false);
-            i = end + 2;
-            continue;
-        };
+        if (mem.startsWith(u8, p[i..], "[:")) {
+            if (mem.findPos(u8, p, i, ":]")) |end| {
+                in = in or (regex.member(p[i + 2 .. end], c) catch false);
+                i = end + 2;
+                continue;
+            }
+        }
         i += @intFromBool(p[i] == '\\' and i + 1 < p.len);
         const from = p[i];
         i += 1;
@@ -79,7 +84,7 @@ pub fn special(text: S) bool {
 }
 
 pub fn unquote(a: tool.A, text: S) error{OutOfMemory}!S {
-    if (std.mem.findScalar(u8, text, '\\') == null) return text;
+    if (mem.findScalar(u8, text, '\\') == null) return text;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -93,40 +98,47 @@ pub fn unquote(a: tool.A, text: S) error{OutOfMemory}!S {
 pub fn files(a: tool.A, pattern: S) error{OutOfMemory}![]const S {
     var found: std.ArrayList(S) = .empty;
     try walk(a, "", pattern, &found);
-    std.mem.sortUnstable(S, found.items, {}, tool.less);
+    mem.sortUnstable(S, found.items, {}, tool.less);
     return found.items;
 }
 
 fn walk(a: tool.A, before: S, pattern: S, found: *std.ArrayList(S)) error{OutOfMemory}!void {
     var start: usize = 0;
     while (start < pattern.len and pattern[start] == '/') start += 1;
-    const end = std.mem.findScalarPos(u8, pattern, start, '/') orelse pattern.len;
-    const head = try std.mem.concat(a, u8, &.{ before, pattern[0..start] });
+    const end = mem.findScalarPos(u8, pattern, start, '/') orelse pattern.len;
+    const head = try mem.concat(a, u8, &.{ before, pattern[0..start] });
     const part = pattern[start..end];
     const rest = pattern[end..];
     if (!special(part)) {
-        const path = try std.mem.concat(a, u8, &.{ head, try unquote(a, part) });
+        const path = try mem.concat(a, u8, &.{ head, try unquote(a, part) });
         if (rest.len == 0) {
             if (tool.lstat(a, if (path.len == 0) "." else path) != null) try found.append(a, path);
         } else try walk(a, path, rest, found);
         return;
     }
-    const names = tool.list(a, if (head.len == 0) "." else head) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+    const names = tool.list(a, if (head.len == 0) "." else head) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else {};
     for (names) |name| {
         if (name[0] == '.' and part[0] != '.') continue;
         if (!match(part, name)) continue;
-        const path = try std.mem.concat(a, u8, &.{ head, name });
-        if (rest.len == 0) try found.append(a, path) else if (tool.stat(a, path)) |s| if (s.kind == .dir) try walk(a, path, rest, found);
+        const path = try mem.concat(a, u8, &.{ head, name });
+        if (rest.len == 0) {
+            try found.append(a, path);
+        } else if (tool.stat(a, path)) |s| {
+            if (s.kind == .dir) try walk(a, path, rest, found);
+        }
     }
 }
 
 test "base.glob a pattern takes what the shell's would" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     for ([_]struct { S, S, bool }{
-        .{ "*", "", true },            .{ "*.c", "a.c", true },       .{ "*.c", "a.cc", false },  .{ "a*b*c", "aXbYbc", true },
-        .{ "[!a-c]x", "dx", true },    .{ "[a-c]x", "dx", false },    .{ "\\*", "*", true },      .{ "\\*", "x", false },
-        .{ "[]x]", "]", true },        .{ "[x", "[x", true },         .{ "-*=*", "--a=b", true }, .{ "??", "a", false },
-        .{ "*[!0-9]*", "123", false }, .{ "[[:alpha:]]", "q", true }, .{ "*\\ *", "a b", true },  .{ "[\\/]*", "/x", true },
+        .{ "*", "", true },            .{ "*.c", "a.c", true },       .{ "*.c", "a.cc", false },
+        .{ "a*b*c", "aXbYbc", true },  .{ "[!a-c]x", "dx", true },    .{ "[a-c]x", "dx", false },
+        .{ "\\*", "*", true },         .{ "\\*", "x", false },        .{ "[]x]", "]", true },
+        .{ "[x", "[x", true },         .{ "-*=*", "--a=b", true },    .{ "??", "a", false },
+        .{ "*[!0-9]*", "123", false }, .{ "[[:alpha:]]", "q", true }, .{ "*\\ *", "a b", true },
+        .{ "[\\/]*", "/x", true },
     }) |c| {
         errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
         try std.testing.expectEqual(c[2], match(c[0], c[1]));

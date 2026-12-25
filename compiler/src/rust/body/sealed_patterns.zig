@@ -57,12 +57,15 @@ pub fn check(c: anytype, t: *const typed.Typed) !?typed.Fault {
         const fields = adt.variants[0].fields;
         if (node == .struct_) {
             for (c.b.list(node.struct_.fields)) |f| {
-                const j = try @import("check/mod.zig").fieldIndex(c, owner, fields, f.name) orelse return error.UnknownPatternField;
+                const j = try @import("check/mod.zig").fieldIndex(c, owner, fields, f.name) orelse
+                    return error.UnknownPatternField;
                 if (try field(c, t, owner, fields[j], f.pat)) |fault| return fault;
             }
         } else {
             // Rust checks the constructor even if a rest skips every field.
-            if (!sealed.blaze(c) and fields.len != 0) return .{ .origin = c.b.pat_origins[i], .code = .private_constructor };
+            if (!sealed.blaze(c) and fields.len != 0) {
+                return .{ .origin = c.b.pat_origins[i], .code = .private_constructor };
+            }
             const children = c.b.list(node.tuple_struct.elems);
             var j: usize = 0;
             for (children) |child| {

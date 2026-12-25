@@ -9,6 +9,7 @@ pub const here = @import("mod.zig").here;
 const Code = @import("../rust/names/defs.zig").Code;
 const A = std.mem.Allocator;
 const S = []const u8;
+const mem = std.mem;
 
 /// Asked in this order after what the author says.
 const usual = [_]S{ "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc" };
@@ -18,7 +19,7 @@ pub fn docs(a: A, manifest: S) !?toml.Table {
     for (try toml.parse(a, manifest)) |table| {
         if (table.path.len != 4) continue;
         for (table.path, [_]S{ "package", "metadata", "docs", "rs" }) |part, want| {
-            if (!std.mem.eql(u8, part, want)) break;
+            if (!mem.eql(u8, part, want)) break;
         } else return table;
     }
     return null;
@@ -28,8 +29,10 @@ pub fn docs(a: A, manifest: S) !?toml.Table {
 pub fn others(a: A, manifest: S, root: *const ledger.Root, target: S) ![]const S {
     // A macro crate runs in the compiler, whatever that compiles for. Asked about another system, a crate that is
     // for others only is not whole.
-    if (!std.mem.eql(u8, target, here)) {
-        for (root.rows.bad.items) |row| if (row.rung == .graph and std.mem.eql(u8, row.reason, @errorName(error.UnitOfAnotherSystem))) return &.{here};
+    if (!mem.eql(u8, target, here)) {
+        for (root.rows.bad.items) |row| {
+            if (row.rung == .graph and mem.eql(u8, row.reason, @errorName(error.UnitOfAnotherSystem))) return &.{here};
+        }
         return &.{};
     }
     var found = try authors(a, manifest);
@@ -40,7 +43,7 @@ pub fn others(a: A, manifest: S, root: *const ledger.Root, target: S) ![]const S
         .system => for (usual) |t| try found.put(a, t, {}),
     }
     var out: std.ArrayList(S) = .empty;
-    for (found.keys()) |t| if (!std.mem.eql(u8, t, here) and known(t)) try out.append(a, t);
+    for (found.keys()) |t| if (!mem.eql(u8, t, here) and known(t)) try out.append(a, t);
     return out.items;
 }
 
@@ -77,17 +80,59 @@ fn against(root: *const ledger.Root) enum { other, script, system } {
     if (!root.loads()) return .other;
     if (empty(root)) return .system;
     var script = false;
-    for (root.rows.bad.items) |row| if (row.rung == .names) {
-        const own = if (std.mem.startsWith(u8, row.reason, blocked)) row.reason[blocked.len..] else row.reason;
-        const code = std.meta.stringToEnum(Code, own[0 .. std.mem.findScalar(u8, own, ':') orelse continue]) orelse continue;
-        switch (code) {
-            .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file, .refused_file => return .system,
-            .gap => script = script or std.mem.eql(u8, own, @import("names.zig").no_outputs),
-            .syntax, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .feature_gate, .missing_library, .missing_env => {},
+    for (root.rows.bad.items) |row| {
+        if (row.rung == .names) {
+            const own = if (mem.startsWith(u8, row.reason, blocked)) row.reason[blocked.len..] else row.reason;
+            const code = std.meta.stringToEnum(Code, own[0 .. mem.findScalar(u8, own, ':') orelse continue]) orelse
+                continue;
+            switch (code) {
+                .compile_error,
+                .unresolved_import,
+                .unresolved_path,
+                .unresolved_macro,
+                .missing_file,
+                .refused_file,
+                => return .system,
+                .gap => script = script or mem.eql(u8, own, @import("names.zig").no_outputs),
+                .syntax,
+                .unresolved_unstable,
+                .outer_parameter,
+                .outer_label,
+                .outer_local,
+                .constant_local,
+                .shadowed,
+                .no_module,
+                .unrelated_module,
+                .dependent_parameter,
+                .module_arguments,
+                .needless_visibility,
+                .parameter_pattern,
+                .dotted_range,
+                .lifetime_name,
+                .no_rule_matched,
+                .ambiguous,
+                .private,
+                .duplicate,
+                .recursion_limit,
+                .invalid_attribute,
+                .malformed_attribute,
+                .attribute_arguments,
+                .attribute_count,
+                .attribute_twice,
+                .attribute_alignment,
+                .attribute_reason,
+                .attribute_since,
+                .attribute_feature,
+                .feature_gate,
+                .missing_library,
+                .missing_env,
+                => {},
+            }
         }
-    };
+    }
     return if (script) .script else .other;
 }
+
 const blocked = "blocked by names: ";
 
 /// A crate without one path, as one that starts with `#![cfg(windows)]` is anywhere else.
@@ -111,33 +156,53 @@ test "rust.session a crate that is not for this system is asked about the author
     defer arena.deinit();
     const a = arena.allocator();
     const none = "[package]\nname = 'a'\n";
-    const some = none ++ "[package.metadata.docs.rs]\ndefault-target = 'aarch64-unknown-linux-gnu'\ntargets = ['x86_64-pc-windows-msvc', 'thumbv7em-none-eabi', '" ++ here ++ "']\n";
+    const some = none ++
+        "[package.metadata.docs.rs]\ndefault-target = 'aarch64-unknown-linux-gnu'\ntargets = ['x86_64-pc-windows-msvc', 'thumbv7em-none-eabi', '" ++
+        here ++
+        "']\n";
     const away = none ++ "[package.metadata.docs.rs]\ntargets = ['aarch64-unknown-linux-gnu', 'thumbv7em-none-eabi']\n";
     const Case = struct { reason: S, total: u64 = 3, manifest: S = none, want: []const S };
     for ([_]Case{
         .{ .reason = "", .manifest = some, .want = &.{} },
         .{ .reason = "gap: build outputs", .want = &.{} },
         .{ .reason = "gap: build outputs", .manifest = some, .want = &.{} },
-        .{ .reason = "blocked by names: gap: build outputs", .manifest = away, .want = &.{"aarch64-unknown-linux-gnu"} },
+        .{
+            .reason = "blocked by names: gap: build outputs",
+            .manifest = away,
+            .want = &.{"aarch64-unknown-linux-gnu"},
+        },
         .{ .reason = "gap: other", .manifest = away, .want = &.{} },
         .{ .reason = "no_rule_matched: x", .want = &.{} },
         .{ .reason = "compile_error: only Linux", .want = &usual },
         .{ .reason = "blocked by names: unresolved_import: libc::epoll_event", .want = &usual },
         .{ .reason = "", .total = 0, .want = &usual },
-        .{ .reason = "unresolved_path: x", .manifest = some, .want = &.{ "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu" } },
+        .{
+            .reason = "unresolved_path: x",
+            .manifest = some,
+            .want = &.{ "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu" },
+        },
     }) |case| {
         errdefer std.debug.print("{s} of {d}\n", .{ case.reason, case.total });
         const root = try sample(a, case.reason, case.total);
         const got = try others(a, case.manifest, &root, here);
         var want: std.ArrayList(S) = .empty;
-        for (case.want) |name| if (!std.mem.eql(u8, name, here)) try want.append(a, name);
+        for (case.want) |name| if (!mem.eql(u8, name, here)) try want.append(a, name);
         try t.expectEqual(want.items.len, got.len);
         for (want.items, got) |x, y| try t.expectEqualStrings(x, y);
     }
     var root = try sample(a, "compile_error: x", 3);
     try t.expectEqual(0, (try others(a, some, &root, "x86_64-pc-windows-gnu")).len);
     root = .{ .dir = "/x" };
-    try root.rows.bad.append(a, .{ .key = 0, .rung = .graph, .mark = .wrong, .path = "", .reason = "UnitOfAnotherSystem", .file = "", .line = 0, .detail = "" });
+    try root.rows.bad.append(a, .{
+        .key = 0,
+        .rung = .graph,
+        .mark = .wrong,
+        .path = "",
+        .reason = "UnitOfAnotherSystem",
+        .file = "",
+        .line = 0,
+        .detail = "",
+    });
     const got = try others(a, some, &root, "x86_64-pc-windows-gnu");
     try t.expectEqual(1, got.len);
     try t.expectEqualStrings(here, got[0]);
@@ -159,7 +224,7 @@ test "rust.session a crate only for unknown systems is told from one that fails 
         .{ .targets = "", .want = false },
     }) |case| {
         const root = try sample(a, case.reason, 3);
-        try t.expectEqual(case.want, try lacking(a, try std.mem.concat(a, u8, &.{ start, case.targets, "]\n" }), &root));
+        try t.expectEqual(case.want, try lacking(a, try mem.concat(a, u8, &.{ start, case.targets, "]\n" }), &root));
     }
 }
 
@@ -172,7 +237,12 @@ test "rust.session the score of another system counts only when every name is fo
     const none = try sample(a, "", 0);
     const good = try sample(a, "", 3);
     const Case = struct { *const ledger.Root, *const ledger.Root, ?S };
-    for ([_]Case{ .{ &bad, &good, null }, .{ &none, &good, null }, .{ &none, &bad, null }, .{ &bad, &bad, "compile_error: x" }, .{ &bad, &none, "it is empty" }, .{ &none, &none, "it is empty" } }) |case| try t.expectEqualDeep(case[2], dropped(case[0], case[1]));
+    for ([_]Case{
+        .{ &bad, &good, null },              .{ &none, &good, null },         .{ &none, &bad, null },
+        .{ &bad, &bad, "compile_error: x" }, .{ &bad, &none, "it is empty" }, .{ &none, &none, "it is empty" },
+    }) |case| {
+        try t.expectEqualDeep(case[2], dropped(case[0], case[1]));
+    }
 }
 
 fn sample(a: A, reason: S, total: u64) !ledger.Root {

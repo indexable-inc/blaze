@@ -8,10 +8,15 @@ const T = ty.Term;
 pub const Op = @import("../code/lanes.zig").Bit;
 
 const Int = struct { bits: u8, signed: bool, unsigned: T };
+
 pub fn int(ts: ty.Types, t: T) !Int {
     if (ts.tag(t) == .arbitrary_int) {
         const v = ts.get(t).arbitrary_int.value;
-        return .{ .bits = v.bits, .signed = v.signed, .unsigned = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = v.bits, .signed = false } } }) };
+        return .{
+            .bits = v.bits,
+            .signed = v.signed,
+            .unsigned = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = v.bits, .signed = false } } }),
+        };
     }
     if (ts.tag(t) != .prim) return error.GapNonInteger;
     return switch (ts.fixed(ts.get(t).prim)) {
@@ -38,9 +43,11 @@ pub fn wideRotation(ts: ty.Types, op: Op, t: T) !bool {
 fn pattern(every: u32, period: u32, width: u32) u128 {
     var out: u128 = 0;
     var at: u32 = 0;
-    while (at < width) : (at += 1) if (at % period < every) {
-        out |= @as(u128, 1) << @intCast(at);
-    };
+    while (at < width) : (at += 1) {
+        if (at % period < every) {
+            out |= @as(u128, 1) << @intCast(at);
+        }
+    }
     return out;
 }
 
@@ -58,18 +65,23 @@ fn Emit(comptime R: type) type {
         fn lit(e: E, n: u128) !V {
             return .{ .constant = .{ .ty = e.t, .value = .{ .term = try e.r.integer(e.t, n) } } };
         }
+
         fn val(e: E, t: T, v: g.Rvalue) !V {
             return .{ .copy = try e.r.temporary(e.block, t, v) };
         }
+
         fn bin(e: E, op: g.BinaryOp, x: V, y: V) !V {
             return e.val(e.t, .{ .binary = .{ .op = op, .lhs = x, .rhs = y } });
         }
+
         fn cast(e: E, t: T, x: V) !V {
             return e.val(t, .{ .cast = .{ .kind = .int_to_int, .value = x, .ty = t } });
         }
+
         fn not(e: E, x: V) !V {
             return e.val(e.t, .{ .unary = .{ .op = .not, .value = x } });
         }
+
         fn right(e: E, x: V, by: u32) !V {
             return e.bin(.shr, x, try e.lit(by));
         }
@@ -78,16 +90,26 @@ fn Emit(comptime R: type) type {
             const w = e.width;
             const pairs = try e.bin(.sub, v, try e.bin(.bit_and, try e.right(v, 1), try e.lit(pattern(1, 2, w))));
             const m = try e.lit(pattern(2, 4, w));
-            const nibbles = try e.bin(.add, try e.bin(.bit_and, pairs, m), try e.bin(.bit_and, try e.right(pairs, 2), m));
-            const bytes = try e.bin(.bit_and, try e.bin(.add, nibbles, try e.right(nibbles, 4)), try e.lit(pattern(4, 8, w)));
+            const nibbles = try e.bin(
+                .add,
+                try e.bin(.bit_and, pairs, m),
+                try e.bin(.bit_and, try e.right(pairs, 2), m),
+            );
+            const bytes = try e.bin(
+                .bit_and,
+                try e.bin(.add, nibbles, try e.right(nibbles, 4)),
+                try e.lit(pattern(4, 8, w)),
+            );
             return e.right(try e.bin(.mul, bytes, try e.lit(pattern(1, 8, w))), w - 8);
         }
+
         fn leading(e: E, x: V) !V {
             var v = x;
             var s: u32 = 1;
             while (s < e.width) : (s *= 2) v = try e.bin(.bit_or, v, try e.right(v, s));
             return e.ones(try e.not(v));
         }
+
         /// Swaps neighbouring groups of `from` bits, then of twice as many, up to half the value.
         fn reverse(e: E, x: V, from: u32) !V {
             var v = x;
@@ -99,16 +121,26 @@ fn Emit(comptime R: type) type {
             }
             return v;
         }
+
         fn rotate(e: E, x: V, by: V, left: bool) !V {
             const last = try e.lit(e.width - 1);
             const near = try e.bin(.bit_and, try e.cast(e.t, by), last);
             const far = try e.bin(.bit_and, try e.bin(.sub, try e.lit(0), near), last);
-            return e.bin(.bit_or, try e.bin(.shl, x, if (left) near else far), try e.bin(.shr, x, if (left) far else near));
+            return e.bin(
+                .bit_or,
+                try e.bin(.shl, x, if (left) near else far),
+                try e.bin(.shr, x, if (left) far else near),
+            );
         }
+
         fn saturate(e: E, x: V, y: V, add: bool, signed: bool) !V {
             const sum = try e.bin(if (add) .add else .sub, x, y);
             if (!signed) {
-                const wrapped = try e.val(.bool, .{ .binary = .{ .op = .lt, .lhs = if (add) sum else x, .rhs = if (add) x else y } });
+                const wrapped = try e.val(.bool, .{ .binary = .{
+                    .op = .lt,
+                    .lhs = if (add) sum else x,
+                    .rhs = if (add) x else y,
+                } });
                 const one = try e.cast(e.t, wrapped);
                 if (add) return e.bin(.bit_or, sum, try e.bin(.sub, try e.lit(0), one));
                 return e.bin(.bit_and, sum, try e.bin(.sub, one, try e.lit(1)));
@@ -117,13 +149,18 @@ fn Emit(comptime R: type) type {
             const a = try e.bin(.bit_xor, x, if (add) sum else y);
             const b = try e.bin(.bit_xor, if (add) y else x, sum);
             const over = try e.right(try e.bin(.bit_and, a, b), e.width - 1);
-            const limit = try e.bin(.bit_xor, try e.right(x, e.width - 1), try e.lit(pattern(e.width - 1, 128, e.width)));
+            const limit = try e.bin(
+                .bit_xor,
+                try e.right(x, e.width - 1),
+                try e.lit(pattern(e.width - 1, 128, e.width)),
+            );
             return e.bin(.bit_xor, sum, try e.bin(.bit_and, try e.bin(.bit_xor, sum, limit), over));
         }
     };
 }
 
-/// Counts the bits of an odd or narrow width in an integer that machines count in. `ir/opt/bit_count.zig` knows its form.
+/// Counts the bits of an odd or narrow width in an integer that machines count in. `ir/opt/bit_count.zig` knows its
+/// form.
 fn count(r: anytype, block: *g.BlockInfo, op: Op, x: g.Operand, info: Int, dest: T) !g.Rvalue {
     const size = std.math.ceilPowerOfTwoAssert(u8, @max(32, info.bits));
     const word: T = switch (size) {
@@ -153,9 +190,16 @@ pub fn lower(r: anytype, block: *g.BlockInfo, op: Op, args: []const g.Operand, t
     const info = try int(r.ts, t);
     const saturating = op == .saturating_add or op == .saturating_sub;
     const counts = op == .count_ones or op == .leading_zeros or op == .trailing_zeros;
-    if (!saturating and r.ts.tag(t) == .arbitrary_int or counts and info.bits < 32) return count(r, block, op, args[0], info, dest);
+    if (!saturating and r.ts.tag(t) == .arbitrary_int or counts and info.bits < 32) {
+        return count(r, block, op, args[0], info, dest);
+    }
     // Counts and rotations are the same for either sign.
-    const e: Emit(@TypeOf(r)) = .{ .r = r, .block = block, .t = if (saturating) t else info.unsigned, .width = info.bits };
+    const e: Emit(@TypeOf(r)) = .{
+        .r = r,
+        .block = block,
+        .t = if (saturating) t else info.unsigned,
+        .width = info.bits,
+    };
     const x = if (e.t == t) args[0] else try e.cast(e.t, args[0]);
     const v = switch (op) {
         .count_ones => try e.ones(x),

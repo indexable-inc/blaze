@@ -45,10 +45,12 @@ pub const Target = enum {
             .wasm32 => "wasm32-unknown-unknown",
         };
     }
+
     pub fn parse(text: S) ?Target {
         for (std.enums.values(Target)) |t| if (std.mem.eql(u8, text, t.triple())) return t;
         return null;
     }
+
     pub fn convention(t: Target) ssa.convention.Target {
         return switch (t) {
             .aarch64_macos => .apple_arm64,
@@ -58,14 +60,16 @@ pub const Target = enum {
             .wasm32 => .wasm32,
         };
     }
+
     /// The optimizer may make vectors that are values.
     pub fn vectors(t: Target) bool {
         return switch (t) {
             .aarch64_macos, .aarch64_linux => aarch64.VECTOR_VALUES,
             .x86_64_linux, .x86_64_windows => x86_64.VECTOR_VALUES,
-            .wasm32 => @import("wasm.zig").VECTOR_VALUES,
+            .wasm32 => wasm.VECTOR_VALUES,
         };
     }
+
     /// Of a program's file. Windows starts none without it.
     pub fn ending(t: Target) S {
         return switch (t) {
@@ -74,10 +78,12 @@ pub const Target = enum {
             .wasm32 => ".wasm",
         };
     }
+
     /// Whether a program is what is made for it. Otherwise it is a library, which its host calls.
     pub fn programs(t: Target) bool {
         return t != .wasm32;
     }
+
     /// A program for this machine may use all of it, one for another only the baseline.
     pub fn features(t: Target) aarch64.CpuFeatures {
         return if (host == t) .native() else .{};
@@ -120,13 +126,28 @@ pub const Image = union(Target) {
         errdefer a.free(bytes);
         const writing = clock.Timer.start();
         try publish(a, io, path, bytes);
-        if (writing.started != 0) std.debug.print("us link incl sign {d} write {d} bytes {d} program {s}\n", .{ (writing.started - linking.started) / 1000, (clock.now() - writing.started) / 1000, bytes.len, identifier });
+        if (writing.started != 0) {
+            std.debug.print("us link incl sign {d} write {d} bytes {d} program {s}\n", .{
+                (writing.started - linking.started) / 1000,
+                (clock.now() - writing.started) / 1000,
+                bytes.len,
+                identifier,
+            });
+        }
         return bytes;
     }
 
-    /// Code for a running program. `functions` are its entry and what gives its description, and `given` names the imports
-    /// that the program defines. `loads` says for which images this is.
-    pub fn writeLibrary(image: *const Image, a: A, io: Io, path: S, functions: [2]ssa.FnId, given: []const S, identifier: S) !void {
+    /// Code for a running program. `functions` are its entry and what gives its description, and `given` names the
+    /// imports that the program defines. `loads` says for which images this is.
+    pub fn writeLibrary(
+        image: *const Image,
+        a: A,
+        io: Io,
+        path: S,
+        functions: [2]ssa.FnId,
+        given: []const S,
+        identifier: S,
+    ) !void {
         const macho = @import("macho.zig");
         const c = switch (image.*) {
             .aarch64_macos => |*c| c,
@@ -136,9 +157,23 @@ pub const Image = union(Target) {
         for (c.extern_syms.items, 0..) |text, i| {
             const import = try ssa.Import.parse(text);
             if (import.weak and import.library == null) for (given) |name| if (std.mem.eql(u8, name, import.name))
-                try slots.append(a, .{ .name = try std.mem.concat(a, u8, &.{ exports.need, name }), .sym = @intCast(i) });
+                try slots.append(a, .{
+                    .name = try std.mem.concat(a, u8, &.{ exports.need, name }),
+                    .sym = @intCast(i),
+                });
         }
-        const bytes = try macho.emitLibrary(a, c, .{ .functions = &.{ .{ .name = exports.entry, .id = functions[0] }, .{ .name = exports.about, .id = functions[1] } }, .slots = slots.items }, identifier);
+        const bytes = try macho.emitLibrary(
+            a,
+            c,
+            .{
+                .functions = &.{
+                    .{ .name = exports.entry, .id = functions[0] },
+                    .{ .name = exports.about, .id = functions[1] },
+                },
+                .slots = slots.items,
+            },
+            identifier,
+        );
         try publish(a, io, path, bytes);
     }
 };
