@@ -11,7 +11,7 @@ type Layout = [f32;15];
 /// the vertex count, destination and two source texture indices.
 type Passes = [[f32;12];7];
 
-// Pipeline indices in both browser bindings. The last uniform lane is
+// Pipeline indices in the browser binding. The last uniform lane is
 // padding for WebGPU, so the host reads the pipeline choice there.
 type Pipeline { Cast | Blur | Wall | Surface }
 

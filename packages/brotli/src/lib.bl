@@ -39,7 +39,7 @@ impl core::error::Error for Error {}
 fn decompress_in<A: Allocator + Copy>(input: [u8], max_out: usize, alloc: A) -> Result<own::Vec<u8,A>, Error> {
     let mut b = Bits::new(input)?;
     let mut out = own::Vec::new_in(alloc);
-    let mut recent = [4usize, 11, 15, 16];
+    let mut recent = Recent::new();
     let window = (1usize << b.window()?) - 16;
     loop {
         let last = b.take(1)? != 0;
@@ -122,12 +122,54 @@ fn context(mode: u8, bytes: [u8]) -> usize {
 
 fn extra_width(high: usize) -> usize { 1 + high / 2 }
 
+// Even at bit seven a word holds 57 bits. Reserve 15 for the longest
+// prefix. A command with more suffix bits takes a second lookahead.
+const COMMAND_ROOM: usize = 64 - 7 - 15;
+
+fn command_bits(symbol: usize) -> usize {
+    let Some(pair) = COMMANDS.get(symbol) else { return 0; };
+    let n = pair.extra as usize;
+    if n <= COMMAND_ROOM { n } else { 0 }
+}
+
+fn command(mut b: Bits, tree: Code) -> Result<(usize, usize, usize), Error> {
+    let (symbol, total, word) = tree.read_fields(mut b)?;
+    let pair = COMMANDS.get(symbol).ok_or(Error::Invalid)?;
+    let n = pair.extra as usize;
+    if n == 0 { return Ok((symbol, pair.insert as usize, pair.copy as usize)); }
+    let fields = if n <= COMMAND_ROOM {
+        word >> (total - n)
+    } else {
+        let next = b.peek();
+        b.advance(n)?;
+        next
+    };
+    let insert = pair.insert as usize + (fields as usize & pair.insert_mask as usize);
+    let copy = pair.copy as usize + ((fields >> pair.insert_bits) as usize & pair.copy_mask as usize);
+    Ok((symbol, insert, copy))
+}
+
 fn distance_bits(code: usize, direct: usize, postfix: usize) -> usize {
     if code < direct + 16 { return 0; }
     extra_width((code - (direct + 16)) >> postfix)
 }
 
-fn distance(mut b: Bits, tree: Code, recent: [usize; 4], direct: usize, postfix: usize) -> Result<(usize, usize), Error> {
+// A new explicit distance evicts only the oldest of the four. Resolve
+// short codes relative to the newest entry, even across meta-blocks.
+type Recent(values: [usize; 4], first: usize)
+
+impl Recent {
+    fn new() -> Self { Self { values: [4, 11, 15, 16], first: 0 } }
+
+    fn push(mut self, value: usize) {
+        self.first = (self.first + 3) & 3;
+        self.values[self.first] = value;
+    }
+
+    fn get(self, i: usize) -> usize { self.values[(self.first + i) & 3] }
+}
+
+fn distance(mut b: Bits, tree: Code, recent: Recent, direct: usize, postfix: usize) -> Result<(usize, usize), Error> {
     // The 15 prefix bits and 24 extra bits of the longest distance fit in one word.
     let (code, bits, word) = tree.read_fields(mut b)?;
     if code >= direct + 16 {
@@ -143,10 +185,10 @@ fn distance(mut b: Bits, tree: Code, recent: [usize; 4], direct: usize, postfix:
         let low = adj & ((1 << postfix) - 1);
         return Ok((code, (offset(adj >> postfix) << postfix) + low + direct + 1));
     }
-    if code < 4 { return Ok((code, recent[code])); }
+    if code < 4 { return Ok((code, recent.get(code))); }
     if code < 16 {
         let delta = SHORT_DELTA[(code - 4) % 6];
-        let result = recent[if code < 10 { 0 } else { 1 }] as isize + delta as isize;
+        let result = recent.get(if code < 10 { 0 } else { 1 }) as isize + delta as isize;
         if result < 1 { return Err(Error::Invalid); }
         return Ok((code, result as usize));
     }
@@ -154,7 +196,7 @@ fn distance(mut b: Bits, tree: Code, recent: [usize; 4], direct: usize, postfix:
 }
 
 fn compressed<A: Allocator + Copy>(
-    mut b: Bits, mut out: own::Vec<u8,A>, mut recent: [usize; 4], window: usize, end: usize, alloc: A,
+    mut b: Bits, mut out: own::Vec<u8,A>, mut recent: Recent, window: usize, end: usize, alloc: A,
 ) -> Result<(), Error> {
     let mut lit = Blocks::start(mut b)?;
     let mut cmd = Blocks::start(mut b)?;
@@ -170,7 +212,7 @@ fn compressed<A: Allocator + Copy>(
     // Each group has at most 256 trees irrespective of input or output length.
     let mut trees = own::Vec::try_with_capacity_in(nlit + cmd.types + ndist, alloc).map_err(|_| Error::Allocation)?;
     for _ in 0..nlit { trees.push(b.code(256)?); }
-    for _ in 0..cmd.types { trees.push(b.code(704)?); }
+    for _ in 0..cmd.types { trees.push(b.code_with(COMMANDS.len(), command_bits)?); }
     for _ in 0..ndist {
         trees.push(b.code_with(16 + direct + (48 << postfix), |code| distance_bits(code, direct, postfix))?);
     }
@@ -214,16 +256,14 @@ impl<'a> Selection<'a> {
 // decoder's stack frame. Only the selected blocks change during a meta-block.
 #[inline(never)]
 fn decode_body<A: Allocator>(
-    mut b: Bits, mut out: own::Vec<u8,A>, mut recent: [usize; 4], window: usize, end: usize,
+    mut b: Bits, mut out: own::Vec<u8,A>, mut recent: Recent, window: usize, end: usize,
     mut lit: Blocks, mut cmd: Blocks, mut dist: Blocks, tables: Tables<'_>,
 ) -> Result<(), Error> {
     while out.len() < end {
         let start = b.at;
         let before = out.len();
-        let symbol = tables.command.get(cmd.next(mut b)?).ok_or(Error::Invalid)?.read(mut b)?;
-        let lengths = COMMANDS.get(symbol).ok_or(Error::Invalid)?;
-        let insert = lengths.insert as usize + b.take(lengths.insert_bits as usize)?;
-        let copy = lengths.copy as usize + b.take(lengths.copy_bits as usize)?;
+        let tree = tables.command.get(cmd.next(mut b)?).ok_or(Error::Invalid)?;
+        let (symbol, insert, copy) = command(mut b, tree)?;
         if insert > end - out.len() { return Err(Error::Invalid); }
         for _ in 0..insert {
             let kind = lit.next(mut b)?;
@@ -238,7 +278,7 @@ fn decode_body<A: Allocator>(
             out.push(tables.literal.get(index).ok_or(Error::Invalid)?.read(mut b)? as u8);
         }
         if out.len() == end { break; }
-        let (code, back) = if symbol < 128 { (0, recent[0]) } else {
+        let (code, back) = if symbol < 128 { (0, recent.get(0)) } else {
             let kind = dist.next(mut b)?;
             let index = match &tables.distances {
                 .Single => 0,
@@ -256,10 +296,7 @@ fn decode_body<A: Allocator>(
             if b.at == start && out.len() == before { return Err(Error::Invalid); }
         } else {
             if copy > end - out.len() { return Err(Error::Invalid); }
-            if code != 0 {
-                recent.rotate_right(1);
-                recent[0] = back;
-            }
+            if code != 0 { recent.push(back); }
             if !out.extend_back(back, copy) { return Err(Error::Invalid); }
         }
     }
