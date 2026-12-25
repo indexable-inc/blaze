@@ -20,6 +20,25 @@ import {audio} from './audio.js';
 const pick = s => document.querySelector(s);
 const templates = document.createElement('template');
 
+function layout(node, fragment) {
+  const {layout,moveMs,enterMs,scale,easing,threshold} = fragment.dataset;
+  const labels = () => node.querySelectorAll(layout);
+  const old = new Map(Array.from(labels(), label => [label.dataset.id, label.getBoundingClientRect()]));
+  node.innerHTML = fragment.innerHTML;
+  for (const label of labels()) {
+    const a = old.get(label.dataset.id);
+    if (!a) {
+      label.animate([{transform:'scale('+scale+')'}, {transform:'none'}], {duration:+enterMs});
+      continue;
+    }
+    const b = label.getBoundingClientRect();
+    const x = a.left-b.left, y = a.top-b.top;
+    if (Math.abs(x)+Math.abs(y) > +threshold) {
+      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], {duration:+moveMs,easing});
+    }
+  }
+}
+
 // Parse the drawing and the surrounding controls in their respective namespaces.
 function patch(source, surface) {
   if (!source) return;
@@ -67,7 +86,8 @@ function patch(source, surface) {
         const value = fragment.content.textContent;
         if (node.getAttribute(attr) !== value) node.setAttribute(attr,value);
         if (attr === 'value') node.value = value;
-      } else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
+      } else if (fragment.dataset.layout && !still.matches) layout(node,fragment);
+      else if (node.innerHTML !== fragment.innerHTML) node.innerHTML = fragment.innerHTML;
     }
   }
 }
@@ -98,6 +118,16 @@ async function start() {
     refresh();
   }
   const mixer = audio(w,module,text,send,control,patch);
+  function gesture(kind,target) {
+    const scene = target?.closest?.('section')?.querySelector('[data-surface]');
+    w.effect_input(kind,+(scene?.dataset.surface ?? 0),clock(),+still.matches);
+  }
+  for (const name of ['pointerdown','keydown']) addEventListener(name,e => {
+    mixer.wake();
+    gesture(name === 'pointerdown' ? 1 : 3,e.target);
+  },{capture:true,passive:true});
+  for (const name of ['pointerup','pointercancel','blur'])
+    addEventListener(name,() => gesture(2),{capture:name !== 'blur',passive:true});
   // Blaze positions a hint from the DOM bounds of its owner and the rendered card.
   const card = document.getElementById('card');
   let owner, dismiss, touch, pageX, pageY;
@@ -152,7 +182,10 @@ async function start() {
   const watch = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const view = views.get(entry.target);
-      if (view.visible && !entry.isIntersecting) w.leave_surface(view.id);
+      if (view.visible && !entry.isIntersecting) {
+        w.leave_surface(view.id);
+        if (w.mixer_event(view.id)) mixer.visibility(true);
+      }
       view.visible = entry.isIntersecting;
       view.entered = entry.isIntersecting;
       view.dirty = true;
@@ -160,7 +193,7 @@ async function start() {
   }, {rootMargin:document.body.dataset.margin});
   function hill(el,w,text,patch,invalidate) {
     let draw, last;
-    mountHill(el.closest('section'),'hill.wasm').then(render => {
+    mountHill(el.closest('section'),'hill.wasm',w.pouring).then(render => {
       draw = render;
       invalidate();
     }).catch(report);
@@ -214,6 +247,8 @@ async function start() {
   function tick(ms) {
     for (const [el,v] of views) {
       if (!v.visible || el.closest('[inert]')) continue;
+      const r = w.listening(v.id,ms/1000) ? el.getBoundingClientRect() : null;
+      w.ambience(v.id,ms/1000,r?.top ?? 0,r?.height ?? 0,innerHeight);
       const period = 1000/v.fps;
       // RAF timestamps are rounded. Keep the cadence across refresh rates,
       // but never replay missed frames after a pause or force a dirty frame to wait.
@@ -223,6 +258,7 @@ async function start() {
       v.last = v.dirty || ms-v.last >= 2*period ? ms : v.last+period;
       v.dirty = false;
     }
+    mixer.flush();
     requestAnimationFrame(tick);
   }
   addEventListener('resize',refresh);
@@ -255,6 +291,8 @@ async function start() {
     const {min,max,step,control,of} = node.dataset;
     const value = w.adjust(+min,+max,+step,+node.matches('.dial'),start,dx,dy,key);
     const label = value.toFixed(w.digits(+step));
+    if (of && !node.hasAttribute('data-silent'))
+      w.slider_tick(+min,+max,+node.getAttribute('aria-valuenow'),value);
     node.setAttribute('aria-valuenow', label);
     if (of) node.textContent = label;
     send(control,value);
@@ -320,6 +358,7 @@ async function start() {
     if (node.matches('a[data-control]')) e.preventDefault();
     let value = node.dataset.value ?? 0;
     if (node.dataset.set) {
+      gesture(5,node);
       const options = node.dataset.set.split(' ');
       value = w.choice(choices.indexOf(node),options.length);
       node.dataset.choice = value;

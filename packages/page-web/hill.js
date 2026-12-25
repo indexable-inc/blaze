@@ -1,5 +1,5 @@
 // Browser adapter for page-hill. The caller updates the controls and supplies frame times in seconds.
-export async function mountHill(root, url) {
+export async function mountHill(root, url, report) {
   const find = selector => root.querySelector(selector);
   const canvas = find('canvas'), slope = find('.slope'), says = find('.says');
   const a = find('[data-of="hill.a"]'), b = find('[data-of="hill.b"]');
@@ -37,6 +37,7 @@ export async function mountHill(root, url) {
   if (paint) pointers(canvas, w);
   return (dt, time) => {
     const p = frame(dt, time);
+    report?.(w.pouring());
     label(slope, 0);
     if (!paint) return;
     label(says, 1);

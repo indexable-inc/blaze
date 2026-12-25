@@ -93,6 +93,9 @@ pub extern "C" fn begin_textures() -> usize {
 
 // The projection at zero height determines where a finger lands.
 #[unsafe(no_mangle)]
+pub extern "C" fn pouring() -> u32 { hill(|s| s.pouring as u32) }
+
+#[unsafe(no_mangle)]
 pub extern "C" fn touch(event: u32, client_x: f64, client_y: f64, left: f64, top: f64,
     width: f64, height: f64) -> u32 {
     hill(|s| {

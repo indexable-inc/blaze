@@ -516,7 +516,7 @@ run<span class="q">.</span>at<span class="q">(</span><b data-of="replay.t" data-
 </section>
 
 <section class="pack wide low" id="proof">
-<div class="stage"><canvas aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-render="blocks" data-fps="60" class="drawing"></canvas></div>
+<div class="stage"><canvas aria-label="A ball lands on the key selected by the bitmask" data-surface="32" data-leave data-render="blocks" data-fps="60" class="drawing"></canvas></div>
 <div class="say"><h2>Skip a bounds check</h2><p>There are 16 keys, numbered 0 to 15. The expression <code>x &amp; 15</code> keeps only the four lowest bits. The compiler can prove the ball will always land on a key.</p><p class="hint">Drag 15 up to 16 to break the proof.</p></div>
 <div class="code"><pre><span class="q">fn</span> hex<span class="q">(</span>digits<span class="q">:</span> <span class="q">[</span>u8<span class="q">;</span> 16<span class="q">],</span> x<span class="q">:</span> usize<span class="q">)</span> <span class="q">-&gt;</span> u8 <span class="q">{</span>
     digits<span class="q">[</span>x <span class="q">&amp;</span> <b data-of="proof.mask" data-min="1" data-max="23" data-step="1" tabindex="0" role="slider" aria-label="mask" aria-valuemin="1" aria-valuemax="23" aria-valuenow="15" data-control="155">15</b><span class="q">]</span>

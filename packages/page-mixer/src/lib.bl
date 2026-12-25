@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod stage;
+
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]

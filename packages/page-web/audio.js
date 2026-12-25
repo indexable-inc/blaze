@@ -11,6 +11,10 @@ if (typeof registerProcessor === 'function') {
       this.port.onmessage = ({data}) => {
         if (data === null) this.closed = true;
         else if (data === 'reset') w.channel_setup(sampleRate);
+        else if (data instanceof Float64Array) {
+          for (let i=0;i<data.length;i+=5)
+            w.channel_effect(data[i],data[i+1],data[i+2],data[i+3],data[i+4]);
+        }
         else w.channel_trigger(currentTime,...data);
       };
     }
@@ -67,6 +71,46 @@ export function audio(w,module,text,send,control,patch) {
   const settings = JSON.parse(text(w.mixer_graph()));
   const files = decks(send);
   let ac, registration, graph, sources, opening, timer, release, closing;
+  let ambient, pending;
+
+  async function context() {
+    ac ??= new AudioContext({latencyHint:'interactive'});
+    registration ??= ac.audioWorklet.addModule(import.meta.url);
+    await Promise.all([ac.resume(),registration]);
+  }
+
+  function channel() {
+    return new AudioWorkletNode(ac,'blaze-channel',{
+      numberOfInputs:0,outputChannelCount:[2],processorOptions:{module}
+    });
+  }
+
+  function flush() {
+    if (!ambient && pending) return;
+    const n = w.effect_words();
+    if (!ambient || !n) return;
+    const data = new Float64Array(w.memory.buffer,w.effects(),n).slice();
+    ambient.port.postMessage(data,[data.buffer]);
+  }
+
+  function wake() {
+    if (pending || (ambient && ac.state === 'running')) return;
+    pending = context().then(() => {
+      if (!ambient) {
+        ambient = channel();
+        ambient.onprocessorerror = e => {
+          console.warn(e);
+          ambient.disconnect();
+          ambient = undefined;
+        };
+        ambient.connect(ac.destination);
+      }
+      flush();
+    }).catch(error => {
+      registration = undefined;
+      console.warn(error);
+    }).finally(() => pending = undefined);
+  }
 
   function dispose() {
     clearTimeout(release);
@@ -92,17 +136,13 @@ export function audio(w,module,text,send,control,patch) {
   async function start(channels) {
     const request = opening = {};
     try {
-      ac ??= new AudioContext();
-      registration ??= ac.audioWorklet.addModule(import.meta.url);
-      await Promise.all([ac.resume(),registration]);
+      await context();
       if (opening !== request) return;
       dispose();
       graph ??= connect(ac,settings,channels,w);
       sources = [];
       for (const bus of graph.buses) {
-        const source = new AudioWorkletNode(ac,'blaze-channel',{
-          numberOfInputs:0,outputChannelCount:[2],processorOptions:{module}
-        });
+        const source = channel();
         source.onprocessorerror = () => { if (sources?.includes(source)) send(settings.error); };
         source.connect(bus.gate);
         sources.push(source);
@@ -155,10 +195,18 @@ export function audio(w,module,text,send,control,patch) {
     }
   }
 
-  function visibility() {
-    if (w.mixer_blocked(+document.hidden)) send(settings.stop);
+  function visibility(hidden = document.hidden) {
+    if (w.mixer_blocked(+hidden)) send(settings.stop);
   }
-  document.addEventListener('visibilitychange',visibility);
+  document.addEventListener('visibilitychange',() => {
+    visibility();
+    if (!ac) return;
+    if (document.hidden) {
+      w.effect_input(4,0,0,0);
+      flush();
+      ac.suspend();
+    } else ac.resume();
+  });
   const pads = '#audio .pad';
   for (const pad of document.querySelectorAll(pads)) {
     pad.onpointerdown = e => {
@@ -176,7 +224,7 @@ export function audio(w,module,text,send,control,patch) {
       if (!e.detail) send(pad.dataset.control,settings.press);
     };
   }
-  return {sync,visibility,view:el => t => {
+  return {sync,visibility,wake,flush,view:el => t => {
     if (sources) graph.sample();
     patch(text(w.view(+el.dataset.surface,t,el.clientWidth,el.clientHeight)),el);
   }};
