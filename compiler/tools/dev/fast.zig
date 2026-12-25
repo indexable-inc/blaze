@@ -16,6 +16,7 @@ pub const usage =
     \\dev fast blaze [OUT]          build a fast-iteration blaze binary in ~4 s (default: compiler/.zig-cache/fast/blaze)
     \\dev fast lab [OUT]            build only the optimizer and code generation, for programs that
     \\                              `blaze build --opt speed --freeze FILE` wrote (src/lab_main.zig)
+    \\  For blaze and lab, OUT can be a new file in an existing directory. Relative paths start where you run dev.
     \\dev fast ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
     \\dev fast steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
     \\dev fast random EDITS [SEED]        edit a program at random and compare each check with one from nothing
@@ -47,6 +48,43 @@ test suite {
     try t.expectEqualStrings("-Mroot=src/all_tests.zig", suite(&.{"gvn"}));
 }
 
+/// Resolve before entering the checkout. A dangling symlink is an existing entry.
+fn output(d: *Dev, name: S) !S {
+    _ = std.Io.Dir.cwd().statFile(d.io, name, .{ .follow_symlinks = false }) catch |err| {
+        if (err != error.FileNotFound or name.len == 0 or std.fs.path.isSep(name[name.len - 1])) return err;
+        const parent = try d.real(std.fs.path.dirname(name) orelse ".");
+        return d.path(&.{ parent, std.fs.path.basename(name) });
+    };
+    return d.real(name);
+}
+
+test "fast resolves new outputs from the caller and keeps existing symlink targets" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var d: Dev = .{ .a = a, .io = t.io, .env = &env, .root = root, .compiler = "", .home = "" };
+    const cwd = try d.real(".");
+    const file = try d.path(&.{ root, "new" });
+    const relative = try std.fs.path.relativeAlloc(a, cwd, null, cwd, file);
+    try t.expectEqualStrings(file, try output(&d, relative));
+    try t.expectEqualStrings(file, try output(&d, file));
+    try t.expect(!try d.exists(file));
+    try t.expectError(error.FileNotFound, output(&d, try d.path(&.{ file, "child" })));
+    try t.expectError(error.FileNotFound, output(&d, try d.fmt("{s}/", .{file})));
+    try tmp.dir.symLink(t.io, "new", "link", .{});
+    const link = try d.path(&.{ root, "link" });
+    try t.expectError(error.FileNotFound, output(&d, link));
+    try d.write(file, "old");
+    try t.expectEqualStrings(file, try output(&d, link));
+    try t.expectEqualStrings("old", try d.read(file));
+}
+
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (builtin.os.tag != .macos) {
         try d.note("fast: only on a Mac; use zig build test -Dfilter=..\n", .{});
@@ -58,7 +96,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const rest = args[1..];
     const fuel = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseUnsigned(u64, rest[0], 10) catch return error.Usage;
     if (what == .random and fuel == 0 or what == .@"test" and rest.len == 0 or (what == .blaze or what == .lab) and rest.len > 1) return error.Usage;
-    const out_override: ?S = if ((what == .blaze or what == .lab) and rest.len == 1) try d.real(rest[0]) else null;
+    const out_override: ?S = if ((what == .blaze or what == .lab) and rest.len == 1) try output(d, rest[0]) else null;
     try @import("git.zig").enter(d);
     try mains.wait(d);
     // The scoring build goes first; see slot.zig. `random` runs for hours beside other work.
