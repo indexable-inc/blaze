@@ -558,17 +558,27 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
 @group(0) @binding(16) var dark: texture_depth_2d;
 @group(0) @binding(17) var shadowSampler: sampler_comparison;
 
+// Keep the wider bias for the distant filter and grazing rays. On deck,
+// bring small casters back into contact as the filter tightens.
+fn shadowReceiver(p: vec3f, normal: vec3f) -> vec3f {
+    let cosine = dot(normal, u.S);
+    let close = u.close * saturate(abs(cosine));
+    let texel = 68. / f32(textureDimensions(dark).x);
+    let towards = normal * sign(cosine);
+    let offset = mix(.075, .65 * texel, close);
+    let bias = mix(.09, .85 * texel, close);
+    let q = u.light * (p + towards * offset - vec3f(0., 0., 14.));
+    return vec3f(q.xy / 68. + .5, (q.z - bias) / 100. + .5);
+}
+
 fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
-    let towards = normal * sign(dot(normal, u.S));
-    let q = u.light * (p + towards * .075 - vec3f(0., 0., 14.));
-    let uv = q.xy / 68. + .5;
-    let depth = q.z / 100. + .5 - .0009;
+    let q = shadowReceiver(p, normal);
     let spread = mix(.00083, .00038, u.close);
     var s = 0.;
     for (var j = 0; j < 12; j++) {
         let k = f32(j) * 2.4;
         let offset = vec2f(cos(k), sin(k)) * (sqrt(f32(j) + .5) * spread);
-        s += textureSampleCompareLevel(dark, shadowSampler, uv + offset, depth);
+        s += textureSampleCompareLevel(dark, shadowSampler, q.xy + offset, q.z);
     }
     return s / 12.;
 }
@@ -649,8 +659,8 @@ fn deckVisibility(p: vec3f) -> f32 {
         return vec4f(min(cabinLight(i,view),vec3f(2.)),depth);
     }
     let n = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
-    let q = u.light*(i.w+.072*n-vec3f(0,0,14));
-    let sunlit = textureSampleCompareLevel(dark,shadowSampler,q.xy/68.+.5,q.z/100.+.4991);
+    let q = shadowReceiver(i.w,n);
+    let sunlit = textureSampleCompareLevel(dark,shadowSampler,q.xy,q.z);
     // A low frequency estimate avoids evaluating textured finishes twice.
     var pigment = clamp(i.tint,vec3f(.018),vec3f(.77));
     if i.m<.5 { pigment=vec3f(.055,.063,.073); }

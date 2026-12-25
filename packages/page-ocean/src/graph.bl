@@ -223,6 +223,19 @@ fn incident_particles_and_lightning_share_the_storm_frame() {
 }
 
 #[test]
+fn spray_and_receiver_offsets_follow_the_current_lens() {
+    let mut out = std::string::String::new();
+    crate::wgsl(mut out).unwrap();
+    assert!(out.contains("let clearance = f - nearPlane();"));
+    assert!(out.contains("smoothstep(0., 2. * radius, clearance)"));
+    assert!(out.contains("if slash(screen) > u.over { discard; }"));
+    // Both the full surface and its half-resolution bounce use the
+    // same receiver bias, measured against the actual depth texture.
+    assert!(out.contains("68. / f32(textureDimensions(dark).x)"));
+    assert_eq!(out.matches("shadowReceiver(").count(),3);
+}
+
+#[test]
 fn reflection_and_sky_share_one_cloud_field() {
     let mut out = std::string::String::new();
     write(mut out).unwrap();
