@@ -64,26 +64,10 @@ pub(crate) const MAX_PATH_DEPTH: usize = 128;
 /// Git byte offsets cover the entire address space on both supported word sizes.
 #[inline]
 const fn offset(value: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    { u64::from_le_bytes(value.to_le_bytes()) }
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [a, b, c, d] = value.to_le_bytes();
-        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
+    blaze_int::Cast::<usize, u64>::widen(value)
 }
 
-/// A 32-bit Git table index always fits a native slice index.
-#[inline]
-const fn index32(value: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    { usize::from_le_bytes(value.to_le_bytes()) }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [a, b, c, d] = value.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-}
+use blaze_int::idx as index32;
 
 /// Integer conversion errors carry no payload. Keep the field and offset at the call site.
 #[inline]

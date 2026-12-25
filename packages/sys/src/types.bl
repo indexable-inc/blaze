@@ -11,12 +11,11 @@ pub(crate) fn overflow(_: core::num::TryFromIntError) -> Errno {
     Errno::Overflow
 }
 
-// From is not const. Use zero extension in const OS record decoders.
+// The widenings that const OS record decoders use.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub(crate) const fn u16_to_u32(v: u16) -> u32 {
-    let [lo, hi] = v.to_le_bytes();
-    u32::from_le_bytes([lo, hi, 0, 0])
+    blaze_int::Cast::<u16, u32>::widen(v)
 }
 
 #[blaze::noalloc]
@@ -26,36 +25,19 @@ pub(crate) const fn u16_to_usize(v: u16) -> usize {
 }
 
 pub(crate) const fn u32_to_u64(v: u32) -> u64 {
-    let [a, b, c, d] = v.to_le_bytes();
-    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    blaze_int::Cast::<u32, u64>::widen(v)
 }
 
 pub(crate) const fn u128_from_u64(v: u64) -> u128 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
-    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
+    blaze_int::Cast::<u64, u128>::widen(v)
 }
 
 pub(crate) const fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3])
-    }
+    blaze_int::idx(v)
 }
 
 pub(crate) const fn usize_to_u64(v: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    {
-        u64::from_le_bytes(v.to_le_bytes())
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        u32_to_u64(u32::from_le_bytes(v.to_le_bytes()))
-    }
+    blaze_int::Cast::<usize, u64>::widen(v)
 }
 
 /// A descriptor's number, borrowed: it closes nothing.

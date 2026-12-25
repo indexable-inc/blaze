@@ -200,6 +200,145 @@ pub struct BranchObservation {
     pub not_taken: u64,
 }
 
+/// One kind of row of a profile: what it is about, how two rows about the same thing join, and
+/// how it reads from the wire.
+trait Observation: Copy {
+    type Key: Copy + Ord;
+    /// The most rows of this kind in one profile.
+    const LIMIT: usize;
+    const WIRE_SIZE: usize;
+
+    /// What the row is about. A section is sorted by it and holds each once.
+    fn identity(&self) -> (Self::Key, PgoSourceBucket);
+
+    /// Whether any count is above zero. No other row is stored.
+    fn is_observed(&self) -> bool;
+
+    /// This row with the counts of `other`, a row of the same identity, joined in.
+    fn merged(self, other: Self, sum_instead_of_max: bool) -> Self;
+
+    fn decode(row: &[u8]) -> Result<Self, PortablePgoError>;
+}
+
+impl Observation for BodyObservation {
+    type Key = PortableBodyKey;
+    const LIMIT: usize = MAX_PORTABLE_BODY_OBS;
+    const WIRE_SIZE: usize = BODY_OBS_WIRE_SIZE;
+
+    #[inline]
+    fn identity(&self) -> (PortableBodyKey, PgoSourceBucket) {
+        (self.key, self.source)
+    }
+
+    #[inline]
+    fn is_observed(&self) -> bool {
+        self.count > 0
+    }
+
+    #[inline]
+    fn merged(self, other: Self, sum_instead_of_max: bool) -> Self {
+        Self { count: combine_count(self.count, other.count, sum_instead_of_max), ..self }
+    }
+
+    #[inline]
+    fn decode(row: &[u8]) -> Result<Self, PortablePgoError> {
+        let key = read_body_key(row, 0)?;
+        let source = read_source_bucket(row, 64)?;
+        let count = read_u64_le(row, 72)?;
+        Ok(Self { key, source, count })
+    }
+}
+
+impl Observation for CallSiteObservation {
+    type Key = PortableCallSiteKey;
+    const LIMIT: usize = MAX_PORTABLE_CALL_OBS;
+    const WIRE_SIZE: usize = CALL_OBS_WIRE_SIZE;
+
+    #[inline]
+    fn identity(&self) -> (PortableCallSiteKey, PgoSourceBucket) {
+        (self.key, self.source)
+    }
+
+    #[inline]
+    fn is_observed(&self) -> bool {
+        self.count > 0
+    }
+
+    #[inline]
+    fn merged(self, other: Self, sum_instead_of_max: bool) -> Self {
+        Self { count: combine_count(self.count, other.count, sum_instead_of_max), ..self }
+    }
+
+    #[inline]
+    fn decode(row: &[u8]) -> Result<Self, PortablePgoError> {
+        let SiteRow { caller, site_ordinal, target: callee, source, count } = read_site_row(row)?;
+        Ok(Self { key: PortableCallSiteKey { caller, site_ordinal, callee }, source, count })
+    }
+}
+
+impl Observation for IndirectObservation {
+    type Key = PortableIndirectKey;
+    const LIMIT: usize = MAX_PORTABLE_INDIRECT_OBS;
+    const WIRE_SIZE: usize = INDIRECT_OBS_WIRE_SIZE;
+
+    #[inline]
+    fn identity(&self) -> (PortableIndirectKey, PgoSourceBucket) {
+        (self.key, self.source)
+    }
+
+    #[inline]
+    fn is_observed(&self) -> bool {
+        self.count > 0
+    }
+
+    #[inline]
+    fn merged(self, other: Self, sum_instead_of_max: bool) -> Self {
+        Self { count: combine_count(self.count, other.count, sum_instead_of_max), ..self }
+    }
+
+    #[inline]
+    fn decode(row: &[u8]) -> Result<Self, PortablePgoError> {
+        let SiteRow { caller, site_ordinal, target, source, count } = read_site_row(row)?;
+        Ok(Self { key: PortableIndirectKey { caller, site_ordinal, target }, source, count })
+    }
+}
+
+impl Observation for BranchObservation {
+    type Key = PortableBranchKey;
+    const LIMIT: usize = MAX_PORTABLE_BRANCH_OBS;
+    const WIRE_SIZE: usize = BRANCH_OBS_WIRE_SIZE;
+
+    #[inline]
+    fn identity(&self) -> (PortableBranchKey, PgoSourceBucket) {
+        (self.key, self.source)
+    }
+
+    #[inline]
+    fn is_observed(&self) -> bool {
+        self.taken > 0 || self.not_taken > 0
+    }
+
+    #[inline]
+    fn merged(self, other: Self, sum_instead_of_max: bool) -> Self {
+        Self {
+            taken: combine_count(self.taken, other.taken, sum_instead_of_max),
+            not_taken: combine_count(self.not_taken, other.not_taken, sum_instead_of_max),
+            ..self
+        }
+    }
+
+    #[inline]
+    fn decode(row: &[u8]) -> Result<Self, PortablePgoError> {
+        let body = read_body_key(row, 0)?;
+        let block_ordinal = read_u32_le(row, 64)?;
+        check_zero_bytes(row, 68, 4)?;
+        let source = read_source_bucket(row, 72)?;
+        let taken = read_u64_le(row, 80)?;
+        let not_taken = read_u64_le(row, 88)?;
+        Ok(Self { key: PortableBranchKey { body, block_ordinal }, source, taken, not_taken })
+    }
+}
+
 /// Error returned while constructing, encoding, joining, or verifying a `BLZPGO01` profile.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortablePgoError {
@@ -312,19 +451,19 @@ impl<'id> PortablePgo<'id> {
         let skip_sort = plant.has(PortablePgoPlant::SkipCanonicalSort);
 
         let bodies = LinearGuard::new(
-            canonicalize_bodies(raw_bodies, alloc, sum_instead_of_max, skip_sort)?,
+            canonicalize(raw_bodies, alloc, sum_instead_of_max, skip_sort)?,
             move |v: Vec<BodyObservation>| with alloc = scratch_alloc { v.free() },
         );
         let calls = LinearGuard::new(
-            canonicalize_calls(raw_calls, alloc, sum_instead_of_max, skip_sort)?,
+            canonicalize(raw_calls, alloc, sum_instead_of_max, skip_sort)?,
             move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
         );
         let indirects = LinearGuard::new(
-            canonicalize_indirects(raw_indirects, alloc, sum_instead_of_max, skip_sort)?,
+            canonicalize(raw_indirects, alloc, sum_instead_of_max, skip_sort)?,
             move |v: Vec<IndirectObservation>| with alloc = scratch_alloc { v.free() },
         );
         let branches = LinearGuard::new(
-            canonicalize_branches(raw_branches, alloc, sum_instead_of_max, skip_sort)?,
+            canonicalize(raw_branches, alloc, sum_instead_of_max, skip_sort)?,
             move |v: Vec<BranchObservation>| with alloc = scratch_alloc { v.free() },
         );
 
@@ -359,15 +498,15 @@ impl<'id> PortablePgo<'id> {
         let sum_instead_of_max = plant.has(PortablePgoPlant::SumInsteadOfMax);
 
         let bodies = LinearGuard::new(
-            join_bodies(self.bodies.as_slice(), other.bodies.as_slice(), alloc, sum_instead_of_max)?,
+            join_sorted(self.bodies.as_slice(), other.bodies.as_slice(), alloc, sum_instead_of_max)?,
             move |v: Vec<BodyObservation>| with alloc = scratch_alloc { v.free() },
         );
         let calls = LinearGuard::new(
-            join_calls(self.calls.as_slice(), other.calls.as_slice(), alloc, sum_instead_of_max)?,
+            join_sorted(self.calls.as_slice(), other.calls.as_slice(), alloc, sum_instead_of_max)?,
             move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
         );
         let indirects = LinearGuard::new(
-            join_indirects(
+            join_sorted(
                 self.indirects.as_slice(),
                 other.indirects.as_slice(),
                 alloc,
@@ -376,7 +515,7 @@ impl<'id> PortablePgo<'id> {
             move |v: Vec<IndirectObservation>| with alloc = scratch_alloc { v.free() },
         );
         let branches = LinearGuard::new(
-            join_branches(
+            join_sorted(
                 self.branches.as_slice(),
                 other.branches.as_slice(),
                 alloc,
@@ -509,7 +648,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             .bytes
             .get(PORTABLE_PGO_HEADER_SIZE..self.calls_offset)
             .unwrap_or(&[]);
-        VerifiedBodyIter { remaining: slice }
+        VerifiedRows::new(slice)
     }
 
     /// Zero-copy iterator over verified direct call-site observations in canonical ascending order.
@@ -519,7 +658,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             .bytes
             .get(self.calls_offset..self.indirects_offset)
             .unwrap_or(&[]);
-        VerifiedCallIter { remaining: slice }
+        VerifiedRows::new(slice)
     }
 
     /// Zero-copy iterator over verified indirect-target observations in canonical ascending order.
@@ -529,7 +668,7 @@ impl<'a> VerifiedPortablePgo<'a> {
             .bytes
             .get(self.indirects_offset..self.branches_offset)
             .unwrap_or(&[]);
-        VerifiedIndirectIter { remaining: slice }
+        VerifiedRows::new(slice)
     }
 
     /// Zero-copy iterator over verified branch observations in canonical ascending order.
@@ -537,7 +676,7 @@ impl<'a> VerifiedPortablePgo<'a> {
     pub fn branches(&self) -> VerifiedBranchIter<'a> {
         let end = self.bytes.len().saturating_sub(PORTABLE_PGO_TRAILER_SIZE);
         let slice = self.bytes.get(self.branches_offset..end).unwrap_or(&[]);
-        VerifiedBranchIter { remaining: slice }
+        VerifiedRows::new(slice)
     }
 
     /// Materializes this verified wire profile into an owned [`PortablePgo`] in `alloc`.
@@ -547,37 +686,22 @@ impl<'a> VerifiedPortablePgo<'a> {
     ) -> Result<PortablePgo<'id>, PortablePgoError> {
         let scratch_allocator = Erased::new(alloc.alloc());
         let scratch_alloc = scratch_allocator.handle();
-        let mut bodies = LinearGuard::new(
-            alloc_vec(alloc, self.body_count)?,
+        let bodies = LinearGuard::new(
+            collect_rows(self.bodies(), self.body_count, alloc)?,
             move |v: Vec<BodyObservation>| with alloc = scratch_alloc { v.free() },
         );
-        for obs in self.bodies() {
-            with alloc = scratch_alloc { push_row(&mut bodies, obs) }?;
-        }
-
-        let mut calls = LinearGuard::new(
-            alloc_vec(alloc, self.call_count)?,
+        let calls = LinearGuard::new(
+            collect_rows(self.calls(), self.call_count, alloc)?,
             move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
         );
-        for obs in self.calls() {
-            with alloc = scratch_alloc { push_row(&mut calls, obs) }?;
-        }
-
-        let mut indirects = LinearGuard::new(
-            alloc_vec(alloc, self.indirect_count)?,
+        let indirects = LinearGuard::new(
+            collect_rows(self.indirects(), self.indirect_count, alloc)?,
             move |v: Vec<IndirectObservation>| with alloc = scratch_alloc { v.free() },
         );
-        for obs in self.indirects() {
-            with alloc = scratch_alloc { push_row(&mut indirects, obs) }?;
-        }
-
-        let mut branches = LinearGuard::new(
-            alloc_vec(alloc, self.branch_count)?,
+        let branches = LinearGuard::new(
+            collect_rows(self.branches(), self.branch_count, alloc)?,
             move |v: Vec<BranchObservation>| with alloc = scratch_alloc { v.free() },
         );
-        for obs in self.branches() {
-            with alloc = scratch_alloc { push_row(&mut branches, obs) }?;
-        }
 
         Ok(PortablePgo {
             brand: PhantomData,
@@ -613,101 +737,45 @@ fn take_row<'a>(remaining: &mut &'a [u8], size: usize) -> Option<&'a [u8]> {
     Some(row)
 }
 
+/// Zero-copy iterator over the verified rows of one kind.
+#[derive(Clone, Copy)]
+pub struct VerifiedRows<'a, T> {
+    remaining: &'a [u8],
+    rows: PhantomData<T>,
+}
+
+impl<'a, T> VerifiedRows<'a, T> {
+    fn new(section: &'a [u8]) -> VerifiedRows<'a, T> {
+        VerifiedRows { remaining: section, rows: PhantomData }
+    }
+}
+
+impl<T: Observation> Iterator for VerifiedRows<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let row = take_row(&mut self.remaining, T::WIRE_SIZE)?;
+        T::decode(row).ok()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.remaining.len() / T::WIRE_SIZE;
+        (n, Some(n))
+    }
+}
+
+impl<T: Observation> ExactSizeIterator for VerifiedRows<'_, T> {}
+impl<T: Observation> FusedIterator for VerifiedRows<'_, T> {}
+
 /// Zero-copy iterator over verified [`BodyObservation`] rows.
-#[derive(Clone, Copy)]
-pub struct VerifiedBodyIter<'a> {
-    remaining: &'a [u8],
-}
-
-impl Iterator for VerifiedBodyIter<'_> {
-    type Item = BodyObservation;
-
-    fn next(&mut self) -> Option<BodyObservation> {
-        let chunk = take_row(&mut self.remaining, BODY_OBS_WIRE_SIZE)?;
-        decode_body_row(chunk).ok()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.remaining.len() / BODY_OBS_WIRE_SIZE;
-        (n, Some(n))
-    }
-}
-
-impl ExactSizeIterator for VerifiedBodyIter<'_> {}
-impl FusedIterator for VerifiedBodyIter<'_> {}
-
+pub type VerifiedBodyIter<'a> = VerifiedRows<'a, BodyObservation>;
 /// Zero-copy iterator over verified [`CallSiteObservation`] rows.
-#[derive(Clone, Copy)]
-pub struct VerifiedCallIter<'a> {
-    remaining: &'a [u8],
-}
-
-impl Iterator for VerifiedCallIter<'_> {
-    type Item = CallSiteObservation;
-
-    fn next(&mut self) -> Option<CallSiteObservation> {
-        let chunk = take_row(&mut self.remaining, CALL_OBS_WIRE_SIZE)?;
-        decode_call_row(chunk).ok()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.remaining.len() / CALL_OBS_WIRE_SIZE;
-        (n, Some(n))
-    }
-}
-
-impl ExactSizeIterator for VerifiedCallIter<'_> {}
-impl FusedIterator for VerifiedCallIter<'_> {}
-
+pub type VerifiedCallIter<'a> = VerifiedRows<'a, CallSiteObservation>;
 /// Zero-copy iterator over verified [`IndirectObservation`] rows.
-#[derive(Clone, Copy)]
-pub struct VerifiedIndirectIter<'a> {
-    remaining: &'a [u8],
-}
-
-impl Iterator for VerifiedIndirectIter<'_> {
-    type Item = IndirectObservation;
-
-    fn next(&mut self) -> Option<IndirectObservation> {
-        let chunk = take_row(&mut self.remaining, INDIRECT_OBS_WIRE_SIZE)?;
-        decode_indirect_row(chunk).ok()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.remaining.len() / INDIRECT_OBS_WIRE_SIZE;
-        (n, Some(n))
-    }
-}
-
-impl ExactSizeIterator for VerifiedIndirectIter<'_> {}
-impl FusedIterator for VerifiedIndirectIter<'_> {}
-
+pub type VerifiedIndirectIter<'a> = VerifiedRows<'a, IndirectObservation>;
 /// Zero-copy iterator over verified [`BranchObservation`] rows.
-#[derive(Clone, Copy)]
-pub struct VerifiedBranchIter<'a> {
-    remaining: &'a [u8],
-}
-
-impl Iterator for VerifiedBranchIter<'_> {
-    type Item = BranchObservation;
-
-    fn next(&mut self) -> Option<BranchObservation> {
-        let chunk = take_row(&mut self.remaining, BRANCH_OBS_WIRE_SIZE)?;
-        decode_branch_row(chunk).ok()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.remaining.len() / BRANCH_OBS_WIRE_SIZE;
-        (n, Some(n))
-    }
-}
-
-impl ExactSizeIterator for VerifiedBranchIter<'_> {}
-impl FusedIterator for VerifiedBranchIter<'_> {}
+pub type VerifiedBranchIter<'a> = VerifiedRows<'a, BranchObservation>;
 
 /// Encodes `pgo` into canonical, sorted, deterministic `BLZPGO01` bytes sealed with a 32-byte
 /// BLAKE3 integrity trailer.
@@ -764,22 +832,12 @@ pub fn encode_blzpgo(
         push_bytes(&mut out, &obs.count.to_le_bytes())?;
     }
 
-    for obs in pgo.calls.as_slice() {
-        push_body_key(&mut out, obs.key.caller)?;
-        push_bytes(&mut out, &obs.key.site_ordinal.to_le_bytes())?;
-        push_bytes(&mut out, &[0u8; 4])?;
-        push_body_key(&mut out, obs.key.callee)?;
-        push_source_bucket(&mut out, obs.source)?;
-        push_bytes(&mut out, &obs.count.to_le_bytes())?;
+    for CallSiteObservation { key, source, count } in pgo.calls.as_slice().iter().copied() {
+        push_site_row(&mut out, SiteRow { caller: key.caller, site_ordinal: key.site_ordinal, target: key.callee, source, count })?;
     }
 
-    for obs in pgo.indirects.as_slice() {
-        push_body_key(&mut out, obs.key.caller)?;
-        push_bytes(&mut out, &obs.key.site_ordinal.to_le_bytes())?;
-        push_bytes(&mut out, &[0u8; 4])?;
-        push_body_key(&mut out, obs.key.target)?;
-        push_source_bucket(&mut out, obs.source)?;
-        push_bytes(&mut out, &obs.count.to_le_bytes())?;
+    for IndirectObservation { key, source, count } in pgo.indirects.as_slice().iter().copied() {
+        push_site_row(&mut out, SiteRow { caller: key.caller, site_ordinal: key.site_ordinal, target: key.target, source, count })?;
     }
 
     for obs in pgo.branches.as_slice() {
@@ -893,73 +951,10 @@ fn decode_blzpgo_planted<'a>(
 
     let check_order = !plant.has(PortablePgoPlant::SkipOrderCheck);
 
-    // Verify section 1: bodies.
-    let bodies_slice = bytes
-        .get(PORTABLE_PGO_HEADER_SIZE..calls_offset)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let mut prev_body: Option<(PortableBodyKey, PgoSourceBucket)> = None;
-    for chunk in bodies_slice.chunks_exact(BODY_OBS_WIRE_SIZE) {
-        let row = decode_body_row(chunk)?;
-        if row.count == 0 {
-            return Err(PortablePgoError::ZeroObservation);
-        }
-        let cur_key = (row.key, row.source);
-        if check_order && prev_body.is_some_and(|prev| cur_key <= prev) {
-            return Err(PortablePgoError::UnsortedOrDuplicateEntry);
-        }
-        prev_body = Some(cur_key);
-    }
-
-    // Verify section 2: direct calls.
-    let calls_slice = bytes
-        .get(calls_offset..indirects_offset)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let mut prev_call: Option<(PortableCallSiteKey, PgoSourceBucket)> = None;
-    for chunk in calls_slice.chunks_exact(CALL_OBS_WIRE_SIZE) {
-        let row = decode_call_row(chunk)?;
-        if row.count == 0 {
-            return Err(PortablePgoError::ZeroObservation);
-        }
-        let cur_key = (row.key, row.source);
-        if check_order && prev_call.is_some_and(|prev| cur_key <= prev) {
-            return Err(PortablePgoError::UnsortedOrDuplicateEntry);
-        }
-        prev_call = Some(cur_key);
-    }
-
-    // Verify section 3: indirect targets.
-    let indirects_slice = bytes
-        .get(indirects_offset..branches_offset)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let mut prev_indirect: Option<(PortableIndirectKey, PgoSourceBucket)> = None;
-    for chunk in indirects_slice.chunks_exact(INDIRECT_OBS_WIRE_SIZE) {
-        let row = decode_indirect_row(chunk)?;
-        if row.count == 0 {
-            return Err(PortablePgoError::ZeroObservation);
-        }
-        let cur_key = (row.key, row.source);
-        if check_order && prev_indirect.is_some_and(|prev| cur_key <= prev) {
-            return Err(PortablePgoError::UnsortedOrDuplicateEntry);
-        }
-        prev_indirect = Some(cur_key);
-    }
-
-    // Verify section 4: branches.
-    let branches_slice = bytes
-        .get(branches_offset..payload_end)
-        .ok_or(PortablePgoError::LengthMismatch)?;
-    let mut prev_branch: Option<(PortableBranchKey, PgoSourceBucket)> = None;
-    for chunk in branches_slice.chunks_exact(BRANCH_OBS_WIRE_SIZE) {
-        let row = decode_branch_row(chunk)?;
-        if row.taken == 0 && row.not_taken == 0 {
-            return Err(PortablePgoError::ZeroObservation);
-        }
-        let cur_key = (row.key, row.source);
-        if check_order && prev_branch.is_some_and(|prev| cur_key <= prev) {
-            return Err(PortablePgoError::UnsortedOrDuplicateEntry);
-        }
-        prev_branch = Some(cur_key);
-    }
+    verify_section::<BodyObservation>(bytes.get(PORTABLE_PGO_HEADER_SIZE..calls_offset), check_order)?;
+    verify_section::<CallSiteObservation>(bytes.get(calls_offset..indirects_offset), check_order)?;
+    verify_section::<IndirectObservation>(bytes.get(indirects_offset..branches_offset), check_order)?;
+    verify_section::<BranchObservation>(bytes.get(branches_offset..payload_end), check_order)?;
 
     Ok(VerifiedPortablePgo {
         bytes,
@@ -972,6 +967,28 @@ fn decode_blzpgo_planted<'a>(
         indirects_offset,
         branches_offset,
     })
+}
+
+/// Every row of a section decodes, holds an observation and, with `check_order`, comes after the
+/// row before it.
+fn verify_section<T: Observation>(
+    section: Option<&[u8]>,
+    check_order: bool,
+) -> Result<(), PortablePgoError> {
+    let section = section.ok_or(PortablePgoError::LengthMismatch)?;
+    let mut previous = None;
+    for row in section.chunks_exact(T::WIRE_SIZE) {
+        let row = T::decode(row)?;
+        if !row.is_observed() {
+            return Err(PortablePgoError::ZeroObservation);
+        }
+        let identity = row.identity();
+        if check_order && previous.is_some_and(|previous| identity <= previous) {
+            return Err(PortablePgoError::UnsortedOrDuplicateEntry);
+        }
+        previous = Some(identity);
+    }
+    Ok(())
 }
 
 /// Per-source-bucket integer multipliers applied by [`project_weights`].
@@ -1537,119 +1554,46 @@ fn combine_count(lhs: u64, rhs: u64, sum_instead_of_max: bool) -> u64 {
     }
 }
 
-fn canonicalize_bodies<'id, A: Allocator>(
-    raw: &[BodyObservation],
+/// The observed rows of `raw`, sorted, with one row for each identity.
+fn canonicalize<'id, T: Observation, A: Allocator>(
+    raw: &[T],
     alloc: &BrandedAlloc<'id, A>,
     sum_instead_of_max: bool,
     skip_sort: bool,
-) -> Result<Vec<BodyObservation>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
+) -> Result<Vec<T>, PortablePgoError> {
+    let observed = raw.iter().copied().filter(T::is_observed);
+    let scratch_allocator = Erased::new(alloc.alloc());
+    let scratch_alloc = scratch_allocator.handle();
     let mut out = LinearGuard::new(
-        alloc_vec(alloc, raw.len())?,
-        move |v: Vec<BodyObservation>| with alloc = scratch_alloc { v.free() },
+        collect_rows(observed, raw.len(), alloc)?,
+        move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
     );
-    for &obs in raw {
-        if obs.count > 0 {
-            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
-        }
-    }
     if !skip_sort {
-        out.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)));
-        coalesce_sorted(&mut out, |a, b| a.key == b.key && a.source == b.source, |dst, src| {
-            dst.count = combine_count(dst.count, src.count, sum_instead_of_max);
+        out.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
+        coalesce_sorted(&mut out, |a, b| a.identity() == b.identity(), |dst, src| {
+            *dst = dst.merged(*src, sum_instead_of_max);
         });
     }
-    if out.len() > MAX_PORTABLE_BODY_OBS {
+    if out.len() > T::LIMIT {
         return Err(PortablePgoError::LimitExceeded);
     }
     Ok(LinearGuard::dismiss(out))
 }
 
-fn canonicalize_calls<'id, A: Allocator>(
-    raw: &[CallSiteObservation],
+/// `rows` in a new vector with room for `capacity` of them.
+fn collect_rows<'id, T: Copy, A: Allocator>(
+    rows: impl Iterator<Item = T>,
+    capacity: usize,
     alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-    skip_sort: bool,
-) -> Result<Vec<CallSiteObservation>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
+) -> Result<Vec<T>, PortablePgoError> {
+    let scratch_allocator = Erased::new(alloc.alloc());
+    let scratch_alloc = scratch_allocator.handle();
     let mut out = LinearGuard::new(
-        alloc_vec(alloc, raw.len())?,
-        move |v: Vec<CallSiteObservation>| with alloc = scratch_alloc { v.free() },
+        alloc_vec(alloc, capacity)?,
+        move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
     );
-    for &obs in raw {
-        if obs.count > 0 {
-            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
-        }
-    }
-    if !skip_sort {
-        out.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)));
-        coalesce_sorted(&mut out, |a, b| a.key == b.key && a.source == b.source, |dst, src| {
-            dst.count = combine_count(dst.count, src.count, sum_instead_of_max);
-        });
-    }
-    if out.len() > MAX_PORTABLE_CALL_OBS {
-        return Err(PortablePgoError::LimitExceeded);
-    }
-    Ok(LinearGuard::dismiss(out))
-}
-
-fn canonicalize_indirects<'id, A: Allocator>(
-    raw: &[IndirectObservation],
-    alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-    skip_sort: bool,
-) -> Result<Vec<IndirectObservation>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
-    let mut out = LinearGuard::new(
-        alloc_vec(alloc, raw.len())?,
-        move |v: Vec<IndirectObservation>| with alloc = scratch_alloc { v.free() },
-    );
-    for &obs in raw {
-        if obs.count > 0 {
-            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
-        }
-    }
-    if !skip_sort {
-        out.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)));
-        coalesce_sorted(&mut out, |a, b| a.key == b.key && a.source == b.source, |dst, src| {
-            dst.count = combine_count(dst.count, src.count, sum_instead_of_max);
-        });
-    }
-    if out.len() > MAX_PORTABLE_INDIRECT_OBS {
-        return Err(PortablePgoError::LimitExceeded);
-    }
-    Ok(LinearGuard::dismiss(out))
-}
-
-fn canonicalize_branches<'id, A: Allocator>(
-    raw: &[BranchObservation],
-    alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-    skip_sort: bool,
-) -> Result<Vec<BranchObservation>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
-    let mut out = LinearGuard::new(
-        alloc_vec(alloc, raw.len())?,
-        move |v: Vec<BranchObservation>| with alloc = scratch_alloc { v.free() },
-    );
-    for &obs in raw {
-        if obs.taken > 0 || obs.not_taken > 0 {
-            with alloc = scratch_alloc { push_row(&mut out, obs) }?;
-        }
-    }
-    if !skip_sort {
-        out.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)));
-        coalesce_sorted(&mut out, |a, b| a.key == b.key && a.source == b.source, |dst, src| {
-            dst.taken = combine_count(dst.taken, src.taken, sum_instead_of_max);
-            dst.not_taken = combine_count(dst.not_taken, src.not_taken, sum_instead_of_max);
-        });
-    }
-    if out.len() > MAX_PORTABLE_BRANCH_OBS {
-        return Err(PortablePgoError::LimitExceeded);
+    for row in rows {
+        with alloc = scratch_alloc { push_row(&mut out, row) }?;
     }
     Ok(LinearGuard::dismiss(out))
 }
@@ -1689,17 +1633,16 @@ fn coalesce_sorted<T: Copy>(
     vec.truncate(write);
 }
 
-fn join_sorted<'id, T: Copy, A: Allocator>(
+/// The union of two sorted sections, with the rows of one identity merged.
+fn join_sorted<'id, T: Observation, A: Allocator>(
     lhs: &[T],
     rhs: &[T],
-    cap_limit: usize,
     alloc: &BrandedAlloc<'id, A>,
-    cmp_key: impl Fn(&T, &T) -> Ordering,
-    merge: impl Fn(T, T) -> T,
+    sum_instead_of_max: bool,
 ) -> Result<Vec<T>, PortablePgoError> {
         let scratch_allocator = Erased::new(alloc.alloc());
         let scratch_alloc = scratch_allocator.handle();
-    let max_out = lhs.len().saturating_add(rhs.len()).min(cap_limit);
+    let max_out = lhs.len().saturating_add(rhs.len()).min(T::LIMIT);
     let mut out = LinearGuard::new(
         alloc_vec(alloc, max_out)?,
         move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
@@ -1707,10 +1650,10 @@ fn join_sorted<'id, T: Copy, A: Allocator>(
     let mut i: usize = 0;
     let mut j: usize = 0;
     while let (Some(&a), Some(&b)) = (lhs.get(i), rhs.get(j)) {
-        if out.len() >= cap_limit {
+        if out.len() >= T::LIMIT {
             return Err(PortablePgoError::LimitExceeded);
         }
-        match cmp_key(&a, &b) {
+        match a.identity().cmp(&b.identity()) {
             Ordering::Less => {
                 with alloc = scratch_alloc { push_row(&mut out, a) }?;
                 i += 1;
@@ -1720,108 +1663,27 @@ fn join_sorted<'id, T: Copy, A: Allocator>(
                 j += 1;
             }
             Ordering::Equal => {
-                with alloc = scratch_alloc { push_row(&mut out, merge(a, b)) }?;
+                with alloc = scratch_alloc { push_row(&mut out, a.merged(b, sum_instead_of_max)) }?;
                 i += 1;
                 j += 1;
             }
         }
     }
     while let Some(&a) = lhs.get(i) {
-        if out.len() >= cap_limit {
+        if out.len() >= T::LIMIT {
             return Err(PortablePgoError::LimitExceeded);
         }
         with alloc = scratch_alloc { push_row(&mut out, a) }?;
         i += 1;
     }
     while let Some(&b) = rhs.get(j) {
-        if out.len() >= cap_limit {
+        if out.len() >= T::LIMIT {
             return Err(PortablePgoError::LimitExceeded);
         }
         with alloc = scratch_alloc { push_row(&mut out, b) }?;
         j += 1;
     }
     Ok(LinearGuard::dismiss(out))
-}
-
-fn join_bodies<'id, A: Allocator>(
-    lhs: &[BodyObservation],
-    rhs: &[BodyObservation],
-    alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-) -> Result<Vec<BodyObservation>, PortablePgoError> {
-    join_sorted(
-        lhs,
-        rhs,
-        MAX_PORTABLE_BODY_OBS,
-        alloc,
-        |a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)),
-        |a, b| BodyObservation {
-            key: a.key,
-            source: a.source,
-            count: combine_count(a.count, b.count, sum_instead_of_max),
-        },
-    )
-}
-
-fn join_calls<'id, A: Allocator>(
-    lhs: &[CallSiteObservation],
-    rhs: &[CallSiteObservation],
-    alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-) -> Result<Vec<CallSiteObservation>, PortablePgoError> {
-    join_sorted(
-        lhs,
-        rhs,
-        MAX_PORTABLE_CALL_OBS,
-        alloc,
-        |a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)),
-        |a, b| CallSiteObservation {
-            key: a.key,
-            source: a.source,
-            count: combine_count(a.count, b.count, sum_instead_of_max),
-        },
-    )
-}
-
-fn join_indirects<'id, A: Allocator>(
-    lhs: &[IndirectObservation],
-    rhs: &[IndirectObservation],
-    alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-) -> Result<Vec<IndirectObservation>, PortablePgoError> {
-    join_sorted(
-        lhs,
-        rhs,
-        MAX_PORTABLE_INDIRECT_OBS,
-        alloc,
-        |a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)),
-        |a, b| IndirectObservation {
-            key: a.key,
-            source: a.source,
-            count: combine_count(a.count, b.count, sum_instead_of_max),
-        },
-    )
-}
-
-fn join_branches<'id, A: Allocator>(
-    lhs: &[BranchObservation],
-    rhs: &[BranchObservation],
-    alloc: &BrandedAlloc<'id, A>,
-    sum_instead_of_max: bool,
-) -> Result<Vec<BranchObservation>, PortablePgoError> {
-    join_sorted(
-        lhs,
-        rhs,
-        MAX_PORTABLE_BRANCH_OBS,
-        alloc,
-        |a, b| a.key.cmp(&b.key).then_with(|| a.source.cmp(&b.source)),
-        |a, b| BranchObservation {
-            key: a.key,
-            source: a.source,
-            taken: combine_count(a.taken, b.taken, sum_instead_of_max),
-            not_taken: combine_count(a.not_taken, b.not_taken, sum_instead_of_max),
-        },
-    )
 }
 
 fn compute_wire_len(
@@ -1939,58 +1801,34 @@ fn read_source_bucket(bytes: &[u8], offset: usize) -> Result<PgoSourceBucket, Po
     PgoSourceBucket::from_parts(tag, id)
 }
 
-#[inline]
-fn decode_body_row(chunk: &[u8]) -> Result<BodyObservation, PortablePgoError> {
-    let key = read_body_key(chunk, 0)?;
-    let source = read_source_bucket(chunk, 64)?;
-    let count = read_u64_le(chunk, 72)?;
-    Ok(BodyObservation { key, source, count })
+/// What a direct call and an indirect one have in common on the wire.
+struct SiteRow {
+    caller: PortableBodyKey,
+    site_ordinal: u32,
+    target: PortableBodyKey,
+    source: PgoSourceBucket,
+    count: u64,
 }
 
 #[inline]
-fn decode_call_row(chunk: &[u8]) -> Result<CallSiteObservation, PortablePgoError> {
-    let caller = read_body_key(chunk, 0)?;
-    let site_ordinal = read_u32_le(chunk, 64)?;
-    check_zero_bytes(chunk, 68, 4)?;
-    let callee = read_body_key(chunk, 72)?;
-    let source = read_source_bucket(chunk, 136)?;
-    let count = read_u64_le(chunk, 144)?;
-    Ok(CallSiteObservation {
-        key: PortableCallSiteKey { caller, site_ordinal, callee },
-        source,
-        count,
-    })
+fn read_site_row(row: &[u8]) -> Result<SiteRow, PortablePgoError> {
+    let caller = read_body_key(row, 0)?;
+    let site_ordinal = read_u32_le(row, 64)?;
+    check_zero_bytes(row, 68, 4)?;
+    let target = read_body_key(row, 72)?;
+    let source = read_source_bucket(row, 136)?;
+    let count = read_u64_le(row, 144)?;
+    Ok(SiteRow { caller, site_ordinal, target, source, count })
 }
 
 #[inline]
-fn decode_indirect_row(chunk: &[u8]) -> Result<IndirectObservation, PortablePgoError> {
-    let caller = read_body_key(chunk, 0)?;
-    let site_ordinal = read_u32_le(chunk, 64)?;
-    check_zero_bytes(chunk, 68, 4)?;
-    let target = read_body_key(chunk, 72)?;
-    let source = read_source_bucket(chunk, 136)?;
-    let count = read_u64_le(chunk, 144)?;
-    Ok(IndirectObservation {
-        key: PortableIndirectKey { caller, site_ordinal, target },
-        source,
-        count,
-    })
-}
-
-#[inline]
-fn decode_branch_row(chunk: &[u8]) -> Result<BranchObservation, PortablePgoError> {
-    let body = read_body_key(chunk, 0)?;
-    let block_ordinal = read_u32_le(chunk, 64)?;
-    check_zero_bytes(chunk, 68, 4)?;
-    let source = read_source_bucket(chunk, 72)?;
-    let taken = read_u64_le(chunk, 80)?;
-    let not_taken = read_u64_le(chunk, 88)?;
-    Ok(BranchObservation {
-        key: PortableBranchKey { body, block_ordinal },
-        source,
-        taken,
-        not_taken,
-    })
+fn push_site_row(out: &mut Vec<u8>, row: SiteRow) -> Result<(), PortablePgoError> using alloc: Alloc<'_> {
+    push_body_key(out, row.caller)?;
+    push_bytes(out, &row.site_ordinal.to_le_bytes())?;
+    push_bytes(out, &[0u8; 4])?;
+    push_body_key(out, row.target)?;
+    push_source_bucket(out, row.source)?;
+    push_bytes(out, &row.count.to_le_bytes())
 }
 
 /// Constant-time 32-byte digest equality (zero early-exit branch on secret/digest bytes).

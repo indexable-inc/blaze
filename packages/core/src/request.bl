@@ -968,6 +968,51 @@ pub enum FsAnswer<'io, 'a, 's> {
     WrittenDurable(Result<DmaBuf<'a>, BufError<'a, FsError>>),
 }
 
+impl<'io, 'a> FsAnswer<'io, 'a, '_> {
+    /// Lets go of what an answer brought that nobody will use: a buffer goes back at once, and an
+    /// open file or a held lock gives the request that ends it.
+    pub fn release(self) -> Option<FsRequest<'io, 'a>> {
+        match self {
+            FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+            FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+            FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+            FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+            FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+            FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+                filled.buf.release();
+                None
+            }
+            FsAnswer::ReadInto(Err(be))
+            | FsAnswer::ReadAll(Err(be))
+            | FsAnswer::Written(Err(be))
+            | FsAnswer::WrittenDurable(Err(be)) => {
+                be.buf.release();
+                None
+            }
+            FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+                buf.release();
+                None
+            }
+            FsAnswer::OpenedWrite(Err(_))
+            | FsAnswer::OpenedRead(Err(_))
+            | FsAnswer::Closed(_)
+            | FsAnswer::Read(_)
+            | FsAnswer::Renamed(_)
+            | FsAnswer::SyncedDir(_)
+            | FsAnswer::Stat(_)
+            | FsAnswer::Listed(_)
+            | FsAnswer::Removed(_)
+            | FsAnswer::MadeDir(_)
+            | FsAnswer::RemovedDir(_)
+            | FsAnswer::Truncated(_)
+            | FsAnswer::Locked(Ok(LockOutcome::Contended))
+            | FsAnswer::Locked(Err(_))
+            | FsAnswer::Unlocked(_)
+            | FsAnswer::CopiedData(_) => None,
+        }
+    }
+}
+
 impl<'io, 'a> Request for FsRequest<'io, 'a> {
     type Answer<'s> = FsAnswer<'io, 'a, 's>;
 }

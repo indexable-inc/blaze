@@ -91,16 +91,7 @@ const _: () = assert!(SyntaxKind::__LAST.bits() <= KIND_MASK, "a kind fits in KI
 /// a checkpoint or an inline token length.
 #[inline]
 fn offset(value: usize) -> u32 {
-    #[cfg(target_pointer_width = "16")]
-    {
-        let [a, b] = value.to_le_bytes();
-        u32::from_le_bytes([a, b, 0, 0])
-    }
-    #[cfg(not(target_pointer_width = "16"))]
-    {
-        let [a, b, c, d, ..] = value.to_le_bytes();
-        u32::from_le_bytes([a, b, c, d])
-    }
+    blaze_int::Cast::<usize, u32>::truncate(value)
 }
 
 /// The messages are mostly fixed text: only an unterminated literal's, an unknown prefix's and

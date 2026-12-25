@@ -90,19 +90,9 @@ impl B3Id {
         let mut out = [0u8; 32];
         for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
             let [hi, lo] = pair else { return None };
-            *slot = (hex_nibble(*hi)? << 4) | hex_nibble(*lo)?;
+            *slot = (blaze_hex::nibble(*hi)? << 4) | blaze_hex::nibble(*lo)?;
         }
         Some(B3Id(out))
-    }
-}
-
-#[inline]
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 

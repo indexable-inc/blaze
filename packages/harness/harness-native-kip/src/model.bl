@@ -21,6 +21,7 @@
 //! three cells in front of it (Lysenko's voxel AO, fed1eb428d:docs/research/mascot.md): two triangles per face, split along the
 //! brighter diagonal so the shade stays in the corners. Faces are not merged (greedy meshing would merge faces whose
 //! corners shade differently, and a character is a couple of thousand triangles anyway).
+use blaze_int::Int as _;
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes};
 // Not yet on blaze-own: `Model` is held in a process static (`Character::kip`) with no allocator to name; it moves with
@@ -89,8 +90,7 @@ fn neg(a: [i32; 3]) -> [i32; 3] {
 /// The high signed half and low unsigned half are both exactly representable.
 /// Their sum rounds once, including at the ends of the coordinate domain.
 pub(super) fn coordinate(value: i32) -> f32 {
-    let [a, b, c, d] = value.to_le_bytes();
-    f32::from(i16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+    value.round_to()
 }
 
 fn bound(value: f32) -> i32 {

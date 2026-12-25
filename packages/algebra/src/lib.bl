@@ -132,17 +132,7 @@ const fn canonical_f64(v: f64) -> f64 {
     if v.is_nan() { f64::NAN } else { v }
 }
 
-/// Lossless `u32 -> usize` index conversion (saturating to `usize::MAX` on 16-bit targets).
-#[inline]
-pub(crate) const fn u32_to_usize(v: u32) -> usize {
-    let [a, b, c, d] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "16")]
-    return if c == 0 && d == 0 { usize::from_le_bytes([a, b]) } else { usize::MAX };
-    #[cfg(target_pointer_width = "32")]
-    return usize::from_le_bytes([a, b, c, d]);
-    #[cfg(target_pointer_width = "64")]
-    return usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
-}
+pub(crate) use blaze_int::idx as u32_to_usize;
 
 /// All arenas reserve u32::MAX for failed insertions. Const graphs cannot use TryFrom.
 #[inline]

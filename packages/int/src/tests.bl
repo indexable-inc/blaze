@@ -212,6 +212,67 @@ fn a_cast_across_sign_and_width_is_two_steps() {
     }
 }
 
+/// The bits of the float nearest to `n`, found with integers alone: `digits` significant bits
+/// kept, half a unit rounded to the even neighbor.
+fn nearest_bits(n: u128, digits: u32, bias: u32) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let top = n.ilog2();
+    let kept = digits - 1;
+    let significand = if top <= kept {
+        n << (kept - top)
+    } else {
+        let shift = top - kept;
+        let (floor, rest, half) = (n >> shift, n & ((1 << shift) - 1), 1u128 << (shift - 1));
+        floor + u128::from(rest > half || (rest == half && floor & 1 == 1))
+    };
+    // The leading one adds one to the exponent, and so does a carry out of the significand.
+    (u64::from(top + bias - 1) << kept) + significand.narrow_or_stop::<u64>()
+}
+
+/// Around each power of two and each midpoint below it, where a second rounding would show.
+#[test]
+fn round_to_is_the_nearest_float() {
+    let f32_bits = |n: u128| nearest_bits(n, f32::MANTISSA_DIGITS, 127);
+    let f64_bits = |n: u128| nearest_bits(n, f64::MANTISSA_DIGITS, 1023);
+    let mut numbers = 0;
+    for top in 0..128 {
+        for low in 0..=top {
+            let base = (1u128 << top) | (1 << low);
+            for n in [base - 1, base, base.saturating_add(1), u128::MAX >> (127 - top)] {
+                numbers += 1;
+                assert_eq!(n.round_to::<f64>().to_bits(), f64_bits(n), "{n}");
+                if let Ok(n) = n.narrow::<i128>() {
+                    assert_eq!((-n).round_to::<f64>(), -n.round_to::<f64>(), "{n}");
+                }
+                if let Ok(word) = n.narrow::<u64>() {
+                    assert_eq!(word.round_to::<f64>().to_bits(), f64_bits(n), "{n}");
+                    assert_eq!(u64::from(word.round_to::<f32>().to_bits()), f32_bits(n), "{n}");
+                }
+                if let Ok(word) = n.narrow::<usize>() {
+                    assert_eq!(word.round_to::<f64>().to_bits(), f64_bits(n), "{n}");
+                    assert_eq!(u64::from(word.round_to::<f32>().to_bits()), f32_bits(n), "{n}");
+                }
+                if let Ok(word) = n.narrow::<u32>() {
+                    assert_eq!(u64::from(word.round_to::<f32>().to_bits()), f32_bits(n), "{n}");
+                }
+                if let Ok(word) = n.narrow::<i64>() {
+                    assert_eq!((-word).round_to::<f64>(), -word.unsigned_abs().round_to::<f64>(), "{n}");
+                    assert_eq!((-word).round_to::<f32>(), -word.unsigned_abs().round_to::<f32>(), "{n}");
+                }
+                if let Ok(word) = n.narrow::<i32>() {
+                    assert_eq!((-word).round_to::<f32>(), -word.unsigned_abs().round_to::<f32>(), "{n}");
+                }
+            }
+        }
+    }
+    assert_eq!(numbers, 4 * (128 * 129) / 2);
+    assert_eq!(i64::MIN.round_to::<f64>(), -9_223_372_036_854_775_808.0);
+    assert_eq!(i32::MIN.round_to::<f32>(), -2_147_483_648.0);
+    assert_eq!(i128::MIN.round_to::<f64>().to_bits(), (1 << 63) | f64_bits(1 << 127));
+}
+
 /// Time as a number: the units saturate, a duration round-trips where it fits and clamps where
 /// it does not, and a deadline's edges (`PASSED`, `NEVER`, one past the clock's end) hold.
 #[test]
