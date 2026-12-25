@@ -68,7 +68,8 @@ impl Rig {
             Some(leg) => leg.mode >= 2,
             None => (2..13).contains(&q.slot),
         };
-        let tilt = if q.slot == 0 { 0.15 } else if climbing { 0.25 } else { 0.8 };
+        // A hand on a wheel, rung or spar shares the load with the legs.
+        let tilt = if climbing { 0.25 } else if q.slot == 0 { 0.15 } else { 1.0 };
         let up = unit(UP+(up-UP)*tilt);
         let (s,c) = math::sin_cos(q.path.facing);
         let dir = Vec3::new(c,s,0.0);
@@ -83,11 +84,20 @@ impl Rig {
 
     fn part(mut self, mut buf:[Limb], part:Part) {
         if let Some(item) = buf.get_mut(self.count) {
-            *item = Part {
+            let mut world = Part {
                 a:self.origin+self.direction(part.a)*self.size,
                 b:self.origin+self.direction(part.b)*self.size,
                 side:self.direction(part.side),r:part.r*self.size,s:part.s*self.size,..part
-            }.instance();
+            };
+            // The ankle bends. A tilted skeleton must not drive a planted
+            // toe through the deck. Preserve the shoe's own heel-to-toe drop.
+            if part.kind==figure::Material::Shoe {
+                let along = unit(Vec3::new(self.front.x,self.front.y,0.0));
+                let d = (part.b-part.a)*self.size;
+                world.b = world.a+along*d.x+UP*d.z;
+                world.side = UP;
+            }
+            *item = world.instance();
             self.count += 1;
         }
     }

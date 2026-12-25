@@ -2,6 +2,40 @@ use crate::{body::Rig,pose::Pose,watch::Sailor};
 use math::Vec3;
 
 #[test]
+fn a_recovery_step_uses_the_space_inside_the_rail_and_returns_to_its_mark() {
+    let mut sailor = Sailor::default();
+    sailor.slot = crate::watch::FREE;
+    sailor.path.n = crate::deck::HATCH;
+    let rail = crate::deck::rail(0.0);
+    sailor.path.at = [0.0,rail,2.1];
+    let mut pose = Pose::default();
+    let mut motion = physics::platform::Frame::default();
+    let mut lifted = false;
+    let mut shifted = false;
+    let mut previous = Vec3::ZERO;
+    for i in 0..480 {
+        let dt = 1.0/60.0;
+        let push = if (15..45).contains(&i) { -6.0 } else { 0.0 };
+        motion.up = Vec3::new(0.0,push,9.81);
+        let rig = pose.footing.follow(sailor,motion,dt,1.0);
+        pose.advance(sailor,0,0.0,dt,rig);
+        let boot = rig.direction(pose.frame.feet[0])*rig.size;
+        let other = rig.direction(pose.frame.feet[1])*rig.size;
+        assert!(boot.y<=0.15+1e-9 && boot.z>= -1e-9);
+        if boot.z>0.03 {
+            lifted = true;
+            assert!(other.z.abs()<1e-9);
+            assert!((other.y+0.10).abs()<1e-9);
+        }
+        if i>0 { assert!((boot-previous).length()<0.04); }
+        shifted |= boot.y>0.145 && boot.z.abs()<1e-9;
+        previous = boot;
+    }
+    assert!(lifted && shifted);
+    assert!((previous-Vec3::new(0.0,0.10,0.0)).length()<1e-9);
+}
+
+#[test]
 fn a_helmsman_grips_the_wheel_in_ship_space() {
     let mut q = Sailor::default();
     q.body.height = figure::HEIGHT*1.06;

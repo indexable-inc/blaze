@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod ship;
+mod loads;
 
 const SKY: &str = r##"
 <defs>
@@ -164,7 +165,7 @@ fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
         assert!(out.contains(r#""panel":0"#));
         if subject == 3 {
             assert!(ship.mark[2] > 18.0);
-            assert!(out.contains(r#""T":0.155,"#));
+            assert!(out.contains(r#""T":0.37,"#));
         }
     }
 }

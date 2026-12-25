@@ -37,7 +37,7 @@ const WHEEL: &[Section] = &[
 const TRUNNION: &[Section] = &[
     (0.147,0.066,IRON),(0.313,0.066,BAND),(0.313,0.0,BAND),
 ];
-const GUN: usize = 5*36+turn_count(12,BARREL)+4*turn_count(8,WHEEL)+2*turn_count(6,TRUNNION);
+const GUN: usize = 5*36+turn_count(12,BARREL)+4*turn_count(8,WHEEL)+2*turn_count(6,TRUNNION)+4*6;
 const INSERT: usize = turn_count(12,LIP);
 pub const VERTICES: usize = DECK*GUN+2*PORTS*INSERT;
 pub type Gunnery(vertices: [[f32;14];VERTICES])
@@ -64,10 +64,63 @@ fn point(i: usize) -> Vec3 {
     Vec3::new(component(0),component(4),component(8))
 }
 
-fn carriage(mut mesh: Mesh<'_>, i: usize) {
+fn axis(i: usize) -> (Vec3,Vec3) {
     let first = FIRST+i*OLD_GUN+36;
     let breech = point(first);
     let direction = point(first+323)-breech;
+    (breech,direction)
+}
+
+/// Half width, depth and height of the opening through both layers of planking.
+pub const PORT: Vec3 = Vec3::new(0.31,0.20,0.25);
+
+fn port(breech: Vec3, direction: Vec3) -> Vec3 {
+    breech+direction*(1.78/direction.y.abs())
+}
+
+/// Centres on the port side. The other broadside mirrors these about y=0.
+pub fn openings() -> [Vec3;DECK/2] {
+    core::array::from_fn(|i| {
+        let (breech,direction) = axis(2*i);
+        port(breech,direction)
+    })
+}
+
+// Intersect one corner with the inner and outer skins. The hull stream
+// before the first lower battery describes one side. Reflect the result
+// for its twin. Measure once per upload, never in the frame loop.
+fn jamb(p: Vec3) -> [Vec3;2] {
+    let mut inside = p.y.abs()+PORT.y;
+    let mut outside = p.y.abs()-PORT.y;
+    let mut i = 0;
+    while i<LOWER[0] {
+        let a = point(i);
+        let b = point(i+1);
+        let c = point(i+2);
+        i += 3;
+        if p.x<a.x.min(b.x).min(c.x) || p.x>a.x.max(b.x).max(c.x) { continue; }
+        let ab = b-a;
+        let ac = c-a;
+        let det = ab.cross(ac).y;
+        if det==0.0 { continue; }
+        let u = (p-a).cross(ac).y/det;
+        let v = ab.cross(p-a).y/det;
+        if u<0.0 || v<0.0 || u+v>1.0 { continue; }
+        let y = a.y+u*ab.y+v*ac.y;
+        if (y-p.y.abs()).abs()>PORT.y { continue; }
+        inside = inside.min(y);
+        outside = outside.max(y);
+    }
+    debug_assert!(inside<outside);
+    // The straight lining laps the curved skin by one centimetre.
+    let sign = p.y.signum();
+    let a = Vec3::new(p.x,sign*(inside-0.01),p.z);
+    let b = Vec3::new(p.x,sign*(outside+0.01),p.z);
+    if sign>0.0 { [a,b] } else { [b,a] }
+}
+
+fn carriage(mut mesh: Mesh<'_>, i: usize) {
+    let (breech,direction) = axis(i);
     let out = Y*direction.y.signum();
     let center = breech+out*0.72;
     mesh.turn(breech,direction,X,12,BARREL);
@@ -81,6 +134,22 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
         mesh.turn(center+out*0.106+Z*0.026,side,Z,6,TRUNNION);
         for y in [-0.38,0.38] { mesh.turn(axle+Y*y,side,Z,8,WHEEL); }
     }
+    // Lining boards cover the whole depth of the curved side. The visible
+    // surfaces face inward. Leave the inboard and outboard ends open.
+    let at = port(breech,direction);
+    let w = X*PORT.x;
+    let h = Z*PORT.z;
+    let [a,c] = jamb(at-w-h);
+    let [b,d] = jamb(at+w-h);
+    let [e,g] = jamb(at-w+h);
+    let [f,j] = jamb(at+w+h);
+    let timber = mesh.material;
+    mesh.material = 7.25; // Only the inside of a lining board is exposed.
+    for (face,n) in [([a,e,g,c],X),([b,d,j,f],-X),([a,c,d,b],Z),([e,f,j,g],-Z)] {
+        let [a,b,c,d] = face;
+        for p in [a,d,c,a,c,b] { mesh.emit(p,n,[0.091,0.033,0.014]); }
+    }
+    mesh.material = timber;
 }
 
 fn insert(mut mesh: Mesh<'_>, base: usize) {
@@ -101,9 +170,30 @@ fn all_guns_have_lips_bores_and_closed_wheels() {
         let first = FIRST+i*OLD_GUN+36;
         let mouth = point(first+323);
         let breech = point(first);
+        let center = openings()[i/2];
+        let other = port(breech,mouth-breech);
+        assert_eq!(center,Vec3::new(other.x,other.y.abs(),other.z));
         assert!(((mouth-breech).length()-2.19146).abs()<0.0001);
         let barrel = turn_count(12,BARREL);
         bore(&vertices[..barrel],breech,mouth);
+        // Four lining faces span the outer planking and the inner rail.
+        // Each normal points into the opening and each triangle stays
+        // clear of the muzzle even at the highest point on the bore.
+        for face in vertices[GUN-24..].chunks_exact(3) {
+            let [a,b,c] = face else { unreachable!() };
+            let normal = (position(b)-position(a)).cross(position(c)-position(a));
+            let [x,y,z] = normal.to_array();
+            assert!(y.abs()<1e-6 && x.abs()+z.abs()>0.04);
+            assert!(normal.dot(breech-position(a))>0.0);
+            let width = (position(b).y-position(a).y).abs().max((position(c).y-position(a).y).abs());
+            assert!((0.10..0.34).contains(&width));
+            for p in [a,b,c] {
+                assert_eq!(p[8],7.25);
+                let d = position(p)-breech;
+                assert!((1.5..2.1).contains(&d.y.abs()));
+                assert!(d.x.abs()>0.3 && (d.z-0.065).abs()>0.24);
+            }
+        }
         // Eight triangles close each outer axle and eight close each
         // inner wheel face. Check both axles on each side of the truck.
         for sign in [-1.0,1.0] {
