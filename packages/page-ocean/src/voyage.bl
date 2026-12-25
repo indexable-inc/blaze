@@ -4,9 +4,45 @@ use math::{atan2,cos,sin,sqrt};
 
 const COURSE: f64 = -2.62;
 const STEP: f64 = 0.09;
+const GRAVITY: f64 = 9.81;
+const GEAR: f64 = 4.5;
+const RUDDER: f64 = 0.58;
+
+// Resolve apparent wind along the keel and to port. The yards are braced
+// at 0.42 radians in the rig. Pressure varies with normal speed squared.
+fn forces(speed: f64, leeway: f64, heading: f64, wind: f64, area: f64) -> (f64, f64) {
+    let (s,c) = math::sin_cos(-2.35-COURSE-heading);
+    let forward = wind*c-speed;
+    let port = wind*s-leeway;
+    let (side,fore) = math::sin_cos(0.42);
+    let filling = (fore*forward+side*port).max(0.0);
+    let load = area*port*sqrt(forward*forward+port*port);
+    (0.006*area*filling*filling, (load/165.0).clamp(-1.0,1.0))
+}
+
+fn surge(speed: f64, drive: f64, rudder: f64, dt: f64) -> f64 {
+    // Turning the rudder costs headway even before the hull starts to yaw.
+    let drag = (0.016+0.012*rudder*rudder)*speed*speed;
+    (speed+(drive-drag)*dt).max(0.0)
+}
 
 fn sail(speed: f64, wind: f64, area: f64, dt: f64) -> f64 {
-    speed+(2.2+wind*0.27*sqrt(area)-speed)*physics::response(0.5,dt)
+    surge(speed,forces(speed,0.0,0.0,wind,area).0,0.0,dt)
+}
+
+// Fit a water plane to the ten symmetric hull sites in water.bl. Their
+// squared longitudinal and transverse lever arms sum to 808 and 172 m².
+// The eleventh site is at the stem and measures spray contact separately.
+#[derive(Default)]
+type Waterline(lift: f64, pitch: f64, roll: f64, bow: f64)
+
+fn waterline(h: [f32; 11]) -> Waterline {
+    let x = 15.0*(h[0]-h[2]) + 9.0*(h[1]-h[3]) + 7.0*(h[5]-h[6]+h[8]-h[9]);
+    let y = 6.0*(h[4]-h[7]) + 5.0*(h[5]-h[8]+h[6]-h[9]);
+    let mut sum = 0.0;
+    for i in 0..10 { sum += h[i] as f64; }
+    Waterline(lift: sum/10.0, pitch: atan2(x as f64,808.0),
+        roll: atan2(y as f64,172.0), bow: h[10] as f64)
 }
 
 #[derive(Default)]
@@ -14,10 +50,11 @@ type Voyage(
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
     rig: crate::rig::Rig,
-    wheel: f64,
+    wheel: f64, wheel_speed: f64, side_load: f64, leeway: f64,
     started: bool, last: f64, seconds: f64, pose: f64, wind: f64,
     lift: physics::Motion, pitch: physics::Motion, roll: physics::Motion, heading: f64, rate: f64,
-    east: f64, north: f64, origin: [f64; 2], speed: f64, sea: [f32; 11], sampled: bool,
+    east: f64, north: f64, origin: [f64; 2], speed: f64,
+    sea: Waterline, rising: Waterline, sampled: bool, sampled_at: f64, fixed_hull: bool,
     pan: f64, tilt: f64, board: f64, aim: [f64; 3],
     subject: usize, mark: [f64; 3], exposure: f64,
     spray: [[f32; 4]; 24], next: usize, last_impact: f64, splash: Option<f64>,
@@ -36,7 +73,25 @@ impl Voyage {
         for h in samples {
             if !h.is_finite() || h.abs() > 100.0 { return; }
         }
-        self.sea = samples;
+        let next = waterline(samples);
+        let elapsed = self.seconds-self.sampled_at;
+        if self.sampled && elapsed > 0.0 && elapsed <= 0.25 {
+            // Readback is asynchronous. Differentiate once per completed
+            // sample, not once per camera or integration substep.
+            let gain = physics::response(9.0,elapsed);
+            let rate = |value: f64, before: f64, last: f64, limit: f64| {
+                last+(((value-before)/elapsed).clamp(-limit,limit)-last)*gain
+            };
+            self.rising = Waterline(
+                lift: rate(next.lift,self.sea.lift,self.rising.lift,8.0),
+                pitch: rate(next.pitch,self.sea.pitch,self.rising.pitch,0.9),
+                roll: rate(next.roll,self.sea.roll,self.rising.roll,1.2),
+                bow: rate(next.bow,self.sea.bow,self.rising.bow,12.0));
+        } else if elapsed > 0.25 {
+            self.rising = Waterline::default();
+        }
+        self.sea = next;
+        self.sampled_at = self.seconds;
         self.sampled = true;
     }
 
@@ -56,35 +111,44 @@ impl Voyage {
         self.started = true;
     }
 
-    fn float_on_sea(mut self, area: f64, dt: f64) {
+    fn freshness(self) -> f64 {
+        1.0-crate::storm::ramp(0.05,0.25,self.seconds-self.sampled_at)
+    }
+
+    fn float_on_sea(mut self, dt: f64) {
         if !self.sampled { return; }
-        let h = self.sea;
-        let fore = (h[0]+h[1]) as f64/2.0;
-        let aft = (h[2]+h[3]) as f64/2.0;
-        let port = (h[4]+h[5]+h[6]) as f64/3.0;
-        let starboard = (h[7]+h[8]+h[9]) as f64/3.0;
-        let mid = (fore+aft+port+starboard)/4.0;
-        let heel = 0.035 + self.wind*0.0062*area + self.rate*0.20;
-        self.lift.spring(mid,5.0,3.0,dt);
-        self.pitch.spring(atan2(fore-aft,24.0)*0.95,4.2,2.2,dt);
-        self.roll.spring(atan2(port-starboard,11.0)*0.55-heel,2.4,1.1,dt);
+        let fresh = self.freshness();
+        // Restoring force follows immersion. Damp motion relative to the
+        // rising surface, with gravity bounding the fall off a crest.
+        let heave = (self.sea.lift-self.lift.x)*6.0 + (fresh*self.rising.lift-self.lift.v)*3.5;
+        self.lift.accelerate(heave.clamp(-GRAVITY,1.5*GRAVITY),dt);
+        let pitch = self.sea.pitch.clamp(-0.34,0.34);
+        let turn = atan2(self.speed*self.rate,GRAVITY);
+        let roll = (0.72*self.sea.roll - 0.4*self.side_load + 0.65*turn).clamp(-0.6,0.6);
+        self.pitch.accelerate((pitch-self.pitch.x)*5.4+(fresh*self.rising.pitch-self.pitch.v)*2.7,dt);
+        self.roll.accelerate((roll-self.roll.x)*2.5+(0.72*fresh*self.rising.roll-self.roll.v)*1.4,dt);
+    }
+
+    fn bow_impact(self) -> f64 {
+        let bow = self.lift.x+17.5*sin(self.pitch.x);
+        if self.fixed_hull || !self.sampled || bow >= self.sea.bow+2.5 { return 0.0; }
+        let velocity = self.lift.v+17.5*cos(self.pitch.x)*self.pitch.v;
+        (self.freshness()*self.rising.bow-velocity).max(0.0)
     }
 
     /// One burst per impact, with sixteen potential drops to either side of
     /// the stem. Store only the launch conditions. The GPU integrates gravity.
     fn spray(mut self, out: &mut impl core::fmt::Write, gale: f64, moved: bool) -> core::fmt::Result {
-        let bow = self.lift.x+17.5*sin(self.pitch.x);
-        let water = self.sea[10] as f64;
-        let impact = -(self.lift.v+17.0*self.pitch.v)+gale*0.8;
-        let hit = self.sampled && impact > 1.1 && bow-1.5 < water+1.0;
+        let impact = self.bow_impact();
+        let hit = impact > 1.1;
         // More than five rounded drops. The second lens and paused frames do not advance the bow.
         if moved && hit && (impact-0.8)*5.0 >= 5.5 {
             self.splash = Some((impact*0.14).min(0.7));
         }
-        if hit && self.seconds-self.last_impact >= 1.0/15.0 {
+        if moved && hit && self.seconds-self.last_impact >= 1.0/15.0 {
             self.last_impact = self.seconds;
-            self.spray[self.next%24] = [(self.heading-2.62) as f32,self.seconds as f32,
-                (water+0.6) as f32,impact as f32];
+            self.spray[self.next%24] = [(self.heading+COURSE) as f32,self.seconds as f32,
+                (self.sea.bow+0.6) as f32,(impact*(1.0+0.1*gale)) as f32];
             self.next = (self.next+1)%24;
         }
         let mut bursts = 0;
@@ -96,6 +160,43 @@ impl Voyage {
             bursts += 1;
         }
         write!(out,r#"],"points":{},"#,16*bursts)
+    }
+
+    fn course_error(self, steer: f64) -> f64 {
+        let (s,c) = math::sin_cos(steer-self.heading);
+        atan2(s,c)
+    }
+
+    fn turn_demand(self, steer: f64) -> f64 {
+        self.course_error(steer).abs()+self.rate.abs()*0.6
+    }
+
+    fn displacement(self, dt: f64) -> [f64;2] {
+        if dt == 0.0 { return [0.0;2]; }
+        [self.east-self.origin[0],self.north-self.origin[1]]
+    }
+
+    fn navigate(mut self, steer: f64, area: f64, dt: f64) {
+        // The helmsman anticipates the current yaw. The wheel and rudder
+        // share one shaft ratio, with a finite hand speed of 4 rad/s.
+        let desired = (2.2*self.course_error(steer)-1.9*self.rate).clamp(-RUDDER,RUDDER);
+        let torque = 49.0*(GEAR*desired-self.wheel)-14.0*self.wheel_speed;
+        self.wheel_speed = (self.wheel_speed+torque*dt).clamp(-4.0,4.0);
+        self.wheel = (self.wheel+self.wheel_speed*dt).clamp(-GEAR*RUDDER,GEAR*RUDDER);
+        let rudder = self.wheel/GEAR;
+
+        let (drive,load) = forces(self.speed,self.leeway,self.heading,self.wind,area);
+        self.side_load = load;
+        self.speed = surge(self.speed,drive,rudder,dt);
+        // Rudder authority falls with headway. The keel resists sliding
+        // sideways as wind and the rotation of the hull change the drift.
+        let yaw = self.speed*sin(rudder)/16.0;
+        self.rate += (yaw-self.rate)*physics::response(0.4+0.14*self.speed,dt);
+        self.heading += self.rate*dt;
+        self.leeway += (0.65*load-self.speed*self.rate-1.8*self.leeway)*dt;
+        let (s,c) = math::sin_cos(self.heading+COURSE);
+        self.east += (c*self.speed-s*self.leeway)*dt;
+        self.north += (s*self.speed+c*self.leeway)*dt;
     }
 
     /// Limit integration after resuming a hidden tab. When motion is reduced
@@ -116,20 +217,28 @@ impl Voyage {
         self.tilt += (scroll.clamp(-1.3,1.3)*0.75-self.tilt)*fade(12.0);
         self.board += ((if aboard { 1.0 } else { 0.0 })-self.board)*fade(2.8);
         if self.board < 0.0015 && !aboard { self.board = 0.0; }
-        let turn = ((steer-self.heading)*1.1).clamp(-0.55,0.55);
-        self.rate += (turn-self.rate)*fade(2.2);
-        self.heading = if snap { steer } else { self.heading+self.rate*dt };
         let area = page_ship::area(self.wind as f32) as f64;
-        self.speed = sail(self.speed,self.wind,area,dt);
-        if dt > 0.0 { self.origin = [self.east,self.north]; }
-        self.east += cos(self.heading+COURSE)*self.speed*dt;
-        self.north += sin(self.heading+COURSE)*self.speed*dt;
-        if physics {
-            self.float_on_sea(area,dt);
-        } else {
+        if snap {
+            self.heading = steer;
+            self.rate = 0.0;
+            self.wheel = 0.0;
+            self.wheel_speed = 0.0;
+            self.side_load = forces(self.speed,self.leeway,steer,self.wind,area).1;
+        }
+        self.fixed_hull = !physics;
+        if !physics {
             self.lift = physics::Motion::default();
             self.pitch = physics::Motion::default();
             self.roll = physics::Motion::default();
+        }
+        if dt > 0.0 {
+            self.origin = [self.east,self.north];
+            let steps = (math::ceil(dt*120.0) as usize).max(1);
+            let interval = dt/steps as f64;
+            for _ in 0..steps {
+                self.navigate(steer,area,interval);
+                if physics { self.float_on_sea(interval); }
+            }
         }
         dt
     }
@@ -210,4 +319,97 @@ fn bow_breaks_the_surface_and_the_spray_falls_back() {
     ship.seconds = 3.0;
     ship.spray(mut out,0.0,true).unwrap();
     assert!(out.contains(r#""points":0,"#));
+}
+
+#[test]
+fn helm_changes_course_through_the_water() {
+    let mut ship = Voyage::default();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    ship.advance(0.1,18.0,1.0,0,false,0.0,0.0,false);
+    assert!(ship.wheel > 0.0 && ship.wheel <= 0.401);
+    assert!(ship.heading > 0.0 && ship.heading < ship.wheel);
+    let wheel = ship.wheel;
+    let yaw = ship.rate;
+    let position = [ship.east,ship.north];
+    ship.advance(0.1,18.0,1.0,0,false,0.0,0.0,false);
+    assert_eq!((ship.wheel,ship.rate,[ship.east,ship.north]),(wheel,yaw,position));
+    for tick in 2..=12 {
+        ship.advance(tick as f64*0.1,18.0,1.0,0,false,0.0,0.0,false);
+    }
+    assert!(ship.rate > 0.07 && ship.rate < 0.4);
+    assert!(ship.wheel <= 2.61);
+    ship.advance(1.3,18.0,-1.0,0,false,0.0,0.0,false);
+    assert!(ship.rate > 0.0);
+}
+
+#[test]
+fn wind_on_opposite_beams_reverses_the_heel() {
+    let mut port = Voyage::default();
+    let mut starboard = Voyage::default();
+    port.soundings([0.0;11]);
+    starboard.soundings([0.0;11]);
+    for tick in 0..=300 {
+        let t = tick as f64/30.0;
+        port.advance(t,18.0,-0.4,0,false,0.0,0.0,false);
+        starboard.advance(t,18.0,0.94,0,false,0.0,0.0,false);
+    }
+    assert!(port.roll.x < -0.05 && starboard.roll.x > 0.05);
+}
+
+#[test]
+fn probes_reconstruct_a_sloping_surface_and_reject_stale_impacts() {
+    // Height = 0.1 * forward + 0.2 * port at the eleven probe positions.
+    let plane = waterline([1.5,0.9,-1.5,-0.9,1.2,1.7,0.3,-1.2,-0.3,-1.7,1.7]);
+    assert!(plane.lift.abs() < 1e-6);
+    assert!((plane.pitch-atan2(0.1,1.0)).abs() < 1e-6);
+    assert!((plane.roll-atan2(0.2,1.0)).abs() < 1e-6);
+
+    let mut ship = Voyage::default();
+    ship.soundings([0.0;11]);
+    ship.seconds = 0.1;
+    let mut crest = [0.0;11];
+    crest[10] = 0.7;
+    ship.soundings(crest);
+    let impact = ship.bow_impact();
+    assert!(impact > 2.0 && impact < 7.0);
+    ship.soundings(crest);
+    ship.soundings([f32::INFINITY;11]);
+    assert_eq!(ship.bow_impact(),impact);
+    ship.seconds = 0.4;
+    assert_eq!(ship.bow_impact(),0.0);
+    ship.soundings([0.0;11]);
+    assert_eq!(ship.bow_impact(),0.0);
+}
+
+#[test]
+fn heading_wraps_and_a_stopped_rudder_has_no_authority() {
+    let mut ship = Voyage::default();
+    ship.heading = 3.13;
+    assert!(ship.course_error(-3.13) > 0.0 && ship.turn_demand(-3.13) < 0.03);
+    ship.wind = 0.0;
+    for _ in 0..120 { ship.navigate(2.0,1.0,1.0/120.0); }
+    assert!(ship.wheel < -2.0);
+    assert_eq!(ship.rate,0.0);
+    assert_eq!(ship.heading,3.13);
+    let (running,_) = forces(5.0,0.0,0.0,18.0,1.0);
+    let (backed,_) = forces(5.0,0.0,3.14,18.0,1.0);
+    assert!(running > 0.0 && backed == 0.0);
+}
+
+#[test]
+fn steering_and_drift_are_consistent_across_frame_rates() {
+    let track = |hz: usize| {
+        let mut ship = Voyage::default();
+        ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+        for tick in 1..=hz*6 {
+            let dt = ship.advance(tick as f64/hz as f64,18.0,0.7,0,false,0.0,0.0,false);
+            let delta = ship.displacement(dt);
+            assert_eq!(delta,[ship.east-ship.origin[0],ship.north-ship.origin[1]]);
+        }
+        [ship.heading,ship.rate,ship.east,ship.north,ship.speed,ship.leeway]
+    };
+    let slow = track(30);
+    let fast = track(120);
+    assert!((slow[0]-0.7).abs() < 0.05, "{slow:?} vs {fast:?}");
+    for i in 0..6 { assert!((slow[i]-fast[i]).abs() < 0.02); }
 }
