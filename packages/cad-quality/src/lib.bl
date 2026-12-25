@@ -1,0 +1,342 @@
+//! What the CAD kernel's meshes are worth, on seven models that stand for what people draw.
+//!
+//! `blaze run cad-quality --opt speed` meshes each one as an export does (`auto_grid`, then
+//! `decimate` at a quarter of the tolerance) and prints a [`Row`] for it. Everything but the two
+//! times is the same on every run, so a test holds it.
+//!
+//! A mesh can be wrong in two ways, and each has its own error:
+//!
+//! - [`Row::out`], from the mesh to the surface. Points of every triangle are moved onto the
+//!   field's zero set. The way they went is an upper bound of their distance to it.
+//! - [`Row::missed`], from the surface to the mesh. Random points moved onto the zero set, and
+//!   their distance to the nearest triangle. A hole that the mesher did not see shows only here
+//!   and in [`Row::genus`].
+#![no_std]
+#![forbid(unsafe_code)]
+#![blaze::limit(io)]
+
+/// The largest and the mean of some distances, in millimetres.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub type Error(pub worst: f64, pub mean: f64)
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub type Row(
+    pub model: Model,
+    pub tolerance_mm: f64,
+    /// The best of the runs.
+    pub mesh_ms: f64,
+    /// Boxes evaluated.
+    pub cells: u64,
+    /// Instructions run by every evaluation, points and boxes alike.
+    pub work: u64,
+    pub triangles: u32,
+    pub out: Error,
+    pub missed: Error,
+    /// Handles and through holes. None for a mesh that is not closed.
+    pub genus: u32?,
+    pub shells: u32,
+    /// Edges that do not have exactly two triangles.
+    pub open_edges: u32,
+    /// After a decimation to a quarter of the tolerance, when it was asked for.
+    pub shrunk: Shrunk?,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub type Shrunk(
+    pub ms: f64,
+    pub triangles: u32,
+    pub missed: Error,
+    pub stats: cad_mesh::DecimateStats,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Model {
+    /// A tray 80 x 50 x 20 mm, open above, its walls 0.8 mm.
+    Tray |
+    /// A block with a boss blended onto it and a ball blended out of it.
+    Blended |
+    /// A gyroid sheet of 12 mm period and 1.5 mm walls in a ball of 11 mm.
+    Gyroid |
+    /// A plate 160 x 100 x 5 mm with 24 holes of 3 mm.
+    Plate |
+    /// An angle bracket with a bore in each leg, turned about all three axes.
+    Bracket |
+    /// A heat sink with 9 fins of 0.6 mm, turned about all three axes.
+    Fins |
+    /// 32 rounded boxes, balls and cylinders in a row.
+    Row
+}
+
+pub const MODELS: [Model; 7] = [Model::Tray, Model::Blended, Model::Gyroid, Model::Plate, Model::Bracket, Model::Fins, Model::Row];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub type Failure {
+    Draw(cad_field::CadError) |
+    Compile(cad_field::CompileError) |
+    Mesh(cad_mesh::MeshError) |
+    Decimate(cad_mesh::DecimateError) |
+    Alloc(own::AllocFailure)
+}
+
+fn mm(x: f64) -> units::Length {
+    units::Length::mm(x)
+}
+
+fn turned() -> cad_field::Placement {
+    cad_field::Placement::rotation(cad_field::Axis::Z, units::Angle::degrees(31.0))
+        .then_after(&cad_field::Placement::rotation(cad_field::Axis::Y, units::Angle::degrees(17.0)))
+        .then_after(&cad_field::Placement::rotation(cad_field::Axis::X, units::Angle::degrees(43.0)))
+}
+
+fn shift(x: f64, y: f64, z: f64) -> cad_field::Placement {
+    cad_field::Placement::shift(mm(x), mm(y), mm(z))
+}
+
+type Drawn = Result<cad_field::Solid<cad_field::Bound>, cad_field::CadError>;
+
+fn block(g: &mut cad_field::Graph<'_>, x: f64, y: f64, z: f64, round: f64, at: cad_field::Placement) -> Drawn {
+    let solid = g.cuboid(cad_field::BoxOpts { size: [mm(x), mm(y), mm(z)], round: mm(round), .. })?;
+    Ok(g.place(solid, at)?.weaken())
+}
+
+fn rod(g: &mut cad_field::Graph<'_>, radius: f64, height: f64, at: cad_field::Placement) -> Drawn {
+    let solid = g.cylinder(cad_field::CylinderOpts { radius: mm(radius), height: mm(height), .. })?;
+    Ok(g.place(solid, at)?.weaken())
+}
+
+fn ball(g: &mut cad_field::Graph<'_>, radius: f64, at: cad_field::Placement) -> Drawn {
+    let solid = g.sphere(cad_field::SphereOpts { radius: mm(radius), .. })?;
+    Ok(g.place(solid, at)?.weaken())
+}
+
+impl Model {
+    pub fn tolerance_mm(self) -> f64 {
+        match self {
+            Model::Blended | Model::Bracket => 0.1,
+            Model::Tray | Model::Gyroid | Model::Plate | Model::Fins | Model::Row => 0.2,
+        }
+    }
+
+    pub fn draw(self, g: &mut cad_field::Graph<'_>) -> Drawn {
+        let here = cad_field::Placement::IDENTITY;
+        match self {
+            Model::Tray => {
+                let outer = block(mut g, 80.0, 50.0, 20.0, 0.0, here)?;
+                let inner = block(mut g, 78.4, 48.4, 20.0, 0.0, shift(0.0, 0.0, 0.8))?;
+                g.difference(outer, inner)
+            }
+            Model::Blended => {
+                let base = block(mut g, 60.0, 40.0, 16.0, 0.0, here)?;
+                let boss = rod(mut g, 9.0, 30.0, shift(-14.0, 3.0, 14.0))?;
+                let dent = ball(mut g, 11.0, shift(16.0, -2.0, 12.0))?;
+                let joined = g.round_union(base, boss, cad_field::BlendOpts { radius: mm(4.0), .. })?;
+                g.round_difference(joined, dent, cad_field::BlendOpts { radius: mm(3.0), .. })
+            }
+            Model::Gyroid => {
+                let sheet = g.gyroid(cad_field::GyroidOpts { period: mm(12.0), thickness: mm(1.5), .. })?;
+                let round = ball(mut g, 11.0, here)?;
+                g.intersect(sheet, round)
+            }
+            Model::Plate => {
+                let mut solid = block(mut g, 160.0, 100.0, 5.0, 0.0, here)?;
+                for i in 0..24u32 {
+                    let at = shift(-68.3 + 27.1 * f64::from(i / 4), -37.7 + 25.3 * f64::from(i % 4), 0.0);
+                    let hole = rod(mut g, 1.5, 12.0, at)?;
+                    solid = g.difference(solid, hole)?;
+                }
+                Ok(solid)
+            }
+            Model::Bracket => {
+                let foot = block(mut g, 60.0, 40.0, 6.0, 0.0, here)?;
+                let leg = block(mut g, 6.0, 40.0, 50.0, 0.0, shift(-27.0, 0.0, 22.0))?;
+                let both = g.union(foot, leg)?;
+                let low = rod(mut g, 5.0, 30.0, shift(12.0, 0.0, 0.0))?;
+                let across = cad_field::Placement::rotation(cad_field::Axis::Y, units::Angle::degrees(90.0));
+                let high = rod(mut g, 5.0, 30.0, shift(-27.0, 0.0, 30.0).then_after(&across))?;
+                let bores = g.union(low, high)?;
+                let cut = g.difference(both, bores)?;
+                g.place(cut, turned())
+            }
+            Model::Fins => {
+                let mut solid = block(mut g, 50.0, 30.0, 4.0, 0.0, here)?;
+                for i in 0..9u32 {
+                    let fin = block(mut g, 0.6, 30.0, 16.0, 0.0, shift(-22.0 + 5.5 * f64::from(i), 0.0, 9.0))?;
+                    solid = g.union(solid, fin)?;
+                }
+                g.place(solid, turned())
+            }
+            Model::Row => {
+                let mut solid = block(mut g, 8.0, 8.0, 8.0, 1.0, here)?;
+                for i in 1..32u32 {
+                    let at = shift(6.7 * f64::from(i), 0.0, 0.0);
+                    let next = match i % 3 {
+                        0 => block(mut g, 8.0, 8.0, 8.0, 1.0, at)?,
+                        1 => ball(mut g, 4.3, at)?,
+                        _ => rod(mut g, 3.0, 9.0, at)?,
+                    };
+                    solid = g.union(solid, next)?;
+                }
+                Ok(solid)
+            }
+        }
+    }
+}
+
+/// `p` moved along the gradient until the field is under a nanometre, if it gets there.
+fn onto(t: &cad_field::Tape<'_>, p: math::Vec3, s: &mut cad_field::Scratch<'_>) -> Result<math::Vec3?, Failure> {
+    let mut q = p;
+    for _ in 0..60 {
+        let (v, n) = cad_field::eval_grad(t, q, mut s).map_err(Failure::Alloc)?;
+        if v.abs() < 1e-9 {
+            return Ok(Some(q));
+        }
+        let steep = n.dot(n);
+        if !(steep > 1e-12) {
+            return Ok(None);
+        }
+        q = q - n * (v / steep);
+    }
+    Ok(None)
+}
+
+fn apart(a: math::Vec3, b: math::Vec3) -> f64 {
+    math::sqrt((a - b).dot(a - b)) * 1e3
+}
+
+type Tally(worst: f64, sum: f64, count: u32)
+
+impl Tally {
+    fn add(mut self, distance: f64) {
+        self.worst = self.worst.max(distance);
+        self.sum += distance;
+        self.count += 1;
+    }
+
+    fn error(self) -> Error {
+        Error(worst: self.worst, mean: self.sum / f64::from(self.count.max(1)))
+    }
+}
+
+fn corners(view: &cad_mesh::MeshView<'_>) -> impl Iterator<Item = [math::Vec3; 3]> {
+    let points = view.positions();
+    view.triangles().iter().map(move |t| t.map(|v| {
+        // A view has every corner. NaN would spoil the result if it did not.
+        let [x, y, z] = points.get(int::idx(v)).copied().unwrap_or([f32::NAN; 3]);
+        math::Vec3::new(f64::from(x), f64::from(y), f64::from(z))
+    }))
+}
+
+/// From the mesh to the surface: four points of every triangle.
+pub fn out_error(t: &cad_field::Tape<'_>, view: &cad_mesh::MeshView<'_>, s: &mut cad_field::Scratch<'_>) -> Result<Error, Failure> {
+    let mut tally = Tally(worst: 0.0, sum: 0.0, count: 0);
+    for [a, b, c] in corners(view) {
+        for p in [(a + b + c) * (1.0 / 3.0), (a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5] {
+            if let Some(q) = onto(t, p, mut s)? {
+                tally.add(apart(p, q));
+            }
+        }
+    }
+    Ok(tally.error())
+}
+
+/// From the surface to the mesh: 500 points of the surface, the same ones for every mesh.
+pub fn missed_error(
+    t: &cad_field::Tape<'_>, view: &cad_mesh::MeshView<'_>, s: &mut cad_field::Scratch<'_>, alloc: own::Alloc<'_>,
+) -> Result<Error, Failure> {
+    let b = t.aabb();
+    let size = b.hi - b.lo;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut roll = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        f64::from(u32::try_from(seed >> 32).unwrap_or(0)) / 4_294_967_296.0
+    };
+    // Each triangle with a ball that holds it, so that most are passed over by one distance.
+    let mut near = own::LinearGuard::new(own::cap::Vec::new(), |v: own::cap::Vec<([math::Vec3; 3], math::Vec3, f64)>| v.drop_with(alloc));
+    for [a, b, c] in corners(view) {
+        let middle = (a + b + c) * (1.0 / 3.0);
+        let radius = apart(a, middle).max(apart(b, middle)).max(apart(c, middle));
+        with alloc = alloc { near.try_push(([a, b, c], middle, radius)).map_err(|refused| Failure::Alloc(refused.why))? };
+    }
+    let mut tally = Tally(worst: 0.0, sum: 0.0, count: 0);
+    while tally.count < 500 {
+        let p = math::Vec3::new(b.lo.x + size.x * roll(), b.lo.y + size.y * roll(), b.lo.z + size.z * roll());
+        let Some(q) = onto(t, p, mut s)? else { continue };
+        let mut least = f64::INFINITY;
+        for &([a, b, c], middle, radius) in near.iter() {
+            let gap = (q - middle).dot(q - middle) * 1e6;
+            if gap < (least + radius) * (least + radius) {
+                least = least.min(apart(q, cad_mesh::closest_point_on_triangle(q, a, b, c).point));
+            }
+        }
+        tally.add(least);
+    }
+    Ok(tally.error())
+}
+
+/// Mesh `model` and measure the result. `now` gives milliseconds.
+pub fn measure(model: Model, runs: u32, shrink: bool, now: impl Fn() -> f64, alloc: own::Alloc<'_>) -> Result<Row, Failure> {
+    let mut g = cad_field::Graph::new(cad_field::GraphOpts { alloc, .. });
+    let solid = model.draw(mut g).map_err(Failure::Draw)?;
+    let t = cad_field::compile(&g, solid.id(), cad_field::CompileOpts { alloc, .. }).map_err(Failure::Compile)?;
+    let tolerance = mm(model.tolerance_mm());
+    let grid = cad_mesh::auto_grid(&t.aabb(), tolerance, None);
+    let o = cad_mesh::MeshOpts { alloc, scratch: alloc, tolerance, piece: grid.piece, feature: grid.feature, .. };
+    let mut mesh_ms = f64::INFINITY;
+    for _ in 1..runs {
+        let start = now();
+        drop(move cad_mesh::mesh(&t, o).map_err(Failure::Mesh)?);
+        mesh_ms = mesh_ms.min(now() - start);
+    }
+    let start = now();
+    let made = cad_mesh::mesh(&t, o).map_err(Failure::Mesh)?;
+    mesh_ms = mesh_ms.min(now() - start);
+    let mut s = cad_field::Scratch::new(alloc);
+    let mut shrunk = None;
+    if shrink {
+        let start = now();
+        let small = cad_mesh::decimate(cad_mesh::Source::Verified(made.verified()), cad_mesh::DecimateOpts {
+            target: cad_mesh::Target::Error(mm(model.tolerance_mm() / 4.0)),
+            cos_crease: cad_mesh::COS_32_DEGREES,
+            limits: cad_mesh::MeshLimits::SHIPPED,
+            alloc,
+            scratch: alloc,
+            ..
+        }).map_err(Failure::Decimate)?;
+        let ms = now() - start;
+        shrunk = Some(Shrunk(
+            ms: ms,
+            stats: small.stats,
+            triangles: small.mesh.view().triangle_count(),
+            missed: missed_error(&t, &small.mesh.view(), mut s, alloc)?,
+        ));
+    }
+    let shape = cad_mesh::topology(&made.mesh.view(), alloc).map_err(Failure::Alloc)?;
+    Ok(Row(
+        model: model,
+        tolerance_mm: model.tolerance_mm(),
+        mesh_ms: mesh_ms,
+        cells: made.stats.boxes,
+        work: made.stats.work,
+        triangles: made.stats.triangles,
+        out: out_error(&t, &made.mesh.view(), mut s)?,
+        missed: missed_error(&t, &made.mesh.view(), mut s, alloc)?,
+        genus: shape.genus,
+        shells: shape.components,
+        open_edges: shape.open_edges + shape.non_manifold_edges,
+        shrunk: shrunk,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    // The other models take the same paths, and minutes without an optimiser.
+    #[test]
+    fn a_plate_keeps_its_holes_within_tolerance() {
+        let heap = own::testing::heap();
+        let Ok(r) = crate::measure(crate::Model::Plate, 1, false, || 0.0, heap.alloc()) else { panic!("refused") };
+        assert_eq!((r.genus, r.shells, r.open_edges), (Some(24), 1, 0));
+        assert!(r.out.worst <= r.tolerance_mm && r.missed.worst <= r.tolerance_mm, "{r:?}");
+    }
+}
