@@ -45,7 +45,9 @@ mod commute;
 fn the_displayed_route_visits_the_stops_and_handles_disconnection() {
     let source = include_str!("commute.bl");
     let shown = example(r#"id="route""#);
-    assert!(shown.lines().eq(source.lines().skip(1).take(2).map(str::trim)), "{shown}");
+    let body = source.split_once("{\n").unwrap().1.split_once("Some(way.cost)").unwrap().0;
+    // The page breaks its lines where it likes.
+    assert!(shown.split_whitespace().eq(body.split_whitespace()), "{shown}");
     let city = [[0, 3, 9], [0, 0, 2], [0, 0, 0]];
     let mut stops = std::vec::Vec::new();
     assert_eq!(commute::trip(city, 0, 2, mut |stop| stops.push(stop)), Some(5));
