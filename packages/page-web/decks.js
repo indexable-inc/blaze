@@ -53,26 +53,21 @@ export function decks(send) {
     find('.eject').onclick = () => { release(pending); pending = undefined; };
 
     // Pointer capture keeps a turn continuous across the edge of the platter.
-    let last, moved;
     function angle(e) {
       const r = disc.getBoundingClientRect();
       return Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2);
     }
     disc.onpointerdown = e => {
-      moved = false;
       if (!current || e.button) return;
       disc.setPointerCapture(e.pointerId);
-      last = angle(e);
+      clock(current.audio.currentTime);
+      send(+disc.dataset.turn, angle(e));
     };
     disc.onpointermove = e => {
       if (!current || !disc.hasPointerCapture(e.pointerId)) return;
-      const a = angle(e), delta = Math.atan2(Math.sin(a - last), Math.cos(a - last));
-      if (!moved && Math.abs(delta) < .09) return;
-      last = a;
-      moved = true;
-      send(+find('.seek').dataset.control, current.audio.currentTime + delta * 1.8 / (2 * Math.PI));
+      send(+disc.dataset.scrub, angle(e));
     };
-    disc.onclick = e => { if (moved && e.detail) e.stopPropagation(); };
+    disc.onclick = e => { if (current?.moved && e.detail) e.stopPropagation(); };
 
     return (file, context, input) => {
       if (!current) return;
@@ -82,11 +77,12 @@ export function decks(send) {
         return;
       }
       const track = current, {audio} = track;
+      track.moved = file.moved;
       if (audio.loop !== file.loop) audio.loop = file.loop;
       if (track.rate !== file.rate) track.rate = audio.playbackRate = file.rate;
       if (track.seek !== file.seek) {
         track.seek = file.seek;
-        audio.currentTime = Math.min(file.time, audio.duration);
+        audio.currentTime = file.time;
       }
       const play = file.play && !!context && !!input;
       if (track.playing === play) return;

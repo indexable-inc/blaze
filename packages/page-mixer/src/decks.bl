@@ -1,8 +1,10 @@
 //! Local decks. Only numeric metadata and playhead positions cross the browser boundary.
 use super::{Mixer, SIDES, attr, text};
 
+const SECONDS_PER_TURN: f32 = 1.8;
+
 #[derive(Default)]
-pub type Deck(duration: f32, position: f32, cue: f32, speed: f32, looping: bool, seek: u32)
+pub type Deck(duration: f32, position: f32, cue: f32, speed: f32, looping: bool, seek: u32, angle: f32, moved: bool)
 
 type Clock(time: f32)
 
@@ -19,8 +21,8 @@ impl core::fmt::Display for Config<'_> {
     fn fmt(self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let deck = self.deck;
         if !deck.loaded() { return out.write_str("null"); }
-        write!(out, r#"{{"play":{},"rate":{},"loop":{},"seek":{},"time":{}}}"#,
-            self.running, deck.speed / 100.0, deck.looping, deck.seek, deck.position)
+        write!(out, r#"{{"play":{},"rate":{},"loop":{},"seek":{},"time":{},"moved":{}}}"#,
+            self.running, deck.speed / 100.0, deck.looping, deck.seek, deck.position, deck.moved)
     }
 }
 
@@ -38,7 +40,7 @@ impl Deck {
     fn draw(self, mut out: impl core::fmt::Write, side: &str) -> core::fmt::Result {
         attr(mut out, format_args!(".deck-{side} .seek"), "value", self.position)?;
         text(mut out, format_args!(".deck-{side} .clock span:first-child"), Clock { time: self.position })?;
-        let angle = (self.position % 1.8) * 200.0;
+        let angle = (self.position % SECONDS_PER_TURN) * (360.0 / SECONDS_PER_TURN);
         attr(mut out, format_args!(".deck-{side} .record i"), "style", format_args!("transform:rotate({angle:.2}deg)"))
     }
 }
@@ -50,6 +52,8 @@ impl Mixer {
             225..=229 => (1, id - 220),
             236 | 237 => ((id - 236) as usize, 10),
             238 | 239 => ((id - 238) as usize, 11),
+            336 | 337 => ((id - 336) as usize, 12),
+            338 | 339 => ((id - 338) as usize, 13),
             _ => return Ok(()),
         };
         let side = SIDES[i];
@@ -115,6 +119,22 @@ impl Mixer {
                     text(mut out, format_args!(".deck-{side} .notice"), "Playback failed. Load another file.")?;
                 }
             }
+            12 => {
+                deck.angle = value;
+                deck.moved = false;
+                return Ok(());
+            }
+            13 => {
+                let turn = core::f32::consts::TAU;
+                let mut delta = value - deck.angle;
+                if delta > turn / 2.0 { delta -= turn; }
+                if delta < -turn / 2.0 { delta += turn; }
+                if !deck.moved && delta.abs() < 0.09 { return Ok(()); }
+                deck.angle = value;
+                deck.moved = true;
+                deck.seek_to(deck.position + delta * SECONDS_PER_TURN / turn);
+                return deck.draw(mut out, side);
+            }
             _ => return Ok(()),
         }
         deck.draw(mut out, side)?;
@@ -149,6 +169,20 @@ mod tests {
     }
 
     #[test]
+    fn a_small_wobble_is_a_click_and_a_turn_across_the_seam_follows_the_short_arc() {
+        let mut panel = Mixer::default();
+        event(mut panel, 215, 10.0);
+        event(mut panel, 238, 3.0);
+        event(mut panel, 336, 3.12);
+        event(mut panel, 338, -3.12);
+        assert_eq!(panel.files[0].position, 3.0);
+        event(mut panel, 338, -3.0);
+        assert!((3.04..3.05).contains(&panel.files[0].position));
+        event(mut panel, 338, 3.12);
+        assert!((panel.files[0].position - 3.0).abs() < 0.0001);
+    }
+
+    #[test]
     fn a_clock_report_never_seeks_and_a_failed_replacement_keeps_the_current_track() {
         let mut panel = Mixer::default();
         event(mut panel, 225, 10.0);
@@ -160,7 +194,7 @@ mod tests {
         event(mut panel, 220, 0.0);
         assert!(event(mut panel, 225, -1.0).contains("Cannot read"));
         let config = std::format!("{}", panel.files[1].config(panel.running[1]));
-        assert_eq!(config, r#"{"play":true,"rate":1.16,"loop":true,"seek":1,"time":3.5}"#);
+        assert_eq!(config, r#"{"play":true,"rate":1.16,"loop":true,"seek":1,"time":3.5,"moved":false}"#);
         assert!(!panel.files[0].loaded());
         assert!(event(mut panel, 239, -2.0).contains("Playback failed"));
         assert!(!panel.running[1]);
