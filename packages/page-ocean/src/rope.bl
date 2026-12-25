@@ -6,6 +6,7 @@ const SPANS: u32 = 4;
 pub const VERTICES: u32 = 6*SPANS;
 
 pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    crate::rig::emit(mut *out)?;
     write!(out,"const ropeStations = array<vec4f,{}>(",SPANS+1)?;
     for i in 0..=SPANS {
         let p = strand::station(i,SPANS,1.0,0.88).ok_or(core::fmt::Error)?;

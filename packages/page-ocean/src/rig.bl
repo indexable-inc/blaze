@@ -8,10 +8,13 @@ type Rig(panels: [physics::Panel;11], air:[[f32;2];11], settled: bool)
 
 // The spars of page_ship::hull, in metres. Fore and main carry four sails
 // apiece. The mizzen starts one yard higher, with no lower course.
+const MASTS: [[f64;2];3] = [[10.2,29.0],[-0.5,33.0],[-11.0,25.0]];
+
 fn yards() -> [[f64;2];11] {
     let mut anchors = [[0.0;2];11];
     let mut slots = anchors.iter_mut();
-    for (x,h,first) in [(10.2,29.0,0),(-0.5,33.0,0),(-11.0,25.0,1)] {
+    for (i,[x,h]) in MASTS.into_iter().enumerate() {
+        let first = usize::from(i==2);
         let levels = [0.455,0.690,0.855,0.975];
         for z in levels.into_iter().skip(first) {
             if let Some(at) = slots.next() { *at = [x-0.9*z+0.45,z*h+0.12]; }
@@ -51,6 +54,28 @@ impl crate::Voyage {
         self.rig.settled = true;
         trim
     }
+}
+
+// The lower six stays meet the upper deadeyes 32 cm from the centres
+// of the lower ones. Share each head and all six feet with every rung.
+fn fan(mast:usize, port:bool) -> Option<[math::Vec3;7]> {
+    let mut points = [page_ship::standing::head(mast,port)?;7];
+    for (line,p) in points[..6].iter_mut().enumerate() {
+        *p = page_ship::standing::pin(mast,port,line)?;
+    }
+    Some(points)
+}
+
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("const shroudPins = array(")?;
+    for i in 0..MASTS.len() {
+        for port in [true,false] {
+            for p in fan(i,port).ok_or(core::fmt::Error)? {
+                writeln!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
+            }
+        }
+    }
+    out.write_str(");\n")
 }
 
 pub const SOURCE: &str = r#"
@@ -211,7 +236,6 @@ fn rigging(index: u32, p: vec3f, first: bool) -> vec3f {
     let main = fore+shrouds(33.);
     let mizzen = main+shrouds(25.);
     if index<mizzen {
-        if p.y<=0. { return p; }
         let mast = select(select(0u,1u,index>=fore),2u,index>=main);
         let base = vec3f(10.2,-.5,-11.)[mast];
         let height = vec3f(29.,33.,25.)[mast];
@@ -220,9 +244,22 @@ fn rigging(index: u32, p: vec3f, first: bool) -> vec3f {
         let side = (end-start)/2;
         let k = (index-start)%side;
         if k>=side-4 { return p; }
-        let upper = k>=2u*ladder(height);
-        let tip = base-select(.6,.85,upper);
-        return vec3f(tip+.50*(p.x-tip)-.47*(p.y-select(.55,.12,upper)),p.yz);
+        let lower = ladder(height);
+        if k < 2u*lower {
+            let pins = 14u*mast+select(7u,0u,p.y>0.);
+            let head = shroudPins[pins+6u];
+            let line = k/2u;
+            if line<6u {
+                return select(head,shroudPins[pins+line],first);
+            }
+            // Span from the forward stay to the aftermost. Both ends
+            // remain attached after following the curvature of the rail.
+            let foot = shroudPins[pins+select(5u,0u,first)];
+            return mix(foot,head,f32(line-5u)/f32(lower-5u));
+        }
+        if p.y<=0. { return p; }
+        let tip = base-.85;
+        return vec3f(tip+.50*(p.x-tip)-.47*(p.y-.12),p.yz);
     }
     // Match each brace to the nearest exposed yardarm, leaving the aft
     // attachments of the return braces behind the mainmast.
@@ -322,7 +359,7 @@ fn placeShip(vertex: ShipVertex) -> Model {
             }
         }
     } else if m==5. {
-        r.l = rigging(vertex.index-SOLID,p,uv.x==0.);
+        r.l = rigging(vertex.index-SOLID,p,(vertex.index-SOLID)%2u==0u);
     } else if m==4. {
         r.l += vec3f(0,sin(u.time*7.-uv.x*8.)*.55*uv.x,sin(u.time*5.-uv.x*6.)*.30*uv.x);
     } else if m==11. && vertex.rig.w>0. {
@@ -543,4 +580,22 @@ fn a_gust_crosses_the_masts_at_the_same_rate_on_both_displays() {
         max = max.max(a[0][0]);
     }
     assert!(max-min > 0.05);
+}
+
+#[test]
+fn shrouds_clear_the_lanyards_and_meet_the_deadeyes() {
+    assert!(fan(MASTS.len(),true).is_none());
+    for mast in 0..MASTS.len() {
+        for port in [true,false] {
+            let points = fan(mast,port).unwrap();
+            let head = points[6];
+            for (line,pin) in points[..6].iter().enumerate() {
+                let foot = page_ship::standing::foot(mast,port,line).unwrap();
+                let link = *pin-foot;
+                assert!((link.length()-0.32).abs()<1e-9);
+                assert!(link.cross(head-foot).length()<1e-9 && link.z>0.0);
+                assert!(pin.y.is_sign_positive()==port);
+            }
+        }
+    }
 }
