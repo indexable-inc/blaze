@@ -18,6 +18,23 @@ const LEAF:usize = 2*LOWER.vertices()+7*36;
 const COUNT:usize = 4*LEAF;
 
 impl Mesh<'_> {
+    // The same joinery turns to face aft on the binnacle and athwartships
+    // on its end panels. Across, up and out form a right-handed frame.
+    fn raised(mut self, panel:Panel, origin:Vec3, across:Vec3) {
+        let out = across.cross(Z);
+        let frame = |p:Vec3| across*p.x+Z*p.y+out*p.z;
+        let result = panel.triangles(|p,n,surface| {
+            let wood = match surface {
+                Surface::Back | Surface::Edge | Surface::Rim => WALNUT,
+                Surface::Rebate => EBONY,
+                Surface::Bevel => OAK,
+                Surface::Face => [0.29,0.105,0.038],
+            };
+            self.emit(origin+frame(p),frame(n),wood);
+        });
+        debug_assert_eq!(result,Ok(panel.vertices()));
+    }
+
     fn doors(mut self) {
         self.material = 7.0;
         for start in [AFT_DOORS,FORE_DOORS] {
@@ -29,22 +46,11 @@ impl Mesh<'_> {
                 let facing = -center.x.signum();
                 let out = X*facing;
                 let back = center-out*0.035;
-                let frame = |p:Vec3| Y*(p.x*facing)+Z*p.y+out*p.z;
                 let top = a.z.min(crate::walk::stairs(a.x).sill.z-0.09);
                 let mid = center.z;
                 let upper = Panel { height:Length::m(top-mid-0.02),..LOWER };
                 for (panel,z) in [(LOWER,mid-0.395),(upper,(top+mid+0.02)*0.5)] {
-                    let origin = back+Z*(z-mid);
-                    let result = panel.triangles(|p,n,surface| {
-                        let wood = match surface {
-                            Surface::Back | Surface::Edge | Surface::Rim => WALNUT,
-                            Surface::Rebate => EBONY,
-                            Surface::Bevel => OAK,
-                            Surface::Face => [0.29,0.105,0.038],
-                        };
-                        self.emit(origin+frame(p),frame(n),wood);
-                    });
-                    debug_assert_eq!(result,Ok(panel.vertices()));
+                    self.raised(panel,back+Z*(z-mid),Y*facing);
                 }
                 self.board(back+out*0.025,Vec3::new(0.025,0.43,0.020),WALNUT);
                 let front = back+out*LOWER.thickness.as_m();

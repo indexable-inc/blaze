@@ -5,7 +5,7 @@ use math::{Aabb3,Vec3};
 mod lights;
 mod joinery;
 pub mod berth;
-mod navigation;
+pub mod navigation;
 
 /// Lantern suspension points in ship space, in metres, followed by
 /// each drop from the pivot to the centre of its light.

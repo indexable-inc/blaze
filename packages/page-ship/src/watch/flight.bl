@@ -1,0 +1,215 @@
+//! A flight has one shoulder-width lane. Reserve it on the approach,
+//! before the cursor can consume the short link onto the first tread.
+use crate::{deck,watch::{CORE,Sailor,Watch}};
+
+#[derive(Clone,Copy,Debug)]
+type Passage(from:usize,to:usize,wait:f64,granted:bool)
+
+// Measure the approach along the route. A landing can be separated
+// from the nearest open patch of deck by a short return around a gun.
+fn approach(path:deck::Path, horizon:f64) -> Option<(Passage,f64)> {
+    let mut at = path.at;
+    let mut node = path.n;
+    let mut distance = 0.0;
+    for leg in path.legs[..path.left].iter().rev() {
+        if leg.mode==1 {
+            return Some((Passage(from:node,to:leg.n,wait:0.0,granted:false),distance));
+        }
+        if leg.mode!=0 || leg.spot.is_some() { break; }
+        let p = leg.point();
+        distance += deck::distance(at,p);
+        if distance>horizon { break; }
+        at = p;
+        node = leg.n;
+    }
+    None
+}
+
+fn position(q:Sailor) -> deck::Point {
+    [q.path.at[0]+q.offset[0],q.path.at[1]+q.offset[1],q.path.at[2]]
+}
+
+// A new job preserves the edge already underfoot. If the next edge
+// retraces that flight, take the turn on open deck, then approach the
+// landing again. An opposing queue can use the flight in between.
+fn turnout(from:usize,to:usize) -> Option<(deck::Leg,Option<deck::Leg>)> {
+    let [x,y,z] = deck::node(to);
+    let outward = (x-deck::node(from)[0]).signum();
+    let room = crate::walk::stairs(x).outer(CORE*0.5);
+    let aim = [x+outward*(room+CORE),y-y.signum()*room,z];
+    let mut best = f64::INFINITY;
+    let mut result = None;
+    for n in 0..deck::N {
+        if !deck::deck(n) { continue; }
+        let at = deck::node(n);
+        if (at[2]-z).abs()>0.20 || (at[0]-x)*outward<room
+            || deck::distance(at,[x,y,z])<room+CORE { continue; }
+        let d = deck::distance(at,aim);
+        if d<best && d<room+CORE && crate::obstacles::clear(at[0],at[1]) {
+            // A fitting can stand between the turn and the landing.
+            // Follow the same clear line in both directions.
+            let mut via = None;
+            if !crate::obstacles::unobstructed([x,y,z],at) {
+                let mut length = f64::INFINITY;
+                for k in 0..deck::N {
+                    if !deck::deck(k) { continue; }
+                    let p = deck::node(k);
+                    if (p[2]-z).abs()>0.2 || deck::distance(p,[x,y,z])>room+CORE { continue; }
+                    let cost = deck::distance(p,[x,y,z])+deck::distance(p,at);
+                    if cost<length && crate::obstacles::clear(p[0],p[1])
+                        && crate::obstacles::unobstructed([x,y,z],p) && crate::obstacles::unobstructed(p,at) {
+                        length = cost;
+                        via = Some(deck::Leg(n:k,mode:0,spot:None));
+                    }
+                }
+                if via.is_none() { continue; }
+            }
+            result = Some((deck::Leg(n:n,mode:0,spot:None),via));
+            best = d;
+        }
+    }
+    result
+}
+
+impl Sailor {
+    // Make the route change before taking the snapshot used for a hold.
+    fn turn_on_deck(mut self) -> bool {
+        let path = &mut self.path;
+        let Some(leg) = path.next() else { return true; };
+        if leg.mode!=1 || !path.left.checked_sub(2).and_then(|i|path.legs.get(i))
+            .is_some_and(|next|next.mode==1 && next.n==path.n) { return true; }
+        let Some((turn,via)) = turnout(path.n,leg.n) else { return false; };
+        let entry = deck::Leg(n:leg.n,mode:0,spot:None);
+        let count = if via.is_some() { 4 } else { 2 };
+        let Some(links) = path.legs.get_mut(path.left-1..path.left+count) else { return false; };
+        if let Some(v) = via { links.copy_from_slice(&[entry,v,turn,v,leg]); }
+        else { links.copy_from_slice(&[entry,turn,leg]); }
+        path.left += count;
+        true
+    }
+}
+
+test a_turnaround_has_open_deck_at_every_stair_end {
+    for n in 245..253 {
+        let other = if n%2==1 {n+1} else {n-1};
+        assert!(turnout(n,other).is_some(),"no turn from {n} to {other}");
+    }
+}
+
+test opposing_walkers_take_turns_and_both_clear_the_flight {
+    for hz in [24,30,60] {
+        let mut crew = Watch::default();
+        for q in &mut crew.hands { q.away = true; }
+        for i in 0..2 {
+            let q = &mut crew.hands[i];
+            q.away = false;
+            q.slot = crate::watch::FREE;
+            q.path.n = if i==0 { 192 } else { 208 };
+            q.path.at = deck::node(q.path.n);
+            let route = if i==0 { [249,250,210] } else { [250,249,194] };
+            for (j,n) in route.into_iter().enumerate() {
+                q.path.push(deck::Leg(n:n,mode:if j==1 { 1 } else { 0 },spot:None)).unwrap();
+            }
+            q.path.legs[..3].reverse();
+        }
+        let dt = 1.0/hz as f64;
+        for tick in 0..15*hz {
+            let mut previous = [None;40];
+            for i in 0..2 {
+                let mut q = crew.hands[i];
+                previous[i] = Some(crate::watch::Step::new(q));
+                crew.walk(mut q,i,dt,true);
+                crew.hands[i] = q;
+            }
+            crew.separate(previous,dt);
+            let a = crew.hands[0];
+            let b = crew.hands[1];
+            let on = |q:Sailor| q.path.next().is_some_and(|l|l.mode==1);
+            assert!(!(on(a) && on(b)),"opposing traffic {hz} Hz, tick {tick}");
+            assert!(deck::distance(position(a),position(b))>=CORE-1e-5);
+            if a.path.left==0 && b.path.left==0 { break; }
+        }
+        for q in &crew.hands[..2] {
+            assert_eq!(q.path.left,0,"{hz} Hz stopped at {} {:?}",q.path.n,position(*q));
+        }
+    }
+}
+
+test changes_of_watch_and_fire_calls_preserve_stair_direction {
+    let mut crew = Watch::default();
+    let mut fire = crate::fire::Fire::default();
+    let dt = 1.0/30.0;
+    for tick in 0..2250 {
+        let n = if tick<90 {24} else if tick<690 {40} else if tick<1080 {8} else if tick<1740 {40} else {24};
+        let (wind,gale) = if tick<150 {(18.0,0.606414)} else if tick<1230 {(32.0,1.0)} else {(12.0,0.19825)};
+        let flash = tick==270 || tick==1140;
+        if flash { fire.ignite(if tick==270 {[10.2,0.0,4.4]} else {[-11.0,0.0,4.6]},0.7); }
+        crew.step(dt,n,wind,gale,if (180..780).contains(&tick) {0.8} else {0.0},if flash {1.0} else {0.0});
+        fire.advance(mut crew,0.7,dt);
+        for (i,q) in crew.hands.iter().enumerate() {
+            if q.away || q.hidden { continue; }
+            let Some(leg) = q.path.next().filter(|l|l.mode==1) else { continue; };
+            assert!(q.passage.is_some_and(|p|p.granted && p.from==q.path.n && p.to==leg.n),
+                "tick {tick}, sailor {i}, {} to {}, at {:?}, reservation {:?}",q.path.n,leg.n,q.path.at,q.passage);
+            for o in &crew.hands[..i] {
+                if o.away || o.hidden { continue; }
+                assert!(!o.path.next().is_some_and(|l|l.mode==1 && l.n==q.path.n),
+                    "opposing traffic at {tick}, {} to {}, reservations {:?} {:?}",q.path.n,leg.n,q.passage,o.passage);
+            }
+        }
+    }
+}
+
+impl Watch {
+    fn admit(self, mut q:Sailor, index:usize, dt:f64, pace:f64, mut by:[f64;2]) -> f64 {
+        let step = deck::run_speed(index)*dt;
+        let apron = CORE+0.20;
+        // Hold the exit until the last shoulder has left the landing,
+        // even when the route has already consumed its first deck link.
+        if let Some(p) = q.passage && p.granted && q.path.n!=p.from
+            && q.path.next().is_some_and(|leg|leg.mode==0 && leg.n!=p.to)
+            && deck::distance(position(q),deck::node(p.to))<apron {
+            return pace;
+        }
+        let Some((mut p,d)) = approach(q.path,2.0+step) else {
+            q.passage = None;
+            return pace;
+        };
+        if let Some(old) = q.passage && old.from==p.from && old.to==p.to {
+            p = old;
+        }
+        let exit = deck::node(p.to);
+        if !p.granted {
+            // Age survives a rejected proposal. No newer arrival can
+            // extend a convoy after the opposite queue starts waiting.
+            p.granted = !self.hands.iter().enumerate().any(|(i,o)| {
+                if index==i || o.away || o.hidden { return false; }
+                let Some(other) = o.passage else { return false; };
+                if other.from!=p.to || other.to!=p.from { return false; }
+                other.granted || other.wait>p.wait || (other.wait==p.wait && i<index)
+            });
+        }
+        if !p.granted { p.wait += dt; }
+        q.passage = Some(p);
+        let inside = q.path.next().is_some_and(|leg|leg.mode==1);
+        if p.granted && (inside || !self.hands.iter().enumerate().any(|(i,o)| {
+            i!=index && !o.away && !o.hidden && deck::distance(position(*o),exit)<apron
+        })) { return pace; }
+        // The exit doglegs around a newel. Keep the whole path around
+        // that post open, including a shoulder width beyond it. A short
+        // return link and a lateral shove can each put the actual body
+        // much closer to the landing than the route distance suggests.
+        let entry = deck::node(p.from);
+        let stairs = crate::walk::stairs(entry[0]);
+        let room = stairs.outer(CORE*0.5);
+        let radius = room+CORE;
+        let at = position(q);
+        let gap = d.min(deck::distance(at,entry))-radius;
+        if gap<CORE {
+            let side = (at[0]-entry[0]).signum();
+            by[0] = entry[0]+side*radius-q.path.at[0];
+            by[1] = entry[1]-entry[1].signum()*room-q.path.at[1];
+        }
+        if gap<=1e-6 { 0.0 } else { pace.min(gap/step.max(1e-9)) }
+    }
+}

@@ -1,0 +1,47 @@
+use super::{Aabb, Aabb3, Vec3};
+
+#[test]
+fn interleaved_bounds_follow_only_the_drawn_positions() {
+    let rows = [
+        [80.0, 90.0, 100.0, 0.0],
+        [2.5, -1.0, 4.0, f32::NAN],
+        [1.0, 0.5, 4.0, 1000.0],
+        [1.5, -2.0, 4.0, -1000.0],
+    ];
+    let bounds = Aabb::vertices(&rows[1..]).unwrap();
+    assert_eq!(bounds.lo, Vec3::new(1.0, -2.0, 4.0));
+    assert_eq!(bounds.hi, Vec3::new(2.5, 0.5, 4.0));
+    assert_eq!(Aabb::EMPTY.as_box(), Aabb3::EMPTY);
+    let p = [0.1_f32, -0.2, 0.3];
+    let point = Vec3::from_array(super::wide(p));
+    assert_eq!(Aabb::vertices(&[p]), Some(Aabb3::new(point, point)));
+}
+
+#[test]
+fn a_linear_segment_sweep_contains_every_intermediate_endpoint() {
+    let start = [[-1.0, 3.0, 2.0], [0.0, 1.0, 5.0]];
+    let end = [[2.0, -1.0, 3.0], [-2.0, 2.0, 4.0]];
+    let swept = Aabb::swept(&start, &end).unwrap();
+    assert_eq!(swept.lo, Vec3::new(-2.0, -1.0, 2.0));
+    assert_eq!(swept.hi, Vec3::new(2.0, 3.0, 5.0));
+    for (a, b) in start.into_iter().zip(end) {
+        let p = Vec3::from_array(super::wide(a));
+        let q = Vec3::from_array(super::wide(b));
+        for i in 0..=16 {
+            assert!(swept.contains(p + (q - p) * (i as f64 / 16.0)));
+        }
+    }
+    assert_eq!(Aabb::swept(&start, &start), Aabb::vertices(&start));
+}
+
+#[test]
+fn malformed_draws_never_yield_a_partial_box() {
+    let valid = [[0.0_f32; 3]];
+    assert!(Aabb::vertices::<3>(&[]).is_none());
+    assert!(Aabb::vertices(&[[0.0; 2]]).is_none());
+    assert!(Aabb::swept(&valid, &[[0.0; 3]; 2]).is_none());
+    for invalid in [[f32::NAN, 0.0, 0.0], [0.0, f32::INFINITY, 0.0], [0.0, 0.0, f32::NEG_INFINITY]] {
+        assert!(Aabb::vertices(&[valid[0], invalid]).is_none());
+        assert!(Aabb::swept(&valid, &[invalid]).is_none());
+    }
+}
