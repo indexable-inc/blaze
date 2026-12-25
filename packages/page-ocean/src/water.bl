@@ -188,6 +188,20 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let w = pixel.w;
     let dx = dpdx(q);
     let dy = dpdy(q);
+    // The projected pixel can be a long, sheared strip near the horizon.
+    // Add a circular reconstruction filter to its covariance J J^T.
+    // The two columns of the positive square root give sampler gradients
+    // continuous even when the longer axis changes. Keep about 4:1 detail
+    // along the crest without undersampling the thin axis of a grazing face.
+    let xx = dx.x * dx.x + dy.x * dy.x;
+    let yy = dx.y * dx.y + dy.y * dy.y;
+    let xy = dx.x * dx.y + dy.x * dy.y;
+    let blur = max(.0625 * (xx + yy), 1e-9);
+    let area = sqrt(max(0., (xx + blur) * (yy + blur) - xy * xy));
+    let scale = 1.4 * inverseSqrt(xx + yy + 2. * (area + blur));
+    let gx = vec2f(xx + blur + area, xy) * scale;
+    let gy = vec2f(xy, yy + blur + area) * scale;
+    let footprint = 1.4 * sqrt(area);
     // Account for foam stretched across steep faces in the mip choice.
     let face = q - pixel.wakeSlope * .24;
     let fx = dpdx(face);
@@ -200,25 +214,26 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let e = w - u.eye;
     let t = length(e);
     let V = -e / t;
+    // Transfer the short waves from explicit slopes to the distribution
+    // of unresolved facets. Each FFT band spans a different set of octaves.
+    let texels = vec3f(footprint * 256.) / u.size;
+    let lost = saturate(log2(max(texels, vec3f(1.))) / vec3f(6., 4.5, 4.5));
+    let resolved = vec3f(1.) - lost * lost;
     var slopes = vec4f(0);
-    var turn = vec3f(0);
+    var turn = vec3f(1.);
     var mirrorSlope = vec2f(0);
     for (var band = 0; band < 3; band++) {
+        if resolved[band] <= 0. { continue; }
         let uv = waveUV(q, band);
-        let du = dx / u.size[band];
-        let dv = dy / u.size[band];
-        let bandSlope = textureSampleGrad(slope, tileSampler, uv, band, du, dv);
+        let du = gx / u.size[band];
+        let dv = gy / u.size[band];
+        let bandSlope = textureSampleGrad(slope, tileSampler, uv, band, du, dv) * resolved[band];
         slopes += bandSlope;
         mirrorSlope += bandSlope.xy * vec3f(1., .54, .13)[band];
-        turn[band] = textureSampleGrad(disp, tileSampler, uv, band, du, dv).w;
+        let history = textureSampleGrad(disp, tileSampler, uv, band, du, dv).w;
+        turn[band] = mix(1., history, resolved[band]);
     }
     let gradient = pixel.wakeSlope + slopes.xy / max(1. + slopes.zw, vec2f(.42));
-    let a = length(dx);
-    let b = length(dy);
-    let footprint = max(min(a, b), max(a, b) / 8.);
-    let lost = clamp(log2(vec3f(footprint * 256.) / u.size) / 6., vec3f(0), vec3f(1));
-    // Integrate unresolved facets over the pixel and the solar disc.
-    let variance = (.003 + .00512 * u.wind) * dot(lost, vec3f(.17, .33, .50));
 
     // Compression and wake turbulence form bubbles. Cellular ridges break
     // the advancing foam edge and leave translucent pools.
@@ -227,9 +242,9 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
         churned = textureSampleLevel(wake, smoothSampler, w.xy / 200. + .5, 0.).rgb;
     }
     let crest = smoothstep(-.32, .52, w.z / u.high);
-    let fold = clamp((mix(.60, .81, u.gale) - turn.x) * 3.6, 0., 1.)
-             + clamp((mix(.45, .70, u.gale) - turn.y) * 2.6, 0., .85)
-             + clamp((mix(.22, .56, u.gale) - turn.z) * .66, 0., .32);
+    let onset = mix(vec3f(.60, .45, .22), vec3f(.81, .70, .56), u.gale);
+    let compression = smoothstep(vec3f(0.), vec3f(.31, .36, .48), onset - turn);
+    let fold = dot(compression, vec3f(1., .85, .32));
     // Persistent bubbles fade down the back of each wave. Keep fresh
     // whitewater where the present surface is still collapsing.
     let crushing = smoothstep(.12, .55, -slopes.z - slopes.w);
@@ -243,8 +258,7 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let fo = face + u.run + vec2f(.42, -.31) * churned.g;
     let bank = textureSampleGrad(foamTex, tileSampler, fo / foamSpan, fx / foamSpan, fy / foamSpan);
     let froth = textureSampleGrad(foamTex, tileSampler, fo.yx / 4.1 + .3, fx.yx / 4.1, fy.yx / 4.1);
-    let grain = textureSampleGrad(foamTex, tileSampler, fo / 2.3, fx / 2.3, fy / 2.3).g;
-    let lace = dot(vec3f(bank.r, froth.r, grain), vec3f(.65, .28, .07));
+    let lace = mix(bank.r, froth.r, .28);
     var bubbles = bank.g;
     var beads = 0.;
     let swept = breaker * u.went;
@@ -259,16 +273,35 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
         beads = spray.a * bank.g * smoothstep(.15, .51, swept);
     }
     let broken = (bank.b - .5) * .92 + (bank.r - .5) * .26 + breaker * (bubbles - .54) * 1.72;
-    let whitecap = smoothstep(.72, 1.18, lace + much + broken) * smoothstep(0., .16, much);
+    // Once the cells fit inside a pixel, use their fractional coverage.
+    // Keep the connected crest and wake, not a threshold on averaged lace.
+    let pooled = smoothstep(foamSpan / 97., foamSpan / 17., footprint);
+    let whitecap = smoothstep(.68, 1.19, lace + much + broken) * smoothstep(0., .16, much);
     let wet = whitecap * (.25 + .48 * lace + .27 * bubbles);
-    let coverage = mix(mix(wet, 1., beads), much * .52, smoothstep(120., 700., t));
+    let coverage = mix(mix(wet, 1., beads), much * (.46 + .20 * crushing), pooled);
 
     var N = normalize(vec3f(-gradient + (froth.rg - .5) * .20 * coverage, 1.));
-    if dot(N, V) < .02 { N = normalize(N + V * (.04 - dot(N, V))); }
+    // Cox & Munk (1954), clean-sea slope variance upwind and crosswind.
+    // Extend the measured wind trend into gales. The Beckmann parameters
+    // are twice the variance per tangent axis. Foam broadens both equally.
+    let missing = dot(lost, vec3f(.17, .33, .50));
+    let variance = vec2f(.00316 * u.wind, .003 + .00192 * u.wind) * missing;
+    let spread = 2. * variance + vec2f(.0016 + .018 * coverage);
+    let mss = .5 * (spread.x + spread.y);
+    // Back-facing ripples are masked by the facets in front of them.
+    // Round the horizon continuously instead of pinning every back face
+    // to one nearly edge-on, highly reflective direction.
+    let facing = dot(N, V);
+    let lift = .5 * (sqrt(facing * facing + mss) - facing);
+    N = normalize(N + V * lift);
     let nv = clamp(dot(N, V), .02, 1.);
     let nl = max(dot(N, u.S), 0.);
-    let mss = .0016 + variance + .018 * coverage;
-    let roughness = sqrt(mss);
+    // For sky reflection use the variance in the plane of incidence.
+    // Let it approach the mean at normal incidence where azimuth vanishes.
+    let wind = vec3f(cos(u.dir), sin(u.dir), 0.);
+    let tangent = normalize(wind - N * dot(N, wind));
+    let alongWind = (waveSquare(dot(V, tangent)) + .005) / (1.01 - nv * nv);
+    let roughness = sqrt(mix(spread.y, spread.x, saturate(alongWind)));
     let fresnel = .02 + .98 * pow(1. - nv, 5. * exp(-2.69 * roughness)) / (1. + 22.7 * pow(roughness, 1.5));
     let ray = reflect(-V, N);
     let low = 1. - smoothstep(-.12, .10, ray.z);
@@ -317,12 +350,17 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
              + vec3f(.25, .5, .6) * u.flash * .05
              + vec3f(.018, .135, .20) * much * (.45 + bank.b);
 
-    let nh = max(dot(N, normalize(u.S + V)), 1e-3);
+    // Evaluate the sun in the wind-aligned tangent frame. Its Fresnel
+    // angle belongs to the reflecting microfacet, not the mean normal.
+    let halfRay = (u.S + V) * inverseSqrt(max(.00001, dot(u.S + V, u.S + V)));
+    let nh = max(dot(N, halfRay), 1e-3);
     let c2 = nh * nh;
-    let distribution = exp((c2 - 1.) / (c2 * mss)) / (3.14159 * mss * c2 * c2);
-    let spec = min(distribution * fresnel / (4. * max(nv + nl - nv * nl, .12)), 26.);
+    let slopeH = vec2f(dot(halfRay, tangent), dot(halfRay, cross(N, tangent)));
+    let distribution = exp(-dot(slopeH, slopeH / spread) / c2) / (3.14159 * sqrt(spread.x * spread.y) * c2 * c2);
+    let sunFresnel = .02 + .98 * pow(1. - saturate(dot(V, halfRay)), 5.);
+    let spec = min(distribution * sunFresnel / (4. * max(nv + nl - nv * nl, .12)), 26.) * smoothstep(0., .08, nl);
     let surface = mix(body, reflection * (.29 + .48 * exposure) * (.72 + .28 * light), fresnel) + sun * spec * exposure * .68;
-    let white = vec3f(.85, .95, 1.) * (.26 + .74 * grain + .46 * froth.b + .53 * bubbles);
+    let white = vec3f(.85, .95, 1.) * (.43 + .40 * froth.g + .46 * froth.b + .53 * bubbles);
     let foamLight = vec3f(.10, .17, .23) + ambient * (.91 + .74 * N.z) + sun * (.105 + .54 * nl) * exposure
                   + direct * (.34 * breaker * (.38 + bubbles))
                   + vec3f(.5, .62, .85) * u.flash * .6;
