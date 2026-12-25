@@ -177,14 +177,16 @@ test strip_triangles_circumscribe_the_grip_from_wrist_to_fingertip {
                 let axis = (part.b-part.a)*(1.0/len);
                 let packed = part.r*axis.dot(part.side);
                 assert!((packed-r).abs()<1e-8);
+                let heel_width = part.r-packed;
+                assert!((heel_width-0.036*scale).abs()<1e-8);
                 let mut previous:Option<Vec3> = None;
                 let mut closest = f64::INFINITY;
                 for ([x,_,z,_,_],[a,b,c,d]) in PALM.into_iter().zip(palm_planes()) {
                     let t = x.clamp(0.0,1.0);
-                    let travel = t*len+x.min(0.0)*part.r+(x-1.0).max(0.0)*part.s;
+                    let travel = t*len+x.min(0.0)*heel_width+(x-1.0).max(0.0)*part.s;
                     let contact = (a*packed+b*travel).max(c*packed+d*travel);
-                    let depth = 0.42*z*(part.r+(part.s-part.r)*t);
-                    let heel = (0.55*part.r*(1.0-t)).max(contact+depth);
+                    let depth = 0.42*z*(heel_width+(part.s-heel_width)*t);
+                    let heel = (0.55*heel_width*(1.0-t)).max(contact+depth);
                     let low = Vec3::new(travel,heel-depth,0.0);
                     if let Some(p) = previous { closest = closest.min(gap(p,low)); }
                     previous = Some(low);
@@ -635,20 +637,21 @@ fn palmShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32
              r: ptr<function,Model>) {
     let q = palmSections[ring];
     let t = saturate(q.x);
-    let u0 = limb.a.w;
+    let grip = dot(limb.side.xyz,d);
+    let shaft = grip*limb.a.w;
+    let u0 = limb.a.w-shaft;
     let u1 = limb.b.w;
     let width = mix(u0,u1,t);
     let held = limb.side.w>.775;
     let depth = select(.72*limb.side.w,.42,held);
     let travel = t*len+min(0.,q.x)*u0+max(0.,q.x-1.)*u1;
-    let grip = dot(limb.side.xyz,d);
     var heel = 0.;
     var slope = 0.;
     if held {
         // Ring axes d and s are perpendicular to the grip. The shaft
         // axis is e, so lateral shaping cannot reduce the clearance.
         let planes = palmPlanes[ring];
-        let p = vec2f(grip*u0,travel);
+        let p = vec2f(shaft,travel);
         let contact = max(dot(planes.xy,p),dot(planes.zw,p));
         let back = .55*u0*(1.-t);
         heel = max(back,contact+width*q.z*depth);

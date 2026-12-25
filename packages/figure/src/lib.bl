@@ -126,7 +126,8 @@ impl Material {
 /// An ear runs from the lobe to the upper rim. Its side points outward.
 /// A palm runs from the hand anchor to the knuckles. The projected
 /// side points dorsally. Its axial component is the cylinder radius
-/// divided by r, zero for an open hand or broad grip.
+/// divided by r, zero for an open hand or broad grip. The heel
+/// radius r includes this hollow. Subtract it for the hand width.
 /// A finger or thumb curves towards its side at the tip.
 /// For a curl the endpoints describe a full diameter across the pads
 /// and cylinder. Sweep from a towards `side` through `side.length()`
