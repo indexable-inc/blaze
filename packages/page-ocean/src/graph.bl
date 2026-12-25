@@ -102,7 +102,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
 const SETUP: &str = r#"
   "eye":[0],"A":[3],"F":[4],"T":[7],"Q":[8],"flash":[11],"U":[12],"gale":[15],"S":[16],"time":[19],
   "view":[20],"grid":[22],"body":[24,3],"hull":[36,3],"light":[48,3],
-  "lift":[60],"over":[61],"night":[62],"wind":[63],"lean":[64],"highlight":[66],
+  "lift":[60],"over":[61],"night":[62],"wind":[63],"bolt_tip":[64],"highlight":[66],
   "dt":[68],"high":[69],"speed":[70],"went":[71],"blow":[72],"helm":[73],"close":[74],"dir":[75],
   "bolt":[76],"run":[80],"by":[82],"size":[84],"chop":[87],"cut":[88],
   "stage":[92],"flat_":[93],"layer":[94],"part":[95],"off":[96,2],"spray":[108],"set":[204],"trim":[216],
@@ -205,6 +205,7 @@ fn incident_particles_and_lightning_share_the_storm_frame() {
     assert!(out.contains(r#""embers":[null,0,"incident_count","triangle-list",6]"#));
     assert!(out.contains(r#""incident":["incidentVertex","incidentPixel",[0],"embers",{"blend":["one","one-minus-src-alpha"],"write":false}]"#));
     assert!(out.contains(r#""strike":[null,0,"bolt_count"]"#));
+    assert!(out.contains(r#""bolt_tip":[64]"#));
     assert!(out.contains(r#""lightning":["flatScreen","lightning",[0],"strike","#));
     assert!(out.contains(r#"["frontman"],["incident"],["spray"],["lightning"]"#));
     out.clear();
@@ -212,6 +213,8 @@ fn incident_particles_and_lightning_share_the_storm_frame() {
     assert!(out.contains("const FIRE_SITES: u32 = 8u;"));
     assert!(out.contains("flood: vec4f, strike: vec4f, incidents: vec4f, fires: array<Fire,FIRE_SITES>,"));
     assert!(out.contains("nozzles: array<vec4f,FIRE_SITES>,"));
+    assert!(out.contains("vec2f(u.A,1.)-u.bolt_tip"));
+    assert!(out.contains("rnd(floor(bolt.xy*200.)+bolt.z)"));
     for name in ["fireIndex","incidentVertex","incidentPixel","incidentLight"] {
         assert_eq!(out.matches(&std::format!("fn {name}(")).count(),1);
     }

@@ -36,7 +36,7 @@ struct Frame {
   view: vec2f, grid: vec2f,
   body: mat3x3f, hull: mat3x3f, light: mat3x3f,
   lift: f32, over: f32, night: f32, wind: f32,
-  lean: vec2f, highlight: vec2f,
+  bolt_tip: vec2f, highlight: vec2f,
   dt: f32, high: f32, speed: f32, went: f32,
   blow: f32, helm: f32, close: f32, dir: f32,
   bolt: vec4f, run: vec2f, by: vec2f,

@@ -38,9 +38,12 @@ fn dot(a: [f64;3], b: [f64;3]) -> f64 {
 
 impl Lens {
     fn project(self, at: [f32;3]) -> Option<[f64;2]> {
-        let x = at[0] as f64;
-        let y = at[1] as f64;
-        let z = at[2] as f64+1.0;
+        // A sailor's station is at deck level. Aim at the chest.
+        self.point([at[0] as f64,at[1] as f64,at[2] as f64+1.0])
+    }
+
+    fn point(self, at: [f64;3]) -> Option<[f64;2]> {
+        let [x,y,z] = at;
         let mut p = [0.0;3];
         for j in 0..3 {
             p[j] = x*self.body[j]+y*self.body[3+j]+z*self.body[6+j]-self.eye[j];
@@ -300,10 +303,13 @@ fn the_strike_stays_at_the_clicked_sail_when_the_camera_moves() {
     assert!(deck.pointer(2,x,y,0.0,24,false));
     let hit = deck.strike().unwrap();
     assert!(hit[0]>8.0 && hit[0]<12.0 && hit[2]>20.0 && hit[2]<23.0);
-    let point = deck.lens.project([hit[0] as f32,hit[1] as f32,(hit[2]-1.0) as f32]).unwrap();
+    let point = deck.lens.point(hit).unwrap();
     assert!((point[0]-x).abs()+(point[1]-y).abs()<0.00001);
     deck.lens.eye[0]+=1.0;
     assert_eq!(deck.strike(),Some(hit));
+    let moved = deck.lens.point(hit).unwrap();
+    assert!((moved[0]-x).abs() > 0.001);
+    assert_eq!([deck.bolt,deck.bolt_y],[x,y]);
     deck.pointer(1,1.2,-0.42,0.0,24,false);
     assert!(deck.pointer(2,1.2,-0.42,0.0,24,false));
     assert!(deck.strike().is_none());

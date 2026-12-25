@@ -225,11 +225,18 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
     crate::graph::resized(mut *out, w as u32, h as u32)?;
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"probe":{},"#,body,hull,light,lift,ship.probe)?;
-    write!(out, r#""close":{},"bounce":{},"over":{},"lean":[{},{}],"night":{},"#,close,close>0.25,over,-3.0*pan,tilt-0.62,night)?;
+    write!(out, r#""close":{},"bounce":{},"over":{},"night":{},"#,close,close>0.25,over,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
-    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{},"#,gale,gale,
-        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,if bolt>0.0 { 3 } else { 0 })?;
     let strike = if bolt>0.0 { ship.strike_at() } else { None };
+    // An empty-sky flash stays at the click. A struck triangle follows
+    // the moving rig and disappears behind the camera without reseeding.
+    let tip = match strike {
+        Some(at) => ship.deck.lens.point(at),
+        None => Some([ship.deck.bolt,ship.deck.bolt_y]),
+    };
+    let count = if bolt>0.0 && tip.is_some() { 3 } else { 0 };
+    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{count},"bolt_tip":{:?},"#,gale,gale,
+        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,tip.unwrap_or([0.0;2]))?;
     let hit = strike.map_or([0.0;4],|[x,y,z]| [x,y,z,1.0]);
     write!(out,r#""flood":{:?},"strike":{:?},"#,flood,hit)?;
     incidents(mut *out,still,|i| ship.fire.site(i),
@@ -320,6 +327,8 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     assert_eq!(held[..3],[x,y,z]);
     assert_eq!(held[3..],fire[3..]);
     assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
+    let tip = ship.deck.lens.point([x,y,z]).unwrap();
+    assert!(out.contains(&crate::std::format!(r#""bolt_tip":{:?},"#,tip)));
     assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[x,y,z,1.0])));
     assert!(out.contains(r#""bolt_count":3,"#));
     assert!(out.contains(r#""flash":0,"#));
