@@ -2945,6 +2945,38 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() -> Result<
 }
 
 #[test]
+fn flattened_reductions_keep_the_float_seed_and_order() -> Result<(), crate::ScheduleError> {
+    let row = [AddF32(1.0e20), AddF32(1.0), AddF32(-1.0e20), AddF32(1.0)];
+    // Each pair loses its unit in a tree. A left fold keeps the final one.
+    assert_eq!(crate::reduce_tree(&row), AddF32(0.0));
+    assert_eq!(crate::reduce_seq(&row), AddF32(1.0));
+    for version in [
+        crate::FlattenVersion::IntraGroupShared,
+        crate::FlattenVersion::SequentialInner,
+        crate::FlattenVersion::FlatSegmented,
+    ] {
+        assert_eq!(version.for_reduction::<AddU32>(), version);
+        assert_eq!(version.for_reduction::<AddF32>(), crate::FlattenVersion::SequentialInner);
+        let mut sum = [AddF32(-1.0)];
+        crate::cpu::execute_flattened_reduce(version, 1, 0, &[], &mut sum)?;
+        assert_eq!(sum[0].0.to_bits(), 0.0f32.to_bits());
+        crate::cpu::execute_flattened_reduce(version, 1, row.len(), &row, &mut sum)?;
+        assert_eq!(sum, [AddF32(1.0)]);
+
+        // Starting at the first element instead of the identity changes these singletons.
+        crate::cpu::execute_flattened_reduce(version, 1, 1, &[AddF32(-0.0)], &mut sum)?;
+        assert_eq!(sum[0].0.to_bits(), 0.0f32.to_bits());
+        let mut min = [MinF32(0.0)];
+        let mut max = [MaxF32(0.0)];
+        crate::cpu::execute_flattened_reduce(version, 1, 1, &[MinF32(f32::NAN)], &mut min)?;
+        crate::cpu::execute_flattened_reduce(version, 1, 1, &[MaxF32(f32::NAN)], &mut max)?;
+        assert_eq!(min, [MinF32(f32::INFINITY)]);
+        assert_eq!(max, [MaxF32(f32::NEG_INFINITY)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() -> Result<(), crate::ScheduleError> {
     use crate::cpu::execute_flattened_reduce;
     use crate::schedule::{FlattenVersion, FlattenedKernelSet, ScheduleError, TargetModel};

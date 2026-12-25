@@ -1318,6 +1318,14 @@ pub enum FlattenVersion {
     FlatSegmented,
 }
 
+impl FlattenVersion {
+    /// Apply the reduction's order requirements to a shape-based choice.
+    /// Independent rows may still run together when each row must fold in order.
+    pub fn for_reduction<M: crate::worklist::Monoid>(self) -> Self {
+        if M::ALLOW_REGROUPING { self } else { Self::SequentialInner }
+    }
+}
+
 /// Pre-verified Futhark-style multi-version flattening table selecting the optimal
 /// [`FlattenVersion`] at dispatch time without recompilation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1364,8 +1372,8 @@ impl FlattenedKernelSet {
         })
     }
 
-    /// Selects the optimal [`FlattenVersion`] for dynamic problem dimensions `(outer_len, inner_len)`
-    /// on `target`.
+    /// Select a candidate for `(outer_len, inner_len)` on `target`. Before dispatch,
+    /// [`FlattenVersion::for_reduction`] checks whether the operation permits that schedule.
     pub fn select_version(
         &self,
         outer_len: u32,

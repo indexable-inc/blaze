@@ -9,16 +9,21 @@
 
 use crate::math::exp;
 
-/// Associative binary operation with an identity element, enabling deterministic parallel
-/// binary-tree reductions across GPU warps and SIMD lanes.
+/// A reduction with a seed and a binary operation. The default schedule is the
+/// left fold of [`reduce_seq`]. [`reduce_tree`] explicitly requests pairwise grouping.
 pub trait Monoid {
-    /// Identity element satisfying `combine(identity(), x) == x == combine(x, identity())`.
+    /// May an automatic schedule regroup adjacent terms and omit the seed on
+    /// nonempty rows? This requires a pure associative operation and an exact
+    /// identity, including signed zeros and NaNs. Operand order is preserved.
+    const ALLOW_REGROUPING: bool = false;
+
+    /// Initial value of a left fold and result for an empty input.
     fn identity() -> Self;
-    /// Associative combination operator.
+    /// Combine a left value with the next value on its right.
     fn combine(a: Self, b: Self) -> Self;
 }
 
-/// Additive `f32` monoid (`0.0`, `+`).
+/// Floating addition rounds at each step. Even the seed affects the sign of zero.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct AddF32(pub f32);
@@ -35,7 +40,7 @@ impl Monoid for AddF32 {
     }
 }
 
-/// Minimum `f32` monoid (`+inf`, `min`).
+/// Floating minimum from positive infinity. A NaN alone differs from a seeded fold.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MinF32(pub f32);
@@ -52,7 +57,7 @@ impl Monoid for MinF32 {
     }
 }
 
-/// Maximum `f32` monoid (`-inf`, `max`).
+/// Floating maximum from negative infinity. A NaN alone differs from a seeded fold.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MaxF32(pub f32);
@@ -75,6 +80,9 @@ impl Monoid for MaxF32 {
 pub struct AddU32(pub u32);
 
 impl Monoid for AddU32 {
+    // Addition modulo 2^32 is associative with exact identity zero.
+    const ALLOW_REGROUPING: bool = true;
+
     #[inline]
     fn identity() -> Self {
         Self(0)
