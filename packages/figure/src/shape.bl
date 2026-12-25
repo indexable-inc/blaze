@@ -30,17 +30,29 @@ fn seam(start:Vec3, joint:Vec3, end:Vec3, detailed:bool, r:f64, s:f64, flat:f64)
     Seam { a:joint-upper*(0.045*open), b:joint+lower*(0.020+0.043*open),side,r,s,flat }
 }
 
-/// The pole fixes which way a knee or elbow bends. Clamp the reach so
-/// that wrists and ankles stay attached even at full extension.
+// A fixed endpoint leaves one freedom: the hinge moves on a circle in
+// the plane normal to the reach. The pole chooses a point on that circle.
+#[derive(Clone,Copy)]
+type Hinge(axis:Vec3, center:Vec3, radius:f64, end:Vec3)
+
+impl Hinge {
+    fn new(root:Vec3, target:Vec3, upper:f64, lower:f64, reach:f64) -> Self {
+        let axis = (target-root).normalized().unwrap_or(UP);
+        let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
+        let radius = math::sqrt((upper*upper-along*along).max(0.0));
+        Self { axis,center:root+axis*along,radius,end:root+axis*reach }
+    }
+
+    fn plane(self, v:Vec3) -> Vec3 { v-self.axis*v.dot(self.axis) }
+
+    fn at(self, pole:Vec3) -> Vec3 { self.center+unit(self.plane(pole))*self.radius }
+}
+
 fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,Vec3) {
-    let delta = target-root;
-    let reach = delta.length().max(0.05).min(upper+lower-0.005);
+    let reach = (target-root).length().max(0.05).min(upper+lower-0.005);
     if reach<=0.0 { return (root,root); }
-    let axis = delta.normalized().unwrap_or(UP);
-    let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
-    let h = math::sqrt((upper*upper-along*along).max(0.0));
-    let across = unit(pole-axis*pole.dot(axis));
-    (root+(axis*along+across*h), root+axis*reach)
+    let hinge = Hinge::new(root,target,upper,lower,reach);
+    (hinge.at(pole),hinge.end)
 }
 
 
