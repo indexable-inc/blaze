@@ -169,16 +169,15 @@ impl Rig {
         self.part(mut buf,Part { a,b,r,s,color,side:Vec3::new(0.0,1.0,0.0),flat:1.0,kind:figure::Material::Plain });
     }
 
-    // Return the centre of the solved two-handed grip in ship metres. A
+    // Return the solved palm anchors in ship metres. A
     // reach beyond arm length stops at the same place as the drawn palms.
-    fn draw(mut self, mut buf:[Limb], q:Sailor, pose:figure::Pose, hair:figure::HairPose) -> [f32;3] {
+    fn draw(mut self, mut buf:[Limb], q:Sailor, pose:figure::Pose, hair:figure::HairPose) -> [Vec3;2] {
         // Scale the reference skeleton once, in the ship frame. The
         // lens chooses detail but never changes the sailor's height.
         let model = Body { height:figure::HEIGHT, ..q.body };
         let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
         if q.path.left==0 { self.tools(mut buf,q,joints.hands[0],joints.hands[1]); }
-        let grip = (joints.hands[0]+joints.hands[1])*0.5;
-        (self.origin+self.direction(grip)*self.size).to_array().map(|v|v as f32)
+        joints.hands.map(|p| self.origin+self.direction(p)*self.size)
     }
 
     fn fixed(mut self, mut buf:[Limb], a:Vec3, b:Vec3, radius:f64, color:Color) {
