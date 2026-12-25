@@ -38,6 +38,7 @@ fn edge(d: vec2f) -> vec3f {
 const bankHeight = 920.;
 const bankTop = 1.56;
 const bankScale = .046;
+const earthRadius = 6371000.;
 
 fn cloudBillow(uv: vec2f, count: f32) -> f32 {
     let p = uv*count;
@@ -119,7 +120,7 @@ fn weatherOrigin() -> vec2f {
 // Even at sea level a horizontal ray reaches the base about 108 km out.
 fn cloudShell(e: f32) -> vec2f {
     let h = vec2f(1.,bankTop);
-    let scale = bankHeight/6371000.;
+    let scale = bankHeight/earthRadius;
     let rise = h*(2.+h*scale);
     return rise/(sqrt(e*e+rise*scale)+e);
 }
@@ -153,9 +154,17 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
     let e = max(d.z, 0.);
     let s = saturate(dot(d, u.S));
     let storm = smoothstep(.54, 1., u.gale);
-    let haze = exp(-e*mix(23.,9.,storm));
+    // A grazing ray above the apparent horizon travels through more
+    // sunlit air than one ending at sea level. Resolve the transition
+    // over one pixel at the tangent to the same sphere as the clouds.
+    // Spray obscures that contrast in a squall.
+    let dip = sqrt(max(0.,u.eye.z)*(2./earthRadius));
+    let pixel = u.T/max(1.,u.view.y);
+    let visible = smoothstep(-pixel,pixel,d.z+dip);
+    let path = mix(.93,mix(1.48,1.,storm),visible);
+    let haze = exp(-e*mix(35.,9.,storm));
     let blue = mix(vec3f(.021,.155,.52),vec3f(.045,.095,.19),storm);
-    var air = mix(blue, edge(d.xy), haze);
+    var air = mix(blue, edge(d.xy)*path, haze);
     air += vec3f(.038,.062,.11)*(1.-haze)*(1.-e)*(1.-storm);
     air += vec3f(.64,.72,.81)*pow(s,22.)*(1.-.83*storm);
 
@@ -232,7 +241,7 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
     }
     // Approximate the atmosphere to the layer midpoint. Far banks lose
     // contrast first as more air lies between them and the observer.
-    let depth = smoothstep(.005,.016,e)*transmittance((.048+.026*storm)*dot(distance,vec2f(.5)));
+    let depth = smoothstep(.005,.016,e)*transmittance((.039+.035*storm)*dot(distance,vec2f(.5)));
     var k = mix(air,scatter+trans*air,depth);
     let glare = mix(1.,trans,depth);
     k += vec3f(1.43,1.37,1.24)*pow(s,315.)*glare;
