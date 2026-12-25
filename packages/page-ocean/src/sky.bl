@@ -28,7 +28,8 @@ test cloud_shader_uses_one_volume_library_with_a_fixed_ray_budget {
     crate::wgsl(mut out).unwrap();
     assert_eq!(out.matches("fn compress_distance(").count(),1);
     assert_eq!(out.matches("fn filter_width(").count(),1);
-    assert!(out.contains("let width = filter_width("));
+    assert!(out.contains("max(filter_width("));
+    assert!(out.contains("densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth)"));
     assert!(out.contains("compress_distance(axis.x,-shadowCompression)"));
     assert!(out.contains("compress_distance(axis.x,shadowCompression)"));
     assert!(out.contains("let steps = select(8,14,fine>.5);"));
@@ -71,6 +72,7 @@ fn edge(d: vec2f) -> vec3f {
 const bankHeight = 920.;
 const bankTop = 1.68;
 const bankScale = .046;
+const baseSlope = 2.7;
 const earthRadius = 6371000.;
 
 fn cloudBillow(uv: vec2f, count: f32) -> f32 {
@@ -116,13 +118,17 @@ fn cloudBillow(uv: vec2f, count: f32) -> f32 {
 // A cone towards the sun sees only this low-frequency envelope.
 fn cloudEnvelope(q: vec4f, h: f32, storm: f32) -> f32 {
     let top = (q.r-.36)/.56+storm*.48-h;
-    let floorGap = (h-.061)*2.7+.24*(q.g-.53);
+    let floorGap = (h-.061)*baseSlope+.14*(q.g-.53);
     return min(top,floorGap);
 }
 
-fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
+fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32, dh: f32) -> f32 {
     let gap = cloudEnvelope(q,h,storm);
-    let width = filter_width(lod,.032,.020);
+    // Filter both across the footprint and along the segment. The
+    // base crosses 2.7 density units per unit height. A transition
+    // narrower than a segment reveals the separate distance shells.
+    let slope = mix(baseSlope,1.,smoothstep(.07,.21,h));
+    let width = max(filter_width(lod,.060,.026),.72*dh*slope);
     let ceiling = 1.-smoothstep(.89,1.,h);
     // The secondary field cannot move a sample by more than .20.
     // Cells wholly inside or outside the cloud need no second fetch.
@@ -130,7 +136,8 @@ fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
     // Keep the folds smaller than the lobes and the shear within a
     // single lobe. Integer coefficients preserve both tile seams.
     let xy = vec2f(2.*p.x-p.y,p.x+2.*p.y)+h*vec2f(.009,-.012);
-    let curl = textureSampleLevel(weatherMap,tileSampler,xy,lod+.25);
+    // The rotated second section stretches lengths by sqrt(5).
+    let curl = textureSampleLevel(weatherMap,tileSampler,xy,lod+1.161);
     let erosion = .25*(curl.g-.53)+.12*(q.g-.53);
     return smoothstep(-width,width,gap+erosion)*ceiling;
 }
@@ -177,7 +184,7 @@ fn cloudStep(dir: vec2f, distance: vec2f) -> vec2f {
         let h = (f32(j)+.5)*.125;
         let point = origin+h*stepXY;
         let column = textureSampleLevel(weatherMap,tileSampler,point,lod);
-        mass += densityAt(column,point,h,storm,lod);
+        mass += densityAt(column,point,h,storm,lod,.125);
     }
     let beam = transmittance(mass*(.4275/(u.S.z+.19)));
     return vec4f(beam,0.,0.,1.);
@@ -246,7 +253,7 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
         let span = length(stepXY*texels)/f32(steps);
         // Beyond the point where a segment spans a whole tuft, resolve
         // banks instead of repeating individual highlights on the horizon.
-        let footprint = span*mix(.13,.55,smoothstep(12.,34.,span));
+        let footprint = span*mix(.17,.55,smoothstep(12.,34.,span));
         let lod = max(1.-fine,log2(max(1.,footprint)));
         for(var j=0; j<steps; j++) {
             let lo = max(distance.x,next);
@@ -257,7 +264,7 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
             let h = (.5*(lo+hi)-distance.x)*inverseDepth;
             let point = origin+h*stepXY;
             let column = textureSampleLevel(weatherMap,tileSampler,point,lod);
-            let density = densityAt(column,point,h,storm,lod);
+            let density = densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth);
             if density<.003 { continue; }
             // Aperture grows with the distance travelled towards the
             // sun, independently of the view ray's slant through the bank.
