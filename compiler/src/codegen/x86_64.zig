@@ -19,6 +19,7 @@ const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const assert = std.debug.assert;
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -196,7 +197,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
     if (x.op == .shl or x.op == .lsr or x.op == .asr or x.op == .ror or x.op == .ror32) {
         if (x.op == .asr) try scalar.signed(c, x);
         const mask: u8 = if (x.ty == .u16) 15 else 63;
-        std.debug.assert(x.op != .ror32 or x.ty == .u64);
+        assert(x.op != .ror32 or x.ty == .u64);
         if (c.f.insts.items(.op)[x.rhs] == .const_u64) {
             const k: u8 = @intCast(c.f.constValueAt(x.rhs) & mask);
             // A rotation of the low half still clears the other.
@@ -379,6 +380,7 @@ fn compileFunction(
     a: Allocator,
     f: *const ssa.Function,
     mode: CodegenMode,
+    callee_clobbers: ?[]const u32,
     result: *image.FunctionCode,
     trace: ?*@import("../ir/explain.zig").Trace,
 ) CodegenError!u32 {
@@ -406,6 +408,7 @@ fn compileFunction(
         .f = if (homes) |*h| h else f,
         .mode = mode,
         .strict = mode.isSfi(),
+        .callee_clobbers = callee_clobbers,
         .refs = &result.refs,
         .landings = &result.landings,
     };
@@ -426,6 +429,11 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
     return compileStored(a, m, mode, null);
 }
 
+pub fn compileFullAbi(a: Allocator, m: *const ssa.Module, mode: CodegenMode) CodegenError!CompiledModule {
+    try regalloc_check.signatures(m);
+    return image.compileFullAbi(a, m, mode, compileFunction);
+}
+
 pub fn compileStored(
     a: Allocator,
     m: *const ssa.Module,
@@ -437,6 +445,7 @@ pub fn compileStored(
 }
 
 const common = @import("common.zig");
+const regalloc = @import("regalloc.zig");
 const Loc = common.Loc;
 const tables = @import("unwind_tables.zig");
 
@@ -449,8 +458,9 @@ fn ArchConfig(comptime win: bool) type {
         pub const LINK_REGISTER = false;
         pub const THREAD_LOST: ?u16 = null;
 
-        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
-            return false;
+        /// All vector operations except `cas128` use only scratch GPRs (`rax`, `r10`, `r11`).
+        pub fn vectorKeepsWords(op: ?ssa.VectorOp) bool {
+            return if (op) |x| x != .cas128 else false;
         }
 
         pub const REMAT_CONSTANTS = false;
@@ -459,8 +469,8 @@ fn ArchConfig(comptime win: bool) type {
             return false;
         }
 
-        /// The code around a call does not do it yet.
-        pub const SAVES = false;
+        /// Whether the back end saves live caller-saved registers around calls.
+        pub const SAVES = true;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = math.maxInt(u24);
 
@@ -474,11 +484,19 @@ fn ArchConfig(comptime win: bool) type {
 
         pub const MAX_REGS = 16;
         pub const ARG_REGS: []const u5 = row.gp;
+        pub const RESULT_REGS: []const u5 = row.result_gp;
         // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
         pub const CALLER_REGS: []const u5 = if (win) &.{ 8, 9 } else &.{ 7, 6, 8, 9 };
-        // Indexed sandbox accesses use r15 even in native mode.
-        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+        // Indexed sandbox accesses read r15; only native leaf functions without SFI accesses allocate it.
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14, 15 };
+        const CALLEE_REGS_NATIVE_NO_R15: []const u5 = &.{ 3, 12, 13, 14 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
+
+        pub fn calleeRegs(func: *const ssa.Function, mode: @This().CodegenMode) []const u5 {
+            if (mode.isSfi()) return CALLEE_REGS_SFI;
+            return if (check.canUseR15(func)) CALLEE_REGS_NATIVE else CALLEE_REGS_NATIVE_NO_R15;
+        }
+
         comptime {
             const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
             if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) {
@@ -508,6 +526,7 @@ const Lower = struct {
     f: *const ssa.Function,
     strict: bool,
     mode: CodegenMode,
+    callee_clobbers: ?[]const u32 = null,
     use_count: []const u32 = &.{},
     counts: []Scan = &.{},
     /// Of the first saved register from RBP, which realigning SP leaves where the unwinder finds it.
@@ -522,6 +541,7 @@ const Lower = struct {
     frame: i32 = 0,
     alignment: u32 = 16,
     saves: []const u5 = &.{},
+    call_saves: []const regalloc.Save = &.{},
     /// Vector registers that the caller keeps and that some call here may change.
     vector_saves: u16 = 0,
     fuel: bool = false,
@@ -582,16 +602,22 @@ const Lower = struct {
         return if (c.target() == .win64) c.allocate(Win) else c.allocate(Config);
     }
 
+    fn ipraMasks(c: *const Lower) ?[]const u32 {
+        return if (c.target() == c.system()) c.callee_clobbers else null;
+    }
+
     fn allocate(c: *Lower, comptime Arch: type) !void {
-        const ra = @import("regalloc.zig").For(Arch);
+        const ra = regalloc.For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
         const kind: CodegenMode = if (c.strict) .sfi_x86_64_v1_strict else .native;
-        const split = try @import("splits.zig").For(ra).run(c.tmp, c.f, kind, &.{});
+        const split = try @import("splits.zig").For(ra).run(c.tmp, c.f, kind, c.ipraMasks());
         if (split.map.len != 0) try c.follow(split.plan.func, split.map);
         allocation.* = try ra.settle(c.tmp, split.plan, kind);
         // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
-        // registers that a Win64 function keeps for its caller.
+        // registers that a Win64 function keeps for its caller. Compute outgoing space from each
+        // callee's convention so a SysV caller passing 5+ args to a Win64 callee never overlaps saves.
         var home: u32 = 0;
+        var outgoing_total: u32 = allocation.outgoing_bytes;
         var lost: struct { gp: u32, fp: u32 } = if (c.has_syscall)
             .{ .gp = ssa.convention.of(.sysv).clobbers.gp, .fp = 0 }
         else
@@ -600,13 +626,18 @@ const Lower = struct {
             if (op == .call or op == .call_indirect) {
                 const callee = c.callRow(i);
                 home = @max(home, callee.shadow);
+                const all = c.f.callArgsOf(i);
+                const pair = c.f.insts.items(.ty)[i].isPair();
+                const args = if (pair and all.len != 0) all[1..] else all;
+                outgoing_total = @max(outgoing_total, common.alignUp(try scalar.outgoingEnd(c, args, callee), 16));
                 lost.gp |= callee.clobbers.gp;
                 lost.fp |= callee.clobbers.fp;
             }
         }
+        outgoing_total = @max(outgoing_total, home + allocation.outgoing_bytes);
         lost.gp &= ~c.row().clobbers.gp;
         lost.fp &= ~c.row().clobbers.fp;
-        var extra = home;
+        var extra = outgoing_total - allocation.outgoing_bytes;
         while (lost.gp != 0) : (lost.gp &= lost.gp - 1) {
             allocation.saved_callee[allocation.saved_callee_len] = @intCast(@ctz(lost.gp));
             allocation.saved_callee_len += 1;
@@ -614,16 +645,10 @@ const Lower = struct {
         }
         extra = mem.alignForward(u32, extra, 16) + @as(u32, @popCount(lost.fp)) * 16;
         c.vector_saves = @intCast(lost.fp);
-        // The allocator aligns objects relative to the first local. Align
-        // that origin too, after outgoing arguments and saved registers.
+        // The allocator aligns stack objects relative to `locals_base`. Align that origin too.
         if (c.alignment > 16) {
-            for (allocation.locs) |loc| {
-                if (loc.tag == .stack_obj) {
-                    const origin = loc.val + extra;
-                    extra += mem.alignForward(u32, origin, c.alignment) - origin;
-                    break;
-                }
-            }
+            const origin = allocation.locals_base + extra;
+            extra += mem.alignForward(u32, origin, c.alignment) - origin;
         }
         // Only the top of the frame lies at a known distance from RBP once SP is realigned.
         const saves = @as(u32, @intCast(allocation.saved_callee_len)) * 8;
@@ -633,6 +658,9 @@ const Lower = struct {
         if (extra != 0) {
             for (allocation.locs) |*loc| {
                 if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
+            }
+            for (allocation.saves) |*save| {
+                if (save.place.tag == .spill) save.place.val += extra;
             }
         }
         for (c.f.insts.items(.op), 0..) |op, i| {
@@ -647,12 +675,13 @@ const Lower = struct {
         }
         c.save_base = @as(
             i32,
-            @intCast(if (top != 0) frame - top else home + allocation.outgoing_bytes),
+            @intCast(if (top != 0) frame - top else outgoing_total),
         ) - @as(i32, @intCast(frame));
-        c.vector_base = home + allocation.outgoing_bytes + saves;
+        c.vector_base = outgoing_total + saves;
         c.use_count = allocation.use_count;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
+        c.call_saves = allocation.saves;
         c.frame = @intCast(frame);
     }
 
@@ -848,322 +877,31 @@ const Lower = struct {
                         .own = lowering.ownConstant(inst_index),
                     });
                 }
-                if (lowering.counts.len != 0) switch (lowering.counts[inst_index]) {
-                    .ordinary => {},
-                    .dead => continue,
-                    .count => |scan| {
-                        try emitCount(lowering, scan);
-                        try lowering.emitMove(lowering.loc[inst_index], register(.rax));
-                        continue;
-                    },
-                    .swap => |word| {
-                        try lowering.read(word.src, .rax);
-                        try machine_code.appendSlice(a, if (word.wide) "\x48\x0f\xc8" else "\x0f\xc8"); // bswap
-                        try lowering.emitMove(lowering.loc[inst_index], register(.rax));
-                        continue;
-                    },
-                };
-                if (ssa_inst.ty.isVector() or (lowering.strict and (ssa_inst.ty == .u16 or ssa_inst.ty.isFloat()))) {
-                    return error.UnsupportedOp;
-                }
-                if (!lowering.strict and
-                    lowering.use_count[inst_index] == 1 and
-                    inst_index + 1 < blk.inst_end and
-                    lowering.f.insts.items(.op)[inst_index + 1] == .branch and
-                    lowering.f.insts.items(.lhs)[inst_index + 1] == inst_index)
-                {
-                    fused = condition(ssa_inst.op);
-                    if (fused != null) {
-                        try lowering.read(ssa_inst.lhs, .rax);
-                        try lowering.read(ssa_inst.rhs, .r10);
-                        try scalar.signed(lowering, ssa_inst);
-                        try enc.cmpReg64(machine_code, a, .rax, .r10);
-                        continue;
-                    }
-                    fused = try floats.compare(lowering, ssa_inst);
-                    if (fused != null) continue;
-                }
-                // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
-                if (ssa_inst.op == .copy and ssa_inst.ty != .u16) {
-                    if (lowering.loc[inst_index].tag != .none) {
-                        try lowering.emitMove(lowering.loc[inst_index], lowering.loc[ssa_inst.lhs]);
-                    }
-                    continue;
-                }
-                const selected = if (lowering.strict)
-                    arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
-                else
-                    machine.get(@intCast(inst_index));
-                if (selected.op == .fp) {
-                    if (lowering.strict) return error.UnsupportedOp;
-                    try floats.arithmetic(lowering, selected);
-                } else if (selected.op != .expand) {
-                    try emitAlu(lowering, selected);
-                } else switch (ssa_inst.op) {
-                    .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
-                    .jump => try lowering.edge(block_id, ssa_inst.aux),
-                    .unwind => {
-                        if (lowering.strict) return error.UnsupportedOp;
-                        try lowering.carry(block_id, ssa_inst.aux);
-                        // A landing pad costs a returning call nothing.
-                        if (ssa_inst.aux != block_id + 1) try lowering.hop(ssa_inst.aux);
-                    },
-                    // The unwinder put it in rax, where a result is stored from below.
-                    .caught => {},
-                    .branch => {
-                        var unordered_false: ?usize = null;
-                        if (fused) |cc| {
-                            // UCOMISD sets parity on unordered. NaN != x
-                            // skips JE, while NaN == x takes the false edge.
-                            switch (lowering.f.insts.items(.op)[ssa_inst.lhs]) {
-                                .fcmp_eq => {
-                                    try enc.jccRel32(machine_code, a, .p, 0);
-                                    unordered_false = machine_code.items.len;
-                                },
-                                .fcmp_ne => try enc.jccRel8(machine_code, a, .p, 6),
-                                else => {},
-                            }
-                            try enc.jccRel32(machine_code, a, @fromBackingInt(@backingInt(cc) ^ 1), 0);
-                            fused = null;
-                        } else {
-                            try lowering.read(ssa_inst.lhs, .rax);
-                            try enc.testReg64(machine_code, a, .rax, .rax);
-                            try enc.jccRel32(machine_code, a, .e, 0);
-                        }
-                        const end = machine_code.items.len;
-                        try lowering.edge(block_id, ssa_inst.rhs);
-                        try patch(machine_code, end, machine_code.items.len);
-                        if (unordered_false) |site| try patch(machine_code, site, machine_code.items.len);
-                        try lowering.edge(block_id, ssa_inst.aux);
-                    },
-                    .trap => try machine_code.appendSlice(a, "\x0f\x0b"),
-                    .ret => {
-                        // Its call jumped already. Without the call right before it, the frame would grow.
-                        if (ssa_inst.rhs == ssa.TAIL) {
-                            if (inst_index == 0 or !lowering.f.tailCall(inst_index - 1)) return error.TailCallLost;
-                            continue;
-                        }
-                        if (lowering.f.ret_type.isPair()) {
-                            if (lowering.strict or
-                                lowering.f.ret_type.parts() != 2 or
-                                !lowering.f.pairSlot(ssa_inst.lhs, lowering.f.ret_type))
-                            {
-                                return error.UnsupportedOp;
-                            }
-                            const slot = lowering.loc[ssa_inst.lhs];
-                            if (slot.tag != .stack_obj) return error.UnsupportedOp;
-                            if (lowering.f.ret_type != .pair64) {
-                                if (lowering.row().records == .integer) return error.UnsupportedOp;
-                                try scalar.returnPair(lowering, lowering.f.ret_type, slot.val);
-                            } else {
-                                try enc.loadRsp64(machine_code, a, .rax, @intCast(slot.val));
-                                try enc.loadRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
-                                if (lowering.row().wide_result == .vector) {
-                                    try scalar.toXmm(lowering, 0, .f64);
-                                    try machine_code.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
-                                }
-                            }
-                        } else if (ssa_inst.lhs != ssa.NONE) try lowering.read(ssa_inst.lhs, .rax);
-                        if (lowering.f.ret_type.isFloat()) try scalar.toXmm(lowering, 0, lowering.f.ret_type);
-                        try lowering.finish();
-                    },
-                    .load8,
-                    .load16,
-                    .load32,
-                    .load64,
-                    .store8,
-                    .store16,
-                    .store32,
-                    .store64,
-                    .sfi_load8,
-                    .sfi_load64,
-                    .sfi_store8,
-                    .sfi_store64,
-                    => try memoryOp(lowering, ssa_inst),
-                    .fcmp_eq,
-                    .fcmp_ne,
-                    .fcmp_lt,
-                    .fcmp_le,
-                    .reinterpret,
-                    .float_resize,
-                    .u64_to_f64,
-                    .i64_to_f64,
-                    .f64_to_u64,
-                    .f64_to_i64,
-                    => if (lowering.strict) return error.UnsupportedOp else try floats.emit(lowering, ssa_inst),
-                    .adds_c, .subs_b, .atomic_fence => if (lowering.strict)
-                        return error.UnsupportedOp
-                    else
-                        try ops.emit(lowering, ssa_inst),
-                    .atomic_load,
-                    .atomic_store,
-                    .atomic_rmw_add,
-                    .atomic_rmw_sub,
-                    .atomic_rmw_xchg,
-                    .atomic_rmw_and,
-                    .atomic_rmw_or,
-                    .atomic_rmw_xor,
-                    .atomic_cas,
-                    .memchr,
-                    => if (lowering.strict)
-                        return error.UnconfinedMemForbiddenInSfi
-                    else
-                        try ops.emit(lowering, ssa_inst),
-                    .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
-                        if (lowering.strict) return error.UnsupportedOp;
-                        // The address of an import is in a slot that the loader or the JIT fills.
-                        if (ssa_inst.op == .extern_addr) {
-                            try enc.loadRipRel32(machine_code, a, .rax, 0);
-                        } else {
-                            try enc.leaRipRel32(machine_code, a, .rax, 0);
-                        }
-                        const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
-                        try lowering.refs.append(a, switch (ssa_inst.op) {
-                            .global_addr => .{ .global = .{
-                                .word_idx = code_offset - 4,
-                                .target = .{ .global = ssa_inst.lhs },
-                                .rd = 0,
-                            } },
-                            .extern_addr => .{ .external = .{
-                                .word_idx = code_offset - 4,
-                                .sym_id = ssa_inst.lhs,
-                                .rd = 0,
-                            } },
-                            .str_ptr => .{ .data = .{
-                                .word_idx = code_offset - 4,
-                                .rodata_offset = ssa_inst.lhs,
-                                .rd = 0,
-                            } },
-                            .fn_ptr => .{ .function = .{
-                                .word_idx = code_offset - 4,
-                                .target_fn = ssa_inst.aux,
-                                .rd = 0,
-                            } },
-                            else => unreachable,
-                        });
-                    },
-                    .thread_addr => {
-                        if (lowering.strict) return error.UnsupportedOp;
-                        const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
-                        try machine_code.appendNTimes(a, 0x90, image.thread_site); // NOP
-                        try lowering.refs.append(a, .{ .global = .{
-                            .word_idx = code_offset,
-                            .target = .{ .thread = ssa_inst.lhs },
-                            .rd = 0,
-                        } });
-                    },
-                    .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
-                    .call, .call_indirect, .syscall, .vector => {
-                        const all = lowering.f.callArgsOf(inst_index);
-                        const pair = ssa_inst.ty.isPair();
-                        if (pair and
-                            (ssa_inst.op == .syscall or
-                                ssa_inst.ty.parts() != 2 or
-                                all.len == 0 or
-                                !lowering.f.pairSlot(all[0], ssa_inst.ty)))
-                        {
-                            return error.UnsupportedOp;
-                        }
-                        const args = all[@intFromBool(pair)..];
-                        if (ssa_inst.op == .syscall or ssa_inst.op == .vector) {
-                            if (ssa_inst.op == .syscall and ssa_inst.aux == ssa.SMULH) {
-                                if (args.len != 2) return error.UnsupportedOp;
-                                try lowering.read(args[0], .rax);
-                                try lowering.read(args[1], .r10);
-                                try enc.imulWideReg64(machine_code, a, .r10);
-                                try lowering.emitMove(lowering.loc[inst_index], register(.rdx));
-                                continue;
-                            }
-                            if (ssa.Neon.decode(ssa_inst.aux)) |op| {
-                                try floats.vector(lowering, op, ssa_inst.aux, args);
-                                if (ssa_inst.ty != .void) {
-                                    try lowering.emitMove(lowering.loc[inst_index], register(.rax));
-                                }
-                                continue;
-                            }
-                            if (ssa_inst.op == .vector) return error.UnsupportedOp;
-                        }
-                        if (ssa_inst.op == .call_indirect) try lowering.read(ssa_inst.aux, .r11);
-                        const called = lowering.callRow(inst_index);
-                        // A callee type names the convention or that there are unnamed arguments, not both.
-                        const variadic = ssa_inst.op == .call_indirect and
-                            (lowering.f.insts.items(.ty)[ssa_inst.aux] == .variadic_ptr or
-                                lowering.f.callConvention(inst_index) != .system);
-                        try scalar.arguments(
-                            lowering,
-                            args,
-                            if (ssa_inst.op == .syscall) ssa.convention.of(.sysv) else called,
-                            ssa_inst.op == .syscall,
-                            variadic,
+                const call_saves = regalloc.Save.atInst(lowering.call_saves, @intCast(inst_index));
+                for (call_saves) |save| {
+                    if (save.store) {
+                        assert(save.place.tag == .spill);
+                        assert(save.place.val + 8 <= @as(u32, @intCast(lowering.frame)));
+                        try enc.storeRsp64(
+                            machine_code,
+                            a,
+                            @fromBackingInt(@intCast(save.register)),
+                            @intCast(save.place.val),
                         );
-                        if (ssa_inst.op != .syscall and lowering.f.tailCall(inst_index)) {
-                            // `become`: the frame is undone, and the callee returns to this function's caller. An
-                            // argument on the stack would lie in the frame.
-                            if (pair or variadic or lowering.strict or scalar.stacked(lowering, args, called)) {
-                                return error.TailCallLost;
-                            }
-                            try lowering.undo();
-                            if (ssa_inst.op == .call_indirect) {
-                                try enc.jmpReg64(machine_code, a, .r11);
-                            } else {
-                                try enc.jmpRel32(machine_code, a, 0);
-                                const code_offset = math.cast(u32, machine_code.items.len) orelse
-                                    return error.BranchOutOfRange;
-                                try lowering.refs.append(a, .{ .call = .{
-                                    .word_idx = code_offset - 4,
-                                    .callee = ssa_inst.aux,
-                                } });
-                            }
-                            continue;
-                        }
-                        if (ssa_inst.op == .syscall) {
-                            try enc.movImm32(machine_code, a, .rax, ssa_inst.aux);
-                            try enc.syscall(machine_code, a);
-                        } else if (ssa_inst.op == .call_indirect) {
-                            try enc.callReg64(machine_code, a, .r11);
-                        } else {
-                            try enc.callRel32(machine_code, a, 0);
-                            const code_offset = math.cast(u32, machine_code.items.len) orelse
-                                return error.BranchOutOfRange;
-                            try lowering.refs.append(a, .{ .call = .{
-                                .word_idx = code_offset - 4,
-                                .callee = ssa_inst.aux,
-                                .site = @intCast(inst_index),
-                            } });
-                        }
-                        if (lowering.f.unwinds(inst_index)) {
-                            try lowering.landings.append(
-                                a,
-                                .of(
-                                    lowering.f,
-                                    inst_index,
-                                    math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange,
-                                ),
-                            );
-                        }
-                        if (pair) {
-                            const slot = lowering.loc[all[0]];
-                            if (slot.tag != .stack_obj) return error.UnsupportedOp;
-                            if (ssa_inst.ty != .pair64) {
-                                if (called.records == .integer) return error.UnsupportedOp;
-                                try scalar.receivePair(lowering, ssa_inst.ty, slot.val);
-                                continue;
-                            }
-                            if (called.wide_result == .vector) {
-                                try scalar.fromXmm(lowering, 0, .f64);
-                                try machine_code.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
-                            }
-                            try enc.storeRsp64(machine_code, a, .rax, @intCast(slot.val));
-                            try enc.storeRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
-                            continue;
-                        }
-                        if (ssa_inst.ty.isFloat()) try scalar.fromXmm(lowering, 0, ssa_inst.ty);
-                    },
-                    else => try instruction(lowering, inst_index, ssa_inst),
+                    }
                 }
-                if (ssa_inst.op.producesValue()) {
-                    if (ssa_inst.ty == .u16) try scalar.narrow(lowering);
-                    try lowering.emitMove(lowering.loc[inst_index], register(.rax));
+                try lowering.emitInst(&machine, block_id, blk.inst_end, inst_index, ssa_inst, &fused);
+                for (call_saves) |save| {
+                    if (save.load) {
+                        assert(save.place.tag == .spill);
+                        assert(save.place.val + 8 <= @as(u32, @intCast(lowering.frame)));
+                        try enc.loadRsp64(
+                            machine_code,
+                            a,
+                            @fromBackingInt(@intCast(save.register)),
+                            @intCast(save.place.val),
+                        );
+                    }
                 }
             }
         }
@@ -1179,6 +917,7 @@ const Lower = struct {
                 lowering.f,
                 if (lowering.strict) .strict else if (lowering.mode == .native_windows) .win64 else .sysv,
                 lowering.loc,
+                lowering.ipraMasks(),
                 lowering.refs.items,
                 .{
                     .code = machine_code.items,
@@ -1193,6 +932,359 @@ const Lower = struct {
                 trace,
             );
         }
+    }
+
+    fn emitInst(
+        lowering: *Lower,
+        machine: *const mir.MFunc,
+        block_id: usize,
+        inst_end: u32,
+        inst_index: usize,
+        ssa_inst: ssa.Inst,
+        fused: *?Cond,
+    ) CodegenError!void {
+        const machine_code = lowering.b;
+        const a = lowering.a;
+        if (lowering.counts.len != 0) switch (lowering.counts[inst_index]) {
+            .ordinary => {},
+            .dead => return,
+            .count => |scan| {
+                try emitCount(lowering, scan);
+                try lowering.emitMove(lowering.loc[inst_index], register(.rax));
+                return;
+            },
+            .swap => |word| {
+                try lowering.read(word.src, .rax);
+                try machine_code.appendSlice(a, if (word.wide) "\x48\x0f\xc8" else "\x0f\xc8"); // bswap
+                try lowering.emitMove(lowering.loc[inst_index], register(.rax));
+                return;
+            },
+        };
+        if (ssa_inst.ty.isVector() or (lowering.strict and (ssa_inst.ty == .u16 or ssa_inst.ty.isFloat()))) {
+            return error.UnsupportedOp;
+        }
+        if (!lowering.strict and
+            lowering.use_count[inst_index] == 1 and
+            inst_index + 1 < inst_end and
+            lowering.f.insts.items(.op)[inst_index + 1] == .branch and
+            lowering.f.insts.items(.lhs)[inst_index + 1] == inst_index)
+        {
+            fused.* = condition(ssa_inst.op);
+            if (fused.* != null) {
+                try lowering.read(ssa_inst.lhs, .rax);
+                try lowering.read(ssa_inst.rhs, .r10);
+                try scalar.signed(lowering, ssa_inst);
+                try enc.cmpReg64(machine_code, a, .rax, .r10);
+                return;
+            }
+            fused.* = try floats.compare(lowering, ssa_inst);
+            if (fused.* != null) return;
+        }
+        // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
+        if (ssa_inst.op == .copy and ssa_inst.ty != .u16) {
+            if (lowering.loc[inst_index].tag != .none) {
+                try lowering.emitMove(lowering.loc[inst_index], lowering.loc[ssa_inst.lhs]);
+            }
+            return;
+        }
+        const selected = if (lowering.strict)
+            arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
+        else
+            machine.get(@intCast(inst_index));
+        if (selected.op == .fp) {
+            if (lowering.strict) return error.UnsupportedOp;
+            try floats.arithmetic(lowering, selected);
+        } else if (selected.op != .expand) {
+            try emitAlu(lowering, selected);
+        } else switch (ssa_inst.op) {
+            .block, .param, .nop, .argument_area, .stack_alloc, .phi => return,
+            .jump, .unwind, .branch, .trap, .ret => return lowering.emitControl(block_id, inst_index, ssa_inst, fused),
+            // The unwinder put it in rax, where a result is stored from below.
+            .caught => {},
+            .load8,
+            .load16,
+            .load32,
+            .load64,
+            .store8,
+            .store16,
+            .store32,
+            .store64,
+            .sfi_load8,
+            .sfi_load64,
+            .sfi_store8,
+            .sfi_store64,
+            => try memoryOp(lowering, ssa_inst),
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
+            .reinterpret,
+            .float_resize,
+            .u64_to_f64,
+            .i64_to_f64,
+            .f64_to_u64,
+            .f64_to_i64,
+            => if (lowering.strict) return error.UnsupportedOp else try floats.emit(lowering, ssa_inst),
+            .adds_c, .subs_b, .atomic_fence => if (lowering.strict)
+                return error.UnsupportedOp
+            else
+                try ops.emit(lowering, ssa_inst),
+            .atomic_load,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_cas,
+            .memchr,
+            => if (lowering.strict)
+                return error.UnconfinedMemForbiddenInSfi
+            else
+                try ops.emit(lowering, ssa_inst),
+            .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
+                if (lowering.strict) return error.UnsupportedOp;
+                // The address of an import is in a slot that the loader or the JIT fills.
+                if (ssa_inst.op == .extern_addr) {
+                    try enc.loadRipRel32(machine_code, a, .rax, 0);
+                } else {
+                    try enc.leaRipRel32(machine_code, a, .rax, 0);
+                }
+                const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
+                try lowering.refs.append(a, switch (ssa_inst.op) {
+                    .global_addr => .{ .global = .{
+                        .word_idx = code_offset - 4,
+                        .target = .{ .global = ssa_inst.lhs },
+                        .rd = 0,
+                    } },
+                    .extern_addr => .{ .external = .{
+                        .word_idx = code_offset - 4,
+                        .sym_id = ssa_inst.lhs,
+                        .rd = 0,
+                    } },
+                    .str_ptr => .{ .data = .{
+                        .word_idx = code_offset - 4,
+                        .rodata_offset = ssa_inst.lhs,
+                        .rd = 0,
+                    } },
+                    .fn_ptr => .{ .function = .{
+                        .word_idx = code_offset - 4,
+                        .target_fn = ssa_inst.aux,
+                        .rd = 0,
+                    } },
+                    else => unreachable,
+                });
+            },
+            .thread_addr => {
+                if (lowering.strict) return error.UnsupportedOp;
+                const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
+                try machine_code.appendNTimes(a, 0x90, image.thread_site); // NOP
+                try lowering.refs.append(a, .{ .global = .{
+                    .word_idx = code_offset,
+                    .target = .{ .thread = ssa_inst.lhs },
+                    .rd = 0,
+                } });
+            },
+            .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
+            .call, .call_indirect, .syscall, .vector => {
+                if (!try lowering.emitCall(inst_index, ssa_inst)) return;
+            },
+            else => try instruction(lowering, inst_index, ssa_inst),
+        }
+        if (ssa_inst.op.producesValue()) {
+            if (ssa_inst.ty == .u16) try scalar.narrow(lowering);
+            try lowering.emitMove(lowering.loc[inst_index], register(.rax));
+        }
+    }
+
+    fn emitControl(
+        lowering: *Lower,
+        block_id: usize,
+        inst_index: usize,
+        ssa_inst: ssa.Inst,
+        fused: *?Cond,
+    ) CodegenError!void {
+        const machine_code = lowering.b;
+        const a = lowering.a;
+        switch (ssa_inst.op) {
+            .jump => try lowering.edge(block_id, ssa_inst.aux),
+            .unwind => {
+                if (lowering.strict) return error.UnsupportedOp;
+                try lowering.carry(block_id, ssa_inst.aux);
+                // A landing pad costs a returning call nothing.
+                if (ssa_inst.aux != block_id + 1) try lowering.hop(ssa_inst.aux);
+            },
+            .branch => {
+                var unordered_false: ?usize = null;
+                if (fused.*) |cc| {
+                    // UCOMISD sets parity on unordered. NaN != x
+                    // skips JE, while NaN == x takes the false edge.
+                    switch (lowering.f.insts.items(.op)[ssa_inst.lhs]) {
+                        .fcmp_eq => {
+                            try enc.jccRel32(machine_code, a, .p, 0);
+                            unordered_false = machine_code.items.len;
+                        },
+                        .fcmp_ne => try enc.jccRel8(machine_code, a, .p, 6),
+                        else => {},
+                    }
+                    try enc.jccRel32(machine_code, a, @fromBackingInt(@backingInt(cc) ^ 1), 0);
+                    fused.* = null;
+                } else {
+                    try lowering.read(ssa_inst.lhs, .rax);
+                    try enc.testReg64(machine_code, a, .rax, .rax);
+                    try enc.jccRel32(machine_code, a, .e, 0);
+                }
+                const end = machine_code.items.len;
+                try lowering.edge(block_id, ssa_inst.rhs);
+                try patch(machine_code, end, machine_code.items.len);
+                if (unordered_false) |site| try patch(machine_code, site, machine_code.items.len);
+                try lowering.edge(block_id, ssa_inst.aux);
+            },
+            .trap => try machine_code.appendSlice(a, "\x0f\x0b"),
+            .ret => {
+                // Its call jumped already. Without the call right before it, the frame would grow.
+                if (ssa_inst.rhs == ssa.TAIL) {
+                    if (inst_index == 0 or !lowering.f.tailCall(inst_index - 1)) return error.TailCallLost;
+                    return;
+                }
+                if (lowering.f.ret_type.isPair()) {
+                    if (lowering.strict or
+                        lowering.f.ret_type.parts() != 2 or
+                        !lowering.f.pairSlot(ssa_inst.lhs, lowering.f.ret_type))
+                    {
+                        return error.UnsupportedOp;
+                    }
+                    const slot = lowering.loc[ssa_inst.lhs];
+                    if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                    if (lowering.f.ret_type != .pair64) {
+                        if (lowering.row().records == .integer) return error.UnsupportedOp;
+                        try scalar.returnPair(lowering, lowering.f.ret_type, slot.val);
+                    } else {
+                        try enc.loadRsp64(machine_code, a, .rax, @intCast(slot.val));
+                        try enc.loadRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
+                        if (lowering.row().wide_result == .vector) {
+                            try scalar.toXmm(lowering, 0, .f64);
+                            try machine_code.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
+                        }
+                    }
+                } else if (ssa_inst.lhs != ssa.NONE) try lowering.read(ssa_inst.lhs, .rax);
+                if (lowering.f.ret_type.isFloat()) try scalar.toXmm(lowering, 0, lowering.f.ret_type);
+                try lowering.finish();
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Emits a call, syscall, or vector intrinsic. Returns true when `rax` should be stored into `loc[inst_index]`.
+    fn emitCall(lowering: *Lower, inst_index: usize, ssa_inst: ssa.Inst) CodegenError!bool {
+        const machine_code = lowering.b;
+        const a = lowering.a;
+        const all = lowering.f.callArgsOf(inst_index);
+        const pair = ssa_inst.ty.isPair();
+        if (pair and
+            (ssa_inst.op == .syscall or
+                ssa_inst.ty.parts() != 2 or
+                all.len == 0 or
+                !lowering.f.pairSlot(all[0], ssa_inst.ty)))
+        {
+            return error.UnsupportedOp;
+        }
+        const args = all[@intFromBool(pair)..];
+        if (ssa_inst.op == .syscall or ssa_inst.op == .vector) {
+            if (ssa_inst.op == .syscall and ssa_inst.aux == ssa.SMULH) {
+                if (args.len != 2) return error.UnsupportedOp;
+                try lowering.read(args[0], .rax);
+                try lowering.read(args[1], .r10);
+                try enc.imulWideReg64(machine_code, a, .r10);
+                try lowering.emitMove(lowering.loc[inst_index], register(.rdx));
+                return false;
+            }
+            if (ssa.Neon.decode(ssa_inst.aux)) |op| {
+                try floats.vector(lowering, op, ssa_inst.aux, args);
+                if (ssa_inst.ty != .void) {
+                    try lowering.emitMove(lowering.loc[inst_index], register(.rax));
+                }
+                return false;
+            }
+            if (ssa_inst.op == .vector) return error.UnsupportedOp;
+        }
+        if (ssa_inst.op == .call_indirect) try lowering.read(ssa_inst.aux, .r11);
+        const called = lowering.callRow(inst_index);
+        // A callee type names the convention or that there are unnamed arguments, not both.
+        const variadic = ssa_inst.op == .call_indirect and
+            (lowering.f.insts.items(.ty)[ssa_inst.aux] == .variadic_ptr or
+                lowering.f.callConvention(inst_index) != .system);
+        try scalar.arguments(
+            lowering,
+            args,
+            if (ssa_inst.op == .syscall) ssa.convention.of(.sysv) else called,
+            ssa_inst.op == .syscall,
+            variadic,
+        );
+        if (ssa_inst.op != .syscall and lowering.f.tailCall(inst_index)) {
+            // `become`: the frame is undone, and the callee returns to this function's caller. An
+            // argument on the stack would lie in the frame.
+            if (pair or variadic or lowering.strict or try scalar.stacked(lowering, args, called)) {
+                return error.TailCallLost;
+            }
+            assert(regalloc.Save.atInst(lowering.call_saves, @intCast(inst_index)).len == 0);
+            try lowering.undo();
+            if (ssa_inst.op == .call_indirect) {
+                try enc.jmpReg64(machine_code, a, .r11);
+            } else {
+                try enc.jmpRel32(machine_code, a, 0);
+                const code_offset = math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange;
+                try lowering.refs.append(a, .{ .call = .{
+                    .word_idx = code_offset - 4,
+                    .callee = ssa_inst.aux,
+                    .site = @intCast(inst_index),
+                } });
+            }
+            return false;
+        }
+        if (ssa_inst.op == .syscall) {
+            try enc.movImm32(machine_code, a, .rax, ssa_inst.aux);
+            try enc.syscall(machine_code, a);
+        } else if (ssa_inst.op == .call_indirect) {
+            try enc.callReg64(machine_code, a, .r11);
+        } else {
+            try enc.callRel32(machine_code, a, 0);
+            const code_offset = math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange;
+            try lowering.refs.append(a, .{ .call = .{
+                .word_idx = code_offset - 4,
+                .callee = ssa_inst.aux,
+                .site = @intCast(inst_index),
+            } });
+        }
+        if (lowering.f.unwinds(inst_index)) {
+            try lowering.landings.append(
+                a,
+                .of(
+                    lowering.f,
+                    inst_index,
+                    math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange,
+                ),
+            );
+        }
+        if (pair) {
+            const slot = lowering.loc[all[0]];
+            if (slot.tag != .stack_obj) return error.UnsupportedOp;
+            if (ssa_inst.ty != .pair64) {
+                if (called.records == .integer) return error.UnsupportedOp;
+                try scalar.receivePair(lowering, ssa_inst.ty, slot.val);
+                return false;
+            }
+            if (called.wide_result == .vector) {
+                try scalar.fromXmm(lowering, 0, .f64);
+                try machine_code.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
+            }
+            try enc.storeRsp64(machine_code, a, .rax, @intCast(slot.val));
+            try enc.storeRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
+            return false;
+        }
+        if (ssa_inst.ty.isFloat()) try scalar.fromXmm(lowering, 0, ssa_inst.ty);
+        return true;
     }
 };
 

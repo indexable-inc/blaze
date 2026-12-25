@@ -169,11 +169,17 @@ pub const Input = struct {
             else
                 abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
             // The mask describes a return. Unwinding restores only what the convention preserves.
-            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) {
+            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (callee < masks.len) {
                 // The result is the call's, also where the callee never returns and so writes none.
                 const ty = in.f.insts.items(.ty)[i];
-                const result: u64 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) 3 else 1;
-                return masks[callee] & 0x7ffff | result | @as(u64, 0xffff_ffff) << FP | abi.linker;
+                const result: u64 = if (ty == .void or ty.isFloat())
+                    0
+                else if (ty.isPair() and !abi.shared)
+                    (@as(u64, 1) << @intCast(abi.result[0])) | (@as(u64, 1) << @intCast(abi.result[1]))
+                else
+                    @as(u64, 1) << @intCast(abi.result[0]);
+                const vectors = abi.volatiles & (@as(u64, 0xffff_ffff) << FP);
+                return (masks[callee] & abi.volatiles) | result | vectors | abi.linker;
             },
             else => {},
         }

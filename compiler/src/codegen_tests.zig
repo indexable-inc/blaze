@@ -61,6 +61,7 @@ comptime {
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
+    _ = @import("codegen/x86_64/module.zig");
     _ = @import("codegen/x86_64/processor.zig");
     _ = @import("codegen/x86_64/scalar.zig");
     _ = @import("codegen/x86_64/vendor.zig");
