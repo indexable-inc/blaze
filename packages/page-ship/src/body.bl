@@ -175,8 +175,11 @@ impl Rig {
             let scarf = if boss { [0.86,0.79,0.62] } else { [0.40,0.043,0.017] };
             let dark = [0.027,0.016,0.010];
             let trim = if o.hat == 0 { o.cap } else if o.hat == 3 { o.hair } else { dark };
-            self.limb(mut buf,nape-look*0.038,cap-look*0.039,0.052,0.074,o.hair,ear,1.22,HAIR);
-            self.limb(mut buf,cap,cap+crown*0.019,0.102,0.103,trim,look,1.12,BAND);
+            let brim = o.hat == 1 || boss;
+            let back = if brim { head-look*0.056+crown*0.008 } else { head-look*0.044-crown*0.018 };
+            self.limb(mut buf,nape-look*0.038,back,0.050,0.062,o.hair,ear,1.23,HAIR);
+            let band = if brim { cap+crown*0.032 } else { cap };
+            self.limb(mut buf,band,band+crown*0.019,0.103,0.103,trim,look,1.12,BAND);
             self.limb(mut buf,sh-LEFT*0.160,sh+LEFT*0.160,0.077,0.077,o.shirt,front,1.18,0.0);
             self.limb(mut buf,spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,FOLD);
             let knot = spine(0.360)+front*0.144;
@@ -189,12 +192,12 @@ impl Rig {
                 let rim = head+ear*(0.083*side)-look*0.009;
                 self.limb(mut buf,rim-crown*0.025,rim+crown*0.004,0.012,0.018,o.skin,look,1.03,0.0);
                 let lock = rim+look*0.009;
-                self.limb(mut buf,lock+crown*0.051,lock+crown*0.007,0.025,0.012,o.hair,ear,0.72,HAIR);
+                self.limb(mut buf,lock+crown*0.041,lock+crown*0.007,0.019,0.012,o.hair,ear,0.72,HAIR);
                 self.limb(mut buf,spine(0.492)+LEFT*(side*0.072)+front*0.078,knot+LEFT*(side*0.009),
                     0.028,0.017,scarf,front,0.7,0.0);
                 let ankle = ankles[i];
                 let shaft = unit(knees[i]-ankle);
-                self.limb(mut buf,ankle,ankle+shaft*0.16,0.051,0.068,LEATHER,LEFT,1.0,FOLD);
+                self.limb(mut buf,ankle-UP*0.024,ankle+shaft*0.16,0.060,0.070,LEATHER,LEFT,1.0,FOLD);
                 self.limb(mut buf,ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
                     0.059,0.056,dark,UP,0.22,SHOE);
                 let palm = hands[i];
