@@ -249,40 +249,53 @@ impl<F:FnMut(Part)> Model<F> {
         }
     }
 
-    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3) -> Vec3 {
+    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, shoulders:f64) -> (Vec3,Vec3) {
         let chest = |height:f64, depth:f64| waist+up*height+front*depth;
         let jacket = o.vest.is_some() || o.coat;
         let linen = if o.coat { [0.92,0.82,0.63] } else { o.shirt };
+        // Fit the same shoulder ellipse as the shirt. The underlayer
+        // adds depth down the centre of a jacket, tapering to the waist.
+        let ease = 0.208*0.66*(shoulders-1.0);
+        let bib = if jacket { 0.012 } else { 0.0 };
         if jacket {
             // The shirt front opens into a V just inside both lapels.
-            self.limb(chest(0.205,0.115),chest(0.444,0.119),
-                0.019,0.104,linen,front,0.29,Material::Fold);
+            self.limb(chest(0.205,0.115+0.25*ease),chest(0.444,0.118+ease),
+                0.019,0.104,linen,front,0.26,Material::Fold);
         }
-        let knot = chest(0.375,0.167);
+        // A rolled square gathers at an off-centre knot. The two loose
+        // corners start inside its lower fold and lie against the chest.
+        let turn = chest(0.465,0.115+ease+bib);
+        let knot = chest(0.376,0.144+ease+bib)-LEFT*0.006;
+        let tuck = knot-up*0.024+LEFT*0.006-front*0.004;
         let cloth = o.scarf;
-        self.limb(knot,knot-up*0.085+LEFT*0.025,0.023,0.014,cloth,front,0.47,Material::Fold);
-        self.limb(knot,knot-up*0.060-LEFT*0.035,0.022,0.010,cloth,front,0.48,Material::Fold);
+        self.limb(tuck+LEFT*0.005,chest(0.268,0.122+0.50*ease+bib)+LEFT*0.030,
+            0.019,0.003,cloth,front,0.25,Material::Fold);
+        self.limb(tuck-LEFT*0.006,chest(0.299,0.125+0.63*ease+bib)-LEFT*0.042,
+            0.017,0.004,cloth,front,0.29,Material::Fold);
         for i in 0..2 {
             let side = if i==0 {LEFT} else {LEFT*(-1.0)};
-            self.limb(chest(0.496,0.087)+side*0.088,chest(0.397,0.155)+side*0.081,
-                0.042,0.007,linen,front,0.42,Material::Fold);
+            self.limb(chest(0.477,0.100+ease)+side*0.067,chest(0.395,0.131+ease)+side*0.079,
+                0.037,0.005,linen,front,0.22,Material::Fold);
             if jacket {
                 let cloth = o.vest.unwrap_or(o.shirt);
                 let face = cloth.map(|v|v*0.67);
                 let edge = if o.coat { BRASS } else { cloth.map(|v|v*1.34) };
-                let shoulder = chest(0.454,0.091)+side*0.132;
-                let hem = chest(0.173,0.115)+side*0.027;
-                self.limb(shoulder,hem,0.052,0.016,face,front,0.52,Material::Fold);
-                self.limb(shoulder+front*0.026,hem+front*0.010,0.006,0.003,edge,LEFT,1.0,Material::Plain);
-                self.limb(chest(0.47,0.0)+side*0.099,chest(0.430,0.040)+side*0.167,
-                    0.055,0.040,cloth,front,1.58,Material::Fold);
+                let shoulder = chest(0.455,0.109+ease)+side*(0.117*shoulders);
+                let hem = chest(0.180,0.115)+side*0.023;
+                self.limb(shoulder,hem,0.049,0.012,face,front,0.29,Material::Fold);
+                self.limb(shoulder+front*0.014,hem+front*0.004,0.004,0.002,edge,LEFT,1.0,Material::Plain);
+                self.limb(chest(0.49,0.0)+side*0.099,chest(0.486,0.0)+side*(0.175*shoulders),
+                    0.040,0.032,cloth,front,2.15,Material::Fold);
                 for j in 0..2 {
-                    let button = chest(0.192+0.062*j as f64,0.108)+side*(0.067+0.022*j as f64);
+                    let button = chest(0.192+0.062*j as f64,0.108+0.30*ease)+side*(0.067+0.022*j as f64);
                     self.limb(button,button+front*0.008,0.011,0.010,BRASS,LEFT,1.0,Material::Metal);
                 }
             }
         }
-        knot
+        self.limb(chest(0.457,0.016+ease),chest(0.508,0.016+ease),
+            0.104,0.078,cloth,front,1.22,Material::Fold);
+        self.limb(knot,tuck,0.022,0.016,cloth,front,0.63,Material::Fold);
+        (turn,knot)
     }
 
 
@@ -382,9 +395,7 @@ impl<F:FnMut(Part)> Model<F> {
                 let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
                 self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
             }
-            let knot = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs));
-            self.limb(spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,Material::Fold);
-            self.tube(knot,knot-front*0.009-UP*0.019,0.030,0.022,scarf);
+            let (turn,knot) = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),p.shoulders);
             self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
             let buckle = spine(0.099)+front*0.125;
             self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
@@ -407,8 +418,8 @@ impl<F:FnMut(Part)> Model<F> {
                 let side = if i == 0 { 1.0 } else { -1.0 };
                 let rim = head+ear*(0.083*side)-look*0.009;
                 self.limb(rim-crown*0.024,rim+crown*0.004,HEAD*0.012,HEAD*0.016,body.skin,look,1.03,Material::Skin);
-                self.limb(spine(0.492)+LEFT*(side*0.052)+front*0.116,knot+LEFT*(side*0.009),
-                    0.034,0.023,scarf,front,0.83,Material::Plain);
+                self.limb(turn+LEFT*(side*0.043),knot+LEFT*(side*0.007),
+                    0.025,0.014,scarf,front,0.31,Material::Fold);
                 let ankle = ankles[i];
                 let shaft = unit(knees[i].b-ankle);
                 self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,Material::Fold);
@@ -429,6 +440,45 @@ impl<F:FnMut(Part)> Model<F> {
         let k = self.scale;
         Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
             feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
+    }
+}
+
+test neckerchief_turns_with_the_chest_and_tucks_under_the_knot {
+    for jacket in [false,true] {
+        let clothes = Clothing { coat:jacket, ..Clothing::default() };
+        let mut rest = [Part::default();6];
+        for lean in [0.0,0.92,-0.45] {
+            let pose = Pose { lean, ..Pose::default() };
+            let (s,c) = math::sin_cos(lean);
+            let local = |v:Vec3| {
+                let d = v-UP*pose.hip;
+                Vec3::new(c*d.x-s*d.z,d.y,s*d.x+c*d.z)
+            };
+            let mut count = 0;
+            parts(Body::default(),clothes,pose,true,|p| {
+                if p.color==clothes.scarf {
+                    assert_eq!(p.kind,Material::Fold);
+                    let part = Part { a:local(p.a),b:local(p.b),..p };
+                    if lean==0.0 { rest[count]=part; }
+                    assert!((part.a-rest[count].a).length()<1e-8);
+                    assert!((part.b-rest[count].b).length()<1e-8);
+                    count += 1;
+                }
+            });
+            assert_eq!(count,6);
+        }
+        let [long,short,roll,knot,left,right] = rest;
+        for side in [left,right] {
+            assert!(side.flat<0.4 && side.r>side.s);
+            assert!((side.b-knot.a).length()<knot.r);
+            assert!(side.a.z>=roll.a.z && side.a.z<=roll.b.z);
+        }
+        for tail in [long,short] {
+            assert!(tail.flat<0.4 && tail.s<tail.r);
+            assert!((tail.a-knot.b).length()<knot.s);
+            assert!(tail.b.x<tail.a.x);
+        }
+        assert!(long.b.z<short.b.z && long.b.y*short.b.y<0.0);
     }
 }
 
