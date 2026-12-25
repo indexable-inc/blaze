@@ -116,6 +116,36 @@ fn rolling_changes_support_at_each_height_and_does_not_tear_hands_from_the_helm(
     assert!(frame.poses[1].frame.hip<0.85);
 }
 #[test]
+fn shifts_of_watch_in_a_squall_keep_one_grip_through_loss_of_contact() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let mut braced = false;
+    for i in 0..600 {
+        let dt = [1.0/120.0,1.0/30.0,1.0/60.0,1.0/24.0][i%4];
+        let t = i as f64/32.0;
+        let storm = (60..420).contains(&i);
+        let (wind,gale) = if storm { (32.0,1.0) } else { (10.0,0.03) };
+        let helm = math::sin(t*0.7);
+        crew.step(dt,if i<240 {40} else {16},wind,gale,helm,0.0);
+        frame.motion.up = if (140..160).contains(&i) { math::Vec3::ZERO }
+            else { math::Vec3::new(math::sin(t*1.9),3.0*math::sin(t),9.81+math::cos(t*2.3)) };
+        frame.motion.spin = math::Vec3::new(0.45*math::sin(t),0.18*math::cos(t),0.03);
+        frame.motion.angular = math::Vec3::new(0.45*math::cos(t),-0.18*math::sin(t),0.0);
+        frame.animate(crew,dt,helm,if i<300 {1.0} else {1.32});
+        let sailor = frame.station(1).unwrap();
+        braced |= frame.poses[1].footing.brace>0.9;
+        let mut grips = 0;
+        for n in [12,18] {
+            let palm = frame.instances.get(sailor.first+n).unwrap();
+            if (palm[0]+13.13).abs()<0.00001 { grips += 1; }
+        }
+        assert!(grips>=1,"lost the helm on frame {i}");
+        assert!(frame.instances[..frame.count].iter().flatten().all(|v|v.is_finite()));
+    }
+    assert!(braced);
+}
+
+#[test]
 fn close_view_keeps_its_subject_and_bounds_the_instance_buffer() {
     let mut crew = Watch::default();
     crew.step(0.0,40,18.0,0.6,0.0,0.0);
