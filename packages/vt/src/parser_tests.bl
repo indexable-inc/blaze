@@ -212,6 +212,25 @@ fn csi_param_saturates() {
 }
 
 #[test]
+fn csi_digits_resume_across_controls_and_feed_boundaries() {
+    let bytes = b"\x1b[65\x07534;65535:65536::;00042m\xe7\x8c\xab\x1b[1;2H";
+    let expected = vec![
+        Ev::Exec(7),
+        csi(b"", &[65534, 65535, 65535, 0, 0, 42], 0b1110, b'm'),
+        Ev::Print('猫'),
+        csi(b"", &[1, 2], 0, b'H'),
+    ];
+    for at in 0..=bytes.len() {
+        let mut p = Parser::new();
+        let mut r = Rec::default();
+        p.feed(&bytes[..at], &mut r);
+        p.feed(&bytes[at..], &mut r);
+        assert_eq!(r.evs, expected, "split at {at}");
+        assert!(p.at_rest());
+    }
+}
+
+#[test]
 fn csi_empty_params_are_zero_and_a_trailing_empty_one_is_dropped() {
     assert_eq!(run(b"\x1b[;5H"), vec![csi(b"", &[0, 5], 0, b'H')]);
     assert_eq!(run(b"\x1b[5;H"), vec![csi(b"", &[5], 0, b'H')]);
