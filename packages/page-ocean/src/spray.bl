@@ -32,6 +32,7 @@ struct SprayVertex {
     @builtin(position) pos: vec4f,
     @location(0) corner: vec2f,
     @location(1) opacity: f32,
+    @location(2) mist: f32,
 }
 
 const sprayCorners = array<vec2f, 6>(
@@ -39,50 +40,64 @@ const sprayCorners = array<vec2f, 6>(
     vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1)
 );
 
-fn sprayDice(seed: f32) -> f32 {
-    return fract(sin(seed) * 43758.5453);
-}
-
 @vertex fn drops(@builtin(vertex_index) id: u32) -> SprayVertex {
-    // Each launch packs the heading, time, water height and impact speed.
+    // A launch records the heading, instant, waterline and relative entry
+    // speed. Each pair of drops leaves opposite faces of the same bow.
     let point = id / 6u;
     let launch = u.spray[point / 16u];
     let n = point % 16u;
-    let age = max(0.0, u.time - 46.3 - launch.y);
-    let seed = launch.y * 83.0 + f32(n) * 13.0;
-    let life = 0.75 + 0.25 * sprayDice(seed) - 0.62 * age;
-    let hidden = SprayVertex(vec4f(2, 2, 2, 1), vec2f(0), 0.0);
-    if (life <= 0.0 || f32(n) >= floor((launch.w - 0.8) * 5.0 + 0.5)) {
-        return hidden;
-    }
+    let age = max(0., u.time - 46.3 - launch.y);
+    let impact = min(launch.w, 5.5);
+    let hidden = SprayVertex(vec4f(2, 2, 2, 1), vec2f(0), 0., 0.);
+    if f32(n) >= round((impact - .8) * 5.) { return hidden; }
 
+    let seed = bitcast<u32>(launch.y) + n * 8u;
+    let mist = step(.57, waveRandom(seed));
+    let life = 1. - smoothstep(.22, 1.16 + .44 * waveRandom(seed + 1u), age);
+    if life <= 0. { return hidden; }
     let along = vec2f(cos(launch.x), sin(launch.x));
-    let across = vec2f(-along.y, along.x) * select(-1.0, 1.0, n % 2u == 0u);
-    let jitter = vec2f(sprayDice(seed + 1.0), sprayDice(seed + 2.0)) - 0.5;
-    let scatter = vec2f(sprayDice(seed + 3.0), sprayDice(seed + 4.0)) - 0.5;
-    let start = 17.5 * along + 2.0 * across + 2.0 * jitter;
-    let velocity = 4.5 * across - (2.0 + 0.8 * u.speed) * along + 5.0 * scatter;
-    let up = (3.5 + launch.w * 2.2) * (0.4 + 0.8 * sprayDice(seed + 5.0));
-    let q = vec3f(start + age * velocity, launch.z + age * (up - 4.9 * age)) - u.eye;
-    let f = dot(q, u.F);
-    if (f < 4.0) { return hidden; }
+    let across = vec2f(-along.y, along.x) * select(-1., 1., n % 2u == 0u);
+    let x = 16.1 + 1.35 * waveRandom(seed + 2u);
+    let start = x * along + (wide(x) + .54 * waveRandom(seed + 3u)) * across;
+    let eject = across * (2.1 + .55 * impact + 2.7 * waveRandom(seed + 4u))
+              + along * u.speed * (.42 * waveRandom(seed + 5u) - .12);
+    let up = (2.9 + 1.28 * impact) * (.53 + .61 * waveRandom(seed + 6u));
 
-    // WebGPU points are one pixel. Expand a pair of triangles by the
-    // projected diameter in pixels, keeping the centre depth at every corner.
-    let center = vec2f(dot(q, u.Q) / (u.T * u.A), dot(q, u.U) / u.T);
-    let diameter = (0.35 + 0.9 * (1.0 - life)) * u.view.y / (f * u.T);
+    // Integrate gravity and linear drag against the wind. Finer spray
+    // drifts faster. Subtract the ship's advance in the moving frame.
+    let air = vec2f(cos(u.dir), sin(u.dir)) * (u.wind * .52);
+    let shipSpeed = normalize(u.body[0].xy) * u.speed;
+    let tau = mix(1.75, .74, mist);
+    let terminal = vec3f(air, -9.81 * tau);
+    let transient = vec3f(eject, up) - terminal;
+    let decay = exp(-age / tau);
+    let drift = terminal - vec3f(shipSpeed, 0.);
+    let travel = age * drift + tau * (1. - decay) * transient;
+    let q = vec3f(start, launch.z) + travel - u.eye;
+    let f = dot(q, u.F);
+    if f < 4. { return hidden; }
+
+    // Stretch in the projected direction of flight over a short exposure.
+    // The minimum pixel width keeps small beads visible on a phone.
+    let velocity = drift + decay * transient;
+    let motion = vec2f(dot(velocity, u.Q), dot(velocity, u.U));
+    let axis = motion / max(length(motion), .001);
     let corner = sprayCorners[id % 6u];
-    let xy = center + corner * diameter * f / u.view;
-    return SprayVertex(vec4f(xy, far(f) * f, f), corner, life * 0.42);
+    let meters = 2. * u.T * f / u.view.y;
+    let radius = max(.77 * meters, mix(.045 + .055 * waveRandom(seed + 7u), .20 + .45 * age, mist));
+    let offset = radius * vec2f(-axis.y, axis.x) * corner.x
+               + (radius * axis + motion * .014) * corner.y;
+    let xy = (vec2f(dot(q, u.Q), dot(q, u.U)) + offset) / (u.T * vec2f(u.A, 1.));
+    let opacity = life * mix(.75, .21, mist);
+    return SprayVertex(vec4f(xy, far(f) * f, f), corner, opacity, mist);
 }
 
 @fragment fn droplet(pixel: SprayVertex) -> @location(0) vec4f {
-    // The sprite's local origin is at the top left, unlike clip space.
-    let p = pixel.corner * vec2f(1.0, -1.0);
-    let mist = pixel.opacity * (1.0 - smoothstep(0.0, 1.0, dot(p, p)));
-    let delta = p - vec2f(0.17, -0.2);
-    let glint = 1.0 - smoothstep(0.0, 0.22, dot(delta, delta));
-    let color = mix(vec3f(0.54, 0.67, 0.76), vec3f(1.0, 0.91, 0.73), glint);
-    return vec4f(color, 1.0) * mist;
+    let r = dot(pixel.corner, pixel.corner);
+    let edge = mix(.22, 0., pixel.mist);
+    let alpha = pixel.opacity * (1. - smoothstep(edge, 1., r));
+    let shine = (1. - pixel.mist) * (1. - smoothstep(0., .55, r));
+    let color = mix(vec3f(.69, .80, .88), vec3f(1., .94, .80), shine);
+    return vec4f(color, 1.) * alpha;
 }
 "#;
