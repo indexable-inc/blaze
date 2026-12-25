@@ -18,6 +18,7 @@ type Sailor(
     body: figure::Body, clothing: figure::Clothing, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
     path: deck::Path, course: Option<deck::Point>, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3], responding: bool,
+    queued:f64,
 )
 
 type Watch(
@@ -307,12 +308,22 @@ impl Watch {
             let d = math::sqrt(dx*dx+dy*dy).max(0.01);
             let stairs = q.path.left.checked_sub(2).and_then(|k|q.path.legs.get(k))
                 .filter(|l| leg.mode==0 && l.mode==1);
+            let mut yield_lane = false;
             for (i,o) in self.hands.iter().enumerate() {
                 if i == index || o.hidden || o.away { continue; }
                 let x = o.path.at[0]-at[0];
                 let y = o.path.at[1]-at[1];
                 let z = o.path.at[2]-at[2];
                 if let Some(stair) = stairs && let Some(other) = o.path.next() {
+                    // Let traffic already on the flight clear its landing.
+                    // The exit leg can run back along our approach.
+                    if (other.mode==1 && other.n==leg.n && deck::distance(p,o.path.at)<1.7)
+                        || (other.mode==0 && o.path.n==leg.n && other.n==q.path.n
+                            && x*dx+y*dy>=0.0) {
+                        yield_lane = true;
+                        pace = pace.min(((d-0.64)/0.45).max(0.0));
+                        continue;
+                    }
                     let towards = other.mode==0 && other.n==leg.n;
                     if towards || (other.mode==1 && other.n==stair.n) {
                         let gap = deck::distance(o.path.at,p);
@@ -346,12 +357,22 @@ impl Watch {
                 } else if z.abs() < 0.8 && x*x+y*y < 3.0 {
                     let ahead = (x*dx+y*dy)/d;
                     let across = (y*dx-x*dy)/d;
+                    // One file on a shared leg. Do not spend a second
+                    // lane trying to overtake a hand who cannot advance.
+                    if leg.mode==0 && (stairs.is_some() || o.queued>0.0) && ahead>0.0 && across.abs()<CORE
+                        && o.path.next().is_some_and(|l|l.mode==0 && l.n==leg.n) {
+                        pace = pace.min(((ahead-CORE)/0.45).max(0.0));
+                        continue;
+                    }
                     if ahead < -0.5 || across.abs() > 0.76 { continue; }
                     let room = (0.76-across.abs())*(1.7-ahead.abs()).min(1.0);
                     let sign = if across < -0.08 { 1.0 } else { -1.0 };
                     by[0] -= sign*room*dy/d;
                     by[1] += sign*room*dx/d;
                 }
+            }
+            if yield_lane {
+                by = [0.32*dy/d,-0.32*dx/d];
             }
             if leg.mode==2 && deck::deck(q.path.n) && pace<1.0 {
                 // Line up in order of clearance, the first hand nearest
@@ -578,7 +599,11 @@ impl Watch {
                     if q.old.is_none() || o.old.is_none() || q.sweep(*o,CORE).is_none() { continue; }
                     // A hold cannot repair a pre-existing contact.
                     if q.held().sweep(o.held(),CORE).is_some() { continue; }
-                    if q.sweep(o.held(),CORE).is_some() {
+                    // A hand who has waited longer goes first whenever
+                    // the other can safely hold. Stable index breaks ties.
+                    let age = self.hands[i].queued;
+                    let first = self.hands.get(j).is_some_and(|h|h.queued>age);
+                    if q.sweep(o.held(),CORE).is_some() || (first && q.held().sweep(*o,CORE).is_none()) {
                         *q = q.held();
                         waiting |= 1<<i;
                     }
@@ -590,10 +615,33 @@ impl Watch {
             }
             if before==waiting { break; }
         }
+        // If a corner clips the shared correction, try the previous lane
+        // then one bounded sidestep to each side of the route. Commit only
+        // a proposal clearing the whole watch, including other holds.
+        if waiting!=0 {
+            for i in 0..40 {
+                if waiting & (1<<i)==0 { continue; }
+                let Some(old) = previous[i] else { continue; };
+                let mut foot = Footing::new(self.hands[i],Some(old.point()),limit);
+                if !foot.moving || foot.aloft || foot.stair { continue; }
+                let (s,c) = math::sin_cos(self.hands[i].path.target);
+                for side in [0.0,-limit,limit] {
+                    foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
+                    foot.bound();
+                    if foot.distance()>limit+1e-6 { continue; }
+                    if visible.iter().enumerate().all(|(j,o)| j==i || o.is_none_or(|p|foot.sweep(p,CORE).is_none())) {
+                        if let Some(slot) = visible.get_mut(i) { *slot = Some(foot); }
+                        waiting &= !(1<<i);
+                        break;
+                    }
+                }
+            }
+        }
         for (i,((q,p),old)) in self.hands.iter_mut().zip(visible).zip(previous).enumerate() {
-            let Some(p) = p else { continue; };
+            let Some(p) = p else { q.queued=0.0; continue; };
             if let Some(step) = old && waiting & (1<<i)!=0 { step.wait(mut *q); }
             else { q.offset = p.offset; }
+            q.queued = if q.path.left>0 && q.path.speed==0.0 { q.queued+dt } else { 0.0 };
         }
     }
 }
@@ -684,11 +732,18 @@ fn watch_changes_while_the_ship_sails() {
     assert!(high > 0.22 && high < 0.25);
     let mut low = high;
     let mut pump_ticks = 0.0;
+    let mut longest = 0.0_f64;
     for _ in 600..3600 {
         pump_ticks += crew.pumps();
         crew.step(1.0/30.0,24,18.0,gale,0.0,0.0);
         low = low.min(crew.water);
+        for q in &crew.hands[..24] {
+            if q.path.next().is_some_and(|l|l.mode==0) { longest = longest.max(q.queued); }
+        }
     }
+    // A routine queue on deck must clear within the time a walking
+    // sailor needs to traverse the entire 36 m ship.
+    assert!(longest<30.0,"stationary deck queue for {longest} seconds");
     assert!(low < 0.22 && crew.water < 0.35,"{low} {} {pump_ticks}",crew.water);
     // Queues change individual arrival times. Balance 100 seconds of
     // leakage against 1.1 percent of the bilge per occupied pump-second.
