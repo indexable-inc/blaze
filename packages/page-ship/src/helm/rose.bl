@@ -35,7 +35,7 @@ impl Mesh<'_> {
         }
         // Wedges share valleys, with a light and a dark face on each point.
         for i in 0..POINTS {
-            let length = if i%4==0 { 0.117 } else if i%2==0 { 0.101 } else { 0.068 };
+            let length = if i%4==0 { 0.108 } else if i%2==0 { 0.093 } else { 0.068 };
             let tip = card+radial(NORTH,Y,i,POINTS)*length;
             let left = card+radial(NORTH,Y,2*i+1,2*POINTS)*0.047;
             let right = card+radial(NORTH,Y,2*i+2*POINTS-1,2*POINTS)*0.047;
@@ -43,14 +43,14 @@ impl Mesh<'_> {
             for p in [card,tip,left] { self.emit(p,NORMAL,IRON); }
         }
         self.digit(card+NORTH*0.134,ZERO);
-        self.digit(card-Y*0.127,NINE);
-        self.digit(card-Y*0.141,ZERO);
+        self.digit(card-Y*0.123,NINE);
+        self.digit(card-Y*0.136,ZERO);
         self.digit(card-NORTH*0.134+Y*0.014,ONE);
         self.digit(card-NORTH*0.134,EIGHT);
         self.digit(card-NORTH*0.134-Y*0.014,ZERO);
-        self.digit(card+Y*0.145,TWO);
-        self.digit(card+Y*0.132,SEVEN);
-        self.digit(card+Y*0.119,ZERO);
+        self.digit(card+Y*0.141,TWO);
+        self.digit(card+Y*0.129,SEVEN);
+        self.digit(card+Y*0.117,ZERO);
         self.turn(CARD,NORMAL,NORTH,10,PIN);
         self.material = 12.0;
         let center = CARD+NORMAL*0.008;

@@ -29,8 +29,8 @@ const BARREL: &[Section] = &[
 ];
 const BAR: &[Section] = &[
     (0.29,0.079,IRON),(0.368,0.079,BRONZE),(0.38,0.065,BRASS),
-    (0.399,0.065,OAK),(0.565,0.036,OAK),(1.074,0.036,WALNUT),
-    (1.093,0.044,BRONZE),(1.128,0.044,BRASS),(1.138,0.029,OAK),(1.138,0.0,OAK),
+    (0.399,0.065,OAK),(0.47,0.036,OAK),(0.675,0.036,WALNUT),
+    (0.694,0.044,BRONZE),(0.729,0.044,BRASS),(0.739,0.029,OAK),(0.739,0.0,OAK),
 ];
 const HEMP: &[Section] = &[
     (-0.043,0.218,EBONY),(-0.03,0.249,[0.32,0.17,0.075]),
@@ -78,4 +78,18 @@ fn the_drum_replaces_the_old_post_between_the_skylight_and_rail() {
         if i==CAPSTAN_FIRST-1 || i==CAPSTAN_END { assert!(!on_post); }
     }
     assert_eq!(removed,240);
+}
+
+#[test]
+fn deployed_bars_leave_room_around_the_meal_stations() {
+    // The swept radius includes the ferrules, independent of drum angle.
+    let mut reach = 0.0f64;
+    for &(length,radius,_) in BAR {
+        reach = reach.max(math::sqrt(length*length+radius*radius));
+    }
+    for spot in crate::deck::spots(crate::watch::EAT) {
+        let [x,y,_] = crate::deck::station(spot);
+        let distance = (Vec3::new(x,y,AXLE.z)-AXLE).length();
+        assert!(distance-reach>0.45);
+    }
 }

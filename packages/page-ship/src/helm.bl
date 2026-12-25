@@ -249,7 +249,7 @@ fn vertices_match_the_hull_and_face_outward() {
                 needles += 1;
             } else if v[8]==14.0 {
                 let d = p-capstan::AXLE;
-                assert!((0.28..1.15).contains(&d.length()));
+                assert!((0.28..0.74).contains(&d.length()));
                 assert!(d.z.abs()<0.08);
                 bars += 1;
             } else if v[8]==13.0 {
