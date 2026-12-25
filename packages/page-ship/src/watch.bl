@@ -651,14 +651,39 @@ impl Footing {
     }
 }
 
+test a_sidestep_and_a_run_share_one_stride {
+    for hz in [24,30,60] {
+        let dt = 1.0/hz as f64;
+        let mut crew = Watch::default();
+        for q in &mut crew.hands { q.away = true; }
+        let mut q = Sailor::default();
+        q.path.at = [-3.5,1.4,2.18];
+        q.path.left = 1;
+        let start = Step::new(q);
+        let mut previous = [None;40];
+        previous[0] = Some(start);
+        let travel = deck::run_speed(0)*dt;
+        q.path.at[0] += travel;
+        q.offset[1] = travel;
+        crew.hands[0] = q;
+        crew.separate(previous,dt);
+        let end = Step::new(crew.hands[0]).point();
+        let moved = deck::distance(start.point(),end);
+        assert!(end[0]>start.at[0] && end[1]>start.at[1]);
+        assert!(moved<=travel+1e-6,"{hz} Hz moved {moved} m, budget {travel}");
+    }
+}
+
 impl Watch {
     fn separate(mut self, previous:[Option<Step>;40],dt:f64) {
-        // The fastest deck run is 3.35 m/s. The final part of mounting
-        // a shroud can double the 2.49 m/s vertical component.
-        let limit = dt*5.5;
         let mut visible = [None;40];
-        for ((p,q),old) in visible.iter_mut().zip(self.hands.iter_mut()).zip(previous) {
+        for (i,((p,q),old)) in visible.iter_mut().zip(self.hands.iter_mut()).zip(previous).enumerate() {
             if q.hidden || q.away { continue; }
+            // The shroud transfer can double the vertical component of
+            // a climb. On deck the route and every lateral correction
+            // share the runner's speed, including a retry after a hold.
+            let crossing = q.course.is_some() || old.is_some_and(|s|s.course.is_some());
+            let limit = dt*if crossing { 5.5 } else { deck::run_speed(i) };
             let at = old.map(|s|s.point());
             let mut foot = Footing::new(*q,at,limit);
             // Set the target on the next support and walk towards
@@ -754,6 +779,8 @@ impl Watch {
                 if waiting & (1<<i)==0 { continue; }
                 let Some(old) = previous[i] else { continue; };
                 let Some(hand) = self.hands.get(i) else { continue; };
+                let Some(held) = visible[i] else { continue; };
+                let limit = held.limit;
                 let mut foot = Footing::new(*hand,Some(old.point()),limit);
                 if !foot.moving { continue; }
                 // On a tread only cross-beam room is available. On a
