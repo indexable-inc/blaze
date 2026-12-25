@@ -648,7 +648,14 @@ pub fn For(comptime Isa: type) type {
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) {
+                        // A repeated floating input can stay in a spare register.
+                        // Only its first, fresh read proves the literal's bits.
+                        // Later reads must still name this operand.
+                        if (r >= FP and r < FLAGS and c.in.locs[v].tag == .remat and c.in.f.insts.items(.ty)[v].isFloat())
+                            c.s.regs[r] = id(v);
+                        break :blk @as(u28, 1) << @intCast(k);
+                    };
                     if (!c.own_consts and c.own != c.consts.items[cell.val] and c.farOffset() != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
