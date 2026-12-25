@@ -6,6 +6,38 @@ fn end(part:[f32;16], i:usize) -> Vec3 {
     Vec3::new(part[i] as f64,part[i+1] as f64,part[i+2] as f64)
 }
 
+test a_full_scrub_stroke_keeps_the_brush_on_the_deck_and_knees_above_it {
+    let mut q = Sailor::default();
+    q.slot = 15;
+    q.path.at = [0.0,1.8,2.18];
+    for scale in [1.0,1.51] {
+        let mut pose = Pose::default();
+        for tick in 0..90 {
+            q.time = tick as f64/60.0;
+            q.start = if tick<30 { 0.5 } else { 0.0 };
+            let rig = Rig::new(q,Vec3::new(0.10,-0.25,1.0),scale);
+            pose.advance(q,0,0.0,1.0/60.0,rig);
+            let deck = |v:Vec3| {
+                let p = rig.origin+rig.direction(v)*rig.size;
+                let over = Vec3::new(p.x,p.y,rig.origin.z);
+                (p.z-crate::pose::gait::landing(over,None).z)/rig.size
+            };
+            let mut knees = 0;
+            let joints = figure::parts(q.body,q.clothing,pose.frame,false,|part| {
+                if part.kind==figure::Material::Trousers && part.r>0.09 {
+                    assert!(deck(part.b)>part.s);
+                    knees+=1;
+                }
+            });
+            assert_eq!(knees,2);
+            for i in 0..2 {
+                assert!((pose.frame.hands[i]-joints.hands[i]).length()<1e-5);
+                assert!((deck(joints.hands[i])-crate::pose::equipment::BRUSH).abs()<1e-5);
+            }
+        }
+    }
+}
+
 test pump_handles_share_one_pivot_and_clock_across_watch_changes {
     use crate::{Formation,Watch,deck,watch::PUMP};
     let mut watch = Watch::default();

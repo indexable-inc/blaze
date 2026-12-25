@@ -116,7 +116,8 @@ impl Rig {
         };
         // A hand on a wheel, rung or spar shares the load with the legs.
         let braced = q.path.left==0 && matches!(q.slot,0|13|PUMP);
-        let tilt = if climbing { 0.25 } else if braced { 0.15 } else { 1.0 };
+        let tilt = if q.slot==15 && q.path.left==0 { 0.0 }
+            else if climbing { 0.25 } else if braced { 0.15 } else { 1.0 };
         let up = unit(UP+(up-UP)*tilt);
         let (s,c) = math::sin_cos(q.path.facing);
         let dir = Vec3::new(c,s,0.0);
@@ -198,7 +199,8 @@ impl Rig {
             }
             15 => {
                 let grip = unit(a-b)*0.10;
-                self.tube(mut buf,a+grip,b-grip,0.035,0.035,[0.40,0.26,0.12]);
+                let radius = crate::pose::equipment::BRUSH;
+                self.tube(mut buf,a+grip,b-grip,radius,radius,[0.40,0.26,0.12]);
             }
             16 => {
                 let rod = unit(a-b);

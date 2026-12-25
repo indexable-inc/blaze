@@ -42,10 +42,14 @@ impl Footing {
         let mode = q.path.next().map(|leg|leg.mode);
         let aloft = mode.map_or((2..=12).contains(&q.slot),|m|m>=2);
         let wheel = mode.is_none() && q.slot==0;
-        let kneeling = mode.is_none() && q.slot==15;
+        // A kneeling hand is already supported on the planks.
+        if mode.is_none() && q.slot==15 {
+            self.catch = Step::default();
+            return;
+        }
         // Grip limits crouch. Feet on a rung or a footrope cannot step out.
         pose.hip -= self.brace*if aloft || wheel { 0.045 } else { 0.10 };
-        if mode.is_some() || aloft || kneeling {
+        if mode.is_some() || aloft {
             self.catch = Step::default();
             return;
         }

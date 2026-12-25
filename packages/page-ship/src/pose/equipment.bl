@@ -4,6 +4,7 @@ use crate::{body::Rig,deck,pose::{Pose,contact::sign,gait::step},watch::Sailor};
 use math::{Vec3,sin};
 
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
+const BRUSH:f64 = 0.060;
 
 #[derive(Clone,Copy)]
 type Line(tail:Vec3, low:Vec3, high:Vec3)
@@ -36,6 +37,24 @@ fn pump(q:Sailor) -> Pump {
 }
 
 impl Pose {
+    fn scrub(mut self, rig:Rig, t:f64) {
+        // A wide kneel leaves room for the shins under the hips. Rock
+        // forward from the hip, keeping the full stroke in arm's reach.
+        let floor = |x:f64,y:f64| {
+            let at = rig.origin+(rig.front*x+rig.left*y)*rig.size;
+            rig.local_offset(crate::pose::gait::landing(at,None)-rig.origin)
+        };
+        self.frame.hip = floor(0.0,0.0).z+0.48;
+        self.frame.lean = 1.39;
+        let x = 0.55+0.12*sin(t*5.0);
+        for i in 0..2 {
+            self.frame.feet[i] = floor(-0.42,sign(i)*0.30);
+            self.frame.hands[i] = floor(x,sign(i)*0.13)+UP*BRUSH;
+        }
+        let bar = self.frame.hands[0]-self.frame.hands[1];
+        self.frame.tangent = [bar.normalized().unwrap_or(Vec3::new(0.0,1.0,0.0));2];
+    }
+
     fn haul(mut self, q:Sailor, rig:Rig) {
         let line = line(q);
         let along = (line.high-line.low).normalized().unwrap_or(UP);

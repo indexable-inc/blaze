@@ -69,11 +69,7 @@ impl Pose {
                 }
                 15 => {
                     rate = 16.0;
-                    self.frame.hip = 0.43;
-                    self.frame.lean = 1.05;
-                    self.frame.feet = [Vec3::new(-0.44,0.10,0.04),Vec3::new(-0.44,-0.10,0.04)];
-                    self.grip(0.62+sin(t*5.0)*0.17,0.10,0.06);
-                    self.frame.tangent = [Vec3::new(0.0,1.0,0.0);2];
+                    self.scrub(rig,t);
                 }
                 16 => {
                     let (s,c) = math::sin_cos(0.60+0.12*sin(t*0.8));
@@ -118,7 +114,7 @@ impl Pose {
             if self.frame.tangent != [Vec3::ZERO;2] {
                 // Brace against the fitting during a flash. Raising both
                 // hands would leave the load unsupported.
-                self.frame.hip -= 0.035*k;
+                if q.slot!=15 || mode.is_some() { self.frame.hip -= 0.035*k; }
                 self.frame.yaw += 0.22*k;
             } else {
                 self.frame.hip -= 0.14*k;
@@ -171,7 +167,7 @@ impl Pose {
         // Ease into a new job. Once grasped, follow the hardware without
         // filtering its angle a second time or sliding a planted foot.
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
-        let grip = work==0 || (2..=PUMP).contains(&work) || mode.is_some_and(|m| m>=2);
+        let grip = work==0 || (2..=15).contains(&work) || mode.is_some_and(|m| m>=2);
         let hands = if grip { contact } else { k };
         // A change from planking to stairs is still one continuous walk.
         // Blending the old body-space target here drags the anchored heel.
