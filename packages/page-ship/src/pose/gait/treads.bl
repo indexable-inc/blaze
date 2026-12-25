@@ -165,7 +165,8 @@ fn passing(from: Vec3, at: Vec3, rig: Rig, limit: f64) -> Vec3 {
     // At 45 degrees each metre along the jamb may require another
     // metre of retreat. Reserve both before sampling the nearer face.
     let clear = bulkhead(p, boot);
-    if clear.x != p.x {
+    let blocked = clear.x != p.x;
+    if blocked {
         let travel = clear - from;
         let slide = travel.y * travel.y + travel.z * travel.z;
         p = if travel.dot(travel) > limit * limit && 2.0 * slide > limit * limit {
@@ -186,7 +187,12 @@ fn passing(from: Vec3, at: Vec3, rig: Rig, limit: f64) -> Vec3 {
         // Even a long frame cannot move straight from below to above
         // with the boot already underneath the overhang, or vice versa.
         let under = from.z <= low && over(from, boot, board);
-        if (p.z >= high && !under) || (p.z <= low && from.z < high) {
+        // The last tread can admit a toe under the sill, but the
+        // bulkhead closes that gap. A trailing leg at full reach keeps
+        // asking for horizontal travel. Withdraw once, then spend the
+        // next step climbing instead of sliding back into the pocket.
+        let trapped = row == STEPS && blocked && from.z + boot.lo.z >= s.board(STEPS - 1, p.y).hi.z - CLEARANCE;
+        if (p.z >= high && !under) || (p.z <= low && from.z < high && !trapped) {
             continue;
         }
         let rise = high - from.z;
@@ -215,6 +221,33 @@ fn passing(from: Vec3, at: Vec3, rig: Rig, limit: f64) -> Vec3 {
         }
     }
     p
+}
+
+test a_trailing_toe_leaves_the_closed_gap_below_the_sill {
+    // The runner's pelvis has passed the landing. Even a succession
+    // of level forward recovery targets must get the foot on top.
+    let mut q = crate::watch::Sailor::default();
+    q.body.height = 1.811904;
+    q.path.facing = 2.97;
+    let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.32);
+    let boot = shoe(rig);
+    let s = stairs(-1.0);
+    let limit = 6.8 / 24.0;
+    for side in [-1.0, 1.0] {
+        let sill = s.board(STEPS, side);
+        let last = s.exposed(STEPS - 1, side);
+        let mut p = Vec3::new(last.hi.x - CLEARANCE, side * 2.04, last.hi.z - boot.lo.z);
+        assert!(over(p, boot, sill) && !overlap(p, boot, sill));
+        for _ in 0..2 {
+            let target = p + Vec3::new(-0.26, side * 0.03, 0.0);
+            let next = passing(p, target, rig, limit);
+            assert!((next - p).length() <= limit + 1e-7);
+            assert!(!overlap(next, boot, sill));
+            assert_eq!(bulkhead(next, boot), next);
+            p = Vec3::from_array(next.to_array().map(|v| v as f32 as f64));
+        }
+        assert!(p.z + boot.lo.z >= sill.hi.z - 1e-6);
+    }
 }
 
 test both_ends_of_a_boot_clear_the_waist_walls_and_door_reveals {
