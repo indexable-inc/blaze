@@ -1,4 +1,4 @@
-//! The deterministic text fixtures of Blood 0.0.20 bench/wasm/run.mjs.
+//! The deterministic fixtures of Blood 0.0.20 bench/wasm/run.mjs.
 //! Their names, byte counts and expected answers are pinned by the runner.
 use core::fmt::Write;
 
@@ -22,6 +22,19 @@ const HITS: [&str; 16] = [
     "heap grow",
     "checksum mismatch",
 ];
+
+// The pinned buildRand4mb stream is made of little-endian xorshift64* words.
+fn random() -> Vec<u8> {
+    let mut bytes = vec![0; 4 * 1024 * 1024];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for word in bytes.as_chunks_mut::<8>().0 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        *word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+    }
+    bytes
+}
 
 fn csv() -> Vec<u8> {
     let mut s = String::from("id,name,city,note,amount\r\n");

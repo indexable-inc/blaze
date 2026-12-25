@@ -1,4 +1,4 @@
-//! Four text workloads using the same Wasm ABI as Blood's bench/wasm.
+//! Six workloads using the same Wasm ABI as Blood's bench/wasm.
 //! The host transfers the input once, and each iteration consumes it anew.
 #![no_std]
 #![blaze::trust(unsafe, reason = "One non-shared WebAssembly input allocation owned by this instance")]
@@ -14,6 +14,16 @@ const START: u64 = 0xcbf29ce484222325;
 const REJECTED: u64 = 0xdead_beef_dead_beef;
 
 fn mix(h: u64, n: u64) -> u64 { (h ^ n).wrapping_mul(P) }
+
+// The pinned benchmark folds every output byte with a position-dependent multiplier.
+fn fold_digest(bytes: [u8; 32]) -> u64 {
+    bytes.iter().enumerate().fold(START, |h, (i, &byte)| {
+        (h ^ u64::from(byte)).wrapping_mul(mix(P, i as u64))
+    })
+}
+
+fn blake3_4mb(bytes: [u8]) -> Option<u64> { Some(fold_digest(blaze_blake3::hash(bytes))) }
+fn sha256_4mb(bytes: [u8]) -> Option<u64> { Some(fold_digest(sha256::digest(bytes))) }
 
 fn csv_scan(bytes: [u8], fields: bool) -> Option<u64> {
     let text = core::str::from_utf8(bytes).ok()?;

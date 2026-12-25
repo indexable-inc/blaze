@@ -50,6 +50,7 @@ pub const fetched = [_]Fetched{
 
 /// Generated, fixed-size corpora from the pinned release's bench/wasm/fixtures/SHA256SUMS.
 pub const generated = [_]struct { name: S, sha256: S }{
+    .{ .name = "rand_4mb.bin", .sha256 = "aec939e1948e860ea9ef40c85e67cbd926945a5425d08f41dea8072b1c581d61" },
     .{ .name = "csv_18k.csv", .sha256 = "e4eb5f0837737c2e8a1e1ceac551c94cfc59e18b9e5967b2f47a0b072357c7a0" },
     .{ .name = "regex_corpus.txt", .sha256 = "3f073a2fb8cfc9200feb4cd3dc8bd9c286ed16825bc9a8a6c012606ad4394927" },
     .{ .name = "ndjson_64k.ndjson", .sha256 = "213f0767f6388366c04fc3a34e01aae9d3163042a8a93006f2605754ae10000d" },
@@ -274,13 +275,14 @@ pub const rows = [_]Row{
     wasm("csv_count", "csv_18k.csv", 3000),
     with(wasm("regex_teddy", "regex_corpus.txt", 1400), .{ .same_work = false, .note = "leftmost-longest on Node/V8: Blaze Aho-Corasick, Blood Teddy" }),
     wasm("json_ndjson", "ndjson_64k.ndjson", 200),
+    wasm("blake3_4mb", "rand_4mb.bin", 700),
+    wasm("sha256_4mb", "rand_4mb.bin", 280),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
     ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
     ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
-    ++ missing("wasm", &.{ "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //
     ++ missing("bsqlite", &.{
         "PK",         "PREPARE",   "COUNT",      "SUM",           "FILTERED_AGG",  "GROUP_BY",     "TOP_K",        "FULL_SORT", "IN_NOT_IN",             "JOIN",           "WINDOW",
         "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",
@@ -392,17 +394,21 @@ test "Mach-O UUIDs, cross products and varint lengths compare a whole file in or
 test "Wasm jobs use one pinned input for both modules at every scale" {
     var count: usize = 0;
     for (rows) |row| {
-        if (!std.mem.eql(u8, row.suite, "wasm") or row.ours == null) continue;
+        if (!std.mem.eql(u8, row.suite, "wasm")) continue;
+        try std.testing.expect(row.ours != null and row.rival != null);
         try std.testing.expect(row.ours.? == .wasm_job);
         try std.testing.expect(row.rival.? == .blood_wasm_job);
         try std.testing.expectEqualStrings(row.name, row.args[0]);
         try std.testing.expectEqualStrings("{scale+1}", row.args[1]);
         try std.testing.expectEqualStrings(row.inputs[0], row.args[2]);
         try std.testing.expect(row.our_args == null);
+        if (std.mem.endsWith(u8, row.name, "_4mb")) {
+            try std.testing.expectEqualStrings("rand_4mb.bin", row.inputs[0]);
+        }
         for (generated) |pin| {
             if (std.mem.eql(u8, row.inputs[0], pin.name)) break;
         } else return error.MissingFixture;
         count += 1;
     }
-    try std.testing.expectEqual(4, count);
+    try std.testing.expectEqual(6, count);
 }
