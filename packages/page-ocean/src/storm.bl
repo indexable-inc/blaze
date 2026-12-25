@@ -264,7 +264,9 @@ fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[
         if active>0 { out.write_str(",")?; }
         write!(out,"{x},{y},{z},{heat},{damage},{smoke},{repair},{water},{first},{end},{i},0")?;
         if water>0.0 {
-            if let Some([a,b,c]) = nozzle(i) { nozzles[active] = [a,b,c,1.0]; }
+            if let Some([a,b,c]) = nozzle(i) {
+                *nozzles.get_mut(active).ok_or(core::fmt::Error)? = [a,b,c,1.0];
+            }
         }
         active += 1;
         first = end;
