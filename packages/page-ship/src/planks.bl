@@ -1,0 +1,89 @@
+//! Deck contact in metres. Each deck has eight strips across the beam.
+//! At a given x all rows share the same pair of longitudinal stations.
+use crate::gunnery::point;
+use math::Vec3;
+
+const AFT: usize = 31848;
+const ROWS: usize = 8;
+const STRIDE: usize = 14*6;
+const LANDING: usize = AFT+STRIDE-6;
+const WAIST: usize = AFT+ROWS*STRIDE;
+const FORE: usize = WAIST+ROWS*24*6;
+
+// The last station of the old quarterdeck dives to the waist. The
+// landing boards carry the previous slope and camber to its forward edge.
+fn corner(i: usize) -> Vec3 {
+    let mut p = point(i);
+    if i>=LANDING && i<WAIST && matches!((i-LANDING)%STRIDE,1|3|4) {
+        let prior = point(if (i-LANDING)%STRIDE==4 { i-2 } else { i-(i-LANDING)%STRIDE });
+        p.z = prior.z-0.05*(p.x-prior.x);
+    }
+    p
+}
+
+/// Visible planking at a ship-space position, excluding steps and fittings.
+pub fn height(x:f64, y:f64) -> Option<f64> {
+    let (first,columns) = if x<=point(LANDING+1).x { (AFT,14) }
+        else if x>=point(FORE).x { (FORE,18) }
+        else { (WAIST,24) };
+    if !x.is_finite() || !y.is_finite() || x<point(first).x ||
+        x>point(first+6*columns-5).x { return None; }
+    let (col,t,width) = station(x,first,columns);
+    if y.abs()>width { return None; }
+    Some(surface(y,col,t,width,columns))
+}
+
+// Fixed fittings inside the waist always have supporting planks.
+fn waist(x:f64, y:f64) -> f64 {
+    let (col,t,width) = station(x,WAIST,24);
+    debug_assert!(t>=0.0 && t<=1.0 && y.abs()<=width);
+    surface(y,col,t,width,24)
+}
+
+fn station(x:f64,first:usize,columns:usize) -> (usize,f64,f64) {
+    let (mut lo,mut hi) = (0,columns);
+    while hi-lo>1 {
+        let mid = (lo+hi)/2;
+        if x<point(first+6*mid).x { hi = mid; } else { lo = mid; }
+    }
+    let col = first+6*lo;
+    let left = point(col);
+    let right = point(col+1);
+    let t = (x-left.x)/(right.x-left.x);
+    (col,t,-(left.y+t*(right.y-left.y)))
+}
+
+fn surface(y:f64,col:usize,t:f64,width:f64,columns:usize) -> f64 {
+    let row = (((1.0+y/width)*(ROWS/2) as f64) as usize).min(ROWS-1);
+    let at = col+row*6*columns;
+    let a = corner(at);
+    let b = corner(at+1);
+    let c = corner(at+2);
+    // Interpolate on the rendered triangle, including the sloping
+    // diagonal. Bilinear interpolation would round off its ridge.
+    let diagonal = c.y+t*(b.y-c.y);
+    let slope = if y<=diagonal { (c.z-a.z)/(c.y-a.y) } else {
+        let d = corner(at+4);
+        (d.z-b.z)/(d.y-b.y)
+    };
+    c.z+t*(b.z-c.z)+(y-diagonal)*slope
+}
+
+#[test]
+fn samples_follow_each_rendered_triangle_and_the_supported_landing() {
+    for (first,count) in [(AFT,14),(WAIST,24),(FORE,18)] {
+        for i in (first..first+count*ROWS*6).step_by(3) {
+            let a = corner(i);
+            let b = corner(i+1);
+            let c = corner(i+2);
+            let centre = (a+b+c)*(1.0/3.0);
+            if first==WAIST && (centre.x<=corner(LANDING+1).x || centre.x>=corner(FORE).x) { continue; }
+            let z = height(centre.x,centre.y).unwrap();
+            assert!((z-centre.z).abs()<1e-6);
+            if first==AFT { assert!(z>4.14); }
+        }
+    }
+    for (x,y) in [(-21.0,0.0),(19.0,0.0),(0.0,4.6),(16.0,-3.0),(f64::NAN,0.0),(0.0,f64::NAN)] {
+        assert_eq!(height(x,y),None);
+    }
+}

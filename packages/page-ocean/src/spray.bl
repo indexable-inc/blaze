@@ -70,7 +70,8 @@ struct SprayVertex {
     let travel = age * drift + tau * (1. - decay) * transient;
     let q = vec3f(start, launch.z) + travel - u.eye;
     let f = dot(q, u.F);
-    if f < 4. { return hidden; }
+    let clearance = f - nearPlane();
+    if clearance <= 0. { return hidden; }
 
     // Stretch in the projected direction of flight over a short exposure.
     // The minimum pixel width keeps small beads visible on a phone.
@@ -83,11 +84,15 @@ struct SprayVertex {
     let offset = radius * vec2f(-axis.y, axis.x) * corner.x
                + (radius * axis + motion * .014) * corner.y;
     let xy = (vec2f(dot(q, u.Q), dot(q, u.U)) + offset) / (u.T * vec2f(u.A, 1.));
-    let opacity = life * mix(.75, .21, mist);
+    // Fade over one diameter as the lens cuts through the spray.
+    let opacity = life * mix(.75, .21, mist) * smoothstep(0., 2. * radius, clearance);
     return SprayVertex(vec4f(xy, clipDepth(f), f), corner, opacity, mist);
 }
 
 @fragment fn droplet(pixel: SprayVertex) -> @location(0) vec4f {
+    let coord = vec2f(pixel.pos.x, u.view.y - pixel.pos.y);
+    let screen = (coord / u.view * 2. - 1.) * vec2f(u.A, 1.);
+    if slash(screen) > u.over { discard; }
     let r = dot(pixel.corner, pixel.corner);
     let edge = mix(.22, 0., pixel.mist);
     let alpha = pixel.opacity * (1. - smoothstep(edge, 1., r));

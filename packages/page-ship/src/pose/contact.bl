@@ -1,5 +1,5 @@
 //! Contact points are measured in metres on the ship. Resolve them into
-//! the sailor's tilted frame only after accounting for height and lens scale.
+//! the sailor's tilted frame using the sailor's physical height.
 use crate::{body::Rig, pose::{Pose,cycle,ease}};
 use core::f64::consts::PI;
 use math::{sin,Vec3};

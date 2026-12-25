@@ -102,6 +102,7 @@ pub mod ids;
 pub mod lod;
 pub mod measure;
 pub mod mesh;
+pub mod panel;
 mod plant;
 pub mod quant;
 pub mod shade;

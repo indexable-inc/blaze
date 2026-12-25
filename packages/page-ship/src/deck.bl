@@ -81,7 +81,9 @@ impl Leg {
     fn point(self) -> Point {
         if let Some(spot) = self.spot { return station(spot as usize); }
         let p = node(self.n);
-        if self.mode == 2 { shroud(self.n,p) } else { p }
+        if self.mode == 2 { shroud(self.n,p) }
+        else if self.mode==0 && deck(self.n) { crate::obstacles::waypoint(p) }
+        else { p }
     }
 }
 #[derive(Clone,Copy,Default)]
@@ -162,6 +164,12 @@ impl Path {
         let mut at = start;
         let mut path = Path::default();
         if let Some(leg) = next { path.push(leg)?; }
+        // A station can be offset from its anchor. Walk to the foot of
+        // the shroud before the landing curve starts at the deck node.
+        if len>0 && deck(start) && raw.get(len-1)?.mode==2
+            && next.map_or(self.at,|leg|leg.point())!=node(start) {
+            path.push(Leg(n:start,mode:0,spot:None))?;
+        }
         while len > 0 {
             len -= 1;
             let mut leg = *raw.get(len)?;
@@ -272,6 +280,24 @@ fn wheel_and_port_ratlines_match_the_rig() {
     for leg in &path.legs[..path.left] {
         if leg.mode == 3 { assert_eq!(leg.point(),node(leg.n)); }
     }
+}
+
+#[test]
+fn a_climb_starts_at_the_rail_after_leaving_a_work_station() {
+    let mut path = Path::default();
+    path.arrive(spots(17).end-1);
+    let station = path.at;
+    let rail = node(path.n);
+    assert!(distance(station,rail)>0.8);
+    // This station shares its graph node with the foot of a shroud.
+    path.route_to(253,None).unwrap();
+    assert_eq!(path.next().unwrap().point(),rail);
+    assert!(path.landing().is_none());
+    path.walk(1.0/30.0,0,true,1.0);
+    assert!(distance(station,path.at)<0.12);
+    assert!(distance(rail,path.at)<distance(rail,station));
+    path.walk(10.0,0,true,1.0);
+    assert_eq!(path.at,shroud(253,node(253)));
 }
 
 #[test]
