@@ -159,6 +159,8 @@ pub(super) struct Sorts {
     beginnings: Option<Beginnings>,
     /// Every match begins with this text, if it is not empty. It is longer than what `beginnings` know.
     prefix: Vec<u8>,
+    /// The state just after the prefix when the only save crossed is the match start.
+    resume: Option<StateId>,
     anchored: bool,
 }
 
@@ -169,6 +171,7 @@ impl Sorts {
         faces: Vec::new(),
         beginnings: None,
         prefix: Vec::new(),
+        resume: None,
         anchored: false,
     };
 
@@ -356,20 +359,27 @@ impl<A: Allocator> Nfa<A> {
     /// The text that every match begins with, up to the first choice.
     fn find_prefix(&mut self) -> Result<(), RegexError> using alloc: Alloc<'_> {
         let mut at = self.start;
+        let mut simple = !self.sorts.anchored;
         while let Some(inst) = self.state(at) {
             at = match inst {
                 Inst::Char { ch, case_insensitive, next } if !(case_insensitive && ch.is_ascii_alphabetic()) => {
                     let mut room = [0; 4];
                     self.sorts.prefix.try_extend_from_slice(ch.encode_utf8(&mut room).as_bytes()).map_err(RegexError::alloc)?;
+                    self.sorts.resume = simple.then_some(next);
                     next
                 }
                 // An anchor that does not hold only takes matches away.
-                Inst::Save { next, .. } | Inst::Anchor { next, .. } => next,
+                Inst::Anchor { next, .. } => next,
+                Inst::Save { slot, next } => {
+                    simple &= slot == 0;
+                    next
+                }
                 Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } | Inst::Split { .. } | Inst::Match => break,
             };
         }
         if self.sorts.prefix.len() < 3 || self.sorts.beginnings.is_none() {
             self.sorts.prefix.clear();
+            self.sorts.resume = None;
         }
         Ok(())
     }
@@ -552,8 +562,34 @@ struct Table {
     buckets: Vec<u32>,
     /// The rows that a scan begins with, by their edge.
     first: [u32; 4],
+    /// The row after the required literal prefix, starting idle without anchors.
+    after_prefix: u32,
     column_bits: u32,
     room: Room,
+}
+
+#[test]
+fn a_prefix_row_lives_only_with_its_table() {
+    let a = blaze_own::testing::heap().alloc();
+    let re = super::Regex::compile("aba([bc]+)", super::RegexLimits::SHIPPED, a).unwrap();
+    assert!(re.nfa.sorts.resume.is_some());
+    let inside = super::Regex::compile("a(b)a(b+)", super::RegexLimits::SHIPPED, a).unwrap();
+    assert!(inside.nfa.sorts.resume.is_none());
+    let anchored = super::Regex::compile("^aba(b+)", super::RegexLimits::SHIPPED, a).unwrap();
+    assert!(anchored.nfa.sorts.resume.is_none());
+    let mut scanner = re.scanner(true, a).unwrap();
+    for _ in 0..3 {
+        let text = "abaababbb";
+        scanner.begin(text);
+        let found = scanner.find_from(text, 0).unwrap().unwrap();
+        assert_eq!((found.start, found.end), (3, 9));
+        let group = scanner.group(1).unwrap();
+        assert_eq!((group.start, group.end), (6, 9));
+    }
+    let table = &mut scanner.tables.as_mut().unwrap().ends;
+    assert_ne!(table.after_prefix, UNMADE);
+    table.empty();
+    assert_eq!(table.after_prefix, UNMADE);
 }
 
 /// Where a scan had to stop reading the table, and the step that it met there. An UNMADE one stands
@@ -572,6 +608,7 @@ impl Table {
             members: Vec::new(),
             buckets: Vec::new(),
             first: [UNMADE; 4],
+            after_prefix: UNMADE,
             column_bits,
             room,
         }
@@ -606,6 +643,22 @@ impl Table {
             at = at.wrapping_add(1);
         }
         Halt { at, row, step: UNMADE }
+    }
+
+    /// An idle row and a required prefix determine the same next row on
+    /// every visit unless anchors depend on the preceding character.
+    fn after_prefix(&mut self, sorts: &Sorts, row: u32) -> Option<u32> {
+        if sorts.prefix.is_empty() || sorts.anchored {
+            return None;
+        }
+        if self.after_prefix == UNMADE {
+            let halt = self.forward(&sorts.of_byte, &sorts.prefix, 0, row);
+            if halt.at != sorts.prefix.len() {
+                return None;
+            }
+            self.after_prefix = halt.row;
+        }
+        Some(self.after_prefix)
     }
 
     /// [`Self::forward`] from `from` back to `floor`.
@@ -645,6 +698,7 @@ impl Table {
             *bucket = NONE;
         }
         self.first = [UNMADE; 4];
+        self.after_prefix = UNMADE;
     }
 
     /// The row of `members`, new or known, and whether the table was emptied to make room for it.
@@ -1018,6 +1072,12 @@ impl<S: Allocator + Copy> Tables<S> {
                 }
                 at = next;
                 floor = next;
+                // The literal search already compared these bytes. Keep the
+                // whole row, including threads that began inside the prefix.
+                if let Some(known) = self.ends.after_prefix(sorts, row) {
+                    row = known;
+                    at = at.saturating_add(sorts.prefix.len());
+                }
             }
             let halt = self.ends.forward(&sorts.of_byte, bytes, at, row);
             at = halt.at;
@@ -1096,7 +1156,7 @@ impl<S: Allocator + Copy> Tables<S> {
 
     /// The groups of a match whose place is known, if one thread finds them: at each of its characters only one state
     /// goes on. Says `false`, and leaves the groups to the threads, where there are two.
-    pub(super) fn groups_of<A: Allocator>(
+    fn groups_of<A: Allocator>(
         &mut self,
         nfa: &Nfa<A>,
         text: &str,
@@ -1117,6 +1177,15 @@ impl<S: Allocator + Copy> Tables<S> {
         let Some(bytes) = text.as_bytes().get(..found.end) else { return Ok(false) };
         let mut state = nfa.start;
         let mut at = found.start;
+        // Both possible starts have the prefix. The forward scan found it
+        // at the floor, and any later start came from an actual match.
+        if let Some(next) = sorts.resume {
+            if let Some(start) = slots.first_mut() {
+                *start = Some(at);
+            }
+            at = at.saturating_add(sorts.prefix.len());
+            state = next;
+        }
         loop {
             // As in Table::forward, follow the known byte steps. A wide
             // character has its own column that always remains unmade.
