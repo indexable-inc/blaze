@@ -6,6 +6,7 @@ const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const code = @import("../code/lower.zig");
@@ -356,15 +357,8 @@ pub fn slot(queue: anytype, all: T, index: u32) !maker.Slot {
 
 fn digits(a: Allocator, ts: ty.Types, t: T, bits: u128) ![]const u8 {
     if (ts.tag(t) != .prim) return error.GapAssemblyConstant;
-    return switch (ts.get(t).prim) {
-        .i8 => fmt.allocPrint(a, "{d}", .{@as(i8, @bitCast(@as(u8, @truncate(bits))))}),
-        .i16 => fmt.allocPrint(a, "{d}", .{@as(i16, @bitCast(@as(u16, @truncate(bits))))}),
-        .i32 => fmt.allocPrint(a, "{d}", .{@as(i32, @bitCast(@as(u32, @truncate(bits))))}),
-        .i64, .isize => fmt.allocPrint(a, "{d}", .{@as(i64, @bitCast(@as(u64, @truncate(bits))))}),
-        .i128 => fmt.allocPrint(a, "{d}", .{@as(i128, @bitCast(bits))}),
-        .u8, .u16, .u32, .u64, .u128, .usize => fmt.allocPrint(a, "{d}", .{bits}),
-        else => error.GapAssemblyConstant,
-    };
+    const int = numbers.integer(ts, t) orelse return error.GapAssemblyConstant;
+    return fmt.allocPrint(a, "{d}", .{int.range().wrap(bits)});
 }
 
 const Symbol = union(enum) {

@@ -3,6 +3,7 @@ const std = @import("std");
 const reads = @import("../types/reads.zig");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const Def = @import("../ids.zig").Def;
 const items_api = @import("../types/query.zig");
 const Adt = items_api.Adt;
@@ -15,9 +16,7 @@ const Metadata = @FieldType(Layout, "metadata");
 
 pub fn length(types: ty.Types, term: ty.Const) !u64 {
     if (types.tag(term) != .ct_int) return error.GapArrayLength;
-    const n = types.get(term).ct_int;
-    if (n.w2 != 0 or n.w3 != 0) return error.ArrayLengthOverflow;
-    return @as(u64, n.w1) << 32 | n.w0;
+    return std.math.cast(u64, numbers.bitsOf(types.get(term).ct_int)) orelse error.ArrayLengthOverflow;
 }
 
 /// What the fields of a coroutine are; see `flow/graph.zig`. The first is its state.
@@ -43,20 +42,9 @@ pub const Normalizer = struct {
     }
 };
 
-fn integer(n: anytype) u128 {
-    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
-}
-
-pub fn signedInteger(ts: ty.Types, n: anytype) !i128 {
-    const shift: u7 = switch (if (ty.primOf(n.ty)) |p| ty.Ty.prim(ts.fixed(p)) else n.ty) {
-        ty.Ty.prim(.i8) => 120,
-        ty.Ty.prim(.i16) => 112,
-        ty.Ty.prim(.i32) => 96,
-        ty.Ty.prim(.i64) => 64,
-        ty.Ty.prim(.i128) => 0,
-        else => return std.math.cast(i128, integer(n)) orelse error.GapWideDiscriminant,
-    };
-    return @as(i128, @bitCast(integer(n) << shift)) >> shift;
+/// The number of a variant that is written with one.
+pub fn discriminant(ts: ty.Types, n: numbers.Constant) !i128 {
+    return std.math.cast(i128, numbers.value(ts, n)) orelse error.GapWideDiscriminant;
 }
 
 pub fn Cache(comptime Q: type) type {
@@ -306,7 +294,7 @@ pub fn Cache(comptime Q: type) type {
                     } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
-                    next = try signedInteger(self.types, self.types.get(value).ct_int);
+                    next = try discriminant(self.types, self.types.get(value).ct_int);
                 }
                 out.* = next;
                 next = try std.math.add(i128, next, 1);
@@ -371,7 +359,7 @@ pub fn Cache(comptime Q: type) type {
         fn bits(self: *Self, term: ty.Const) !u128 {
             const value = try self.normal(term);
             if (self.types.tag(value) != .ct_int) return error.GapPatternBound;
-            return integer(self.types.get(value).ct_int);
+            return numbers.bitsOf(self.types.get(value).ct_int);
         }
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
@@ -658,10 +646,7 @@ test "rust.layout pattern types leave the values outside their ranges free" {
     var cache: Cache(*const Database) = .{ .arena = arena.allocator(), .types = ts, .items = &db };
     const make = struct {
         fn int(types: ty.Types, p: ty.Prim, v: i32) !ty.Const {
-            // Literals keep the sign in every word.
-            const low: u32 = @bitCast(v);
-            const high: u32 = if (v < 0) 0xffffffff else 0;
-            return types.make(.{ .ct_int = .{ .ty = .prim(p), .w0 = low, .w1 = high, .w2 = high, .w3 = high } });
+            return numbers.integerTerm(types, .prim(p), @bitCast(@as(i128, v)));
         }
 
         fn range(types: ty.Types, p: ty.Prim, start: ?i32, end: ?i32, closed: bool) !ty.Ty {

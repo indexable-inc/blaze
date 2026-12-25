@@ -1,7 +1,7 @@
 //! What constants decide. Assertions that no run can fail: `x / 7`, `x << 3`, `a[2]` of four. Ways that no run takes:
 //! `if u32::MAX as u128 > u64::MAX as u128 { panic!() }`. A graph has them all the same, for the optimizer to drop.
-const std = @import("std");
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const g = @import("../../flow/graph.zig");
 const mono = @import("../mod.zig");
 const Database = @import("../../items/mod.zig").CrateDatabase;
@@ -39,25 +39,20 @@ pub const Certain = struct {
     pub fn taken(c: Certain, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
         if (x.names == .variants) return null;
         const value = try c.settled(n, c.statements(n).len, x.value, 0) orelse return null;
-        // A target has the bits of its number and not the sign, so `-1` would match none.
-        if (value < 0) return null;
-        for (c.body.targets[x.targets.start..][0..x.targets.len]) |t| if (t.value == value) return t.block;
+        for (c.body.targets[x.targets.start..][0..x.targets.len]) |t| {
+            if (numbers.number(c.ts, x.ty, t.value) == value) return t.block;
+        }
         return x.otherwise;
     }
 
     /// Holds each value of 128 bits, with a sign or without.
-    const Wide = i129;
+    const Wide = i130;
 
     /// What `x` is before statement `end` of block `n`.
     fn settled(c: Certain, n: usize, end: usize, x: g.Operand, depth: u8) anyerror!?Wide {
         if (depth == 8) return null;
         const place = switch (x) {
-            .constant => |k| {
-                const t = try c.known(k) orelse return null;
-                const int = c.ts.get(t).ct_int;
-                if (!isSigned(int.ty)) return bitsOf(int);
-                return signed(c.ts, int) catch return null;
-            },
+            .constant => |k| return c.known(k),
             .copy, .move => |y| y,
         };
         if (place.path.len != 0) return null;
@@ -115,11 +110,8 @@ pub const Certain = struct {
 
     /// A cast to `t` leaves the number as it is.
     fn fits(c: Certain, value: Wide, t: T) bool {
-        const bits = c.bitsIn(t) orelse return false;
-        const one: Wide = 1;
-        if (!isSigned(t)) return value >= 0 and (bits == 128 or value < one << @intCast(bits));
-        const most = one << @intCast(bits - 1);
-        return value >= -most and value < most;
+        const int = c.integer(t) orelse return false;
+        return int.range().has(value);
     }
 
     fn statements(c: Certain, n: usize) []const g.Statement {
@@ -195,23 +187,20 @@ pub const Certain = struct {
         };
     }
 
-    fn number(c: Certain, n: usize, x: g.Operand, depth: u8) anyerror!?i128 {
+    fn number(c: Certain, n: usize, x: g.Operand, depth: u8) anyerror!?Wide {
         if (depth == 8) return null;
-        const k = switch (x) {
-            .constant => |y| y,
+        switch (x) {
+            .constant => |k| return c.known(k),
             .copy, .move => |y| {
                 if (y.path.len != 0) return null;
                 const made = c.given(n, y.local) orelse return null;
                 return if (made == .use) c.number(n, made.use, depth + 1) else null;
             },
-        };
-        const t = try c.known(k) orelse return null;
-        // The words of one below zero are filled up or not.
-        return signed(c.ts, c.ts.get(t).ct_int) catch null;
+        }
     }
 
     /// The number that a constant is.
-    fn known(c: Certain, k: g.Constant) !?T {
+    fn known(c: Certain, k: g.Constant) !?Wide {
         const t: T = switch (k.value) {
             .term => |y| y,
             .item => |y| blk: {
@@ -224,54 +213,21 @@ pub const Certain = struct {
             },
             else => return null,
         };
-        return if (c.ts.tag(t) == .ct_int) t else null;
+        return if (c.ts.tag(t) == .ct_int) numbers.value(c.ts, c.ts.get(t).ct_int) else null;
     }
 
-    fn width(c: Certain, x: g.Operand) ?u32 {
+    fn width(c: Certain, x: g.Operand) ?u8 {
         const t = switch (x) {
             .constant => |y| y.ty,
             .copy, .move => |y| if (y.path.len == 0) c.body.locals[@backingInt(y.local)].ty else return null,
         };
-        return c.bitsIn(t);
+        return (c.integer(t) orelse return null).bits;
     }
 
-    fn bitsIn(c: Certain, t: T) ?u32 {
-        if (c.ts.tag(t) != .prim) return null;
-        return switch (c.ts.get(t).prim) {
-            .i8, .u8 => 8,
-            .i16, .u16 => 16,
-            .i32, .u32 => 32,
-            .i64, .u64 => 64,
-            .i128, .u128 => 128,
-            // The least of all targets.
-            .isize, .usize => 16,
-            else => null,
-        };
+    /// `t` as each target has it, so a word has the bits of the least one.
+    fn integer(c: Certain, t: T) ?numbers.Integer {
+        var int = numbers.integer(c.ts, t) orelse return null;
+        if (t == T.prim(.usize) or t == T.prim(.isize)) int.bits = 16;
+        return int;
     }
 };
-
-fn isSigned(t: T) bool {
-    for ([_]T{ .prim(.i8), .prim(.i16), .prim(.i32), .prim(.i64), .prim(.i128), .prim(.isize) }) |s| {
-        if (t == s) return true;
-    }
-    return false;
-}
-
-/// A constant as a number with its sign.
-pub fn signed(ts: ty.Types, n: anytype) !i128 {
-    const value = bitsOf(n);
-    const bits: u7 = switch (if (ty.primOf(n.ty)) |p| ty.Ty.prim(ts.fixed(p)) else n.ty) {
-        ty.Ty.prim(.i8) => 8,
-        ty.Ty.prim(.i16) => 16,
-        ty.Ty.prim(.i32) => 32,
-        ty.Ty.prim(.i64) => 64,
-        ty.Ty.prim(.i128) => return @bitCast(value),
-        else => return std.math.cast(i128, value) orelse error.GapWideConstant,
-    };
-    const shift: u7 = @intCast(@as(u8, 128) - bits);
-    return @as(i128, @bitCast(value << shift)) >> shift;
-}
-
-pub fn bitsOf(n: anytype) u128 {
-    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
-}

@@ -1,6 +1,7 @@
 //! The discriminants and payloads of the pinned core reflection ABI.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const eval = @import("../code/eval.zig");
 const enums = @import("../code/enums.zig");
 const records = @import("../code/records.zig");
@@ -448,9 +449,7 @@ pub fn describe(queue: anytype, d: Def, value: ty.Term, path: []const u8) DescEr
         if (key != .ct_int or key.ct_int.ty != ty.Term.prim(.u128)) {
             return q.fail(d, "expected a reflected type identity");
         }
-        const n = key.ct_int;
-        const id = n.w0 | (@as(u128, n.w1) << 32) | (@as(u128, n.w2) << 64) | (@as(u128, n.w3) << 96);
-        return queue.type_ids.get(id) orelse q.fail(d, "unknown reflected type identity");
+        return queue.type_ids.get(numbers.bitsOf(key.ct_int)) orelse q.fail(d, "unknown reflected type identity");
     }
     if (tag.ct_int.w0 != 1) return q.fail(d, "invalid type description variant");
     const fields = descriptionParts(ts, inner) orelse return q.fail(d, "expected a slice of fields");

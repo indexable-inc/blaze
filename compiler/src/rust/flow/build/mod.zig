@@ -162,7 +162,7 @@ const Builder = struct {
 
     pub fn branch(s: *Builder, value: g.Operand, t: T, bits: u128, yes: g.Block, no: g.Block, o: O) !void {
         const i = std.math.cast(u32, s.targets.items.len) orelse return error.TooManyTargets;
-        try s.targets.append(s.a, .{ .value = bits, .block = yes });
+        try s.targets.append(s.a, .{ .value = numbers.low(s.ts, t, bits), .block = yes });
         s.finish(
             .{ .switch_int = .{ .value = value, .ty = t, .targets = .{ .start = i, .len = 1 }, .otherwise = no } },
             o,
@@ -921,7 +921,7 @@ const Builder = struct {
             .bool => |x| @intFromBool(x),
             .char => |x| x,
             .byte => |x| x,
-            .int => |x| if (numbers.integer(s.ts, t)) |k| k.stored(x.value, false) else x.value,
+            .int => |x| x.value,
             .float => |x| blk: {
                 const text = s.facts.floats.get(x.text) orelse return error.GapFloatLiteral;
                 switch (s.ts.get(t).prim) {
@@ -1542,13 +1542,7 @@ const Builder = struct {
                         if (n == .lit and n.lit == .int) {
                             return builder.assign(
                                 destination,
-                                .{ .use = try builder.integer(
-                                    expr_type,
-                                    if (numbers.integer(builder.ts, expr_type)) |k|
-                                        k.stored(n.lit.int.value, true)
-                                    else
-                                        0 -% n.lit.int.value,
-                                ) },
+                                .{ .use = try builder.integer(expr_type, 0 -% n.lit.int.value) },
                                 expr_origin,
                             );
                         }

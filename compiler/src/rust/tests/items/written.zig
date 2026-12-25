@@ -606,6 +606,33 @@ test "rust.items a constant parameter has a type that values of it can be compar
     }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
 }
 
+// rustc refuses the same ones, the last row as too large and the others by the lint `overflowing_literals`.
+test "rust.items a number written as a const argument fits its type" {
+    inline for (.{
+        .{ "u8", "255", true },
+        .{ "u8", "256", false },
+        .{ "i8", "127", true },
+        .{ "i8", "-128", true },
+        .{ "i8", "-129", false },
+        .{ "i8", "128", false },
+        .{ "usize", "0xffff_ffff_ffff_ffff", true },
+        .{ "usize", "0x1_0000_0000_0000_0005", false },
+        .{ "isize", "0x7fff_ffff_ffff_ffff", true },
+        .{ "isize", "0x8000_0000_0000_0000", false },
+        .{ "isize", "-0x8000_0000_0000_0000", true },
+        .{ "i128", "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", true },
+        .{ "i128", "-0x8000_0000_0000_0000_0000_0000_0000_0000", true },
+        .{ "i128", "0x8000_0000_0000_0000_0000_0000_0000_0000", false },
+        .{ "u128", "0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", true },
+        .{ "u128", "0x1_0000_0000_0000_0000_0000_0000_0000_0000", false },
+    }) |row| try expectItems(
+        .rust2024,
+        lang ++ "struct K<const N:" ++ row[0] ++ ">; fn f(_:K<" ++ row[1] ++ ">){}",
+        if (row[2]) null else "overflowing integer constant",
+    );
+    try expectItems(.rust2024, "fn f(_:&[u8;0x1_0000_0000_0000_0005]){}", "overflowing integer constant");
+}
+
 // Every row was run through rustc.
 test "rust.items a program needs a main that the runtime can call" {
     const defs = lang ++

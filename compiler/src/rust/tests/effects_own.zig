@@ -228,10 +228,14 @@ test "rust.ext_effects a panic that constants rule out is none" {
                 "{ f() }",
             .{ .fault = "Forbidden effect panic in f -> booms -> boom" },
         },
-        // What is below zero is a target by its bits.
+        // A target has the bits of its number, also below zero.
         .{
             bounds ++ "fn f()->i32 / {} { match LEAST { -128 => booms(), _ => 3 } } " ++ entry ++ "{ f() }",
             .{ .fault = "Forbidden effect panic in f -> booms -> boom" },
+        },
+        .{
+            bounds ++ "fn f()->i32 / {} { match LEAST { -128 => 3, _ => booms() } } " ++ entry ++ "{ f() }",
+            .{ .row = 0 },
         },
         // The last value before the look counts, and not the first.
         .{

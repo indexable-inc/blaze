@@ -98,7 +98,7 @@ fn numbers(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!void {
         if (variant.discriminant == .explicit) {
             const value = try answered(q, queue, variant.discriminant.explicit);
             if (q.types.tag(value) != .ct_int) return q.gap(variant.discriminant.explicit, "GapExplicitDiscriminant");
-            next = @import("../layout/query.zig").signedInteger(q.types, q.types.get(value).ct_int) catch |err|
+            next = @import("../layout/query.zig").discriminant(q.types, q.types.get(value).ct_int) catch |err|
                 return q.failed(variant.discriminant.explicit, err);
         } else if (next > highest) return q.fail(variant.def, "E0370");
         out.* = next;

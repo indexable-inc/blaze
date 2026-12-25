@@ -5,6 +5,7 @@ const Queue = @import("mod.zig").Queue;
 const names = @import("type_name.zig");
 const Def = @import("../ids.zig").Def;
 const T = @import("../types/ty.zig").Term;
+const numbers = @import("../types/numbers.zig");
 const h = @import("../body/hir.zig");
 const E = h.Expr;
 const typed = @import("../body/typed.zig");
@@ -425,7 +426,7 @@ const Encoder = struct {
                     if (operand == .lit and operand.lit == .int and operand.lit.int.negated) {
                         const t = try p.queue.normalized(p.info.expr_ty[i], p.args);
                         return w.print("(int {d} {s})", .{
-                            try written(p, t, operand.lit.int.value, true),
+                            try p.number(t, 0 -% operand.lit.int.value),
                             try names.of(p.queue, t),
                         });
                     }
@@ -548,18 +549,16 @@ const Encoder = struct {
         return false;
     }
 
-    /// The number that a written one stands for.
-    fn written(p: *Encoder, t: T, magnitude: u128, negated: bool) !i130 {
-        return (@import("../types/numbers.zig").integer(p.queue.ts, t) orelse return error.InvalidLiteralType).wrapped(
-            magnitude,
-            negated,
-        );
+    /// The number that these bits of a literal are.
+    fn number(p: *Encoder, t: T, bits: u128) !i130 {
+        const int = numbers.integer(p.queue.ts, t) orelse return error.InvalidLiteralType;
+        return int.range().wrap(bits);
     }
 
     fn literal(p: *Encoder, lit: h.Lit, t: T) anyerror!void {
         const w = p.w;
         switch (lit) {
-            .int => |x| try w.print("(int {d} {s})", .{ try written(p, t, x.value, false), try names.of(p.queue, t) }),
+            .int => |x| try w.print("(int {d} {s})", .{ try p.number(t, x.value), try names.of(p.queue, t) }),
             .byte => |x| try w.print("(int {d} u8)", .{x}),
             .bool => |x| try w.print("(bool {})", .{x}),
             .char => |x| try w.print("(char {d})", .{x}),
@@ -598,9 +597,8 @@ const Encoder = struct {
         const k = ts.get(v);
         if (k == .ct_str) return p.literal(.{ .str = k.ct_str.text }, T.prim(.str));
         if (k != .ct_int) return p.refuse(why);
-        const x = k.ct_int;
-        const bits = @as(u128, x.w3) << 96 | @as(u128, x.w2) << 64 | @as(u128, x.w1) << 32 | x.w0;
-        const t = x.ty;
+        const bits = numbers.bitsOf(k.ct_int);
+        const t = k.ct_int.ty;
         if (ts.tag(t) == .prim) switch (ts.get(t).prim) {
             .bool => return p.literal(.{ .bool = bits != 0 }, t),
             .char => return p.literal(.{ .char = @intCast(bits) }, t),
@@ -611,12 +609,6 @@ const Encoder = struct {
             .str, .never => return p.refuse(why),
             .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
         } else if (ts.tag(t) != .arbitrary_int) return p.refuse(why);
-        const int = try @import("bits.zig").int(ts, t);
-        if (int.signed) {
-            const shift: u7 = @intCast(128 - int.bits);
-            const number = @as(i128, @bitCast(bits << shift)) >> shift;
-            return p.w.print("(int {d} {s})", .{ number, try names.of(p.queue, t) });
-        }
-        return p.w.print("(int {d} {s})", .{ bits, try names.of(p.queue, t) });
+        return p.w.print("(int {d} {s})", .{ numbers.value(ts, k.ct_int), try names.of(p.queue, t) });
     }
 };

@@ -4,6 +4,7 @@
 //! `#[rustc_intrinsic]` decides; the name only selects among such items.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const ids = @import("../ids.zig");
 const code = @import("../code/lower.zig");
 const layouts = @import("../layout/mod.zig");
@@ -429,7 +430,7 @@ fn ordered(ts: ty.Types, kind: atomic.Kind, key: T) !atomic.Spec {
 }
 
 fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
-    const term = try g.integerTerm(ts, t, n);
+    const term = try numbers.integerTerm(ts, t, n);
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
 
@@ -516,7 +517,7 @@ pub const Rewrite = struct {
     }
 
     pub fn integer(r: *Rewrite, t: T, n: u128) !T {
-        return g.integerTerm(r.ts, t, n);
+        return numbers.integerTerm(r.ts, t, n);
     }
 
     pub fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
@@ -715,7 +716,7 @@ pub const Rewrite = struct {
             },
             .type_id => blk: {
                 const wide: T = .prim(.u128);
-                const n = try g.integerTerm(r.ts, wide, try queue.typeId(generics[0].term()));
+                const n = try numbers.integerTerm(r.ts, wide, try queue.typeId(generics[0].term()));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(
@@ -735,7 +736,7 @@ pub const Rewrite = struct {
                 for (digest) |byte| {
                     try r.operands.append(r.a, .{ .constant = .{
                         .ty = .prim(.u8),
-                        .value = .{ .term = try g.integerTerm(r.ts, .prim(.u8), byte) },
+                        .value = .{ .term = try numbers.integerTerm(r.ts, .prim(.u8), byte) },
                     } });
                 }
                 break :blk .{ .aggregate = .{ .kind = .{ .array = .prim(.u8) }, .fields = fields } };

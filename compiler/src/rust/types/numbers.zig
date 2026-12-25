@@ -19,16 +19,15 @@ pub const Span = struct {
     }
 };
 
-/// `p` is not a word: `Types.fixed` says which type it is.
-pub fn width(p: ty.Prim) u8 {
+/// `p` is a type of integers and not a word: `Types.fixed` says which type a word is.
+fn width(p: ty.Prim) u8 {
     return switch (p) {
         .u8, .i8 => 8,
         .u16, .i16 => 16,
         .u32, .i32 => 32,
         .u64, .i64 => 64,
         .u128, .i128 => 128,
-        .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => 0,
-        .usize, .isize => unreachable,
+        .usize, .isize, .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => unreachable,
     };
 }
 
@@ -37,18 +36,12 @@ pub const Integer = struct {
     bits: u8,
     signed: bool,
 
+    pub fn range(k: Integer) Span {
+        return span(k.bits, k.signed);
+    }
+
     pub fn fits(k: Integer, magnitude: u128, negated: bool) bool {
-        return span(k.bits, k.signed).has(if (negated) -@as(i130, magnitude) else magnitude);
-    }
-
-    /// The number that is left of a written one in this many bits. The same for each that fits.
-    pub fn wrapped(k: Integer, magnitude: u128, negated: bool) i130 {
-        return span(k.bits, k.signed).wrap(if (negated) -@as(i130, magnitude) else magnitude);
-    }
-
-    /// Its bits, with the sign in all above them.
-    pub fn stored(k: Integer, magnitude: u128, negated: bool) u128 {
-        return @truncate(@as(u130, @bitCast(k.wrapped(magnitude, negated))));
+        return k.range().has(if (negated) -@as(i130, magnitude) else magnitude);
     }
 };
 
@@ -61,6 +54,41 @@ pub fn integer(ts: ty.Types, t: ty.Ty) ?Integer {
         .i8, .i16, .i32, .i64, .i128, .isize => .{ .bits = width(ts.fixed(k.prim)), .signed = true },
         .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => null,
     };
+}
+
+pub const Constant = @FieldType(ty.Kind, "ct_int");
+
+pub fn bitsOf(n: Constant) u128 {
+    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
+}
+
+/// The one term of a number. For an integer type only the low bits of `given` count, as many as the type has, and its
+/// sign fills all bits above them.
+pub fn integerTerm(ts: ty.Types, t: ty.Ty, given: u128) !ty.Const {
+    const bits: u128 = @truncate(@as(u130, @bitCast(number(ts, t, given))));
+    return ts.make(.{ .ct_int = .{
+        .ty = t,
+        .w0 = @truncate(bits),
+        .w1 = @truncate(bits >> 32),
+        .w2 = @truncate(bits >> 64),
+        .w3 = @truncate(bits >> 96),
+    } });
+}
+
+/// The number that these bits are in type `t`. For a type that is not of integers, that of the bits alone.
+pub fn number(ts: ty.Types, t: ty.Ty, bits: u128) i130 {
+    return if (integer(ts, ts.bare(t))) |k| k.range().wrap(bits) else bits;
+}
+
+/// As `number`, without the sign: zeros stand above the bits that the type has.
+pub fn low(ts: ty.Types, t: ty.Ty, bits: u128) u128 {
+    const k = integer(ts, ts.bare(t)) orelse return bits;
+    return bits & @as(u128, std.math.maxInt(u128)) >> @intCast(128 - k.bits);
+}
+
+/// The number that a constant is.
+pub fn value(ts: ty.Types, n: Constant) i130 {
+    return number(ts, n.ty, bitsOf(n));
 }
 
 /// The numbers of so many bits.

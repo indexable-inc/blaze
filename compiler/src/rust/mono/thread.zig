@@ -6,6 +6,7 @@
 //! on a way on which its value is known. Where too many copies would be made, nothing is known and the test stays.
 const std = @import("std");
 const g = @import("../flow/graph.zig");
+const numbers = @import("../types/numbers.zig");
 const graft = @import("graft.zig");
 const A = std.mem.Allocator;
 const Host = graft.Host;
@@ -285,7 +286,9 @@ const Threads = struct {
             .constant => |k| {
                 if (k.value != .term or t.h.ts.tag(k.value.term) != .ct_int) return .none;
                 const n = t.h.ts.get(k.value.term).ct_int;
-                return if (n.w1 == 0 and n.w2 == 0 and n.w3 == 0) .{ .kind = .number, .value = n.w0 } else .none;
+                // As a target has it.
+                const low = numbers.low(t.h.ts, n.ty, numbers.bitsOf(n));
+                return .{ .kind = .number, .value = std.math.cast(u32, low) orelse return .none };
             },
         };
         return if (t.slots.whole(p)) |s| facts[s] else .none;

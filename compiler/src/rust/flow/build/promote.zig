@@ -4,6 +4,7 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ty = @import("../../types/ty.zig");
+const numbers = @import("../../types/numbers.zig");
 const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
@@ -319,9 +320,9 @@ fn Search(comptime S: type) type {
                 },
                 .index => |x| blk: {
                     const len = ts.get(ts.get(adjust.resultType(w.t, x.value)).array.len);
-                    if (len != .ct_int or len.ct_int.w2 | len.ct_int.w3 != 0) return false;
+                    if (len != .ct_int) return false;
                     const at = try w.known(x.index) orelse return false;
-                    if (at < 0 or at >= @as(u64, len.ct_int.w0) | @as(u64, len.ct_int.w1) << 32) return false;
+                    if (at < 0 or at >= numbers.bitsOf(len.ct_int)) return false;
                     break :blk x.value;
                 },
                 else => unreachable,
@@ -488,11 +489,13 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const i = @backingInt(e);
             const node = w.h.exprs[i];
-            if (node == .lit) return if (node.lit == .int) try w.number(w.t.expr_ty[i], node.lit.int.value) else null;
+            if (node == .lit) {
+                return if (node.lit == .int) numbers.number(ts, w.t.expr_ty[i], node.lit.int.value) else null;
+            }
             if (node == .unary and node.unary.op == .neg and w.t.resolution[i] == .builtin) {
                 const inner = w.h.exprs[@backingInt(node.unary.value)];
                 return if (inner == .lit and inner.lit == .int)
-                    try w.number(w.t.expr_ty[i], 0 -% inner.lit.int.value)
+                    numbers.number(ts, w.t.expr_ty[i], 0 -% inner.lit.int.value)
                 else
                     null;
             }
@@ -504,11 +507,6 @@ fn Search(comptime S: type) type {
             }
             const v = try patterns.Constants.value(ts, w.h, w.t, w.solver.q, e) orelse return null;
             return if (ts.tag(v) == .ct_int) patterns.position(ts, v) else null;
-        }
-
-        fn number(w: *W, t: ty.Ty, bits: u128) !i130 {
-            const v = try g.integerTerm(w.solver.ts, t, bits);
-            return patterns.position(w.solver.ts, v);
         }
 
         fn inert(w: *W, e: E, depth: usize) anyerror!bool {

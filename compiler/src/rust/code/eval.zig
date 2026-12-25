@@ -5,6 +5,7 @@ const enums = @import("enums.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
 const interchangeable = @import("../types/relate.zig").interchangeable;
+const integerTerm = @import("../types/numbers.zig").integerTerm;
 const IdMap = @import("../map.zig").Map;
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
@@ -1572,14 +1573,14 @@ fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) an
                     ),
                 );
             }
-        } else return graph.integerTerm(ts, s.t, try frame.read(s)),
+        } else return integerTerm(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
             switch (try slices.meta(ts, frame.table, s.t)) {
                 .none, .foreign => {},
                 .length, .vtable => return error.GapStructuralReference,
             }
-            return graph.integerTerm(
+            return integerTerm(
                 ts,
                 s.t,
                 frame.mem.read(s.address, frame.mem.word, s.by(frame.mem.word)) catch |err|
@@ -1598,7 +1599,7 @@ fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) an
             var offsets = rec.info.offsets;
             if (rec.enumeration) |e| {
                 const variant = try e.variantOf(try @import("enums.zig").evalDiscriminant(frame, s));
-                try out.append(frame.a, .of(.const_, try graph.integerTerm(ts, ty.Ty.prim(.u32), variant)));
+                try out.append(frame.a, .of(.const_, try integerTerm(ts, ty.Ty.prim(.u32), variant)));
                 fields = e.variants[variant];
                 offsets = if (fields.len == 0) &.{} else e.info.variants[variant].offsets;
             }

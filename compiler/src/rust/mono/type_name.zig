@@ -2,6 +2,7 @@
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
+const numbers = @import("../types/numbers.zig");
 const Def = @import("../ids.zig").Def;
 const T = ty.Term;
 const mem = std.mem;
@@ -274,10 +275,7 @@ pub fn Printer(comptime Queue: type) type {
                 .param => try w.writeByte('_'),
                 .re_static, .re_erased, .re_param, .re_bound => try w.writeAll("'_"),
                 .ct_param => |x| try w.writeAll(q.text(x.name)),
-                .ct_int => |x| try p.number(
-                    x.ty,
-                    @as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | (@as(u64, x.w1) << 32 | x.w0),
-                ),
+                .ct_int => |x| try p.number(x.ty, numbers.value(p.ts, x)),
                 .ct_tree => |x| try p.tree(x.ty, p.ts.items(x.fields)),
                 .ct_str => |x| try p.quoted(q.text(x.text)),
                 // rustc shows the text of the expression.
@@ -412,31 +410,21 @@ pub fn Printer(comptime Queue: type) type {
             return out.items;
         }
 
-        fn number(p: *Self, t: T, bits: u128) anyerror!void {
+        fn number(p: *Self, t: T, x: i130) anyerror!void {
             const w = p.w;
-            if (t == T.bool) return w.writeAll(if (bits != 0) "true" else "false");
+            if (t == T.bool) return w.writeAll(if (x != 0) "true" else "false");
             if (t == T.prim(.char)) {
                 try w.writeByte('\'');
-                try p.escaped(@intCast(bits), '\'');
+                try p.escaped(@intCast(x), '\'');
                 return w.writeByte('\'');
             }
-            const int = try @import("bits.zig").int(p.ts, t);
-            const unused: u7 = @intCast(128 - @as(u8, int.bits));
-            const top = @as(u128, std.math.maxInt(u128)) >> unused;
-            if (int.signed) {
-                const x = @as(i128, @bitCast(bits << unused)) >> unused;
-                const most: i128 = @intCast(top >> 1);
-                if (x == most or x == -most - 1) {
-                    try p.term(t);
-                    return w.writeAll(if (x == most) "::MAX" else "::MIN");
-                }
+            const int = numbers.integer(p.ts, t) orelse return error.GapNonInteger;
+            const all = int.range();
+            const name = if (x == all.end - 1) "::MAX" else if (int.signed and x == all.lo) "::MIN" else {
                 return w.print("{d}", .{x});
-            }
-            if (bits == top) {
-                try p.term(t);
-                return w.writeAll("::MAX");
-            }
-            return w.print("{d}", .{bits});
+            };
+            try p.term(t);
+            return w.writeAll(name);
         }
 
         fn quoted(p: *Self, text: []const u8) anyerror!void {

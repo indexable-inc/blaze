@@ -49,16 +49,6 @@ pub const Operand = union(enum) {
     }
 };
 
-pub fn integerTerm(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Const {
-    return ts.make(.{ .ct_int = .{
-        .ty = t,
-        .w0 = @truncate(bits),
-        .w1 = @truncate(bits >> 32),
-        .w2 = @truncate(bits >> 64),
-        .w3 = @truncate(bits >> 96),
-    } });
-}
-
 pub const Constant = struct {
     ty: ty.Ty,
     value: union(enum) {
@@ -241,6 +231,7 @@ pub const Terminator = union(enum) {
     };
 };
 
+/// `value` has the low bits of the switch's type and zeros above them. The term of a constant has its sign there.
 pub const Target = struct { value: u128, block: Block };
 /// A block of inline assembly, called through `Constant.value.assembly`.
 pub const Asm = struct {

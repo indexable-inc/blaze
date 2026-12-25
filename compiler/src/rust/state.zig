@@ -446,7 +446,6 @@ pub const Gap = error{
     GapVtableMethod,
     GapWellFormedAmbiguous,
     GapWholeImpl,
-    GapWideConstant,
     GapWideDiscriminant,
     GapWideInteger,
     GapWideRvalue,

@@ -549,6 +549,10 @@ test "rust.flow a guard runs for each alternative, and a parameter takes any pat
             122,
         },
         .{
+            "fn g(x:i32)->i32{let mut n=0; match x{-1..=1|0 if {n=n+1; false}=>0,-2..=-1|0..=3 if {n=n+10; false}=>0,-3..0|-1..=0 if {n=n+100; false}=>0,_=>n}} fn f()->i32{g(0)*1000+g(-1)}",
+            112211,
+        },
+        .{
             "fn h(x:(i32,i32),n:&mut i32)->i32{match x{(1,_)|(_,2) if let k={*n=*n+1; *n} && k>1=>k*10+x.1,(a,_)|(_,a) if let b=a+*n && b>4=>b*100+a,_=>7}} fn f()->i32{let mut n=0; let mut m=5; h((1,2),&mut n)*10000+h((3,4),&mut m)}",
             220803,
         },

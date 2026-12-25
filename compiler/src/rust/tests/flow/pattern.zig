@@ -226,3 +226,24 @@ test "rust.flow a head borrowing a guard names the guard, a vector of integers c
         try std.testing.expect(found);
     }
 }
+
+test "rust.flow a switch tests a constant's number as it tests a literal's" {
+    const std = @import("std");
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "(-1,true)", "LOW" }) |pattern| {
+        const text = try std.fmt.allocPrint(
+            a,
+            "fn f(x:(i8,bool))->u8{{match x {{{s}=>1,_=>0}}}} const LOW:(i8,bool)=(-1,true); #[lang=\"sized\"] trait S{{}} #[lang=\"copy\"] trait C{{}}",
+            .{pattern},
+        );
+        const body = (try (try @import("../flow.zig").single(a, text)).out).body;
+        for (body.blocks) |block| {
+            if (block.terminator != .switch_int) continue;
+            try t.expectEqual(0xff, body.targets[block.terminator.switch_int.targets.start].value);
+            break;
+        } else return error.MissingSwitch;
+    }
+}

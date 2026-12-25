@@ -10,8 +10,6 @@ const fold = @import("../../types/fold.zig");
 const Def = @import("../../ids.zig").Def;
 const unions = @import("../unions.zig");
 const numbers = @import("../../types/numbers.zig");
-const integers = numbers.span;
-const integer = numbers.integer;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const math = std.math;
@@ -34,19 +32,19 @@ const whole: Span = .{ .lo = 0, .end = 1 };
 /// `usize` and `isize` have one more cell at each open end: no bound a program writes is the last value.
 fn domain(ts: ty.Types, t: ty.Ty) ?Span {
     if (t == ty.Term.unit) return whole;
+    if (numbers.integer(ts, t)) |k| {
+        const n = k.range();
+        if (t == ty.Ty.prim(.usize)) return .{ .lo = 0, .end = n.end + 1 };
+        if (t == ty.Ty.prim(.isize)) return .{ .lo = n.lo - 1, .end = n.end + 1 };
+        return n;
+    }
     const k = ts.get(t);
-    if (k != .prim) return if (integer(ts, t)) |n| integers(n.bits, n.signed) else null;
+    if (k != .prim) return null;
     return switch (k.prim) {
         .bool => .{ .lo = 0, .end = 2 },
         .char => .{ .lo = 0, .end = 0x110000 - 0x800 },
         .never => .{ .lo = 0, .end = 0 },
-        .u8, .u16, .u32, .u64, .u128 => integers(numbers.width(k.prim), false),
-        .i8, .i16, .i32, .i64, .i128 => integers(numbers.width(k.prim), true),
-        .usize, .isize => |p| open: {
-            const n = numbers.span(ts.word() * 8, p == .isize);
-            break :open .{ .lo = if (p == .isize) n.lo - 1 else 0, .end = n.end + 1 };
-        },
-        .str, .f16, .f32, .f64, .f128 => null,
+        else => null,
     };
 }
 
@@ -170,8 +168,7 @@ fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
         },
         .ct_int => |n| {
             const k = ts.get(n.ty);
-            const words: [4]u32 = .{ n.w0, n.w1, n.w2, n.w3 };
-            const bits = std.mem.readInt(u128, std.mem.sliceAsBytes(&words)[0..16], .little);
+            const bits = numbers.bitsOf(n);
             return k == .prim and switch (k.prim) {
                 .f16 => math.isNan(@as(f16, @bitCast(@as(u16, @truncate(bits))))),
                 .f32 => math.isNan(@as(f32, @bitCast(@as(u32, @truncate(bits))))),
@@ -188,10 +185,8 @@ fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
 /// Where a number stands in the span of its type.
 pub fn position(ts: ty.Types, v: ty.Term) i130 {
     const n = ts.get(v).ct_int;
-    const raw = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
-    const k = ts.get(n.ty);
-    if (k == .prim and k.prim == .char) return scalar(@intCast(raw));
-    return (integer(ts, n.ty) orelse return raw).wrapped(raw, false);
+    const x = numbers.value(ts, n);
+    return if (n.ty == ty.Ty.prim(.char)) scalar(@intCast(x)) else x;
 }
 
 fn scalar(x: u21) i130 {
@@ -248,7 +243,7 @@ pub const Matrix = struct {
             .float, .str, .byte_str, .c_str => return null,
         };
         const written = if (negative) -v else v;
-        return if (x.lit == .int and !m.bounds.has(written)) m.bounds.wrap(written) else written;
+        return if (x.lit == .int) m.bounds.wrap(written) else written;
     }
 
     fn emit(m: *Matrix, arm: usize, span: Span) Error!void {

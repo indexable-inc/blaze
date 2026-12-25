@@ -5,6 +5,7 @@ const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const lower = @import("lower.zig");
@@ -777,8 +778,7 @@ pub fn bits(ts: ty.Types, pool: ?*const Pool, k: g.Constant) !u128 {
     switch (k.value) {
         .term => |term| {
             if (ts.tag(term) != .ct_int) return error.GapConstantTerm;
-            const n = ts.get(term).ct_int;
-            return @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
+            return numbers.bitsOf(ts.get(term).ct_int);
         },
         .item => return error.GapConstantPool,
         else => return error.GapConstant,
