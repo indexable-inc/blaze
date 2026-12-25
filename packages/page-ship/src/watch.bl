@@ -415,12 +415,13 @@ impl Watch {
 // never abandons a new reservation or completes work from a distance.
 #[derive(Clone,Copy)]
 type Step(at:deck::Point, course:Option<deck::Point>, offset:[f64;2], n:usize, left:usize,
-    activity:usize, stride:f64)
+    activity:usize, stride:f64, facing:f64, target:f64)
 
 impl Step {
     fn new(q:Sailor) -> Self {
         Step(at:q.course.unwrap_or(q.path.at),course:q.course.map(|_|q.path.at),
-            offset:q.offset,n:q.path.n,left:q.path.left,activity:q.activity,stride:q.path.stride)
+            offset:q.offset,n:q.path.n,left:q.path.left,activity:q.activity,stride:q.path.stride,
+            facing:q.path.facing,target:q.path.target)
     }
 
     fn point(self) -> deck::Point {
@@ -435,6 +436,10 @@ impl Step {
         q.path.left = self.left;
         q.activity = self.activity;
         q.path.stride = self.stride;
+        // Both the pelvis and the next foot aim belong to this step.
+        // A queue cannot turn the body over two stationary boots.
+        q.path.facing = self.facing;
+        q.path.target = self.target;
         q.path.speed = 0.0;
     }
 }
@@ -458,7 +463,13 @@ impl Footing {
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
             stair:mode==1,aloft:aloft,old:old,reach:reach,limit:limit);
         if foot.moving { foot.bound(); }
-        else { foot.limit_step(); }
+        else if let Some(start) = old && deck::deck(q.path.n) {
+            // The cursor can reach the station before the body clears
+            // the last fitting. Sweep the remaining travel to the work
+            // point, then leave a planted worker on that exact mark.
+            foot.offset = [0.0;2];
+            if start!=foot.at { foot.bound(); }
+        } else { foot.limit_step(); }
         foot
     }
 

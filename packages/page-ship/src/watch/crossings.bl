@@ -1,7 +1,7 @@
 //! Check swept distance independently of the solver. The closest points
 //! on two upright 1.1 m segments are either at a common height or a pair
 //! of opposite ends. Minimise each quadratic over the frame.
-use crate::watch::{Footing,Sailor,Watch};
+use crate::{deck,watch::{Footing,PUMP,Sailor,Step,Watch}};
 use math::Vec3;
 
 fn gap(a:Vec3,b:Vec3) -> f64 {
@@ -105,6 +105,49 @@ fn a_new_job_cannot_move_the_start_of_the_sweep() {
     step.wait(mut q);
     assert_eq!(q.path.at,before);
     assert_eq!(q.path.left,1);
+}
+
+#[test]
+fn a_held_turn_starts_only_when_the_last_step_is_accepted() {
+    let crew = Watch::default();
+    let mut q = Sailor::default();
+    q.slot = PUMP;
+    q.spot = deck::spots(PUMP).start;
+    q.path.arrive(q.spot);
+    q.path.at[0] += 0.0005;
+    q.path.legs[0] = deck::Leg(n:q.path.n,mode:0,spot:Some(q.spot as u8));
+    q.path.left = 1;
+    q.path.facing = 0.47;
+    q.path.target = 0.61;
+    let start = Step::new(q);
+    for _ in 0..30 {
+        crew.walk(mut q,0,1.0/30.0,true);
+        assert_eq!(q.path.left,0);
+        start.wait(mut q);
+        assert_eq!(q.path.facing,0.47);
+        assert_eq!(q.path.target,0.61);
+    }
+    crew.walk(mut q,0,1.0/30.0,true);
+    let turn = (q.path.facing-0.47).abs();
+    assert!(turn>0.0 && turn<0.9);
+    assert_eq!(q.path.at,deck::station(q.spot));
+}
+
+#[test]
+fn the_last_step_slides_along_the_pump_and_settles_at_the_handle() {
+    let mut q = Sailor::default();
+    q.slot = PUMP;
+    q.spot = deck::spots(PUMP).start;
+    q.path.arrive(q.spot);
+    let mut old = [-1.60,1.35,2.18];
+    for _ in 0..16 {
+        let foot = Footing::new(q,Some(old),0.10);
+        assert!(foot.distance()<=0.100001);
+        q.offset = foot.offset;
+        old = Step::new(q).point();
+        assert!(old[0]>= -1.350001 || old[1]>=1.349999);
+    }
+    assert!(deck::distance(old,deck::station(q.spot))<1e-6);
 }
 
 #[test]
