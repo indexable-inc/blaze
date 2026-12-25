@@ -362,8 +362,8 @@ fn timber_follows_differential_support_and_stops_at_constant_load() {
 fn the_opening_waterline_tracks_the_first_gpu_probes() {
     // Sampled at 46.3 s with the full rig in the 18 m/s opening sea.
     let water = [-1.629,-1.711,-1.459,-1.496,-1.728,-2.025,-1.403,-1.536,-1.622,-1.456,-1.806];
-    let mut ship = Voyage::default();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,true);
+    let mut ship = crate::test_voyage();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
     let plane = waterline(water);
     assert!((ship.lift.x-plane.lift).abs()<0.01);
     assert!((ship.pitch.x-plane.pitch).abs()<0.001);
@@ -378,7 +378,7 @@ fn the_opening_waterline_tracks_the_first_gpu_probes() {
 #[test]
 fn steady_wind_keeps_both_batteries_clear_without_raising_the_keel() {
     for load in [-1.0,0.0,1.0] {
-        let mut ship = Voyage::default();
+        let mut ship = crate::test_voyage();
         ship.soundings([0.0;11]);
         ship.side_load = load;
         for _ in 0..1200 { ship.float_on_sea(1.0/120.0); }
