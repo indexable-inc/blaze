@@ -7,6 +7,7 @@ mod doors;
 pub use doors::{AFT_DOORS,FORE_DOORS};
 mod fittings;
 pub use fittings::pump;
+mod rail;
 mod rose;
 mod stairs;
 pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,WINDING_RADIUS};
@@ -21,7 +22,7 @@ const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
     +3*turn_count(10,WHIPPING);
 const FITTINGS: usize = 20*36+3*FIELD.vertices()+drum::COUNT+4*turn_count(6,BOLT)+turn_count(16,BEARING)
     +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(48,BOWL);
-pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT+stairs::COUNT+fittings::COUNT+doors::COUNT;
+pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT+stairs::COUNT+fittings::COUNT+doors::COUNT+rail::COUNT;
 pub type Helm(vertices: [[f32;14];VERTICES])
 
 impl Helm {
@@ -72,6 +73,7 @@ impl Mesh<'_> {
         self.stairs();
         self.fittings();
         self.doors();
+        self.rails();
         debug_assert_eq!(self.cursor,VERTICES);
     }
 
@@ -289,7 +291,7 @@ fn vertices_match_the_hull_and_face_outward() {
     let mut needles = 0;
     let mut moving = 0;
     let mut bars = 0;
-    for face in helm.vertices.chunks_exact(3) {
+    for (index,face) in helm.vertices.chunks_exact(3).enumerate() {
         let point = |v: &[f32;14]| Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
         let [a,b,c] = face else { unreachable!() };
         let normal = (point(b)-point(a)).cross(point(c)-point(a));
@@ -334,7 +336,7 @@ fn vertices_match_the_hull_and_face_outward() {
                 moving += 1;
             } else {
                 assert_eq!(v[8],7.0);
-                assert!(p.x > -12.95);
+                if index*3<VERTICES-rail::COUNT { assert!(p.x > -12.95); }
             }
         }
     }

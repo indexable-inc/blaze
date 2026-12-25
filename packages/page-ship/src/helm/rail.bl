@@ -1,0 +1,166 @@
+//! Cap rails, their supporting timbers and the mast coats. Follow the
+//! gunwale stations and the taper of the spars in the original hull.
+use super::{Mesh,Color,Section,turn_count,Y,Z,IRON,WALNUT,OAK,EBONY,BRONZE};
+use crate::{gunnery::point,planks,standing};
+use math::Vec3;
+
+// Inboard projection from the inner edge, height from the old crown.
+// The lower arris houses the top strake. A narrow line of boxwood runs
+// between the walnut lip and the rounded handhold.
+const CAP: &[(f64,f64,Color)] = &[
+    (-0.012,-0.125,EBONY),(0.033,-0.104,WALNUT),(0.033,-0.075,[0.51,0.31,0.103]),
+    (0.033,-0.062,WALNUT),(0.033,-0.002,OAK),(0.011,0.017,[0.325,0.138,0.047]),
+    (-0.281,0.017,WALNUT),(-0.298,-0.002,WALNUT),
+];
+const LINING:[Color;4] = [
+    [0.165,0.077,0.041],[0.224,0.114,0.057],[0.26,0.133,0.063],[0.205,0.093,0.045],
+];
+const STUD:&[Section] = &[(0.0,0.023,IRON),(0.008,0.022,BRONZE),(0.014,0.0,BRONZE)];
+const FRAME:usize = 3*36+2*turn_count(6,STUD);
+const BAY:usize = 6*(2*LINING.len()+2);
+const QUARTER:usize = 9;
+const FORE:usize = 4;
+const RUN:usize = QUARTER+FORE;
+const CAP_END:usize = 142;
+const CAP_START:usize = 4;
+const FLIGHT:usize = (50-42)+(114-110);
+const CROWNS:usize = (CAP_END-CAP_START+FLIGHT)/2;
+const SIDE:usize = CROWNS*6*(CAP.len()-1)+RUN*BAY+(RUN+2)*FRAME;
+
+// Lower twelve-sided tubes. Opposite samples at both ends recover
+// centre, rake and taper without another set of mast dimensions.
+const SPARS:[usize;3] = [67710,76566,85422];
+const CANVAS:Color = [0.41,0.321,0.194];
+const HEMP:Color = [0.194,0.107,0.052];
+// Height and radius relative to the deck penetration. The welt and
+// canvas apron shed water over the partners. Two turns of cord seize
+// the upper edge around the mast, below the first iron band.
+const COAT:[Section;16] = [
+    (-0.055,0.083,WALNUT),(0.026,0.083,OAK),(0.042,0.070,EBONY),
+    (0.042,0.061,HEMP),(0.057,0.061,CANVAS),(0.082,0.049,CANVAS),
+    (0.142,0.020,CANVAS),(0.183,0.013,HEMP),(0.190,0.020,HEMP),
+    (0.199,0.014,HEMP),(0.207,0.020,HEMP),(0.216,0.013,CANVAS),
+    (0.238,0.014,CANVAS),(0.248,0.009,IRON),(0.287,0.009,IRON),
+    (0.291,-0.025,IRON),
+];
+// Every ring has a positive radius after adding the spar thickness.
+const SIDES:usize = 16;
+const PARTNER:usize = SIDES*6*(COAT.len()-1);
+const COUNT:usize = 2*SIDE+SPARS.len()*PARTNER;
+
+fn edge(i:usize,side:f64) -> Vec3 {
+    let p = point(standing::RAIL+6*i);
+    Vec3::new(p.x,p.y*side,p.z)
+}
+
+fn sole(p:Vec3) -> f64 {
+    planks::height(p.x,p.y-p.y.signum()*0.08).unwrap()
+}
+
+impl Mesh<'_> {
+    fn rails(mut self) {
+        self.material = 7.0;
+        for side in [-1.0,1.0] {
+            let inward = Y*(-side);
+            // Sample every change of grade at the two flights. Across
+            // the long, fair portions half as many sections suffice.
+            let mut i = CAP_START;
+            while i<CAP_END {
+                let a = edge(i,side);
+                i += if (42..50).contains(&i) || (110..114).contains(&i) { 1 } else { 2 };
+                let b = edge(i,side);
+                for ((x,z,color),(u,v,_)) in CAP.iter().copied().zip(CAP.iter().copied().skip(1)) {
+                    let low = inward*x+Z*z;
+                    let high = inward*u+Z*v;
+                    self.strake(a+low,b+low,a+high,b+high,side,color);
+                }
+            }
+            // The raised decks end at the gangways. Leave the battery
+            // between them open to the muzzles and their moving lids.
+            for (first,bays) in [(6,QUARTER),(116,FORE)] {
+                for j in 0..=bays {
+                    let at = first+4*j;
+                    let a = edge(at,side);
+                    let floor = sole(a);
+                    let height = a.z-floor;
+                    let foot = Vec3::new(a.x,a.y,floor);
+                    let post = foot+inward*0.025;
+                    self.board(post+Z*(0.5*height-0.036),Vec3::new(0.071,0.078,0.5*height-0.020),WALNUT);
+                    self.board(post+Z*0.059,Vec3::new(0.083,0.091,0.077),IRON);
+                    self.board(post+Z*(height-0.187),Vec3::new(0.079,0.087,0.065),OAK);
+                    for h in [0.081,height-0.19] {
+                        self.turn(post+inward*0.086+Z*h,inward,Z,6,STUD);
+                    }
+                    if j<bays {
+                        self.lining(a,edge(at+4,side),side);
+                    }
+                }
+            }
+        }
+        for first in SPARS {
+            let bottom = super::fittings::center(first,12);
+            let head = super::fittings::center(first+2,12);
+            let axis = head-bottom;
+            let z = planks::height(bottom.x,bottom.y).unwrap();
+            let t = (z-bottom.z)/axis.z;
+            let foot = bottom+axis*t;
+            let radius = (point(first)+(point(first+2)-point(first))*t-foot).length();
+            let profile = COAT.map(|(h,r,c)| (h,radius+r,c));
+            self.turn(foot,axis,Y,SIDES,&profile);
+        }
+    }
+
+    // A strake follows the sheer above and the sprung waterway below.
+    // Its corners need not be coplanar. Mirror the winding with the hull.
+    fn strake(mut self,a:Vec3,b:Vec3,c:Vec3,d:Vec3,side:f64,color:Color) {
+        for [p,q,r] in [[a,b,c],[b,d,c]] {
+            let n = (q-p).cross(r-p).normalized().unwrap()*side;
+            for v in if side>0.0 { [p,q,r] } else { [p,r,q] } { self.emit(v,n,color); }
+        }
+    }
+
+    fn lining(mut self,a:Vec3,b:Vec3,side:f64) {
+        let inward = Y*(-side);
+        let base = |p:Vec3| Vec3::new(p.x,p.y,sole(p)+0.08);
+        let l = base(a);
+        let r = base(b);
+        let toe = inward*0.107;
+        self.strake(l+toe-Z*0.102,r+toe-Z*0.102,l+toe,r+toe,side,WALNUT);
+        self.strake(l+toe,r+toe,l+Z*0.025,r+Z*0.025,side,OAK);
+        let step = 1.0/LINING.len() as f64;
+        let dl = (a-l-Z*0.095)*step;
+        let dr = (b-r-Z*0.095)*step;
+        for (k,color) in LINING.into_iter().enumerate() {
+            let bevel = Z*0.012+inward*0.007;
+            let p = l+dl*(k as f64)+inward*0.013;
+            let q = r+dr*(k as f64)+inward*0.013;
+            self.strake(p,q,p+bevel,q+bevel,side,EBONY);
+            self.strake(p+bevel,q+bevel,p+dl,q+dr,side,color);
+        }
+    }
+}
+
+#[test]
+fn the_rails_clear_the_walk_and_the_coats_seat_in_the_mast_holes() {
+    let mut vertices = crate::test_vertices(COUNT);
+    let mut mesh = Mesh { vertices:vertices.as_mut_slice(),cursor:0,material:7.0 };
+    mesh.rails();
+    assert_eq!(mesh.cursor,COUNT);
+    for p in &mesh.vertices[..2*SIDE] {
+        let x = p[0] as f64;
+        assert!((p[1] as f64).abs()>crate::deck::rail(x)+0.24);
+    }
+    for (first,coat) in SPARS.into_iter().zip(mesh.vertices[2*SIDE..].chunks_exact(PARTNER)) {
+        let foot = super::fittings::center(first,12);
+        let mut above = false;
+        let mut below = false;
+        for p in coat {
+            let [x,y,z] = [p[0] as f64,p[1] as f64,p[2] as f64];
+            assert!((x-foot.x).abs()<0.58 && y.abs()<0.58);
+            let deck = planks::height(x,y).unwrap();
+            above |= z>deck+0.23;
+            below |= z<deck;
+        }
+        assert!(above && below);
+    }
+}
