@@ -1,140 +1,184 @@
-//! Lightning damage, fire pumps and the repair party in ship space.
+//! Independent lightning strikes on the ship. The same entity owns the
+//! surface contact, burning material, local water and repair party.
 #![forbid(unsafe_code)]
 
 use crate::deck;
-use crate::watch::{Watch,FREE,LEAD,HELM,PUMP,MEND,YARDS};
+use crate::watch::{Watch,PUMP,MEND};
 
-/// The watch fights the latest strike. Damage measures the ship's outstanding
-/// repair work, including any unfinished work from an earlier strike.
+mod response;
+
+/// Each live slot also has a permanent place in the renderer's instance data.
+pub const SITES:usize = 8;
+
+#[derive(Clone,Copy,Default)]
+type Surface(at:deck::Point,canvas:bool)
+
+/// Fuel is the fraction still sound. Burning consumes it and repairs replace it.
+#[derive(Clone,Copy,Default)]
+type Burn(fuel:f64,heat:f64,wet:f64,smoke:f64)
+
+#[derive(Clone,Copy,Default)]
+type Work(phase:f64,splash:f64,repair:f64)
+
+/// One fixed archetype. Systems visit live rows without moving them when
+/// another incident ends. Handles are local to this ship.
 #[derive(Default)]
-pub type Fire(at:[f64;3], heat:f64, damage:f64, smoke:f64, repair:f64, splash:f64,
-    phase:f64, moved:bool)
+pub type Fire(
+    ids:ecs::Slots<SITES>, surfaces:[Surface;SITES], burns:[Burn;SITES],
+    work:[Work;SITES], response:response::Response,
+)
 
 impl Fire {
-    /// Release emergency stations when the storm is reset mid-watch.
+    pub fn id(self, i:usize) -> Option<ecs::Entity> { self.ids.id(i) }
+
     pub fn reset(mut self, mut watch:Watch) {
-        watch.stand_down(PUMP);
-        watch.stand_down(MEND);
-        self = Self::default();
+        self.ids.clear();
+        watch.stand_down(mut self);
     }
 
-    /// Call only on a hit. Coordinates are in ship metres. Wetness runs
-    /// from dry (0) to saturated by rain or spray (1).
-    pub fn ignite(mut self, at:[f64;3], wet:f64) {
-        self.moved |= self.at!=at;
-        self.at = at;
-        self.heat = (self.heat+0.78-0.38*wet.clamp(0.0,1.0)).min(1.0);
-        self.damage = (self.damage+0.04*self.heat).min(1.0);
-        self.repair = 0.0;
-        self.splash = 0.0;
-        self.phase = 0.0;
-    }
-
-    /// Run after the watch walks. Only sailors at their stations can help.
-    /// The deck party can use buckets while waiting for the pump.
-    pub fn advance(mut self, mut watch:Watch, wet:f64, dt:f64) {
-        if dt<=0.0 || (self.heat==0.0 && self.damage==0.0 && self.smoke==0.0) { return; }
-        if self.moved {
-            watch.stand_down(MEND);
-            self.moved = false;
-        }
+    /// Attach to the nearest existing fire within a metre. Only a new
+    /// site needs a vacancy. A full ship keeps all its outstanding work.
+    pub fn strike(mut self, at:[f64;3], wet:f64) -> Option<ecs::Entity> {
+        if !wet.is_finite() || !at.iter().all(|v|v.is_finite()) { return None; }
         let wet = wet.clamp(0.0,1.0);
-        let party = if self.damage>0.0 { watch.respond(MEND,self.at) } else { 0.0 };
-        if self.heat>0.0 {
-            let pump = watch.respond(PUMP,self.at);
-            self.phase = (self.phase+dt/1.8)%1.0;
-            let throw = 0.5-0.5*math::cos(self.phase*core::f64::consts::TAU);
-            let water = party*(0.60+0.40*pump);
-            self.splash = water*(0.25+0.75*throw);
-            // Undamaged dry timber feeds the flames. Rain and water from
-            // the crew cool them. A burned-out section has no fuel left.
-            let growth = if self.damage>=1.0 { -0.18 }
-                else { 0.10*(1.0-wet)*(1.0-self.heat) };
-            self.damage = (self.damage+dt*0.04*self.heat).min(1.0);
-            self.heat = (self.heat+dt*(growth-0.085*wet-0.25*water-0.12*self.splash)).clamp(0.0,1.0);
-            if self.heat==0.0 {
-                self.splash = 0.0;
-                // The party switches jobs now. Credit work on the next tick.
-                self.repair = party;
-                watch.stand_down(PUMP);
-            }
-        } else if self.damage>0.0 {
-            self.repair = party;
-            self.damage = (self.damage-dt*0.055*party).max(0.0);
-            if self.damage==0.0 {
-                self.repair = 0.0;
-                watch.stand_down(MEND);
+        let mut hit:Option<ecs::Entity> = None;
+        let mut radius = 1.0;
+        for i in 0..SITES {
+            let Some(id) = self.id(i) else { continue; };
+            let gap = deck::distance(self.surfaces[i].at,at);
+            if gap<=radius && (hit.is_none() || gap<radius) {
+                hit = Some(id);
+                radius = gap;
             }
         }
-        self.smoke += (self.heat-self.smoke)*physics::response(2.0,dt);
-        if self.heat==0.0 && self.smoke<0.001 { self.smoke = 0.0; }
+        if let Some(id) = hit {
+            let i = id.slot() as usize;
+            self.burns.get_mut(i)?.kindle(wet);
+            self.work.get_mut(i)?.repair = 0.0;
+            return Some(id);
+        }
+        for i in 0..SITES {
+            let Some(id) = self.ids.spawn(i) else { continue; };
+            self.surfaces[i] = Surface { at,canvas:false };
+            self.burns[i] = Burn { fuel:1.0,..Burn::default() };
+            self.burns[i].kindle(wet);
+            self.work[i] = Work::default();
+            return Some(id);
+        }
+        None
     }
 
-    /// Strike position followed by normalized flame, damage, smoke,
-    /// active repair effort and water thrown onto the fire.
-    pub fn uniform(self) -> [f64;8] {
-        let [x,y,z] = self.at;
-        [x,y,z,self.heat,self.damage,self.smoke,self.repair,self.splash]
+    pub fn ignite(mut self, at:[f64;3], wet:f64) -> bool {
+        self.strike(at,wet).is_some()
+    }
+
+    /// A moving sail carries heat and damage with it. A stale attachment
+    /// cannot take over the next fire to occupy the same slot.
+    pub fn relocate(mut self, id:ecs::Entity, at:[f64;3]) -> bool {
+        let i = id.slot() as usize;
+        if i>=SITES || self.id(i)!=Some(id) || !at.iter().all(|v|v.is_finite()) { return false; }
+        self.surfaces[i].at = at;
+        true
+    }
+
+    pub fn canvas(mut self, id:ecs::Entity) -> bool {
+        let i = id.slot() as usize;
+        if i>=SITES || self.id(i)!=Some(id) { return false; }
+        self.surfaces[i].canvas = true;
+        true
+    }
+
+    pub fn advance(mut self, mut watch:Watch, wet:f64, dt:f64) {
+        let wind = watch.wind;
+        self.advance_local(mut watch,[wet;SITES],[wind;SITES],dt);
+    }
+
+    /// Run after the watch walks. Rain and spray are fractions, the
+    /// relative wind is in m/s, and only crews already on site can help.
+    pub fn advance_local(mut self, mut watch:Watch, wet:[f64;SITES], wind:[f64;SITES], dt:f64) {
+        if dt<=0.0 || !dt.is_finite() || !(0..SITES).any(|i|self.id(i).is_some()) { return; }
+        let effort = watch.dispatch(mut self,dt);
+        let steps = (math::ceil(dt*60.0) as usize).clamp(1,3600);
+        let step = dt/steps as f64;
+        for i in 0..SITES {
+            let Some(id) = self.id(i) else { continue; };
+            if !wet[i].is_finite() || !wind[i].is_finite() { continue; }
+            let mut burn = self.burns[i];
+            let mut work = self.work[i];
+            let air = wind[i].clamp(0.0,30.0)/30.0;
+            let rain = wet[i].clamp(0.0,1.0);
+            for _ in 0..steps {
+                burn.step(mut work,effort[i],self.surfaces[i].canvas,air,rain,step);
+            }
+            self.burns[i] = burn;
+            self.work[i] = work;
+            if burn.fuel==1.0 && burn.heat==0.0 && burn.smoke==0.0 {
+                self.ids.release(id);
+            }
+        }
+        watch.stand_down(mut self);
+    }
+
+    /// Position followed by normalized flame, damage, smoke, active
+    /// repair effort and thrown water. Vacancies contribute nothing.
+    pub fn site(self, i:usize) -> [f64;8] {
+        if i>=SITES || self.id(i).is_none() { return [0.0;8]; }
+        let [x,y,z] = self.surfaces[i].at;
+        let burn = self.burns[i];
+        let work = self.work[i];
+        [x,y,z,burn.heat,1.0-burn.fuel,burn.smoke,work.repair,work.splash]
+    }
+
+    /// Highest flame, damage, smoke, repair and water across the ship.
+    pub fn summary(self) -> [f64;5] {
+        let mut result = [0.0_f64;5];
+        for i in 0..SITES {
+            let row = self.site(i);
+            for j in 0..5 { result[j] = result[j].max(row[j+3]); }
+        }
+        result
     }
 }
 
-impl Watch {
-    fn stand_down(mut self, job:usize) {
-        for q in &mut self.hands[..self.n] {
-            if q.responding && q.slot==job {
-                q.responding = false;
-                q.slot = FREE;
-                q.delay = 0.0;
-            }
-        }
+impl Burn {
+    fn kindle(mut self, wet:f64) {
+        self.wet = self.wet.max(wet);
+        // Another strike adds energy but cannot restore consumed fuel.
+        let impact = (0.78-0.38*self.wet)*(self.fuel*4.0).min(1.0);
+        self.heat = (self.heat+impact).min(1.0);
+        self.fuel = (self.fuel-0.04*impact).max(0.0);
     }
 
-    // Choose once, then hold the reservation until relieved. The pump has
-    // its own fittings. For repairs use the nearest working position on
-    // deck, on a yard or in the shrouds, breaking close ties by walk length.
-    fn respond(mut self, job:usize, at:deck::Point) -> f64 {
-        if self.n==0 { return 0.0; }
-        for q in &mut self.hands[..self.n] {
-            if q.slot==job && q.responding {
-                if q.path.left!=0 || q.hidden || q.away { return 0.0; }
-                if job==MEND {
-                    let [x,y,_] = q.path.at;
-                    q.path.target = math::atan2(at[1]-y,at[0]-x);
-                }
-                return 1.0-0.22*q.tired-0.12*q.hungry;
-            }
+    fn step(mut self, mut work:Work, effort:(f64,f64), canvas:bool, air:f64, rain:f64, dt:f64) {
+        let (party,pump) = effort;
+        let burning = self.heat>0.0;
+        let water = if burning { party*(0.60+0.40*pump) } else { 0.0 };
+        let target = rain+(1.0-rain)*water;
+        let rate = if target>self.wet { 1.5 } else { 0.09+0.12*air+0.20*self.heat };
+        self.wet += (target-self.wet)*physics::response(rate,dt);
+        if burning {
+            work.phase = (work.phase+dt/1.8)%1.0;
+            let throw = 0.5-0.5*math::cos(work.phase*core::f64::consts::TAU);
+            work.splash = water*(0.25+0.75*throw);
+            // Exposed fabric burns through faster than a section of timber.
+            // Once below ignition temperature, embers cool and give off
+            // smoke until quenched. There is no spontaneous reignition.
+            let draft = 0.8+0.4*air;
+            let consumption = if canvas { 0.068 } else { 0.04 };
+            self.fuel = (self.fuel-dt*consumption*draft*self.heat).max(0.0);
+            let growth = if self.fuel==0.0 { -0.20 }
+                else if self.heat<0.20 { -0.045 }
+                else { 0.12*draft*(1.0-self.wet)*(1.0-self.heat) };
+            let cooling = 0.085*self.wet+0.25*water+0.12*work.splash;
+            self.heat = (self.heat+dt*(growth-cooling)).clamp(0.0,1.0);
+        } else {
+            self.fuel = (self.fuel+dt*0.055*party).min(1.0);
         }
-        let pumps = deck::spots(PUMP);
-        let spots = if job==PUMP { pumps.start..pumps.end }
-            else { deck::spots(YARDS.start).start..deck::spots(MEND).end };
-        let mut best = None;
-        let mut cost = f64::INFINITY;
-        for spot in spots.start..spots.end {
-            if job==MEND && pumps.contains(&spot) { continue; }
-            let p = deck::station(spot);
-            let gap = if job==PUMP { 0.0 } else { deck::distance(p,at) };
-            if gap>=cost { continue; }
-            // Stand beside a deck fire instead of sending a sailor into it.
-            if job==MEND && gap<0.9 { continue; }
-            for (i,q) in self.hands[..self.n].iter().enumerate() {
-                if q.responding || q.away || q.hidden || q.slot==LEAD || q.slot==HELM { continue; }
-                let effort = gap+0.18*deck::distance(q.path.at,p);
-                if effort>=cost || !self.vacant(i,job,spot) { continue; }
-                cost = effort;
-                best = Some((i,spot));
-            }
-        }
-        if let Some((i,spot)) = best {
-            let Some(q) = self.hands.get_mut(i) else { return 0.0; };
-            if q.path.route(spot).is_some() {
-                q.slot = job;
-                q.spot = spot;
-                q.responding = true;
-                q.delay = 0.0;
-                q.since = 0.0;
-            }
-        }
-        0.0
+        work.repair = if self.heat==0.0 && self.fuel<1.0 { party } else { 0.0 };
+        if self.heat==0.0 { work.splash = 0.0; }
+        let smoke = if self.heat>0.0 { 0.18+0.82*self.heat } else { 0.0 };
+        self.smoke += (smoke-self.smoke)*physics::response(2.0,dt);
+        if self.heat==0.0 && self.smoke<0.001 { self.smoke = 0.0; }
     }
 }
 
@@ -150,13 +194,13 @@ fn rain_slows_a_fire_but_does_not_repair_the_damage() {
         dry.advance(mut empty,0.0,1.0/30.0);
         wet.advance(mut empty,1.0,1.0/30.0);
     }
-    assert_eq!(dry.uniform()[..3],at);
-    assert!(dry.heat>0.8 && wet.heat==0.0);
-    assert!(dry.damage>wet.damage && wet.damage>0.0);
-    assert_eq!(wet.repair,0.0);
+    assert_eq!(dry.site(0)[..3],at);
+    assert!(dry.site(0)[3]>0.8 && wet.site(0)[3]==0.0);
+    assert!(dry.site(0)[4]>wet.site(0)[4] && wet.site(0)[4]>0.0);
+    assert_eq!(wet.site(0)[6],0.0);
     for _ in 0..900 { dry.advance(mut empty,0.0,1.0/30.0); }
-    assert_eq!(dry.heat,0.0);
-    assert_eq!(dry.damage,1.0);
+    assert_eq!(dry.site(0)[3],0.0);
+    assert_eq!(dry.site(0)[4],1.0);
 }
 
 #[test]
@@ -173,67 +217,150 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
         let mut peak:f64 = 0.0;
         let dt = 1.0/30.0;
         fire.advance(mut watch,0.0,dt);
-        assert_eq!(fire.splash,0.0);
+        assert_eq!(fire.site(0)[7],0.0);
         assert_eq!(watch.hands.iter().filter(|q|q.responding).count(),2);
         assert!(watch.hands.iter().any(|q|q.responding && q.slot==PUMP && deck::spots(PUMP).contains(&q.spot)));
         let q = watch.hands.iter().find(|q|q.responding && q.slot==MEND).unwrap();
         let gap = deck::distance(deck::station(q.spot),at);
         assert!((0.9..7.0).contains(&gap),"{size} hands for {at:?} sent to {:?}",deck::station(q.spot));
-        let held = fire.uniform();
+        let held = fire.site(0);
         fire.advance(mut watch,0.0,0.0);
-        assert_eq!(fire.uniform(),held);
+        assert_eq!(fire.site(0),held);
         for _ in 0..1800 {
             watch.step(dt,size,18.0,0.6,0.0,0.0);
-            let burning = fire.heat>0.0;
+            let burning = fire.site(0)[3]>0.0;
             fire.advance(mut watch,0.0,dt);
-            if burning && fire.heat==0.0 { assert!(fire.repair>0.0,"idle frame at extinguishment"); }
+            if burning && fire.site(0)[3]==0.0 { assert!(fire.site(0)[6]>0.0,"idle frame at extinguishment"); }
             assert!(!watch.hands[0].responding && !watch.hands[1].responding);
             if watch.hands.iter().any(|q|q.responding && q.slot==PUMP && q.path.left==0) {
                 assert_eq!(watch.pumps(),watch.workers(PUMP)+1.0);
                 pumping = true;
             }
-            if fire.splash>0.0 {
+            if fire.site(0)[7]>0.0 {
                 assert!(watch.hands.iter().any(|q|q.responding && q.slot==MEND && q.path.left==0));
                 water = true;
             }
-            if fire.repair>0.0 {
-                assert!(fire.heat==0.0 && fire.splash==0.0);
+            if fire.site(0)[6]>0.0 {
+                assert!(fire.site(0)[3]==0.0 && fire.site(0)[7]==0.0);
                 assert!(watch.hands.iter().any(|q|q.responding && q.slot==MEND && q.path.left==0));
                 repaired = true;
             }
-            peak = peak.max(fire.damage);
-            if fire.damage==0.0 && fire.smoke==0.0 { break; }
+            peak = peak.max(fire.site(0)[4]);
+            if fire.site(0)[4]==0.0 && fire.site(0)[5]==0.0 { break; }
         }
         assert!(pumping && water && repaired && peak<1.0,"{at:?} peak {peak}");
-        assert_eq!(fire.uniform()[3..],[0.0;5]);
+        assert_eq!(fire.site(0)[3..],[0.0;5]);
         assert!(watch.hands.iter().all(|q|!q.responding));
     }
 }
 
 #[test]
-fn a_new_hit_reassigns_the_party_without_erasing_repairs_owed() {
+fn a_second_strike_neither_moves_nor_douses_the_first() {
     let mut watch = Watch::default();
     let mut fire = Fire::default();
-    let dt = 1.0/30.0;
     watch.step(0.0,40,18.0,0.6,0.0,0.0);
-    fire.ignite([-14.0,1.2,4.6],0.0);
-    fire.advance(mut watch,0.0,dt);
-    let debt = fire.damage;
+    let stern = [-14.0,1.2,4.6];
     let bow = [11.0,0.0,3.8];
-    fire.ignite(bow,0.5);
+    let dt = 1.0/30.0;
+    let old = fire.strike(stern,0.0).unwrap();
+    fire.advance(mut watch,0.0,dt);
+    let held = fire.site(0);
+    let fresh = fire.strike(bow,0.5).unwrap();
+    assert_ne!(old,fresh);
+    assert_eq!(fire.site(0),held);
+    assert_eq!(fire.site(1)[..3],bow);
     fire.advance(mut watch,0.5,dt);
-    assert_eq!(fire.at,bow);
-    assert!(fire.damage>debt);
-    let party = watch.hands.iter().find(|q|q.responding && q.slot==MEND).unwrap();
-    assert!(deck::distance(deck::station(party.spot),bow)<5.0);
-    for _ in 0..1500 {
+    assert_eq!(fire.id(0),Some(old));
+    assert_eq!(fire.id(1),Some(fresh));
+    for (i,at) in [stern,bow].iter().enumerate() {
+        let party = fire.responders(i)[0].unwrap();
+        assert!(deck::distance(deck::station(watch.hands.get(party).unwrap().spot),*at)<5.0);
+    }
+    assert_ne!(fire.responders(0)[0],fire.responders(1)[0]);
+    for _ in 0..3600 {
         watch.step(dt,4,18.0,0.6,0.0,0.0);
         fire.advance(mut watch,0.5,dt);
         assert!(watch.hands[4..].iter().all(|q|!q.responding));
-        assert!(fire.uniform()[3..].iter().all(|v|*v>=0.0 && *v<=1.0));
-        if fire.damage==0.0 { break; }
+        for i in 0..2 {
+            assert!(fire.site(i)[3..].iter().all(|v|*v>=0.0 && *v<=1.0));
+        }
+        if fire.summary()==[0.0;5] { break; }
     }
-    assert_eq!(fire.damage,0.0);
+    assert_eq!(fire.summary(),[0.0;5]);
+    assert!(watch.hands.iter().all(|q|!q.responding));
+    let again = fire.strike(bow,0.0).unwrap();
+    assert_eq!(old.slot(),again.slot());
+    assert_ne!(old,again);
+    assert!(!fire.relocate(old,stern));
+    assert_eq!(fire.site(0)[..3],bow);
+}
+
+#[test]
+fn full_sites_reject_only_new_fires_and_reheating_keeps_the_attachment() {
+    let mut fire = Fire::default();
+    for i in 0..SITES {
+        assert!(fire.ignite([-14.0+4.0*i as f64,1.0,4.0],0.5));
+    }
+    let mut held = [[0.0;8];SITES];
+    for i in 0..SITES { held[i] = fire.site(i); }
+    assert!(!fire.ignite([-11.0,-1.0,18.0],0.0));
+    for i in 0..SITES { assert_eq!(fire.site(i),held[i]); }
+    let id = fire.id(0).unwrap();
+    assert_eq!(fire.strike([-13.8,1.2,4.0],0.0),Some(id));
+    assert_eq!(fire.site(0)[..3],held[0][..3]);
+    assert!(fire.site(0)[3]>held[0][3] && fire.site(0)[4]>held[0][4]);
+    for i in 1..SITES { assert_eq!(fire.site(i),held[i]); }
+    assert!(fire.id(SITES).is_none());
+    assert_eq!(fire.site(SITES),[0.0;8]);
+}
+
+#[test]
+fn wet_damaged_timber_and_windblown_canvas_age_independently() {
+    let mut fire = Fire::default();
+    let mut empty = Watch::default();
+    fire.ignite([-14.0,1.2,4.6],1.0);
+    fire.ignite([10.0,0.0,20.0],0.0);
+    let sail = fire.strike([-0.5,0.0,16.0],0.0).unwrap();
+    assert!(fire.canvas(sail));
+    let mut rain = [0.0;SITES];
+    rain[0] = 1.0;
+    let mut winds = [0.0;SITES];
+    winds[2] = 20.0;
+    let mut smouldered = false;
+    for _ in 0..180 {
+        fire.advance_local(mut empty,rain,winds,1.0/30.0);
+        let [_,_,_,heat,_,smoke,_,_] = fire.site(0);
+        smouldered |= heat>0.0 && heat<0.2 && smoke>heat;
+    }
+    assert!(smouldered && fire.site(0)[3]==0.0 && fire.site(0)[4]>0.0);
+    assert!(fire.site(1)[3]>0.0 && fire.site(2)[4]>fire.site(1)[4]);
+    assert_eq!(fire.summary()[3],0.0);
+    let before = fire.site(2);
+    let moved = [-0.75,0.3,15.8];
+    assert!(fire.relocate(sail,moved));
+    assert_eq!(fire.site(2)[..3],moved);
+    assert_eq!(fire.site(2)[3..],before[3..]);
+    let scar = fire.site(0)[4];
+    fire.advance_local(mut empty,rain,winds,40.0);
+    assert_eq!(fire.site(0)[4],scar);
+    assert_eq!(fire.site(2)[3],0.0);
+    assert_eq!(fire.site(2)[4],1.0);
+    assert_eq!(fire.id(2),Some(sail));
+    assert_eq!(fire.strike(moved,0.0),Some(sail));
+    assert_eq!(fire.site(2)[3],0.0);
+}
+
+#[test]
+fn slower_frames_preserve_the_same_unattended_burn() {
+    let mut empty = Watch::default();
+    let mut a = Fire::default();
+    let mut b = Fire::default();
+    let at = [10.0,0.0,12.0];
+    a.ignite(at,0.5);
+    b.ignite(at,0.5);
+    for _ in 0..120 { a.advance(mut empty,0.2,1.0/30.0); }
+    for _ in 0..20 { b.advance(mut empty,0.2,0.2); }
+    for i in 0..8 { assert!((a.site(0)[i]-b.site(0)[i]).abs()<1e-9); }
 }
 
 #[test]
@@ -241,10 +368,13 @@ fn resetting_an_active_response_frees_the_watch() {
     let mut watch = Watch::default();
     let mut fire = Fire::default();
     watch.step(0.0,24,18.0,0.6,0.0,0.0);
-    fire.ignite([2.0,1.0,2.5],0.5);
+    let old = fire.strike([2.0,1.0,2.5],0.5).unwrap();
     fire.advance(mut watch,0.5,0.1);
     assert!(watch.hands.iter().any(|q|q.responding));
     fire.reset(mut watch);
-    assert_eq!(fire.uniform(),[0.0;8]);
+    assert_eq!(fire.site(0),[0.0;8]);
+    let fresh = fire.strike([2.0,1.0,2.5],0.5).unwrap();
+    assert_ne!(old,fresh);
+    assert!(!fire.canvas(old));
     assert!(watch.hands.iter().all(|q|!q.responding));
 }
