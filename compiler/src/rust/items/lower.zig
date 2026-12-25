@@ -68,6 +68,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
         else => return q.fail(d, "missing type syntax"),
     };
     if (n == .none) {
+        if (q.kind(d) == .const_) return @import("inline_const.zig").named(q, d);
         if (q.kind(d) == .assoc_type) return q.types.make(.{ .alias = .{ .def = d, .args = try q.identity(d), .kind = .projection } });
         return q.fail(d, "missing declared type");
     }

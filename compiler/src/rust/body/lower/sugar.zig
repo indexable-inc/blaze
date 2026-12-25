@@ -341,21 +341,10 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
         .int_lit, .float_lit => {
             if (try @import("../../syntax/scale.zig").parse(raw)) |value|
                 return .{ .int = .{ .value = value, .suffix = null } };
-            const ty = @import("../../types/ty.zig");
-            const base: u8 = if (raw.len >= 2 and raw[0] == '0') switch (raw[1]) {
-                'x' => 16,
-                'o' => 8,
-                'b' => 2,
-                else => 10,
-            } else 10;
-            var suffix: ?ty.Prim = null;
-            var end = raw.len;
-            inline for (comptime std.meta.fieldNames(ty.Prim)) |s| {
-                if ((s[0] == 'i' or s[0] == 'u' or (s[0] == 'f' and base == 10)) and std.mem.endsWith(u8, raw, s)) {
-                    suffix = @field(ty.Prim, s);
-                    end = raw.len - s.len;
-                }
-            }
+            const number = defs.number(raw, tag);
+            const base = number.base;
+            const end = number.end;
+            const suffix = number.primitive;
             if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) {
                 // The text keeps no `_`, so equal numbers share one symbol and a number parser can read it.
                 if (end == raw.len and std.mem.findScalar(u8, raw, '_') == null) return .{ .float = .{ .text = sym, .suffix = suffix } };
@@ -368,7 +357,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 };
                 return .{ .float = .{ .text = try symbols.intern(text[0..n]), .suffix = suffix } };
             }
-            const width = if (suffix == null) @import("../../names/defs.zig").suffix(raw, &end) else null;
+            const width = number.width;
             var value: u128 = 0;
             var any = false;
             for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
