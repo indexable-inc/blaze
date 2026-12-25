@@ -33,6 +33,7 @@ const commands = .{
     .{ "round", @import("round.zig") },
     .{ "rustc", @import("rustc.zig") },
     .{ "rules", @import("rules.zig") },
+    .{ "tidy", @import("tidy.zig") },
     .{ "trim", @import("trim.zig") },
     .{ "two-modes", @import("two_modes.zig") },
     .{ "vendor", @import("vendor.zig") },
