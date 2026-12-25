@@ -13,8 +13,8 @@ pub type Color = [f64;3];
 /// Standing height in metres of the reference skeleton without a hat.
 pub const HEIGHT: f64 = 1.66;
 pub const BASE: usize = 19;
-// Basic body, coat, close-up parts and the fullest hairstyle.
-pub const MAX_PARTS: usize = BASE+2+26+hair::MAX;
+// Basic body, coat, close-up parts, the fullest hairstyle and tailoring.
+pub const MAX_PARTS: usize = BASE+2+26+hair::MAX+shape::TAILORING;
 const HEAD: f64 = 1.16;
 
 /// Width of the shoulder and hip joints and length of the arm and leg
@@ -24,6 +24,11 @@ pub type Proportions(shoulders:f64, hips:f64, arms:f64, legs:f64)
 
 impl Default for Proportions {
     fn default() -> Self { Self { shoulders:1.0, hips:1.0, arms:1.0, legs:1.0 } }
+}
+
+impl Proportions {
+    /// Half the distance between shoulder pivots in reference metres.
+    pub fn shoulder(self) -> f64 { 0.203*self.shoulders }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]

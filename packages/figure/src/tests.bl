@@ -1,6 +1,27 @@
 use crate::*;
 
 #[test]
+fn all_wardrobes_fit_the_exported_capacity() {
+    let mut peak = 0;
+    for style in [Hair::Swept,Hair::Quiff,Hair::Braid,Hair::Twists] {
+        for beard in [Beard::None,Beard::Short,Beard::Moustache,Beard::Pointed] {
+            for hat in [Hat::None,Hat::Brim,Hat::Tricorn,Hat::Bandana] {
+                let body = Body { style, beard, ..Body::default() };
+                let outfit = Clothing { hat, coat:true, vest:Some([0.0,0.1,0.2]), ..Clothing::default() };
+                let mut n = 0;
+                parts(body,outfit,Pose::default(),true,|p| {
+                    n += 1;
+                    assert!(p.instance().iter().all(|v|v.is_finite()));
+                });
+                assert!(n<=MAX_PARTS);
+                peak = peak.max(n);
+            }
+        }
+    }
+    assert!(peak>=MAX_PARTS-1);
+}
+
+#[test]
 fn clothing_and_pose_are_independent() {
     let mut expected = None;
     for hat in [Hat::None,Hat::Bandana,Hat::Brim,Hat::Tricorn] {
@@ -39,7 +60,7 @@ fn returned_joints_fit_the_emitted_parts_at_both_scales() {
                 if let Some(v) = model.get_mut(count) { *v = p; }
                 count += 1;
             });
-            if detail { assert_eq!(count,BASE+25+19); }
+            if detail { assert_eq!(count,BASE+25+19+6); }
             else { assert_eq!(count,BASE); }
             assert!(joints.hands[0].x < scale);
             assert_eq!(joints.hands,[model[12].a,model[18].a]);

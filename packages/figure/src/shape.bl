@@ -7,6 +7,9 @@ const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const LEATHER: Color = [0.048,0.022,0.013];
 const BRASS: Color = [0.75,0.39,0.08];
+// Shirt front, two scarf tails, two collars, lapels, facings, buttons
+// and rolled cuffs. Only the outer garments need separate lapels.
+pub const TAILORING: usize = 3+2*7;
 
 fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
 
@@ -14,8 +17,9 @@ fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
 /// that wrists and ankles stay attached even at full extension.
 fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,Vec3) {
     let delta = target-root;
-    let reach = delta.length().clamp(0.05,upper+lower-0.005);
-    let axis = unit(delta);
+    let reach = delta.length().max(0.05).min(upper+lower-0.005);
+    if reach<=0.0 { return (root,root); }
+    let axis = delta.normalized().unwrap_or(UP);
     let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
     let h = math::sqrt((upper*upper-along*along).max(0.0));
     let across = unit(pole-axis*pole.dot(axis));
@@ -83,7 +87,7 @@ impl<F:FnMut(Part)> Model<F> {
         } else {
             thumb+fingers*0.053+normal*0.026-span*0.014
         };
-        self.flesh(thumb,tip,0.019,0.013,skin);
+        self.flesh(thumb,tip,0.021,0.015,skin);
         let bend = hand.knuckles(side);
         for digit in 0..4 {
             let index = digit as f64-1.5;
@@ -93,8 +97,47 @@ impl<F:FnMut(Part)> Model<F> {
                 else { base+fingers*0.009 };
             let tip = if closed { base+normal*length-span*(side*0.011) }
                 else { base+fingers*(length-0.017)+normal*0.015 };
-            self.flesh(base,tip,0.011,0.009,skin);
+            self.flesh(base,tip,0.012,0.010,skin);
         }
+    }
+
+    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, elbows:[Vec3;2], hands:[Hand;2]) -> Vec3 {
+        let chest = |height:f64, depth:f64| waist+up*height+front*depth;
+        let jacket = o.vest.is_some() || o.coat;
+        let linen = if o.coat { [0.92,0.82,0.63] } else { o.shirt };
+        if jacket {
+            // The shirt front opens into a V just inside both lapels.
+            self.limb(chest(0.205,0.115),chest(0.444,0.119),
+                0.019,0.104,linen,front,0.29,Material::Fold);
+        }
+        let knot = chest(0.375,0.167);
+        let cloth = o.scarf;
+        self.limb(knot,knot-up*0.085+LEFT*0.025,0.023,0.014,cloth,front,0.47,Material::Fold);
+        self.limb(knot,knot-up*0.060-LEFT*0.035,0.022,0.010,cloth,front,0.48,Material::Fold);
+        for i in 0..2 {
+            let side = if i==0 {LEFT} else {LEFT*(-1.0)};
+            self.limb(chest(0.496,0.087)+side*0.088,chest(0.397,0.155)+side*0.081,
+                0.042,0.007,linen,front,0.42,Material::Fold);
+            let arm = hands[i].arm;
+            let cuff = elbows[i]+arm*0.039;
+            self.limb(cuff,cuff+arm*0.021,0.072,0.068,linen,LEFT,1.0,Material::Fold);
+            if jacket {
+                let cloth = o.vest.unwrap_or(o.shirt);
+                let face = cloth.map(|v|v*0.67);
+                let edge = if o.coat { BRASS } else { cloth.map(|v|v*1.34) };
+                let shoulder = chest(0.454,0.091)+side*0.132;
+                let hem = chest(0.173,0.115)+side*0.027;
+                self.limb(shoulder,hem,0.052,0.016,face,front,0.52,Material::Fold);
+                self.limb(shoulder+front*0.026,hem+front*0.010,0.006,0.003,edge,LEFT,1.0,Material::Plain);
+                self.limb(chest(0.47,0.0)+side*0.099,chest(0.430,0.040)+side*0.167,
+                    0.055,0.040,cloth,front,1.58,Material::Fold);
+                for j in 0..2 {
+                    let button = chest(0.192+0.062*j as f64,0.108)+side*(0.067+0.022*j as f64);
+                    self.limb(button,button+front*0.008,0.011,0.010,BRASS,LEFT,1.0,Material::Metal);
+                }
+            }
+        }
+        knot
     }
 
 
@@ -114,14 +157,14 @@ impl<F:FnMut(Part)> Model<F> {
         let nape = head-look*0.019-crown*0.045;
         self.limb(spine(-0.010),spine(0.086),0.155,0.140,o.legs,front,0.75,Material::Fold);
         let outer = o.vest.unwrap_or(o.shirt);
-        self.limb(spine(0.070),spine(0.393),0.142,0.190,outer,front,0.68,Material::Shirt(o.pattern));
+        self.limb(spine(0.070),spine(0.393),0.145,0.208*p.shoulders,outer,front,0.66,Material::Shirt(o.pattern));
         self.flesh(spine(0.406),nape,0.062,0.052,body.skin);
         self.limb(head-crown*0.032,head+crown*0.027,HEAD*0.075,HEAD*0.088,body.skin,look,1.14,Material::Face);
         self.limb(head+look*0.087+crown*0.009,head+look*0.100-crown*0.018,
             HEAD*0.010,HEAD*0.014,body.skin,ear,0.86,Material::Skin);
         if o.coat {
             self.limb(spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
-                0.144,0.19,o.shirt,front,0.80,Material::Fold);
+                0.149,0.198,o.shirt,front,0.80,Material::Fold);
             self.limb(spine(0.16),spine(0.18),0.158,0.158,BRASS,front,0.78,Material::Band);
         }
         let cap = head+crown*0.054-look*0.007;
@@ -129,8 +172,12 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(cap,cap+crown*0.032-look*0.022,HEAD*0.097,HEAD*0.086,o.cap,look,1.08,Material::Fold);
             self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,HEAD*0.026,HEAD*0.014,o.cap);
         } else if o.hat == Hat::None {
-            self.limb(head+crown*0.067,head+crown*0.084-look*0.030,
-                HEAD*0.083,HEAD*0.078,body.hair,look,1.12,Material::Hair);
+            // At a distance the scalp takes the silhouette of the locks.
+            // Up close it sits inside them, leaving the swept tips visible.
+            let (top,back,r,s) = if self.close { (0.058,0.008,0.078,0.059) }
+                else { (0.067,0.030,0.083,0.078) };
+            self.limb(head+crown*top,head+crown*0.083-look*back,
+                HEAD*r,HEAD*s,body.hair,look,1.12,Material::Hair);
             self.limb(head-look*0.064+crown*0.025,nape-look*0.072,
                 HEAD*0.063,HEAD*0.035,body.hair,ear,1.18,Material::Hair);
         } else {
@@ -149,7 +196,7 @@ impl<F:FnMut(Part)> Model<F> {
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
             let foot = z.feet[i]+UP*0.08;
             let (knee,ankle) = bend(hip,foot,0.425*p.legs,0.42*p.legs,Vec3::new(1.0,sign*0.12,0.15));
-            let shoulder = sh+LEFT*(sign*0.185*p.shoulders);
+            let shoulder = sh+LEFT*(sign*p.shoulder());
             let (elbow,palm) = bend(shoulder,z.hands[i],0.305*p.arms,0.333*p.arms,Vec3::new(-0.70,sign*0.55,-0.55));
             let hand = Hand::new(palm,elbow,z.tangent[i],sign);
             let wrist = palm-hand.arm*0.043;
@@ -157,10 +204,10 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(knee,ankle,0.071,0.045,o.legs,AHEAD,1.05,Material::Trousers);
             self.limb(ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
                 0.058,0.054,LEATHER,UP,0.59,Material::Shoe);
-            self.limb(shoulder,elbow,0.084,0.064,o.shirt,AHEAD,1.06,Material::Sleeve(o.pattern));
-            self.limb(elbow,wrist,0.056,0.037,if o.coat { o.shirt } else { body.skin },LEFT,0.97,
+            self.limb(shoulder,elbow,0.092,0.066,o.shirt,AHEAD,1.06,Material::Sleeve(o.pattern));
+            self.limb(elbow,wrist,0.061,0.040,if o.coat { o.shirt } else { body.skin },LEFT,0.97,
                 if o.coat { Material::Plain } else { Material::Skin });
-            self.limb(palm,hand.knuckles(sign),0.049,0.042,body.skin,hand.normal,0.62,Material::Skin);
+            self.limb(palm,hand.knuckles(sign),0.054,0.047,body.skin,hand.normal,0.62,Material::Skin);
             hands[i] = hand;
             elbows[i] = elbow;
             knees[i] = knee;
@@ -177,18 +224,18 @@ impl<F:FnMut(Part)> Model<F> {
                 self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
             }
             self.limb(sh-LEFT*(0.160*p.shoulders),sh+LEFT*(0.160*p.shoulders),0.079,0.079,outer,front,1.30,Material::Plain);
+            let knot = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),elbows,hands);
             self.limb(spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,Material::Fold);
-            let knot = spine(0.341)+front*0.138;
-            self.tube(knot,knot-front*0.009-UP*0.040,0.026,0.019,scarf);
-            self.limb(spine(0.074),spine(0.124),0.150,0.151,LEATHER,front,0.765,Material::Band);
-            let buckle = spine(0.099)+front*0.115;
+            self.tube(knot,knot-front*0.009-UP*0.019,0.030,0.022,scarf);
+            self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
+            let buckle = spine(0.099)+front*0.125;
             self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
                 let rim = head+ear*(0.083*side)-look*0.009;
                 self.limb(rim-crown*0.024,rim+crown*0.004,HEAD*0.012,HEAD*0.016,body.skin,look,1.03,Material::Skin);
-                self.limb(spine(0.486)+LEFT*(side*0.076)+front*0.079,knot+LEFT*(side*0.009),
-                    0.031,0.019,scarf,front,0.76,Material::Plain);
+                self.limb(spine(0.492)+LEFT*(side*0.052)+front*0.116,knot+LEFT*(side*0.009),
+                    0.034,0.023,scarf,front,0.83,Material::Plain);
                 let ankle = ankles[i];
                 let shaft = unit(knees[i]-ankle);
                 self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,Material::Fold);
@@ -196,7 +243,7 @@ impl<F:FnMut(Part)> Model<F> {
                     0.059,0.056,dark,UP,0.22,Material::Shoe);
                 let elbow = elbows[i];
                 let reach = hands[i].arm;
-                self.limb(elbow-reach*0.017,elbow+reach*0.051,0.069,0.062,
+                self.limb(elbow-reach*0.017,elbow+reach*0.051,0.075,0.070,
                     if o.coat { BRASS } else { o.shirt },LEFT,1.0,Material::Band);
                 self.fingers(hands[i],side,body.skin);
             }
