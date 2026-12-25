@@ -108,12 +108,28 @@ pub(crate) fn table_index(i: i32) -> usize {
 /// The shortest `(digits, exponent)` with `digits * 10^exponent` reading back as the float of
 /// `ieee_mantissa` and `ieee_exponent` (its fields; not zero, not infinite or NaN), the one
 /// nearest the exact value among them, an exact tie to the larger (as `core::fmt` does).
-pub(crate) fn shortest(ieee_mantissa: u64, ieee_exponent: u32, mantissa_bits: u32, bias: i32) -> (u64, i32) {
+pub(crate) fn shortest<F: super::Float>(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
+    let (mantissa_bits, bias) = (F::MANTISSA_BITS, F::BIAS);
     let mbits = i32::from_ne_bytes(mantissa_bits.to_ne_bytes());
     let (e2, m2) = match ieee_exponent {
         0 => (1 - bias - mbits - 2, ieee_mantissa),
         _ => (i32::from_ne_bytes(ieee_exponent.to_ne_bytes()) - bias - mbits - 2, (1u64 << mantissa_bits) | ieee_mantissa),
     };
+    // Ryū's small integer case. If every fractional bit is zero, the
+    // significand already gives the exact integer. The spacing is at
+    // most one, so only decimal trailing zeros can be removed. A negative
+    // shift (wider spacing) becomes large and takes the full interval.
+    let shift = (-2 - e2).cast_unsigned();
+    if shift <= m2.trailing_zeros() {
+        let mut digits = m2 >> shift;
+        let mut power = 0;
+        while digits % 10 == 0 {
+            digits /= 10;
+            power += 1;
+        }
+        return (digits, power);
+    }
+
     let accept_bounds = m2 & 1 == 0;
 
     // The value, its upper and lower halfway points, times 4 (two more bits).
@@ -182,4 +198,19 @@ pub(crate) fn shortest(ieee_mantissa: u64, ieee_exponent: u32, mantissa_bits: u3
     }
     let output = vr + u64::from(vr == vm || round_up);
     (output, e10 + removed)
+}
+
+#[test]
+fn exact_integers_have_no_decimal_tail() {
+    for (x, expected) in [
+        (1.0f64, (1, 0)),
+        (19_000.0, (19, 3)),
+        (1e15, (1, 15)),
+        (9_007_199_254_740_991.0, (9_007_199_254_740_991, 0)),
+        (9_007_199_254_740_992.0, (9_007_199_254_740_992, 0)),
+        (1e23, (1, 23)),
+    ] {
+        let (_, exponent, mantissa) = super::fields(x);
+        assert_eq!(shortest::<f64>(mantissa, exponent), expected);
+    }
 }
