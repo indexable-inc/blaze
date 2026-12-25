@@ -25,6 +25,23 @@ fn stride(speed:f64) -> f64 {
     (0.62+0.60*speed).min(0.32+0.95*speed).min(1.94)
 }
 
+// The pelvis turns with the body, even when the route has already
+// reversed. Leave a boot radius on either side and retain knee flexion.
+// Project horizontally so the caller can sample the actual tread again.
+fn bound(at:Vec3, rig:Rig, q:Sailor, side:f64) -> Vec3 {
+    let (s,c) = math::sin_cos(q.path.facing);
+    let d = at-rig.origin;
+    let x = c*d.x+s*d.y;
+    let y = side*(c*d.y-s*d.x);
+    let width = y.clamp(0.075*rig.size,0.235*rig.size);
+    let reach = 0.445*q.body.proportions.legs.min(1.0)*rig.size;
+    let along = math::sqrt((reach*reach-width*width).max(0.0));
+    let dx = x.clamp(-along,along)-x;
+    let dy = side*(width-y);
+    if dx*dx+dy*dy<1e-16 { return at; }
+    Vec3::new(at.x+c*dx-s*dy,at.y+s*dx+c*dy,at.z)
+}
+
 fn landing(at:Vec3, lane:Option<f64>) -> Vec3 {
     // Guide each new landing between the stringers. The support foot
     // on the deck must stay still when the body enters the stair lane.
@@ -100,8 +117,10 @@ impl Gait {
             self.speed += (measured-self.speed)*physics::response(14.0,dt);
         }
         let run = if stair { 0.0 } else { (self.speed-1.8).clamp(0.0,1.0) };
-        let length = if stair { 2.0*crate::walk::step_pitch(rig.origin.x) } else { stride(self.speed) };
-        let contact = 0.60-0.17*run;
+        let length = if stair { 2.0*crate::walk::step_pitch(rig.origin.x) }
+            else { stride(self.speed).min(1.50*rig.size*q.body.proportions.legs) };
+        // Keep a brief overlap so a yielding step has another support.
+        let contact = if stair { 0.60 } else { 0.52 };
         if !self.walking {
             self.step = cycle(q.path.stride/length);
             self.planted = [None;2];
@@ -117,7 +136,7 @@ impl Gait {
             self.step = cycle(self.step+advance);
         }
 
-        let (s,c) = math::sin_cos(q.path.target);
+        let (s,c) = math::sin_cos(q.path.facing);
         let forward = Vec3::new(c,s,0.0);
         let left = Vec3::new(-s,c,0.0);
         let path = if stair {
@@ -128,6 +147,31 @@ impl Gait {
         } else { forward };
         let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
         let ground = |at:Vec3| over_coils(landing(at,lane),rig,0.0);
+        // A lateral crowd correction is not a new cruising velocity.
+        // Aim along the stride and reserve the rest for a short side step.
+        let lateral = path.dot(left);
+        let travel = path-left*lateral;
+        let moving = if self.walking && dt>0.0 { (distance/(1.2*dt)).min(1.0) }
+            else { (q.path.speed/1.2).min(1.0) };
+        let lead = length*contact*0.5;
+        // On a pivot the root may be stationary. Start a recovery swing
+        // when the supporting ankle runs out of room, even at zero speed.
+        // The opposite ankle takes the load before we lift this one.
+        if self.walking && dt>0.0 && !stair {
+            for i in 0..2 {
+                let Some(p) = self.planted[i] else { continue; };
+                let side = sign(i);
+                let limited = bound(p,rig,q,side);
+                if limited==p { continue; }
+                let other = 1-i;
+                if let Some(support) = self.planted[other] {
+                    if bound(support,rig,q,-side)==support {
+                        self.step = cycle(contact+0.5*i as f64+1e-6);
+                        break;
+                    }
+                }
+            }
+        }
         let bob = cos(self.step*TAU*2.0);
         pose.frame.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
         pose.frame.lean = 0.085+0.155*run+0.14*path.z.abs()-(0.018+0.017*run)*bob;
@@ -135,24 +179,28 @@ impl Gait {
         for i in 0..2 {
             let side = sign(i);
             let k = cycle(self.step+i as f64*0.5);
-            let width = left*(side*0.115);
+            let width = left*(side*0.135*rig.size);
             let offset = width+pose.footing.landing(side,left);
-            let lead = length*contact*0.5;
+            let aim = |ahead:f64| {
+                let by = side*(side*lateral*ahead).clamp(-0.05*rig.size,0.10*rig.size);
+                rig.origin+offset+(travel*ahead+left*by)*moving
+            };
+            let supporting = self.planted[i].is_some();
             let at = if k < contact {
                 // Kovar et al., Footskate Cleanup for Motion Capture Editing.
                 // One fixed constraint throughout stance, including heel strike.
                 let point = if self.walking { self.planted[i].unwrap_or(self.goal[i]) }
-                    else { ground(rig.origin+path*(lead-k*length)+offset) };
+                    else { ground(aim(lead-k*length)) };
                 self.planted[i] = Some(point);
                 point
             } else {
                 let u = (k-contact)/(1.0-contact);
-                let target = rig.origin+path*(lead+length*(1.0-k))+offset;
+                let target = aim(lead+length*(1.0-k));
                 if let Some(point) = self.planted[i].take() {
                     self.lift_off[i] = point;
                     self.goal[i] = ground(target);
                 } else if !self.walking {
-                    self.lift_off[i] = ground(rig.origin+path*(lead-k*length)+width);
+                    self.lift_off[i] = ground(aim(lead-k*length));
                     self.goal[i] = ground(target);
                 } else if dt>0.0 && u<0.80 {
                     // Balance corrections change the next landing site, never
@@ -164,7 +212,25 @@ impl Gait {
                 let foot = swing(self.lift_off[i],self.goal[i],u,0.095+0.11*run,stair);
                 over_coils(foot,rig,0.045*lift(u))
             };
-            pose.frame.feet[i] = rig.local_offset(at-rig.origin);
+            // A late shove can invalidate even a committed landing.
+            // Do not leave an unreachable anchor in the following step.
+            let limited = bound(at,rig,q,side);
+            let planted = supporting && self.planted[i].is_some();
+            let keep = planted && stair && (at-limited).length()<0.055;
+            let foot = if limited==at || keep { at } else {
+                let support = ground(Vec3::new(limited.x,limited.y,rig.origin.z));
+                if self.planted[i].is_some() {
+                    if planted {
+                        self.planted[i] = None;
+                        self.lift_off[i] = support;
+                        self.goal[i] = support;
+                    } else { self.planted[i] = Some(support); }
+                    support
+                } else {
+                    Vec3::new(support.x,support.y,support.z.max(at.z))
+                }
+            };
+            pose.frame.feet[i] = rig.local_offset(foot-rig.origin);
             let a = cos(k*TAU+0.46);
             let swing = 0.20+0.10*run;
             let high = 0.865+0.205*run;
@@ -187,6 +253,30 @@ mod tests {
         q.path.at = [-3.5,1.4,2.18];
         q.path.speed = 1.32;
         q
+    }
+
+    #[test]
+    fn a_side_step_and_a_turn_in_place_recover_to_double_support() {
+        for hz in [24,60] {
+            let dt = 1.0/hz as f64;
+            let mut q = walking();
+            let mut pose = Pose::default();
+            for tick in 0..3*hz {
+                let t = tick as f64*dt;
+                q.path.at[1] = 1.4+3.8*t.min(0.24);
+                q.path.speed = if t<0.24 { 3.8 } else { 0.0 };
+                q.path.target = core::f64::consts::PI;
+                q.path.facing = q.path.target*((t-0.4)*1.6).clamp(0.0,1.0);
+                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                pose.advance(q,2,0.0,dt,rig);
+                let [left,right] = pose.frame.feet;
+                assert!(left.y-right.y>0.115,"crossed at {tick}: {left:?} {right:?}");
+                for p in [left,right] {
+                    assert!(p.x.abs()<=0.51 && p.y.abs()<=0.28,"split at {tick}: {p:?}");
+                }
+                if t>2.0 { assert!(pose.gait.planted.iter().all(|p|p.is_some())); }
+            }
+        }
     }
 
     #[test]
