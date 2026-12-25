@@ -89,9 +89,8 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             return 0;
         }
         let mut rest = bytes;
-        let mut last = None;
         let allow_wide = limit.saturating_sub(region.left) > 1;
-        let n = s.append_plain(limit, |room| {
+        let Some((n, last)) = s.append_plain(limit, |room| {
             let &first = rest.first()?;
             if first.is_ascii() && !(0x20..=0x7E).contains(&first) {
                 return None;
@@ -105,15 +104,11 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             if width == 0 || width > room || (width == 2 && !allow_wide) {
                 return None;
             }
-            last = Some(cp);
             rest = tail;
             Some((cp, width == 2))
-        });
-        if n == 0 {
-            return 0;
-        }
+        }) else { return 0 };
         s.cursor.advance(n, limit);
-        self.previous_char = last;
+        self.previous_char = Some(last);
         bytes.len() - rest.len()
     }
 

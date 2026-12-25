@@ -202,7 +202,7 @@ impl Parser {
                         if byte == 0x1B && let Some(remaining) = tail.strip_prefix(b"[") {
                             self.clear();
                             self.state = State::CsiEntry;
-                            rest = remaining;
+                            rest = self.csi_bytes(remaining, sink);
                             continue;
                         }
                         self.ground_char(char::from(byte), sink);
@@ -219,23 +219,8 @@ impl Parser {
                     }
                 }
                 State::CsiEntry | State::CsiParam => {
-                    // A colon at entry ignores the sequence. After the first parameter
-                    // byte, digits and separators all stay in CsiParam.
-                    if (0x30..=0x3B).contains(&byte) && (byte != b':' || self.state == State::CsiParam) {
-                        self.state = State::CsiParam;
-                        while let Some((&b, remaining)) = rest.split_first() {
-                            if !(0x30..=0x3B).contains(&b) { break; }
-                            self.param(b);
-                            rest = remaining;
-                        }
-                        continue;
-                    }
-                    if (0x40..=0x7E).contains(&byte) {
-                        self.csi(byte, sink);
-                        self.state = State::Ground;
-                    } else {
-                        self.sequence_byte(byte, sink);
-                    }
+                    rest = self.csi_bytes(rest, sink);
+                    continue;
                 }
                 State::SosPmApcString => {
                     let run = apc_run(rest);
@@ -391,7 +376,9 @@ impl Parser {
                     self.n_intermediates += 1;
                 }
             }
-            Act::Param => self.param(b),
+            Act::Param => {
+                self.read_params(&[b]);
+            }
             Act::EscDispatch => sink.esc(&Esc {
                 intermediates: self.intermediate_bytes(),
                 final_byte: b,
@@ -405,6 +392,24 @@ impl Parser {
             Act::OscPut => sink.osc_put(b),
             Act::ApcPut => sink.apc_put(&[b]),
         }
+    }
+
+    /// Process a parameter run and its next byte together. At entry a colon ignores
+    /// the sequence. After a marker or parameter byte it separates subparameters.
+    fn csi_bytes<'a>(&mut self, mut rest: &'a [u8], sink: &mut impl Sink) -> &'a [u8] {
+        let Some(&byte) = rest.first() else { return rest };
+        if (0x30..=0x3B).contains(&byte) && (byte != b':' || self.state == State::CsiParam) {
+            self.state = State::CsiParam;
+            rest = self.read_params(rest);
+        }
+        let Some((&b, tail)) = rest.split_first() else { return rest };
+        if (0x40..=0x7E).contains(&b) {
+            self.csi(b, sink);
+            self.state = State::Ground;
+        } else {
+            self.sequence_byte(b, sink);
+        }
+        tail
     }
 
     fn csi(&mut self, b: u8, sink: &mut impl Sink) {
@@ -423,24 +428,34 @@ impl Parser {
         });
     }
 
-    fn param(&mut self, b: u8) {
-        let n = usize::from(self.n_params);
-        if b == b';' || b == b':' {
-            let Some(slot) = self.params.get_mut(n) else { return };
-            *slot = self.acc;
-            if b == b':' {
-                self.colons |= 1 << n;
+    /// Keep the partial number local until the run or feed ends. Even 65535 * 10 + 9
+    /// fits in u32, so only the final conversion of each digit needs to saturate.
+    fn read_params<'a>(&mut self, mut rest: &'a [u8]) -> &'a [u8] {
+        let mut acc = self.acc;
+        let mut started = self.acc_started;
+        let mut count = self.n_params;
+        while let Some((&b, tail)) = rest.split_first() {
+            if !(b'0'..=b';').contains(&b) { break; }
+            rest = tail;
+            if usize::from(count) >= MAX_PARAMS { continue; }
+            if b <= b'9' {
+                let next = u32::from(acc) * 10 + u32::from(b - b'0');
+                acc = u16::try_from(next).unwrap_or(u16::MAX);
+                started = true;
+            } else {
+                self.params[usize::from(count)] = acc;
+                if b == b':' {
+                    self.colons |= 1 << count;
+                }
+                count += 1;
+                acc = 0;
+                started = false;
             }
-            self.n_params += 1;
-            self.acc = 0;
-            self.acc_started = false;
-            return;
         }
-        if n >= MAX_PARAMS {
-            return;
-        }
-        self.acc = self.acc.saturating_mul(10).saturating_add(u16::from(b - b'0'));
-        self.acc_started = true;
+        self.acc = acc;
+        self.acc_started = started;
+        self.n_params = count;
+        rest
     }
 
     /// The parameter being built joins the list, if a digit was seen for it.
