@@ -2,8 +2,8 @@
 //! from its syntax tree, so a rule that forgets a part drops it in silence. This compares the
 //! two texts token by token and comment by comment, and the file is refused if they differ.
 //!
-//! What may differ is only layout: white space, commas and braces (`|x| { x }` is `|x| x`), and
-//! the order of `use` and `mod` declarations that stand together, which the formatter sorts.
+//! What may differ is only layout: white space, commas and braces (`|x| { x }` is `|x| x`), but
+//! not the comma before a `.`, as `{ .. } .Name` is a field of the block, and the order of `use` and `mod` declarations that stand together, which the formatter sorts.
 
 use syntax::{Edition, LexedStr, SyntaxKind};
 
@@ -68,6 +68,7 @@ fn words(text: &str) -> Vec<Word> {
     let mut statement = 0;
     let mut sortable = false;
     let mut fresh = true;
+    let mut after_comma = false;
     for index in 0..lexed.len() {
         let kind = lexed.kind(index);
         let token = lexed.text(index);
@@ -85,7 +86,13 @@ fn words(text: &str) -> Vec<Word> {
                 at: lexed.text_start(index),
             }),
             SyntaxKind::COMMA | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY => {}
+            SyntaxKind::DOT if after_comma => {
+                words.push(Word { text: ",.".to_owned(), at: lexed.text_start(index) });
+            }
             _ => words.push(Word { text: token.to_owned(), at: lexed.text_start(index) }),
+        }
+        if kind != SyntaxKind::COMMENT {
+            after_comma = kind == SyntaxKind::COMMA;
         }
         let ends = kind == SyntaxKind::SEMICOLON
             || (!sortable && matches!(kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY));
@@ -136,6 +143,7 @@ mod tests {
             ("f(a, b)", "f(a)", 1),
             ("f(a - b)", "f(b - a)", 1),
             ("use a;\nuse b;", "use a;", 2),
+            ("match x {\n.A => {},\n.B => {}}", "match x {\n.A => {}\n.B => {}}", 3),
         ] {
             let difference = compare(source, formatted).expect_err(source);
             assert_eq!(difference.line, line, "{source}: {difference}");

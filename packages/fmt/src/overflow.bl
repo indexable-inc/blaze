@@ -302,6 +302,20 @@ impl<'a> OverflowableItem<'a> {
         }
     }
 
+    /// `(0, 1, -1)`: a table of them fills its lines, as a table of numbers does.
+    fn is_point(&self) -> bool {
+        let OverflowableItem::Expr(expr) = self else { return false };
+        let (ast::ExprKind::Tup(parts) | ast::ExprKind::Array(parts)) = &expr.kind else { return false };
+        parts.iter().all(|part| {
+            let value = match &part.kind {
+                ast::ExprKind::Unary(_, value) => value,
+                _ => part,
+            };
+            matches!(&value.kind, ast::ExprKind::Lit(lit)
+                if matches!(lit.kind, ast::token::LitKind::Integer | ast::token::LitKind::Float))
+        })
+    }
+
     pub(crate) fn is_simple(&self) -> bool {
         match self {
             OverflowableItem::Expr(expr) => is_simple_expr(expr),
@@ -774,11 +788,15 @@ impl<'a> Context<'a> {
                             {
                                 tactic = DefinitiveListTactic::SpecialMacro(num_args_before);
                             }
-                        } else if is_every_expr_simple(&self.items)
+                        } else if (is_every_expr_simple(&self.items)
                             && no_long_items(
                                 list_items,
                                 self.context.config.short_array_element_width_threshold(),
-                            )
+                            ))
+                            || (self.context.config.is_blaze()
+                                && self.items.len() > MAX_ROWS
+                                && no_long_items(list_items, MAX_POINT_WIDTH)
+                                && self.items.iter().all(OverflowableItem::is_point))
                         {
                             tactic = DefinitiveListTactic::Mixed;
                         }
@@ -966,6 +984,12 @@ fn shape_from_indent_style(
         ..shape
     }
 }
+
+/// Up to this many groups of numbers can be the rows of a matrix, one on each line.
+const MAX_ROWS: usize = 8;
+
+/// The widest group of numbers of which several stand on a line.
+const MAX_POINT_WIDTH: usize = 24;
 
 fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) -> bool {
     list.iter()

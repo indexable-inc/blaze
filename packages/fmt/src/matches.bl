@@ -30,20 +30,38 @@ use crate::utils::{
 };
 
 /// A simple wrapper type against `ast::Arm`. Used inside `write_list()`.
-struct ArmWrapper<'a> {
-    arm: &'a ast::Arm,
+/// What decides whether an arm ends with a comma.
+#[derive(Clone, Copy)]
+pub(crate) struct ArmEnd {
     /// `true` if the arm is the last one in match expression. Used to decide on whether we should
     /// add trailing comma to the match arm when `config.trailing_comma() == Never`.
-    is_last: bool,
+    pub(crate) is_last: bool,
+    /// A block keeps its comma too. Without it, `{ .. } .Name => ..` reads the field `Name` of the
+    /// block.
+    pub(crate) after_block: bool,
+}
+
+impl ArmEnd {
+    /// The ends of the arms of one match, which all follow one rule.
+    fn after_block(context: &RewriteContext<'_>, arms: &[ast::Arm]) -> bool {
+        context.config.match_block_trailing_comma()
+            || context.config.is_blaze()
+                && arms.iter().any(|arm| context.snippet(arm.pat.span).starts_with('.'))
+    }
+}
+
+struct ArmWrapper<'a> {
+    arm: &'a ast::Arm,
+    end: ArmEnd,
     /// Holds a byte position of `|` at the beginning of the arm pattern, if available.
     beginning_vert: Option<BytePos>,
 }
 
 impl<'a> ArmWrapper<'a> {
-    fn new(arm: &'a ast::Arm, is_last: bool, beginning_vert: Option<BytePos>) -> ArmWrapper<'a> {
+    fn new(arm: &'a ast::Arm, end: ArmEnd, beginning_vert: Option<BytePos>) -> ArmWrapper<'a> {
         ArmWrapper {
             arm,
-            is_last,
+            end,
             beginning_vert,
         }
     }
@@ -66,7 +84,7 @@ impl<'a> Rewrite for ArmWrapper<'a> {
             context,
             self.arm,
             shape,
-            self.is_last,
+            self.end,
             self.beginning_vert.is_some(),
         )
     }
@@ -237,10 +255,10 @@ pub(crate) fn rewrite_match(
     }
 }
 
-fn arm_comma(config: &Config, body: &ast::Expr, is_last: bool) -> &'static str {
-    if is_last && config.trailing_comma() == SeparatorTactic::Never {
+fn arm_comma(config: &Config, body: &ast::Expr, end: ArmEnd) -> &'static str {
+    if end.is_last && config.trailing_comma() == SeparatorTactic::Never {
         ""
-    } else if config.match_block_trailing_comma() {
+    } else if end.after_block {
         ","
     } else if let ast::ExprKind::Block(ref block, _) = body.kind {
         if let ast::BlockCheckMode::Default = block.rules {
@@ -287,12 +305,15 @@ fn rewrite_match_arms(
         .take(arm_len.saturating_sub(1))
         .chain(repeat(true));
     let beginning_verts = collect_beginning_verts(context, arms);
+    let after_block = ArmEnd::after_block(context, arms);
     let items = itemize_list(
         context.snippet_provider,
         arms.iter()
             .zip(is_last_iter)
             .zip(beginning_verts.into_iter())
-            .map(|((arm, is_last), beginning_vert)| ArmWrapper::new(arm, is_last, beginning_vert)),
+            .map(|((arm, is_last), beginning_vert)| {
+                ArmWrapper::new(arm, ArmEnd { is_last, after_block }, beginning_vert)
+            }),
         "}",
         "|",
         |arm| arm.span().lo(),
@@ -315,7 +336,7 @@ fn rewrite_match_arm(
     context: &RewriteContext<'_>,
     arm: &ast::Arm,
     shape: Shape,
-    is_last: bool,
+    end: ArmEnd,
     has_leading_pipe: bool,
 ) -> RewriteResult {
     let (missing_span, attrs_str) = if let Some(last) = arm.attrs.last() {
@@ -325,7 +346,7 @@ fn rewrite_match_arm(
             return Ok(format!(
                 "{}{}",
                 context.snippet(arm.span()),
-                arm_comma(context.config, body, is_last),
+                arm_comma(context.config, body, end),
             ));
         }
         let missing_span = mk_sp(last.span.hi(), arm.pat.span.lo());
@@ -401,7 +422,7 @@ fn rewrite_match_arm(
         shape,
         guard_str.contains('\n'),
         arrow_span,
-        is_last,
+        end,
     )
 }
 
@@ -484,7 +505,7 @@ pub(crate) fn rewrite_match_body(
     shape: Shape,
     has_guard: bool,
     arrow_span: Span,
-    is_last: bool,
+    end: ArmEnd,
 ) -> RewriteResult {
     let (extend, body) = flatten_arm_body(
         context,
@@ -497,7 +518,7 @@ pub(crate) fn rewrite_match_body(
         (false, false)
     };
 
-    let comma = arm_comma(context.config, body, is_last);
+    let comma = arm_comma(context.config, body, end);
     let alt_block_sep = &shape.indent.to_string_with_newline(context.config);
 
     let combine_orig_body = |body_str: &str| {
@@ -555,7 +576,7 @@ pub(crate) fn rewrite_match_body(
         let indent_str = shape.indent.to_string_with_newline(context.config);
         let (body_prefix, body_suffix) =
             if context.config.match_arm_blocks() && !context.inside_macro() {
-                let comma = if context.config.match_block_trailing_comma() {
+                let comma = if end.after_block {
                     comma
                 } else {
                     ""
