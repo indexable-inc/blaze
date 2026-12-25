@@ -300,7 +300,8 @@ fn a_helmsman_grips_the_wheel_in_ship_space() {
 
 fn reach(z: Pose, hand: usize) -> f64 {
     let y = figure::Proportions::default().shoulder();
-    let sh = Vec3::new(math::sin(z.frame.lean)*0.44,if hand==0 {y} else {-y},z.frame.hip+math::cos(z.frame.lean)*0.44);
+    let (s,c) = math::sin_cos(z.frame.lean);
+    let sh = Vec3::new(s*figure::SHOULDER_HEIGHT,if hand==0 {y} else {-y},z.frame.hip+c*figure::SHOULDER_HEIGHT);
     (*z.frame.hands.get(hand).unwrap()-sh).length()
 }
 

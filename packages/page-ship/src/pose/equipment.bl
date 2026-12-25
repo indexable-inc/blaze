@@ -169,6 +169,33 @@ test a_hauler_can_grasp_the_free_fall_and_pull_it_clear_of_both_legs {
     }
 }
 
+test a_hauler_behind_the_mark_leans_into_the_stroke_without_moving_the_feet {
+    let spot = deck::spots(13).start+2;
+    let mut q = Sailor { slot:13,spot,..Sailor::default() };
+    q.path.arrive(spot);
+    q.offset = [-0.19,0.005];
+    q.body.height = figure::HEIGHT*1.024;
+    let rig = Rig::new(q,Vec3::new(-0.054,0.207,0.977),1.0);
+    let mut pose = Pose { ready:true,work:13,..Pose::default() };
+    let dt = 1.0/60.0;
+    let mark = Vec3::from_array(deck::station(spot));
+    for tick in 0..120 {
+        q.time += dt;
+        let before = pose.frame;
+        pose.advance(q,spot,0.0,dt,rig);
+        let frame = pose.frame;
+        assert!((frame.lean-before.lean).abs()<0.10);
+        if pose.held<0.24 { continue; }
+        assert_eq!(before.feet,frame.feet);
+        let joints = figure::parts(q.body,q.clothing,frame,false,|_|{});
+        let head = rig.origin+rig.direction(joints.head);
+        let normal = figure::Pose { lean:0.091,..frame };
+        assert!((head-mark).dot(rig.front)<=normal.head().x*rig.size);
+        let loaded = joints.hands.into_iter().enumerate().any(|(i,p)| frame.holds(i,p*(1.0/rig.size)));
+        assert!(loaded,"no solved grip at {tick}, lean {}",frame.lean);
+    }
+}
+
 // Inspect the submitted two runs and all four curled pads per hand.
 // Straddle the release and catch of each palm, including the initial
 // free fall, first contact, partial take-up and the settled stroke.
@@ -296,6 +323,30 @@ impl Pose {
         self.frame.tangent = [bar.normalized().unwrap_or(Vec3::new(0.0,1.0,0.0));2];
     }
 
+    // The farthest point of a straight loaded stroke is an endpoint.
+    // Fit both before closing a hand so a handoff never has to jerk the
+    // torso forward. The ordinary pose filter still governs the lean.
+    fn take_up(mut self, p:figure::Proportions, behind:f64, centre:Vec3, along:Vec3) {
+        if behind<=0.0 { return; }
+        let hip = self.frame.hip-self.footing.crouch(false);
+        let spine = figure::SHOULDER_HEIGHT;
+        let reach = p.reach()*0.98; // Leave room for the filtered torso to follow.
+        // Keep the head within the usual working envelope at the mark.
+        // Its forward travel is under 60 cm per radian of torso rotation.
+        let limit = (self.frame.lean+behind/0.60).min(0.36);
+        let end = along*(STROKE*CONTACT*0.5);
+        for hand in [centre-end,centre+end] {
+            // Use the farther shoulder. Its arc intersects the sphere
+            // about the target at x*sin(lean)+z*cos(lean) = projection.
+            let d = Vec3::new(hand.x,hand.y.abs()+p.shoulder(),hand.z-hip);
+            let projection = (d.dot(d)+spine*spine-reach*reach)/(2.0*spine);
+            if d.x<=0.0 || d.z>=projection { continue; }
+            let side = math::sqrt((d.x*d.x+d.z*d.z-projection*projection).max(0.0));
+            let angle = math::atan2(d.x,d.z)-math::atan2(side,projection);
+            self.frame.lean = self.frame.lean.max(angle.min(limit));
+        }
+    }
+
     fn haul(mut self, q:Sailor, rig:Rig) {
         let line = line(q).pulled(self.held);
         let along = (line.high-line.low).normalized().unwrap_or(UP);
@@ -311,6 +362,8 @@ impl Pose {
         // bring it around the planted one on its own side of the line.
         let base = Vec3::from_array(deck::station(q.spot));
         let middle = line.at(base.z+1.245*rig.size);
+        self.take_up(q.body.proportions,rig.local_offset(base-rig.origin).x,
+            rig.local_offset(middle-rig.origin),rig.local_axis(along));
         for i in 0..2 {
             let (stroke,release) = step(phase+0.5*i as f64,STROKE,CONTACT);
             let hand = middle+(along*stroke+across*(sign(i)*release*0.19))*rig.size;
