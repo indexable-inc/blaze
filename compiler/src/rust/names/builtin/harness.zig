@@ -135,6 +135,49 @@ fn modulePath(c: *Crate, d: Def) !?Str {
     return out;
 }
 
+test "rust.builtin test declarations are reserved for the runner" {
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, src: Str) anyerror!Str {
+            return src;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]struct { Str, bool, ?defs.Code }{
+        .{ "test omitted { absent() }", false, null },
+        .{ "test kept { absent() }", true, .unresolved_path },
+        .{ "test only {} fn calls() { only(); }", true, .unresolved_path },
+        .{ "mod m { test only {} } test calls { let _ = m::only; }", true, .unresolved_path },
+        .{ "test both {} test both {}", true, .duplicate },
+        .{ "fn both() {} test both {}", true, .duplicate },
+        .{ "test both {} fn both() {}", true, .duplicate },
+        .{ "test both {} mod m { test both {} }", true, null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const c = try @import("../crate.zig").build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "client",
+            .file = case[0],
+            .read = fixture.read,
+            .edition = .blaze2027,
+            .cfg = .{ .flags = if (case[1]) &.{"test"} else &.{} },
+        });
+        if (case[2]) |code| {
+            try t.expectEqual(1, c.faults().len);
+            try t.expectEqual(code, c.faults()[0].code);
+        } else {
+            try t.expectEqual(0, c.faults().len);
+            try t.expectEqual(@as(usize, if (case[1]) 2 else 0), c.builtins.tests.items.len);
+        }
+    }
+}
+
 test "rust.builtin a crate built with --test has a main that names its tests in order" {
     const fixture = struct {
         fn read(_: std.mem.Allocator, file: Str) anyerror!Str {
@@ -145,6 +188,11 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
             ;
             if (std.mem.eql(u8, file, "old")) return "";
             if (std.mem.eql(u8, file, "off")) return "#![cfg(absent)] mod missing; #[test] fn a(){}";
+            if (std.mem.eql(u8, file, "short")) return
+            \\test z {}
+            \\mod m { #[should_panic(expected="no")] test a {} #[ignore="later"] test b {} }
+            \\#[cfg(any())] test absent { missing() }
+            ;
             return
             \\#[rustc_builtin_macro(test)] macro test($t:item){}
             \\fn main(){}
@@ -157,13 +205,14 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]Str{ "client", "off", "old" }) |file| {
+    for ([_]Str{ "client", "off", "old", "short" }) |file| {
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         defer syms.deinit();
         const build = @import("../crate.zig").build;
         const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "test", .file = if (std.mem.eql(u8, file, "old")) file else "test", .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = if (std.mem.eql(u8, file, "old")) "client" else file, .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib}, .harness = true, .cfg = .{ .flags = &.{"test"} } });
+        const short = std.mem.eql(u8, file, "short");
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = if (std.mem.eql(u8, file, "old")) "client" else file, .read = fixture.read, .edition = if (short) .blaze2027 else .rust2021, .libraries = &.{&lib}, .harness = true, .cfg = .{ .flags = &.{"test"} } });
         if (std.mem.eql(u8, file, "old")) {
             try t.expectEqual(1, c.faults().len);
             try t.expectEqualStrings("`test` has no ExitCode", c.faults()[0].text);
@@ -174,6 +223,9 @@ test "rust.builtin a crate built with --test has a main that names its tests in 
         const v = c.view(c.column(c.harness, .place).buffer);
         var said: std.ArrayList(u8) = .empty;
         for (v.tokens.tags, 0..) |tag, i| if (tag == .str_lit) try said.print(a, "{s} ", .{v.word(@intCast(i))});
-        if (std.mem.eql(u8, file, "off")) try t.expectEqualStrings("", said.items) else try t.expectEqualStrings("\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ", said.items);
+        if (std.mem.eql(u8, file, "off")) try t.expectEqualStrings("", said.items) else if (short) {
+            try t.expectEqualStrings("\"m::a\" \"short\" \"no\" \"m::b\" \"later\" \"short\" \"z\" \"short\" ", said.items);
+            try t.expect(c.lookup(c.table.root, .values, try c.intern("z")) == null);
+        } else try t.expectEqualStrings("\"m::a\" \"client\" \"no\" \"m::b\" \"later\" \"client\" \"z\" \"client\" ", said.items);
     }
 }
