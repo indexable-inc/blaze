@@ -78,6 +78,7 @@ using alloc: Alloc<'a> {
     Ok(LinearGuard::new(Vec::try_with_capacity(capacity)?, move |v: Vec<T>| v.drop_with(alloc)))
 }
 
+mod corner;
 mod error;
 mod eval;
 mod font3d;
@@ -96,6 +97,7 @@ mod tape;
 #[cfg(test)]
 mod tests;
 
+pub use corner::PipeOpts;
 pub use error::{CadError, CompileError, DecodeError, EvalError, InspectError, Name, NodeKind, Value};
 pub use eval::{
     Choice, Choices, Lanes, Points, Scratch, eval_box, eval_box_with, eval_grad, eval_grad_with, eval_grads, eval_grads_with, eval_point,
@@ -123,7 +125,7 @@ pub use node::{Boolean, Detail, Digest, Edge, LoftContinuity, Node, NodeId, Prof
 pub use nurbs::{BezierCurve3, MAX_NURBS_DEGREE, NurbsCurve3, clamped_uniform_knots};
 pub use placement::{Axis, LINEAR_GRID, Placement};
 pub use plant::CadPlant;
-pub use profile::{Cubic, Point2, Profile, Segment};
+pub use profile::{Corner, Cubic, Point2, Profile, Segment};
 
 /// The bounds every table and walk of the crate keeps (rule 18): a graph, a compile, a decode
 /// and an inspection stop with a typed error at these, never grow past them.

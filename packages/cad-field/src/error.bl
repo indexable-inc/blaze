@@ -62,6 +62,7 @@ pub enum NodeKind {
     ProfileWithHoles,
     Nurbs,
     Text3d,
+    Pipe,
 }
 
 impl NodeKind {
@@ -116,6 +117,7 @@ impl NodeKind {
             NodeKind::ProfileWithHoles => "profile with holes",
             NodeKind::Nurbs => "NURBS curve",
             NodeKind::Text3d => "3D text",
+            NodeKind::Pipe => "pipe",
         }
     }
 }
@@ -207,6 +209,8 @@ pub enum CadError {
     /// A repeat or mirrored copy whose copies would overlap: the fold that evaluates one copy
     /// is only right when they are apart.
     Overlap { kind: NodeKind, name: Option<Name>, extent: Length, room: Length },
+    /// The arcs at both ends of a side do not fit it. Side `n` starts at corner `n`.
+    ShortSide { kind: NodeKind, name: Option<Name>, side: u32, arcs: Length, length: Length },
     /// A table of the graph is full ([`crate::Limits`]).
     Full { what: &'static str, most: u64 },
     /// A node id that is not this graph's.
@@ -256,6 +260,11 @@ impl Show for CadError {
                 named(out, *kind, name);
                 out.str(": the operand is ").show(extent).str(" across, and each copy has ").show(room);
                 out.str("; the copies must not touch");
+            }
+            CadError::ShortSide { kind, name, side, arcs, length } => {
+                named(out, *kind, name);
+                out.str(": side ").int(*side).str(" is ").show(length).str(" long, and the arcs at its ends take ").show(arcs);
+                out.str("; make their radius smaller or the side longer");
             }
             CadError::Full { what, most } => {
                 out.str("the graph's ").str(what).str(" table is full at ").int(*most).str(" (Limits)");

@@ -1659,6 +1659,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             ProfileTag::Superellipse => 6,
             ProfileTag::Naca4 => 7,
             ProfileTag::Bezier => 8,
+            ProfileTag::Rounded => 9,
         });
         for v in red.key {
             h.i64(v);

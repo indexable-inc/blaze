@@ -412,7 +412,7 @@ fn build<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, spec: &[Step]) -> Result<So
 fn generated(result: Result<Solid<Bound>, CadError>) -> Result<Option<Solid<Bound>>, Broken<CadBroken>> {
     match result {
         Ok(solid) => Ok(Some(solid)),
-        Err(CadError::Argument { .. } | CadError::Unbounded { .. } | CadError::Overlap { .. }) => Ok(None),
+        Err(CadError::Argument { .. } | CadError::Unbounded { .. } | CadError::Overlap { .. } | CadError::ShortSide { .. }) => Ok(None),
         Err(error @ (CadError::Alloc(_) | CadError::Full { .. } | CadError::Foreign { .. })) => Err(harness(error)),
     }
 }
