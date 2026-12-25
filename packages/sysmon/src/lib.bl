@@ -13,6 +13,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+use blaze_int::Int as _;
 use core::cmp::Ordering;
 
 use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
@@ -114,26 +115,13 @@ impl RawMemSample {
     }
 }
 
-// Keep the leading 64 bits and a sticky low bit so discarding the tail
-// cannot turn a value above a rounding midpoint into an exact tie.
-#[blaze::limit(block, suspend, positions, state)]
-fn u128_to_f64(value: u128) -> f64 {
-    let shift = 64u32.saturating_sub(value.leading_zeros());
-    let top = value >> shift;
-    let sticky = u128::from((top << shift) != value);
-    let high = u32::try_from(top >> 32).unwrap_or(u32::MAX);
-    let low = u32::try_from((top | sticky) & u128::from(u32::MAX)).unwrap_or(u32::MAX);
-    let scale = f64::from_bits((1023 + u64::from(shift)) << 52);
-    (f64::from(high) * 4_294_967_296.0 + f64::from(low)) * scale
-}
-
 // Round once after division. A process can consume more than one core.
 #[blaze::limit(block, suspend, positions, state)]
 fn counter_pct(active: u128, total: u128, ceiling: f32) -> f32 {
     if total == 0 || active == 0 {
         return 0.0;
     }
-    let pct = (u128_to_f64(active) / u128_to_f64(total)) * 100.0;
+    let pct = (active.round_to::<f64>() / total.round_to::<f64>()) * 100.0;
     if pct >= f64::from(ceiling) {
         return ceiling;
     }

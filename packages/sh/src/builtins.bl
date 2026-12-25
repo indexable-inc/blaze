@@ -4,6 +4,7 @@
 //! through [`crate::protocol::Request`] via [`Evaluator::request`], and every allocation lives
 //! in the caller's [`Alloc`].
 
+use blaze_int::Int as _;
 use core::cmp::Ordering;
 use core::fmt::Write as _;
 
@@ -5004,7 +5005,7 @@ fn builtin_math<'a>(
                             Value::Float(f) => {
                                 if !is_float {
                                     is_float = true;
-                                    float_sum = crate::wide_float(int_sum);
+                                    float_sum = int_sum.round_to::<f64>();
                                 }
                                 float_sum += *f;
                             }
@@ -5070,7 +5071,7 @@ fn builtin_math<'a>(
                         };
                         sum += f;
                     }
-                    Ok(Value::Float(sum / crate::len_float(items.len())))
+                    Ok(Value::Float(sum / items.len().round_to::<f64>()))
                 }
             }
         }
@@ -5125,7 +5126,7 @@ fn builtin_math<'a>(
                 let left = sorted.as_slice().get(mid.saturating_sub(1)).ok_or_else(|| list_index_err(span, alloc))?;
                 match (left, right) {
                     (Value::Int(a), Value::Int(b)) => {
-                        Ok(Value::Float(crate::wide_float(i128::from(*a) + i128::from(*b)) * 0.5))
+                        Ok(Value::Float((i128::from(*a) + i128::from(*b)).round_to::<f64>() * 0.5))
                     }
                     (Value::Size(Bytes(a)), Value::Size(Bytes(b))) => {
                         Ok(Value::Size(Bytes(mean(i128::from(*a) + i128::from(*b), 2)?)))
@@ -6373,7 +6374,7 @@ fn builtin_freq<'a>(
     let mut table = Table::new(cols, alloc);
     table.set_col_display("pct", crate::value::ColDisplay::Percent);
     table.initial_sort = Some((1, true));
-    let denom = crate::len_float(total.max(1));
+    let denom = total.max(1).round_to::<f64>();
     for (index, _, cnt) in &counts {
         let pct = (crate::int_float(*cnt) * 100.0) / denom;
         let entry = entries.as_slice().get(*index).ok_or_else(|| list_index_err(span, alloc))?;

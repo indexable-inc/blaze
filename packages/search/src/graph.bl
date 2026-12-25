@@ -1,13 +1,14 @@
 //! Sparse directed entity authority graph with bounded co-change ingestion,
 //! deterministic PageRank, and seed-biased Personalized PageRank.
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 
 use blaze_own::cap::{self, BrandedVec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear};
 
 use crate::model::{DocId, Edge, EdgeKind};
-use crate::{narrow, u64_to_f64};
+use crate::narrow;
 
 /// Default upper bound on documents linked pairwise by [`EntityGraph::add_cochange_group`]
 /// so a massive refactor commit cannot cause $O(N^2)$ edge blowup.
@@ -118,7 +119,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
                 return;
             }
             // Divide by the peer count before rounding the finite result to edge precision.
-            let peers = u64_to_f64(u64::try_from(n - 1).unwrap_or(u64::MAX));
+            let peers = (n - 1).round_to::<f64>();
             let pair_weight = narrow(f64::from(weight) / peers);
             if pair_weight == 0.0 {
                 return;
