@@ -570,6 +570,10 @@ const One = struct {
     /// What the call of it chose.
     passed: Choice = .none,
     filter: ?flow.Filter = null,
+    /// Those whose bodies were read.
+    constants: Map(struct { def: Def, args: T, promoted: ?u32 }, void) = .empty,
+
+    const most_constants = 64;
 
     fn unknown(o: *One) void {
         o.own.rows.perhaps = all;
@@ -1131,13 +1135,14 @@ const One = struct {
             }
         }
 
-        /// Nobody evaluates it here, so one that can hold a function may hold any.
+        /// Nobody evaluates it here. One that can hold a function holds those that its body makes, or may hold any.
         pub fn constant(c: Calls, k: g.Constant) !void {
             const o = c.one;
             if (k.value == .bytes or k.value == .assembly or c.ts().tag(k.ty) == .fn_def) return;
             const t = try c.whole(k.ty) orelse return o.unknown();
             var seen: Map(T, void) = .empty;
-            if (try o.holds(t, &seen)) o.unknown();
+            if (!try o.holds(t, &seen)) return;
+            if (k.value != .item or !try o.evaluated(k.value.item, c.args)) o.unknown();
         }
 
         pub fn drop(c: Calls, body: *const g.Body, x: @FieldType(g.Terminator, "drop")) !void {
@@ -1183,6 +1188,34 @@ const One = struct {
             .false_unwind,
             => {},
         };
+    }
+
+    /// Counts what the body of a constant does and makes as this function's own. False if nobody can say which body.
+    fn evaluated(o: *One, item: @FieldType(@FieldType(g.Constant, "value"), "item"), args: T) anyerror!bool {
+        const q = o.e.q;
+        var def = item.def;
+        var own = try o.instance(item.args, args);
+        if (q.parent(def)) |parent| {
+            if (q.kind(parent) == .trait) {
+                const from = o.solver.provider(def, own) catch |err|
+                    return if (err == error.OutOfMemory) err else false;
+                const found = from orelse return false;
+                def = found.def;
+                own = found.args;
+            }
+        }
+        const slot = try o.constants.getOrPut(o.a, .{ .def = def, .args = own, .promoted = item.promoted });
+        if (slot.found_existing) return true;
+        if (o.constants.count() > most_constants) return false;
+        const family = switch ((try flows.stored.graph(q, def, false)).*) {
+            .family => |family| family,
+            .fault, .refused => return false,
+        };
+        const whole = try family.body.body(o.a);
+        const body = if (item.promoted) |n| whole.promoted[n] else &whole;
+        var values: choice.Body = .{ .a = o.a, .ts = o.e.ts, .body = body };
+        try flow.scanFiltered(o.a, body, Calls{ .one = o, .args = own, .values = &values }, null);
+        return true;
     }
 
     fn instance(o: *One, t: T, args: T) !T {

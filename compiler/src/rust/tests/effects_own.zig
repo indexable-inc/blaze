@@ -28,6 +28,10 @@ const header = "#![feature(specialization)]\n" ++
     \\impl Step for Loud { fn step(&self)->i32 { reads() } }
     \\
 ;
+const tables = "impl Step for i32 { fn step(&self)->i32 { *self } } struct Table<T> { run:fn(&T)->i32 } " ++
+    "trait Entries: Step + Sized { const TABLE:Table<Self>; const OWN:Table<Self>; } " ++
+    "fn run<T:Step>(x:&T)->i32 { x.step() } fn noisy<T>(_x:&T)->i32 { reads() } " ++
+    "impl<T:Step> Entries for T { const TABLE:Table<T>=Table{run:run::<T>}; const OWN:Table<T>=Table{run:noisy::<T>}; } ";
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 const Expected = union(enum) { row: effect.Row, fault: S };
 const Case = struct { S, Expected };
@@ -581,6 +585,25 @@ test "rust.ext_effects a call through a pointer is given, and whoever made the p
                 entry ++
                 "/ {given,state} { (T.run)() }",
             .{ .fault = "Forbidden effect io in main -> reads -> read" },
+        },
+        // One that depends on a type parameter is read in its body: what the caller chose is still the caller's.
+        .{
+            tables ++
+                "fn f<T:Step,F:Fn()->i32>(x:&T,f:F)->i32 / {given} { (<T as Entries>::TABLE.run)(x) ^ f() } " ++
+                entry ++ "/ {given,io} { f(&3,||reads()) }",
+            .{ .row = given | io },
+        },
+        .{
+            tables ++
+                "fn f<T:Step,F:Fn()->i32>(x:&T,f:F)->i32 / {given} { (<T as Entries>::TABLE.run)(x) ^ f() } " ++
+                entry ++ "/ {given,io} { f(&Loud,||3) }",
+            .{ .row = given | io },
+        },
+        .{
+            tables ++
+                "fn f<T:Step,F:Fn()->i32>(x:&T,f:F)->i32 / {given} { (<T as Entries>::OWN.run)(x) ^ f() } " ++
+                entry ++ "/ {given,io} { f(&3,||3) }",
+            .{ .fault = "Forbidden effect io in f -> noisy -> reads -> read" },
         },
         // Nobody made this one.
         .{
