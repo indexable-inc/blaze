@@ -31,10 +31,9 @@ impl Standing {
     /// Bake the complete rigging hardware once at upload.
     pub fn furnish(mut self) {
         let mut mesh = Mesh { vertices:&mut self.vertices,cursor:0,material:7.0 };
-        for (mast,&start) in FANS.iter().enumerate() {
+        for mast in 0..FANS.len() {
             for port in [false,true] {
-                let p = point(crate::SOLID as usize+start+1);
-                let tip = Vec3::new(p.x,if port { p.y } else { -p.y },p.z);
+                let tip = head(mast,port).unwrap();
                 for line in 0..6 {
                     let base = foot(mast,port,line).unwrap();
                     mesh.shroud(base,tip);
@@ -108,6 +107,20 @@ pub fn foot(mast:usize,port:bool,line:usize) -> Option<Vec3> {
     Some(gunwale(x,port)+Vec3::new(0.0,if port { 0.125 } else { -0.125 },0.03))
 }
 
+/// The upper ends of the six shrouds converge here on the mast.
+pub fn head(mast:usize,port:bool) -> Option<Vec3> {
+    let p = point(crate::SOLID as usize+*FANS.get(mast)?+1);
+    Some(Vec3::new(p.x,if port { p.y } else { -p.y },p.z))
+}
+
+/// Start the visible standing line inside the upper deadeye, past the
+/// lanyard that crosses its face. Leave the first ratline unobstructed.
+pub fn pin(mast:usize,port:bool,line:usize) -> Option<Vec3> {
+    let p = foot(mast,port,line)?;
+    let axis = (head(mast,port)?-p).normalized()?;
+    Some(p+axis*(DROP+0.035))
+}
+
 #[test]
 fn each_shroud_meets_the_rail_on_its_own_side() {
     assert!(foot(3,true,0).is_none() && foot(0,false,6).is_none());
@@ -116,6 +129,10 @@ fn each_shroud_meets_the_rail_on_its_own_side() {
             let mut previous = 20.0;
             for line in 0..6 {
                 let p = foot(mast,port,line).unwrap();
+                let knot = pin(mast,port,line).unwrap();
+                let top = head(mast,port).unwrap();
+                assert!(((knot-p).length()-0.32).abs()<1e-12);
+                assert!((knot-p).cross(top-p).length()<1e-12);
                 assert!(p.x<previous-0.36 && p.y.is_sign_positive()==port);
                 assert!(p.y.abs()>2.8 && p.y.abs()<4.7);
                 assert!(p.z>3.2 && p.z<6.0);
