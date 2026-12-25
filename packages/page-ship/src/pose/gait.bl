@@ -499,6 +499,23 @@ mod tests {
         assert!(gait.goal[0].x>heel.x);
     }
 
+    test a_turn_across_the_first_tread_keeps_the_inside_foot_on_its_side {
+        let mut q = walking();
+        let first = crate::walk::stairs(7.0).first;
+        q.path.at = [first.x-0.09,-first.y+0.80,2.18];
+        q.path.facing = 1.83;
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let mut gait = crate::pose::gait::Gait::default();
+        gait.walking = true;
+        gait.previous = rig.origin;
+        gait.step = 0.5;
+        // The right boot was aiming down the flight before the turn.
+        gait.goal[1] = rig.origin-Vec3::new(0.0,0.43,0.0);
+        let mut pose = Pose::default();
+        gait.walk(mut pose,q,rig,false,0.0);
+        assert!(pose.frame.feet[1].y< -0.06,"{:?}",pose.frame.feet[1]);
+    }
+
     #[test]
     fn a_side_step_and_a_turn_in_place_recover_to_double_support() {
         for hz in [24,60] {
