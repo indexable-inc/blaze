@@ -67,6 +67,7 @@ mod interval;
 mod real;
 mod revolve;
 mod single;
+mod sweep;
 mod turns;
 
 #[cfg(test)]
@@ -84,6 +85,7 @@ pub use interval::{Interval, IntervalError, IntervalPlant};
 pub use real::Real;
 pub use revolve::{revolution_vertices, revolve};
 pub use single::*;
+pub use sweep::Sweep;
 pub use turns::{NotQuarterable, TurnUnit, sin_cos_turns};
 
 /// The least f64 above `x` (`inf` stays, NaN stays, `-0` and `+0` both go to the least

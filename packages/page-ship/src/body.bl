@@ -105,7 +105,34 @@ fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
     assert_eq!(face(1.0,1.0,skin),face(9.0,1.0,skin));
 }
 
-type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, time:f64,
+test the_helmsmans_drawn_heels_and_toes_rest_on_the_quarterdeck {
+    let mut q = Sailor::default();
+    q.path.arrive(crate::deck::spots(q.slot).start);
+    for scale in [1.0,1.12] {
+        q.body.height = figure::HEIGHT*scale;
+        for roll in [-0.2,0.0,0.2] {
+            let mut rig = Rig::new(q,Vec3::new(0.0,roll,1.0),1.0);
+            let mut pose = crate::pose::Pose::default();
+            pose.advance(q,1,0.0,0.0,rig);
+            let mut parts = [[0.0;16];LIMIT];
+            rig.draw(mut parts,q,pose.frame,figure::HairPose::default());
+            let mut count = 0;
+            for p in &parts {
+                if p[15]!= -7.0 || p[11]!=figure::SHOE[1].flat as f32 { continue; }
+                let up = Vec3::new(p[8] as f64,p[9] as f64,p[10] as f64);
+                for [x,y,z,r] in [[p[0],p[1],p[2],p[3]],[p[4],p[5],p[6],p[7]]] {
+                    let bottom = Vec3::new(x as f64,y as f64,z as f64)-up*(r as f64*p[11] as f64);
+                    let gap = bottom.z-crate::planks::height(bottom.x,bottom.y).unwrap();
+                    assert!(gap.abs()<0.001,"scale {scale}, roll {roll}, boot {count}, gap {gap}");
+                }
+                count += 1;
+            }
+            assert_eq!(count,2);
+        }
+    }
+}
+
+type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, standing:bool, time:f64,
     draft:math::Vec2)
 
 impl Rig {
@@ -114,8 +141,8 @@ impl Rig {
             Some(leg) => leg.mode >= 2,
             None => (2..13).contains(&q.slot),
         };
-        // A hand on a wheel, rung or spar shares the load with the legs.
-        let braced = q.path.left==0 && matches!(q.slot,0|13|PUMP);
+        // A hand on the wheel, rail or rigging shares the load with the legs.
+        let braced = q.path.left==0 && matches!(q.slot,0|13|PUMP|17);
         let tilt = if q.slot==15 && q.path.left==0 { 0.0 }
             else if climbing { 0.25 } else if braced { 0.15 } else { 1.0 };
         let up = unit(UP+(up-UP)*tilt);
@@ -125,11 +152,34 @@ impl Rig {
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
         Rig { origin, front, left, up, size:q.body.scale(), count:0, close:scale<1.29, time:q.time,
-            draft:math::Vec2::ZERO }
+            standing:q.path.left==0 && crate::deck::deck(q.path.n), draft:math::Vec2::ZERO }
     }
 
     fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
 
+    // Both shoe layers turn about the same footprint. Read the slope
+    // under the actual outsole, independent of the current camera detail.
+    // The tread solver owns the stairs. A step over a coil stays raised.
+    fn planted(self, part:Part, along:Vec3) -> Option<(Vec3,Vec3,Vec3)> {
+        if !self.standing { return None; }
+        let [upper,sole] = figure::SHOE;
+        let layer = if part.flat==sole.flat { sole } else { upper };
+        let foot = self.origin+self.direction(part.a-layer.a-UP*figure::ANKLE)*self.size;
+        if crate::pose::gait::treads::near(foot,self).is_some() { return None; }
+        let heel = foot+along*(self.size*sole.a.x);
+        let toe = foot+along*(self.size*sole.b.x);
+        let a = crate::planks::height(heel.x,heel.y)?;
+        let b = crate::planks::height(toe.x,toe.y)?;
+        let slope = (b-a)/(self.size*(sole.b.x-sole.a.x));
+        let z = a-slope*self.size*sole.a.x;
+        if (foot.z-z).abs()>0.002 || (b-a).abs()>figure::ANKLE*self.size { return None; }
+        let normal = unit(UP-along*slope);
+        let front = unit(along+UP*slope);
+        let pivot = Vec3::new(foot.x,foot.y,z);
+        let ankle = pivot+normal*((sole.r*sole.flat-sole.a.z)*self.size);
+        let place = |p:Vec3| ankle+(front*p.x+normal*p.z)*self.size;
+        Some((place(layer.a),place(layer.b),normal))
+    }
 
     fn part(mut self, mut buf:[Limb], part:Part) {
         if let Some(item) = buf.get_mut(self.count) {
@@ -142,9 +192,15 @@ impl Rig {
             // toe through the deck. Preserve the shoe's own heel-to-toe drop.
             if part.kind==figure::Material::Shoe {
                 let along = unit(Vec3::new(self.front.x,self.front.y,0.0));
-                let d = (part.b-part.a)*self.size;
-                world.b = world.a+along*d.x+UP*d.z;
-                world.side = UP;
+                if let Some((heel,toe,normal)) = self.planted(part,along) {
+                    world.a = heel;
+                    world.b = toe;
+                    world.side = normal;
+                } else {
+                    let d = (part.b-part.a)*self.size;
+                    world.b = world.a+along*d.x+UP*d.z;
+                    world.side = UP;
+                }
             }
             // placeMan projects side onto the cross section then normalizes
             // it. Its length and axial component therefore carry the shirt's
@@ -177,11 +233,7 @@ impl Rig {
         let model = Body { height:figure::HEIGHT, ..q.body };
         let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
         if q.path.left==0 {
-            let hand = if pose.holds(0,joints.hands[0]) { Some(joints.hands[0]) }
-                else if pose.holds(1,joints.hands[1]) { Some(joints.hands[1]) }
-                else { None };
-            let grip = hand.map(|p| self.origin+self.direction(p)*self.size);
-            self.tools(mut buf,q,joints.hands[0],joints.hands[1],grip);
+            self.tools(mut buf,q,joints.hands[0],joints.hands[1],pose);
         }
         joints.hands.map(|p| self.origin+self.direction(p)*self.size)
     }
@@ -193,19 +245,35 @@ impl Rig {
         self.tube(mut buf,start,end,r,r,color);
     }
 
-    fn tools(mut self, mut buf:[Limb], q:Sailor, a:Vec3, b:Vec3, grip:Option<Vec3>) {
+    // Ship-space line. Its circular section leaves the guide length free
+    // for the half-width of a grip. The colour lanes locate both grips and
+    // this section's start along one continuous line measured from the yard.
+    fn cord(mut self, mut buf:[Limb], a:Vec3, b:Vec3, radius:f64, start:f64, grips:[f64;2], extent:f64) {
+        if let Some(item) = buf.get_mut(self.count) {
+            *item = [a.x,a.y,a.z,radius,b.x,b.y,b.z,radius,
+                0.0,extent,0.0,1.0,grips[0],grips[1],start,-0.5].map(|v|v as f32);
+            self.count += 1;
+        }
+    }
+
+    fn tools(mut self, mut buf:[Limb], q:Sailor, a:Vec3, b:Vec3, pose:figure::Pose) {
         match q.slot {
             13 => {
-                let rope = [0.36,0.27,0.16];
                 let radius = crate::pose::equipment::HEMP;
                 let line = crate::pose::equipment::line(q);
-                let line = line.through(grip.unwrap_or(line.tail));
                 let hands = [a,b].map(|p| self.origin+self.direction(p)*self.size);
-                let bend = line.bend(q.time,hands);
+                let held = [pose.holds(0,a),pose.holds(1,b)];
+                let grip = if held[0] { hands[0] } else if held[1] { hands[1] } else { line.tail };
+                let line = line.through(grip);
+                let bend = line.bend(q.time,hands,q.body);
+                let extent = q.body.grip_extent();
+                let grips = [(held[0],hands[0]),(held[1],hands[1])].map(|(closed,palm)|
+                    if closed { -(line.high-palm).length() } else { 1.0 });
+                let start = -(line.high-bend).length();
                 self.tube(mut buf,self.local_offset(line.socket-self.origin),
                     self.local_offset(line.tail-self.origin),0.029/self.size,0.045/self.size,[0.225,0.069,0.023]);
-                self.fixed(mut buf,line.tail,bend,radius,rope);
-                self.fixed(mut buf,bend,line.high,radius,rope);
+                self.cord(mut buf,line.tail,bend,radius,start-(bend-line.tail).length(),grips,extent);
+                self.cord(mut buf,bend,line.high,radius,start,grips,extent);
             }
             PUMP => {
                 let bar = crate::pose::equipment::pump(q);
@@ -222,11 +290,49 @@ impl Rig {
                 let rod = unit(a-b);
                 let tip = a+rod*1.85;
                 self.tube(mut buf,b-rod*0.09,tip,0.015,0.006,[0.30,0.18,0.08]);
-                self.tube(mut buf,tip,Vec3::new(tip.x+0.12,tip.y,-2.6),0.004,0.004,[0.3,0.3,0.3]);
+                let end = Vec3::new(tip.x+0.12,tip.y,-2.6);
+                self.cord(mut buf,self.origin+self.direction(tip)*self.size,
+                    self.origin+self.direction(end)*self.size,0.004*self.size,0.0,[-1.0;2],q.body.grip_extent());
             }
             EAT => self.tube(mut buf,a+Vec3::new(0.0,0.0,0.04),a+Vec3::new(0.0,0.0,0.07),
                 0.055,0.075,[0.42,0.28,0.15]),
             _ => {}
+        }
+    }
+}
+
+test line_keeps_its_lay_through_the_bend_and_shades_only_loaded_grips {
+    use crate::pose::{Pose,tests::end,equipment::HEMP};
+    let spot = crate::deck::spots(13).start;
+    let mut q = Sailor { slot:13,activity:13,spot,..Sailor::default() };
+    q.path.arrive(spot);
+    for held in [0.23,0.48] {
+        let mut rig = Rig::new(q,UP,1.0);
+        let mut pose = Pose { work:13,ready:true,held,..Pose::default() };
+        pose.advance(q,spot,0.0,0.0,rig);
+        let mut buf = [[0.0;16];LIMIT];
+        let hands = rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+        let lower = *buf.get(rig.count-2).unwrap();
+        let upper = *buf.get(rig.count-1).unwrap();
+        for run in [lower,upper] {
+            assert_eq!(run[15],-0.5);
+            assert_eq!(run[3],HEMP as f32);
+            assert_eq!(run[7],run[3]);
+            assert_eq!(run[9],q.body.grip_extent() as f32);
+            assert_eq!(run[11],1.0);
+        }
+        let bend = end(upper,0);
+        let high = end(upper,4);
+        assert!((lower[14] as f64+(bend-end(lower,0)).length()-upper[14] as f64).abs()<1e-5);
+        assert!((upper[14] as f64+(high-bend).length()).abs()<1e-5);
+        let contacts = [upper[12],upper[13]];
+        for i in 0..2 {
+            let local = rig.local_offset(hands[i]-rig.origin);
+            if pose.frame.holds(i,local) {
+                assert!((contacts[i] as f64+(high-hands[i]).length()).abs()<1e-5);
+            } else {
+                assert!(contacts[i]>q.body.grip_extent() as f32);
+            }
         }
     }
 }

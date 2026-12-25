@@ -9,6 +9,8 @@
 
 #![blaze::limit(io)]
 
+use blaze_math::{Aabb3, Vec3};
+
 /// A stored point or direction.
 pub type P3 = [f32; 3];
 /// A point or direction being computed with.
@@ -230,6 +232,35 @@ pub struct Aabb {
 impl Aabb {
     pub const EMPTY: Aabb = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
 
+    /// Widen the stored extrema exactly, including the empty box.
+    pub fn as_box(&self) -> Aabb3 {
+        Aabb3::new(Vec3::from_array(wide(self.min)), Vec3::from_array(wide(self.max)))
+    }
+
+    /// Tight bounds of a draw range in an interleaved vertex buffer.
+    /// The first three lanes of each row are XYZ in metres. Attributes
+    /// after them never contribute. Empty ranges, missing coordinates
+    /// and nonfinite positions have no finite bounds.
+    pub fn vertices<const N: usize>(rows: &[[f32; N]]) -> Option<Aabb3> {
+        let mut bounds = Self::EMPTY;
+        for row in rows {
+            let &[x, y, z, ..] = row.as_slice() else { return None };
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return None;
+            }
+            bounds.include([x, y, z]);
+        }
+        if bounds.is_empty() { None } else { Some(bounds.as_box()) }
+    }
+
+    /// Bound corresponding vertices moving linearly between two poses.
+    /// Every coordinate reaches its extrema at an endpoint. For a curved
+    /// trajectory (e.g. a hinge), include the intermediate extrema too.
+    pub fn swept<const N: usize>(start: &[[f32; N]], end: &[[f32; N]]) -> Option<Aabb3> {
+        if start.len() != end.len() { return None; }
+        Some(Self::vertices(start)?.union(&Self::vertices(end)?))
+    }
+
     /// The box grown to hold `p`.
     #[inline]
     pub fn include(&mut self, p: P3) {
@@ -277,6 +308,9 @@ impl Aabb {
         x.min(y).min(z)
     }
 }
+
+#[cfg(test)]
+mod bounds;
 
 /// A 3x3 matrix as rows.
 pub type M3 = [[f64; 3]; 3];
