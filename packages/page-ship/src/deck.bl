@@ -88,6 +88,9 @@ fn distance(a: Point, b: Point) -> f64 {
     math::sqrt(x*x+y*y+z*z)
 }
 
+fn pace_factor(index:usize) -> f64 { 0.92+(index%5) as f64*0.04 }
+fn run_speed(index:usize) -> f64 { 3.1*pace_factor(index) }
+
 #[derive(Clone,Copy,Default)]
 type Leg(n: usize, mode: u8, spot: Option<u8>)
 impl Leg {
@@ -206,22 +209,29 @@ impl Path {
         Some(())
     }
 
+    fn cruise(self, leg:Leg, index:usize, rush:bool) -> f64 {
+        if leg.mode==0 {
+            return if rush { run_speed(index) } else { 1.35*pace_factor(index) };
+        }
+        let mut speed = match leg.mode {
+            1 => if rush { 1.7 } else { 1.0 },
+            2 => if rush { 2.3 } else { 1.2 },
+            _ => 1.1,
+        }*pace_factor(index);
+        if leg.mode==2 && let Some(crossing) = self.transfer() {
+            // The sweep permits twice walking speed during the lift.
+            speed *= (2.0*crossing.scale()).min(1.0);
+        }
+        speed
+    }
+
     fn walk(mut self, dt: f64, index: usize, rush: bool, pace: f64) {
         let mut left = dt;
         while left > 0.0 {
             let Some(leg) = self.next() else { break; };
             let p = leg.point();
             let d = distance(self.at,p);
-            let mut cruise = match leg.mode {
-                0 => if rush { 3.1 } else { 1.35 },
-                1 => if rush { 1.7 } else { 1.0 },
-                2 => if rush { 2.3 } else { 1.2 },
-                _ => 1.1,
-            }*(0.92+(index%5) as f64*0.04);
-            if leg.mode==2 && let Some(crossing) = self.transfer() {
-                // The sweep permits twice walking speed during the lift.
-                cruise *= (2.0*crossing.scale()).min(1.0);
-            }
+            let cruise = self.cruise(leg,index,rush);
             // Ease into a stride, brake to a stop at the final station,
             // and shed speed before transferring onto the ratlines.
             let limit = if self.left == 1 { cruise.min(math::sqrt(10.0*d)) } else { cruise };
