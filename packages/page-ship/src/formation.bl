@@ -82,7 +82,7 @@ impl Formation {
         let detail = if scale<1.29 { self.nearest(crew) } else { 0 };
         for i in 0..40 {
             self.stations[i] = None;
-            let hand = crew.hands[i];
+            let mut hand = crew.hands[i];
             if crew.n == 0 || hand.away || hand.hidden {
                 self.poses[i] = Pose::default();
                 continue;
@@ -90,6 +90,12 @@ impl Formation {
             let first = self.count;
             let mut rig = self.poses[i].footing.follow(hand,self.motion,dt,scale);
             rig.close = detail & (1u64<<i) != 0;
+            // Every watch clock advances even off duty. Use one clock
+            // for both ends of a pump, retaining the sailor's own face
+            // clock in the rig, independent of who is on watch.
+            if hand.slot==crate::watch::PUMP && hand.path.left==0 {
+                hand.time = crew.hands[0].time;
+            }
             self.poses[i].advance(hand,i,helm,dt,rig);
             let pose = self.poses[i].frame;
             let mut hair = figure::HairPose::default();
@@ -396,9 +402,11 @@ fn tools_only_appear_when_work_begins() {
     let mut crew = Watch::default();
     let mut frame = Formation::default();
     crew.step(0.0,24,18.0,0.606414,0.0,0.0);
-    for (job,tools) in [(13,2),(14,1),(15,1),(16,2),(20,1)] {
+    for (job,tools) in [(13,2),(14,2),(15,1),(16,2),(20,1)] {
         let mut q = crew.hands[1];
         q.slot = job;
+        q.spot = crate::deck::spots(job).start;
+        q.path.arrive(q.spot);
         for left in [0,1] {
             q.path.left = left;
             crew.hands[1] = q;

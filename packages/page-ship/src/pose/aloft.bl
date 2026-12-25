@@ -74,7 +74,9 @@ impl Pose {
         let f = if walking { station/0.58 } else { q.time*0.51 };
         let beat = math::sin(4.0*PI*f);
         self.frame.hip = 0.77+0.024*beat;
-        self.frame.lean = 0.51+0.12*beat;
+        // Keep enough space for the inside of a bent elbow between the
+        // chest and the spar, including when a fold is tucked in.
+        self.frame.lean = 0.10+0.055*beat;
         self.frame.yaw = 0.24*math::sin(2.0*PI*f);
         for i in 0..2 {
             let k = f+0.5*i as f64;

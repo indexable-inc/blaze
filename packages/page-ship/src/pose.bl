@@ -1,12 +1,12 @@
 //! Targets in body space, measured forward, left and up. Gaits follow
 //! distance travelled. Work cycles follow the sailor's individual clock.
 use crate::watch::{Sailor, PUMP, MEND, TALK, EAT};
-use math::{Vec3, sin, cos};
-use core::f64::consts::PI;
+use math::{Vec3, sin};
 use crate::body::Rig;
 
 mod aloft;
 mod contact;
+mod equipment;
 mod footing;
 mod gait;
 #[cfg(test)]
@@ -60,23 +60,12 @@ impl Pose {
                     self.yard(rig,q,false);
                 }
                 13 => {
-                    let k = cycle(t*0.42+index as f64*0.02);
-                    let a = if k<0.6 { ease(k/0.6) } else { 1.0-ease((k-0.6)/0.4) };
                     rate = 16.0;
-                    self.frame.hip = 0.80-a*0.06;
-                    self.frame.lean = 0.12-a*0.50;
-                    self.frame.feet[0].x = 0.30;
-                    self.frame.feet[1].x = -0.30;
-                    self.frame.hands = [Vec3::new(0.62-a*0.36,0.06,1.14),Vec3::new(0.42-a*0.30,-0.04,1.06)];
+                    self.haul(q,rig);
                 }
                 PUMP => {
-                    let a = sin(t*3.4+if cos(q.path.target)>0.0 { 0.0 } else { PI });
                     rate = 20.0;
-                    self.frame.hip = 0.83+a*0.05;
-                    self.frame.lean = 0.34-a*0.14;
-                    self.frame.feet[0].x = 0.16;
-                    self.frame.feet[1].x = -0.16;
-                    self.grip(0.52,0.10,0.92+a*0.24);
+                    self.pump(q,rig);
                 }
                 15 => {
                     rate = 16.0;
@@ -84,9 +73,14 @@ impl Pose {
                     self.frame.lean = 1.05;
                     self.frame.feet = [Vec3::new(-0.44,0.10,0.04),Vec3::new(-0.44,-0.10,0.04)];
                     self.grip(0.62+sin(t*5.0)*0.17,0.10,0.06);
+                    self.frame.tangent = [Vec3::new(0.0,1.0,0.0);2];
                 }
                 16 => {
-                    self.frame.hands = [Vec3::new(0.34,0.06,1.02+sin(t*0.8)*0.03),Vec3::new(0.20,-0.08,0.92)];
+                    let (s,c) = math::sin_cos(0.60+0.12*sin(t*0.8));
+                    let rod = Vec3::new(c,0.0,s);
+                    let butt = Vec3::new(0.27,0.0,0.95);
+                    self.frame.hands = [butt+rod*0.19,butt];
+                    self.frame.tangent = [rod;2];
                     self.frame.lean = 0.08;
                     self.frame.feet[0].x = 0.16;
                 }
@@ -175,7 +169,7 @@ impl Pose {
         // Ease into a new job. Once grasped, follow the hardware without
         // filtering its angle a second time or sliding a planted foot.
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
-        let grip = work==0 || (2..=12).contains(&work) || mode.is_some_and(|m| m>=2);
+        let grip = work==0 || (2..=PUMP).contains(&work) || mode.is_some_and(|m| m>=2);
         let hands = if grip { contact } else { k };
         let feet = contact;
         self.frame.hip += (to.frame.hip-self.frame.hip)*feet;

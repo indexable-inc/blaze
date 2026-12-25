@@ -1,6 +1,104 @@
 use crate::{body::Rig,pose::Pose,watch::Sailor};
 use math::Vec3;
 
+fn end(part:[f32;16], i:usize) -> Vec3 {
+    assert!(i<14);
+    Vec3::new(part[i] as f64,part[i+1] as f64,part[i+2] as f64)
+}
+
+test pump_handles_share_one_pivot_and_clock_across_watch_changes {
+    use crate::{Formation,Watch,deck,watch::PUMP};
+    let mut watch = Watch::default();
+    watch.step(0.0,4,18.0,0.6,0.0,0.0);
+    let mut frame = Formation::default();
+    for (i,q) in watch.hands[1..3].iter_mut().enumerate() {
+        q.slot = PUMP;
+        q.spot = deck::spots(PUMP).start+i;
+        q.path.arrive(q.spot);
+        q.hidden = false;
+        q.responding = i==0;
+    }
+    let mut previous = Vec3::ZERO;
+    for tick in 0..120 {
+        watch.hands[0].time = tick as f64/60.0;
+        if tick==60 { watch.hands.swap(1,2); }
+        frame.update(watch,1.0/60.0,0.0,[0.0,0.0,1.0],1.32);
+        let lever = |i| {
+            let p = frame.station(i).unwrap();
+            let part = *frame.instances.get(p.end-2).unwrap();
+            end(part,4)-end(part,0)
+        };
+        assert!((lever(1)+lever(2)).length()<1e-5);
+        let handle = lever(if tick<60 {1} else {2});
+        if tick>0 { assert!((handle-previous).length()<0.010); }
+        previous = handle;
+    }
+}
+
+test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
+    use crate::{body::LIMIT,deck,watch::PUMP};
+    for job in [13,PUMP] {
+        for spot in deck::spots(job) {
+            let mut q = Sailor::default();
+            q.spot = spot;
+            q.slot = job;
+            q.activity = job;
+            q.path.arrive(spot);
+            for scale in [1.0,1.51] {
+                let mut pose = Pose::default();
+                let mut held = [0;2];
+                for tick in 0..120 {
+                    q.time = tick as f64/60.0;
+                    q.start = if (60..90).contains(&tick) { 0.5 } else { 0.0 };
+                    let up = Vec3::new(0.18*math::sin(q.time*3.0),0.29*math::cos(q.time*3.0),1.0);
+                    let mut rig = Rig::new(q,up,scale);
+                    pose.advance(q,spot,0.0,1.0/60.0,rig);
+                    let mut buf = [[0.0;16];LIMIT];
+                    rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+                    let bar = *buf.get(rig.count-1).unwrap();
+                    let a = end(bar,0);
+                    let b = end(bar,4);
+                    let support = *buf.get(rig.count-2).unwrap();
+                    let start = end(support,0);
+                    let joint = end(support,4);
+                    if job==PUMP {
+                        assert!((start-crate::helm::pump(q.path.at[1])).length()<1e-5);
+                        assert!((joint-(a+b)*0.5).length()<1e-5);
+                        assert!(((joint-start).length()-0.25).abs()<1e-5);
+                        // At the edge of the iron barrel, even a fully
+                        // depressed handle must clear the lid.
+                        let slope = (joint.z-start.z)/(joint.x-start.x);
+                        let thickness = support[3] as f64*math::sqrt(1.0+slope*slope);
+                        assert!(start.z-slope.abs()*0.13-thickness>3.10);
+                    } else {
+                        assert!((joint-a).length()<1e-5);
+                        assert!((start.z-2.1).abs()<1e-5);
+                        assert!((b.z-(33.0*0.455+0.12)).abs()<1e-5);
+                        assert!(b.y*q.path.at[1]>0.0);
+                    }
+                    let axis = (b-a).normalized().unwrap();
+                    let joints = figure::parts(q.body,q.clothing,pose.frame,false,|_| {});
+                    let mut grips = 0;
+                    for i in 0..2 {
+                        let grip = pose.frame.tangent[i];
+                        if grip==Vec3::ZERO { continue; }
+                        assert!((0.194..0.622).contains(&reach(pose,i)),"spot {spot} scale {scale} tick {tick} arm {i}");
+                        let d = rig.origin+rig.direction(joints.hands[i])*rig.size-a;
+                        assert!(d.dot(axis)>0.0 && d.dot(axis)<(b-a).length());
+                        assert!(d.cross(axis).length()<1e-5,"missed at {spot} scale {scale} tick {tick} arm {i}: {joints:?}");
+                        assert!(rig.direction(grip).dot(axis).abs()>0.999);
+                        grips += 1;
+                        held[i] += 1;
+                    }
+                    assert!(grips>=if job==PUMP { 2 } else { 1 });
+                    assert!((joints.hands[0]-joints.hands[1]).length()>0.105);
+                }
+                if job==13 { assert!(held.iter().all(|&n| n>=50 && n<95)); }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_recovery_step_uses_the_space_inside_the_rail_and_returns_to_its_mark() {
     let mut sailor = Sailor::default();
@@ -95,9 +193,11 @@ fn working_a_yard_keeps_the_other_hand_on_the_spar() {
     for frame in 0..240 {
         q.time = frame as f64/60.0;
         pose.advance(q,1,0.0,1.0/60.0,rig);
+        let model = figure::Body { height:figure::HEIGHT, ..q.body };
+        let joints = figure::parts(model,q.clothing,pose.frame,false,|_| {});
         let mut holding = 0;
         for i in 0..2 {
-            let grip = pose.frame.hands[i]*rig.size;
+            let grip = joints.hands[i]*rig.size;
             if (grip.x-0.32).abs()<1e-5 && (grip.z-1.105).abs()<1e-5 { holding += 1; }
             assert!(reach(pose,i)<0.63);
         }
