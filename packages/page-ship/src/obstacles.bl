@@ -1,6 +1,6 @@
 //! Shoulder clearances in ship space. The walker and crew share the same
 //! fittings. Rails, stairs and the deck height belong to their support.
-use crate::{gunnery,helm};
+use crate::{deck,gunnery,helm,walk};
 
 #[derive(Clone,Copy)]
 type Block(x:f64, y:f64, half:f64, beam:f64)
@@ -53,6 +53,96 @@ fn block(x:f64,y:f64) -> Option<Block> {
 }
 
 fn clear(x:f64,y:f64) -> bool { block(x,y).is_none() }
+
+// Low rope coils can be stepped over by a visitor. Keep a sailor taking
+// a sideways recovery step off them. Use opposite points on the first turn.
+const COILS: usize = CASKS+5*CASK;
+const COIL: usize = 3*14*4*6;
+
+fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
+    if x.abs()>6.5 && x.abs()<9.0 && z<3.0 {
+        let ([low,lane,_],[high,_,_]) = walk::flight(x);
+        if (x-low)*(high-x)>0.0 && (y.abs()-lane).abs()<0.64 {
+            return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:0.64));
+        }
+    }
+    if let Some(b) = block(x,y) { return Some(b); }
+    if y.abs()>0.9 {
+        for i in 0..6 {
+            let start = COILS+i*COIL;
+            let p = (gunnery::point(start)+gunnery::point(start+7*6))*0.5;
+            if (x-p.x).abs()<0.43 && (y-p.y).abs()<0.43 {
+                return Some(Block(x:p.x,y:p.y,half:0.43,beam:0.43));
+            }
+        }
+    }
+    None
+}
+
+// Hold the support level on each side of a bulkhead. Only a stair leg
+// may change it. Recheck the swept rail after sliding along a fitting.
+fn support(at:deck::Point, candidate:[f64;2]) -> [f64;2] {
+    let [x,y,z] = at;
+    let [a,b] = candidate;
+    let mut u = a.clamp(x-0.70,x+0.70).clamp(-18.2,16.0);
+    let v = b.clamp(y-0.70,y+0.70);
+    if u.abs()>6.5 && u.abs()<9.0 {
+        let ([low,lane,_],[high,_,_]) = walk::flight(u);
+        let span = high-low;
+        let t = (u-low)/span;
+        let edge = if z<3.0 { t.min(0.70) }
+            else if (v.abs()-lane).abs()<=0.34 { t.max(1.0) }
+            else { t.max(1.14) };
+        u = low+edge*span;
+    }
+    let limit = deck::rail(u);
+    [u,v.clamp(-limit,limit)]
+}
+
+// Slide on the face approached from the route. A corrected sidestep
+// never changes the path node, the job reservation or the stair lane.
+fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
+    let [x,y,z] = at;
+    let mut p = support(at,[x+delta[0],y+delta[1]]);
+    for _ in 0..3 {
+        let [u,v] = p;
+        let Some(b) = contact(u,v,z) else { break; };
+        let dx = x-b.x;
+        let dy = y-b.y;
+        let a = [b.x+dx.signum()*(b.half+1e-6),v];
+        let c = [u,b.y+dy.signum()*(b.beam+1e-6)];
+        let (first,second) = if dy.abs()-b.beam>dx.abs()-b.half { (c,a) } else { (a,c) };
+        p = support(at,first);
+        if contact(p[0],p[1],z).is_none() { break; }
+        let q = support(at,second);
+        if contact(q[0],q[1],z).is_none() { p=q;break; }
+    }
+    [p[0]-x,p[1]-y]
+}
+
+#[test]
+fn every_deck_node_can_brace_without_leaving_its_support() {
+    for i in 0..deck::N {
+        if !deck::deck(i) && !(245..253).contains(&i) { continue; }
+        let p = deck::node(i);
+        for dx in [-0.70,-0.35,0.0,0.35,0.70] {
+            for dy in [-0.70,-0.35,0.0,0.35,0.70] {
+                let [a,b] = project(p,[dx,dy]);
+                let x = p[0]+a;
+                let y = p[1]+b;
+                assert!(y.abs()<=deck::rail(x)+1e-8);
+                assert!(contact(x,y,p[2]).is_none(),"node {i} at {x} {y}, offset {dx} {dy}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_mast_stops_normal_motion_but_preserves_the_tangent() {
+    let [a,b] = project([-0.5,0.80,2.18],[0.24,-0.6]);
+    assert!((a-0.24).abs()<1e-7);
+    assert!((b+0.19).abs()<1e-5);
+}
 
 #[test]
 fn fittings_track_the_rendered_deck() {
