@@ -4,9 +4,11 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const S = []const u8;
-
-pub const Error = error{ OutOfMemory, InvalidObject, GapObjectFormat, GapObjectMachine, GapObjectSection, GapObjectRelocation, GapObjectSymbol };
-pub const Machine = enum { aarch64, x86_64 };
+const object = @import("../base/object.zig");
+const Reader = object.Reader;
+pub const Error = object.Error;
+pub const Machine = object.Machine;
+pub const Fault = object.Fault;
 pub const Format = enum { macho, elf, coff };
 
 pub const Object = struct {
@@ -114,38 +116,6 @@ pub const Relocation = struct {
         /// The distance from another place, in so many bytes.
         difference: struct { from: Target, width: u8 },
     };
-};
-
-/// What a refusal is about.
-pub const Fault = struct { a: A, text: S = "" };
-
-const Reader = struct {
-    a: A,
-    b: S,
-    fault: *Fault,
-
-    fn refuse(r: Reader, err: Error, comptime form: S, args: anytype) Error {
-        r.fault.text = try std.fmt.allocPrint(r.fault.a, form, args);
-        return err;
-    }
-    fn span(r: Reader, at: u64, len: u64) Error!S {
-        if (at > r.b.len or len > r.b.len - at) return error.InvalidObject;
-        return r.b[@intCast(at)..][0..@intCast(len)];
-    }
-    fn int(r: Reader, comptime T: type, at: u64) Error!T {
-        return std.mem.readInt(T, (try r.span(at, @sizeOf(T)))[0..@sizeOf(T)], .little);
-    }
-    /// The rows of a table exist, so that a wrong count allocates nothing.
-    fn rows(r: Reader, at: u64, count: u64, size: u64) Error!usize {
-        _ = try r.span(at, std.math.mul(u64, count, size) catch return error.InvalidObject);
-        return @intCast(count);
-    }
-    fn text(r: Reader, table: S, at: u64) Error!S {
-        _ = r;
-        if (at >= table.len) return error.InvalidObject;
-        const rest = table[@intCast(at)..];
-        return rest[0 .. std.mem.findScalar(u8, rest, 0) orelse return error.InvalidObject];
-    }
 };
 
 fn alignment(shift: u64) Error!u32 {
@@ -350,58 +320,26 @@ fn machoRelocations(r: Reader, sections: []const Section, symbols: []const Symbo
 }
 
 fn elf(r: Reader, whole: bool) Error!Object {
-    if (!std.mem.eql(u8, try r.span(4, 2), "\x02\x01")) return r.refuse(error.GapObjectFormat, "ELF of 32 bits or with the high byte first", .{});
-    const machine: Machine = switch (try r.int(u16, 18)) {
-        183 => .aarch64,
-        62 => .x86_64,
-        else => |n| return r.refuse(error.GapObjectMachine, "ELF {d}", .{n}),
-    };
-    if (try r.int(u16, 16) != 1) return r.refuse(error.GapObjectFormat, "an ELF file that is already linked", .{});
-    const headers = try r.int(u64, 40);
-    if (headers > r.b.len) return error.InvalidObject;
-    if (headers == 0) return .{ .format = .elf, .machine = machine, .sections = &.{}, .symbols = &.{} };
-    if (try r.int(u16, 58) != 64) return error.InvalidObject;
-    const Header = struct { name: u32, kind: u32, flags: u64, at: u64, size: u64, link: u32, info: u32, alignment: u64 };
-    // A count or a number that does not fit its field is in the first header.
-    const first: u64 = try r.int(u16, 60);
-    const heads = try r.a.alloc(Header, try r.rows(headers, if (first != 0) first else try r.int(u64, headers + 32), 64));
+    const tables = try object.elf(r);
+    const machine = tables.machine;
+    const heads = tables.heads;
     defer r.a.free(heads);
-    for (heads, 0..) |*h, i| {
-        const at = headers + 64 * i;
-        h.* = .{ .name = try r.int(u32, at), .kind = try r.int(u32, at + 4), .flags = try r.int(u64, at + 8), .at = try r.int(u64, at + 24), .size = try r.int(u64, at + 32), .link = try r.int(u32, at + 40), .info = try r.int(u32, at + 44), .alignment = try r.int(u64, at + 48) };
+    const names = tables.names;
+    const symbols = try r.a.alloc(Symbol, tables.count);
+    for (symbols, 0..) |*s, i| {
+        const sym = try tables.symbol(r, i);
+        const value = sym.value;
+        const name = sym.name;
+        const home = sym.home;
+        const weak = sym.info.bind == .WEAK;
+        if (sym.info.type == std.elf.STT.GNU_IFUNC) return r.refuse(error.GapObjectSymbol, "{s}, which is chosen at run time", .{name});
+        s.* = .{ .name = name, .global = sym.info.bind != .LOCAL, .weak = weak, .place = switch (home) {
+            0 => .{ .undefined = .{ .weak = weak } },
+            0xFFF1 => .{ .absolute = value },
+            0xFFF2 => .{ .common = .{ .size = sym.size, .alignment = if (value <= 4096 and std.math.isPowerOfTwo(value)) @intCast(value) else return error.InvalidObject } },
+            else => .{ .section = .{ .index = home, .offset = value } },
+        } };
     }
-    if (heads.len == 0) return error.InvalidObject;
-    const named: u32 = try r.int(u16, 62);
-    const strings = if (named == 0xFFFF) heads[0].link else named;
-    if (strings >= heads.len) return error.InvalidObject;
-    const names = try r.span(heads[strings].at, heads[strings].size);
-
-    var symbols: []Symbol = &.{};
-    for (heads) |h| if (h.kind == 2) {
-        if (symbols.len != 0 or h.link >= heads.len) return error.InvalidObject;
-        const texts = try r.span(heads[h.link].at, heads[h.link].size);
-        if (h.size % 24 != 0) return error.InvalidObject;
-        symbols = try r.a.alloc(Symbol, try r.rows(h.at, h.size / 24, 24));
-        for (symbols, 0..) |*s, i| {
-            const at = h.at + 24 * i;
-            const info = try r.int(u8, at + 4);
-            const home: u32 = try r.int(u16, at + 6);
-            const value = try r.int(u64, at + 8);
-            const name = try r.text(texts, try r.int(u32, at));
-            const bind = info >> 4;
-            if (info & 0xF == 10) return r.refuse(error.GapObjectSymbol, "{s}, which is chosen at run time", .{name});
-            s.* = .{ .name = name, .global = bind != 0, .weak = bind == 2, .place = switch (home) {
-                0 => .{ .undefined = .{ .weak = bind == 2 } },
-                0xFFF1 => .{ .absolute = value },
-                0xFFF2 => .{ .common = .{ .size = try r.int(u64, at + 16), .alignment = if (value <= 4096 and std.math.isPowerOfTwo(value)) @intCast(value) else return error.InvalidObject } },
-                else => blk: {
-                    if (home >= heads.len) return r.refuse(error.GapObjectSymbol, "{s} in section {x}", .{ name, home });
-                    if (value > heads[home].size) return error.InvalidObject;
-                    break :blk .{ .section = .{ .index = home, .offset = value } };
-                },
-            } };
-        }
-    };
     const sections = try r.a.alloc(Section, if (whole) heads.len else 0);
     for (sections, heads[0..sections.len]) |*to, h| {
         const name = try r.text(names, h.name);

@@ -31,7 +31,7 @@ block,5180,255,5,20
 boot,1765,65,7,2
 bpe,2655,14,3,0
 brc,429,29,8,0
-brotli,1018,46,11,0
+brotli,1120,54,14,0
 budget,121,8,0,0
 build-id,531,29,6,16
 bulk-io,1447,64,8,1
@@ -79,7 +79,7 @@ csv,685,20,5,0
 csv-rows,1297,70,13,0
 data,7775,448,47,0
 db,11908,422,52,0
-deflate,5966,299,50,0
+deflate,5992,300,51,0
 defmerge,149,8,0,0
 delta,589,57,4,0
 device,670,54,1,0
@@ -204,7 +204,7 @@ intern,5134,277,64,40
 iter,1005,79,19,0
 jq,6890,321,5,0
 js,6464,152,11,0
-json,4112,272,44,0
+json,4118,274,44,0
 json-bench,613,33,1,0
 json-pick,508,33,8,0
 jwt,1231,42,6,0
@@ -252,7 +252,7 @@ otp,1404,45,10,0
 output,1304,85,15,0
 own,50556,3506,327,1290
 ownership,616,48,2,0
-page,1234,30,15,0
+page,1237,30,15,0
 page-cad,687,28,10,0
 page-city,3643,147,22,0
 page-code,158,14,5,0
@@ -260,13 +260,13 @@ page-diagrams,1183,57,21,0
 page-directory,321,22,6,0
 page-games,2307,104,28,0
 page-hill,647,35,7,14
-page-lessons,1313,68,17,0
+page-lessons,1316,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,4039,88,32,0
+page-ocean,4298,99,35,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,2278,119,31,0
-page-wasm,1310,115,4,105
+page-ship,3706,180,47,0
+page-wasm,1334,116,4,106
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24
@@ -277,7 +277,7 @@ pbr,3364,102,19,0
 persistent,255,36,0,0
 pg,7148,254,47,0
 phf,766,47,12,0
-physics,341,25,13,0
+physics,587,38,20,0
 pieces,237,19,4,0
 pins,1351,65,14,0
 pool,455,34,9,0
@@ -302,7 +302,7 @@ rate,1059,44,8,0
 reach,1378,50,2,58
 reclaim,1532,74,19,23
 reflect,1193,102,14,0
-regex,6416,220,32,0
+regex,6528,225,35,0
 registry,116,8,2,4
 release,653,31,5,0
 replay,77,8,3,0
@@ -378,7 +378,7 @@ term-api,3138,125,10,0
 terminal,2184,72,13,0
 terminal-list,3344,40,4,0
 test-collections,583,68,3,0
-text,8053,602,43,13
+text,8101,604,45,13
 text-size,568,62,4,0
 tiling,1412,84,11,0
 time,1605,80,15,0

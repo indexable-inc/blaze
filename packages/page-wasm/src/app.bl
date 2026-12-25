@@ -119,6 +119,9 @@ fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
         if pages == usize::MAX { core::arch::wasm32::unreachable(); }
         p = (pages * PAGE_BYTES) as *mut Browser;
         let s = unsafe(ptr) { &mut *p };
+        // Zero bytes can denote a present option (for instance when
+        // Walker carries a bool). Use the same initial state as native.
+        s.voyage = page_ocean::Voyage::default();
         s.wind = 18;
         s.crew = 24;
         s.flash = -5.0;
@@ -375,14 +378,35 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
             let label = if down { "Weigh anchor" } else { "Drop anchor" };
             write!(out,r##"<template data-target="#ocean [data-control='23']">{label}</template>"##)?;
         }
+        30 => {
+            s.voyage.deck.change_level();
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
+        29 => {
+            if s.voyage.deck.walk.is_some() { s.voyage.deck.choose(0); } else { s.voyage.deck.explore(); }
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
         21 | 22 => {
-            let select = if id == 21 && s.voyage.deck.selected == 0 { 2 } else { 0 };
+            let select = if id == 21 && s.voyage.deck.selected == 0 && s.voyage.deck.walk.is_none() { 2 } else { 0 };
             s.voyage.deck.choose(select);
             s.voyage.panel(mut *out,s.voyage.last)?;
         },
         _ => {},
     }
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn walk_key(down:u32, reduced:u32) -> u32 {
+    browser(|s| {
+        if down==2 { s.voyage.deck.keys=0; return 0; }
+        let label = core::str::from_utf8(&s.search[..s.size]).unwrap_or("");
+        if !s.voyage.deck.key(label,down!=0) { return 0; }
+        if down==1 && reduced!=0 {
+            s.voyage.deck.follow(0.15,s.voyage.watch);
+        }
+        1
+    })
 }
 
 #[unsafe(no_mangle)]

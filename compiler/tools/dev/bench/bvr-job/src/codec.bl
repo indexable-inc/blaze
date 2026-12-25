@@ -1,6 +1,6 @@
 //! Texts searched and checked, and values written as bytes and read again.
 use crate::data::{Batch, SEED, WORDS, fold, mix};
-use std::fmt::Write;
+use text::Writes;
 
 /// How often each word occurs and where, for the first eight and for all.
 pub fn find_words(text: [u8]) -> u64 {
@@ -32,10 +32,10 @@ pub fn check_utf8(text: [u8]) -> u64 {
 
 /// The shortest text of each number, read again.
 pub fn floats_there_and_back(numbers: [f64]) -> u64 {
-    let mut text = String::with_capacity(64);
+    let mut text = own::String::with_capacity_in(64, own::Heap::process().shared());
     numbers.iter().fold(SEED, |sum, number| {
         text.clear();
-        let again: Option<f64> = write!(text, "{number}").ok().and_then(|()| text.parse().ok());
+        let again = text.float(*number).as_str().parse::<f64>();
         fold(sum, again.unwrap_or(0.0).to_bits())
     })
 }
@@ -79,4 +79,21 @@ pub fn unpack(frame: [u8], most: usize) -> u64 {
     let (words, rest) = text.as_chunks();
     let sum = words.iter().fold(fold(SEED, text.len() as u64), |sum, word| fold(sum, u64::from_le_bytes(*word)));
     rest.iter().fold(sum, |sum, byte| fold(sum, u64::from(*byte)))
+}
+
+#[test]
+fn shortest_floats_keep_display_spelling_and_round_trip_bits() {
+    let mut text = own::String::with_capacity_in(64, own::Heap::process().shared());
+    let mut numbers = crate::data::floats(100_000);
+    numbers.extend([
+        -0.0, 0.0, 0.1, -1e-7, 1e16, 1e23, f64::from_bits(1), f64::MIN_POSITIVE,
+        f64::MAX, f64::NEG_INFINITY, f64::INFINITY, f64::NAN,
+    ]);
+    let expected = numbers.iter().fold(SEED, |sum, &number| {
+        text.clear();
+        text.float(number);
+        assert_eq!(text.as_str(), format!("{number}"));
+        fold(sum, number.to_bits())
+    });
+    assert_eq!(floats_there_and_back(&numbers), expected);
 }

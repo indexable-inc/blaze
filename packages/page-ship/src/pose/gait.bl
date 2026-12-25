@@ -46,7 +46,8 @@ impl Gait {
             let k = cycle(self.step+i as f64*0.5);
             let (advance,heel) = step(k,length,contact);
             let high = if stair { 0.16 } else { 0.105+0.12*run };
-            let foot = rig.origin+path*advance+left*(side*(0.115+0.018*heel))
+            let correction = pose.footing.landing(side,left);
+            let foot = rig.origin+path*advance+left*(side*(0.115+0.018*heel))+correction
                 +Vec3::new(0.0,0.0,high*heel);
             let at = if k < contact {
                 let planted = self.planted[i].unwrap_or(foot);

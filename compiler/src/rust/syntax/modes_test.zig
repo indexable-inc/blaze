@@ -293,6 +293,32 @@ test "rust.syntax modes follow each expansion token" {
     try equal(1, s.item().from.len);
 }
 
+test "rust.syntax test declarations are contextual module items in Blaze" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_]Edition{ .blaze, .blaze2027 }) |ed| {
+        const s = try fixture.read(ed, .file, "#[ignore] test adds_two { assert_eq!(2 + 2, 4); }", null);
+        try equal(0, s.item().params.len);
+        try equal(t.Index.none, s.item().ret);
+        try equal(t.Tag.lazy_body, s.tree.tag(s.item().body));
+        try std.testing.expectEqualStrings("adds_two", s.spelling(s.item().name));
+        _ = try fixture.read(ed, .file, "fn test() {} test!{} test::sample!();", null);
+        for ([_][]const u8{ "test t() {}", "test t<T> {}", "test t -> bool {}", "test t;", "test \"title\" {}" }) |src| {
+            _ = try fixture.read(ed, .file, src, "write a test");
+        }
+        for ([_][]const u8{ "impl A { test t {} }", "trait A { test t {} }", "extern { test t {} }" }) |src| {
+            _ = try fixture.read(ed, .file, src, "module");
+        }
+        _ = try fixture.read(ed, .file, "pub test t {}", "");
+        _ = try fixture.read(ed, .file, "unsafe test t {}", "");
+    }
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024 }) |ed| {
+        _ = try fixture.read(ed, .file, "test t {}", "");
+        _ = try fixture.read(ed, .file, "fn test() {} test!{} #[test] fn t() {}", null);
+    }
+}
+
 test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

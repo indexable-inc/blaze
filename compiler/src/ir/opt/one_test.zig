@@ -9,7 +9,8 @@
 //! the first left side `d` and a constant `c`, modulo 2^64. From `d >= c + n` follows `c <= d`, so `d - c` does not wrap,
 //! and is at least `n`. It does not matter what `d` is made of, or whether its own subtraction wrapped.
 //!
-//! The way is a chain of blocks, so the copy is one block. Only a test whose other arm is rare is taken.
+//! The way is a chain of blocks, so the copy is one block. Appends qualify only where growth is rare.
+//! In a loop, consecutive corrections below zero and above a bound can use a single unsigned test instead.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
@@ -34,6 +35,8 @@ const Left = struct { plus: Id, minus: Id = NONE, at: u64 };
 const Test = struct { left: Left, whole: Id, part: Id = NONE, needs: u64, enough: Block, short: Block };
 /// The first test of a way that has more, and what they need together.
 const Joined = struct { first: Test, needs: u64 };
+/// One unsigned comparison gets to `behind` without taking any of the side paths.
+const Bypass = struct { whole: Id, part: Id = NONE, bound: u64, below: bool, behind: Block };
 
 const Way = struct {
     f: *const F,
@@ -166,6 +169,42 @@ const Way = struct {
         return if (w.f.insts.items(.op)[v] == .const_u64) w.f.constValueAt(v) else null;
     }
 
+    /// A nonnegative x passes either a signed or an unsigned upper test exactly when
+    /// unsigned(x) < bound. Negative x cannot pass that combined test. Leave both
+    /// corrections (including any overflow checks) on the original path.
+    fn interval(w: *Way, taken: []const bool) !?Bypass {
+        const f = w.f;
+        const first = f.terminator(w.first);
+        if (first.op != .branch or first.rhs == first.aux) return null;
+        const sign = f.insts.get(first.lhs);
+        if (sign.op != .cmp_lt or w.constant(sign.rhs) != 0 or f.insts.items(.ty)[sign.lhs] != .u64) return null;
+        const next = first.aux;
+        if (taken[first.rhs] or taken[next]) return null;
+        const second = f.terminator(next);
+        if (second.op != .branch or second.rhs == second.aux) return null;
+        const upper = f.insts.get(second.lhs);
+        const less = switch (upper.op) {
+            .cmp_lt, .cmp_ult => true,
+            .cmp_le, .cmp_ule => false,
+            else => return null,
+        };
+        const value = if (less) upper.lhs else upper.rhs;
+        const bound = w.constant(if (less) upper.rhs else upper.lhs) orelse return null;
+        if (bound == 0 or bound > std.math.maxInt(i64)) return null;
+        const info = f.blocks.items[next];
+        for (info.inst_start + 1..info.inst_end - 1) |i| {
+            if (i == second.lhs) continue;
+            switch (f.insts.items(.op)[i]) {
+                .phi, .const_u64 => {},
+                else => return null,
+            }
+        }
+        if (!try w.enter(w.first, next, taken)) return null;
+        if (w.phis.get(value) != sign.lhs) return null;
+        if (taken[second.rhs] or taken[second.aux]) return null;
+        return .{ .whole = sign.lhs, .bound = bound, .below = true, .behind = if (less) second.rhs else second.aux };
+    }
+
     /// Whether `b` is where a test of the way goes that finds too little.
     fn shorts(w: *const Way, b: Block) bool {
         for (w.blocks.items) |x| if (w.testAt(x)) |t| if (t.short == b) return true;
@@ -176,7 +215,7 @@ const Way = struct {
     fn enter(w: *Way, from: Block, b: Block, taken: []const bool) !bool {
         const f = w.f;
         if (taken[b] or b == w.first or std.mem.findScalar(Block, w.blocks.items, b) != null) return false;
-        for (f.predsOf(b)) |p| if (w.tree.dominates(b, p)) return false;
+        for (f.predsOf(b)) |p| if (p >= taken.len or w.tree.dominates(b, p)) return false;
         const info = f.blocks.items[b];
         for (info.inst_start + 1..info.inst_end - 1) |i| {
             const x = f.insts.get(i);
@@ -199,14 +238,26 @@ const Way = struct {
 pub fn run(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A) !bool {
     const blocks = f.blocks.items.len;
     if (f.machine != null or blocks < 4) return false;
-    const often = try frequency.run(scratch, f, ssa.Attributes, callees, ssa.Attributes.rare);
+    const profile = try frequency.profile(scratch, f, ssa.Attributes, callees, ssa.Attributes.rare);
+    const often = profile.often;
     const tree = try ssa.computeDominators(scratch, f);
     const taken = try scratch.alloc(bool, blocks);
     @memset(taken, false);
     var copies: std.ArrayList(repair.Copy) = .empty;
     for (tree.rpo_order) |b| {
-        if (taken[b] or tree.idom[b] == NONE or often[b] * rarer < frequency.once) continue;
+        if (taken[b] or tree.idom[b] == NONE) continue;
         var w: Way = undefined;
+        if (profile.depth[b] != 0 and !f.isRare(b)) {
+            w = .{ .f = f, .a = scratch, .often = often, .tree = &tree, .first = b };
+            if (try w.interval(taken)) |range| {
+                taken[b] = true;
+                for (f.terminator(b).edges()) |to| taken[to] = true;
+                // The block after the two tests may itself start another pair.
+                try copy(a, &w, f, range, &copies);
+                continue;
+            }
+        }
+        if (often[b] * rarer < frequency.once) continue;
         const joined = for ([_]bool{ false, true }) |turned| {
             w = .{ .f = f, .a = scratch, .often = often, .tree = &tree, .first = b, .turned = turned };
             if (try w.follow(taken)) |found| break found;
@@ -220,7 +271,7 @@ pub fn run(a: A, f: *F, callees: ssa.CalleeFacts, scratch: A) !bool {
         };
         taken[b] = true;
         taken[first.short] = true;
-        try copy(a, &w, f, joined, last.enough, &copies);
+        try copy(a, &w, f, .{ .whole = first.whole, .part = first.part, .bound = joined.needs, .below = false, .behind = last.enough }, &copies);
     }
     if (f.blocks.items.len == blocks) return false;
     std.mem.sort(repair.Copy, copies.items, {}, struct {
@@ -253,28 +304,29 @@ fn free(w: *const Way, taken: []const bool) bool {
     return true;
 }
 
-fn copy(a: A, w: *const Way, f: *F, joined: Joined, behind: Block, copies: *std.ArrayList(repair.Copy)) !void {
+fn copy(a: A, w: *const Way, f: *F, check: Bypass, copies: *std.ArrayList(repair.Copy)) !void {
     const s = w.a;
     const b = w.first;
-    const first = joined.first;
+    const behind = check.behind;
     const old = f.terminator(b);
     // `b` goes to `ask`, which goes to the copy or to the old test.
     const ask: Block = @intCast(f.blocks.items.len);
     const before = ask + 1;
     const fast = ask + 2;
     try open(a, f, ask, &.{b});
-    const left = if (first.part == NONE) first.whole else try add(a, f, .{ .op = .sub, .ty = .u64, .lhs = first.whole, .rhs = first.part });
-    const need = try add(a, f, .makeConst(.u64, joined.needs));
+    const left = if (check.part == NONE) check.whole else try add(a, f, .{ .op = .sub, .ty = .u64, .lhs = check.whole, .rhs = check.part });
+    const need = try add(a, f, .makeConst(.u64, check.bound));
     const less = try add(a, f, .{ .op = .cmp_ult, .ty = .i1, .lhs = left, .rhs = need });
-    _ = try add(a, f, .{ .op = .branch, .ty = .void, .lhs = less, .rhs = before, .aux = fast });
+    const below = check.below;
+    _ = try add(a, f, .{ .op = .branch, .ty = .void, .lhs = less, .rhs = if (below) fast else before, .aux = if (below) before else fast });
     f.blocks.items[ask].inst_end = @intCast(f.insts.len);
     f.insts.set(f.blocks.items[b].inst_end - 1, .{ .op = .jump, .ty = .void, .aux = ask });
     try open(a, f, before, &.{ask});
-    // Some test finds too little on this way, or there would not have been too little for all.
+    // At least one test fails on this way.
     f.insts.items(.lhs)[f.blocks.items[before].inst_start] = ssa.Inst.rarely;
     _ = try add(a, f, old);
     f.blocks.items[before].inst_end = @intCast(f.insts.len);
-    for ([_]Block{ first.enough, first.short }) |to| cfg.renamePred(f, to, b, before);
+    for (old.edges()) |to| cfg.renamePred(f, to, b, before);
 
     try open(a, f, fast, &.{ask});
     var map: std.AutoHashMapUnmanaged(Id, Id) = .empty;
@@ -323,6 +375,76 @@ fn add(a: A, f: *F, x: ssa.Inst) !Id {
     const id: Id = @intCast(f.insts.len);
     try f.insts.append(a, x);
     return id;
+}
+
+test "one unsigned bound skips both corrections in a loop" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = enum { signed, unsigned, signed_less, unsigned_less, other, negative_limit, zero_limit };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "adjust", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const low = try b.createBlock();
+        const upper = try b.createBlock();
+        const high = try b.createBlock();
+        const tail = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const bound = try b.constU64(switch (case) {
+            .negative_limit => 1 << 63,
+            .zero_limit => 0,
+            else => 17,
+        });
+        try b.writeVar(0, entry, try b.param(0));
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.readVar(0, head);
+        const i = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_lt, x, zero), low, upper);
+        b.switchToBlock(low);
+        try b.writeVar(0, low, try b.sub(zero, x));
+        try b.jump(upper);
+        b.switchToBlock(upper);
+        const y = try b.readVar(0, upper);
+        switch (case) {
+            .signed_less => try b.branch(try b.cmp(.cmp_lt, y, bound), tail, high),
+            .unsigned_less => try b.branch(try b.cmp(.cmp_ult, y, bound), tail, high),
+            .unsigned => try b.branch(try b.cmp(.cmp_ule, bound, y), high, tail),
+            else => try b.branch(try b.cmp(.cmp_le, bound, if (case == .other) i else y), high, tail),
+        }
+        b.switchToBlock(high);
+        try b.writeVar(0, high, try b.sub(bound, y));
+        try b.jump(tail);
+        b.switchToBlock(tail);
+        const value = try b.readVar(0, tail);
+        try b.writeVar(1, tail, try b.add(i, one));
+        try b.branch(try b.cmp(.cmp_ult, i, one), head, exit);
+        b.switchToBlock(exit);
+        try b.ret(value);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        try m.functions.append(a, try b.finish());
+        const f = &m.functions.items[0];
+        const inputs = [_]u64{ 0, 1, 16, 17, 18, 40, std.math.maxInt(i64), 1 << 63, std.math.maxInt(u64) - 16, std.math.maxInt(u64) };
+        var expected: [inputs.len]u64 = undefined;
+        var interp = ssa.Interp.init(a, &m, .{});
+        for (inputs, &expected) |input, *out| out.* = try (try interp.call(0, &.{.{ .word = input }})).bits();
+        const joins = switch (case) {
+            .signed, .unsigned, .signed_less, .unsigned_less => true,
+            .other, .negative_limit, .zero_limit => false,
+        };
+        try t.expectEqual(joins, try run(a, f, &.{}, a));
+        try ssa.validateFunc(a, f, null);
+        for (inputs, expected) |input, out| try t.expectEqual(out, try (try interp.call(0, &.{.{ .word = input }})).bits());
+        try t.expect(!try run(a, f, &.{}, a));
+    }
 }
 
 test "tests of what is left are one test, and whoever finds too little asks them all again" {

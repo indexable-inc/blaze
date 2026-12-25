@@ -85,14 +85,14 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
         ship.watch.step(seconds,crew,wind,gale,turn,flash);
     }
-    let pitch = ship.pitch.x;
-    let roll = ship.roll.x;
-    let (sp,cp) = math::sin_cos(pitch);
-    let (sr,cr) = math::sin_cos(roll);
-    let scale = if print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
+    let walking = print.is_none() && ship.deck.walk.is_some();
+    if walking { ship.deck.follow(dt,ship.watch); }
+    let scale = if walking || print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
     let selected = print.unwrap_or(ship.deck.selected);
     ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
-    ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],scale);
+    ship.deck.actors.focus_at = if walking { ship.deck.walk.as_ref().map(|w| w.eye()) } else { None };
+    ship.deck.actors.motion = ship.motion;
+    ship.deck.actors.animate(ship.watch,seconds,ship.wheel,scale);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
         if index > 0 {
@@ -139,22 +139,24 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let pan = if photo { 0.0 } else { ship.pan };
     let tilt = if photo { 0.0 } else { ship.tilt };
     let az = pan*0.35;
-    let close = if photo { 1.0 } else { ramp(0.0,1.0,ship.board) };
+    let close = if photo || walking { 1.0 } else { ramp(0.0,1.0,ship.board) };
     let over = if close > 0.0 { 0.42*(1.0-close*5.0).max(0.0) } else { 9.0 };
     let aim = if photo { ship.mark } else { ship.aim };
     let up = ramp(6.0,11.0,aim[2]);
     // Frame the subject in hull space so that a change of course cannot
     // put the camera behind the helm. Keep the horizon level in world space.
     let angle = -0.91 + up*0.42 + pan*1.1;
-    let distance = if photo { 5.75 } else { 6.4 };
+    // Stand inside the shrouds to keep the person in view. A wide lens
+    // preserves the framing without cutting away the near rigging.
+    let distance = if photo { 2.42 } else { 2.82 };
     let blend = |a: f64,b: f64| if print == Some(0) { a } else { a+(b-a)*close };
-    let tall = blend(tall,if photo { 0.155 } else { 0.19*(1.1/aspect).max(1.0) });
+    let tall = blend(tall,if photo { 0.37 } else { 0.43*(1.1/aspect).max(1.0) });
     let local = |x: f64,y: f64,z: f64| {
         let (a,b,c) = (aim[0]+x,aim[1]+y,aim[2]+z);
         [a*body[0]+b*body[3]+c*body[6],a*body[1]+b*body[4]+c*body[7],
             a*body[2]+b*body[5]+c*body[8]+lift]
     };
-    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,2.18-up*1.25);
+    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,1.76-up*0.58);
     // Orbit on approach, clearing the intervening mast before descending.
     let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
     let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
@@ -162,6 +164,13 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let [x,y,z] = local(0.0,0.0,if photo { 1.43 } else { 1.24 });
     let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
         blend((if photo { 16.0 } else { 15.2 })+lift*0.45,z)];
+    let (eye,to,tall) = if let Some(walker) = ship.deck.walk.as_ref().filter(|_| !photo) {
+        let [a,b,c] = walker.eye();
+        let (s,h) = math::sin_cos(walker.yaw);
+        let (p,v) = math::sin_cos(ship.deck.pitch);
+        let (x,y,z) = (a-aim[0],b-aim[1],c-aim[2]);
+        (local(x,y,z),local(x+h*v,y+s*v,z+p),0.62*(1.15/aspect).max(1.0))
+    } else { (eye,to,tall) };
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
     let q = unit(f[1],-f[0],0.0);
     let up = cross(q,f);
@@ -193,7 +202,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     ship.cable(mut *out,still)?;
     write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
         ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
-    write!(out,r#""footprints":{},"#,if close>0.25 { 6 } else { 0 })?;
+    write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights(),if close>0.25 { 6 } else { 0 })?;
+    write!(out,r#""winch":{},"#,ship.mooring.length/page_ship::helm::WINDING_RADIUS)?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

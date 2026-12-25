@@ -214,11 +214,37 @@ fn sources(p: *P) E!L {
     return p.finish(mark);
 }
 
+fn functionBody(p: *P) E!I {
+    if (p.full) return stmts.block(p, .plain, .none);
+    const start = p.at();
+    if (p.tag() != .l_brace) return p.fail("expected function body");
+    _ = try p.group();
+    return p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
+}
+
 fn itemIn(p: *P, outer: L, home: Home) E!I {
     try p.enter();
     defer p.leave();
     const at = p.at();
     var attrs = outer;
+    if (p.word("test") and p.tokens.editionAt(p.pos).isBlaze() and (p.identAt(1) or p.peek(1) == .str_lit or p.peek(1) == .raw_str_lit)) {
+        if (home != .module) return p.fail("write a test in a module");
+        _ = p.bump();
+        if (!p.ident() or p.peek(1) != .l_brace) return p.fail("write a test as `test name { ... }`");
+        const name = try p.name();
+        const body = try functionBody(p);
+        return p.add(at, .{ .item_fn = .{
+            .attrs = attrs,
+            .vis = .none,
+            .flags = .{ .runner = true },
+            .name = name,
+            .abi = .none,
+            .generics = .none,
+            .params = .{},
+            .ret = .none,
+            .body = body,
+        } });
+    }
     const vis = try a.vis(p);
     var f: t.ItemFlags = .{};
     var ff: t.FnFlags = .{};
@@ -308,12 +334,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         const effects = try types.effectRow(p);
         attrs = try a.merge(p, try a.merge(p, attrs, try ranges(p, params, ret)), try clauses(p));
         const signature = generics orelse try g.finish(p);
-        const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
-            const start = p.at();
-            if (p.tag() != .l_brace) return p.fail("expected function body");
-            _ = try p.group();
-            break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
-        };
+        const body: I = if (p.eat(.semi)) .none else try functionBody(p);
         return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = signature, .params = params, .ret = ret, .from = from, .effects = effects, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
