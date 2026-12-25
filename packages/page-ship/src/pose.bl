@@ -185,8 +185,10 @@ impl Pose {
             self.frame.feet[j] = self.frame.feet[j]+(to.frame.feet[j]-self.frame.feet[j])*feet;
             let delta = to.frame.hands[j]-self.frame.hands[j];
             let mut weight = hands;
-            let reaching = self.frame.tangent[j]==Vec3::ZERO && to.frame.tangent[j]!=Vec3::ZERO;
-            if aloft && (self.held<0.24 || reaching) {
+            // A release or interrupted reach can happen long after a
+            // job starts. Continue limiting travel until reconnected.
+            let planted = self.frame.tangent[j]!=Vec3::ZERO && to.frame.tangent[j]!=Vec3::ZERO;
+            if aloft && (self.held<0.24 || !planted) {
                 let travel = 5.0*dt.max(0.0);
                 let distance = delta.length();
                 if distance>travel {

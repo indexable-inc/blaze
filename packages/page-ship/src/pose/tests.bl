@@ -382,6 +382,39 @@ test boarding_and_leaving_the_first_rung_is_one_continuous_reach {
     }
 }
 
+test a_displaced_sailor_finishes_the_reach_even_after_waiting_at_the_rail {
+    use crate::deck::Leg;
+    let dt = 1.0/24.0;
+    for climbing in [true,false] {
+        let mut q = Sailor::default();
+        q.path.n = if climbing { 210 } else { 253 };
+        q.path.left = 1;
+        q.path.legs[0] = Leg(n:if climbing { 253 } else { 210 },mode:2,spot:None);
+        q.path.facing = -core::f64::consts::FRAC_PI_2;
+        q.path.target = q.path.facing;
+        q.offset = [0.54,-0.04];
+        let mut landing = q.path.landing().unwrap();
+        let mut pose = Pose::default();
+        // Wait on the same leg, then ascend or descend through the
+        // support change. At mid-edge the queue still offsets the torso.
+        for tick in 0..42 {
+            let phase = ((tick as f64-15.0)/10.0).clamp(0.0,1.0);
+            landing.progress = 0.35+0.35*if climbing { phase } else { 1.0-phase };
+            q.path.at = landing.point();
+            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+            let old = pose.frame;
+            pose.advance(q,0,0.0,dt,rig);
+            if tick==0 { continue; }
+            for i in 0..2 {
+                if old.tangent[i]==Vec3::ZERO || pose.frame.tangent[i]==Vec3::ZERO {
+                    assert!((pose.frame.hands[i]-old.hands[i]).length()<=5.0*dt+1e-8);
+                }
+            }
+        }
+        assert_eq!(pose.frame.tangent!=[Vec3::ZERO;2],climbing);
+    }
+}
+
 test reach_across_the_top_before_grasping_the_yard {
     use crate::deck::{Leg,node};
     let mut q = Sailor::default();
