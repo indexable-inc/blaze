@@ -699,6 +699,72 @@ test "wasm memory takes an address of 32 bits as it is and reserves the export o
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
 }
 
+test "wasm unsigned vector comparisons require zero and matching unsigned widths" {
+    const a = std.testing.allocator;
+    const Case = struct {
+        sub: ssa.VectorOp = .vqsub_u8x16,
+        eq: ssa.VectorOp = .veq_u8x16,
+        splat: ssa.VectorOp = .vsplat64,
+        zero: u64 = 0,
+        invert: ?u64 = null,
+        shared: bool = false,
+        retain_eq: bool = false,
+        unsupported: bool = false,
+        want: ?u8 = null,
+    };
+    const all = std.math.maxInt(u64);
+    for ([_]Case{
+        .{ .want = 42 },
+        .{ .invert = all, .want = 40 },
+        .{ .splat = .splat, .invert = 0xff, .want = 40 },
+        .{ .splat = .vsplat32, .invert = 0xffffffff, .want = 40 },
+        .{ .sub = .vqsub_u16x8, .eq = .veq_u16x8, .want = 52 },
+        .{ .sub = .vqsub_u16x8, .eq = .veq_u16x8, .invert = all, .want = 50 },
+        .{ .zero = 1 },
+        .{ .eq = .veq_u16x8 },
+        .{ .sub = .vqsub_i8x16 },
+        .{ .invert = all - 1, .want = 42 },
+        .{ .invert = 0xff, .want = 42 },
+        .{ .shared = true, .invert = all, .want = 40 },
+        .{ .retain_eq = true, .invert = all, .want = 40 },
+        .{ .unsupported = true, .invert = all },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "order", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const first = try b.param(0);
+        const x = try b.v128(.vsplat64, first, ssa.NONE);
+        const y = try b.v128(.vsplat64, try b.param(1), ssa.NONE);
+        const sub = try b.v128(case.sub, x, y);
+        const zero = try b.v128(case.splat, try b.constU64(case.zero), ssa.NONE);
+        const eq = try b.v128(case.eq, zero, sub);
+        const mask = if (case.invert) |bits| try b.v128(.vxor128, try b.v128(case.splat, try b.constU64(bits), ssa.NONE), eq) else eq;
+        const result = if (case.shared or case.retain_eq) try b.v128(.vor128, if (case.shared) sub else eq, mask) else mask;
+        // An unrelated shift with a runtime count still needs the normal backend check.
+        if (case.unsupported) _ = try b.v128(.shrn, x, first);
+        try b.ret(try b.v128(.vword0, result, ssa.NONE));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const bytes = emit(a, &m, &.{"order"}) catch |err| {
+            if (case.unsupported and err == error.UnsupportedWasmOperation) continue;
+            return err;
+        };
+        defer a.free(bytes);
+        try std.testing.expect(!case.unsupported);
+        for ([_]u8{ 40, 42, 50, 52 }) |op| {
+            const want = case.want == op or (case.retain_eq and op == 42);
+            try std.testing.expectEqual(want, std.mem.indexOf(u8, bytes, &.{ 0xfd, op }) != null);
+        }
+        if (case.want != null) {
+            const subtract = if (case.sub == .vqsub_u16x8) "\xfd\x93\x01" else "\xfd\x73";
+            try std.testing.expectEqual(case.shared, std.mem.indexOf(u8, bytes, subtract) != null);
+            const partial = case.invert != null and (case.want == 42 or case.want == 52);
+            try std.testing.expectEqual(partial, std.mem.indexOf(u8, bytes, "\xfd\x51") != null);
+        }
+    }
+}
+
 test "wasm horizontal double sum adds the low lane to the high lane" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{.ptr}, .u64);
