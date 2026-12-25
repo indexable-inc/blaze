@@ -490,9 +490,9 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             }
             const size: u7 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
             if (neon == .vsplat64) {
-                if (@import("arithmetic.zig").floatHome(self.locs[addr_v])) |d| {
+                if (@import("arithmetic.zig").floatHome(self.locs[addr_v])) |float_reg| {
                     // DUP Vd.2D, Vn.D[0]
-                    try self.code.append(self.allocator, 0x4e080400 | (@as(u32, d) << 5) | out_reg);
+                    try self.code.append(self.allocator, 0x4e080400 | (@as(u32, float_reg) << 5) | out_reg);
                     continue;
                 }
             }
@@ -690,7 +690,9 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vsum_f64x2 => sum_double: {
             // FADDP Dd,Vn.2D. A floating consumer can read Dd directly.
             const add = 0x7e70d800 | (@as(u32, n) << 5);
-            if (@import("arithmetic.zig").floatHome(dst)) |d| return self.code.append(self.allocator, add | d);
+            if (@import("arithmetic.zig").floatHome(dst)) |float_reg| {
+                return self.code.append(self.allocator, add | float_reg);
+            }
             break :sum_double add;
         },
         .eq => enc.cmeq16B(out_reg, n, m),

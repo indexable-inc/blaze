@@ -15,21 +15,21 @@ fn check(ok: bool, goal: Term) Result {
     return if (ok) yes else .{ .status = .no, .failed = goal };
 }
 
-pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
-    const p = s.ts.get(goal);
-    const tr = switch (p) {
+pub fn evaluate(solver: anytype, goal: Term) anyerror!?Result {
+    const predicate = solver.ts.get(goal);
+    const trait_def = switch (predicate) {
         .is_trait => |x| if (x.polarity == .positive) x.trait else return null,
-        .is_projection => |x| s.q.parent(x.def) orelse return null,
+        .is_projection => |x| solver.q.parent(x.def) orelse return null,
         else => return null,
     };
-    const proj = p == .is_projection;
-    const args = s.ts.items(if (proj) p.is_projection.args else p.is_trait.args);
+    const proj = predicate == .is_projection;
+    const args = solver.ts.items(if (proj) predicate.is_projection.args else predicate.is_trait.args);
     if (args.len == 0 or args[0].sort != .ty) return error.InvalidTraitArguments;
-    const t = s.table.shallow(args[0].term());
-    const k = s.ts.get(t);
-    const lang = s.q.langOf(tr);
-    if (k == .infer and
-        k.infer.kind == .general and
+    const self_type = solver.table.shallow(args[0].term());
+    const self_kind = solver.ts.get(self_type);
+    const lang = solver.q.langOf(trait_def);
+    if (self_kind == .infer and
+        self_kind.infer.kind == .general and
         lang != .pointee_sized and
         lang != .destruct and
         lang != .pointee_trait and
@@ -37,85 +37,101 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
     {
         return maybe;
     }
-    if (!proj and p.is_trait.constness != .not) {
-        if (lang == .destruct) return constDestruct(s, tr, t, k, p.is_trait.constness);
+    if (!proj and predicate.is_trait.constness != .not) {
+        if (lang == .destruct) {
+            return constDestruct(solver, trait_def, self_type, self_kind, predicate.is_trait.constness);
+        }
         // Non-const impls cannot supply a const candidate. Only compiler
         // generated impls remain after the explicit impl search.
-        if (lang == .clone) switch (k) {
+        if (lang == .clone) switch (self_kind) {
             .tuple, .closure, .coroutine_closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
             .infer => return maybe,
             else => return null,
         };
         if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
-        switch (k) {
+        switch (self_kind) {
             .fn_def => {},
-            .closure => |c| if ((try s.closure(c.def)).signature.constness != .const_) return null,
+            .closure => |c| if ((try solver.closure(c.def)).signature.constness != .const_) return null,
             // A pointer forgets what it points to.
             else => return null,
         }
         // The signature comes first: it can say what the item's own arguments are, which its bounds need.
-        const call = try callable(s, lang.?, k, goal, args) orelse return null;
+        const call = try callable(solver, lang.?, self_kind, goal, args) orelse return null;
         if (call.status != .yes) return call;
-        return switch (k) {
-            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
-            .closure => |c| try constClosure(s, c.def, c.args, p.is_trait.constness),
+        return switch (self_kind) {
+            .fn_def => |f| try constItem(solver, f.def, f.args, predicate.is_trait.constness, goal),
+            .closure => |c| try constClosure(solver, c.def, c.args, predicate.is_trait.constness),
             else => unreachable,
         };
     }
     if (lang) |item| switch (item) {
         .blaze_described => {
-            if (comptime !@hasField(@TypeOf(s.q.*), "db") or !@hasDecl(@TypeOf(s.q.*), "typeOf")) return null;
-            if (args.len != 2 or args[1].sort != .const_ or k != .adt or k.adt.def != s.q.lang(.blaze_type_desc)) {
+            if (comptime !@hasField(@TypeOf(solver.q.*), "db") or !@hasDecl(@TypeOf(solver.q.*), "typeOf")) return null;
+            if (args.len != 2 or
+                args[1].sort != .const_ or
+                self_kind != .adt or
+                self_kind.adt.def != solver.q.lang(.blaze_type_desc))
+            {
                 return check(false, goal);
             }
             if (!proj) return yes;
-            const desc = s.ts.get(args[1].term());
+            const desc = solver.ts.get(args[1].term());
             if (desc != .ct_unevaluated) return maybe;
             const call = desc.ct_unevaluated;
-            const flags = s.ts.flags(call.args);
-            if (flags.has_param or flags.has_placeholder or flags.has_infer) return try s.itself(goal);
-            const above = s.q.db.above orelse return maybe;
-            const value = try above.described(s.q, call.def, try fold.erase(s.ts, call.args));
-            return check(try relate.eq(s.table, p.is_projection.term.term(), try s.asCompared(value)), goal);
+            const flags = solver.ts.flags(call.args);
+            if (flags.has_param or flags.has_placeholder or flags.has_infer) return try solver.itself(goal);
+            const above = solver.q.db.above orelse return maybe;
+            const value = try above.described(solver.q, call.def, try fold.erase(solver.ts, call.args));
+            return check(
+                try relate.eq(solver.table, predicate.is_projection.term.term(), try solver.asCompared(value)),
+                goal,
+            );
         },
         .pointee_trait, .discriminant_kind => {
             if (!proj) return yes;
-            const out = if (item == .pointee_trait) try metadata(s, t, 0) else try discriminant(s, k);
-            if (out == null and !t.isLocal()) switch (k) {
-                .param, .alias, .placeholder => return try s.itself(goal),
+            const out = if (item == .pointee_trait)
+                try metadata(solver, self_type, 0)
+            else
+                try discriminant(solver, self_kind);
+            if (out == null and !self_type.isLocal()) switch (self_kind) {
+                .param, .alias, .placeholder => return try solver.itself(goal),
                 else => {},
             };
-            return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
+            return check(
+                try relate.eq(solver.table, predicate.is_projection.term.term(), out orelse return maybe),
+                goal,
+            );
         },
         .pointee_sized, .destruct => return yes,
         .blaze_struct => return check(
-            try @import("../members.zig").reflectable(s.ts, s.q, t, null) orelse
-                return if (k == .infer) maybe else null,
+            try @import("../members.zig").reflectable(solver.ts, solver.q, self_type, null) orelse
+                return if (self_kind == .infer) maybe else null,
             goal,
         ),
         .blaze_enum => return check(
-            try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null,
+            try @import("../members.zig").enumerable(solver.ts, solver.q, self_type) orelse
+                return if (self_kind == .infer) maybe else null,
             goal,
         ),
         .blaze_unit_enum => {
-            const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse
-                return if (k == .infer) maybe else null;
+            const enumeration = try @import("../members.zig").enumerable(solver.ts, solver.q, self_type) orelse
+                return if (self_kind == .infer) maybe else null;
             if (!enumeration) return check(false, goal);
-            for ((try s.q.adt(k.adt.def)).variants) |v| if (v.shape != .unit) return check(false, goal);
+            for ((try solver.q.adt(self_kind.adt.def)).variants) |v| if (v.shape != .unit) return check(false, goal);
             return yes;
         },
         .blaze_variant => {
             if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;
-            const view: ?Term = if (proj) p.is_projection.term.term() else null;
+            const view: ?Term = if (proj) predicate.is_projection.term.term() else null;
             return check(
-                try @import("../members.zig").implements(s, t, args[1].term(), view) orelse
-                    return if (k == .infer) maybe else null,
+                try @import("../members.zig").implements(solver, self_type, args[1].term(), view) orelse
+                    return if (self_kind == .infer) maybe else null,
                 goal,
             );
         },
         .sized, .meta_sized => {
             const meta = item == .meta_sized;
-            switch (k) {
+            switch (self_kind) {
                 .prim => |v| return check(meta or v != .str, goal),
                 .dynamic, .slice => return check(meta, goal),
                 .foreign => return check(false, goal),
@@ -124,56 +140,74 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 else => {},
             }
             // rustc walks to the last field of the last field without a limit, so no step is a goal of its own.
-            var at = k;
+            var at = self_kind;
             for (0..nesting.limit) |_| {
-                const last = s.table.shallow(try tail(s, at) orelse return yes);
-                at = s.ts.get(last);
+                const last = solver.table.shallow(try tail(solver, at) orelse return yes);
+                at = solver.ts.get(last);
                 // A struct that holds itself has no size.
-                if (last == t or at != .adt and at != .tuple) return try s.require(tr, last);
+                if (last == self_type or at != .adt and at != .tuple) return try solver.require(trait_def, last);
             }
             return overflow(goal);
         },
-        .tuple_trait => return check(k == .tuple, goal),
-        .plain_data, .zeroable => return bytes(s, tr, item == .plain_data, k, goal),
-        .fn_ptr_trait => return check(k == .fn_ptr, goal),
-        .copy, .clone => switch (k) {
+        .tuple_trait => return check(self_kind == .tuple, goal),
+        .plain_data, .zeroable => return bytes(solver, trait_def, item == .plain_data, self_kind, goal),
+        .fn_ptr_trait => return check(self_kind == .fn_ptr, goal),
+        .copy, .clone => switch (self_kind) {
             .prim => |v| return check(v != .str, goal),
             .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
-            .tuple, .array, .closure, .coroutine_closure, .pattern => return structural(s, .{ .tr = tr }, k),
+            .tuple, .array, .closure, .coroutine_closure, .pattern => return structural(
+                solver,
+                .{ .tr = trait_def },
+                self_kind,
+            ),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
         .try_as_dyn => {
             if (proj or args.len != 2 or args[1].sort != .region) return error.InvalidTraitArguments;
-            if (k != .dynamic) return null;
-            for (s.ts.items(k.dynamic.preds)) |pred| {
-                const bound = s.ts.get(pred.term());
+            if (self_kind != .dynamic) return null;
+            for (solver.ts.items(self_kind.dynamic.preds)) |pred| {
+                const bound = solver.ts.get(pred.term());
                 if (bound == .exists_auto) continue;
                 if (bound != .exists_trait) return check(false, goal);
-                if (!@hasDecl(@TypeOf(s.q.*), "objectSafe")) return error.MissingObjectSafetyQuery;
-                if (!try s.q.objectSafe(bound.exists_trait.trait)) return check(false, goal);
+                if (!@hasDecl(@TypeOf(solver.q.*), "objectSafe")) return error.MissingObjectSafetyQuery;
+                if (!try solver.q.objectSafe(bound.exists_trait.trait)) return check(false, goal);
             }
             // Flow relates the two regions invariantly when body checking erased them.
-            return check(s.table.erased or try relate.eq(s.table, k.dynamic.region, args[1].term()), goal);
+            return check(
+                solver.table.erased or try relate.eq(solver.table, self_kind.dynamic.region, args[1].term()),
+                goal,
+            );
         },
         .unsize => {
             if (args.len != 2) return error.InvalidTraitArguments;
-            const to = s.table.shallow(args[1].term());
-            const dst = s.ts.get(to);
-            if (k == .infer or dst == .infer) return maybe;
-            if (dst == .dynamic) return try s.object(t, to);
-            if (k == .array and dst == .slice) return check(try relate.eq(s.table, k.array.elem, dst.slice.elem), goal);
-            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) {
-                return if (try unsizeStruct(s, tr, k.adt, dst.adt)) |last| try s.prove(last) else check(false, goal);
+            const to = solver.table.shallow(args[1].term());
+            const dst = solver.ts.get(to);
+            if (self_kind == .infer or dst == .infer) return maybe;
+            if (dst == .dynamic) return try solver.object(self_type, to);
+            if (self_kind == .array and dst == .slice) {
+                return check(try relate.eq(solver.table, self_kind.array.elem, dst.slice.elem), goal);
+            }
+            if (self_kind == .adt and dst == .adt and self_kind.adt.def == dst.adt.def) {
+                return if (try unsizeStruct(solver, trait_def, self_kind.adt, dst.adt)) |last|
+                    try solver.prove(last)
+                else
+                    check(false, goal);
             }
             return check(false, goal);
         },
-        .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => return callable(s, item, k, goal, args),
+        .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => return callable(
+            solver,
+            item,
+            self_kind,
+            goal,
+            args,
+        ),
         .coroutine, .future_trait, .iterator, .async_iterator => {
-            if (k != .coroutine) return null;
-            const c = k.coroutine;
-            const info = try s.coroutine(c.def);
+            if (self_kind != .coroutine) return null;
+            const c = self_kind.coroutine;
+            const info = try solver.coroutine(c.def);
             const expected: query.LangItem = switch (info.kind) {
                 .plain => .coroutine,
                 .future => .future_trait,
@@ -183,7 +217,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             if (item != expected) return null;
             if (item == .coroutine) {
                 if (args.len != 2) return error.InvalidTraitArguments;
-                if (!try relate.eq(s.table, args[1].term(), try fold.subst(s.ts, info.resume_ty, c.args))) {
+                if (!try relate.eq(solver.table, args[1].term(), try fold.subst(solver.ts, info.resume_ty, c.args))) {
                     return check(false, goal);
                 }
             }
@@ -191,34 +225,43 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             const value = switch (item) {
                 .iterator, .async_iterator => info.yield_ty,
                 .future_trait => info.output,
-                .coroutine => switch (s.q.langOf(p.is_projection.def) orelse return error.UnknownCoroutineItem) {
+                .coroutine => switch (solver.q.langOf(predicate.is_projection.def) orelse
+                    return error.UnknownCoroutineItem) {
                     .coroutine_yield => info.yield_ty,
                     .coroutine_return => info.output,
                     else => return error.UnknownCoroutineItem,
                 },
                 else => unreachable,
             };
-            return try s.says(goal, try s.asCompared(try fold.subst(s.ts, value, c.args)), p.is_projection.term.term());
+            return try solver.says(
+                goal,
+                try solver.asCompared(try fold.subst(solver.ts, value, c.args)),
+                predicate.is_projection.term.term(),
+            );
         },
         else => {},
     };
     if (proj) return null;
-    const flags = (try s.q.trait(tr)).flags;
+    const flags = (try solver.q.trait(trait_def)).flags;
     if (!flags.auto) return null;
     // An impl for `F<u32>` says that the fields of an `F<_>` do not decide, whatever stands there.
-    const key: query.SelfKey = .of(s.ts, t);
-    var impls = s.q.implsOf(s.table.home, tr, key);
+    const key: query.SelfKey = .of(solver.ts, self_type);
+    var impls = solver.q.implsOf(solver.table.home, trait_def, key);
     if (key != .any and impls.next() != null) return check(false, goal);
     // What a field without a promise of its own is for is not known here.
-    if (flags.unsafe_ and k == .adt and (try s.q.adt(k.adt.def)).flags.unsafe_fields) return check(false, goal);
-    if (lang == .freeze) switch (k) {
-        .adt => |a| if ((try s.q.adt(a.def)).flags.unsafe_cell) return check(false, goal),
+    if (flags.unsafe_ and self_kind == .adt and (try solver.q.adt(self_kind.adt.def)).flags.unsafe_fields) {
+        return check(false, goal);
+    }
+    if (lang == .freeze) switch (self_kind) {
+        .adt => |a| if ((try solver.q.adt(a.def)).flags.unsafe_cell) return check(false, goal),
         .ptr, .ref => return yes,
         else => {},
     };
     // Only what never borrows from itself across a suspension can move after it started.
-    if (lang == .unpin and k == .coroutine) return check((try s.coroutine(k.coroutine.def)).kind == .gen, goal);
-    return structural(s, .{ .tr = tr }, k);
+    if (lang == .unpin and self_kind == .coroutine) {
+        return check((try solver.coroutine(self_kind.coroutine.def)).kind == .gen, goal);
+    }
+    return structural(solver, .{ .tr = trait_def }, self_kind);
 }
 
 fn tail(s: anytype, k: ty.Kind) anyerror!?Term {

@@ -500,12 +500,12 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
             // Render deleted lines, word-diffing paired indices against their corresponding `+` line.
             for idx in 0..del_count {
                 let Some(&dr) = raw_lines.get(del_start + idx) else { continue };
-                let (dl, d_nl) = strip_lf(dr);
-                let d_body = dl.strip_prefix('-').unwrap_or(dl);
+                let (deleted_line, d_nl) = strip_lf(dr);
+                let d_body = deleted_line.strip_prefix('-').unwrap_or(deleted_line);
                 write!(out, "{}", DEL.paint('-'))?;
                 if let Some(&ar) = raw_lines.get(add_start..add_end).and_then(|lines| lines.get(idx)) {
-                    let (al, _) = strip_lf(ar);
-                    let a_body = al.strip_prefix('+').unwrap_or(al);
+                    let (added_line, _) = strip_lf(ar);
+                    let a_body = added_line.strip_prefix('+').unwrap_or(added_line);
                     if let Ok(word_changes) = super::words(
                         d_body,
                         a_body,
@@ -515,8 +515,8 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
                             alloc,
                         },
                     ) {
-                        for ch in word_changes.as_slice() {
-                            match *ch {
+                        for change in word_changes.as_slice() {
+                            match *change {
                                 super::TextChange::Equal(s) => write!(out, "{}", DEL.paint(s))?,
                                 super::TextChange::Delete(s) => {
                                     write!(out, "{}", DEL_EMPH.paint(s))?
@@ -538,12 +538,12 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
             // Render added lines, word-diffing paired indices against their corresponding `-` line.
             for idx in 0..add_count {
                 let Some(&ar) = raw_lines.get(add_start + idx) else { continue };
-                let (al, a_nl) = strip_lf(ar);
-                let a_body = al.strip_prefix('+').unwrap_or(al);
+                let (added_line, a_nl) = strip_lf(ar);
+                let a_body = added_line.strip_prefix('+').unwrap_or(added_line);
                 write!(out, "{}", ADD.paint('+'))?;
                 if let Some(&dr) = raw_lines.get(del_start..del_end).and_then(|lines| lines.get(idx)) {
-                    let (dl, _) = strip_lf(dr);
-                    let d_body = dl.strip_prefix('-').unwrap_or(dl);
+                    let (deleted_line, _) = strip_lf(dr);
+                    let d_body = deleted_line.strip_prefix('-').unwrap_or(deleted_line);
                     if let Ok(word_changes) = super::words(
                         d_body,
                         a_body,
@@ -553,8 +553,8 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
                             alloc,
                         },
                     ) {
-                        for ch in word_changes.as_slice() {
-                            match *ch {
+                        for change in word_changes.as_slice() {
+                            match *change {
                                 super::TextChange::Equal(s) => write!(out, "{}", ADD.paint(s))?,
                                 super::TextChange::Insert(s) => {
                                     write!(out, "{}", ADD_EMPH.paint(s))?
@@ -634,13 +634,13 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
         move |v| v.drop_with(grant),
     );
     let total_lines = raw_lines.len();
-    let mut i = 0usize;
+    let mut line_index = 0usize;
     let mut total_hunks = 0usize;
     let mut total_hunk_lines = 0usize;
     let mut current: Option<Patch<'a, A>> = None;
 
-    while let Some(&raw_line) = raw_lines.get(i) {
-        let line_no = i + 1;
+    while let Some(&raw_line) = raw_lines.get(line_index) {
+        let line_no = line_index + 1;
         let (line, _) = strip_lf(raw_line);
 
         if line.starts_with("diff ")
@@ -655,7 +655,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                     .try_push(patch)
                     .map_err(|refused| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
             }
-            i += 1;
+            line_index += 1;
             continue;
         }
 
@@ -665,7 +665,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                     .try_push(patch)
                     .map_err(|refused| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
             }
-            let Some(&next_raw) = raw_lines.get(i + 1) else {
+            let Some(&next_raw) = raw_lines.get(line_index + 1) else {
                 return Err(ParsePatchError { line: line_no, why: ParseWhy::MissingNewHeader });
             };
             let (next_line, _) = strip_lf(next_raw);
@@ -679,7 +679,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                 new_name: Some(new_name),
                 hunks: Vec::new_in(alloc),
             });
-            i += 2;
+            line_index += 2;
             continue;
         }
 
@@ -694,7 +694,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
 
             let (old_start, old_count, new_start, new_count, header) =
                 parse_hunk_header(line, line_no)?;
-            i += 1;
+            line_index += 1;
 
             let mut hunk_lines = Vec::new_in(alloc);
             let mut seen_old = 0usize;
@@ -703,8 +703,8 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
             let mut new_no_newline = false;
             let mut last_kind: Option<u8> = None;
 
-            while let Some(&raw_body) = raw_lines.get(i) {
-                let cur_line_no = i + 1;
+            while let Some(&raw_body) = raw_lines.get(line_index) {
+                let cur_line_no = line_index + 1;
                 let (body_line, _) = strip_lf(raw_body);
 
                 if body_line.starts_with('\\') {
@@ -722,7 +722,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                             });
                         }
                     }
-                    i += 1;
+                    line_index += 1;
                     continue;
                 }
 
@@ -745,7 +745,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                     seen_old += 1;
                     seen_new += 1;
                     last_kind = Some(b' ');
-                    i += 1;
+                    line_index += 1;
                     continue;
                 }
 
@@ -787,7 +787,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                         },
                     });
                 }
-                i += 1;
+                line_index += 1;
             }
 
             if seen_old != old_count || seen_new != new_count {
@@ -824,7 +824,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
         }
 
         if line.is_empty() {
-            i += 1;
+            line_index += 1;
             continue;
         }
 

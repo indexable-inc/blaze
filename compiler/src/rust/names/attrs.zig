@@ -479,138 +479,156 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
 }
 
 fn inspect(
-    c: *Crate,
-    t: *tree.Tree,
-    v: tt.View,
+    crate: *Crate,
+    syntax_tree: *tree.Tree,
+    token_view: tt.View,
     place: Place,
-    at: Place,
+    attr_place: Place,
     out: *Attrs,
     blocked: *ArrayList(ids.Symbol),
 ) !void {
-    const attr = t.as(.attr, at.node);
-    const path = t.as(.path, attr.path);
-    const segments = t.list(path.segments);
-    if (segments.len == 0) return c.fault(at, .invalid_attribute, "attribute path");
-    const word = v.tokens.text.at(@backingInt(t.token(segments[0])));
-    const name = v.word(@backingInt(t.token(segments[0])));
+    const attr = syntax_tree.as(.attr, attr_place.node);
+    const path = syntax_tree.as(.path, attr.path);
+    const segments = syntax_tree.list(path.segments);
+    if (segments.len == 0) return crate.fault(attr_place, .invalid_attribute, "attribute path");
+    const word = token_view.tokens.text.at(@backingInt(syntax_tree.token(segments[0])));
+    const name = token_view.word(@backingInt(syntax_tree.token(segments[0])));
     const start = @backingInt(attr.args.start);
     const end = @backingInt(attr.args.end);
-    const tags = v.tokens.tags;
+    const tags = token_view.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
         if (path.global == .no and word == known(blaze) and segments.len == 2) {
-            const clause = v.word(@backingInt(t.token(segments[1])));
+            const clause = token_view.word(@backingInt(syntax_tree.token(segments[1])));
             if (eq(clause, "law")) {
                 if (attr.inner == .inner or attr.is_unsafe != .no or start != end or place.node == .none or
-                    t.tag(place.node) != .item_fn or t.as(.item_fn, place.node).body == .none)
-                    return c.fault(at, .invalid_attribute, "#[blaze::law] needs a function body");
-                return c.builtins.attributes.contracts.put(c.a, at, .{ .law = true, .ensures = true, .native = false });
+                    syntax_tree.tag(place.node) != .item_fn or syntax_tree.as(.item_fn, place.node).body == .none)
+                    return crate.fault(attr_place, .invalid_attribute, "#[blaze::law] needs a function body");
+                return crate.builtins.attributes.contracts.put(crate.a, attr_place, .{
+                    .law = true,
+                    .ensures = true,
+                    .native = false,
+                });
             }
             const ensures = eq(clause, "ensures");
             if (ensures or eq(clause, "requires")) {
-                if (attr.inner == .inner or t.tag(place.node) != .item_fn or t.as(.item_fn, place.node).body == .none or
-                    end - start < 3 or tags[start] != .l_paren)
-                    return c.fault(at, .invalid_attribute, clause);
-                return c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = ensures, .native = true });
+                if (attr.inner == .inner or
+                    syntax_tree.tag(place.node) != .item_fn or
+                    syntax_tree.as(.item_fn, place.node).body == .none or
+                    end - start < 3 or
+                    tags[start] != .l_paren)
+                    return crate.fault(attr_place, .invalid_attribute, clause);
+                return crate.builtins.attributes.contracts.put(crate.a, attr_place, .{
+                    .ensures = ensures,
+                    .native = true,
+                });
             }
         }
         if (word == known(blaze) and segments.len == 2) {
-            if (removed.get(v.word(@backingInt(t.token(segments[1]))))) |instead| {
-                return c.fault(at, .invalid_attribute, instead);
+            if (removed.get(token_view.word(@backingInt(syntax_tree.token(segments[1]))))) |instead| {
+                return crate.fault(attr_place, .invalid_attribute, instead);
             }
         }
-        if (word == known(blaze) and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
+        if (word == known(blaze) and
+            segments.len >= 2 and
+            eq(token_view.word(@backingInt(syntax_tree.token(segments[1]))), "given"))
+        {
             if (path.global != .no or
                 segments.len != 2 or
                 attr.inner != .outer or
                 attr.is_unsafe != .no or
                 place.node == .none or
-                t.tag(place.node) != .item_trait)
-                return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");
-            if (out.given != null) return c.fault(at, .duplicate, "#[blaze::given]");
+                syntax_tree.tag(place.node) != .item_trait)
+                return crate.fault(attr_place, .invalid_attribute, "#[blaze::given] requires a trait");
+            if (out.given != null) return crate.fault(attr_place, .duplicate, "#[blaze::given]");
             const args = tags[start..end];
             if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
-                return c.fault(at, .invalid_attribute, "expected #[blaze::given(recipe)]");
-            out.given = meta.stringToEnum(Given, v.word(start + 1)) orelse
-                return c.fault(at, .invalid_attribute, "unknown given trait recipe");
-            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+                return crate.fault(attr_place, .invalid_attribute, "expected #[blaze::given(recipe)]");
+            out.given = meta.stringToEnum(Given, token_view.word(start + 1)) orelse
+                return crate.fault(attr_place, .invalid_attribute, "unknown given trait recipe");
+            return crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (c.options.edition.isBlaze() and
+        if (crate.options.edition.isBlaze() and
             path.global == .no and
             word == known(blaze) and
             segments.len == 2 and
-            eq(v.word(@backingInt(t.token(segments[1]))), "intercept"))
+            eq(token_view.word(@backingInt(syntax_tree.token(segments[1]))), "intercept"))
         {
             // `builtin/derive.zig` reads the argument and writes the impl.
             if (attr.inner != .outer or
                 attr.is_unsafe != .no or
                 place.node == .none or
-                t.tag(place.node) != .item_trait)
-                return c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
-            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+                syntax_tree.tag(place.node) != .item_trait)
+                return crate.fault(attr_place, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
+            return crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (c.options.edition == .blaze2027 and
+        if (crate.options.edition == .blaze2027 and
             word == known(blaze) and
             segments.len >= 2 and
-            eq(v.word(@backingInt(t.token(segments[1]))), "no"))
+            eq(token_view.word(@backingInt(syntax_tree.token(segments[1]))), "no"))
         {
             if (path.global != .no or
                 segments.len != 2 or
                 attr.inner != .outer or
                 attr.is_unsafe != .no or
                 place.node == .none or
-                (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))
-                return c.fault(at, .invalid_attribute, "#[blaze::no] requires a struct or enum");
+                (syntax_tree.tag(place.node) != .item_struct and syntax_tree.tag(place.node) != .item_enum))
+                return crate.fault(attr_place, .invalid_attribute, "#[blaze::no] requires a struct or enum");
             const args = tags[start..end];
             if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
-                return c.fault(at, .invalid_attribute, "expected one trait, as in #[blaze::no(Debug)]");
-            const trait = try c.intern(v.word(start + 1));
-            if (mem.findScalar(ids.Symbol, blocked.items, trait) != null) return c.fault(at, .duplicate, c.text(trait));
-            try blocked.append(c.scratch.allocator(), trait);
-            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+                return crate.fault(attr_place, .invalid_attribute, "expected one trait, as in #[blaze::no(Debug)]");
+            const trait = try crate.intern(token_view.word(start + 1));
+            if (mem.findScalar(ids.Symbol, blocked.items, trait) != null) {
+                return crate.fault(attr_place, .duplicate, crate.text(trait));
+            }
+            try blocked.append(crate.scratch.allocator(), trait);
+            return crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
         }
         if (word == known(blaze) and
             segments.len == 2 and
-            eq(v.word(@backingInt(t.token(segments[1]))), "tag") and
-            v.tokens.editionAt(start).isBlaze())
+            eq(token_view.word(@backingInt(syntax_tree.token(segments[1]))), "tag") and
+            token_view.tokens.editionAt(start).isBlaze())
         {
             if (path.global != .no or
                 attr.inner != .outer or
                 attr.is_unsafe != .no or
                 place.node == .none or
-                t.tag(place.node) != .variant)
-                return c.fault(at, .invalid_attribute, "#[blaze::tag] requires an enum variant");
-            if (out.variant_tag != null) return c.fault(at, .duplicate, "#[blaze::tag]");
+                syntax_tree.tag(place.node) != .variant)
+                return crate.fault(attr_place, .invalid_attribute, "#[blaze::tag] requires an enum variant");
+            if (out.variant_tag != null) return crate.fault(attr_place, .duplicate, "#[blaze::tag]");
             const args = tags[start..end];
             if (!((args.len == 3 and args[0] == .l_paren and args[2] == .r_paren) or
                 (args.len == 2 and args[0] == .eq)) or (args[1] != .str_lit and args[1] != .raw_str_lit))
-                return c.fault(at, .invalid_attribute, "#[blaze::tag] requires one string");
+                return crate.fault(attr_place, .invalid_attribute, "#[blaze::tag] requires one string");
             const value = lexer.unescapeStringLit(
-                c.a,
-                v.word(start + 1),
+                crate.a,
+                token_view.word(start + 1),
                 @fromBackingInt(@backingInt(args[1])),
             ) catch |err| switch (err) {
-                error.InvalidLiteral => return c.fault(at, .invalid_attribute, "invalid variant tag"),
+                error.InvalidLiteral => return crate.fault(attr_place, .invalid_attribute, "invalid variant tag"),
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            defer c.a.free(value);
-            out.variant_tag = try c.symbols.intern(value);
-            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+            defer crate.a.free(value);
+            out.variant_tag = try crate.symbols.intern(value);
+            return crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
         }
-        if (word == known(blaze) and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "literal")) {
+        if (word == known(blaze) and
+            segments.len >= 2 and
+            eq(token_view.word(@backingInt(syntax_tree.token(segments[1]))), "literal"))
+        {
             if (path.global != .no or
                 segments.len != 2 or
                 attr.inner != .outer or
                 attr.is_unsafe != .no or
                 start != end)
-                return c.fault(at, .invalid_attribute, "expected #[blaze::literal]");
-            if (place.node == .none or t.tag(place.node) != .item_fn)
-                return c.fault(at, .invalid_attribute, "#[blaze::literal] requires an inherent fn");
-            if (out.literal) return c.fault(at, .duplicate, "#[blaze::literal]");
+                return crate.fault(attr_place, .invalid_attribute, "expected #[blaze::literal]");
+            if (place.node == .none or syntax_tree.tag(place.node) != .item_fn)
+                return crate.fault(attr_place, .invalid_attribute, "#[blaze::literal] requires an inherent fn");
+            if (out.literal) return crate.fault(attr_place, .duplicate, "#[blaze::literal]");
             out.literal = true;
-            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+            return crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
         }
         const effect = if (path.global == .no and segments.len == 2 and word == known(blaze))
-            @import("../effect.zig").mark(v.word(@backingInt(t.token(segments[1]))))
+            @import("../effect.zig").mark(token_view.word(@backingInt(syntax_tree.token(segments[1]))))
         else
             null;
         // Sources written for the older compiler still opt in; the widths are always on.
@@ -618,60 +636,69 @@ fn inspect(
             attr.inner == .inner and
             segments.len == 2 and
             word == known(blaze) and
-            eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and
+            eq(token_view.word(@backingInt(syntax_tree.token(segments[1]))), "arbitrary_ints") and
             start == end;
         if (effect) |m| {
             const effects = @import("../effect.zig");
-            if (c.options.edition == .blaze2027 and effects.limit(m) != effects.all)
-                return c.fault(
-                    at,
+            if (crate.options.edition == .blaze2027 and effects.limit(m) != effects.all)
+                return crate.fault(
+                    attr_place,
                     .invalid_attribute,
                     "use blaze::limit with the forbidden effects, for example #[blaze::limit(alloc, panic)]",
                 );
             if (m == .limit or m == .may) {
-                const list = effects.arguments(c.symbols, v.tokens, attr.args, m) catch |err|
-                    return c.fault(at, .invalid_attribute, switch (err) {
+                const list = effects.arguments(crate.symbols, token_view.tokens, attr.args, m) catch |err|
+                    return crate.fault(attr_place, .invalid_attribute, switch (err) {
                         error.DuplicateEffect => "an effect may appear only once in this list",
                         error.UnknownEffect => "unknown effect in this list",
                         error.GapEffectArguments => "expected a list of effects such as (panic, alloc, block)",
                     });
-                if (m == .may and (attr.inner == .inner or t.tag(place.node) != .item_fn))
-                    return c.fault(at, .invalid_attribute, "#[blaze::may] requires a function");
+                if (m == .may and (attr.inner == .inner or syntax_tree.tag(place.node) != .item_fn))
+                    return crate.fault(attr_place, .invalid_attribute, "#[blaze::may] requires a function");
                 if (list.trust != null and attr.inner == .inner)
-                    return c.fault(at, .invalid_attribute, "a module limit must be checked");
+                    return crate.fault(attr_place, .invalid_attribute, "a module limit must be checked");
             }
-            if (m == .linear or m == .must_handle) c.obligations = true;
+            if (m == .linear or m == .must_handle) crate.obligations = true;
             if (m == .drop_with) {
-                if (out.lang != null) return c.fault(at, .duplicate, lang_word);
-                out.lang = try c.symbols.intern("drop_with");
+                if (out.lang != null) return crate.fault(attr_place, .duplicate, lang_word);
+                out.lang = try crate.symbols.intern("drop_with");
             }
-            try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (widths or isTool(word) or word == known(blaze) or c.builtins.attributes.tools.contains(name)) {
-            try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (c.proc(at) == null) {
-            try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
+            try crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
+        } else if (widths or isTool(word) or word == known(blaze) or crate.builtins.attributes.tools.contains(name)) {
+            try crate.record(.{ .buffer = attr_place.buffer, .node = attr.path }, .{ .res = .tool });
+        } else if (crate.proc(attr_place) == null) {
+            try unresolved(
+                crate,
+                place,
+                attr_place,
+                token_view.word(@backingInt(syntax_tree.token(segments[segments.len - 1]))),
+            );
         }
         return;
     }
-    if (word == known("rustc_intrinsic") and t.tag(place.node) == .item_fn) {
-        if (at.buffer != place.buffer) {
-            c.quotes = true;
+    if (word == known("rustc_intrinsic") and syntax_tree.tag(place.node) == .item_fn) {
+        if (attr_place.buffer != place.buffer) {
+            crate.quotes = true;
         } else {
-            const intrinsic = v.word(@backingInt(t.as(.item_fn, place.node).name));
-            if (eq(intrinsic, "blaze_code_of") or eq(intrinsic, "blaze_code_run")) c.quotes = true;
+            const intrinsic = token_view.word(@backingInt(syntax_tree.as(.item_fn, place.node).name));
+            if (eq(intrinsic, "blaze_code_of") or eq(intrinsic, "blaze_code_run")) crate.quotes = true;
         }
     }
     // What follows relies on it.
     const shapes = @import("shapes.zig");
-    if (eq(name, "link") and shapes.hostLink(v, start, end)) {
-        if (place.node == .none or c.ast(place.buffer).tag(place.node) != .item_foreign_mod)
-            return c.fault(at, .invalid_attribute, "host symbols require an extern block");
-        for (c.unkeyed.cfg.values) |fact| {
+    if (eq(name, "link") and shapes.hostLink(token_view, start, end)) {
+        if (place.node == .none or crate.ast(place.buffer).tag(place.node) != .item_foreign_mod)
+            return crate.fault(attr_place, .invalid_attribute, "host symbols require an extern block");
+        for (crate.unkeyed.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
-        } else return c.fault(at, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
-    } else if (shapes.check(v, name, start, end, &c.unchecked_lints)) |code| return c.fault(at, code, name);
+        } else return crate.fault(attr_place, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
+    } else if (shapes.check(token_view, name, start, end, &crate.unchecked_lints)) |code| {
+        return crate.fault(attr_place, code, name);
+    }
     const transparency = word == known("rustc_macro_transparency");
-    const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
+    const limit = word == known("recursion_limit") and
+        @backingInt(place.buffer) == 0 and
+        syntax_tree.tag(place.node) == .root;
     if (limit or
         transparency or
         word == known(path_word) or
@@ -681,45 +708,47 @@ fn inspect(
         word == known("export_name") or
         word == known("link_section"))
     {
-        if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
-        const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
-        if (r.end - r.start != 1 and !limit and !transparency and word != known(path_word)) {
+        if (end <= start or tags[start] != .eq) return crate.fault(attr_place, .invalid_attribute, name);
+        const ungrouped = (cfg.Range{ .start = start + 1, .end = end }).ungroup(token_view);
+        if (ungrouped.end - ungrouped.start != 1 and !limit and !transparency and word != known(path_word)) {
             out.deferred = true;
             return;
         }
-        if (r.end - r.start != 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit))
-            return c.fault(at, .invalid_attribute, name);
+        if (ungrouped.end - ungrouped.start != 1 or
+            (tags[ungrouped.start] != .str_lit and tags[ungrouped.start] != .raw_str_lit))
+            return crate.fault(attr_place, .invalid_attribute, name);
         const value = lexer.unescapeStringLit(
-            c.a,
-            v.word(r.start),
-            @fromBackingInt(@backingInt(tags[r.start])),
+            crate.a,
+            token_view.word(ungrouped.start),
+            @fromBackingInt(@backingInt(tags[ungrouped.start])),
         ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
+            error.InvalidLiteral => return crate.fault(attr_place, .invalid_attribute, name),
         };
         if (limit) {
-            const slot = &c.builtins.attributes.recursion_limit;
+            const slot = &crate.builtins.attributes.recursion_limit;
             if (slot.* == null) {
-                slot.* = std.fmt.parseUnsigned(usize, value, 10) catch return c.fault(at, .invalid_attribute, name);
+                slot.* = std.fmt.parseUnsigned(usize, value, 10) catch
+                    return crate.fault(attr_place, .invalid_attribute, name);
             }
         } else if (transparency) {
-            if (out.transparency != null) return c.fault(at, .duplicate, name);
+            if (out.transparency != null) return crate.fault(attr_place, .duplicate, name);
             out.transparency = meta.stringToEnum(Transparency, value).?;
         } else if (word == known(path_word)) {
-            if (out.path != null) return c.fault(at, .duplicate, name);
+            if (out.path != null) return crate.fault(attr_place, .duplicate, name);
             out.path = value;
         } else if (word == known("link_name")) {
-            if (out.link_name == null) out.link_name = try c.symbols.intern(value);
+            if (out.link_name == null) out.link_name = try crate.symbols.intern(value);
         } else if (word == known("export_name")) {
-            if (value.len == 0) return c.fault(at, .invalid_attribute, name);
-            if (out.export_name == null) out.export_name = try c.symbols.intern(value);
+            if (value.len == 0) return crate.fault(attr_place, .invalid_attribute, name);
+            if (out.export_name == null) out.export_name = try crate.symbols.intern(value);
         } else if (word == known("link_section")) {
-            if (value.len == 0) return c.fault(at, .invalid_attribute, name);
-            if (out.link_section == null) out.link_section = try c.symbols.intern(value);
+            if (value.len == 0) return crate.fault(attr_place, .invalid_attribute, name);
+            if (out.link_section == null) out.link_section = try crate.symbols.intern(value);
         } else {
             const slot = if (word == known(lang_word)) &out.lang else &out.diagnostic;
-            if (slot.* != null) return c.fault(at, .duplicate, name);
-            slot.* = try c.symbols.intern(value);
+            if (slot.* != null) return crate.fault(attr_place, .duplicate, name);
+            slot.* = try crate.symbols.intern(value);
         }
         return;
     }
@@ -734,15 +763,19 @@ fn inspect(
         out.stability = .{ .stable = null };
         var i = start + 1;
         while (i + 2 < end) : (i += 1) {
-            if (tags[i + 1] != .eq or !eq(v.word(i), "since")) continue;
+            if (tags[i + 1] != .eq or !eq(token_view.word(i), "since")) continue;
             const first = i + 2;
-            const last = if (tags[first] == .open_none) v.mate(first) else first;
-            const r = (cfg.Range{ .start = first, .end = last + 1 }).ungroup(v);
-            if (r.end != r.start + 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit)) break;
+            const last = if (tags[first] == .open_none) token_view.mate(first) else first;
+            const ungrouped = (cfg.Range{ .start = first, .end = last + 1 }).ungroup(token_view);
+            if (ungrouped.end != ungrouped.start + 1 or
+                (tags[ungrouped.start] != .str_lit and tags[ungrouped.start] != .raw_str_lit))
+            {
+                break;
+            }
             const value = lexer.unescapeStringLit(
-                c.scratch.allocator(),
-                v.word(r.start),
-                @fromBackingInt(@backingInt(tags[r.start])),
+                crate.scratch.allocator(),
+                token_view.word(ungrouped.start),
+                @fromBackingInt(@backingInt(tags[ungrouped.start])),
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidLiteral => break,
@@ -755,32 +788,36 @@ fn inspect(
     if (word == known("unstable") or word == known("feature")) {
         var i = start + 1;
         if (word == known("feature")) {
-            while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try out.features.append(c.a, v.tokens.text.at(i));
+            while (i < end - 1) : (i += 1) {
+                if (tt.ident(tags[i])) try out.features.append(crate.a, token_view.tokens.text.at(i));
+            }
             return;
         }
         while (i + 2 < end) : (i += 1) {
-            if (v.tokens.text.at(i) == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
-                out.stability = .{ .unstable = try c.symbols.intern(mem.trim(u8, v.word(i + 2), "\"")) };
+            if (token_view.tokens.text.at(i) == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
+                out.stability = .{ .unstable = try crate.symbols.intern(mem.trim(u8, token_view.word(i + 2), "\"")) };
                 return;
             }
         }
-        return c.fault(at, .invalid_attribute, name);
+        return crate.fault(attr_place, .invalid_attribute, name);
     }
     if (word == known("rustc_builtin_macro")) {
-        out.builtin = if (start == end) .empty else try c.symbols.intern(v.word(start + 1));
+        out.builtin = if (start == end) .empty else try crate.symbols.intern(token_view.word(start + 1));
         return;
     }
-    if (word == known("register_tool") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root) {
+    if (word == known("register_tool") and @backingInt(place.buffer) == 0 and syntax_tree.tag(place.node) == .root) {
         var i = start + 1;
-        while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try c.builtins.attributes.tools.put(c.a, v.word(i), {});
+        while (i < end - 1) : (i += 1) {
+            if (tt.ident(tags[i])) try crate.builtins.attributes.tools.put(crate.a, token_view.word(i), {});
+        }
         return;
     }
     if (word == known(macro_use_word) or word == known(macro_export_word) or word == known("macro_escape")) {
-        _ = try c.macroRefused(at, v, @backingInt(t.token(segments[0])), null, false);
+        _ = try crate.macroRefused(attr_place, token_view, @backingInt(syntax_tree.token(segments[0])), null, false);
     }
     // The old spelling of macro_use on a module; it never took arguments.
     if (word == known("macro_escape")) {
-        if (start != end) return c.fault(at, .invalid_attribute, name);
+        if (start != end) return crate.fault(attr_place, .invalid_attribute, name);
         out.macro_use = true;
         return;
     }
@@ -790,13 +827,15 @@ fn inspect(
                 out.macro_use = true;
                 return;
             }
-            const target = c.ast(place.buffer).tag(place.node);
+            const target = crate.ast(place.buffer).tag(place.node);
             // Only warned about elsewhere.
             if (target != .item_extern_crate and target != .item_mod) return;
-            if (target == .item_mod) return c.fault(at, .invalid_attribute, name);
+            if (target == .item_mod) return crate.fault(attr_place, .invalid_attribute, name);
             var i = start + 1;
             while (i < end - 1) : (i += 1) {
-                if (tt.ident(tags[i])) try out.macro_names.append(c.a, try c.symbols.intern(v.word(i)));
+                if (tt.ident(tags[i])) {
+                    try out.macro_names.append(crate.a, try crate.symbols.intern(token_view.word(i)));
+                }
             }
             return;
         }
@@ -805,21 +844,21 @@ fn inspect(
         if (out.macro_export and
             word == known(macro_export_word) and
             tags[start] == .l_paren and
-            v.mate(start) == end - 1)
+            token_view.mate(start) == end - 1)
         {
             if (end - start == 2) return;
             if ((end - start == 3 or (end - start == 4 and tags[start + 2] == .comma)) and
-                eq(v.word(start + 1), "local_inner_macros"))
+                eq(token_view.word(start + 1), "local_inner_macros"))
             {
                 out.local_inner_macros = true;
                 return;
             }
         }
-        try c.fault(at, .gap, name);
+        try crate.fault(attr_place, .gap, name);
         return;
     }
     if (word == known("proc_macro") or word == known("proc_macro_attribute") or word == known("proc_macro_derive")) {
-        if (out.procedural != null) return c.fault(at, .duplicate, name);
+        if (out.procedural != null) return crate.fault(attr_place, .duplicate, name);
         if (word != known("proc_macro_derive")) {
             out.procedural = if (word == known("proc_macro")) .function else .attribute;
             return;
@@ -828,14 +867,17 @@ fn inspect(
         var i = start + 2;
         // `, attributes(` stands before them.
         while (i < end - 1) : (i += 1) {
-            if (tt.ident(tags[i]) and i > start + 3) try helpers.append(c.a, v.tokens.text.at(i));
+            if (tt.ident(tags[i]) and i > start + 3) try helpers.append(crate.a, token_view.tokens.text.at(i));
         }
-        out.procedural = .{ .derive = .{ .name = try c.symbols.intern(v.word(start + 1)), .helpers = helpers.items } };
+        out.procedural = .{ .derive = .{
+            .name = try crate.symbols.intern(token_view.word(start + 1)),
+            .helpers = helpers.items,
+        } };
         return;
     }
-    if (isInert(name) or c.proc(at) != null) return;
+    if (isInert(name) or crate.proc(attr_place) != null) return;
     if (@import("builtin.zig").deferred(name)) return;
-    try unresolved(c, place, at, name);
+    try unresolved(crate, place, attr_place, name);
 }
 
 fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {

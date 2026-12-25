@@ -290,24 +290,24 @@ pub fn merge3<'a, A: Allocator + Copy>(
     let mut regions: Vec<MergeRegion<'a, A>, A> = Vec::new_in(alloc);
     let mut conflict_count = 0usize;
     let mut base_cursor = 0usize;
-    let mut oi = 0usize;
+    let mut ours_idx = 0usize;
     let mut ti = 0usize;
 
-    while oi < ours_spans.len() || ti < theirs_spans.len() {
-        let next_o = ours_spans.get(oi).copied();
+    while ours_idx < ours_spans.len() || ti < theirs_spans.len() {
+        let next_o = ours_spans.get(ours_idx).copied();
         let next_t = theirs_spans.get(ti).copied();
 
         let (win_start, mut win_end, o_start, mut o_end, t_start, mut t_end) =
             match (next_o, next_t) {
                 (Some(o), Some(t)) => {
                     if o.base_start <= t.base_start {
-                        (o.base_start, o.base_end, oi, oi + 1, ti, ti)
+                        (o.base_start, o.base_end, ours_idx, ours_idx + 1, ti, ti)
                     } else {
-                        (t.base_start, t.base_end, oi, oi, ti, ti + 1)
+                        (t.base_start, t.base_end, ours_idx, ours_idx, ti, ti + 1)
                     }
                 }
-                (Some(o), None) => (o.base_start, o.base_end, oi, oi + 1, ti, ti),
-                (None, Some(t)) => (t.base_start, t.base_end, oi, oi, ti, ti + 1),
+                (Some(o), None) => (o.base_start, o.base_end, ours_idx, ours_idx + 1, ti, ti),
+                (None, Some(t)) => (t.base_start, t.base_end, ours_idx, ours_idx, ti, ti + 1),
                 (None, None) => break,
             };
 
@@ -399,7 +399,7 @@ pub fn merge3<'a, A: Allocator + Copy>(
         }
 
         base_cursor = win_end;
-        oi = o_end;
+        ours_idx = o_end;
         ti = t_end;
     }
 

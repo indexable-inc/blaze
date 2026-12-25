@@ -572,45 +572,47 @@ pub fn Solver(comptime Q: type) type {
             };
         }
 
-        fn search(s: *Self, input: Term) anyerror!Result {
-            const g = if (input.isLocal()) try s.table.resolve(input) else input;
-            const global = !g.isLocal() and !s.env.isLocal();
-            const k = s.sharedKey(.answer, g);
-            const rejected = k | (1 << 63);
+        fn search(self: *Self, input: Term) anyerror!Result {
+            const resolved_goal = if (input.isLocal()) try self.table.resolve(input) else input;
+            const global = !resolved_goal.isLocal() and !self.env.isLocal();
+            const cache_key = self.sharedKey(.answer, resolved_goal);
+            const rejected = cache_key | (1 << 63);
             if (global) {
-                const hit = s.cache.slot(k).load(.monotonic);
-                if (hit == k or hit == k | regional_bit or hit == rejected) s.cache.met(s.q, .slots, s.cache.slotAt(k));
-                if (hit == k or hit == k | regional_bit) {
-                    if (hit != k) try s.ignored(g);
+                const hit = self.cache.slot(cache_key).load(.monotonic);
+                if (hit == cache_key or hit == cache_key | regional_bit or hit == rejected) {
+                    self.cache.met(self.q, .slots, self.cache.slotAt(cache_key));
+                }
+                if (hit == cache_key or hit == cache_key | regional_bit) {
+                    if (hit != cache_key) try self.ignored(resolved_goal);
                     return yes;
                 }
-                if (hit == rejected) return no(g);
+                if (hit == rejected) return no(resolved_goal);
             }
-            if (s.depth == 0) {
-                s.remaining = s.goal_limit;
-                try s.table.newSearch();
-                s.low = settled;
-                s.turns = 0;
+            if (self.depth == 0) {
+                self.remaining = self.goal_limit;
+                try self.table.newSearch();
+                self.low = settled;
+                self.turns = 0;
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
-            const again: ?Term = if (global) g else try s.answerKey(g);
-            if (again) |k2| {
-                if (s.table.proof(k2)) |found| {
-                    if (try s.same(k2, found.goal, g)) {
-                        recording.met(s.q, found.origin);
-                        try s.table.oweAgain(found);
-                        s.regional = s.regional or found.regional;
+            const again: ?Term = if (global) resolved_goal else try self.answerKey(resolved_goal);
+            if (again) |table_key| {
+                if (self.table.proof(table_key)) |found| {
+                    if (try self.same(table_key, found.goal, resolved_goal)) {
+                        recording.met(self.q, found.origin);
+                        try self.table.oweAgain(found);
+                        self.regional = self.regional or found.regional;
                         return yes;
                     }
                 }
             }
-            if (again) |k2| {
-                if (s.table.answer(k2)) |found| {
-                    if (found.status != .yes or try s.same(k2, found.goal, g)) {
-                        recording.met(s.q, found.origin);
-                        try s.askedAbout(found.reads);
-                        s.regional = s.regional or found.regional;
+            if (again) |table_key| {
+                if (self.table.answer(table_key)) |found| {
+                    if (found.status != .yes or try self.same(table_key, found.goal, resolved_goal)) {
+                        recording.met(self.q, found.origin);
+                        try self.askedAbout(found.reads);
+                        self.regional = self.regional or found.regional;
                         return switch (found.status) {
                             .yes => yes,
                             .no => .{ .status = .no, .failed = found.failed },
@@ -619,72 +621,74 @@ pub fn Solver(comptime Q: type) type {
                     }
                 }
             }
-            if (comptime @hasField(@TypeOf(s.q.*), "deepest")) s.q.deepest = @max(s.q.deepest, s.depth - s.rewritten);
-            if (s.depth - s.rewritten >= s.limit or s.depth >= nesting.limit) {
-                s.cut = true;
-                return overflow(g);
+            if (comptime @hasField(@TypeOf(self.q.*), "deepest")) {
+                self.q.deepest = @max(self.q.deepest, self.depth - self.rewritten);
             }
-            const key = if (g.isLocal()) blk: {
-                var c: Canonical = .{ .ts = s.ts };
-                defer c.ids.deinit(s.ts.allocator());
-                break :blk try c.visit(g);
-            } else g;
+            if (self.depth - self.rewritten >= self.limit or self.depth >= nesting.limit) {
+                self.cut = true;
+                return overflow(resolved_goal);
+            }
+            const key = if (resolved_goal.isLocal()) blk: {
+                var c: Canonical = .{ .ts = self.ts };
+                defer c.ids.deinit(self.ts.allocator());
+                break :blk try c.visit(resolved_goal);
+            } else resolved_goal;
             // A placeholder belongs to a binder that ends with the trial.
-            const open = again != null and !s.ts.flags(g).has_placeholder;
+            const open = again != null and !self.ts.flags(resolved_goal).has_placeholder;
             const shared = open and !global;
             // An adapter with a closure asks for the parser inside it once per condition. A trial that is undone
             // forgets `answers`, and without these the work doubles with every adapter. One about a closure of this
             // body needs them even without a variable: no search after this one has its answer.
             const own = open and
-                s.table.loops.items.items.len == 0 and
-                (!global or s.table.closures.count() + s.table.coroutines.count() != 0);
-            const view: infer.View = .{ .env = if (s.env.isLocal()) null else s.env, .cache = s.cache };
-            const own_key = if (own) try s.ownForm(g, g) else g;
+                self.table.loops.items.items.len == 0 and
+                (!global or self.table.closures.count() + self.table.coroutines.count() != 0);
+            const view: infer.View = .{ .env = if (self.env.isLocal()) null else self.env, .cache = self.cache };
+            const own_key = if (own) try self.ownForm(resolved_goal, resolved_goal) else resolved_goal;
             if (shared) {
-                if (s.table.form(key, view)) |found| {
-                    recording.met(s.q, found.origin);
+                if (self.table.form(key, view)) |found| {
+                    recording.met(self.q, found.origin);
                     return switch (found.status) {
                         .yes => yes,
-                        .no => no(g),
+                        .no => no(resolved_goal),
                         .ambiguous => ambiguous,
                     };
                 }
             }
             if (own) {
-                if (s.table.localForm(own_key, view)) |found| {
-                    if (found.goal == own_key or try s.replay(g, found.goal)) {
-                        recording.met(s.q, found.origin);
-                        try s.askedAbout(found.reads);
+                if (self.table.localForm(own_key, view)) |found| {
+                    if (found.goal == own_key or try self.replay(resolved_goal, found.goal)) {
+                        recording.met(self.q, found.origin);
+                        try self.askedAbout(found.reads);
                         if (found.regional) {
-                            s.regional = true;
-                            if (s.depth == 0) try s.oweGoal(g, !found.inner);
+                            self.regional = true;
+                            if (self.depth == 0) try self.oweGoal(resolved_goal, !found.inner);
                         }
                         return switch (found.status) {
                             .yes => yes,
-                            .no => no(g),
+                            .no => no(resolved_goal),
                             .ambiguous => ambiguous,
                         };
                     }
                 }
             }
-            const version = s.table.version.id;
-            if (own and s.stuck.count() != 0) {
-                if (s.stuck.get(own_key)) |found| {
-                    if (found.version == version and s.unknownAbove()) {
-                        s.cycles +%= 1;
-                        s.turns |= found.turns;
-                        recording.met(s.q, found.origin);
-                        try s.askedAbout(found.reads);
+            const version = self.table.version.id;
+            if (own and self.stuck.count() != 0) {
+                if (self.stuck.get(own_key)) |found| {
+                    if (found.version == version and self.unknownAbove()) {
+                        self.cycles +%= 1;
+                        self.turns |= found.turns;
+                        recording.met(self.q, found.origin);
+                        try self.askedAbout(found.reads);
                         return ambiguous;
                     }
                 }
             }
             // Of its own: the answer is kept for others, who read no more than it did.
-            const making: Making = .start(s.q, s.cache);
+            const making: Making = .start(self.q, self.cache);
             defer making.end();
-            const cycle: Cycle = switch (s.ts.get(g)) {
+            const cycle: Cycle = switch (self.ts.get(resolved_goal)) {
                 .is_trait => |p| blk: {
-                    const f = (try s.q.trait(p.trait)).flags;
+                    const f = (try self.q.trait(p.trait)).flags;
                     break :blk if (p.polarity == .positive and (f.auto or f.coinductive)) .holds else .fails;
                 },
                 .is_projection => .passes,
@@ -693,9 +697,9 @@ pub fn Solver(comptime Q: type) type {
             var all = cycle == .holds;
             var guarded = false;
             // From here up, a cycle back to a goal proves it.
-            var proves = s.depth;
-            var i = s.depth;
-            var next = s.stack;
+            var proves = self.depth;
+            var i = self.depth;
+            var next = self.stack;
             while (next) |above| : (next = above.above) {
                 i -= 1;
                 all = all and above.cycle != .fails;
@@ -703,212 +707,217 @@ pub fn Solver(comptime Q: type) type {
                 if (above.key == key) {
                     // Going round again ends at the trait goal in between.
                     if (cycle == .passes and guarded) break;
-                    s.cycles +%= 1;
+                    self.cycles +%= 1;
                     // A repeated field goal can close through e.g. Box<T>. The
                     // written impl search must have finished before this edge.
-                    if ((all or above.fields) and !g.isLocal() and !s.env.isLocal()) {
-                        s.low = @min(s.low, i);
+                    if ((all or above.fields) and !resolved_goal.isLocal() and !self.env.isLocal()) {
+                        self.low = @min(self.low, i);
                         return yes;
                     }
-                    s.turns |= bit(i);
+                    self.turns |= bit(i);
                     return ambiguous;
                 }
                 guarded = guarded or above.cycle == .holds;
             }
             if (global and cycle == .holds) {
-                if (s.held.get(g)) |known| {
+                if (self.held.get(resolved_goal)) |known| {
                     if (known.low >= proves) {
-                        s.cycles +%= 1;
-                        s.low = @min(s.low, known.low);
-                        recording.met(s.q, known.origin);
-                        try s.askedAbout(known.reads);
-                        s.regional = s.regional or known.regional;
+                        self.cycles +%= 1;
+                        self.low = @min(self.low, known.low);
+                        recording.met(self.q, known.origin);
+                        try self.askedAbout(known.reads);
+                        self.regional = self.regional or known.regional;
                         return yes;
                     }
                 }
             }
             // Only a goal that opens is work: an answer that is there costs nothing.
-            if (s.remaining == 0) {
-                s.cut = true;
-                return overflow(g);
+            if (self.remaining == 0) {
+                self.cut = true;
+                return overflow(resolved_goal);
             }
-            s.remaining -= 1;
-            const above_asked = s.asked;
-            s.asked = .none;
+            self.remaining -= 1;
+            const above_asked = self.asked;
+            self.asked = .none;
             // Without room for the set it depends on more than one can say.
-            defer s.asked = s.table.learned.join(s.table.a, s.asked, above_asked) catch .unknown;
-            const before = s.cycles;
-            const place = s.depth;
-            const below = s.low;
-            s.low = settled;
-            defer s.low = @min(s.low, below);
-            const others = s.turns;
-            s.turns = 0;
-            defer s.turns |= others;
-            defer if (s.trials.count() != 0) s.finish(place);
+            defer self.asked = self.table.learned.join(self.table.a, self.asked, above_asked) catch .unknown;
+            const before = self.cycles;
+            const place = self.depth;
+            const below = self.low;
+            self.low = settled;
+            defer self.low = @min(self.low, below);
+            const others = self.turns;
+            self.turns = 0;
+            defer self.turns |= others;
+            defer if (self.trials.count() != 0) self.finish(place);
             // What this goal waits for, once it is known to have no answer until then.
             var waits: ?u128 = null;
-            defer if (s.stuck.count() != 0) s.unstick(place, version, waits);
-            const inside = s.held.count();
-            errdefer s.held.shrinkRetainingCapacity(inside);
-            defer if (place == 0) s.held.clearAndFree(s.table.a);
-            var frame: Frame = .{ .key = key, .cycle = cycle, .above = s.stack };
-            s.stack = &frame;
-            s.depth += 1;
+            defer if (self.stuck.count() != 0) self.unstick(place, version, waits);
+            const inside = self.held.count();
+            errdefer self.held.shrinkRetainingCapacity(inside);
+            defer if (place == 0) self.held.clearAndFree(self.table.a);
+            var frame: Frame = .{ .key = key, .cycle = cycle, .above = self.stack };
+            self.stack = &frame;
+            self.depth += 1;
             defer {
-                s.stack = frame.above;
-                s.depth -= 1;
+                self.stack = frame.above;
+                self.depth -= 1;
             }
-            const snap = s.table.snapshot();
-            errdefer s.table.rollback(snap);
+            const snap = self.table.snapshot();
+            errdefer self.table.rollback(snap);
             if (comptime @import("builtin").is_test) {
-                _ = s.cache.proofs.fetchAdd(1, .monotonic);
-                if (s.depth == 1) _ = s.cache.evaluations.fetchAdd(1, .monotonic);
+                _ = self.cache.proofs.fetchAdd(1, .monotonic);
+                if (self.depth == 1) _ = self.cache.evaluations.fetchAdd(1, .monotonic);
             }
-            const outside = s.regional;
-            s.regional = false;
-            s.uniform = false;
-            defer s.regional = s.regional or outside;
-            const closed_goal = s.concrete(g);
-            const stated = closed_goal and try bounds.stated(s, g);
+            const outside = self.regional;
+            self.regional = false;
+            self.uniform = false;
+            defer self.regional = self.regional or outside;
+            const closed_goal = self.concrete(resolved_goal);
+            const stated = closed_goal and try bounds.stated(self, resolved_goal);
             const last = closed_goal and !stated;
-            const impls = if (last) s.table.snapshot() else undefined;
-            var result = (if (stated) s.inScope(g) else s.evaluate(g, !last)) catch |err| switch (err) {
-                error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
+            const impls = if (last) self.table.snapshot() else undefined;
+            var result = (if (stated)
+                self.inScope(resolved_goal)
+            else
+                self.evaluate(resolved_goal, !last)) catch |err| switch (err) {
+                error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(resolved_goal),
                 else => {
-                    if (last) s.table.rollback(impls);
+                    if (last) self.table.rollback(impls);
                     return err;
                 },
             };
             if (last) {
-                if (result.status == .yes) s.table.commit(impls) else {
-                    s.table.rollback(impls);
+                if (result.status == .yes) self.table.commit(impls) else {
+                    self.table.rollback(impls);
                     const found = bounds.search(
-                        s,
-                        g,
-                        s.table.shallow(try bounds.subject(s, g)),
+                        self,
+                        resolved_goal,
+                        self.table.shallow(try bounds.subject(self, resolved_goal)),
                     ) catch |err| switch (err) {
-                        error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
+                        error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(resolved_goal),
                         else => return err,
                     };
                     if (found) |f| {
                         if (f.status == .yes or f.status == .overflow) {
-                            s.uniform = false;
+                            self.uniform = false;
                             result = f;
                         }
                     }
                 }
             }
-            const inner = s.regional;
-            const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
-            s.regional = regional;
-            const independent = s.asked == .none;
+            const inner = self.regional;
+            const regional = result.status == .yes and (inner or (!self.uniform and self.sensitive(resolved_goal)));
+            self.regional = regional;
+            const independent = self.asked == .none;
             // The cache has no room for a debt, so a proof that owes one runs again.
-            const indebted = s.table.owed.items.len != snap.owed;
+            const indebted = self.table.owed.items.len != snap.owed;
             // An answer may be kept only if it needs no goal that is still open above this one. `low` and `turns` name
             // every goal that something below came back to: `low` where the cycle proved it, `turns` where it did not.
             // If none is above this goal, then neither a yes nor a no can change with who asks: asked alone, the same
             // cycles end at the same goals. What was asked on the way is not closed by this, and has its own test here.
             const own_bit = if (place <= shared_bit) bit(place) else 0;
-            const closed = s.low >= place and s.turns & ~own_bit == 0;
+            const closed = self.low >= place and self.turns & ~own_bit == 0;
             if (result.status != .yes) {
-                s.held.shrinkRetainingCapacity(inside);
+                self.held.shrinkRetainingCapacity(inside);
                 // The next goal at this depth is another one.
-                if (s.low >= place) s.low = settled;
-            } else if (s.low >= place) {
+                if (self.low >= place) self.low = settled;
+            } else if (self.low >= place) {
                 // Nothing below is open, so what rested on this goal holds too.
-                for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| {
+                for (self.held.keys()[inside..], self.held.values()[inside..]) |held, by| {
                     if (by.reads == .none and !indebted) {
-                        const slot = s.sharedKey(.answer, held);
-                        s.store(slot, if (by.regional or regional) slot | regional_bit else slot);
+                        const slot = self.sharedKey(.answer, held);
+                        self.store(slot, if (by.regional or regional) slot | regional_bit else slot);
                     }
                 }
-                s.held.shrinkRetainingCapacity(inside);
-                s.low = settled;
+                self.held.shrinkRetainingCapacity(inside);
+                self.low = settled;
             } else {
-                for (s.held.values()[inside..]) |*by| {
-                    by.low = @min(by.low, s.low);
+                for (self.held.values()[inside..]) |*by| {
+                    by.low = @min(by.low, self.low);
                     by.regional = by.regional or regional;
                 }
                 if (global and cycle == .holds and !indebted) {
                     // One that is there could not be used here, but still can where it was found.
-                    const kept = try s.held.getOrPut(s.table.a, g);
+                    const kept = try self.held.getOrPut(self.table.a, resolved_goal);
                     if (!kept.found_existing) {
                         kept.value_ptr.* = .{
-                            .origin = recording.origin(s.q),
-                            .low = s.low,
+                            .origin = recording.origin(self.q),
+                            .low = self.low,
                             .regional = regional,
-                            .reads = s.asked,
+                            .reads = self.asked,
                         };
                     }
                 }
             }
-            s.turns &= ~own_bit;
+            self.turns &= ~own_bit;
             // Without a cycle the table keeps the answer, and what asked can be kept too.
-            if (own and result.status == .ambiguous and s.low == settled and before != s.cycles) {
-                waits = s.turns;
-                try s.stuck.put(s.table.a, own_key, .{
-                    .origin = recording.origin(s.q),
-                    .turns = s.turns,
+            if (own and result.status == .ambiguous and self.low == settled and before != self.cycles) {
+                waits = self.turns;
+                try self.stuck.put(self.table.a, own_key, .{
+                    .origin = recording.origin(self.q),
+                    .turns = self.turns,
                     .version = version,
-                    .reads = s.asked,
+                    .reads = self.asked,
                 });
             }
             // Without an answer nothing is kept: a coinductive goal above may still give one.
             if (closed) switch (result.status) {
-                .yes, .no => s.cycles = before,
+                .yes, .no => self.cycles = before,
                 .ambiguous, .overflow => {},
             };
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
-                if (global and (before == s.cycles or s.depth == 1)) s.store(k, if (regional) k | regional_bit else k);
+                if (global and (before == self.cycles or self.depth == 1)) {
+                    self.store(cache_key, if (regional) cache_key | regional_bit else cache_key);
+                }
             }
             if (global and
                 independent and
-                before == s.cycles and
+                before == self.cycles and
                 result.status == .no and
-                result.failed == g and
+                result.failed == resolved_goal and
                 result.field == null)
-                s.store(k, rejected);
+                self.store(cache_key, rejected);
             if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
                     if (f.isLocal()) {
-                        result.failed = g;
+                        result.failed = resolved_goal;
                         result.field = null;
                     }
                 }
-                if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
-            } else s.table.commit(snap);
-            if (regional and s.depth == 1) try s.oweGoal(g, !inner);
+                if (indebted and result.status == .yes) try self.keepOwed(snap) else self.table.rollback(snap);
+            } else self.table.commit(snap);
+            if (regional and self.depth == 1) try self.oweGoal(resolved_goal, !inner);
             // A cached rejection has no room for the offending field.
             if (result.field != null) return result;
             // What every search shares needs no copy here.
             if (global and
                 independent and
                 !indebted and
-                before == s.cycles and
-                (result.status == .yes or result.failed == g))
+                before == self.cycles and
+                (result.status == .yes or result.failed == resolved_goal))
             {
                 return result;
             }
-            if (again) |k2| {
-                if (before == s.cycles) {
+            if (again) |table_key| {
+                if (before == self.cycles) {
                     const status: @FieldType(infer.Answer, "status") = switch (result.status) {
                         .yes => .yes,
                         .no => .no,
                         .ambiguous => .ambiguous,
                         .overflow => return result,
                     };
-                    const goal = if (status == .yes) try s.table.resolve(g) else g;
-                    if (shared and independent and !indebted and !regional and goal == g) {
-                        try s.table.rememberForm(key, status, view, recording.origin(s.q));
+                    const goal = if (status == .yes) try self.table.resolve(resolved_goal) else resolved_goal;
+                    if (shared and independent and !indebted and !regional and goal == resolved_goal) {
+                        try self.table.rememberForm(key, status, view, recording.origin(self.q));
                     } else {
-                        if (own and !indebted and version == s.table.version.id)
-                            try s.table.rememberLocalForm(own_key, .{
-                                .origin = recording.origin(s.q),
-                                .goal = try s.ownForm(g, goal),
+                        if (own and !indebted and version == self.table.version.id)
+                            try self.table.rememberLocalForm(own_key, .{
+                                .origin = recording.origin(self.q),
+                                .goal = try self.ownForm(resolved_goal, goal),
                                 .status = status,
-                                .reads = s.asked,
+                                .reads = self.asked,
                                 .regional = regional,
                                 .inner = inner,
                                 .view = view,
@@ -916,17 +925,23 @@ pub fn Solver(comptime Q: type) type {
                         if (!(indebted and
                             independent and
                             status == .yes and
-                            !s.env.isLocal() and
-                            try s.table.rememberProof(k2, goal, regional, snap.owed, recording.origin(s.q))))
+                            !self.env.isLocal() and
+                            try self.table.rememberProof(
+                                table_key,
+                                goal,
+                                regional,
+                                snap.owed,
+                                recording.origin(self.q),
+                            )))
                         {
-                            try s.table.remember(.{
-                                .origin = recording.origin(s.q),
-                                .key = k2,
+                            try self.table.remember(.{
+                                .origin = recording.origin(self.q),
+                                .key = table_key,
                                 .goal = goal,
                                 .failed = result.failed,
                                 .status = status,
                                 .regional = regional,
-                                .reads = s.asked,
+                                .reads = self.asked,
                             });
                         }
                     }
@@ -1151,219 +1166,250 @@ pub fn Solver(comptime Q: type) type {
         }
 
         /// `in_scope`: ask the bounds in scope too.
-        fn evaluate(s: *Self, input: Term, in_scope: bool) anyerror!Result {
-            const ts = s.ts;
-            const g = try instantiate(s, input, true);
-            if (ts.flags(g).has_err) return yes;
-            var kind = ts.get(g);
+        fn evaluate(solver: *Self, input: Term, in_scope: bool) anyerror!Result {
+            const terms = solver.ts;
+            const goal = try instantiate(solver, input, true);
+            if (terms.flags(goal).has_err) return yes;
+            var kind = terms.get(goal);
             const args = switch (kind) {
-                inline .is_trait, .is_projection => |p| p.args,
-                inline .outlives_region, .outlives_ty => |p, tag| {
+                inline .is_trait, .is_projection => |predicate| predicate.args,
+                inline .outlives_region, .outlives_ty => |predicate, tag| {
                     // Nobody would learn of this debt: callers record it with its declaration.
-                    const subject = if (tag == .outlives_ty) p.ty else p.a;
-                    const bound = if (tag == .outlives_ty) p.region else p.b;
-                    return switch (try outlives.judge(ts, s.q, s.env, {}, subject, bound)) {
+                    const subject = if (tag == .outlives_ty) predicate.ty else predicate.a;
+                    const bound = if (tag == .outlives_ty) predicate.region else predicate.b;
+                    return switch (try outlives.judge(terms, solver.q, solver.env, {}, subject, bound)) {
                         .proved => yes,
-                        .open => if (ts.tag(bound) == .re_infer or ts.tag(subject) == .re_infer) yes else ambiguous,
+                        .open => if (terms.tag(bound) == .re_infer or terms.tag(subject) == .re_infer)
+                            yes
+                        else
+                            ambiguous,
                         .owed => error.RegionObligation,
                     };
                 },
-                .each_field => return @import("../members.zig").checkFields(s, g, null),
-                .const_holds => |p| {
+                .each_field => return @import("../members.zig").checkFields(solver, goal, null),
+                .const_holds => |predicate| {
                     // Inside the declaring item the condition is a premise.
-                    for (ts.items(s.env)) |entry| if (entry.term() == g) return yes;
-                    const flags = ts.flags(p.value);
+                    for (terms.items(solver.env)) |entry| if (entry.term() == goal) return yes;
+                    const flags = terms.flags(predicate.value);
                     if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
-                    const value = try @import("constant.zig").value(s.q, p.value, ts) orelse return ambiguous;
-                    const k = ts.get(value);
+                    const value = try @import("constant.zig").value(solver.q, predicate.value, terms) orelse
+                        return ambiguous;
+                    const k = terms.get(value);
                     if (k != .ct_int or k.ct_int.ty != ty.Term.bool) return error.InvalidConstCondition;
                     const x = k.ct_int;
-                    return if (x.w0 == 1 and x.w1 | x.w2 | x.w3 == 0) yes else no(g);
+                    return if (x.w0 == 1 and x.w1 | x.w2 | x.w3 == 0) yes else no(goal);
                 },
-                .const_has_type => |p| return switch (ts.get(p.value)) {
-                    inline .ct_int, .ct_tree => |v| if (try eq(s.table, v.ty, p.ty)) yes else no(g),
+                .const_has_type => |predicate| return switch (terms.get(predicate.value)) {
+                    inline .ct_int, .ct_tree => |v| if (try eq(solver.table, v.ty, predicate.ty)) yes else no(goal),
                     .ct_infer => ambiguous,
                     .ct_param => blk: {
-                        for (ts.items(s.env)) |entry| {
-                            const fact = ts.get(entry.term());
-                            if (fact == .const_has_type and fact.const_has_type.value == p.value)
-                                break :blk if (try eq(s.table, fact.const_has_type.ty, p.ty)) yes else no(g);
+                        for (terms.items(solver.env)) |entry| {
+                            const fact = terms.get(entry.term());
+                            if (fact == .const_has_type and fact.const_has_type.value == predicate.value)
+                                break :blk if (try eq(solver.table, fact.const_has_type.ty, predicate.ty))
+                                    yes
+                                else
+                                    no(goal);
                         }
                         return error.ConstTypeUnavailable;
                     },
                     .ct_unevaluated => |v| blk: {
-                        const declared = try s.asCompared(try fold.subst(ts, try s.q.typeOf(v.def), v.args));
-                        break :blk if (try eq(s.table, declared, p.ty)) yes else no(g);
+                        const declared = try solver.asCompared(try fold.subst(
+                            terms,
+                            try solver.q.typeOf(v.def),
+                            v.args,
+                        ));
+                        break :blk if (try eq(solver.table, declared, predicate.ty)) yes else no(goal);
                     },
                     else => error.ConstTypeUnavailable,
                 },
                 else => return error.UnsupportedPredicate,
             };
-            const items = ts.items(args);
+            const items = terms.items(args);
             if (items.len == 0) return error.MissingSelf;
-            const t = items[0].term();
-            if (ts.tag(t) == .infer) {
+            const self_type = items[0].term();
+            if (terms.tag(self_type) == .infer) {
                 if (kind == .is_trait and
-                    (ts.field(t, .infer, .kind) == .general and s.q.langOf(kind.is_trait.trait) != null or
-                        supplies(s.q.langOf(kind.is_trait.trait))))
+                    (terms.field(self_type, .infer, .kind) == .general and
+                        solver.q.langOf(kind.is_trait.trait) != null or
+                        supplies(solver.q.langOf(kind.is_trait.trait))))
                 {
-                    if (!ts.flags(args).has_alias) if (try s.integers(kind.is_trait, items, g)) |r| return r;
-                    return (try builtin.evaluate(s, g)) orelse ambiguous;
+                    if (!terms.flags(args).has_alias) {
+                        if (try solver.integers(kind.is_trait, items, goal)) |outcome| return outcome;
+                    }
+                    return (try builtin.evaluate(solver, goal)) orelse ambiguous;
                 }
                 // A bound such as `T: Sized` must not choose T for the variable.
-                if (ts.field(t, .infer, .kind) == .general) return ambiguous;
+                if (terms.field(self_type, .infer, .kind) == .general) return ambiguous;
             }
             // `<?S as Tr>::X: Sn` waits for S, which a bound on `<T as Tr>::X` must not choose either.
-            var of = t;
-            while (ts.tag(of) == .alias) {
-                const alias = ts.get(of).alias;
+            var of = self_type;
+            while (terms.tag(of) == .alias) {
+                const alias = terms.get(of).alias;
                 if (alias.kind != .projection) break;
-                of = s.table.shallow(ts.items(alias.args)[0].term());
-                if (ts.tag(of) == .infer and ts.field(of, .infer, .kind) == .general) return ambiguous;
+                of = solver.table.shallow(terms.items(alias.args)[0].term());
+                if (terms.tag(of) == .infer and terms.field(of, .infer, .kind) == .general) return ambiguous;
             }
             // An alias answers with the bounds that it declares only where it has no value: in
             // `type C: Add<Output = Self::U>; type U = <Self::C as Add>::Output` they lead back to U.
-            if (kind == .is_projection and ts.tag(t) == .alias and !t.isLocal()) {
-                var value = t;
-                if ((try s.normalizeNamed(&value)).status == .yes and value != t) {
-                    kind.is_projection.args = try replaceType(ts, args, t, value);
-                    return s.rewrite(try ts.make(kind));
+            if (kind == .is_projection and terms.tag(self_type) == .alias and !self_type.isLocal()) {
+                var value = self_type;
+                if ((try solver.normalizeNamed(&value)).status == .yes and value != self_type) {
+                    kind.is_projection.args = try replaceType(terms, args, self_type, value);
+                    return solver.rewrite(try terms.make(kind));
                 }
             }
-            if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
-            if (kind == .is_projection and query.describes(s.q, kind.is_projection.def))
-                return (try builtin.evaluate(s, g)) orelse ambiguous;
+            if (in_scope) if (try bounds.search(solver, goal, self_type)) |outcome| return outcome;
+            if (kind == .is_projection and query.describes(solver.q, kind.is_projection.def))
+                return (try builtin.evaluate(solver, goal)) orelse ambiguous;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
-            if (kind == .is_trait and ts.flags(args).has_alias) {
-                if (s.q.langOf(kind.is_trait.trait)) |l| {
-                    if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
-                        .adt, .tuple => if (try builtin.evaluate(s, g)) |answer| return answer,
+            if (kind == .is_trait and terms.flags(args).has_alias) {
+                if (solver.q.langOf(kind.is_trait.trait)) |lang_item| {
+                    if (lang_item == .sized or lang_item == .meta_sized) switch (terms.tag(self_type)) {
+                        .adt, .tuple => if (try builtin.evaluate(solver, goal)) |answer| return answer,
                         else => {},
                     };
                 }
             }
-            if (ts.flags(args).has_alias) {
+            if (terms.flags(args).has_alias) {
                 var normalized = args;
-                const answer = try s.normalizeNamed(&normalized);
+                const answer = try solver.normalizeNamed(&normalized);
                 // For ordinary traits, refutes re-enters this solver with fresh variables for projections.
                 // The orphan check below still applies to the generalized goal and every nested obligation.
                 if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and
-                    (!s.table.intercrate or
-                        (s.q.kind(kind.is_trait.trait) == .trait and s.q.langOf(kind.is_trait.trait) == null)))
+                    (!solver.table.intercrate or
+                        (solver.q.kind(kind.is_trait.trait) == .trait and
+                            solver.q.langOf(kind.is_trait.trait) == null)))
                 {
-                    const refuted = try s.refutes(kind.is_trait);
-                    if (refuted.status == .no) return no(g);
+                    const refuted = try solver.refutes(kind.is_trait);
+                    if (refuted.status == .no) return no(goal);
                     // One that ran out says nothing. Were it ambiguous to the refutation that asks, that would try
                     // its next impl, again down to the limit, and so would every one above it.
-                    if (refuted.status == .overflow and s.refuting) return refuted;
+                    if (refuted.status == .overflow and solver.refuting) return refuted;
                 }
                 if (answer.status != .yes) return answer;
                 // What is left unchanged are aliases that nothing here defines.
-                if (normalized != try s.table.resolve(args)) {
+                if (normalized != try solver.table.resolve(args)) {
                     switch (kind) {
-                        inline .is_trait, .is_projection => |*p| p.args = normalized,
+                        inline .is_trait, .is_projection => |*predicate| predicate.args = normalized,
                         else => unreachable,
                     }
-                    const answer2 = try s.rewrite(try ts.make(kind));
-                    s.uniform = true;
+                    const answer2 = try solver.rewrite(try terms.make(kind));
+                    solver.uniform = true;
                     return answer2;
                 }
             }
-            if (kind == .is_trait) if (try s.integers(kind.is_trait, items, g)) |r| return r;
-            const tr = switch (kind) {
-                .is_trait => |p| p.trait,
-                .is_projection => |p| s.q.parent(p.def) orelse return error.MissingProjectionParent,
+            if (kind == .is_trait) if (try solver.integers(kind.is_trait, items, goal)) |outcome| return outcome;
+            const goal_trait = switch (kind) {
+                .is_trait => |predicate| predicate.trait,
+                .is_projection => |predicate| solver.q.parent(predicate.def) orelse
+                    return error.MissingProjectionParent,
                 else => unreachable,
             };
-            const trait_args = if (kind == .is_projection) try query.front(s.q, ts, tr, args) else args;
-            if (kind == .is_projection) if (try s.rigid(g, tr, trait_args)) |answer| return answer;
+            const trait_args = if (kind == .is_projection) try query.front(solver.q, terms, goal_trait, args) else args;
+            if (kind == .is_projection) if (try solver.rigid(goal, goal_trait, trait_args)) |answer| return answer;
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
-            if (s.q.langOf(tr) == .error_union_from) {
+            if (solver.q.langOf(goal_trait) == .error_union_from) {
                 if (items.len != 2 or items[1].sort != .ty) return error.InvalidUnionFrom;
-                const flags = ts.flags(args);
+                const flags = terms.flags(args);
                 if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
-                const def = s.q.lang(.error_union) orelse return error.MissingErrorUnion;
-                const path = try @import("../unions.zig").injection(ts, def, t, items[1].term());
-                if (kind == .is_trait) return if ((path != null) != neg) yes else no(g);
-                return if (try eq(s.table, kind.is_projection.term.term(), path orelse return no(g))) yes else no(g);
+                const def = solver.q.lang(.error_union) orelse return error.MissingErrorUnion;
+                const path = try @import("../unions.zig").injection(terms, def, self_type, items[1].term());
+                if (kind == .is_trait) return if ((path != null) != neg) yes else no(goal);
+                return if (try eq(solver.table, kind.is_projection.term.term(), path orelse return no(goal)))
+                    yes
+                else
+                    no(goal);
             }
-            if (s.q.kind(tr) == .trait_alias) {
+            if (solver.q.kind(goal_trait) == .trait_alias) {
                 if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
-                const answer = (try s.conditions(tr, trait_args, constness, &.{})).result;
-                s.uniform = true;
+                const answer = (try solver.conditions(goal_trait, trait_args, constness, &.{})).result;
+                solver.uniform = true;
                 return answer;
             }
             // Two impls are compared for every crate: what another one may implement is open, at every depth, even
             // where an impl is there by now.
-            if (s.table.intercrate and
-                !try orphan.knowable(s.q, s.ts, s.table.home orelse return error.NoHomeCrate, tr, trait_args))
+            if (solver.table.intercrate and
+                !try orphan.knowable(
+                    solver.q,
+                    solver.ts,
+                    solver.table.home orelse return error.NoHomeCrate,
+                    goal_trait,
+                    trait_args,
+                ))
             {
                 return ambiguous;
             }
             var chosen: ?Instance = null;
             var refused: ?Result = null;
-            const reads = s.closure_reads;
+            const reads = solver.closure_reads;
             var sole: ?Def = null;
-            const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused, &sole);
+            const outcome = try solver.choose(goal_trait, trait_args, neg, constness, &chosen, &refused, &sole);
             if (chosen) |inst| {
-                const uniform = !s.sensitive(g) or (try s.q.impl(inst.def)).trait.?.any_lifetimes;
+                const uniform = !solver.sensitive(goal) or (try solver.q.impl(inst.def)).trait.?.any_lifetimes;
                 if (kind == .is_trait) {
-                    s.uniform = uniform;
+                    solver.uniform = uniform;
                     return yes;
                 }
-                const p = kind.is_projection;
-                const from = s.given(tr, trait_args, inst, p.def, args) catch |err|
+                const predicate = kind.is_projection;
+                const from = solver.given(goal_trait, trait_args, inst, predicate.def, args) catch |err|
                     return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i|
-                    try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..])
+                    try concat(terms, terms.items(i.args), items[terms.items(trait_args).len..])
                 else
                     args;
-                if (items.len > ts.items(trait_args).len) if (from) |i| try s.oweItem(i.def, subst);
-                const value = try s.asCompared(try fold.subst(
-                    ts,
-                    try s.q.typeOf(if (from) |i| i.def else p.def),
+                if (items.len > terms.items(trait_args).len) if (from) |i| try solver.oweItem(i.def, subst);
+                const value = try solver.asCompared(try fold.subst(
+                    terms,
+                    try solver.q.typeOf(if (from) |i| i.def else predicate.def),
                     subst,
                 ));
                 // An impl's region that nothing fixes matters only where the value names it.
                 // A closure's signature brings variables of its own.
-                if (value.isLocal() and !args.isLocal() and reads == s.closure_reads) return ambiguous;
-                const expected = p.term.term();
+                if (value.isLocal() and !args.isLocal() and reads == solver.closure_reads) return ambiguous;
+                const expected = predicate.term.term();
                 // Learning the value compares nothing.
-                const learns = uniform and ts.tag(s.table.shallow(expected)) == .infer;
+                const learns = uniform and terms.tag(solver.table.shallow(expected)) == .infer;
                 if (value == expected) return yes;
-                const answer = try s.says(g, value, expected);
-                if (answer.status == .yes) s.uniform = learns;
+                const answer = try solver.says(goal, value, expected);
+                if (answer.status == .yes) solver.uniform = learns;
                 return answer;
             }
             if (sole) |id| {
-                if (kind == .is_projection and try s.contradicts(id, tr, trait_args, kind.is_projection)) return no(g);
+                if (kind == .is_projection and try solver.contradicts(id, goal_trait, trait_args, kind.is_projection)) {
+                    return no(goal);
+                }
             }
-            if (r) |answer| return answer;
-            if (neg) return refused orelse no(g);
-            if (comptime @hasDecl(@TypeOf(s.q.*), "recipe")) {
-                if (kind == .is_trait and constness == .not and ts.tag(t) == .adt) {
-                    const a = ts.get(t).adt;
-                    if (s.q.recipe(tr, a.def)) |op| {
-                        return @import("given.zig").prove(s, g, tr, trait_args, a, op);
+            if (outcome) |answer| return answer;
+            if (neg) return refused orelse no(goal);
+            if (comptime @hasDecl(@TypeOf(solver.q.*), "recipe")) {
+                if (kind == .is_trait and constness == .not and terms.tag(self_type) == .adt) {
+                    const a = terms.get(self_type).adt;
+                    if (solver.q.recipe(goal_trait, a.def)) |op| {
+                        return @import("given.zig").prove(solver, goal, goal_trait, trait_args, a, op);
                     }
                 }
             }
             // An impl that names a type turns off an auto trait's structural
             // rule. Elsewhere a blanket impl's condition says nothing about
             // the types that the language covers itself.
-            if (refused) |answer| if ((try s.q.trait(tr)).flags.auto) return answer;
-            if (try builtin.evaluate(s, g)) |answer| {
+            if (refused) |answer| if ((try solver.q.trait(goal_trait)).flags.auto) return answer;
+            if (try builtin.evaluate(solver, goal)) |answer| {
                 // These go part by part, and each part is a goal.
-                s.uniform = kind == .is_trait and
-                    ((try s.q.trait(tr)).flags.auto or if (s.q.langOf(tr)) |l| l == .copy or l == .clone else false);
+                solver.uniform = kind == .is_trait and
+                    ((try solver.q.trait(goal_trait)).flags.auto or
+                        if (solver.q.langOf(goal_trait)) |lang_item|
+                            lang_item == .copy or lang_item == .clone
+                        else
+                            false);
                 return answer;
             }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            if (openSelf(ts, t, s.q.langOf(tr))) return ambiguous;
-            return refused orelse no(g);
+            if (openSelf(terms, self_type, solver.q.langOf(goal_trait))) return ambiguous;
+            return refused orelse no(goal);
         }
 
         /// Whether the only impl that can still apply gives another value whatever the variables are:
@@ -2107,98 +2153,103 @@ pub fn Solver(comptime Q: type) type {
             return .{};
         }
 
-        fn expandOnly(s: *Self, written: Term, goals: *ArrayList(Term)) anyerror!?Expansion {
-            const ts = s.ts;
-            var g = written;
-            var kind = ts.get(g);
-            if (kind == .is_projection) if (try s.returned(kind.is_projection, goals)) |found| return found;
-            if (kind == .is_projection) if (try s.awaited(kind.is_projection, goals)) |found| return found;
+        fn expandOnly(solver: *Self, written: Term, goals: *ArrayList(Term)) anyerror!?Expansion {
+            const terms = solver.ts;
+            var goal = written;
+            var kind = terms.get(goal);
+            if (kind == .is_projection) if (try solver.returned(kind.is_projection, goals)) |found| return found;
+            if (kind == .is_projection) if (try solver.awaited(kind.is_projection, goals)) |found| return found;
             switch (kind) {
-                inline .is_trait, .is_projection => |p| if (p.regions != 0) return s.expandBound(written, goals),
+                inline .is_trait, .is_projection => |predicate| if (predicate.regions != 0)
+                    return solver.expandBound(written, goals),
                 else => {},
             }
-            const tr = switch (kind) {
-                .is_trait => |p| if (p.regions == 0 and p.polarity == .positive and p.constness == .not)
-                    p.trait
+            const goal_trait = switch (kind) {
+                .is_trait => |predicate| if (predicate.regions == 0 and
+                    predicate.polarity == .positive and
+                    predicate.constness == .not)
+                    predicate.trait
                 else
                     return null,
-                .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty)
-                    s.q.parent(p.def) orelse return error.MissingProjectionParent
+                .is_projection => |predicate| if (predicate.regions == 0 and predicate.term.sort == .ty)
+                    solver.q.parent(predicate.def) orelse return error.MissingProjectionParent
                 else
                     return null,
                 else => return null,
             };
-            if (s.q.kind(tr) != .trait) return null;
+            if (solver.q.kind(goal_trait) != .trait) return null;
             const all = switch (kind) {
-                inline .is_trait, .is_projection => |*p| blk: {
-                    if (ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, .refuse) orelse return null;
-                    break :blk p.args;
+                inline .is_trait, .is_projection => |*predicate| blk: {
+                    if (terms.flags(predicate.args).has_alias) {
+                        predicate.args = try solver.spread(predicate.args, goals, .refuse) orelse return null;
+                    }
+                    break :blk predicate.args;
                 },
                 else => unreachable,
             };
-            g = try ts.make(kind);
-            const items = ts.items(all);
+            goal = try terms.make(kind);
+            const items = terms.items(all);
             const self = items[0].term();
-            if (ts.tag(self) != .infer) {
-                if (try bounds.pending(s, g, self)) |found| {
-                    if (s.sensitive(g)) try s.oweGoal(g, true);
+            if (terms.tag(self) != .infer) {
+                if (try bounds.pending(solver, goal, self)) |found| {
+                    if (solver.sensitive(goal)) try solver.oweGoal(goal, true);
                     return found;
                 }
             }
             // A function has one signature, so what its aliases wait for does not matter.
-            if (ts.tag(self) == .fn_def) {
-                if (s.q.langOf(tr)) |lang| {
+            if (terms.tag(self) == .fn_def) {
+                if (solver.q.langOf(goal_trait)) |lang| {
                     if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) {
-                        const f = ts.get(self).fn_def;
-                        const sig = try s.q.signature(f.def);
+                        const f = terms.get(self).fn_def;
+                        const sig = try solver.q.signature(f.def);
                         // Flow checks the binder's regions.
-                        const any = try s.table.a.alloc(Arg, sig.regions);
-                        defer s.table.a.free(any);
+                        const any = try solver.table.a.alloc(Arg, sig.regions);
+                        defer solver.table.a.free(any);
                         @memset(any, .of(.region, .re_erased));
-                        const raw = ts.get(try fold.open(
-                            ts,
-                            try fold.substErase(ts, sig.sig, f.args),
-                            try ts.list(any),
+                        const raw = terms.get(try fold.open(
+                            terms,
+                            try fold.substErase(terms, sig.sig, f.args),
+                            try terms.list(any),
                         )).sig;
                         if (raw.flags.is_unsafe or raw.flags.variadic) return null;
-                        const tys = ts.items(raw.tys);
+                        const tys = terms.items(raw.tys);
                         if (tys.len == 0) return error.InvalidSignature;
-                        if (s.sensitive(g)) try s.oweGoal(g, true);
+                        if (solver.sensitive(goal)) try solver.oweGoal(goal, true);
                         if (kind == .is_projection) {
                             return .{ .value = tys[tys.len - 1].term(), .expected = kind.is_projection.term.term() };
                         }
                         return .{
-                            .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }),
+                            .value = try terms.make(.{ .tuple = .{ .elems = try terms.list(tys[0 .. tys.len - 1]) } }),
                             .expected = items[1].term(),
                         };
                     }
                 }
             }
-            switch (ts.tag(self)) {
+            switch (terms.tag(self)) {
                 .param, .placeholder => return null,
                 // What the object lists comes first, below. Besides, `impl AsRef<A> for dyn Tr` is an impl like any.
-                .dynamic => if (s.q.langOf(tr) != null) return null,
+                .dynamic => if (solver.q.langOf(goal_trait) != null) return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
-                .alias => if (ts.field(self, .alias, .kind) != .opaque_ or
-                    s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
+                .alias => if (terms.field(self, .alias, .kind) != .opaque_ or
+                    solver.q.langOf(goal_trait) != null and solver.q.langOf(goal_trait) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone. `&0 as &dyn Tr` asks
                 // for `Tr`, which one integer type may have.
                 .infer => {
-                    if (ts.field(self, .infer, .kind) == .general) return null;
-                    if (s.q.langOf(tr)) |lang| {
+                    if (terms.field(self, .infer, .kind) == .general) return null;
+                    if (solver.q.langOf(goal_trait)) |lang| {
                         if (lang != .unsize and
                             (items.len < 2 or
-                                ts.flags(items[1].term()).has_infer or
-                                ts.tag(items[1].term()) == .arbitrary_int))
+                                terms.flags(items[1].term()).has_infer or
+                                terms.tag(items[1].term()) == .arbitrary_int))
                         {
                             return null;
                         }
                     }
                 },
                 // The language supplies impls that the index does not list.
-                else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
+                else => |tag| if (solver.q.langOf(goal_trait)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
                     // Of these only a coroutine has it without an impl.
                     .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
@@ -2232,57 +2283,67 @@ pub fn Solver(comptime Q: type) type {
                     else => return null,
                 },
             }
-            const flags = (try s.q.trait(tr)).flags;
+            const flags = (try solver.q.trait(goal_trait)).flags;
             if (flags.auto or flags.specialization or flags.marker) return null;
-            s.remaining = s.goal_limit;
+            solver.remaining = solver.goal_limit;
             {
-                const probe = s.table.snapshot();
-                defer s.table.rollback(probe);
-                if (try bounds.search(s, g, self) != null) return null;
+                const probe = solver.table.snapshot();
+                defer solver.table.rollback(probe);
+                if (try bounds.search(solver, goal, self) != null) return null;
                 // A bound hides the impl from the trait's items too: see `rigid`.
                 if (kind == .is_projection and
-                    try bounds.search(s, try s.traitGoal(tr, try query.front(s.q, ts, tr, all)), self) != null)
+                    try bounds.search(
+                        solver,
+                        try solver.traitGoal(goal_trait, try query.front(solver.q, terms, goal_trait, all)),
+                        self,
+                    ) != null)
                 {
                     return null;
                 }
             }
-            if (s.q.langOf(tr) == .unsize) {
-                const target = ts.get(items[1].term());
-                const from = ts.get(self);
+            if (solver.q.langOf(goal_trait) == .unsize) {
+                const target = terms.get(items[1].term());
+                const from = terms.get(self);
                 if (from == .adt and target == .adt and from.adt.def == target.adt.def) {
                     try goals.append(
-                        s.table.a,
-                        try builtin.unsizeStruct(s, tr, from.adt, target.adt) orelse return null,
+                        solver.table.a,
+                        try builtin.unsizeStruct(solver, goal_trait, from.adt, target.adt) orelse return null,
                     );
-                    if (s.sensitive(g)) try s.oweGoal(g, true);
+                    if (solver.sensitive(goal)) try solver.oweGoal(goal, true);
                     return .{};
                 }
                 if (target != .dynamic or target.dynamic.region != Term.re_erased) return null;
                 try goals.append(
-                    s.table.a,
-                    try s.traitGoal(s.q.lang(.sized) orelse return error.MissingSized, try ts.list(&.{items[0]})),
+                    solver.table.a,
+                    try solver.traitGoal(
+                        solver.q.lang(.sized) orelse return error.MissingSized,
+                        try terms.list(&.{items[0]}),
+                    ),
                 );
-                for (ts.items(target.dynamic.preds)) |p| {
-                    try goals.append(s.table.a, try bounds.existential(s, self, p.term(), target.dynamic.regions));
+                for (terms.items(target.dynamic.preds)) |predicate| {
+                    try goals.append(
+                        solver.table.a,
+                        try bounds.existential(solver, self, predicate.term(), target.dynamic.regions),
+                    );
                 }
                 return .{};
             }
-            const args = try query.front(s.q, ts, tr, all);
+            const args = try query.front(solver.q, terms, goal_trait, all);
             var only: ?Def = null;
             // What all impls that can still apply say of each argument. The right one is among them,
             // whether they specialize one another or not.
             var shared: ArrayList(?Term) = .empty;
-            defer shared.deinit(s.table.a);
+            defer shared.deinit(solver.table.a);
             var many = false;
-            var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
-            it.want = .of(s.table, args);
-            while (it.next()) |id| {
-                const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr) continue;
-                it.learn(.of(s.table, header.args));
-                const probe = s.table.snapshot();
-                defer s.table.rollback(probe);
-                switch ((try s.apply(id, args, .not)).result.status) {
+            var it = solver.q.implsOf(solver.table.home, goal_trait, query.SelfKey.of(terms, self));
+            it.want = .of(solver.table, args);
+            while (it.next()) |impl_id| {
+                const header = (try solver.q.impl(impl_id)).trait orelse return error.InherentInTraitIndex;
+                if (header.def != goal_trait) continue;
+                it.learn(.of(solver.table, header.args));
+                const probe = solver.table.snapshot();
+                defer solver.table.rollback(probe);
+                switch ((try solver.apply(impl_id, args, .not)).result.status) {
                     .no => continue,
                     .overflow => return null,
                     .yes, .ambiguous => {},
@@ -2291,14 +2352,14 @@ pub fn Solver(comptime Q: type) type {
                 many = only != null;
                 // The trait goal beside a projection learns the same.
                 if (many and kind != .is_trait) return null;
-                only = id;
+                only = impl_id;
                 var left = false;
-                for (ts.items(args), 0..) |arg, i| {
-                    const now = try s.table.resolve(arg.term());
+                for (terms.items(args), 0..) |arg, i| {
+                    const now = try solver.table.resolve(arg.term());
                     // The trial's own variables end with it.
                     const said: ?Term = if (!arg.term().isLocal() or now.isLocal()) null else now;
                     if (!many) {
-                        try shared.append(s.table.a, said);
+                        try shared.append(solver.table.a, said);
                     } else if (shared.items[i] != said) {
                         shared.items[i] = null;
                     }
@@ -2306,47 +2367,52 @@ pub fn Solver(comptime Q: type) type {
                 }
                 if (many and !left) return null;
             }
-            const id = only orelse return null;
+            const impl_id = only orelse return null;
             if (many) {
                 // `Vec<T>: SpecExtend<?E, IntoIter<T>>`: each impl says that ?E is T. The goal itself
                 // stays, and a variable is gone, so this ends.
-                for (ts.items(args), shared.items) |arg, said| {
+                for (terms.items(args), shared.items) |arg, said| {
                     if (said) |t| {
-                        if (!try eq(s.table, arg.term(), t)) return null;
+                        if (!try eq(solver.table, arg.term(), t)) return null;
                     }
                 }
-                try goals.append(s.table.a, try s.table.resolve(g));
+                try goals.append(solver.table.a, try solver.table.resolve(goal));
                 return .{};
             }
-            const imp = try s.q.impl(id);
-            if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) {
+            const imp = try solver.q.impl(impl_id);
+            if (kind == .is_projection and
+                !imp.settles(solver.q, impl_id, imp.provides(solver.q, kind.is_projection.def)))
+            {
                 return null;
             }
-            const head = try s.instance(id, args, goals);
+            const head = try solver.instance(impl_id, args, goals);
             if (head.result.status != .yes) return null;
             const vars = head.args;
-            try s.oweHeader(id, imp.trait.?.args, vars);
+            try solver.oweHeader(impl_id, imp.trait.?.args, vars);
             // The caller compares a projection's value.
-            if (kind == .is_projection or !(try s.q.impl(id)).trait.?.any_lifetimes) {
-                if (s.sensitive(g)) try s.oweGoal(g, true);
+            if (kind == .is_projection or !(try solver.q.impl(impl_id)).trait.?.any_lifetimes) {
+                if (solver.sensitive(goal)) try solver.oweGoal(goal, true);
             }
-            for (try s.q.predicates(id), 0..) |p, i| {
-                if (outlives.is(ts, p)) {
-                    try s.owe(id, i, p, vars);
+            for (try solver.q.predicates(impl_id), 0..) |predicate, i| {
+                if (outlives.is(terms, predicate)) {
+                    try solver.owe(impl_id, i, predicate, vars);
                     continue;
                 }
-                var k = ts.get(try fold.subst(ts, p, vars));
+                var k = terms.get(try fold.subst(terms, predicate, vars));
                 if (k == .is_trait and k.is_trait.constness == .maybe) k.is_trait.constness = .not;
-                try goals.append(s.table.a, try ts.make(k));
+                try goals.append(solver.table.a, try terms.make(k));
             }
             if (kind == .is_trait) return .{};
-            const p = kind.is_projection;
-            const item = imp.provides(s.q, p.def);
-            const subst = if (item != null) try concat(ts, ts.items(vars), items[ts.items(args).len..]) else all;
-            if (item) |own| if (items.len > ts.items(args).len) try s.oweItem(own, subst);
+            const predicate = kind.is_projection;
+            const item = imp.provides(solver.q, predicate.def);
+            const subst = if (item != null)
+                try concat(terms, terms.items(vars), items[terms.items(args).len..])
+            else
+                all;
+            if (item) |own| if (items.len > terms.items(args).len) try solver.oweItem(own, subst);
             return .{
-                .value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst),
-                .expected = p.term.term(),
+                .value = try fold.subst(terms, try solver.q.typeOf(item orelse predicate.def), subst),
+                .expected = predicate.term.term(),
             };
         }
 

@@ -11,6 +11,7 @@ const mem = std.mem;
 const zig_name = "zig";
 
 const commands = .{
+    .{ "ask", @import("ask.zig") },
     .{ "asm-cases", @import("asm_cases.zig") },
     .{ "c-oracle", @import("c_oracle.zig") },
     .{ "ci", @import("ci.zig") },

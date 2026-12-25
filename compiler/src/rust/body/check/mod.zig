@@ -1268,60 +1268,68 @@ pub fn Context(comptime Q: type) type {
             if (!(try choices.constructors.getOrPut(c.a, origin.place)).found_existing) return error.RelowerBody;
         }
 
-        fn infer(c: *C, e: E, expected: ?T) anyerror!T {
-            if (c.choices) |choices| {
+        fn infer(checker: *C, expression: E, expected: ?T) anyerror!T {
+            if (checker.choices) |choices| {
                 if (expected) |want| {
-                    if (choices.pending.get(e)) |site| {
-                        if (c.expectsText(want)) {
-                            try choices.borrowed.put(c.a, site.literal, site.operands);
+                    if (choices.pending.get(expression)) |site| {
+                        if (checker.expectsText(want)) {
+                            try choices.borrowed.put(checker.a, site.literal, site.operands);
                             return error.RelowerBody;
                         }
                     }
                 }
             }
-            const i = @backingInt(e);
-            switch (c.b.exprs[i]) {
-                .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),
+            const expr_index = @backingInt(expression);
+            switch (checker.b.exprs[expr_index]) {
+                .yield_ => |x| return @import("coroutine.zig").yieldValue(checker, expression, x),
                 .suspend_ => return .unit,
-                .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
+                .closure => |x| return @import("closure.zig").infer(checker, expression, x, expected),
                 .local => |l| {
-                    if (c.lambda.scope) |closure| try closure.use(c, l, e);
-                    c.resolution[i] = .{ .local = l };
-                    const v = c.local_ty[@backingInt(l)];
-                    if (v == ty.Term.err and c.failures.items.len == 0) return error.LocalBeforeBinding;
-                    return v;
+                    if (checker.lambda.scope) |closure| try closure.use(checker, l, expression);
+                    checker.resolution[expr_index] = .{ .local = l };
+                    const inferred = checker.local_ty[@backingInt(l)];
+                    if (inferred == ty.Term.err and checker.failures.items.len == 0) return error.LocalBeforeBinding;
+                    return inferred;
                 },
                 .tuple => |x| {
-                    if (x.labels != .empty or x.len == 0) try c.constructor(e, expected);
-                    return ops.infer(c, e, expected);
+                    if (x.labels != .empty or x.len == 0) try checker.constructor(expression, expected);
+                    return ops.infer(checker, expression, expected);
                 },
-                .struct_ => |x| return record(c, e, x, expected),
+                .struct_ => |x| return record(checker, expression, x, expected),
                 .path => |p| {
                     if (p.parameter_default) {
-                        const target = c.resolution[@backingInt(c.argument_of orelse return error.MissingDefinition)];
+                        const target = checker.resolution[
+                            @backingInt(checker.argument_of orelse
+                                return error.MissingDefinition)
+                        ];
                         if (target != .item) return T.err;
-                        const d = p.base.res.def;
-                        _ = c.q.bodySource(d);
-                        const owner = c.q.parent(d) orelse return error.MissingDefinition;
-                        const args = if (c.q.kind(owner) == .type_alias) T.no_args else target.item.args;
-                        return @import("associated.zig").resolved(c, e, d, args);
+                        const definition = p.base.res.def;
+                        _ = checker.q.bodySource(definition);
+                        const owner = checker.q.parent(definition) orelse return error.MissingDefinition;
+                        const args = if (checker.q.kind(owner) == .type_alias) T.no_args else target.item.args;
+                        return @import("associated.zig").resolved(checker, expression, definition, args);
                     }
-                    if (h.reflection(c.b.exprs[i])) |r| return comptime_check.domainType(c, e, r);
-                    return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p);
+                    if (h.reflection(checker.b.exprs[expr_index])) |r| {
+                        return comptime_check.domainType(checker, expression, r);
+                    }
+                    return if (p.base == .expected)
+                        omitted.value(checker, expression, p.rest, expected)
+                    else
+                        calls.path(checker, expression, p);
                 },
-                .call => |x| return calls.call(c, e, x, expected),
-                .method => |x| return calls.method(c, e, x, expected),
+                .call => |x| return calls.call(checker, expression, x, expected),
+                .method => |x| return calls.method(checker, expression, x, expected),
                 .cast => |x| {
-                    const target = try c.written(x.ty, .{ .expr = e });
-                    const source = try c.hinted(x.value, if (c.tells(x.value)) target else null);
+                    const target = try checker.written(x.ty, .{ .expr = expression });
+                    const source = try checker.hinted(x.value, if (checker.tells(x.value)) target else null);
                     if (source == T.err) return target;
-                    const right = c.ts.get(c.table.shallow(target));
-                    try ops.castLiteral(c, x.value, source, target);
-                    const left = c.ts.get(c.table.shallow(source));
+                    const right = checker.ts.get(checker.table.shallow(target));
+                    try ops.castLiteral(checker, x.value, source, target);
+                    const left = checker.ts.get(checker.table.shallow(source));
                     const open = right == .ptr and (target.isLocal() or source.isLocal());
                     if (open or left == .infer or right == .infer or coerces(right)) {
-                        try c.late_casts.append(c.a, .{
-                            .cast = e,
+                        try checker.late_casts.append(checker.a, .{
+                            .cast = expression,
                             .value = x.value,
                             .source = source,
                             .target = target,
@@ -1330,185 +1338,202 @@ pub fn Context(comptime Q: type) type {
                     return target;
                 },
                 .block => |x| {
-                    const sized = try c.demand(expected);
+                    const sized = try checker.demand(expected);
                     if (x.record_update and x.stmts.len == 0) {
-                        try c.constructor(e, sized);
-                        const want = sized orelse return c.fault(e, .type_annotations_needed, .err, .err);
-                        const shape = c.ts.get(try calls.known(c, want));
+                        try checker.constructor(expression, sized);
+                        const want = sized orelse
+                            return checker.fault(expression, .type_annotations_needed, .err, .err);
+                        const shape = checker.ts.get(try calls.known(checker, want));
                         if (shape != .tuple or shape.tuple.names == .empty) {
-                            return c.fault(e, .type_annotations_needed, want, .err);
+                            return checker.fault(expression, .type_annotations_needed, want, .err);
                         }
-                        const choices = c.choices orelse return error.ExpressionSyntax;
-                        const slot = try choices.update_fields.getOrPut(c.a, c.b.expr_origins[i].place);
+                        const choices = checker.choices orelse return error.ExpressionSyntax;
+                        const slot = try choices.update_fields.getOrPut(
+                            checker.a,
+                            checker.b.expr_origins[expr_index].place,
+                        );
                         if (slot.found_existing) return error.ExpressionSyntax;
                         slot.value_ptr.* = shape.tuple.names;
                         return error.RelowerBody;
                     }
-                    const target = if (x.labelled) sized orelse try c.fresh(.general) else sized;
-                    if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
+                    const target = if (x.labelled) sized orelse try checker.fresh(.general) else sized;
+                    if (x.labelled) try checker.loops.append(checker.a, .{ .label = expression, .ty = target.? });
                     defer if (x.labelled) {
-                        _ = c.loops.pop();
+                        _ = checker.loops.pop();
                     };
                     var diverges = false;
-                    for (c.b.list(x.stmts), 0..) |stmt, pos| switch (stmt) {
+                    for (checker.b.list(x.stmts), 0..) |stmt, pos| switch (stmt) {
                         .let => |l| {
-                            if (l.limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
+                            if (l.limit.unwrap()) |limit| _ = try checker.expr(limit, .usize);
                             const hint = if (l.ty.unwrap()) |id|
-                                try c.written(id, .{ .pat = l.pat })
+                                try checker.written(id, .{ .pat = l.pat })
                             else if (x.record_update and pos + 1 == x.stmts.len)
                                 sized
                             else
                                 null;
                             var value = if (l.init.unwrap()) |init|
-                                try c.expr(init, hint)
+                                try checker.expr(init, hint)
                             else
-                                hint orelse try c.fresh(.general);
+                                hint orelse try checker.fresh(.general);
                             // What the source says of `x` in `let x: u8 = true;` still holds.
                             if (value == T.err) value = hint orelse value;
                             // `let m = panic!(); f(&m)`: what is never made has the type that its uses want.
                             if (hint == null and value == ty.Term.never) {
-                                value = try ops.coerce(c, l.init.unwrap().?, value, try c.fresh(.general));
+                                value = try ops.coerce(checker, l.init.unwrap().?, value, try checker.fresh(.general));
                             }
-                            if (l.init.unwrap()) |init| diverges = diverges or ends(c, init);
-                            if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
-                            c.irrefutable = l.else_ == .none;
-                            defer c.irrefutable = false;
-                            c.assigned = l.assigned;
-                            defer c.assigned = false;
+                            if (l.init.unwrap()) |init| diverges = diverges or ends(checker, init);
+                            if (l.else_.unwrap()) |alt| _ = try checker.expr(alt, .never);
+                            checker.irrefutable = l.else_ == .none;
+                            defer checker.irrefutable = false;
+                            checker.assigned = l.assigned;
+                            defer checker.assigned = false;
                             (if (l.init.unwrap()) |init|
-                                scrutinee(c, l.pat, init, value, l.look)
+                                scrutinee(checker, l.pat, init, value, l.look)
                             else
-                                pattern(c, l.pat, value, .move)) catch |err| if (!c.tolerates(err)) return err;
+                                pattern(checker, l.pat, value, .move)) catch |err|
+                                if (!checker.tolerates(err)) return err;
                             if (l.init == .none and hint == null) {
-                                try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
+                                try checker.bare_lets.append(checker.a, .{ .pat = l.pat, .ty = value });
                             }
-                            if (c.lambda.scope) |closure| {
+                            if (checker.lambda.scope) |closure| {
                                 if (l.init.unwrap()) |init| {
-                                    try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
+                                    try closure.patterns.put(checker.a, init, try checker.a.dupe(h.Pat, &.{l.pat}));
                                 }
                             }
                         },
                         .expr => |s| {
-                            _ = try c.expr(s.value, if (s.semi) null else .unit);
-                            diverges = diverges or ends(c, s.value);
+                            _ = try checker.expr(s.value, if (s.semi) null else .unit);
+                            diverges = diverges or ends(checker, s.value);
                         },
-                        .item => |d| try c.q.answer(d),
+                        .item => |definition| try checker.q.answer(definition),
                     };
                     if (x.tail.unwrap()) |tail| {
-                        return if (x.labelled) c.expr(tail, target) else c.part(tail, expected, target);
+                        return if (x.labelled) checker.expr(tail, target) else checker.part(tail, expected, target);
                     }
                     if (x.labelled) {
-                        if (!diverges) try c.exitValue(e, .none, target.?);
-                        if (c.loops.items[c.loops.items.len - 1].used or !diverges) return target.?;
+                        if (!diverges) try checker.exitValue(expression, .none, target.?);
+                        if (checker.loops.items[checker.loops.items.len - 1].used or !diverges) return target.?;
                     }
                     if (diverges) return .never;
-                    if (c.success_body) |body| {
+                    if (checker.success_body) |body| {
                         // Deferred parameter bindings wrap the body in a block with the same source.
-                        if (std.meta.eql(c.b.expr_origins[@backingInt(body)].place, c.b.expr_origins[i].place) and
-                            try c.implicitSuccess(e))
+                        if (std.meta.eql(
+                            checker.b.expr_origins[@backingInt(body)].place,
+                            checker.b.expr_origins[expr_index].place,
+                        ) and
+                            try checker.implicitSuccess(expression))
                         {
-                            return c.output;
+                            return checker.output;
                         }
                     }
                     return .unit;
                 },
                 .if_ => |x| {
-                    _ = try c.expr(x.cond, .bool);
+                    _ = try checker.expr(x.cond, .bool);
                     if (x.else_.unwrap()) |other| {
-                        if (try c.demand(expected)) |target| {
-                            _ = try c.expr(x.then, target);
-                            _ = try c.expr(other, target);
+                        if (try checker.demand(expected)) |target| {
+                            _ = try checker.expr(x.then, target);
+                            _ = try checker.expr(other, target);
                             return target;
                         }
-                        const first = try c.part(x.then, expected, null);
-                        const second = try c.part(other, expected, null);
+                        const first = try checker.part(x.then, expected, null);
+                        const second = try checker.part(other, expected, null);
                         var both: Join = .{ .ty = first };
-                        try both.add(c, other, second);
-                        _ = try ops.coerce(c, x.then, first, both.ty);
-                        _ = try ops.coerce(c, other, second, both.ty);
+                        try both.add(checker, other, second);
+                        _ = try ops.coerce(checker, x.then, first, both.ty);
+                        _ = try ops.coerce(checker, other, second, both.ty);
                         return both.ty;
                     }
                     // Only `()` can come of the side that is not written.
-                    if (try c.demand(expected)) |target| {
-                        const known = c.table.shallow(target);
-                        if (known != ty.Term.unit and known != ty.Term.never and c.ts.tag(known) != .infer) {
-                            _ = try c.expr(x.then, known);
-                            return c.fault(e, .missing_else, .unit, known);
+                    if (try checker.demand(expected)) |target| {
+                        const known = checker.table.shallow(target);
+                        if (known != ty.Term.unit and known != ty.Term.never and checker.ts.tag(known) != .infer) {
+                            _ = try checker.expr(x.then, known);
+                            return checker.fault(expression, .missing_else, .unit, known);
                         }
                     }
-                    _ = try c.expr(x.then, .unit);
+                    _ = try checker.expr(x.then, .unit);
                     return .unit;
                 },
                 .let_ => |x| {
-                    scrutinee(c, x.pat, x.value, try c.expr(x.value, null), x.look) catch |err|
-                        if (!c.tolerates(err)) return err;
-                    if (c.lambda.scope) |closure| {
-                        try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
+                    scrutinee(checker, x.pat, x.value, try checker.expr(x.value, null), x.look) catch |err|
+                        if (!checker.tolerates(err)) return err;
+                    if (checker.lambda.scope) |closure| {
+                        try closure.patterns.put(checker.a, x.value, try checker.a.dupe(h.Pat, &.{x.pat}));
                     }
                     return .bool;
                 },
                 .match => |x| {
-                    const v = try c.expr(x.value, null);
+                    const inferred = try checker.expr(x.value, null);
                     var joined: Join = .{};
                     // Arms that agree with each other are one error where `()` is wanted, not one each.
-                    const wanted = try c.demand(expected);
-                    const target = if (wanted != null and c.table.shallow(wanted.?) == T.unit) null else wanted;
-                    const arms = c.b.list(x.arms);
+                    const wanted = try checker.demand(expected);
+                    const target = if (wanted != null and checker.table.shallow(wanted.?) == T.unit) null else wanted;
+                    const arms = checker.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     // `match s.as_ref() { b if b.len() == 1 => .., "k" => .. }`: a later pattern says what `b` is.
                     for (arms) |arm| {
-                        scrutinee(c, arm.pat, x.value, v, x.look) catch |err| if (!c.tolerates(err)) return err;
-                        if (c.union_patterns) try covered.arm(c, arm);
+                        scrutinee(checker, arm.pat, x.value, inferred, x.look) catch |err|
+                            if (!checker.tolerates(err)) return err;
+                        if (checker.union_patterns) try covered.arm(checker, arm);
                     }
                     for (arms) |arm| {
-                        if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
-                        const value = try c.part(arm.body, expected, target);
+                        if (arm.guard.unwrap()) |guard| _ = try checker.expr(guard, .bool);
+                        const value = try checker.part(arm.body, expected, target);
                         if (target == null) {
-                            joined.add(c, arm.body, value) catch |err| if (!c.tolerates(err)) return err;
+                            joined.add(checker, arm.body, value) catch |err| if (!checker.tolerates(err)) return err;
                         }
                     }
-                    if (c.lambda.scope) |closure| {
-                        const pats = try c.a.alloc(h.Pat, arms.len);
+                    if (checker.lambda.scope) |closure| {
+                        const pats = try checker.a.alloc(h.Pat, arms.len);
                         for (pats, arms) |*to, arm| to.* = arm.pat;
-                        try closure.patterns.put(c.a, x.value, pats);
+                        try closure.patterns.put(checker.a, x.value, pats);
                     }
                     if (target == null) {
                         for (arms) |arm| {
-                            _ = ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty) catch |err|
-                                if (!c.tolerates(err)) return err;
+                            _ = ops.coerce(
+                                checker,
+                                arm.body,
+                                checker.expr_ty[@backingInt(arm.body)],
+                                joined.ty,
+                            ) catch |err|
+                                if (!checker.tolerates(err)) return err;
                         }
                     }
                     return if (arms.len == 0) .never else target orelse joined.ty;
                 },
                 .loop => |x| {
-                    try c.loops.append(c.a, .{ .label = e, .ty = try c.demand(expected) orelse try c.fresh(.general) });
-                    _ = try c.expr(x.body, .unit);
-                    const frame = c.loops.pop().?;
+                    try checker.loops.append(checker.a, .{
+                        .label = expression,
+                        .ty = try checker.demand(expected) orelse try checker.fresh(.general),
+                    });
+                    _ = try checker.expr(x.body, .unit);
+                    const frame = checker.loops.pop().?;
                     return if (frame.used) frame.ty else .never;
                 },
                 .break_ => |x| {
-                    var j = c.loops.items.len;
+                    var j = checker.loops.items.len;
                     while (j > 0) {
                         j -= 1;
-                        if (c.loops.items[j].label != x.label) continue;
-                        c.loops.items[j].used = true;
-                        try c.exitValue(e, x.value, c.loops.items[j].ty);
+                        if (checker.loops.items[j].label != x.label) continue;
+                        checker.loops.items[j].used = true;
+                        try checker.exitValue(expression, x.value, checker.loops.items[j].ty);
                         return .never;
                     }
                     return error.UnknownLoop;
                 },
-                .inline_for => |x| return comptime_check.loop(c, e, x),
+                .inline_for => |x| return comptime_check.loop(checker, expression, x),
                 .continue_ => return .never,
                 .return_ => |x| {
-                    if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
-                    if (x == .none and try c.implicitSuccess(e)) return .never;
-                    if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) {
-                        return c.fault(e, .missing_return_value, .unit, c.output);
+                    if (!checker.inFunction()) return checker.fault(expression, .return_outside_function, .err, .err);
+                    if (x == .none and try checker.implicitSuccess(expression)) return .never;
+                    if (x == .none and !try types.relate.eq(&checker.table, checker.output, .unit)) {
+                        return checker.fault(expression, .missing_return_value, .unit, checker.output);
                     }
-                    try c.exitValue(e, x, c.output);
+                    try checker.exitValue(expression, x, checker.output);
                     return .never;
                 },
-                else => return ops.infer(c, e, expected),
+                else => return ops.infer(checker, expression, expected),
             }
         }
 
