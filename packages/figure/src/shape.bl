@@ -191,7 +191,7 @@ impl<F:FnMut(Part)> Model<F> {
             let root = palm+span*0.026-normal*0.030-fingers*0.006;
             let tip = palm+span*0.006+normal*0.011-fingers*(hand.radius+0.023);
             self.limb(root,tip,0.019,0.0115,skin,span,1.0,Material::Thumb);
-            for (offset,arch,_,r,_) in digits {
+            for (offset,arch,_,r,_) in digits.iter().copied() {
                 // Roll each knuckle a little around the same line. Its
                 // pad stays tangent to the material throughout the curl.
                 let center = palm+span*offset;
@@ -208,7 +208,7 @@ impl<F:FnMut(Part)> Model<F> {
             let root = palm+span*0.022-fingers*0.012+normal*0.007;
             let tip = palm+span*0.055+fingers*0.041+normal*0.021;
             self.limb(root,tip,0.019,0.0115,skin,span*(-1.0),1.0,Material::Thumb);
-            for (offset,arch,length,r,curl) in digits {
+            for (offset,arch,length,r,curl) in digits.iter().copied() {
                 let base = bend+span*offset+fingers*arch;
                 let tip = base+fingers*length+normal*curl+span*(offset*0.14);
                 self.limb(base,tip,r,r*0.78,skin,normal,1.0,Material::Finger);
