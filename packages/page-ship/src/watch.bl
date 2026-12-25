@@ -146,10 +146,12 @@ impl Watch {
         q.choices = npc::Decision(current:hold,stay:0.10,ceiling:0.99).rank::<3>(actions);
         if q.slot == HELM || YARDS.contains(&q.slot) { return; }
         if jump && index == 1 { self.take(mut q,index,HELM,true); return; }
-        if let Some(best) = q.choices[0] {
-            if q.slot != best.task && (q.slot == FREE || best.score >= current+0.06) {
-                self.take(mut q,index,best.task,jump);
-            }
+        // A place belonging to a different job can block the last
+        // remaining spot. Try the next ranked task instead of waiting.
+        for best in q.choices.into_iter().flatten() {
+            if q.slot == best.task || (q.slot != FREE && best.score < current+0.06) { break; }
+            self.take(mut q,index,best.task,jump);
+            if q.slot == best.task { break; }
         }
     }
 
@@ -197,7 +199,7 @@ impl Watch {
             }
             // A sailor recalled mid-walk starts from the current leg.
             // Those already below return to the deck through the hatch.
-            if q.away {
+            if q.away || (q.hidden && q.slot == FREE) {
                 let hatch = deck::node(deck::HATCH);
                 if self.hands.iter().any(|o| !o.away && !o.hidden && deck::distance(o.path.at,hatch) < 0.68) {
                     continue;
@@ -236,7 +238,8 @@ impl Watch {
             if q.path.left == 0 {
                 q.activity = q.slot;
             }
-            q.hidden = q.activity == SLEEP && q.path.left == 0;
+            // Spare hands wait below until there is a place on deck.
+            q.hidden = q.path.left == 0 && (q.activity == SLEEP || (q.slot == FREE && q.path.n == deck::HATCH));
             self.hands[i] = q;
         }
     }
@@ -315,6 +318,18 @@ fn a_short_watch_keeps_the_wheel_and_reefs_with_two_hands() {
 }
 
 #[test]
+fn a_full_watch_uses_open_jobs_before_waiting_below() {
+    let mut crew = Watch::default();
+    let wind = 12.0/21.0;
+    crew.step(0.0,40,18.0,wind*wind*(3.0-2.0*wind),0.0,0.0);
+    assert!(crew.workers(15) > 0.0 && crew.workers(16) > 0.0);
+    for (i,q) in crew.hands.iter().enumerate() {
+        if q.hidden { continue; }
+        assert!(crew.hands[..i].iter().all(|o| o.hidden || deck::distance(o.path.at,q.path.at) >= 0.63));
+    }
+}
+
+#[test]
 fn recalled_hands_do_not_spawn_on_top_of_each_other() {
     let mut crew = Watch::default();
     crew.step(0.0,4,18.0,0.0,0.0,0.0);
@@ -372,7 +387,7 @@ fn watch_changes_while_the_ship_sails() {
         low = low.min(crew.water);
     }
     assert!(low < 0.22 && crew.water < 0.35);
-    assert!((crew.water-0.2805565563668398).abs() < 1e-9);
+    assert!((crew.water-0.25782322303350313).abs() < 1e-9);
     assert!(crew.hands[..24].iter().any(|q| q.slot == SLEEP && q.hidden));
     assert!(crew.hands[..24].iter().any(|q| q.slot == MEND));
 }
