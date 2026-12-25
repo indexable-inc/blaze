@@ -1,332 +1,377 @@
 //! Shroud anchors on the cap rail. Locate the actual swept edge of the
 //! hull rather than projecting the bows and taffrail onto a straight line.
-use math::Vec3;
 use crate::gunnery::point;
-use crate::helm::{Mesh,Color,IRON,WALNUT,BRONZE,X,Y,Z,turn_count};
-use blaze_cad_mesh::bolt_circle::{Plate,Surface};
+use crate::helm::{BRONZE, Color, IRON, Mesh, WALNUT, X, Y, Z, turn_count};
+use blaze_cad_mesh::bolt_circle::{Plate, Surface};
 use blaze_units::Length;
+use math::Vec3;
 
 // First vertex and vertices per side in the rigging stream. Each side
 // ends in two independent stays running to different heights aloft.
-const FANS: [(usize,usize);3] = [(0,130),(260,150),(560,114)];
+const FANS: [(usize, usize); 3] = [(0, 130), (260, 150), (560, 114)];
 const RAIL: usize = 11700;
 const BAYS: usize = 150;
 
 // Two oak deadeyes tension each shroud. Three lanyard turns run through
 // their matching holes. The top strop meets the standing line at 32 cm.
 const EYE: Plate = Plate {
-    radius:Length::nm(102_000_000),
-    thickness:Length::nm(87_000_000),
-    pitch:Length::nm(49_000_000),
-    bore:Length::nm(18_000_000),
-    holes:3, sides:4,
+    radius: Length::nm(102_000_000),
+    thickness: Length::nm(87_000_000),
+    pitch: Length::nm(49_000_000),
+    bore: Length::nm(18_000_000),
+    holes: 3,
+    sides: 4,
 };
 const DROP: f64 = 0.285;
-const HEMP: Color = [0.37,0.248,0.139];
-const TAR: Color = [0.049,0.031,0.018];
+const HEMP: Color = [0.37, 0.248, 0.139];
+const TAR: Color = [0.049, 0.031, 0.018];
 // The tapered iron pin seats in the rail, with a bronze end cap.
-const STRAP: &[(f64,f64,Color)] = &[
-    (0.0,0.053,IRON),(0.251,0.039,BRONZE),(0.26,0.0,BRONZE),
-];
-const SEIZING: &[(f64,f64,Color)] = &[(0.0,0.058,TAR),(0.060,0.055,TAR)];
-const LANYARD: usize = 4*4*6;
+const STRAP: &[(f64, f64, Color)] = &[(0.0, 0.053, IRON), (0.251, 0.039, BRONZE), (0.26, 0.0, BRONZE)];
+const SEIZING: &[(f64, f64, Color)] = &[(0.0, 0.058, TAR), (0.060, 0.055, TAR)];
+const LANYARD: usize = 4 * 4 * 6;
 // Spend the facets of the small pins and bindings on the two sockets.
 // Keep the eyes, lanyards and bores at full resolution.
 const PIN_SIDES: usize = 4;
 const WRAP_SIDES: usize = 5;
-const CHAIN: usize = 4*6;
-const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(PIN_SIDES,STRAP)
-    +CHAIN+2*turn_count(WRAP_SIDES,SEIZING);
-const SOCKET: &[(f64,f64,Color)] = &[
-    (0.0,0.052,IRON),(0.203,0.074,BRONZE),(0.276,0.074,IRON),(0.332,0.022,TAR),
-];
-const STAY: usize = CHAIN+turn_count(6,SOCKET);
-const CHANNEL: usize = (4*9+2)*6;
+const CHAIN: usize = 4 * 6;
+const PAIR: usize = 2 * EYE.vertices().unwrap()
+    + EYE.holes * LANYARD
+    + turn_count(PIN_SIDES, STRAP)
+    + CHAIN
+    + 2 * turn_count(WRAP_SIDES, SEIZING);
+const SOCKET: &[(f64, f64, Color)] =
+    &[(0.0, 0.052, IRON), (0.203, 0.074, BRONZE), (0.276, 0.074, IRON), (0.332, 0.022, TAR)];
+const STAY: usize = CHAIN + turn_count(6, SOCKET);
+const CHANNEL: usize = (4 * 9 + 2) * 6;
 // Leave one foothold in front of the first stay, with room for a
 // sailor to round it. The first loaded stance lies just aft of it.
-const ENTRY:f64 = 0.55;
-const STANCE:f64 = 0.04;
-const TURN:f64 = ENTRY+STANCE;
-pub const VERTICES: usize = 2*FANS.len()*(6*PAIR+2*STAY+CHANNEL);
-pub type Standing(vertices:[[f32;14];VERTICES])
+const ENTRY: f64 = 0.55;
+const STANCE: f64 = 0.04;
+const TURN: f64 = ENTRY + STANCE;
+pub const VERTICES: usize = 2 * FANS.len() * (6 * PAIR + 2 * STAY + CHANNEL);
+pub type Standing(vertices: [[f32; 14]; VERTICES])
 
 impl Standing {
     /// Bake the complete rigging hardware once at upload.
     pub fn furnish(mut self) {
-        let mut mesh = Mesh { vertices:&mut self.vertices,cursor:0,material:7.0 };
+        let mut mesh = Mesh { vertices: &mut self.vertices, cursor: 0, material: 7.0 };
         for mast in 0..FANS.len() {
-            for port in [false,true] {
-                let tip = head(mast,port).unwrap();
-                mesh.channel(mast,port);
+            for port in [false, true] {
+                let tip = head(mast, port).unwrap();
+                mesh.channel(mast, port);
                 for line in 0..6 {
-                    let base = foot(mast,port,line).unwrap();
-                    mesh.shroud(base,tip);
+                    let base = foot(mast, port, line).unwrap();
+                    mesh.shroud(base, tip);
                 }
                 for line in 0..2 {
-                    mesh.socket(Backstay::at(mast,port,line).unwrap());
+                    mesh.socket(Backstay::at(mast, port, line).unwrap());
                 }
             }
         }
-        debug_assert_eq!(mesh.cursor,VERTICES);
+        debug_assert_eq!(mesh.cursor, VERTICES);
     }
 }
 
 impl Mesh<'_> {
     // One continuous shelf follows the six pins and both backstays.
     // Leave a short length beyond each end and close the exposed faces.
-    fn channel(mut self, mast:usize, port:bool) {
+    fn channel(mut self, mast: usize, port: bool) {
         let side = if port { 1.0 } else { -1.0 };
-        let mut bow = foot(mast,port,0).unwrap()+X*(ENTRY+0.17);
-        let span = math::Aabb3::new(Vec3::new(0.0,-0.32,-0.216),Vec3::new(1.0,0.085,-0.131));
+        let mut bow = foot(mast, port, 0).unwrap() + X * (ENTRY + 0.17);
+        let span = math::Aabb3::new(Vec3::new(0.0, -0.32, -0.216), Vec3::new(1.0, 0.085, -0.131));
         for i in 0..9 {
-            let stern = if i<6 { foot(mast,port,i).unwrap() }
-                else if i<8 { Backstay::at(mast,port,7-i).unwrap().base }
-                else { bow-X*0.17 };
-            let place = |v:Vec3| {
-                let at = if v.x>0.0 { bow } else { stern };
-                at+Y*(v.y*side)+Z*v.z
+            let stern = if i < 6 {
+                foot(mast, port, i).unwrap()
+            } else if i < 8 {
+                Backstay::at(mast, port, 7 - i).unwrap().base
+            } else {
+                bow - X * 0.17
             };
-            for [a,b,c,d] in span.faces() {
-                if a.x==b.x && a.x==d.x && (if a.x>0.0 { i!=0 } else { i!=8 }) { continue; }
+            let place = |v: Vec3| {
+                let at = if v.x > 0.0 { bow } else { stern };
+                at + Y * (v.y * side) + Z * v.z
+            };
+            for [a, b, c, d] in span.faces() {
+                if a.x == b.x && a.x == d.x && (if a.x > 0.0 { i != 0 } else { i != 8 }) {
+                    continue;
+                }
                 let p = place(a);
                 let q = place(if port { b } else { d });
                 let r = place(c);
                 let s = place(if port { d } else { b });
-                let n = (q-p).cross(s-p).normalized().unwrap();
-                for v in [p,q,r,p,r,s] { self.emit(v,n,TAR); }
+                let n = (q - p).cross(s - p).normalized().unwrap();
+                for v in [p, q, r, p, r, s] {
+                    self.emit(v, n, TAR);
+                }
             }
-            bow=stern;
+            bow = stern;
         }
     }
 
     // Chainplates transmit the pull to the shell below the channel.
     // Directly above the battery, stop at the lintel of the gun port.
-    fn chainplate(mut self, base:Vec3) {
+    fn chainplate(mut self, base: Vec3) {
         let mut height = 0.95_f64;
         for port in crate::gunnery::openings() {
-            if (base.x-port.x).abs()<crate::gunnery::PORT.x+0.105 {
-                height = height.min(base.z-port.z-crate::gunnery::PORT.z-0.06);
+            if (base.x - port.x).abs() < crate::gunnery::PORT.x + 0.105 {
+                height = height.min(base.z - port.z - crate::gunnery::PORT.z - 0.06);
             }
         }
         let start = seat(base);
         // Sink the tip into the shell without crossing the inner lining.
-        let end = base-Y*(base.y.signum()*0.338)-Z*height;
-        let d = end-start;
-        self.turn(start,d,X,4,&[(0.0,0.055,IRON),(d.length(),0.036,IRON)]);
+        let end = base - Y * (base.y.signum() * 0.338) - Z * height;
+        let d = end - start;
+        self.turn(start, d, X, 4, &[(0.0, 0.055, IRON), (d.length(), 0.036, IRON)]);
     }
 
-    fn socket(mut self, stay:Backstay) {
+    fn socket(mut self, stay: Backstay) {
         self.chainplate(stay.base);
-        self.turn(seat(stay.base),stay.axis,X,6,SOCKET);
+        self.turn(seat(stay.base), stay.axis, X, 6, SOCKET);
     }
 
-    fn shroud(mut self, base:Vec3, tip:Vec3) {
-        let up = (tip-base).normalized().unwrap();
+    fn shroud(mut self, base: Vec3, tip: Vec3) {
+        let up = (tip - base).normalized().unwrap();
         let normal = up.cross(X).normalized().unwrap();
         let along = normal.cross(up);
-        let top = base+up*DROP;
+        let top = base + up * DROP;
         let side = base.y.signum();
         self.chainplate(base);
-        self.turn(base-Y*(side*0.205)-Z*0.098,Y*side,Z,PIN_SIDES,STRAP);
-        for z in [0.093,0.218] {
-            self.turn(top+up*z,up,along,WRAP_SIDES,SEIZING);
+        self.turn(base - Y * (side * 0.205) - Z * 0.098, Y * side, Z, PIN_SIDES, STRAP);
+        for z in [0.093, 0.218] {
+            self.turn(top + up * z, up, along, WRAP_SIDES, SEIZING);
         }
-        for (origin,sign) in [(base,1.0),(top,-1.0)] {
-            let frame = |v:Vec3| up*(v.x*sign)+along*v.y+normal*(v.z*sign);
-            let made = EYE.triangles(|p,n,surface| {
+        for (origin, sign) in [(base, 1.0), (top, -1.0)] {
+            let frame = |v: Vec3| up * (v.x * sign) + along * v.y + normal * (v.z * sign);
+            let made = EYE.triangles(|p, n, surface| {
                 let color = match surface {
                     Surface::Face => WALNUT,
-                    Surface::Rim => if sign>0.0 { IRON } else { TAR },
+                    Surface::Rim => if sign > 0.0 { IRON } else { TAR },
                     Surface::Bore => TAR,
                 };
-                self.emit(origin+frame(p),frame(n),color);
+                self.emit(origin + frame(p), frame(n), color);
             });
             debug_assert!(made.is_ok());
         }
         for i in 0..EYE.holes {
             let hole = EYE.center(i).unwrap();
-            let a = base+along*hole.y+up*hole.x;
-            let b = top+along*hole.y-up*hole.x;
-            self.turn_lanyard(a,b,up,normal,along);
+            let a = base + along * hole.y + up * hole.x;
+            let b = top + along * hole.y - up * hole.x;
+            self.turn_lanyard(a, b, up, normal, along);
         }
     }
 
     // A continuous turn through both bores. Mitre the four corners
     // so the returns meet exactly without open or overlapping tubes.
-    fn turn_lanyard(mut self, a:Vec3, b:Vec3, up:Vec3, through:Vec3, along:Vec3) {
-        let reach = through*(EYE.thickness.as_m()*0.5+0.014);
+    fn turn_lanyard(mut self, a: Vec3, b: Vec3, up: Vec3, through: Vec3, along: Vec3) {
+        let reach = through * (EYE.thickness.as_m() * 0.5 + 0.014);
         let corners = [
-            (a-reach,(through+up)*(-1.0),up*(-1.0)),
-            (a+reach,through-up,through),
-            (b+reach,through+up,up),
-            (b-reach,up-through,through*(-1.0)),
+            (a - reach, (through + up) * (-1.0), up * (-1.0)),
+            (a + reach, through - up, through),
+            (b + reach, through + up, up),
+            (b - reach, up - through, through * (-1.0)),
         ];
-        for (i,&(p,u,n)) in corners.iter().enumerate() {
-            let (q,v,_) = corners[(i+1)%4];
-            let ring = [(u,v,n),(along,along,along),(u*(-1.0),v*(-1.0),n*(-1.0)),
-                (along*(-1.0),along*(-1.0),along*(-1.0))];
+        for (i, &(p, u, n)) in corners.iter().enumerate() {
+            let (q, v, _) = corners[(i + 1) % 4];
+            let ring = [
+                (u, v, n),
+                (along, along, along),
+                (u * (-1.0), v * (-1.0), n * (-1.0)),
+                (along * (-1.0), along * (-1.0), along * (-1.0)),
+            ];
             let r = 0.012;
-            for (j,&(s,t,m)) in ring.iter().enumerate() {
-                let (w,x,k) = ring[(j+1)%4];
-                for (point,axis) in [(p+s*r,m),(q+t*r,m),(q+x*r,k),(p+s*r,m),(q+x*r,k),(p+w*r,k)] {
-                    self.emit(point,axis,HEMP);
+            for (j, &(s, t, m)) in ring.iter().enumerate() {
+                let (w, x, k) = ring[(j + 1) % 4];
+                for (point, axis) in [
+                    (p + s * r, m),
+                    (q + t * r, m),
+                    (q + x * r, k),
+                    (p + s * r, m),
+                    (q + x * r, k),
+                    (p + w * r, k),
+                ] {
+                    self.emit(point, axis, HEMP);
                 }
             }
         }
     }
 }
 
-fn gunwale(x:f64, port:bool) -> Vec3 {
+fn gunwale(x: f64, port: bool) -> Vec3 {
     let mut start = 0;
     let mut end = BAYS;
-    while end-start>1 {
-        let mid = (start+end)/2;
-        if point(RAIL+6*mid).x<=x { start=mid; } else { end=mid; }
+    while end - start > 1 {
+        let mid = (start + end) / 2;
+        if point(RAIL + 6 * mid).x <= x {
+            start = mid;
+        } else {
+            end = mid;
+        }
     }
-    let a = point(RAIL+6*start+2);
-    let b = point(RAIL+6*start+4);
-    let p = a+(b-a)*((x-a.x)/(b.x-a.x));
-    if port { p } else { Vec3::new(x,-p.y,p.z) }
+    let a = point(RAIL + 6 * start + 2);
+    let b = point(RAIL + 6 * start + 4);
+    let p = a + (b - a) * ((x - a.x) / (b.x - a.x));
+    if port { p } else { Vec3::new(x, -p.y, p.z) }
 }
 
-fn station(x:f64,port:bool) -> Vec3 {
-    gunwale(x,port)+Vec3::new(0.0,if port { 0.125 } else { -0.125 },0.03)
+fn station(x: f64, port: bool) -> Vec3 {
+    gunwale(x, port) + Vec3::new(0.0, if port { 0.125 } else { -0.125 }, 0.03)
 }
 
-fn seat(base:Vec3) -> Vec3 {
-    base-Z*0.175
+fn seat(base: Vec3) -> Vec3 {
+    base - Z * 0.175
 }
 
-#[derive(Clone,Copy)]
-type Backstay(base:Vec3,axis:Vec3)
+#[derive(Clone, Copy)]
+type Backstay(base: Vec3, axis: Vec3)
 
 impl Backstay {
-    fn at(mast:usize,port:bool,line:usize) -> Option<Self> {
-        if line>=2 { return None; }
-        let &(start,side) = FANS.get(mast)?;
-        let i = crate::SOLID as usize+start+side-4+2*line;
-        let base = station(point(i).x,port);
-        Some(Self { base,axis:(point(i+1)-seat(base)).normalized()? })
+    fn at(mast: usize, port: bool, line: usize) -> Option<Self> {
+        if line >= 2 {
+            return None;
+        }
+        let &(start, side) = FANS.get(mast)?;
+        let i = crate::SOLID as usize + start + side - 4 + 2 * line;
+        let base = station(point(i).x, port);
+        Some(Self { base, axis: (point(i + 1) - seat(base)).normalized()? })
     }
 }
 
 /// Lead a topmast backstay into the socket bore. In hull order the aft
 /// stay comes first. Both end at the original masthead on the centreline.
-pub fn backstay(mast:usize,port:bool,line:usize) -> Option<Vec3> {
-    let stay = Backstay::at(mast,port,line)?;
-    Some(seat(stay.base)+stay.axis*0.302)
+pub fn backstay(mast: usize, port: bool, line: usize) -> Option<Vec3> {
+    let stay = Backstay::at(mast, port, line)?;
+    Some(seat(stay.base) + stay.axis * 0.302)
 }
 
 /// Bottom deadeye centre in metres. Masts 0 to 2 run from fore to mizzen.
 /// Each fan has six lines in order from the bow. Port is positive y.
-pub fn foot(mast:usize,port:bool,line:usize) -> Option<Vec3> {
-    if line>=6 { return None; }
-    let i = crate::SOLID as usize+FANS.get(mast)?.0+line*2;
+pub fn foot(mast: usize, port: bool, line: usize) -> Option<Vec3> {
+    if line >= 6 {
+        return None;
+    }
+    let i = crate::SOLID as usize + FANS.get(mast)?.0 + line * 2;
     let p = point(i);
-    let tip = point(i+1);
-    let x = if port { tip.x+0.50*(p.x-tip.x)-0.47*(p.y-tip.y) } else { p.x };
-    Some(station(x,port))
+    let tip = point(i + 1);
+    let x = if port { tip.x + 0.50 * (p.x - tip.x) - 0.47 * (p.y - tip.y) } else { p.x };
+    Some(station(x, port))
 }
 
 // Mount from the forward edge. The rail supports the boot while the
 // hips stay outboard of the lanyard, within reach of the first stay.
-fn boarding(mast:usize,port:bool) -> Vec3 {
-    let root = foot(mast,port,0).unwrap();
-    root+Vec3::new(-STANCE,if port { 0.24 } else { -0.24 },0.0)
+fn boarding(mast: usize, port: bool) -> Vec3 {
+    let root = foot(mast, port, 0).unwrap();
+    root + Vec3::new(-STANCE, if port { 0.24 } else { -0.24 }, 0.0)
 }
 
 /// The upper ends of the six shrouds converge here on the mast.
-pub fn head(mast:usize,port:bool) -> Option<Vec3> {
-    let p = point(crate::SOLID as usize+FANS.get(mast)?.0+1);
-    Some(Vec3::new(p.x,if port { p.y } else { -p.y },p.z))
+pub fn head(mast: usize, port: bool) -> Option<Vec3> {
+    let p = point(crate::SOLID as usize + FANS.get(mast)?.0 + 1);
+    Some(Vec3::new(p.x, if port { p.y } else { -p.y }, p.z))
 }
 
 /// Start the visible standing line inside the upper deadeye, past the
 /// lanyard that crosses its face. Leave the first ratline unobstructed.
-pub fn pin(mast:usize,port:bool,line:usize) -> Option<Vec3> {
-    let p = foot(mast,port,line)?;
-    let axis = (head(mast,port)?-p).normalized()?;
-    Some(p+axis*(DROP+0.035))
+pub fn pin(mast: usize, port: bool, line: usize) -> Option<Vec3> {
+    let p = foot(mast, port, line)?;
+    let axis = (head(mast, port)? - p).normalized()?;
+    Some(p + axis * (DROP + 0.035))
 }
 
 // The same two endpoints as rigging() in the ocean renderer. The lower
 // fan follows the deadeyes, the topmast fan is baked into the hull.
-#[derive(Clone,Copy)]
-type Ratlines(a:Vec3,b:Vec3,head:Vec3,lower:usize,upper:usize,top:usize,tip:f64,port:bool)
+#[derive(Clone, Copy)]
+type Ratlines(a: Vec3, b: Vec3, head: Vec3, lower: usize, upper: usize, top: usize, tip: f64, port: bool)
 
 impl Ratlines {
-    fn at(p:Vec3) -> Option<Self> {
-        let (mast,h,x) = if p.x>5.0 { (0,29.0,10.2) }
-            else if p.x< -6.0 { (2,25.0,-11.0) } else { (1,33.0,-0.5) };
-        let port = p.y>0.0;
-        let lower = ((0.58*h-3.0)/0.42) as usize;
-        let upper = (0.36*h/0.42) as usize;
-        let top = crate::SOLID as usize+FANS.get(mast)?.0+2*(lower+5+3);
-        Some(Self { a:pin(mast,port,0)?,b:pin(mast,port,5)?,head:head(mast,port)?,lower,upper,top,tip:x-0.85,port })
+    fn at(p: Vec3) -> Option<Self> {
+        let (mast, h, x) = if p.x > 5.0 {
+            (0, 29.0, 10.2)
+        } else if p.x < -6.0 {
+            (2, 25.0, -11.0)
+        } else {
+            (1, 33.0, -0.5)
+        };
+        let port = p.y > 0.0;
+        let lower = ((0.58 * h - 3.0) / 0.42) as usize;
+        let upper = (0.36 * h / 0.42) as usize;
+        let top = crate::SOLID as usize + FANS.get(mast)?.0 + 2 * (lower + 5 + 3);
+        Some(Self {
+            a: pin(mast, port, 0)?,
+            b: pin(mast, port, 5)?,
+            head: head(mast, port)?,
+            lower,
+            upper,
+            top,
+            tip: x - 0.85,
+            port,
+        })
     }
 
-    fn rung(self, index:usize) -> (Vec3,Vec3) {
-        if index<self.lower {
-            let k = index as f64/self.lower as f64;
-            return (self.a+(self.head-self.a)*k,self.b+(self.head-self.b)*k);
+    fn rung(self, index: usize) -> (Vec3, Vec3) {
+        if index < self.lower {
+            let k = index as f64 / self.lower as f64;
+            return (self.a + (self.head - self.a) * k, self.b + (self.head - self.b) * k);
         }
-        let i = self.top+2*(index-self.lower).min(self.upper-2);
+        let i = self.top + 2 * (index - self.lower).min(self.upper - 2);
         let at = |j| {
             let p = point(j);
             let tip = self.tip;
-            if self.port { Vec3::new(tip+0.5*(p.x-tip)-0.47*(p.y.abs()-0.12),p.y.abs(),p.z) }
-            else { Vec3::new(p.x,-p.y.abs(),p.z) }
+            if self.port {
+                Vec3::new(tip + 0.5 * (p.x - tip) - 0.47 * (p.y.abs() - 0.12), p.y.abs(), p.z)
+            } else {
+                Vec3::new(p.x, -p.y.abs(), p.z)
+            }
         };
-        (at(i),at(i+1))
+        (at(i), at(i + 1))
     }
 
-    fn level(self, z:f64) -> f64 {
-        let bottom = (self.a.z+self.b.z)*0.5;
-        if z<=self.head.z {
-            (z-bottom)*self.lower as f64/(self.head.z-bottom)
+    fn level(self, z: f64) -> f64 {
+        let bottom = (self.a.z + self.b.z) * 0.5;
+        if z <= self.head.z {
+            (z - bottom) * self.lower as f64 / (self.head.z - bottom)
         } else {
             let first = self.rung(self.lower).0.z;
-            let second = self.rung(self.lower+1).0.z;
-            self.lower as f64+(z-first)/(second-first).max(0.1)
+            let second = self.rung(self.lower + 1).0.z;
+            self.lower as f64 + (z - first) / (second - first).max(0.1)
         }
     }
 
-    fn grip(self, level:f64, centre:Vec3, across:Vec3, side:f64) -> (Vec3,Vec3) {
-        let rung = level.clamp(1.0,(self.lower+self.upper-2) as f64);
+    fn grip(self, level: f64, centre: Vec3, across: Vec3, side: f64) -> (Vec3, Vec3) {
+        let rung = level.clamp(1.0, (self.lower + self.upper - 2) as f64);
         let i = math::floor(rung) as usize;
         let target = |j| {
-            let (p,q) = self.rung(j);
-            let d = q-p;
+            let (p, q) = self.rung(j);
+            let d = q - p;
             let axis = d.normalized().unwrap_or(across);
-            let span = if axis.dot(across)<0.0 { axis*(-1.0) } else { axis };
-            let half = d.length()*0.5;
-            let middle = (p+q)*0.5;
-            let room = (half-0.20).max(0.0);
-            let offset = ((centre.x-middle.x)*span.x).clamp(-room,room);
-            (middle+span*(offset+side*half.min(0.19)),span)
+            let span = if axis.dot(across) < 0.0 { axis * (-1.0) } else { axis };
+            let half = d.length() * 0.5;
+            let middle = (p + q) * 0.5;
+            let room = (half - 0.20).max(0.0);
+            let offset = ((centre.x - middle.x) * span.x).clamp(-room, room);
+            (middle + span * (offset + side * half.min(0.19)), span)
         };
-        let (a,axis) = target(i);
-        let (b,_) = target(i+1);
-        (a+(b-a)*(rung-i as f64),axis)
+        let (a, axis) = target(i);
+        let (b, _) = target(i + 1);
+        (a + (b - a) * (rung - i as f64), axis)
     }
 }
 
 #[test]
 fn each_shroud_meets_the_rail_on_its_own_side() {
-    assert!(foot(3,true,0).is_none() && foot(0,false,6).is_none());
+    assert!(foot(3, true, 0).is_none() && foot(0, false, 6).is_none());
     for mast in 0..3 {
-        for port in [false,true] {
+        for port in [false, true] {
             let mut previous = 20.0;
             for line in 0..6 {
-                let p = foot(mast,port,line).unwrap();
-                let knot = pin(mast,port,line).unwrap();
-                let top = head(mast,port).unwrap();
-                assert!(((knot-p).length()-0.32).abs()<1e-12);
-                assert!((knot-p).cross(top-p).length()<1e-12);
-                assert!(p.x<previous-0.36 && p.y.is_sign_positive()==port);
-                assert!(p.y.abs()>2.8 && p.y.abs()<4.7);
-                assert!(p.z>3.2 && p.z<6.0);
-                previous=p.x;
+                let p = foot(mast, port, line).unwrap();
+                let knot = pin(mast, port, line).unwrap();
+                let top = head(mast, port).unwrap();
+                assert!(((knot - p).length() - 0.32).abs() < 1e-12);
+                assert!((knot - p).cross(top - p).length() < 1e-12);
+                assert!(p.x < previous - 0.36 && p.y.is_sign_positive() == port);
+                assert!(p.y.abs() > 2.8 && p.y.abs() < 4.7);
+                assert!(p.z > 3.2 && p.z < 6.0);
+                previous = p.x;
             }
         }
     }
@@ -334,23 +379,24 @@ fn each_shroud_meets_the_rail_on_its_own_side() {
 
 #[test]
 fn channels_continue_past_the_outermost_pins() {
-    let mut data = [[0.0;14];CHANNEL];
+    let mut data = [[0.0; 14]; CHANNEL];
     for mast in 0..3 {
-        for port in [false,true] {
-            let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
-            mesh.channel(mast,port);
-            assert_eq!(mesh.cursor,CHANNEL);
-            let bow = foot(mast,port,0).unwrap();
-            let stern = Backstay::at(mast,port,0).unwrap().base;
-            assert!(mesh.vertices.iter().any(|v|(v[0] as f64)>bow.x+ENTRY+0.15));
-            assert!(mesh.vertices.iter().any(|v|(v[0] as f64)<stern.x-0.15));
+        for port in [false, true] {
+            let mut mesh = Mesh { vertices: &mut data, cursor: 0, material: 7.0 };
+            mesh.channel(mast, port);
+            assert_eq!(mesh.cursor, CHANNEL);
+            let bow = foot(mast, port, 0).unwrap();
+            let stern = Backstay::at(mast, port, 0).unwrap().base;
+            assert!(mesh.vertices.iter().any(|v| (v[0] as f64) > bow.x + ENTRY + 0.15));
+            assert!(mesh.vertices.iter().any(|v| (v[0] as f64) < stern.x - 0.15));
             for line in 0..2 {
-                let p = seat(Backstay::at(mast,port,line).unwrap().base);
+                let p = seat(Backstay::at(mast, port, line).unwrap().base);
                 // At the joint the channel must enclose the chainplate
                 // and socket centre, on both axes of the cross section.
-                for (y,z) in [(-1.0,-1.0),(-1.0,1.0),(1.0,-1.0),(1.0,1.0)] {
-                    assert!(mesh.vertices.iter().any(|v| (v[0] as f64-p.x).abs()<1e-5
-                        && (v[1] as f64-p.y)*y>0.04 && (v[2] as f64-p.z)*z>0.03));
+                for (y, z) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                    assert!(mesh.vertices.iter().any(|v| (v[0] as f64 - p.x).abs() < 1e-5
+                        && (v[1] as f64 - p.y) * y > 0.04
+                        && (v[2] as f64 - p.z) * z > 0.03));
                 }
             }
         }
@@ -358,41 +404,43 @@ fn channels_continue_past_the_outermost_pins() {
 }
 
 test backstays_enter_the_sockets_outside_the_rail {
-    assert!(VERTICES<=46_224);
-    assert!(backstay(3,true,0).is_none() && backstay(0,false,2).is_none());
-    let mut data = [[0.0;14];STAY];
-    for (mast,&(start,side)) in FANS.iter().enumerate() {
-        for port in [false,true] {
-            let end = crate::SOLID as usize+start+if port { side } else { 2*side };
-            let mut previous = foot(mast,port,5).unwrap();
-            for line in [1,0] {
-                let i = end-4+2*line;
-                let stay = Backstay::at(mast,port,line).unwrap();
-                let pin = backstay(mast,port,line).unwrap();
-                assert!(stay.base.x<previous.x-0.30);
-                previous=stay.base;
-                assert!((point(i).x-stay.base.x).abs()<1e-10);
-                assert_eq!(point(i+1).y,0.0);
-                assert!((point(i+1)-pin).cross(stay.axis).length()<1e-8);
-                let edge = gunwale(pin.x,port);
-                assert!(pin.y.abs()>edge.y.abs()+0.028 && pin.z>edge.z+0.10);
-                let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
+    assert!(VERTICES <= 46_224);
+    assert!(backstay(3, true, 0).is_none() && backstay(0, false, 2).is_none());
+    let mut data = [[0.0; 14]; STAY];
+    for (mast, &(start, side)) in FANS.iter().enumerate() {
+        for port in [false, true] {
+            let end = crate::SOLID as usize + start + if port { side } else { 2 * side };
+            let mut previous = foot(mast, port, 5).unwrap();
+            for line in [1, 0] {
+                let i = end - 4 + 2 * line;
+                let stay = Backstay::at(mast, port, line).unwrap();
+                let pin = backstay(mast, port, line).unwrap();
+                assert!(stay.base.x < previous.x - 0.30);
+                previous = stay.base;
+                assert!((point(i).x - stay.base.x).abs() < 1e-10);
+                assert_eq!(point(i + 1).y, 0.0);
+                assert!((point(i + 1) - pin).cross(stay.axis).length() < 1e-8);
+                let edge = gunwale(pin.x, port);
+                assert!(pin.y.abs() > edge.y.abs() + 0.028 && pin.z > edge.z + 0.10);
+                let mut mesh = Mesh { vertices: &mut data, cursor: 0, material: 7.0 };
                 mesh.socket(stay);
-                assert_eq!(mesh.cursor,STAY);
+                assert_eq!(mesh.cursor, STAY);
                 let mut lip = false;
-                for (j,v) in mesh.vertices.iter().enumerate() {
-                    let p = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
-                    assert!(p.y.abs()>crate::deck::rail(p.x));
+                for (j, v) in mesh.vertices.iter().enumerate() {
+                    let p = Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+                    assert!(p.y.abs() > crate::deck::rail(p.x));
                     for opening in crate::gunnery::openings() {
                         let half = crate::gunnery::PORT;
-                        assert!((p.x-opening.x).abs()>half.x || (p.z-opening.z).abs()>half.z);
+                        assert!((p.x - opening.x).abs() > half.x || (p.z - opening.z).abs() > half.z);
                     }
-                    if j<CHAIN { continue; }
-                    let rail = gunwale(p.x,port);
-                    assert!(p.y.abs()>rail.y.abs() || p.z>rail.z+0.017);
-                    if (p-pin).dot(stay.axis)>0.0 {
+                    if j < CHAIN {
+                        continue;
+                    }
+                    let rail = gunwale(p.x, port);
+                    assert!(p.y.abs() > rail.y.abs() || p.z > rail.z + 0.017);
+                    if (p - pin).dot(stay.axis) > 0.0 {
                         lip = true;
-                        assert!((p-pin).cross(stay.axis).length()<0.028);
+                        assert!((p - pin).cross(stay.axis).length() < 0.028);
                     }
                 }
                 assert!(lip);
@@ -404,43 +452,43 @@ test backstays_enter_the_sockets_outside_the_rail {
 #[test]
 fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
     // Test a fitting at a time without putting a whole broadside on the stack.
-    let mut data = [[0.0;14];PAIR];
-    for (mast,&(start,_)) in FANS.iter().enumerate() {
-        for port in [false,true] {
-            let p = point(crate::SOLID as usize+start+1);
-            let tip = Vec3::new(p.x,if port { p.y } else { -p.y },p.z);
+    let mut data = [[0.0; 14]; PAIR];
+    for (mast, &(start, _)) in FANS.iter().enumerate() {
+        for port in [false, true] {
+            let p = point(crate::SOLID as usize + start + 1);
+            let tip = Vec3::new(p.x, if port { p.y } else { -p.y }, p.z);
             for line in 0..6 {
-                let base = foot(mast,port,line).unwrap();
-                let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
-                mesh.shroud(base,tip);
-                assert_eq!(mesh.cursor,PAIR);
-                let up = (tip-base).normalized().unwrap();
+                let base = foot(mast, port, line).unwrap();
+                let mut mesh = Mesh { vertices: &mut data, cursor: 0, material: 7.0 };
+                mesh.shroud(base, tip);
+                assert_eq!(mesh.cursor, PAIR);
+                let up = (tip - base).normalized().unwrap();
                 let normal = up.cross(X).normalized().unwrap();
                 let along = normal.cross(up);
-                let mut endpoints = [0;6];
-                for (index,v) in mesh.vertices.iter().enumerate() {
-                    assert!(v.iter().all(|x|x.is_finite()));
-                    let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
-                    assert!((n.length()-1.0).abs()<1e-5);
-                    assert_eq!(v[8],7.0);
-                    assert!((v[1].abs() as f64)>base.y.abs()-0.38);
-                    assert!(v[2]>2.3 && v[2]<6.5);
+                let mut endpoints = [0; 6];
+                for (index, v) in mesh.vertices.iter().enumerate() {
+                    assert!(v.iter().all(|x| x.is_finite()));
+                    let n = Vec3::new(v[3] as f64, v[4] as f64, v[5] as f64);
+                    assert!((n.length() - 1.0).abs() < 1e-5);
+                    assert_eq!(v[8], 7.0);
+                    assert!((v[1].abs() as f64) > base.y.abs() - 0.38);
+                    assert!(v[2] > 2.3 && v[2] < 6.5);
                     for p in crate::gunnery::openings() {
                         let half = crate::gunnery::PORT;
-                        assert!((v[0] as f64-p.x).abs()>half.x || (v[2] as f64-p.z).abs()>half.z);
+                        assert!((v[0] as f64 - p.x).abs() > half.x || (v[2] as f64 - p.z).abs() > half.z);
                     }
-                    if index>=PAIR-EYE.holes*LANYARD {
-                        let i = (index-(PAIR-EYE.holes*LANYARD))/LANYARD;
+                    if index >= PAIR - EYE.holes * LANYARD {
+                        let i = (index - (PAIR - EYE.holes * LANYARD)) / LANYARD;
                         let hole = EYE.center(i).unwrap();
-                        let d = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64)-base;
-                        let upper = d.dot(up)>0.5*DROP;
-                        let h = if upper { DROP-hole.x } else { hole.x };
-                        let r = (d.dot(along)-hole.y).hypot(d.dot(up)-h);
-                        assert!(r<0.013 && d.dot(normal).abs()>EYE.thickness.as_m()*0.5);
-                        *endpoints.get_mut(i*2+usize::from(upper)).unwrap()+=1;
+                        let d = Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64) - base;
+                        let upper = d.dot(up) > 0.5 * DROP;
+                        let h = if upper { DROP - hole.x } else { hole.x };
+                        let r = (d.dot(along) - hole.y).hypot(d.dot(up) - h);
+                        assert!(r < 0.013 && d.dot(normal).abs() > EYE.thickness.as_m() * 0.5);
+                        *endpoints.get_mut(i * 2 + usize::from(upper)).unwrap() += 1;
                     }
                 }
-                assert_eq!(endpoints,[LANYARD/2;6]);
+                assert_eq!(endpoints, [LANYARD / 2; 6]);
             }
         }
     }

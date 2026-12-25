@@ -1,55 +1,58 @@
 //! Ship placement is shared by the shadow map, reflection and both lenses.
 //! The cloth is sampled on the original 24 by 14 grids. One loaded panel
 //! per yard advances on the CPU, independent of the number of vertices.
-use math::{sin,sin_cos};
+use math::{sin, sin_cos};
 
 #[derive(Default)]
-type Rig(panels: [physics::Panel;11], air:[[f32;2];11], settled: bool)
+type Rig(panels: [physics::Panel; 11], air: [[f32; 2]; 11], settled: bool)
 
 // The spars of page_ship::hull, in metres. Fore and main carry four sails
 // apiece. The mizzen starts one yard higher, with no lower course.
-const MASTS: [[f64;2];3] = [[10.2,29.0],[-0.5,33.0],[-11.0,25.0]];
+const MASTS: [[f64; 2]; 3] = [[10.2, 29.0], [-0.5, 33.0], [-11.0, 25.0]];
 
-fn yards() -> [[f64;2];11] {
-    let mut anchors = [[0.0;2];11];
+fn yards() -> [[f64; 2]; 11] {
+    let mut anchors = [[0.0; 2]; 11];
     let mut slots = anchors.iter_mut();
-    for (i,[x,h]) in MASTS.into_iter().enumerate() {
-        let first = usize::from(i==2);
-        let levels = [0.455,0.690,0.855,0.975];
+    for (i, [x, h]) in MASTS.into_iter().enumerate() {
+        let first = usize::from(i == 2);
+        let levels = [0.455, 0.690, 0.855, 0.975];
         for z in levels.into_iter().skip(first) {
-            if let Some(at) = slots.next() { *at = [x-0.9*z+0.45,z*h+0.12]; }
+            if let Some(at) = slots.next() {
+                *at = [x - 0.9 * z + 0.45, z * h + 0.12];
+            }
         }
     }
     anchors
 }
 
 impl crate::Voyage<'_> {
-    fn trim(mut self, dt: f64, still: bool) -> [[f32;4];11] {
-        let mut trim = [[0.0;4];11];
+    fn trim(mut self, dt: f64, still: bool) -> [[f32; 4]; 11] {
+        let mut trim = [[0.0; 4]; 11];
         // The spectrum travels at -2.35 radians. Subtract the velocity of
         // each yard, including the increasing sweep aloft as the ship rolls.
-        let (s,c) = sin_cos(-2.35-crate::voyage::COURSE-self.heading);
-        let (side,fore) = sin_cos(0.42);
+        let (s, c) = sin_cos(-2.35 - crate::voyage::COURSE - self.heading);
+        let (side, fore) = sin_cos(0.42);
         let along = self.speed;
         let port = self.leeway;
-        for (((t,panel),flow),[x,z]) in trim.iter_mut().zip(self.rig.panels.iter_mut())
-            .zip(self.rig.air.iter_mut()).zip(yards()) {
+        for (((t, panel), flow), [x, z]) in
+            trim.iter_mut().zip(self.rig.panels.iter_mut()).zip(self.rig.air.iter_mut()).zip(yards())
+        {
             // A gust crosses the ship from aft, with a smaller disturbance
             // following it. The different heights feel it at different times.
-            let front = self.seconds-0.12*x+0.055*z;
-            let wind = self.wind*(1.0+0.085*sin(1.52*front)+0.038*sin(3.3*front+0.18*z));
-            let yard = [along-z*self.pitch.v,port+x*self.rate-z*self.roll.v];
-            let air = physics::Airflow::relative([c*wind,s*wind],yard,[fore,side]);
-            *flow = [air.normal as f32,air.tangent as f32];
+            let front = self.seconds - 0.12 * x + 0.055 * z;
+            let wind = self.wind * (1.0 + 0.085 * sin(1.52 * front) + 0.038 * sin(3.3 * front + 0.18 * z));
+            let yard = [along - z * self.pitch.v, port + x * self.rate - z * self.roll.v];
+            let air = physics::Airflow::relative([c * wind, s * wind], yard, [fore, side]);
+            *flow = [air.normal as f32, air.tangent as f32];
             // Shorter panels aloft carry more tension per metre of drop.
-            let tension = 26.0+0.42*z;
+            let tension = 26.0 + 0.42 * z;
             if still || !self.rig.settled {
-                *panel = physics::Panel::settled(air,tension);
+                *panel = physics::Panel::settled(air, tension);
             } else {
-                panel.step(air,tension,dt);
+                panel.step(air, tension, dt);
             }
-            let [draft,twist] = panel.shape();
-            *t = [draft as f32,twist as f32,x as f32,z as f32];
+            let [draft, twist] = panel.shape();
+            *t = [draft as f32, twist as f32, x as f32, z as f32];
         }
         self.rig.settled = true;
         trim
@@ -59,37 +62,37 @@ impl crate::Voyage<'_> {
 // The lower six stays meet the upper deadeyes 32 cm from the centres
 // of the lower ones. Share each head and all six feet with every rung.
 // The final two lines lead from sockets to separate topmast anchors.
-fn fan(mast:usize, port:bool) -> Option<[math::Vec3;9]> {
-    let mut points = [page_ship::standing::head(mast,port)?;9];
-    for (line,p) in points[..6].iter_mut().enumerate() {
-        *p = page_ship::standing::pin(mast,port,line)?;
+fn fan(mast: usize, port: bool) -> Option<[math::Vec3; 9]> {
+    let mut points = [page_ship::standing::head(mast, port)?; 9];
+    for (line, p) in points[..6].iter_mut().enumerate() {
+        *p = page_ship::standing::pin(mast, port, line)?;
     }
-    for (line,p) in points[7..].iter_mut().enumerate() {
-        *p = page_ship::standing::backstay(mast,port,line)?;
+    for (line, p) in points[7..].iter_mut().enumerate() {
+        *p = page_ship::standing::backstay(mast, port, line)?;
     }
     Some(points)
 }
 
 // The original interleaved hull is uploaded directly from the asset.
 // Its three planked liners share material 7 with the wooden fittings.
-const LINERS: [(usize,usize);3] = [(14400,15300),(30324,31224),(37656,37776)];
+const LINERS: [(usize, usize); 3] = [(14400, 15300), (30324, 31224), (37656, 37776)];
 
 #[test]
 fn each_liner_is_a_single_course_of_planking() {
     let bytes = page_ship::hull();
-    let read = |i:usize,k:usize| {
-        let start = 56*i+4*k;
-        f32::from_le_bytes(bytes[start..start+4].try_into().unwrap())
+    let read = |i: usize, k: usize| {
+        let start = 56 * i + 4 * k;
+        f32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
     };
-    for (a,b) in LINERS {
-        assert_eq!(read(a,6),0.0);
+    for (a, b) in LINERS {
+        assert_eq!(read(a, 6), 0.0);
         // The last triangle ends back on the previous station.
-        assert_eq!(read(b-2,6),1.0);
+        assert_eq!(read(b - 2, 6), 1.0);
         for i in (a..b).step_by(6) {
-            assert_eq!(read(i,8),7.0);
-            assert_eq!(read(i,7),0.0);
-            assert_eq!(read(i+2,7),1.0);
-            assert!((1.49..1.61).contains(&(read(i,2)-read(i+2,2))));
+            assert_eq!(read(i, 8), 7.0);
+            assert_eq!(read(i, 7), 0.0);
+            assert_eq!(read(i + 2, 7), 1.0);
+            assert!((1.49..1.61).contains(&(read(i, 2) - read(i + 2, 2))));
         }
     }
 }
@@ -99,19 +102,24 @@ fn each_liner_is_a_single_course_of_planking() {
 // In the cross section perpendicular to the shaft, one tangent plane
 // covers each strip. Both bounding rings must lie beyond that plane so
 // even the diagonals of the triangles will miss the shaft.
-const PALM: [[f64;5];10] = [
-    [-0.91,0.0,0.0,-1.0,-2.4],[-0.73,0.63,0.75,-0.77,-1.3],
-    [-0.43,0.84,1.04,-0.33,-0.20],[-0.10,0.95,1.08,-0.15,0.0],
-    [0.26,1.0,1.0,-0.06,0.65],[0.61,1.03,0.85,0.04,2.4],
-    [0.88,1.04,0.79,0.10,2.4],[1.0,0.99,0.73,0.28,2.4],
-    [1.18,0.76,0.54,0.80,2.4],[1.28,0.0,0.0,1.0,2.4],
+const PALM: [[f64; 5]; 10] = [
+    [-0.91, 0.0, 0.0, -1.0, -2.4],
+    [-0.73, 0.63, 0.75, -0.77, -1.3],
+    [-0.43, 0.84, 1.04, -0.33, -0.20],
+    [-0.10, 0.95, 1.08, -0.15, 0.0],
+    [0.26, 1.0, 1.0, -0.06, 0.65],
+    [0.61, 1.03, 0.85, 0.04, 2.4],
+    [0.88, 1.04, 0.79, 0.10, 2.4],
+    [1.0, 0.99, 0.73, 0.28, 2.4],
+    [1.18, 0.76, 0.54, 0.80, 2.4],
+    [1.28, 0.0, 0.0, 1.0, 2.4],
 ];
 
-fn palm_planes() -> [[f64;4];10] {
-    let mut result = [[0.0;4];10];
+fn palm_planes() -> [[f64; 4]; 10] {
+    let mut result = [[0.0; 4]; 10];
     let mut last = PALM[0][4];
-    for (plane,[_,_,_,_,k]) in result.iter_mut().zip(PALM) {
-        *plane = [math::sqrt(1.0+last*last),-last,math::sqrt(1.0+k*k),-k];
+    for (plane, [_, _, _, _, k]) in result.iter_mut().zip(PALM) {
+        *plane = [math::sqrt(1.0 + last * last), -last, math::sqrt(1.0 + k * k), -k];
         last = k;
     }
     result
@@ -119,22 +127,28 @@ fn palm_planes() -> [[f64;4];10] {
 
 // Distance along a finger, radius multiplier, normal slope and
 // compression of the back of the finger between knuckles.
-const DIGIT: [[f64;4];10] = [
-    [0.0,1.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,1.035,0.06,0.0],
-    [0.23,0.94,-0.12,0.12],[0.42,1.135,0.03,0.0],
-    [0.57,0.94,-0.04,0.11],[0.74,1.065,0.10,0.0],
-    [1.0,0.95,0.08,0.0],[1.0,0.95,0.0,0.0],[1.0,0.95,0.0,0.0],
+const DIGIT: [[f64; 4]; 10] = [
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 1.035, 0.06, 0.0],
+    [0.23, 0.94, -0.12, 0.12],
+    [0.42, 1.135, 0.03, 0.0],
+    [0.57, 0.94, -0.04, 0.11],
+    [0.74, 1.065, 0.10, 0.0],
+    [1.0, 0.95, 0.08, 0.0],
+    [1.0, 0.95, 0.0, 0.0],
+    [1.0, 0.95, 0.0, 0.0],
 ];
 
 // The longest chord subtends twice this fraction of the actual sweep.
 fn half_gap() -> f64 {
     let mut gap = 0.0f64;
     let mut last = 0.0;
-    for [t,_,_,_] in DIGIT {
-        gap = gap.max(t-last);
+    for [t, _, _, _] in DIGIT {
+        gap = gap.max(t - last);
         last = t;
     }
-    gap*0.5
+    gap * 0.5
 }
 
 // Project onto the cross section of the grip. Every triangle lies above
@@ -142,87 +156,97 @@ fn half_gap() -> f64 {
 // Check the interior of that segment too, where the worst cut occurs.
 test strip_triangles_circumscribe_the_grip_from_wrist_to_fingertip {
     use math::Vec3;
-    let up = Vec3::new(0.0,0.0,1.0);
-    let gap = |a:Vec3,b:Vec3| {
-        let (_,_,p,q) = math::closest_points_segment_segment(a,b,-up,up);
-        (p-q).length()
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let gap = |a: Vec3, b: Vec3| {
+        let (_, _, p, q) = math::closest_points_segment_segment(a, b, -up, up);
+        (p - q).length()
     };
-    for scale in [0.8,1.0,1.2] {
-        let body = figure::Body { height:figure::HEIGHT*scale,..figure::Body::default() };
-        for radius in [0.008,0.016,0.023,0.030] {
+    for scale in [0.8, 1.0, 1.2] {
+        let body = figure::Body { height: figure::HEIGHT * scale, ..figure::Body::default() };
+        for radius in [0.008, 0.016, 0.023, 0.030] {
             let mut pose = figure::Pose::default();
-            pose.tangent = [up,-up];
-            pose.grip_radius = [radius;2];
-            let r = radius*scale;
+            pose.tangent = [up, -up];
+            pose.grip_radius = [radius; 2];
+            let r = radius * scale;
             let mut count = 0;
             let mut curls = 0;
-            figure::parts(body,figure::Clothing::default(),pose,true,|part| {
-                if part.kind==figure::Material::Curl {
+            figure::parts(body, figure::Clothing::default(), pose, true, |part| {
+                if part.kind == figure::Material::Curl {
                     curls += 1;
                     let sweep = part.side.length();
-                    assert!(sweep>0.0 && sweep<=core::f64::consts::PI+1e-8);
-                    let inner = r/math::cos(sweep*half_gap());
-                    let mut previous:Option<Vec3> = None;
+                    assert!(sweep > 0.0 && sweep <= core::f64::consts::PI + 1e-8);
+                    let inner = r / math::cos(sweep * half_gap());
+                    let mut previous: Option<Vec3> = None;
                     let mut closest = f64::INFINITY;
-                    for [t,width,_,_] in DIGIT {
+                    for [t, width, _, _] in DIGIT {
                         // The pad can flatten at the contact. Its back
                         // and lateral edges must still stand farther out.
-                        assert!(part.s*width>inner-r);
-                        let (s,c) = sin_cos(sweep*t);
-                        let tip = Vec3::new(s,c,0.0)*inner;
-                        if let Some(p) = previous { closest = closest.min(gap(p,tip)); }
+                        assert!(part.s * width > inner - r);
+                        let (s, c) = sin_cos(sweep * t);
+                        let tip = Vec3::new(s, c, 0.0) * inner;
+                        if let Some(p) = previous {
+                            closest = closest.min(gap(p, tip));
+                        }
                         previous = Some(tip);
                     }
-                    assert!((closest-r).abs()<1e-7);
+                    assert!((closest - r).abs() < 1e-7);
                 }
-                if part.kind!=figure::Material::Palm { return; }
+                if part.kind != figure::Material::Palm {
+                    return;
+                }
                 count += 1;
-                let len = (part.b-part.a).length();
-                let axis = (part.b-part.a)*(1.0/len);
-                let packed = part.r*axis.dot(part.side);
-                assert!((packed-r).abs()<1e-8);
-                let heel_width = part.r-packed;
-                assert!((heel_width-0.036*scale).abs()<1e-8);
-                let mut previous:Option<Vec3> = None;
+                let len = (part.b - part.a).length();
+                let axis = (part.b - part.a) * (1.0 / len);
+                let packed = part.r * axis.dot(part.side);
+                assert!((packed - r).abs() < 1e-8);
+                let heel_width = part.r - packed;
+                assert!((heel_width - 0.036 * scale).abs() < 1e-8);
+                let mut previous: Option<Vec3> = None;
                 let mut closest = f64::INFINITY;
-                for ([x,_,z,_,_],[a,b,c,d]) in PALM.into_iter().zip(palm_planes()) {
-                    let t = x.clamp(0.0,1.0);
-                    let travel = t*len+x.min(0.0)*heel_width+(x-1.0).max(0.0)*part.s;
-                    let contact = (a*packed+b*travel).max(c*packed+d*travel);
-                    let depth = 0.42*z*(heel_width+(part.s-heel_width)*t);
-                    let heel = (0.55*heel_width*(1.0-t)).max(contact+depth);
-                    let low = Vec3::new(travel,heel-depth,0.0);
-                    if let Some(p) = previous { closest = closest.min(gap(p,low)); }
+                for ([x, _, z, _, _], [a, b, c, d]) in PALM.into_iter().zip(palm_planes()) {
+                    let t = x.clamp(0.0, 1.0);
+                    let travel = t * len + x.min(0.0) * heel_width + (x - 1.0).max(0.0) * part.s;
+                    let contact = (a * packed + b * travel).max(c * packed + d * travel);
+                    let depth = 0.42 * z * (heel_width + (part.s - heel_width) * t);
+                    let heel = (0.55 * heel_width * (1.0 - t)).max(contact + depth);
+                    let low = Vec3::new(travel, heel - depth, 0.0);
+                    if let Some(p) = previous {
+                        closest = closest.min(gap(p, low));
+                    }
                     previous = Some(low);
                 }
-                assert!((closest-r).abs()<1e-7);
+                assert!((closest - r).abs() < 1e-7);
             });
-            assert_eq!(count,2);
-            assert_eq!(curls,8);
+            assert_eq!(count, 2);
+            assert_eq!(curls, 8);
         }
     }
 }
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     out.write_str("const palmSections = array(")?;
-    for [x,y,z,w,_] in PALM { write!(out,"vec4f({x},{y},{z},{w}),")?; }
+    for [x, y, z, w, _] in PALM {
+        write!(out, "vec4f({x},{y},{z},{w}),")?;
+    }
     out.write_str(");\nconst palmPlanes = array(")?;
-    for [a,b,c,d] in palm_planes() {
-        write!(out,"vec4f({a},{b},{c},{d}),")?;
+    for [a, b, c, d] in palm_planes() {
+        write!(out, "vec4f({a},{b},{c},{d}),")?;
     }
     out.write_str(");\nconst digitSections = array(")?;
-    for [x,y,z,w] in DIGIT { write!(out,"vec4f({x},{y},{z},{w}),")?; }
-    writeln!(out,");\nconst padHalfGap: f32 = {};",half_gap() as f32)?;
+    for [x, y, z, w] in DIGIT {
+        write!(out, "vec4f({x},{y},{z},{w}),")?;
+    }
+    writeln!(out, ");\nconst padHalfGap: f32 = {};", half_gap() as f32)?;
     out.write_str("fn railLiner(i:u32) -> bool { return ")?;
-    for (a,b) in LINERS {
-        write!(out,"(i>={a}u && i<{b}u) || ")?;
+    for (a, b) in LINERS {
+        write!(out, "(i>={a}u && i<{b}u) || ")?;
     }
     out.write_str("false; }\n")?;
     out.write_str("const shroudPins = array(")?;
     for i in 0..MASTS.len() {
-        for port in [true,false] {
-            for p in fan(i,port).ok_or(core::fmt::Error)? {
-                writeln!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
+        for port in [true, false] {
+            for p in fan(i, port).ok_or(core::fmt::Error)? {
+                writeln!(out, "vec3f({},{},{}),", p.x as f32, p.y as f32, p.z as f32)?;
             }
         }
     }
@@ -915,38 +939,40 @@ fn castModel(item: Model) -> Model {
 fn still_controls_trim_the_yards_without_running_the_watch() {
     let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
-    for wind in [18,32,3] {
+    for wind in [18, 32, 3] {
         out.clear();
-        crate::storm::render(mut out,mut ship,0.0,wind,24,0.0,0.0,800.0,600.0,2,0.0,0.0,false,0).unwrap();
-        let set = page_ship::sails(0.0,wind as f32).map(|x| x as f64);
-        assert!(out.contains(&std::format!(r#""set":{:?}"#,set)));
-        assert_eq!(ship.seconds,0.0);
+        crate::storm::render(mut out, mut ship, 0.0, wind, 24, 0.0, 0.0, 800.0, 600.0, 2, 0.0, 0.0, false, 0).unwrap();
+        let set = page_ship::sails(0.0, wind as f32).map(|x| x as f64);
+        assert!(out.contains(&std::format!(r#""set":{:?}"#, set)));
+        assert_eq!(ship.seconds, 0.0);
     }
 }
 
 #[test]
 fn pressure_follows_relative_wind_and_mast_velocity() {
     let mut ship = crate::test_voyage();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    ship.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
     // Compare opposite sweeps of the mast independently of the opening swell.
     ship.pitch.v = 0.0;
     ship.roll.v = 0.1;
-    let filled = ship.trim(0.0,false);
+    let filled = ship.trim(0.0, false);
     assert!(filled[0][0] > 0.6);
     // A second camera samples the identical pose.
-    assert_eq!(ship.trim(0.0,false),filled);
+    assert_eq!(ship.trim(0.0, false), filled);
     ship.pitch.v = -0.5;
     ship.roll.v = -0.3;
-    let falling = ship.trim(0.1,false);
+    let falling = ship.trim(0.1, false);
     assert!(falling[0][0] < filled[0][0] && falling[0][0] > 0.0);
     assert!(falling[0][1] < filled[0][1]);
     ship.wind = 3.0;
     ship.pitch.v = 0.0;
-    for _ in 0..60 { ship.trim(0.1,false); }
-    assert!(ship.trim(0.0,false)[0][0] < 0.001);
+    for _ in 0..60 {
+        ship.trim(0.1, false);
+    }
+    assert!(ship.trim(0.0, false)[0][0] < 0.001);
     ship.wind = 32.0;
     for _ in 0..60 {
-        for [fill,side,_,height] in ship.trim(0.1,false) {
+        for [fill, side, _, height] in ship.trim(0.1, false) {
             assert!((0.0..=1.0).contains(&fill) && side.abs() <= 1.0);
             assert!(height > 10.0);
         }
@@ -956,12 +982,12 @@ fn pressure_follows_relative_wind_and_mast_velocity() {
 #[test]
 fn oblique_gust_moves_the_leech_after_the_other_lens_has_drawn() {
     let mut ship = crate::test_voyage();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
-    let initial = ship.trim(0.0,false);
+    ship.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    let initial = ship.trim(0.0, false);
     ship.roll.v = 0.55;
-    assert_eq!(ship.trim(0.0,false),initial);
-    let moving = ship.trim(0.05,false);
-    let settled = ship.trim(0.0,true);
+    assert_eq!(ship.trim(0.0, false), initial);
+    let moving = ship.trim(0.05, false);
+    let settled = ship.trim(0.0, true);
     assert!(initial[0][1] < moving[0][1] && moving[0][1] < settled[0][1]);
 }
 
@@ -969,47 +995,47 @@ fn oblique_gust_moves_the_leech_after_the_other_lens_has_drawn() {
 fn a_gust_crosses_the_masts_at_the_same_rate_on_both_displays() {
     let mut coarse = crate::test_voyage();
     let mut fine = crate::test_voyage();
-    coarse.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
-    fine.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
-    coarse.trim(0.0,false);
-    fine.trim(0.0,false);
+    coarse.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    fine.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    coarse.trim(0.0, false);
+    fine.trim(0.0, false);
     let mut min = 1.0_f32;
     let mut max = 0.0_f32;
     for _ in 0..180 {
-        coarse.seconds += 1.0/30.0;
-        let a = coarse.trim(1.0/30.0,false);
+        coarse.seconds += 1.0 / 30.0;
+        let a = coarse.trim(1.0 / 30.0, false);
         for _ in 0..4 {
-            fine.seconds += 1.0/120.0;
-            fine.trim(1.0/120.0,false);
+            fine.seconds += 1.0 / 120.0;
+            fine.trim(1.0 / 120.0, false);
         }
-        let b = fine.trim(0.0,false);
-        for (x,y) in a.iter().zip(b.iter()) {
-            assert!((x[0]-y[0]).abs() < 0.006);
-            assert!((x[1]-y[1]).abs() < 0.006);
+        let b = fine.trim(0.0, false);
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!((x[0] - y[0]).abs() < 0.006);
+            assert!((x[1] - y[1]).abs() < 0.006);
         }
         min = min.min(a[0][0]);
         max = max.max(a[0][0]);
     }
-    assert!(max-min > 0.05);
+    assert!(max - min > 0.05);
 }
 
 #[test]
 fn shrouds_clear_the_lanyards_and_meet_the_deadeyes() {
-    assert!(fan(MASTS.len(),true).is_none());
+    assert!(fan(MASTS.len(), true).is_none());
     for mast in 0..MASTS.len() {
-        for port in [true,false] {
-            let points = fan(mast,port).unwrap();
+        for port in [true, false] {
+            let points = fan(mast, port).unwrap();
             let head = points[6];
-            for (line,pin) in points[7..].iter().enumerate() {
-                assert_eq!(*pin,page_ship::standing::backstay(mast,port,line).unwrap());
-                assert!(pin.y.is_sign_positive()==port && pin.x<points[5].x);
+            for (line, pin) in points[7..].iter().enumerate() {
+                assert_eq!(*pin, page_ship::standing::backstay(mast, port, line).unwrap());
+                assert!(pin.y.is_sign_positive() == port && pin.x < points[5].x);
             }
-            for (line,pin) in points[..6].iter().enumerate() {
-                let foot = page_ship::standing::foot(mast,port,line).unwrap();
-                let link = *pin-foot;
-                assert!((link.length()-0.32).abs()<1e-9);
-                assert!(link.cross(head-foot).length()<1e-9 && link.z>0.0);
-                assert!(pin.y.is_sign_positive()==port);
+            for (line, pin) in points[..6].iter().enumerate() {
+                let foot = page_ship::standing::foot(mast, port, line).unwrap();
+                let link = *pin - foot;
+                assert!((link.length() - 0.32).abs() < 1e-9);
+                assert!(link.cross(head - foot).length() < 1e-9 && link.z > 0.0);
+                assert!(pin.y.is_sign_positive() == port);
             }
         }
     }
