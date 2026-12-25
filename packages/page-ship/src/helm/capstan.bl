@@ -36,12 +36,12 @@ const FLANGE: Plate = Plate {
     holes:8, sides:4,
 };
 const CROWN: f64 = 0.157;
-const STUD: &[Section] = &[
+const STUD: [Section;8] = [
     (-0.021,0.006,IRON),(0.0,0.006,IRON),(0.0,0.023,IRON),
     (0.005,0.023,BRONZE),(0.005,0.016,BRASS),(0.018,0.016,BRASS),
     (0.022,0.012,IRON),(0.022,0.0,IRON),
 ];
-const SPINDLE: &[Section] = &[
+const SPINDLE: [Section;9] = [
     (0.162,0.119,IRON),(0.174,0.119,BRONZE),(0.184,0.104,BRASS),
     (0.184,0.078,IRON),(0.190,0.069,IRON),(0.190,0.053,BRONZE),
     (0.207,0.053,BRASS),(0.218,0.043,IRON),(0.218,0.0,IRON),
@@ -64,8 +64,8 @@ const HEMP: &[Section] = &[
 ];
 const LEVERS: usize = BARS*turn_count(8,BAR);
 const ROTATING: usize = turn_count(16,BARREL)
-    +WRAPS*turn_count(16,HEMP)+FLANGE.vertices().unwrap()+turn_count(16,SPINDLE)
-    +FLANGE.holes*(turn_count(6,STUD)+36)+BARS*turn_count(8,SOCKET);
+    +WRAPS*turn_count(16,HEMP)+FLANGE.vertices().unwrap()+turn_count(16,&SPINDLE)
+    +FLANGE.holes*(turn_count(6,&STUD)+36)+BARS*turn_count(8,SOCKET);
 const COUNT: usize = turn_count(16,FOOT)+8*turn_count(6,BOLT)+ROTATING+LEVERS;
 
 impl Mesh<'_> {
@@ -105,10 +105,10 @@ impl Mesh<'_> {
             self.emit(crown+p,n,color);
         });
         debug_assert_eq!(made,Ok(FLANGE.vertices().unwrap()));
-        self.turn(AXLE,Z,X,16,SPINDLE);
+        self.turn(AXLE,Z,X,16,&SPINDLE);
         for i in 0..FLANGE.holes {
             let center = FLANGE.center(i).unwrap();
-            self.turn(crown+center+Z*(0.5*FLANGE.thickness.as_m()),Z,X,6,STUD);
+            self.turn(crown+center+Z*(0.5*FLANGE.thickness.as_m()),Z,X,6,&STUD);
             self.whelp(center.normalized().unwrap());
         }
         for i in 0..BARS {
