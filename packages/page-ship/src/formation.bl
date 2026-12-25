@@ -2,6 +2,9 @@
 //! a skeleton. Only the aboard view needs the separate joints and trim.
 use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 
+#[cfg(test)]
+mod clearance;
+
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], grip:[f32;3], first:usize, end:usize)
 // A distant figure needs a body, up to two coat parts and two tools.
