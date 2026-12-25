@@ -134,7 +134,10 @@ fn over_coils(at:Vec3, rig:Rig, clearance:f64) -> Vec3 {
 }
 
 fn swing(start:Vec3, end:Vec3, u:f64, height:f64, stair:bool) -> Vec3 {
-    let mut foot = start+(end-start)*ease(u);
+    // A cycloid leaves the deck almost vertically and rolls back down
+    // before taking weight. Stairs have a separate riser clearance arc.
+    let along = if stair { ease(u) } else { u-sin(TAU*u)/TAU };
+    let mut foot = start+(end-start)*along;
     // Raise a boot before crossing the riser. Descending, keep it clear
     // of the nosing until the heel is over the lower tread.
     if stair {
@@ -209,6 +212,7 @@ impl Gait {
         // Walking has double support. Running needs time in flight so
         // the trailing boot can recover before the pelvis outruns it.
         let contact = if stair { 0.60 } else { 0.52-0.14*run };
+        let previous = self.step;
         if !self.walking {
             self.step = cycle(q.path.stride/length);
             self.planted = [None;2];
@@ -308,6 +312,11 @@ impl Gait {
                 } else if !self.walking {
                     self.lift_off[i] = ground(aim(lead-k*length));
                     self.goal[i] = ground(target);
+                } else if cycle(previous+i as f64*0.5)<contact {
+                    // The last landing was interrupted. The old lift-off
+                    // is now a full stride behind the moving boot.
+                    self.lift_off[i] = Vec3::from_array(pose.soles[i].map(|x|x as f64));
+                    self.goal[i] = ground(target);
                 } else if dt>0.0 && u<0.80 {
                     // Balance corrections change the next landing site, never
                     // the support boot (Hof et al., 2010). Commit before contact.
@@ -324,9 +333,9 @@ impl Gait {
             // A boot still on the landing belongs to the deck until it
             // lifts. The leading foot may already be on the stringer.
             let deck = lane.is_some_and(|y|crate::walk::tread(at.x,y).is_none());
-            let base = if deck { rig.origin } else { center };
-            let limited = fit(at,rig,q,side,base);
             let planted = supporting && self.planted[i].is_some();
+            let base = if deck && planted { rig.origin } else { center };
+            let limited = fit(at,rig,q,side,base);
             let keep = planted && (secure(at,side) || stair && base==rig.origin && (at-limited).length()<0.055);
             let mut foot = if limited==at || keep { at } else {
                 let support = adjacent(ground(Vec3::new(limited.x,limited.y,rig.origin.z)),other,lane);
@@ -348,7 +357,7 @@ impl Gait {
                 self.planted[i] = None;
                 self.lift_off[i] = next;
                 self.goal[i] = next;
-                foot = next;
+                foot = fit(next,rig,q,side,center);
             }
             // Both a rerouted swing and a late landing start at the last
             // rendered sole. Stay in swing until the actual support is
@@ -397,6 +406,23 @@ mod tests {
         q.path.at = [-3.5,1.4,2.18];
         q.path.speed = 1.32;
         q
+    }
+
+    test a_missed_landing_starts_the_next_swing_at_the_rendered_sole {
+        let q = walking();
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let mut pose = Pose::default();
+        let heel = rig.origin+Vec3::new(-0.20,0.13,0.05);
+        pose.soles[0] = heel.to_array().map(|v|v as f32);
+        let mut gait = crate::pose::gait::Gait::default();
+        gait.walking = true;
+        gait.step = 0.51;
+        gait.speed = q.path.speed;
+        gait.previous = rig.origin-Vec3::new(q.path.speed/30.0,0.0,0.0);
+        gait.lift_off[0] = heel-Vec3::new(1.0,0.0,0.0);
+        gait.walk(mut pose,q,rig,false,1.0/30.0);
+        assert!((gait.lift_off[0]-heel).length()<1e-6);
+        assert!(gait.goal[0].x>heel.x);
     }
 
     #[test]
