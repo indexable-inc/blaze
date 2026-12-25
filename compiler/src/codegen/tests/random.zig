@@ -77,6 +77,11 @@ test "a signed overflow result can reuse the arithmetic result's register" {
     try random.replay(std.testing.allocator, 241220269500398, optimized);
 }
 
+test "a spilled signed overflow result reaches its later reader" {
+    try fixture.requireArmJit();
+    try random.replay(std.testing.allocator, 241220269508854, asWritten);
+}
+
 test "machine code of an optimized module does what random programs do" {
     try fixture.requireArmJit();
     try random.each(std.testing.allocator, 400, optimized);

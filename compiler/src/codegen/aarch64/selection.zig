@@ -469,7 +469,8 @@ fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, sca
             if (scalars.len != 0 and scalars[x] != .ordinary) return false;
             if (!joined.isJoin(ops[x]) and !joined.isComparison(ops[x])) return false;
             if (chainOf(m, first, x)) |sum| {
-                // What stands inside a longer chain is written there.
+                // Longer chains own their comparisons. In particular a saved
+                // overflow flag has no XORs or AND left to compare again.
                 if (sum + 1 != x or m.get(sum).result != reg(x)) return false;
                 sums[carries] = sum;
                 carries += 1;
@@ -495,7 +496,7 @@ fn chainOf(m: *const mir.MFunc, first: u32, x: u32) ?u32 {
     while (i > first and x - i < longest_chain) {
         i -= 1;
         switch (m.op(i)) {
-            .adds_adc, .subs_sbc => return if (m.get(i).result.id() >= x) i else null,
+            .adds_adc, .subs_sbc, .signed_value => return if (m.get(i).result.id() >= x) i else null,
             else => {},
         }
     }
