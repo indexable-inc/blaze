@@ -109,6 +109,20 @@ fn pieces_of_a_text_are_sorted_by_their_bytes() {
 }
 
 #[test]
+fn a_common_word_can_end_one_piece_and_continue_into_zeros() {
+    let mut pieces = Vec::new();
+    for i in (0..1200usize).rev() {
+        let mut piece = std::vec![b'x'; 16];
+        piece.push((i % 3) as u8);
+        piece.resize(24 + i % 5, 0);
+        pieces.push(move piece);
+    }
+    sorts_text(&pieces);
+    pieces.push(std::vec![b'x'; 16]);
+    sorts_text(&pieces);
+}
+
+#[test]
 fn long_common_beginnings_do_not_nest_calls() {
     // Each piece begins with all shorter ones, and then many are the same.
     sorts_text(&(0..3000usize).rev().map(|len| std::vec![b'a'; len]).collect::<Vec<_>>());
