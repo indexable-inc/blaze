@@ -22,6 +22,27 @@ fn motion_updates_paths_and_transforms_without_replacing_the_paper() {
 }
 
 #[test]
+fn changing_watch_adds_jobs_at_the_top_and_sailors_at_the_bottom() {
+    let mut scene = Mobile::new();
+    let mut svg = std::string::String::new();
+    scene.draw(&mut svg, 2.0, 4, 0, 1175.0, 435.0).unwrap();
+    let before = scene.tags;
+    svg.clear();
+    scene.draw(&mut svg, 2.016, 24, 0, 1175.0, 435.0).unwrap();
+    let mut arriving = 0;
+    for (old, new) in before[2..FIRST].iter().zip(&scene.tags[2..FIRST]) {
+        if old.width == 0.0 && new.width > 0.0 {
+            assert!(new.y > 9.0 && new.y < 12.0 && new.vy > 0.0);
+            arriving += 1;
+        }
+    }
+    assert!(arriving > 0);
+    for tag in &scene.tags[FIRST+4..FIRST+24] {
+        assert_eq!(tag.y, 435.0 - scene.font * 1.75 - 17.0);
+    }
+}
+
+#[test]
 fn each_query_answers_even_without_a_drawing_frame() {
     let scene = Mobile::new();
     for (query, count) in [(0,24), (1,4), (2,21), (3,18)] {

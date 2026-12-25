@@ -150,7 +150,8 @@ impl Mobile {
         }
     }
 
-    fn pull(mut self, stage: Stage, id: usize, label: &str, x: f64, y: f64, spring: f64) {
+    fn pull(mut self, stage: Stage, id: usize, label: &str, x: f64, y: f64, sway: f64, spring: f64) {
+        let ready = self.paper.is_some();
         let Some(tag) = self.tags.get_mut(id) else { return; };
         let width = stage.font * (label.chars().count() as f64 * ADVANCE + 1.3);
         let dt = stage.dt;
@@ -158,13 +159,16 @@ impl Mobile {
         if self.held == id {
             tag.x = self.px + self.dx;
             tag.y = self.py + self.dy;
-        } else if tag.width == 0.0 || dt == 0.0 {
-            tag.x = x;
-            tag.y = y;
-            tag.vx = 0.0;
-            tag.vy = 0.0;
         } else {
-            tag.vx += ((x - tag.x) * spring * 0.42 - tag.vx * 3.4) * dt;
+            // Start at rest under the pin. On later watches a new job drops in
+            // from above, while a new sailor rises up from the bottom edge.
+            if tag.width == 0.0 || dt == 0.0 {
+                tag.x = x;
+                tag.y = if !ready || dt == 0.0 { y } else if id >= FIRST { stage.h } else { 9.0 };
+                tag.vx = 0.0;
+                tag.vy = 0.0;
+            }
+            tag.vx += ((x + sway - tag.x) * spring * 0.42 - tag.vx * 3.4) * dt;
             tag.vy += ((y - tag.y) * spring - tag.vy * 9.0) * dt;
             tag.x += tag.vx * dt;
             tag.y += tag.vy * dt;
@@ -266,7 +270,8 @@ impl Mobile {
         let width_limit = mw / (across as f64 * if phone { 6.5 } else { 4.7 });
         let height_limit = mh / (5.0 + tiers as f64 * (6.4 + rows * 1.75) + if phone { 0.0 } else { 2.3 });
         let font = base.min(width_limit).min(height_limit).max(9.0);
-        let stage = Stage(w: mw, h: mh, font: font, dt: (t - self.last).clamp(0.0, 0.034));
+        let dt = if self.paper.is_none() { t.min(0.016) } else { t - self.last };
+        let stage = Stage(w: mw, h: mh, font: font, dt: dt.clamp(0.0, 0.034));
         self.font = font;
         self.last = t;
         for tag in self.tags.iter_mut().skip(FIRST + all.n) { tag.width = 0.0; }
@@ -276,7 +281,7 @@ impl Mobile {
         self.follow(&all, t);
         let wind = math::sin(t * 0.8) * 3.0 + math::sin(t * 1.9) * 1.5;
         let home = stage.w * 0.5;
-        self.pull(stage, 1, "ship", home, 12.0, 90.0);
+        self.pull(stage, 1, "ship", home, 12.0, 0.0, 90.0);
         let ship = self.tags[1];
         let stagger = if phone || columns as f64 * font * 7.2 <= stage.w { 0.0 } else { font * 2.3 };
         let top = font * 5.0;
@@ -292,14 +297,14 @@ impl Mobile {
             let rise = (k % 2) as f64 * stagger;
             let y = top + (k % tiers) as f64 * tall + rise;
             let (anchor, base) = if slot == FREE { (x, y) } else {
-                self.pull(stage, slot + 2, all.log.label(slot), x + wind + (ship.x - home) * 0.55, y + (ship.y - 12.0) * 0.55, 60.0);
+                self.pull(stage, slot + 2, all.log.label(slot), x, y + (ship.y - 12.0) * 0.55, wind + (ship.x - home) * 0.55, 60.0);
                 let tag = self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
                 (tag.x, tag.y - rise + stagger)
             };
             let mut row = 0.0;
             for (i, name) in NAMES.iter().take(all.n).enumerate() {
                 if all.slots.get(i) != Some(&slot) { continue; }
-                self.pull(stage, FIRST + i, *name, anchor + wind * (0.6 + row * 0.5), base + down + row * step, 34.0);
+                self.pull(stage, FIRST + i, *name, anchor, base + down + row * step, wind * (0.6 + row * 0.5), 34.0);
                 row += 1.0;
             }
         }
