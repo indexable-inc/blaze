@@ -87,16 +87,29 @@ impl<F:FnMut(Part)> Cut<'_,F> {
     }
 
     fn fibre(mut self, a:Vec3, b:Vec3, r:f64, s:f64, tone:f64) {
-        let color = self.color.map(|v| (v*tone).min(1.0));
         // Loose layers lie against the head. Keep the rounder section
         // of the tied braid, brows and beard.
         let flat = if self.free { 0.55 } else { 0.68 };
+        self.section(a,b,r,s,tone,flat);
+    }
+
+    fn section(mut self, a:Vec3, b:Vec3, r:f64, s:f64, tone:f64, flat:f64) {
+        let color = self.color.map(|v| (v*tone).min(1.0));
         self.model.limb(self.head+a,self.head+b,r*self.scale,s*self.scale,color,a+b,flat,Material::Hair);
     }
 
     fn wave(mut self, root:Point, crest:Point, tip:Point, r:f64, tone:f64) {
         self.lock(root,crest,r*0.86,r,tone);
         self.lock(crest,tip,r,r*0.44,tone);
+    }
+
+    // Run the undercoat from the chin back towards the ear. The shader
+    // bows and pinches the tips of the visible locks. A round section
+    // underneath follows the projecting jaw through those narrow ends.
+    fn jaw(mut self, sign:i16) {
+        let chin = self.offset([56,11*sign,-87]);
+        let cheek = self.offset([31,54*sign,-65]);
+        self.section(chin,cheek,30.0,17.0,0.86,1.0);
     }
 
     fn frame(mut self, beard:Beard) {
@@ -118,16 +131,16 @@ impl<F:FnMut(Part)> Cut<'_,F> {
                 // The sideburn fans across the cheek and rolls under
                 // the jaw. Its inner edge grows into the chin tuft.
                 self.lock([23,69*s,-17],[31,51*s,-74],22.0,10.0,0.94);
-                self.lock([38,61*s,-30],[57,32*s,-80],26.0,9.0,1.06);
-                self.lock([29,44*s,-60],[38,6*s,-93],31.0,16.0,0.90);
-                let end = if pointed { [47,9*s,-124] } else { [56,10*s,-96] };
-                self.lock([64,39*s,-48],end,21.0,7.0,1.13);
+                self.lock([40,63*s,-30],[57,42*s,-81],26.0,11.0,1.06);
+                self.jaw(s);
+                let end = if pointed { [51,9*s,-124] } else { [67,17*s,-98] };
+                self.lock([70,42*s,-48],end,22.0,11.0,1.13);
             }
         }
         if pointed {
             self.lock([70,0,-70],[59,-4,-143],23.0,5.0,1.08);
         } else if beard==Beard::Short {
-            self.lock([72,0,-68],[48,0,-99],20.0,8.0,1.11);
+            self.lock([75,0,-70],[64,0,-104],21.0,10.0,1.11);
         }
     }
 
@@ -256,6 +269,21 @@ test the_chin_grows_down_from_the_jaw_and_meets_both_cheeks {
             assert!(part.s<part.r*0.6);
         }
         for sign in [-1.0,1.0] {
+            // Samples on the projected head contour in reference metres.
+            // The lock axes can overlap while the chin still pokes out.
+            // Require the undercoat to cover the surface, allowing for
+            // the ten sides and four segments of each rounded end.
+            let inside = math::cos(core::f64::consts::PI/10.0)*math::cos(core::f64::consts::PI/16.0);
+            for [x,y,z] in [[0.079,0.0,-0.080],[0.068,0.020,-0.088],
+                           [0.052,0.035,-0.091],[0.051,0.0,-0.101]] {
+                let point = Vec3::new(x,y*sign,z);
+                assert!(locks.iter().take(count).any(|p| {
+                    if p.flat<1.0 || p.a.y*sign<=0.0 { return false; }
+                    let d = p.b-p.a;
+                    let t = ((point-p.a).dot(d)/d.dot(d)).clamp(0.0,1.0);
+                    (point-p.a-d*t).length()<(p.r+(p.s-p.r)*t)*inside
+                }));
+            }
             assert!(locks.iter().any(|p| {
                 if p.a.y*sign<=0.0 { return false; }
                 let d = p.b-p.a;
