@@ -47,6 +47,7 @@ pub fn verifyGpuSafe(func: *const ssa.Function) !void {
         .phi,
         .ret,
         .copy,
+        .reinterpret,
         .nop,
         .fadd,
         .fsub,

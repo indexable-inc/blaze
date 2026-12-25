@@ -5,6 +5,14 @@ the changed elements. The host applies their contents to `data-target` and sets
 the named attribute for `data-attr`. For inputs the value must also reach the
 live field. The host supplies the surrounding controls and handles their keys.
 
+For a moving layout, `data-layout` selects the children to measure before and
+after replacement. The project views identify names by definition number.
+The upgrade lesson matches repeated words and punctuation in source order.
+Its `data-motion` JSON maps each new token to its previous index or null and
+supplies Web Animations keyframes and timings. A removed token keeps its
+screen position until its animation starts. When checking the upgrade, try
+the next version during the first move and check reduced motion separately.
+
 | Input | Meaning |
 | --- | --- |
 | 100 | Fill the initial query |

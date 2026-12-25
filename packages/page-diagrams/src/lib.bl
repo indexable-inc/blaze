@@ -58,7 +58,7 @@ fn active(s: State, id: u32, t: f64) -> bool {
     match id {
         31 => s.manual && t - s.race < 3.2,
         32 => s.jump >= 0.0 && t - s.jump < 0.38,
-        34 => s.live.edited || s.live.remaining > 0.0,
+        34 => balls::active(s.live, t),
         _ => false,
     }
 }
@@ -90,7 +90,7 @@ fn control(s: &mut State, id: u32, n: u32, t: f64) {
             s.effects[0] = Some((KEY, 0.4, 1.2, 0.0, 0.0));
         }
         157..=160 => {
-            balls::edit(mut s.live, id, n);
+            balls::edit(mut s.live, id, n, t);
             if id >= 159 { s.effects[0] = Some((KEY, 0.5, 1.2, 0.0, 0.0)); }
         }
         161 => {
@@ -127,6 +127,7 @@ fn pointer(s: &mut State, view: u32, event: u32, u: f64, v: f64, aspect: f64, t:
         },
         34 => {
             s.live.v = 2.1;
+            s.live.wake = t;
             s.live.remaining = 4.0;
             s.effects[0] = Some((WOOD, 0.4, 1.3, 0.0, 0.0));
         },
@@ -156,14 +157,14 @@ fn stage(s: &mut State, id: u32, canvas: page_cad::Canvas, top: f64, height: f64
 
 /// Block diagrams fill the scene and write their captions. The remaining
 /// two diagrams write SVG before the caption templates.
-fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64) -> core::fmt::Result {
+fn draw(out: &mut impl core::fmt::Write, s: &mut State, id: u32, t: f64, still: bool) -> core::fmt::Result {
     s.effects = [None; 4];
     match id {
         30 => switches::draw(mut *out, mut *s, t),
         31 => blocks::race(mut *out, mut *s, t),
         32 => blocks::proof(mut *out, mut *s, t),
         33 => blocks::crew(mut *out, mut *s, t),
-        34 => balls::live(mut *out, mut s.live, mut s.effects, t),
+        34 => balls::live(mut *out, mut s.live, mut s.effects, t, still),
         35 => balls::seek(mut *out, s.recording, s.replay),
         850..=855 => light::gl(mut *out, id),
         856 => scene::mesh(mut *out),

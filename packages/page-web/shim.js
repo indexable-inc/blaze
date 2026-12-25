@@ -20,22 +20,37 @@ import {audio} from './audio.js';
 const pick = s => document.querySelector(s);
 const templates = document.createElement('template');
 
+// Match by stable ID or by previous index when Blaze supplies an edit script.
+// Read geometry before starting any animations, including on interrupted moves.
 function layout(node, fragment) {
-  const {layout,moveMs,enterMs,scale,easing,threshold} = fragment.dataset;
-  const labels = () => node.querySelectorAll(layout);
-  const old = new Map(Array.from(labels(), label => [label.dataset.id, label.getBoundingClientRect()]));
+  const {layout,threshold,motion} = fragment.dataset;
+  const plan = JSON.parse(motion);
+  const measure = () => Array.from(node.querySelectorAll(layout),
+      label => ({label,box:label.getBoundingClientRect()}));
+  const old = measure();
+  const ids = plan.from ? null : new Map(old.map(({label},i) => [label.dataset.id,i]));
+  const base = plan.leave?.length ? node.getBoundingClientRect() : null;
   node.innerHTML = fragment.innerHTML;
-  for (const label of labels()) {
-    const a = old.get(label.dataset.id);
-    if (!a) {
-      label.animate([{transform:'scale('+scale+')'}, {transform:'none'}], {duration:+enterMs});
+  for (const [i,{label,box}] of measure().entries()) {
+    const prior = old[plan.from ? plan.from[i] : ids.get(label.dataset.id)];
+    if (!prior) {
+      label.animate(...plan.enter);
       continue;
     }
-    const b = label.getBoundingClientRect();
-    const x = a.left-b.left, y = a.top-b.top;
+    const x = prior.box.left-box.left, y = prior.box.top-box.top;
     if (Math.abs(x)+Math.abs(y) > +threshold) {
-      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], {duration:+moveMs,easing});
+      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], plan.move);
     }
+  }
+  for (const [index,frames,timing] of plan.leave ?? []) {
+    const {label,box} = old[index];
+    const copy = label.cloneNode(true);
+    copy.className = plan.leaveClass;
+    copy.setAttribute('aria-hidden','true');
+    copy.style.cssText = 'left:'+(box.left-base.left)+'px;top:'+(box.top-base.top)+'px';
+    node.parentElement.append(copy);
+    const animation = copy.animate(frames,timing);
+    animation.onfinish = animation.oncancel = () => copy.remove();
   }
 }
 
@@ -209,7 +224,7 @@ async function start() {
     const camera = el.parentElement.querySelector('canvas[data-camera]');
     let last, film, lastFilm = -Infinity;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,link:el.closest('a'),paint(t) {
-      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
+      const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight,+still.matches));
       if (source !== last) patch(last = source,el);
       if (camera && camera.checkVisibility({visibilityProperty:true}) &&
           (still.matches || t-lastFilm >= 1/+camera.dataset.fps - .0005)) {
@@ -331,6 +346,17 @@ async function start() {
     });
   });
   const choices = [...document.querySelectorAll('[data-set]')];
+  function choose(node,key) {
+    if (key !== undefined) input(key);
+    const options = node.dataset.set.split(' ');
+    const value = w.choice(choices.indexOf(node),options.length,+(key !== undefined),+node.hasAttribute('data-bidirectional'));
+    if (value < 0) return false;
+    gesture(5,node);
+    node.dataset.choice = value;
+    node.textContent = options[value];
+    send(node.dataset.control,value);
+    return true;
+  }
   const dialog = pick('[data-close]');
   const links = [...document.querySelectorAll('[data-route] a[data-control]')];
   const coarse = matchMedia('(pointer: coarse)');
@@ -366,15 +392,8 @@ async function start() {
       return navigate(node.dataset.control,true);
     }
     if (node.matches('a[data-control]')) e.preventDefault();
-    let value = node.dataset.value ?? 0;
-    if (node.dataset.set) {
-      gesture(5,node);
-      const options = node.dataset.set.split(' ');
-      value = w.choice(choices.indexOf(node),options.length);
-      node.dataset.choice = value;
-      node.textContent = options[value];
-    }
-    send(node.dataset.control,value);
+    if (node.dataset.set) return choose(node);
+    send(node.dataset.control,node.dataset.value ?? 0);
   });
   document.addEventListener('submit',e => {
     e.preventDefault();
@@ -409,7 +428,9 @@ async function start() {
       if (!key) return;
       e.preventDefault();
       adjust(node,+node.getAttribute('aria-valuenow'),0,0,key);
-    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
+    } else if (node.dataset.set) {
+      if (choose(node,e.key)) e.preventDefault();
+    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button]')) {
       e.preventDefault();
       if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
       else node.click();
