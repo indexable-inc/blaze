@@ -89,13 +89,13 @@ struct WaterPoint {
         w.z += surge.g * fade;
         bow = smoothstep(.18, .75, surge.g) * smoothstep(.25, 1.4, abs(surge.b));
     }
-    if dot(w.xy, w.xy) < 900. {
+    if dot(w.xy, w.xy) < 900. && u.went > 0. {
         // Water climbs the cutwater, runs out along the shoulders and
         // drops into the radiating pressure wake. Differentiate the ridge
         // so its leading face catches light at the same place it rises.
         let local = ship(w);
         let s = 17.5 - local.x;
-        if s > -2. && s < 28. && abs(local.y) < 15. && u.went > 0. {
+        if s > -2. && s < 28. && abs(local.y) < 15. && local.z < 3. {
             // A breaking lip rolls out from the cutwater. Displace its
             // crest with the same advected cells that form the froth.
             // Filter out everything smaller than a grid cell or 18 cm.
@@ -105,7 +105,8 @@ struct WaterPoint {
             let width = .90 + .041 * s;
             let r = (abs(local.y) - (1.03 + s * .46 + .9 * (roll.b - .5))) / width;
             let lift = smoothstep(-2., 2., s) * exp(-max(0., s) * .116)
-                     * smoothstep(-2.2, -.25, local.z) * u.went * (1. - smoothstep(19., 28., s));
+                     * smoothstep(-2.2, -.25, local.z) * (1. - smoothstep(1.7, 3., local.z))
+                     * u.went * (1. - smoothstep(19., 28., s));
             let rise = exp(-r * r) * lift;
             bow += .54 * rise + .26 * lift * exp(-.83 * waveSquare(r - 1.15));
             let height = rise * (.34 + .60 * roll.r + .27 * roll.b);
@@ -120,15 +121,24 @@ struct WaterPoint {
     return WaterPoint(pos, q, w, bow, wakeSlope);
 }
 
+// The deck drains and the watertight part of the hull share the same rail.
+fn railWidth(t: f32) -> f32 {
+    let top = select(.8 + .2 * smoothstep(0., .5, t),
+                     1. - pow(max(0., (t - .55) / .45), 2.4), t > .55);
+    return 4.7 * .88 * top;
+}
+
 fn belowDeck(w: vec3f) -> bool {
     let p = ship(w);
+    // Once a crest clears the waist it can pass above the planks.
+    // Water below that level is excluded only by the remaining dry hull.
+    let ceiling = mix(2.1, -3., smoothstep(0., .6, u.flood.w));
+    if p.z >= ceiling || p.z <= -3. { return false; }
     let t = clamp((p.x + 19.) / 36., 0., 1.);
-    var top = .8 + .2 * smoothstep(0., .5, t);
-    if t > .55 { top = 1. - pow((t - .55) / .45, 2.4); }
     let h = clamp((p.z + 3.2) / 6.5, 0., 1.);
     let low = (1. - smoothstep(0., .24, t)) * (1. - smoothstep(-1.8, 1.5, p.z));
-    let y = 4.7 * top * pow(max(1. - pow(1. - h, 3.2), 0.), .62) * (1. - .72 * low);
-    return p.x > -18.6 && p.x < 16.6 - 3. * (1. - h) && p.z > -3. && abs(p.y) < y * .88 - .16;
+    let y = railWidth(t) * pow(max(1. - pow(1. - h, 3.2), 0.), .62) * (1. - .72 * low);
+    return p.x > -18.6 && p.x < 16.6 - 3. * (1. - h) && abs(p.y) < y - .16;
 }
 
 @fragment fn water(pixel: WaterPoint) -> @location(0) vec4f {

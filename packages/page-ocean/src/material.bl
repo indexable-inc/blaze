@@ -662,6 +662,82 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     return mix(neutral,light,smoothstep(.25,.85,u.close));
 }
 
+// A grated bronze mouth bedded in the waterway. Resolve its slots only
+// when close enough to distinguish them from a single dark fitting.
+fn scupper(wood: vec3f, outlet: vec2f, pixel: f32) -> vec3f {
+    let radius = length(outlet);
+    if radius > .16 + pixel { return wood; }
+    let plate = disc_coverage(radius,.128,pixel);
+    let bore = disc_coverage(radius,.103,pixel);
+    let bar = repeating_stripe(outlet.x / .044,.135,pixel / .044);
+    let rim = stripe(radius-.122,.004,pixel);
+    let metal = bronze * (.33+.65*rim+.20*bar);
+    return mix(wood,mix(metal,vec3f(.009,.007,.004),bore*(1.-bar)),plate);
+}
+
+// Water on the weather deck. The volume and lateral displacement come
+// from the hull solver. Shape a shallow sheet on each side of the camber,
+// with a falling surface around each scupper along the waterways.
+fn runoff(p: vec2f, pixel: f32, base: vec3f, view: vec3f, sun: vec3f, open: f32) -> vec3f {
+    let beam = max(.4, railWidth(saturate((p.x + 19.) / 36.)));
+    let across = clamp(p.y / beam, -1., 1.);
+    let outlet = vec2f(4. * fract(p.x * .25) - 2., abs(p.y) - beam + .34);
+    let wood = scupper(base,outlet,pixel);
+    let level = u.flood.x;
+    if level <= 0. { return wood; }
+    let radius = length(outlet);
+    let draw = 1. - smoothstep(.04,.57,radius);
+    let gravity = -u.hull[2].xy;
+    let bias = clamp(u.flood.y + gravity.y * 1.7,-1.,1.);
+    // An even strike comes over the bows. Its first few millimetres
+    // run aft on the forecastle before reaching the waist.
+    let bow = smoothstep(2.,13.,p.x) * (1. - abs(u.flood.y));
+    let low = .42 * bias * across + .14 * across * across
+            + clamp(p.x * gravity.x * .23,-.16,.16) + .31 * bow;
+    let shore = level + low * (1. - level) - .43;
+
+    // Follow the lower side through the roll. In the waterways the
+    // travelling fronts turn into converging arcs around the drains.
+    let t = u.time;
+    let acrossFlow = mix(abs(p.y),p.y * sign(bias),smoothstep(.1,.35,abs(bias)));
+    let current = acrossFlow - .47 * max(0.,p.x - 3.);
+    let bend = val(p * vec2f(1.4,.75)) - .5;
+    let q = vec2f(p.x,current + bend * .39);
+    let surge = val(q * vec2f(1.7,2.1) + vec2f(.17,-1.7) * t);
+    let ripples = val(q * vec2f(5.,9.) + vec2f(-.27,-4.5) * t + surge);
+    let phase = q.y * 12. - t * 5.8 + 6.3 * surge;
+    let ripple = mix(sin(phase),sin(-radius * 37. - t * 8. + surge),draw);
+    let contact = 1. - open;
+    let depth = shore + .34 * (surge-.5) + .14 * (ripples-.5) + .064 * ripple
+                + .12 * contact - .21 * draw * draw;
+    let width = .009 + min(.24,pixel * 1.5);
+    let wet = smoothstep(.0,.085,level);
+    let pool = wet * smoothstep(-width,width,depth);
+    let stain = wet * smoothstep(-.24,.06,depth);
+    let boards = wood * (1. - .66 * stain);
+    if pool <= 0. { return boards; }
+
+    // Use the same sky and direct irradiance as the fittings. A thin
+    // moving meniscus bends the reflection at boots and pedestal bases.
+    let fine = 1. - smoothstep(.016,.18,pixel);
+    let fleck = mix(.5,val(q*vec2f(19.,31.)+vec2f(.8,-13.)*t+2.*ripples),fine);
+    let drift = vec2f(.22 * (surge-.5), .115 * cos(phase)) +
+                fine * vec2f(.29 * (ripples-.5), .09 * sin(2.4 * phase + ripples)) +
+                vec2f(.14,-.20) * (fleck-.5);
+    let slope = drift * (1. + contact + draw) - gravity * .84;
+    let n = normalize(u.body * vec3f(slope,1.));
+    let reflected = reflect(-view,n);
+    let fresnel = .035 + .84 * pow(1. - saturate(dot(n,view)),4.);
+    let sky = edge(reflected.xy + 1e-4) * open * (.06 + .83 * smoothstep(.11,.56,reflected.z));
+    let body = mix(boards,vec3f(.010,.079,.122) * open,smoothstep(.0,.64,depth) * .84);
+    let gloss = pow(saturate(dot(reflected,u.S)),110.);
+    let water = mix(body,sky,.115 + .88 * fresnel) + sun * gloss * .88;
+    let edgeFoam = 1. - smoothstep(.0,.05 + width,depth);
+    let broken = smoothstep(.52,.96,.53 * ripples + .47 * fleck + .14 * ripple);
+    let foam = saturate(edgeFoam + .92 * draw + 1.2 * contact + .23 * ripple) * broken;
+    return mix(boards, mix(water,vec3f(.60,.78,.84) * open + .22 * sun,foam), pool);
+}
+
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
     if i.m>10.5 {
         let light = cabinLight(i, view);
@@ -698,6 +774,10 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
     }
     c += f.emission;
+    if i.m == 1. && (u.hull*n).z > .78 && i.l.z >= 2. && (u.flood.x > 0. || u.close > .25) {
+        let width = max(pixel.local.x,pixel.local.y);
+        c = runoff(i.l.xy,width,c,view,sun*s,visibility*incoming.w);
+    }
     if i.m==10. {
         // Cool fill from the sky, warm reflected light from the deck and
         // a narrow edge light keep faces legible in the shadow of the sails.
