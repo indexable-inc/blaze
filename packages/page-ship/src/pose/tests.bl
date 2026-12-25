@@ -1,0 +1,94 @@
+use crate::{body::Rig,pose::Pose,watch::Sailor};
+use math::Vec3;
+
+#[test]
+fn a_helmsman_grips_the_wheel_in_ship_space() {
+    let mut q = Sailor::default();
+    q.outfit.height = 1.06;
+    q.path.at = [-13.53,0.0,4.4915];
+    let rig = crate::body::Rig::new(q,Vec3::new(0.0,0.0,1.0),1.32);
+    let mut pose = Pose::default();
+    pose.advance(q,1,0.0,0.0,rig);
+    for hand in pose.hands {
+        let grip = rig.origin+rig.direction(hand)*rig.size;
+        let dz = grip.z-5.390;
+        assert!((grip.x+13.13).abs()<0.001);
+        assert!((math::sqrt(dz*dz+grip.y*grip.y)-0.575).abs()<0.001);
+    }
+}
+
+fn reach(z: Pose, hand: usize) -> f64 {
+    let sh = Vec3::new(math::sin(z.lean)*0.44,if hand==0 {0.185} else {-0.185},z.hip+math::cos(z.lean)*0.44);
+    (*z.hands.get(hand).unwrap()-sh).length()
+}
+
+#[test]
+fn reversals_keep_one_grip_and_do_not_teleport_the_released_hand() {
+    for scale in [1.0,1.32] {
+        let mut q = Sailor::default();
+        q.outfit.height = 1.12;
+        q.path.at = [-13.53,0.0,4.4915];
+        let mut pose = Pose::default();
+        let mut previous = [Vec3::ZERO;2];
+        for frame in 0..600 {
+            q.time = frame as f64/60.0;
+            let helm = 2.61*math::sin(q.time*1.52);
+            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),scale);
+            pose.advance(q,1,helm,1.0/60.0,rig);
+            let mut holding = 0;
+            for i in 0..2 {
+                let at = rig.origin+rig.direction(pose.hands[i])*rig.size;
+                if (at.x+13.13).abs()<0.00001 { holding += 1; }
+                if frame>0 { assert!((at-previous[i]).length()<0.105); }
+                assert!(reach(pose,i)<0.63);
+                assert!((pose.tangent[i].length()-1.0).abs()<1e-8);
+                previous[i] = at;
+            }
+            assert!(holding>=1);
+        }
+    }
+}
+
+#[test]
+fn working_a_yard_keeps_the_other_hand_on_the_spar() {
+    let mut q = Sailor::default();
+    q.slot = 2;
+    q.path.arrive(crate::deck::spots(2).start);
+    q.outfit.height = 1.08;
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    let mut pose = Pose::default();
+    for frame in 0..240 {
+        q.time = frame as f64/60.0;
+        pose.advance(q,1,0.0,1.0/60.0,rig);
+        let mut holding = 0;
+        for i in 0..2 {
+            let grip = pose.hands[i]*rig.size;
+            if (grip.x-0.32).abs()<1e-5 && (grip.z-1.105).abs()<1e-5 { holding += 1; }
+            assert!(reach(pose,i)<0.63);
+        }
+        assert!(holding>=1);
+    }
+}
+
+#[test]
+fn stance_stays_fixed_on_a_rolling_deck() {
+    let mut q = Sailor::default();
+    q.slot = crate::watch::FREE;
+    q.outfit.height = 1.05;
+    q.path.speed = 1.35;
+    q.path.left = 1;
+    q.path.at = crate::deck::node(0);
+    let mut pose = Pose::default();
+    let mut anchor = Vec3::ZERO;
+    for frame in 0..24 {
+        q.path.stride = frame as f64*1.35/60.0;
+        q.path.at[0] += 1.35/60.0;
+        q.path.facing = 0.20*frame as f64/24.0;
+        let rig = Rig::new(q,Vec3::new(0.0,-0.01*frame as f64,1.0),1.05);
+        pose.advance(q,1,0.0,1.0/60.0,rig);
+        let foot = rig.origin+rig.direction(pose.feet[0])*rig.size;
+        if frame==0 { anchor = foot; }
+        assert!((foot-anchor).length()<1e-6);
+        assert!(pose.gait.planted[0].is_some());
+    }
+}

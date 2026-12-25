@@ -2,10 +2,17 @@
 //! distance travelled. Work cycles follow the sailor's individual clock.
 use crate::watch::{Sailor, PUMP, MEND, TALK, EAT};
 use math::{Vec3, sin, cos};
-use core::f64::consts::{PI,TAU};
+use core::f64::consts::PI;
+use crate::body::Rig;
+
+mod contact;
+mod gait;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone,Copy,Default)]
-type Pose(hip: f64, lean: f64, yaw: f64, feet: [Vec3;2], hands: [Vec3;2], ready: bool)
+type Pose(hip: f64, lean: f64, yaw: f64, feet: [Vec3;2], hands: [Vec3;2],
+    tangent: [Vec3;2], gait:gait::Gait, wheel:f64, speed:f64, ready:bool, work:usize, held:f64)
 
 fn cycle(x: f64) -> f64 { x-math::floor(x) }
 fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
@@ -14,7 +21,7 @@ fn rung(x: f64) -> f64 {
 }
 
 impl Pose {
-    fn target(mut self, q: Sailor, index: usize, helm: f64) -> f64 {
+    fn target(mut self, q: Sailor, index: usize, helm: f64, rig: Rig) -> f64 {
         self.hip = 0.90;
         self.lean = 0.03;
         self.feet = [Vec3::new(0.0,0.10,0.0),Vec3::new(0.0,-0.10,0.0)];
@@ -25,29 +32,10 @@ impl Pose {
         let mut rate = 9.0;
         if let Some(go) = mode {
             if go <= 1 {
-                let run = q.path.speed > 2.2;
-                let length = if go == 1 { 0.8 } else if run { 2.2 } else { 1.42 };
-                let contact = if run { 0.42 } else { 0.6 };
-                let span = length*contact;
-                rate = 40.0;
-                self.hip = if run { 0.85 } else { 0.885 };
-                self.lean = if run { 0.26 } else { 0.07 };
-                for i in 0..2 {
-                    let phase = stride/length+i as f64*0.5;
-                    let k = cycle(phase);
-                    if k < contact {
-                        self.feet[i].x = (0.5-k/contact)*span;
-                    } else {
-                        let u = (k-contact)/(1.0-contact);
-                        self.feet[i].x = (ease(u)-0.5)*span;
-                        self.feet[i].z = sin(u*PI)*if run { 0.26 } else { 0.11 };
-                    }
-                    let a = cos(phase*TAU+0.5);
-                    let swing = if run { 0.30 } else { 0.20 };
-                    let high = if run { 1.08 } else { 0.86 };
-                    self.hands[i] = Vec3::new(0.06-a*swing,if i==0 { 0.23 } else { -0.23 },high+a.abs()*0.05);
-                }
-                self.hip += cos(stride/length*TAU*2.0)*0.018;
+                let mut gait = self.gait;
+                gait.walk(mut self,q,rig,go==1);
+                self.gait = gait;
+                rate = 24.0;
             } else if go == 2 {
                 rate = 40.0;
                 self.hip = 0.82;
@@ -69,16 +57,8 @@ impl Pose {
         } else {
             match q.slot {
                 0 => {
-                    rate = 18.0;
-                    self.lean = 0.10;
-                    self.feet[0].x = 0.08;
-                    self.feet[1].x = -0.06;
-                    let angle = (cycle(helm/PI+0.5)-0.5)*1.6;
-                    for i in 0..2 {
-                        let a = angle+i as f64*PI;
-                        self.hands[i] = Vec3::new(0.86,cos(a)*0.52,1.0+sin(a)*0.52);
-                    }
-                    self.yaw = sin(t*0.3)*0.3;
+                    rate = 20.0;
+                    self.steer(rig,helm,self.speed,t);
                 }
                 1 => {
                     self.hands[1] = Vec3::new(0.17,-0.10,1.56);
@@ -86,13 +66,8 @@ impl Pose {
                     self.feet[0].x = 0.14;
                 }
                 2..=12 => {
-                    let a = sin(t*3.1);
-                    self.hip = 0.86;
-                    self.lean = 1.02;
-                    self.feet[0].x = -0.10;
-                    self.feet[1].x = -0.10;
-                    self.hands = [Vec3::new(0.56-a*0.12,0.22,0.62+a*0.24),
-                        Vec3::new(0.56+a*0.12,-0.22,0.62-a*0.24)];
+                    rate = 16.0;
+                    self.reef(rig,q);
                 }
                 13 => {
                     let k = cycle(t*0.42+index as f64*0.02);
@@ -168,17 +143,49 @@ impl Pose {
         self.hands = [Vec3::new(x,width,z), Vec3::new(x,-width,z)];
     }
 
-    fn advance(mut self, q: Sailor, i: usize, helm: f64, dt: f64) {
+    fn advance(mut self, q: Sailor, i: usize, helm: f64, dt: f64, rig: Rig) {
         let mut to = Pose::default();
-        let rate = to.target(q,i,helm);
+        to.gait = self.gait;
+        if dt>0.0 && self.ready {
+            let speed = ((helm-self.wheel).abs()/(dt*1.2)).min(1.0);
+            to.speed = self.speed+(speed-self.speed)*physics::response(18.0,dt);
+        } else {
+            to.speed = self.speed;
+        }
+        let rate = to.target(q,i,helm,rig);
+        let mode = q.path.next().map(|leg| leg.mode);
+        let walk = matches!(mode,Some(0|1));
+        self.gait = to.gait;
+        self.gait.walking = walk;
+        self.speed = to.speed;
+        self.wheel = helm;
+        // Lower the hips just enough to keep both legs within reach
+        // on a sloping deck. This avoids the IK drawing a floating boot.
+        if walk || (mode.is_none() && (q.slot==0 || (2..=12).contains(&q.slot))) {
+            for j in 0..2 {
+                let p = to.feet[j];
+                let dy = p.y-contact::sign(j)*0.085;
+                let drop = math::sqrt((0.836*0.836-p.x*p.x-dy*dy).max(0.0));
+                to.hip = to.hip.min(drop+p.z+0.10);
+            }
+        }
+        let work = if mode.is_none() { q.slot } else { crate::watch::FREE };
+        self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
+        self.work = work;
         let k = if self.ready { physics::response(rate,dt) } else { 1.0 };
-        self.hip += (to.hip-self.hip)*k;
+        // Ease into a new job. Once grasped, follow the hardware without
+        // filtering its angle a second time or sliding a planted foot.
+        let grip = (work==0 || (2..=12).contains(&work)) && self.held>=0.24;
+        let hands = if grip { 1.0 } else { k };
+        let feet = if grip || walk { 1.0 } else { k };
+        self.hip += (to.hip-self.hip)*feet;
         self.lean += (to.lean-self.lean)*k;
         self.yaw += (to.yaw-self.yaw)*k;
         for j in 0..2 {
-            self.feet[j] = self.feet[j]+(to.feet[j]-self.feet[j])*k;
-            self.hands[j] = self.hands[j]+(to.hands[j]-self.hands[j])*k;
+            self.feet[j] = self.feet[j]+(to.feet[j]-self.feet[j])*feet;
+            self.hands[j] = self.hands[j]+(to.hands[j]-self.hands[j])*hands;
         }
+        self.tangent = to.tangent;
         self.ready = true;
     }
 }

@@ -1,0 +1,72 @@
+//! Contact points are measured in metres on the ship. Resolve them into
+//! the sailor's tilted frame only after accounting for height and lens scale.
+use crate::{body::Rig, pose::{Pose,cycle,ease}, watch::Sailor};
+use core::f64::consts::{PI,TAU};
+use math::{sin,cos,Vec3};
+
+impl Rig {
+    fn local_axis(self, v: Vec3) -> Vec3 {
+        Vec3::new(v.dot(self.front),v.dot(self.left),v.dot(self.up))
+    }
+
+    fn local_offset(self, v: Vec3) -> Vec3 {
+        self.local_axis(v)*(1.0/self.size)
+    }
+}
+
+fn sign(i: usize) -> f64 { if i==0 { 1.0 } else { -1.0 } }
+
+/// Zero position and speed at either end of a swing.
+fn lift(x: f64) -> f64 {
+    let k = 4.0*x*(1.0-x);
+    k*k
+}
+
+impl Pose {
+    fn steer(mut self, rig: Rig, helm: f64, speed: f64, t: f64) {
+        self.hip = 0.85-(rig.size-1.0)*0.24;
+        self.lean = 0.23+0.036*sin(helm*2.0);
+        self.yaw = 0.15*sin(t*0.57)+0.10*sin(helm);
+        for i in 0..2 {
+            let side = sign(i);
+            self.feet[i] = rig.local_offset(Vec3::new(0.125*side,0.205*side,0.0));
+            // Two spokes per reach. During contact the hand follows the
+            // wheel exactly. Stagger releases by one spoke, with a little
+            // overlap at either end. A reversal retraces the same arc.
+            let phase = cycle(helm/(PI*0.5)+0.5*i as f64);
+            let release = ((phase-0.26)/0.48).clamp(0.0,1.0);
+            let angle = (i as f64+0.5+phase-ease(release))*PI*0.5;
+            let (s,c) = math::sin_cos(angle);
+            let away = 0.105*speed*lift(release);
+            let grip = Vec3::new(-13.13-away,c*0.575,5.390+s*0.575);
+            self.hands[i] = rig.local_offset(grip-rig.origin);
+            self.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
+        }
+    }
+
+    // The station is a metre below the yard and .42 m abaft it. The
+    // footrope is .30 m aft. Work hand over hand, retaining one grip
+    // as the other reaches over the spar, pulls and tucks the cloth.
+    fn reef(mut self, rig: Rig, q: Sailor) {
+        let (s,c) = math::sin_cos(q.path.target);
+        let forward = Vec3::new(c,s,0.0);
+        let across = Vec3::new(-s,c,0.0);
+        let height = Vec3::new(0.0,0.0,1.0);
+        let f = q.time*0.51;
+        let pull = sin(TAU*2.0*f);
+        self.hip = 0.77+0.024*pull;
+        self.lean = 0.51+0.12*pull;
+        self.yaw = 0.24*sin(TAU*f);
+        for i in 0..2 {
+            let side = sign(i);
+            let u = ((cycle(f+0.5*i as f64)-0.03)/0.44).clamp(0.0,1.0);
+            let reach = lift(u);
+            let along = side*(0.215+0.08*sin(TAU*u)*reach);
+            let x = 0.32+reach*(0.11+0.135*cos(PI*u));
+            let z = 1.105+reach*(0.07+0.105*sin(TAU*u));
+            self.hands[i] = rig.local_offset(forward*x+across*along+height*z);
+            self.tangent[i] = rig.local_axis(across);
+            self.feet[i] = rig.local_offset(forward*0.12+across*(side*0.18));
+        }
+    }
+}
