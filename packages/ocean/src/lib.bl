@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod flood;
+
 /// Wind along the surface, in metres per second. Negative wind reverses the waves.
 #[derive(Clone, Copy)]
 type Sea(wind: f64)

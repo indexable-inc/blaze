@@ -3,7 +3,8 @@
 use math::{Mat3,Vec3};
 use crate::anchor::{CATHEAD,STOW};
 
-const BED: f64 = -9.0+2.76; // Height of the eye with the flukes on the bottom.
+const SEABED: f64 = -9.0;
+const BED: f64 = SEABED+2.76; // Height of the eye with the flukes on the bottom.
 const PAID: f64 = 28.0;
 const MASS: f64 = 580000.0;
 const LINK: f64 = 0.22;
@@ -36,14 +37,15 @@ impl crate::Voyage<'_> {
         let force = self.mooring.step(origin+bow,velocity,axes,dt);
         // Moment about the centre of mass. The roll radius of gyration
         // is smaller than the longitudinal and vertical radii.
-        let moment = axes.transpose().apply(bow.cross(force))*(dt/MASS);
+        let mass = MASS+self.flood.mass();
+        let moment = axes.transpose().apply(bow.cross(force))*(dt/mass);
         self.rate += moment.z/105.0;
         if !self.fixed_hull {
             self.pitch.v -= moment.y/105.0;
             self.roll.v += moment.x/14.0;
-            self.lift.v += force.z*dt/MASS;
+            self.lift.v += force.z*dt/mass;
         }
-        Vec3::new(c*force.x+s*force.y,c*force.y-s*force.x,force.z)*(1.0/MASS)
+        Vec3::new(c*force.x+s*force.y,c*force.y-s*force.x,force.z)*(1.0/mass)
     }
 
     fn cable(self, out:&mut impl core::fmt::Write, still:bool) -> core::fmt::Result {

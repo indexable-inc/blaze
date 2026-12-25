@@ -14,6 +14,37 @@ const ROLL: f64 = 0.72;
 // A wave or a turn can still dip a muzzle into the sea.
 const HEEL: f64 = 0.12;
 
+// The area cut by the water through the hull mesh is 244 m² near
+// the design waterline. There are 2.1 m to the exposed waist deck.
+const PLANE: f64 = 244.0;
+const WAIST: f64 = 2.1;
+const RESERVE: f64 = PLANE*WAIST;
+const GROUND: f64 = crate::mooring::SEABED+3.2;
+const DRAINS: ocean::flood::Drainage = ocean::flood::Drainage(area:112.0,scuppers:0.30,hatches:0.28);
+
+#[derive(Default)]
+type Flood(water:ocean::flood::Water, pumps:u32, ports_open:bool, sunk:f64)
+
+impl Flood {
+    fn mass(self) -> f64 { self.water.volume()*1025.0 }
+
+    // Mean deck coverage, transverse bias (+port), bilge fraction
+    // and descent to the seabed after exhausting reserve buoyancy.
+    fn uniform(self) -> [f64;4] {
+        [(self.water.deck/(DRAINS.area*0.12)).min(1.0),self.water.bias,
+            (self.water.bilge/RESERVE).min(1.0),self.sunk]
+    }
+
+    fn sinkage(self) -> f64 { (self.water.volume()/PLANE).min(WAIST) }
+
+    fn list(self) -> f64 {
+        // Baffled water below has a shorter transverse arm than water
+        // on deck. Approximate the intact righting arm with 1 m of GM.
+        let moment = (2.4*self.water.deck+0.65*self.water.bilge)*1025.0*self.water.bias;
+        atan2(moment,crate::mooring::MASS+self.mass())
+    }
+}
+
 // Resolve apparent wind along the keel and to port. The yards are braced
 // at 0.42 radians in the rig. Pressure varies with normal speed squared.
 fn forces(speed: f64, leeway: f64, heading: f64, wind: f64, area: f64) -> (f64, f64) {
@@ -55,6 +86,7 @@ fn waterline(h: [f32; 11]) -> Waterline {
 
 type Voyage<'a>(
     motion:physics::platform::Frame,
+    flood:Flood,
     cabin:page_ship::cabin::Interior<'a>,
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
@@ -82,7 +114,7 @@ impl<'a> Voyage<'a> {
     /// Use an existing room. Only registration needs a fallible result.
     pub fn furnished(move cabin:page_ship::cabin::Interior<'a>) -> Self {
         Self {
-            motion:Default::default(), cabin,
+            motion:Default::default(), flood:Default::default(), cabin,
             deck:Default::default(), watch:Default::default(), rig:Default::default(), mooring:Default::default(),
             flex:Default::default(), joint:0.0, strain_at:0.0, bend:0.0, timber:None, chain:None,
             wheel:0.0, wheel_speed:0.0, side_load:0.0, leeway:0.0,
@@ -97,6 +129,27 @@ impl<'a> Voyage<'a> {
     }
 
     pub fn gale(self) -> f64 { crate::storm::ramp(6.0,27.0,self.wind) }
+
+    /// Relaunch at this location and wave phase. No crew, equipment,
+    /// scene registrations or camera selections are recreated.
+    fn reset_flood(mut self) {
+        self.flood = Flood::default();
+        self.rate = 0.0;
+        self.leeway = 0.0;
+        self.wheel = 0.0;
+        self.wheel_speed = 0.0;
+        self.rising = Waterline::default();
+        let (pitch,roll) = self.attitude();
+        self.lift = physics::Motion(x:self.sea.lift,v:0.0);
+        self.pitch = physics::Motion(x:pitch,v:0.0);
+        self.roll = physics::Motion(x:roll,v:0.0);
+        self.flex = physics::Motion::default();
+        self.joint = 0.0;
+        self.strike = 0.0;
+        self.spray = [[0.0;4];24];
+        self.probe = self.probe.wrapping_add(1);
+        self.sampled = false;
+    }
 
     /// Levels for the original wind and surf effects in the page mixer.
     /// Air moves relative to the deck. Water grows louder during a turn
@@ -158,6 +211,9 @@ impl<'a> Voyage<'a> {
                 pitch: rate(next.pitch,self.sea.pitch,self.rising.pitch,0.9),
                 roll: rate(next.roll,self.sea.roll,self.rising.roll,1.2),
                 bow: rate(next.bow,self.sea.bow,self.rising.bow,12.0));
+            if !self.fixed_hull && !self.paused {
+                self.take_water(samples,elapsed);
+            }
         } else if elapsed > 0.25 {
             self.rising = Waterline::default();
         }
@@ -168,7 +224,7 @@ impl<'a> Voyage<'a> {
         // No subsequent integration step runs in reduced motion. Settle
         // the shared hull once, without advancing the crew or the waves.
         let (pitch,roll) = self.attitude();
-        self.lift.x = self.sea.lift;
+        self.lift.x = self.water_level();
         self.pitch.x = pitch;
         self.roll.x = roll;
         true
@@ -202,19 +258,34 @@ impl<'a> Voyage<'a> {
         1.0-crate::storm::ramp(0.05,0.25,self.seconds-self.sampled_at)
     }
 
+    fn water_level(self) -> f64 {
+        if self.flood.sunk>=1.0 { return GROUND; }
+        (self.sea.lift-self.flood.sinkage()).max(GROUND)
+    }
+
     fn attitude(self) -> (f64,f64) {
         let turn = atan2(self.speed*self.rate,GRAVITY);
-        let roll = ROLL*self.sea.roll - HEEL*self.side_load + 0.65*turn;
-        (self.sea.pitch.clamp(-0.34,0.34),roll.clamp(-0.6,0.6))
+        let roll = ROLL*self.sea.roll - HEEL*self.side_load + 0.65*turn - self.flood.list();
+        let afloat = 1.0-self.flood.sunk;
+        (afloat*self.sea.pitch.clamp(-0.34,0.34),afloat*roll.clamp(-0.6,0.6))
     }
 
     fn float_on_sea(mut self, dt: f64) {
         if !self.sampled { return; }
-        let fresh = self.freshness();
+        let fresh = self.freshness()*(1.0-self.flood.sunk);
         // Restoring force follows immersion. Damp motion relative to the
         // rising surface, with gravity bounding the fall off a crest.
-        let heave = (self.sea.lift-self.lift.x)*6.0 + (fresh*self.rising.lift-self.lift.v)*3.5;
+        let excess = self.flood.water.volume()-RESERVE;
+        let heave = if excess>0.0 {
+            // Once all reserve is gone the excess weight accelerates
+            // the hull downward against quadratic drag, until it grounds.
+            -GRAVITY*1025.0*excess/(crate::mooring::MASS+self.flood.mass())-0.36*self.lift.v*self.lift.v.abs()
+        } else {
+            (self.water_level()-self.lift.x)*6.0 + (fresh*self.rising.lift-self.lift.v)*3.5
+        };
         self.lift.accelerate(heave.clamp(-GRAVITY,1.5*GRAVITY),dt);
+        if self.lift.x<GROUND { self.lift = physics::Motion(x:GROUND,v:0.0); }
+        self.flood.sunk = if excess>0.0 { ((-self.lift.x-WAIST)/(-GROUND-WAIST)).clamp(0.0,1.0) } else { 0.0 };
         let (pitch,roll) = self.attitude();
         self.pitch.accelerate((pitch-self.pitch.x)*5.4+(fresh*self.rising.pitch-self.pitch.v)*2.7,dt);
         self.roll.accelerate((roll-self.roll.x)*2.5+(ROLL*fresh*self.rising.roll-self.roll.v)*1.4,dt);
@@ -275,6 +346,12 @@ impl<'a> Voyage<'a> {
     }
 
     fn navigate(mut self, steer: f64, area: f64, dt: f64) {
+        if self.flood.sunk>=1.0 {
+            self.speed = 0.0;
+            self.leeway = 0.0;
+            self.rate = 0.0;
+            return;
+        }
         // The helmsman anticipates the current yaw. The wheel and rudder
         // share one shaft ratio, with a finite hand speed of 4 rad/s.
         let desired = (2.2*self.course_error(steer)-1.9*self.rate).clamp(-RUDDER,RUDDER);

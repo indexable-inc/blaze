@@ -6,6 +6,50 @@ use page_ship::cabin::DROPS;
 use physics::platform::Frame;
 
 impl crate::Voyage<'_> {
+    /// Integrate one pair of completed readings. A camera redraw, a
+    /// delayed GPU or a paused clock must never keep pouring water in.
+    fn take_water(mut self, h:[f32;11], elapsed:f64) {
+        if self.flood.sunk>=1.0 { return; }
+        let (sp,cp) = math::sin_cos(self.pitch.x);
+        let (sr,cr) = math::sin_cos(self.roll.x);
+        let up = (cp*cr).max(0.5);
+        let level = |x:f64,y:f64,sea:f32| (sea as f64-self.lift.x-sp*x-cp*sr*y)/up;
+        let mut deck = [0.0;2];
+        let mut hold = [0.0;2];
+        // Each broadside has three probes outside the hull. Compare the
+        // crest with the rail and the lower gun sills at the same station.
+        for i in 4..10 {
+            let [x,y] = crate::voyage::SITES[i];
+            let side = if y>0.0 { 0 } else { 1 };
+            let crest = level(x,y.clamp(-4.6,4.6),h[i]).min(5.0);
+            deck[side] += ocean::flood::over_sill(4.0,1.2,crest-3.3);
+            if self.flood.ports_open {
+                // Four or five clear port widths per station, after allowing
+                // for the barrels. Water falls through to the lower hold.
+                hold[side] += ocean::flood::over_sill(2.25,0.52,crest-0.98);
+            }
+        }
+        // Water running up the stem recovers part of the encounter
+        // velocity head. The raised forecastle sheds most of it outboard.
+        let closing = (self.rising.bow-self.lift.v-17.5*cp*self.pitch.v).max(0.0);
+        let stem = level(17.5,0.0,h[10]);
+        if stem > -2.5 {
+            let rise = (0.85*self.speed*self.speed+closing*closing)/(2.0*crate::voyage::GRAVITY);
+            // The foredeck rises from 3.6 m at the break to 4 m forward.
+            let bow = ocean::flood::over_sill(2.8,1.8,(stem+rise-4.0).min(1.8));
+            for side in &mut deck { *side += bow*0.5; }
+        }
+
+        let water = &mut self.flood.water;
+        // About 60 W of hydraulic work per hand lifting through 3 m.
+        let pump = 0.002*self.flood.pumps.min(40) as f64;
+        water.advance(crate::voyage::DRAINS,deck,hold,pump,self.roll.x,elapsed);
+        // Water above the rails spills back into the sea. Once the hold
+        // is full, admitting more cannot load the ship indefinitely.
+        water.deck = water.deck.min(crate::voyage::DRAINS.area*1.2);
+        water.bilge = water.bilge.min(crate::voyage::RESERVE*1.25);
+    }
+
     fn rates(self) -> (Vec3,Vec3) {
         let (s,c) = math::sin_cos(self.heading);
         let velocity = Vec3::new(c*self.speed-s*self.leeway,s*self.speed+c*self.leeway,self.lift.v);
@@ -41,6 +85,86 @@ impl crate::Voyage<'_> {
         }).map_err(|_|core::fmt::Error)?;
         if written == 7 { Ok(data) } else { Err(core::fmt::Error) }
     }
+}
+
+#[test]
+fn only_fresh_water_crossing_an_open_sill_enters_below() {
+    let mut v = crate::test_voyage();
+    v.soundings([0.0;11]);
+    let mut crest = [0.0;11];
+    crest[4] = 1.7;
+    v.seconds = 0.1;
+    v.soundings(crest);
+    assert_eq!(v.flood.water.volume(),0.0);
+    v.flood.ports_open = true;
+    v.seconds = 0.2;
+    v.soundings(crest);
+    let volume = v.flood.water.bilge;
+    assert!(volume>0.0 && v.flood.list()>0.0 && v.flood.sinkage()>0.0);
+    v.soundings(crest);
+    v.seconds = 1.0;
+    v.soundings(crest);
+    assert_eq!(v.flood.water.bilge,volume);
+    v.paused = true;
+    v.seconds = 1.1;
+    v.soundings(crest);
+    assert_eq!(v.flood.water.bilge,volume);
+    v.paused = false;
+    v.flood.pumps = 4;
+    v.soundings([0.0;11]);
+    assert!((volume-v.flood.water.bilge-0.0008).abs()<1e-9);
+}
+
+#[test]
+fn a_boarding_sea_runs_off_and_the_bilge_can_be_pumped_dry() {
+    let mut v = crate::test_voyage();
+    v.soundings([0.0;11]);
+    let mut sea = [0.0;11];
+    sea[10] = 4.8;
+    v.seconds = 0.05;
+    v.soundings(sea);
+    let peak = v.flood.water.deck;
+    assert!(peak>0.0 && v.flood.water.bilge>0.0);
+    for _ in 0..200 {
+        v.seconds += 0.05;
+        v.soundings([0.0;11]);
+    }
+    assert!(v.flood.water.deck<peak && v.flood.water.volume()<peak);
+    v.flood.pumps = 8;
+    for _ in 0..1000 {
+        v.seconds += 0.05;
+        v.soundings([0.0;11]);
+    }
+    assert_eq!(v.flood.uniform(),[0.0;4]);
+}
+
+#[test]
+fn repeated_inundation_exhausts_reserve_but_elapsed_time_alone_cannot() {
+    let mut v = crate::test_voyage();
+    v.flood.ports_open = true;
+    v.soundings([0.0;11]);
+    for _ in 0..3600 {
+        v.seconds += 0.1;
+        v.soundings([0.0;11]);
+        v.float_on_sea(0.1);
+    }
+    assert_eq!(v.flood.uniform(),[0.0;4]);
+    let mut crest = [0.0;11];
+    crest[4] = 2.7;
+    crest[7] = 2.7;
+    for i in 0..3000 {
+        v.seconds += 0.05;
+        v.soundings(if i%40 < 20 { crest } else { [0.0;11] });
+        v.float_on_sea(0.05);
+        if i==199 { assert_eq!(v.flood.sunk,0.0); }
+    }
+    assert_eq!(v.flood.sunk,1.0);
+    assert_eq!(v.lift.x,crate::voyage::GROUND);
+    let time = v.seconds;
+    v.reset_flood();
+    assert_eq!(v.flood.uniform(),[0.0;4]);
+    assert!(!v.flood.ports_open && v.lift.x==v.sea.lift);
+    assert_eq!(v.seconds,time);
 }
 
 #[test]
