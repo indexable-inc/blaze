@@ -81,13 +81,9 @@ pub fn snapshotAt(a: A, io: Io, parent: Dir, path: S, of: Tree, known: ?*Known) 
     var walk = try dir.walk(a);
     defer walk.deinit();
     var entries: ArrayList(Entry) = .empty;
-    // Cargo's outputs and ours change with every build. Cargo marks the directory so that tools leave it out.
-    const built = of == .package and if (dir.access(io, "target/CACHEDIR.TAG", .{})) |_| true else |err| switch (err) {
-        error.FileNotFound => false,
-        else => return err,
-    };
     while (try walk.next(io)) |item| {
-        if (built and item.kind == .directory and mem.eql(u8, item.path, "target")) {
+        const target = item.kind == .directory and mem.eql(u8, item.basename, "target");
+        if (of == .package and target and try isBuilt(io, item)) {
             walk.leave(io);
             continue;
         }
@@ -120,6 +116,15 @@ pub fn snapshotAt(a: A, io: Io, parent: Dir, path: S, of: Tree, known: ?*Known) 
         if (item.digest) |d| add(&h, &d) else add(&h, "");
     }
     return finish(&h);
+}
+
+/// Cargo's outputs and ours change with every build. Cargo marks the directory so that tools leave it out. A package
+/// can have others below it, each with outputs of its own.
+fn isBuilt(io: Io, item: Dir.Walker.Entry) !bool {
+    var dir = try item.dir.openDir(io, item.basename, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    dir.access(io, "CACHEDIR.TAG", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return true;
 }
 
 /// A link that a script made. Whoever reads the output follows it without the script's sandbox, so it may only lead to
@@ -244,6 +249,20 @@ test "rust.host a build does not change what a package is, and its files and lin
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/CACHEDIR.TAG", .data = "" });
     const marked = try snapshot(a, t.io, base, .package, null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "3" });
+    try t.expectEqual(marked, try snapshot(a, t.io, base, .package, null));
+    // Of a package in this one. The names of its directories are all that is left.
+    try tmp.dir.createDirPath(t.io, "crates/one/target");
+    const nested = try snapshot(a, t.io, base, .package, null);
+    try t.expect(!mem.eql(u8, &marked, &nested));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/one/target/kept", .data = "1" });
+    try t.expect(!mem.eql(u8, &nested, &try snapshot(a, t.io, base, .package, null)));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/one/target/CACHEDIR.TAG", .data = "" });
+    const built = try snapshot(a, t.io, base, .package, null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/one/target/kept", .data = "2" });
+    try t.expectEqual(built, try snapshot(a, t.io, base, .package, null));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/one/kept", .data = "2" });
+    try t.expect(!mem.eql(u8, &built, &try snapshot(a, t.io, base, .package, null)));
+    try tmp.dir.deleteTree(t.io, "crates");
     try t.expectEqual(marked, try snapshot(a, t.io, base, .package, null));
     try tmp.dir.symLink(t.io, "a", "link", .{});
     const linked = try snapshot(a, t.io, base, .package, null);
