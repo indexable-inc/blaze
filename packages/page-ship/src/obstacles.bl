@@ -7,7 +7,7 @@ mod solids;
 const RADIUS:f64 = 0.20;
 
 #[derive(Clone,Copy)]
-type Block(x:f64, y:f64, half:f64, beam:f64)
+type Block(x:f64, y:f64, half:f64, beam:f64,margin:f64)
 
 // Centre and half extents, including room for the torso. The wheel bearing
 // is forward of the wheel, leaving the operator's station clear aft.
@@ -44,9 +44,9 @@ fn sweep(start:Vec3,delta:Vec2,radius:f64) -> Option<math::Sweep> {
     let mut first:Option<math::Sweep> = None;
     solids::visit(mid.x,mid.y,delta.x.abs()*0.5+pad,delta.y.abs()*0.5+pad,|b:Block| {
         let center = Vec3::new(b.x,b.y,start.z);
-        let size = Vec3::new(b.half-RADIUS,b.beam-RADIUS,0.0);
+        let size = Vec3::new(b.half-b.margin,b.beam-b.margin,0.0);
         let shape = math::Aabb3::new(center-size,center+size);
-        if let Some(hit) = shape.sweep_disc(origin,delta,radius) {
+        if let Some(hit) = shape.sweep_disc(origin,delta,radius.min(b.margin)) {
             if hit.normal.dot(delta)<0.0 && first.is_none_or(|prior:math::Sweep| hit.time<prior.time) {
                 first = Some(hit);
             }
@@ -64,7 +64,7 @@ fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
     if x.abs()>6.5 && x.abs()<9.0 && z<3.0 {
         let ([low,lane,_],[high,_,_]) = walk::flight(x);
         if (x-low)*(high-x)>0.0 && (y.abs()-lane).abs()<0.64 {
-            return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:0.64));
+            return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:0.64,margin:RADIUS));
         }
     }
     block(x,y)
@@ -159,7 +159,22 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
                 let t = sweep(stop,tangent,RADIUS).map_or(1.0,|next:math::Sweep| next.time);
                 let q = support(from,[stop.x+tangent.x*t,stop.y+tangent.y*t]);
                 if contact(q[0],q[1],z).is_none() { p = q; }
-                else if clear(start.x,start.y) { p = [start.x,start.y]; }
+                else if contact(start.x,start.y,z).is_none() {
+                    // A rounded sweep may stop inside the square clearance
+                    // used at rest. Retain the free tangent rather than
+                    // freezing a hand on the corner of a fitting.
+                    let along_x = [p[0],start.y];
+                    let along_y = [start.x,p[1]];
+                    p = [start.x,start.y];
+                    for candidate in [along_x,along_y] {
+                        let [u,v] = candidate;
+                        let step = Vec2::new(u-start.x,v-start.y);
+                        if step.dot(step)>1e-16 && contact(u,v,z).is_none() && sweep(start,step,RADIUS).is_none() {
+                            p = candidate;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

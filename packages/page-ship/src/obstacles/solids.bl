@@ -16,7 +16,7 @@ fn board(first:usize) -> Block {
     let b = bounds.as_box();
     let p = (b.lo+b.hi)*0.5;
     let half = (b.hi-b.lo)*0.5;
-    Block(x:p.x,y:p.y,half:half.x+RADIUS,beam:half.y+RADIUS)
+    Block(x:p.x,y:p.y,half:half.x+RADIUS,beam:half.y+RADIUS,margin:RADIUS)
 }
 
 #[test]
@@ -36,13 +36,16 @@ fn hatch_corners_bound_the_entire_drawn_board() {
 // The base ring projects inboard. The trucks run only under the bed,
 // leaving room to pass between guns and to approach the rail.
 fn gun(back:Vec3) -> [Block;2] {
+    // The top of the barrel is below the shoulders. Only hips and
+    // legs need clearance beside the low trucks and breech.
+    let waist = 0.125;
     let side = back.y.signum();
     let low = gunnery::BUTTON;
     let high = gunnery::MUZZLE;
     [Block(x:back.x,y:back.y+side*(high+low)*0.5,
-           half:gunnery::BASE_RADIUS+RADIUS,beam:(high-low)*0.5+RADIUS),
+           half:gunnery::BASE_RADIUS+waist,beam:(high-low)*0.5+waist,margin:waist),
      Block(x:back.x,y:back.y+side*gunnery::BED_AT,
-           half:gunnery::HALF_AXLE+gunnery::HUB_END+RADIUS,beam:gunnery::BED_HALF+RADIUS)]
+           half:gunnery::HALF_AXLE+gunnery::HUB_END+waist,beam:gunnery::BED_HALF+waist,margin:waist)]
 }
 
 #[test]
@@ -56,9 +59,9 @@ fn collision_cells_enclose_each_generated_gun_and_carriage() {
         for (shape,rows) in [(tube,&vertices[..split]),(stock,&vertices[split..gunnery::GUN-24])] {
             let b = blaze_cad_mesh::Aabb::vertices(rows).unwrap();
             for p in [b.lo,b.hi] {
-                assert!((p.x-shape.x).abs()<=shape.half-RADIUS+1e-5);
+                assert!((p.x-shape.x).abs()<=shape.half-shape.margin+1e-5);
                 // A tilted lip projects a few millimetres farther along the beam.
-                assert!((p.y-shape.y).abs()<=shape.beam-RADIUS+0.004);
+                assert!((p.y-shape.y).abs()<=shape.beam-shape.margin+0.004);
             }
         }
     }
@@ -69,7 +72,7 @@ fn visit(x:f64,y:f64,dx:f64,dy:f64,move take:impl FnMut(Block)) {
     let mut offer = |b:Block| {
         if (x-b.x).abs()<=b.half+dx && (y-b.y).abs()<=b.beam+dy { take(b); }
     };
-    for &[a,b,w,h] in FITTINGS { offer(Block(x:a,y:b,half:w,beam:h)); }
+    for &[a,b,w,h] in FITTINGS { offer(Block(x:a,y:b,half:w,beam:h,margin:RADIUS)); }
     if (x+15.9).abs()<=1.2+dx { offer(board(helm::END)); }
     if x.abs()>8.0+dx { return; }
     if y.abs()<=1.85+dy {
@@ -79,7 +82,7 @@ fn visit(x:f64,y:f64,dx:f64,dy:f64,move take:impl FnMut(Block)) {
             let a = gunnery::point(start);
             if (a.x-x).abs()>0.80+dx { continue; }
             let p = (a+gunnery::point(start+5*6))*0.5;
-            offer(Block(x:p.x,y:p.y,half:0.49,beam:0.49));
+            offer(Block(x:p.x,y:p.y,half:0.49,beam:0.49,margin:RADIUS));
         }
     }
     if y.abs()+dy>=1.8 {
