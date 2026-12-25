@@ -110,7 +110,7 @@ type Mobile(
     tags: [Tag; FIRST+40], held: usize, over: usize, seen: usize, pressed: usize,
     until: f64, turn: usize, last: f64, font: f64,
     log: watch::Report, order: [usize;JOBS], px: f64, py: f64, dx: f64, dy: f64,
-    paper: Option<Paper>,
+    paper: Option<Paper>, matching: usize,
 )
 
 #[derive(Clone, Copy)]
@@ -120,7 +120,7 @@ impl Mobile {
     fn new() -> Mobile {
         Mobile { tags: [Tag::default(); FIRST+40], held: 0, over: 0, seen: 0, pressed: 0, until: 0.0, turn: 0,
             last: 0.0, font: 0.0, log: watch::report(page_ship::Watch::default()),
-            order: [FREE;JOBS], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0, paper: None }
+            order: [FREE;JOBS], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0, paper: None, matching: 0 }
     }
 
     fn sync(mut self, crew: page_ship::Watch) { self.log = watch::report(crew); }
@@ -205,6 +205,14 @@ impl Mobile {
     }
 
     fn answer(self, out: &mut impl core::fmt::Write, size: u32, query: u32) -> core::fmt::Result {
+        // The displayed count belongs to the same rows as the highlights.
+        // Controls can also ask before the first frame or between assignments.
+        if let Some(paper) = self.paper {
+            let same = self.over < FIRST && paper.query == query &&
+                paper.n == size as usize && self.log.n == paper.n &&
+                self.log.roles.iter().zip(paper.slots.iter()).take(paper.n).all(|(role, slot)| role.slot == *slot);
+            if same { return Self::total(mut *out, self.matching, paper.n, query); }
+        }
         let all = roster(size,self.log,self.order);
         let crew = &all.rows[..all.n];
         if self.over >= FIRST && self.over - FIRST < all.n {
@@ -217,13 +225,17 @@ impl Mobile {
             return write!(out, ", At({:.1} m, {:.1} m)", at[0], at[1]);
         }
         let count = crew.iter().filter(|task| selected(**task, crew, query)).count();
+        Self::total(mut *out, count, all.n, query)
+    }
+
+    fn total(out: &mut impl core::fmt::Write, count: usize, n: usize, query: u32) -> core::fmt::Result {
         let what = match query {
             0 => "have a job",
             1 => "are doing something risky, high up in the masts",
             2 => "share a job",
             _ => "are doing nothing urgent",
         };
-        write!(out, "{count} of {} sailors {what}.", all.n)
+        write!(out, "{count} of {n} sailors {what}.")
     }
 
     /// One-based on the wire. Zero frames the entire ship.
@@ -320,7 +332,7 @@ impl Mobile {
         paper::line(&mut *out, motion, 0, a, b, px + pw * 0.5, py + 4.0, true, false)?;
         let jobs = all.order[..columns].iter().copied().filter(|slot| *slot != FREE);
         let mut matches = [false; JOBS];
-        if !motion && query > 0 {
+        if !motion {
             for slot in all.order[..columns].iter().copied() {
                 *matches.get_mut(slot).ok_or(core::fmt::Error)? = selected(job(slot), crew, query);
             }
@@ -332,7 +344,7 @@ impl Mobile {
         }
         for slot in jobs.clone() {
             let mut up = *self.tags.get(slot + 2).ok_or(core::fmt::Error)?;
-            let hot = *matches.get(slot).ok_or(core::fmt::Error)?;
+            let hot = query > 0 && *matches.get(slot).ok_or(core::fmt::Error)?;
             for (i, (&task, &here)) in all.slots[..all.n].iter().zip(&self.tags[FIRST..]).enumerate() {
                 if task != slot { continue; }
                 paper::thread(&mut *out, motion, FIRST + i, up, here, font, hot, query > 0 && !hot)?;
@@ -358,10 +370,13 @@ impl Mobile {
         }
         // The held sailor passes in front of the other labels.
         let held = self.held.checked_sub(FIRST).filter(|i| *i < all.n);
+        let mut matching = 0;
         for i in (0..all.n).filter(|i| Some(*i) != held).chain(held) {
             let name = *NAMES.get(i).ok_or(core::fmt::Error)?;
             let slot = *all.slots.get(i).ok_or(core::fmt::Error)?;
-            let hot = *matches.get(slot).ok_or(core::fmt::Error)?;
+            let fits = *matches.get(slot).ok_or(core::fmt::Error)?;
+            if fits { matching += 1; }
+            let hot = query > 0 && fits;
             write!(out, r#"<g data-sailor="{i}"{}>"#, if hot { " data-match=\"1\"" } else { "" })?;
             paper::tag(&mut *out, FIRST + i, *self.tags.get(FIRST + i).ok_or(core::fmt::Error)?, name, font, 2, hot, query > 0 && !hot, self.seen == FIRST + i)?;
             out.write_str("</g>")?;
@@ -369,6 +384,7 @@ impl Mobile {
         out.write_str("</g>")?;
         print::show(&mut *out, px, py, pw, caption, &words)?;
         self.paper = Some(paper);
+        self.matching = matching;
         Ok(())
     }
 }
