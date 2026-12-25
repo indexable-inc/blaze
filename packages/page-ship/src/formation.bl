@@ -143,7 +143,8 @@ impl Formation {
 
     /// Water leaves the assigned sailor's two hands, in ship coordinates.
     pub fn nozzle(self, index:usize) -> Option<[f32;3]> {
-        let [a,b] = self.station(index)?.palms;
+        let station = self.station(index)?;
+        let [a,b] = station.palms;
         Some(((a+b)*0.5).to_array().map(|v|v as f32))
     }
 
