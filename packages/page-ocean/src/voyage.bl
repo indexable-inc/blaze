@@ -205,7 +205,7 @@ impl<'a> Voyage<'a> {
 
     // Resolve the material coordinates against this frame's rig before
     // applying local flow and dispatching the pump and repair parties.
-    fn incidents(mut self, sheets:crate::lightning::Canvas, dt:f64) {
+    fn incidents(mut self, sheets:crate::lightning::Canvas, dt:f64, crewed:bool) {
         let mut wet = [0.0;page_ship::fire::SITES];
         let mut wind = [0.0;page_ship::fire::SITES];
         let air = self.air();
@@ -225,9 +225,9 @@ impl<'a> Voyage<'a> {
             wet[i] = self.wetness([x,y,z]);
             wind[i] = (air-spin.cross(math::Vec3::new(x,y,z))).length();
         }
-        if dt>0.0 { self.fire.advance_local(mut self.watch,wet,wind,dt); }
+        self.fire.advance_local(mut self.watch,wet,wind,dt,crewed);
         // A sailor fighting a fire cannot simultaneously pump the bilge.
-        self.flood.pumps = self.watch.workers(page_ship::watch::PUMP) as u32;
+        self.flood.pumps = if crewed { self.watch.workers(page_ship::watch::PUMP) as u32 } else { 0 };
     }
 
     pub fn reset_incidents(mut self) {
@@ -875,12 +875,12 @@ fn two_strikes_follow_separate_sails_and_release_both_teams_on_reset() {
     // changes but no fire can lose heat or complete any repairs.
     let mut sheets = ship.deck.sheets;
     sheets.set[..4].fill(0.0);
-    ship.incidents(sheets,0.0);
+    ship.incidents(sheets,0.0,true);
     let reefed = ship.fire.site(0);
     assert!(reefed[2]>first[2]+0.05);
     assert_eq!(reefed[3..],first[3..]);
     assert_eq!(ship.fire.site(1),second);
-    ship.incidents(sheets,1.0/30.0);
+    ship.incidents(sheets,1.0/30.0,true);
     assert_eq!(ship.flood.pumps,ship.watch.workers(page_ship::watch::PUMP) as u32);
     ship.reset_incidents();
     assert_eq!(ship.fire.summary(),[0.0;5]);

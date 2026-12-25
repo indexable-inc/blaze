@@ -90,14 +90,28 @@ impl Fire {
 
     pub fn advance(mut self, mut watch:Watch, wet:f64, dt:f64) {
         let wind = watch.wind;
-        self.advance_local(mut watch,[wet;SITES],[wind;SITES],dt);
+        self.advance_local(mut watch,[wet;SITES],[wind;SITES],dt,true);
     }
 
     /// Run after the watch walks. Rain and spray are fractions, the
     /// relative wind is in m/s, and only crews already on site can help.
-    pub fn advance_local(mut self, mut watch:Watch, wet:[f64;SITES], wind:[f64;SITES], dt:f64) {
-        if dt<=0.0 || !dt.is_finite() || !(0..SITES).any(|i|self.id(i).is_some()) { return; }
-        let effort = watch.dispatch(mut self,dt);
+    /// Stopping the watch releases its hands without stopping the weather.
+    pub fn advance_local(mut self, mut watch:Watch, wet:[f64;SITES], wind:[f64;SITES], dt:f64, crewed:bool) {
+        if dt<0.0 || !dt.is_finite() || !(0..SITES).any(|i|self.id(i).is_some()) { return; }
+        let effort = if crewed && dt>0.0 { watch.dispatch(mut self,dt) } else {
+            // A dismissal or a moving target can revoke a reservation even
+            // when a second lens redraws the same instant.
+            if !crewed { self.response = response::Response::default(); }
+            watch.stand_down(mut self);
+            for i in 0..SITES {
+                if self.responders(i)[0].is_none() {
+                    self.work[i].repair = 0.0;
+                    self.work[i].splash = 0.0;
+                }
+            }
+            if dt==0.0 { return; }
+            [(0.0,0.0);SITES]
+        };
         let steps = (math::ceil(dt*60.0) as usize).clamp(1,3600);
         let step = dt/steps as f64;
         for i in 0..SITES {
@@ -328,7 +342,7 @@ fn wet_damaged_timber_and_windblown_canvas_age_independently() {
     winds[2] = 20.0;
     let mut smouldered = false;
     for _ in 0..180 {
-        fire.advance_local(mut empty,rain,winds,1.0/30.0);
+        fire.advance_local(mut empty,rain,winds,1.0/30.0,true);
         let [_,_,_,heat,_,smoke,_,_] = fire.site(0);
         smouldered |= heat>0.0 && heat<0.2 && smoke>heat;
     }
@@ -341,13 +355,41 @@ fn wet_damaged_timber_and_windblown_canvas_age_independently() {
     assert_eq!(fire.site(2)[..3],moved);
     assert_eq!(fire.site(2)[3..],before[3..]);
     let scar = fire.site(0)[4];
-    fire.advance_local(mut empty,rain,winds,40.0);
+    fire.advance_local(mut empty,rain,winds,40.0,true);
     assert_eq!(fire.site(0)[4],scar);
     assert_eq!(fire.site(2)[3],0.0);
     assert_eq!(fire.site(2)[4],1.0);
     assert_eq!(fire.id(2),Some(sail));
     assert_eq!(fire.strike(moved,0.0),Some(sail));
     assert_eq!(fire.site(2)[3],0.0);
+}
+
+#[test]
+fn stopping_the_watch_stops_water_and_repairs_but_not_combustion() {
+    let mut fire = Fire::default();
+    let mut watch = Watch::default();
+    watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    fire.ignite([11.6,-1.4,3.9],0.0);
+    fire.advance(mut watch,0.0,0.1);
+    let hand = fire.responders(0)[0].unwrap();
+    watch.hands.get_mut(hand).unwrap().path.walk(180.0,hand,true,1.0);
+    fire.advance(mut watch,0.0,0.1);
+    let before = fire.site(0);
+    assert!(before[7]>0.0);
+    fire.advance_local(mut watch,[0.0;SITES],[18.0;SITES],0.0,false);
+    assert_eq!(fire.site(0)[..6],before[..6]);
+    assert_eq!(fire.site(0)[6..],[0.0;2]);
+    assert_eq!(fire.responders(0),[None;2]);
+    assert!(watch.hands.iter().all(|q|!q.responding));
+    fire.advance_local(mut watch,[1.0;SITES],[18.0;SITES],20.0,false);
+    let scar = fire.site(0);
+    assert_eq!(scar[3],0.0);
+    assert!(scar[4]>before[4]);
+    assert_eq!(scar[6..],[0.0;2]);
+    fire.advance_local(mut watch,[0.0;SITES],[18.0;SITES],1.0,false);
+    assert_eq!(fire.site(0)[4],scar[4]);
+    fire.advance(mut watch,0.0,0.1);
+    assert!(fire.responders(0)[0].is_some());
 }
 
 #[test]

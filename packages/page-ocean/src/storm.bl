@@ -76,6 +76,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let repeated = ship.started && ship.last == t;
     let saved = (ship.pan,ship.tilt,ship.board);
     let still = display & 2 != 0;
+    let crewed = mask & 4 == 0;
+    if !crewed { ship.flood.pumps = 0; }
     let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,still).map_err(|_|core::fmt::Error)?;
     let flood = ship.flood.uniform();
     let sinking = flood[3] > 0.0;
@@ -93,11 +95,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let flash = if still { 0.0 } else { flash };
     let pose = ship.pose;
     let gale = ship.gale();
-    let seconds = if mask & 4 == 0 { dt } else { 0.0 };
+    let seconds = if crewed { dt } else { 0.0 };
     let mut turn = ship.turn_demand(steer)
         .max(ship.watch.turn*math::exp(-seconds/5.0));
     if turn < 0.05 { turn = 0.0; }
-    if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
+    if (crewed && !repeated) || ship.watch.n != crew as usize || ship.watch.wind != wind {
         // Actual shipped water raises the watch's ordinary weather demand.
         ship.watch.water = ship.watch.water.max(flood[0]).max(flood[2]);
         ship.watch.step(seconds,crew,wind,gale,turn,flash);
@@ -109,7 +111,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     // Pointer release belongs to the last main lens, even when a small
     // portrait has since drawn the same voyage through a different camera.
     if !photo { ship.deck.sheets = sheets; }
-    ship.incidents(sheets,seconds);
+    ship.incidents(sheets,dt,crewed);
     if !photo && ship.status != ship.ship_status() { ship.deck.dirty = true; }
     let walking = print.is_none() && ship.deck.walk.is_some();
     if walking { ship.deck.follow(dt,ship.watch,mut ship.cabin).map_err(|_|core::fmt::Error)?; }
@@ -325,6 +327,29 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     frame(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,0,0.0,0.0,false,0,Some(1)).unwrap();
     assert!(out.contains(r#""bolt_count":0,"#));
     assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[0.0;4])));
+}
+
+#[test]
+fn fire_uses_the_voyage_clock_even_when_the_watch_is_stopped() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    ship.fire.ignite([3.0,1.9,2.2],0.0);
+    let before = ship.fire.site(0);
+    let pose = ship.pose;
+    out.clear();
+    render(mut out,mut ship,0.1,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,4).unwrap();
+    let burning = ship.fire.site(0);
+    assert!(burning[4]>before[4] && burning[5]>before[5]);
+    assert_eq!(ship.pose,pose);
+    assert_eq!(ship.fire.responders(0),[None;2]);
+    assert_eq!(ship.flood.pumps,0);
+    out.clear();
+    frame(mut out,mut ship,0.1,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,4,Some(1)).unwrap();
+    assert_eq!(ship.fire.site(0),burning);
+    out.clear();
+    render(mut out,mut ship,0.2,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,4).unwrap();
+    assert_eq!(ship.fire.site(0),burning);
 }
 
 #[test]
