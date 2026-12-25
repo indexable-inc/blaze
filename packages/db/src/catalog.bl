@@ -17,6 +17,7 @@ use blaze_sql::schema::{Schema, Table};
 use blaze_digest::Blake3;
 use blaze_storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
+use crate::bytes::{copy_into, page_tag, read_u64_or_zero};
 use crate::error::DbError;
 use crate::pager::{BITMAP_DATA_BYTES, PageRef, Pager, bitmap_is_set, set_bitmap_bit};
 
@@ -781,7 +782,8 @@ fn encode_catalog_page(
     copy_into(raw, CAT_LENGTH_OFFSET, &chunk_len.to_le_bytes());
     copy_into(raw, CAT_HEADER_LEN, chunk);
 
-    let tag = catalog_page_tag(
+    let tag = page_tag(
+        CATALOG_HASH_DOMAIN,
         raw.get(0..24).unwrap_or(&[]),
         raw.get(32..CAT_HEADER_LEN + CAT_CHUNK_CAP).unwrap_or(&[]),
     );
@@ -807,15 +809,16 @@ fn verify_catalog_page(
     if raw.get(4080..4088).unwrap_or(&[]) != CATALOG_TRAILER_MAGIC {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "torn catalog trailer" });
     }
-    let stored_tag = read_u64_le_unchecked(raw, 24);
-    let trailer_tag = read_u64_le_unchecked(raw, 4088);
+    let stored_tag = read_u64_or_zero(raw, 24);
+    let trailer_tag = read_u64_or_zero(raw, 4088);
     if stored_tag != trailer_tag {
         return Err(DbError::CorruptPage {
             page: expected_pba,
             reason: "torn catalog checksum mirror",
         });
     }
-    let actual_tag = catalog_page_tag(
+    let actual_tag = page_tag(
+        CATALOG_HASH_DOMAIN,
         raw.get(0..24).unwrap_or(&[]),
         raw.get(32..CAT_HEADER_LEN + CAT_CHUNK_CAP).unwrap_or(&[]),
     );
@@ -847,15 +850,6 @@ fn verify_catalog_page(
         return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero catalog padding" });
     }
     Ok(VerifiedCatalogPage { next, chunk })
-}
-
-fn catalog_page_tag(prefix: &[u8], body: &[u8]) -> u64 {
-    let mut hasher = Blake3::new();
-    hasher.update(CATALOG_HASH_DOMAIN);
-    hasher.update(prefix);
-    hasher.update(body);
-    let digest = hasher.finalize();
-    read_u64_le_unchecked(&digest, 0)
 }
 
 fn storage_to_u8(s: Storage) -> u8 {
@@ -913,12 +907,6 @@ fn read_str<A: Allocator + Copy>(
     Ok(String::try_from_str_in(s, alloc)?)
 }
 
-fn copy_into(dst: &mut [u8], off: usize, src: &[u8]) {
-    if let Some(target) = dst.get_mut(off..off + src.len()) {
-        target.copy_from_slice(src);
-    }
-}
-
 fn read_u32_le(src: &[u8], off: usize) -> Result<u32, DbError> {
     let arr = src.get(off..).and_then(|s| s.first_chunk::<4>())
         .ok_or(DbError::CorruptCatalog { reason: "truncated u32" })?;
@@ -931,20 +919,10 @@ fn read_u64_le(src: &[u8], off: usize) -> Result<u64, DbError> {
     Ok(u64::from_le_bytes(*arr))
 }
 
-fn read_u64_le_unchecked(src: &[u8], off: usize) -> u64 {
-    let Some(slice) = src.get(off..off + 8) else {
-        return 0;
-    };
-    let Ok(arr) = <[u8; 8]>::try_from(slice) else {
-        return 0;
-    };
-    u64::from_le_bytes(arr)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CAT_HEADER_LEN, Catalog, catalog_page_tag, copy_into, decode_catalog_stream,
+        CATALOG_HASH_DOMAIN, CAT_HEADER_LEN, Catalog, copy_into, decode_catalog_stream, page_tag,
         encode_catalog_page, encode_catalog_stream, verify_catalog_page,
     };
     use blaze_own::{Erased, String, testing::TestHeap};
@@ -1032,7 +1010,7 @@ mod tests {
         let (_, mut page) = encode_catalog_page(3, PageRef::EMPTY, 1, b"x");
         let raw = page.as_bytes_mut();
         raw[CAT_HEADER_LEN + 1] = 1;
-        let tag = catalog_page_tag(&raw[..24], &raw[32..4080]);
+        let tag = page_tag(CATALOG_HASH_DOMAIN, &raw[..24], &raw[32..4080]);
         copy_into(raw, 24, &tag.to_le_bytes());
         copy_into(raw, 4088, &tag.to_le_bytes());
         assert!(matches!(verify_catalog_page(3, &page),
