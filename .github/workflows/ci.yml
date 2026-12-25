@@ -167,9 +167,9 @@ jobs:
           if [[ -d .zig-cache ]]; then mkdir -p .zig-cache/tmp; fi
           args=("test-$PART" --summary all)
           if [[ -n "$SHARD" ]]; then args+=("-Dshard=$SHARD"); fi
-          # Linux ARM suite links have reached 14 GiB. Keep Debug checks,
-          # and replay failures with symbols and the original seed.
-          if [[ "$PART" == suite && -n "$SHARD" && ( "$RUNNER_OS" == macOS || "$RUNNER_OS" == Linux ) ]]; then
+          # Keep Debug checks on every system. Generate symbols only when
+          # replaying a failed suite shard with its original seed.
+          if [[ "$PART" == suite && -n "$SHARD" ]]; then
             zig build "${args[@]}" -Dstrip=true || {
               first_status=$?
               echo "Repeating shard $SHARD with debug information for diagnostics."
