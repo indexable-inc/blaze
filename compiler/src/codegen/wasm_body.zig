@@ -67,7 +67,7 @@ pub fn group(t: Type) !u8 {
     return first_type - try wasm.valueType(t);
 }
 
-const Choice = union(enum) { ordinary, dead, count: Count, compare: vectors.Comparison };
+const Choice = union(enum) { ordinary, dead, mask_input, count: Count, compare: vectors.Comparison };
 
 const Count = enum(u8) {
     low_ones,
@@ -139,6 +139,14 @@ fn selectOperations(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Cho
             @memset(choices, .ordinary);
             lowered.insts = try f.insts.clone(a);
         }
+        if (choice == .compare) {
+            // Only the matched splat and difference (or splat and equality) may go.
+            // A matched equality keeps its own selection if another reader needs it.
+            const mask = f.insts.get(i);
+            for ([_]V{ mask.lhs, mask.rhs }) |v| {
+                if (choices[v] == .ordinary) choices[v] = .mask_input;
+            }
+        }
         choices[i] = choice;
         lowered.insts.set(i, x);
     }
@@ -189,12 +197,17 @@ pub const Body = struct {
                 b.uses[input.value] += 1;
             };
         }
-        try BitCount.prune(a, f, b.choices, b.uses);
-        // Every matched equality also reads the original two operands directly.
-        // A difference, equality or splat that still has another reader stays.
+        var has_counts = false;
         for (b.choices, 0..) |*choice, i| {
-            if (ops[i] == .v128 and b.uses[i] == 0) choice.* = .dead;
+            switch (choice.*) {
+                .count => has_counts = true,
+                .compare, .mask_input => if (b.uses[i] == 0) {
+                    choice.* = .dead;
+                },
+                else => {},
+            }
         }
+        if (has_counts) try BitCount.prune(a, f, b.choices, b.uses);
         try b.findFloats(a);
 
         var counts: [groups]u32 = @splat(0);
@@ -557,7 +570,7 @@ pub const Body = struct {
             b.again = false;
             switch (b.choiceAt(i)) {
                 .dead => continue,
-                .ordinary => try b.emit(@intCast(i), x),
+                .ordinary, .mask_input => try b.emit(@intCast(i), x),
                 .count => |count| try count.emit(b, x),
                 .compare => |comparison| try comparison.emit(b, x),
             }

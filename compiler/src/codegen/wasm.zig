@@ -708,6 +708,8 @@ test "wasm unsigned vector comparisons require zero and matching unsigned widths
         zero: u64 = 0,
         invert: ?u64 = null,
         shared: bool = false,
+        retain_eq: bool = false,
+        unsupported: bool = false,
         want: ?u8 = null,
     };
     const all = std.math.maxInt(u64);
@@ -724,25 +726,35 @@ test "wasm unsigned vector comparisons require zero and matching unsigned widths
         .{ .invert = all - 1, .want = 42 },
         .{ .invert = 0xff, .want = 42 },
         .{ .shared = true, .invert = all, .want = 40 },
+        .{ .retain_eq = true, .invert = all, .want = 40 },
+        .{ .unsupported = true, .invert = all },
     }) |case| {
         var b = try ssa.SsaBuilder.init(a, "order", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        const x = try b.v128(.vsplat64, try b.param(0), ssa.NONE);
+        const first = try b.param(0);
+        const x = try b.v128(.vsplat64, first, ssa.NONE);
         const y = try b.v128(.vsplat64, try b.param(1), ssa.NONE);
         const sub = try b.v128(case.sub, x, y);
         const zero = try b.v128(case.splat, try b.constU64(case.zero), ssa.NONE);
         const eq = try b.v128(case.eq, zero, sub);
         const mask = if (case.invert) |bits| try b.v128(.vxor128, try b.v128(case.splat, try b.constU64(bits), ssa.NONE), eq) else eq;
-        const result = if (case.shared) try b.v128(.vor128, sub, mask) else mask;
+        const result = if (case.shared or case.retain_eq) try b.v128(.vor128, if (case.shared) sub else eq, mask) else mask;
+        // An unrelated shift with a runtime count still needs the normal backend check.
+        if (case.unsupported) _ = try b.v128(.shrn, x, first);
         try b.ret(try b.v128(.vword0, result, ssa.NONE));
         var m: ssa.Module = .{};
         defer m.deinit(a);
         _ = try m.addFunction(a, try b.finish());
-        const bytes = try emit(a, &m, &.{"order"});
+        const bytes = emit(a, &m, &.{"order"}) catch |err| {
+            if (case.unsupported and err == error.UnsupportedWasmOperation) continue;
+            return err;
+        };
         defer a.free(bytes);
+        try std.testing.expect(!case.unsupported);
         for ([_]u8{ 40, 42, 50, 52 }) |op| {
-            try std.testing.expectEqual(case.want == op, std.mem.indexOf(u8, bytes, &.{ 0xfd, op }) != null);
+            const want = case.want == op or (case.retain_eq and op == 42);
+            try std.testing.expectEqual(want, std.mem.indexOf(u8, bytes, &.{ 0xfd, op }) != null);
         }
         if (case.want != null) {
             const subtract = if (case.sub == .vqsub_u16x8) "\xfd\x93\x01" else "\xfd\x73";
