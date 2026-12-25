@@ -38,10 +38,12 @@ fn mast(first:usize, deck:f64) -> Block {
     padded(bounds)
 }
 
-// Split each bar at the drum. A single box around both handles
-// fills the empty space beside the opposite tip, closing the aisle.
+// Keep one continuous sliding face when a corner is reachable. The
+// perpendicular distance from an empty corner to the corresponding
+// edge of the bar is |dx*dy|/length. Split at the drum if that exceeds
+// the solver's recovery range, or the empty corner can close an aisle.
 // The widest points of each hexagonal end are half a turn apart.
-fn handles(first:usize) -> [Block;2] {
+fn handles(first:usize) -> (Block,Option<Block>) {
     let end = |i:usize| {
         let a = gunnery::point(i);
         let b = gunnery::point(i+18);
@@ -49,8 +51,13 @@ fn handles(first:usize) -> [Block;2] {
     };
     let a = end(first);
     let b = end(first+2);
+    let v = b.lo-a.lo;
+    let area = v.x*v.y;
+    if area*area<=super::RECOVERY*super::RECOVERY*v.dot(v) {
+        return (padded(a.union(&b)),None);
+    }
     let drum = Aabb3::new((a.lo+b.lo)*0.5,(a.hi+b.hi)*0.5);
-    [padded(a.union(&drum)),padded(b.union(&drum))]
+    (padded(a.union(&drum)),Some(padded(b.union(&drum))))
 }
 
 #[test]
@@ -93,10 +100,22 @@ fn a_sailor_can_round_the_capstan_beside_the_aft_stairs() {
 }
 
 #[test]
+fn the_return_route_slides_along_the_tip_of_the_bar() {
+    for (n,m) in [(105,107),(106,108)] {
+        let side = super::waypoint(crate::deck::node(n));
+        let tip = super::waypoint(crate::deck::node(m));
+        let corner = [side[0],tip[1],tip[2]];
+        assert!(super::unobstructed(side,corner) && super::unobstructed(corner,tip),
+            "blocked return from {side:?} around {corner:?} to {tip:?}");
+    }
+}
+
+#[test]
 fn the_bars_stop_a_body_but_leave_both_aisles_open() {
     for i in 0..4 {
         let first = helm::fittings::BARS+i*36;
-        let bars = handles(first);
+        let (near,far) = handles(first);
+        let bars = [near,far.unwrap_or(near)];
         for j in (first..first+36).step_by(6) {
             let a = gunnery::point(j);
             let b = gunnery::point(j+2);
@@ -115,8 +134,8 @@ fn the_bars_stop_a_body_but_leave_both_aisles_open() {
         assert!(super::unobstructed([-6.65,lane,2.18],[-3.85,lane,2.18]));
         let start = Vec3::new(-5.8,lane,2.18);
         let hit = super::sweep(start,math::Vec2::new(0.0,-side),RADIUS).unwrap();
-        let [a,b] = handles(helm::fittings::BARS+2*36);
-        let tip = if a.y*side>0.0 { a } else { b };
+        let (a,b) = handles(helm::fittings::BARS+2*36);
+        let tip = b.filter(|p| p.y*side>0.0).unwrap_or(a);
         assert!((lane.abs()-hit.time-tip.y.abs()-tip.beam).abs()<1e-6);
     }
 }
@@ -189,7 +208,9 @@ fn visit(x:f64,y:f64,dx:f64,dy:f64,move take:impl FnMut(Block)) {
         if (x+3.6).abs()<=1.2+dx { offer(board(GRATING)); }
         if x-dx< -4.0 {
             for i in [2,1,3,0] {
-                for b in handles(helm::fittings::BARS+i*36) { offer(b); }
+                let (a,b) = handles(helm::fittings::BARS+i*36);
+                offer(a);
+                if let Some(other) = b { offer(other); }
             }
         }
         for i in 0..5 {
