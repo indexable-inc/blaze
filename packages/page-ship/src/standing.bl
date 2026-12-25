@@ -88,7 +88,8 @@ impl Mesh<'_> {
             }
         }
         let start = base-Z*0.175;
-        let end = base-Y*(base.y.signum()*0.39)-Z*height;
+        // Sink the tip into the shell without crossing the inner lining.
+        let end = base-Y*(base.y.signum()*0.338)-Z*height;
         let d = end-start;
         self.turn(start,d,X,4,&[(0.0,0.055,IRON),(d.length(),0.036,IRON)]);
     }
@@ -246,6 +247,7 @@ fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
                     let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
                     assert!((n.length()-1.0).abs()<1e-5);
                     assert_eq!(v[8],7.0);
+                    assert!((v[1].abs() as f64)>base.y.abs()-0.38);
                     assert!(v[2]>2.3 && v[2]<6.5);
                     for p in crate::gunnery::openings() {
                         let half = crate::gunnery::PORT;
