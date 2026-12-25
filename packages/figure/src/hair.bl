@@ -109,7 +109,7 @@ impl<F:FnMut(Part)> Cut<'_,F> {
     fn jaw(mut self, sign:i16) {
         let chin = self.offset([56,11*sign,-87]);
         let cheek = self.offset([31,54*sign,-65]);
-        self.section(chin,cheek,30.0,17.0,0.86,1.0);
+        self.section(chin,cheek,30.0,17.0,0.94,1.0);
     }
 
     fn frame(mut self, beard:Beard) {
@@ -128,19 +128,19 @@ impl<F:FnMut(Part)> Cut<'_,F> {
             if beard==Beard::Moustache {
                 self.lock([75,34*s,-37],[76,59*s,-27],3.8,1.2,1.10);
             } else if beard!=Beard::None {
-                // The sideburn fans across the cheek and rolls under
-                // the jaw. Its inner edge grows into the chin tuft.
-                self.lock([23,69*s,-17],[31,51*s,-74],22.0,10.0,0.94);
-                self.lock([40,63*s,-30],[57,42*s,-81],26.0,11.0,1.06);
+                // Bury the rounded roots beneath the cheek. Fan the
+                // shafts forward so they emerge together along the jaw.
+                self.lock([23,65*s,-17],[34,54*s,-74],22.0,10.0,0.96);
+                self.lock([34,59*s,-22],[62,40*s,-86],27.0,12.0,1.02);
                 self.jaw(s);
-                let end = if pointed { [51,9*s,-124] } else { [67,17*s,-98] };
-                self.lock([70,42*s,-48],end,22.0,11.0,1.13);
+                let end = if pointed { [58,10*s,-124] } else { [71,16*s,-101] };
+                self.lock([55,43*s,-36],end,24.0,12.0,1.06);
             }
         }
         if pointed {
-            self.lock([70,0,-70],[59,-4,-143],23.0,5.0,1.08);
+            self.lock([67,0,-60],[60,-4,-143],23.0,5.0,1.04);
         } else if beard==Beard::Short {
-            self.lock([75,0,-70],[64,0,-104],21.0,10.0,1.11);
+            self.lock([67,0,-60],[74,0,-105],21.0,10.0,1.05);
         }
     }
 
@@ -245,6 +245,33 @@ fn the_hair_beneath_the_locks_covers_both_sides_of_the_crown() {
                 }
             }
         }
+    }
+}
+
+test beard_locks_emerge_from_beneath_the_skin {
+    let pose = crate::Pose { yaw:1.2, lean:0.24, ..crate::Pose::default() };
+    let [front,side,up] = pose.axes();
+    for beard in [Beard::Short,Beard::Pointed] {
+        let body = Body { beard, ..Body::default() };
+        let mut face = Part::default();
+        let mut roots = 0;
+        crate::parts(body,crate::Clothing::default(),pose,true,|p| {
+            if p.kind==Material::Face { face=p; }
+            // Broad locks below the cheek, excluding the round undercoat.
+            if p.kind==Material::Hair && p.flat<1.0 && p.r>0.016 && (p.a-pose.head()).dot(up)<0.0 {
+                let d = p.a-face.a;
+                let h = d.dot(up);
+                let t = (h/(face.b-face.a).length()).clamp(0.0,1.0);
+                let radius = face.r+(face.s-face.r)*t;
+                let local = Vec3::new(d.dot(front)/face.flat,d.dot(side),h.min(0.0));
+                // Allow for the faceted surface and twice the outward
+                // bow of a beard lock at its thickest point.
+                let inside = math::cos(core::f64::consts::PI/10.0)*math::cos(core::f64::consts::PI/16.0);
+                assert!(local.length()+0.2*p.r<radius*inside);
+                roots += 1;
+            }
+        });
+        assert!(roots==7);
     }
 }
 
