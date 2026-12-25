@@ -774,10 +774,41 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         Some(ix + n)
     }
 
-    /// Parse a line of input, appending text and items to tree.
-    ///
-    /// Returns: index after line and an item representing the break.
     fn parse_line(
+        &mut self,
+        start: usize,
+        end: Option<usize>,
+        mode: TableParseMode,
+    ) -> (usize, Option<Item>) {
+        let mut line = LineParser {
+            text: self.text,
+            options: self.options,
+            tree: &mut self.tree,
+            allocs: &mut self.allocs,
+            lookup_table: self.lookup_table,
+            brace_context_stack: &mut self.brace_context_stack,
+            brace_context_next: self.brace_context_next,
+        };
+        let result = line.parse(start, end, mode);
+        self.brace_context_next = line.brace_context_next;
+        result
+    }
+}
+
+/// Only the line scanner needs to run after the block pass.
+struct LineParser<'a, 'b> {
+    text: &'a str,
+    options: Options,
+    tree: &'b mut Tree<Item>,
+    allocs: &'b mut Allocations<'a>,
+    lookup_table: &'b LookupTable,
+    brace_context_stack: &'b mut Vec<u8>,
+    brace_context_next: usize,
+}
+
+impl<'a, 'b> LineParser<'a, 'b> {
+    /// Append text and items to the tree. Return the next byte and the line break.
+    fn parse(
         &mut self,
         start: usize,
         end: Option<usize>,
@@ -824,7 +855,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                         // check if we may be parsing a table
                         let next_line_ix = ix + eol_bytes;
                         let mut line_start = LineStart::new(&bytes[next_line_ix..]);
-                        if scan_containers(&self.tree, &mut line_start, self.options, false)
+                        if scan_containers(self.tree, &mut line_start, self.options, false)
                             == self.tree.spine_len()
                         {
                             let table_head_ix = next_line_ix + line_start.bytes_scanned();
@@ -1201,7 +1232,9 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         }
         (final_ix, brk)
     }
+}
 
+impl<'a, 'b> FirstPass<'a, 'b> {
     /// When start_ix is at the beginning of an HTML block of type 1 to 5,
     /// this will find the end of the block, adding the block itself to the
     /// tree and also keeping track of the lines of HTML within the block.
