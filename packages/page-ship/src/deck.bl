@@ -485,6 +485,31 @@ fn every_reachable_node_has_a_route_back_to_the_hatch() {
 }
 
 #[test]
+fn deck_shortcuts_clear_the_fitted_ship() {
+    for i in 0..191 {
+        let mut path = Path::default();
+        path.n = HATCH;
+        path.at = node(HATCH);
+        path.route(i).unwrap();
+        let mut n = HATCH;
+        let mut from = path.at;
+        for leg in path.legs[..path.left].iter().rev() {
+            let to = leg.point();
+            if leg.mode==0 && leg.spot.is_none() && deck(n) && deck(leg.n) {
+                let start = short(n*28+24);
+                let len = short(n*28+26) & 32767;
+                if !(start..start+len).any(|e|short(EDGES+12*e)==leg.n) {
+                    assert!(crate::obstacles::unobstructed(from,to),
+                        "shortcut from {n} at {from:?} to {} at {to:?}",leg.n);
+                }
+            }
+            n = leg.n;
+            from = to;
+        }
+    }
+}
+
+#[test]
 fn every_station_is_reachable_from_the_hatch() {
     for i in 0..191 {
         let mut path = Path::default();
