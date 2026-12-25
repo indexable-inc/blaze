@@ -5,6 +5,7 @@
 
 pub mod balance;
 mod panel;
+pub mod platform;
 pub mod tether;
 pub use panel::{Airflow,Panel};
 
