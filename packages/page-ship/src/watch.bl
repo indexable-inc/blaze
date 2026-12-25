@@ -324,7 +324,7 @@ impl Footing {
         let mode = q.path.next().map_or(0,|leg| leg.mode);
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
             stair:mode==1,aloft:mode>=2 && !deck::deck(q.path.n));
-        foot.bound();
+        if foot.moving { foot.bound(); }
         foot
     }
 
@@ -338,8 +338,10 @@ impl Footing {
             self.offset[1] = self.offset[1].clamp(-0.08,0.08);
         } else {
             let u = (x+self.offset[0].clamp(-0.70,0.70)).clamp(-18.2,16.0);
-            let limit = deck::rail(u).max(y.abs());
-            self.offset = [u-x,(y+self.offset[1].clamp(-0.70,0.70)).clamp(-limit,limit)-y];
+            // The hull narrows towards the bow. Check the new x before
+            // clamping the step, even for a route that follows the rail.
+            let limit = deck::rail(u);
+            self.offset = [u-x,((y+self.offset[1]).clamp(-limit,limit)-y).clamp(-0.70,0.70)];
         }
     }
 
@@ -349,9 +351,14 @@ impl Footing {
         if (z-c).abs()>0.70 || !self.moving && !other.moving { return false; }
         let mut dx = x-a+self.offset[0]-other.offset[0];
         let mut dy = y-b+self.offset[1]-other.offset[1];
-        let span = 0.62;
+        let mut span = 0.62;
         if dx*dx+dy*dy >= span*span-1e-7 { return false; }
         if self.stair && other.stair {
+            // Two abreast at a landing. A higher tread already provides
+            // some of their clearance, so a third walker can stagger.
+            let room = span*span-dx*dx-(z-c)*(z-c);
+            if room<=dy*dy+1e-7 { return false; }
+            span = math::sqrt(room);
             dx = 0.0;
         }
         if self.aloft || other.aloft {
@@ -360,13 +367,16 @@ impl Footing {
         let d = math::sqrt(dx*dx+dy*dy);
         let (nx,ny) = if d>1e-6 { (dx/d,dy/d) }
             else if self.stair || other.stair { (0.0,1.0) } else { (1.0,0.0) };
-        let push = if self.moving && other.moving { (span-d)*0.5 } else { span-d };
-        if self.moving {
+        // A walker on the open deck yields to anyone on a narrow tread.
+        let left = self.moving && (!self.stair || other.stair || !other.moving);
+        let right = other.moving && (!other.stair || self.stair || !self.moving);
+        let push = if left && right { (span-d)*0.5 } else { span-d };
+        if left {
             self.offset[0] += nx*push;
             self.offset[1] += ny*push;
             self.bound();
         }
-        if other.moving {
+        if right {
             other.offset[0] -= nx*push;
             other.offset[1] -= ny*push;
             other.bound();
@@ -559,4 +569,28 @@ fn check_crowd(hz:usize, summon:usize, storm:usize, size:f64) {
     }
     assert!(worst>=0.15,"{hz} hz worst {worst} at {pair:?}, {overlaps} frames, {:?}",
         detail.map(|q| (q.slot,q.path.n,q.path.at,q.offset,q.path.next().map(|l| (l.mode,l.n)))));
+}
+
+#[test]
+fn walkers_give_way_at_the_landings_and_stay_inside_the_bow() {
+    for root in [245,247,249,251] {
+        let origin = deck::node(root);
+        let mut a = Footing(at:origin, offset:[0.0;2],moving:true,stair:true,aloft:false);
+        let mut b = a;
+        assert!(a.separate(mut b));
+        assert!(a.offset[1]-b.offset[1]>0.6);
+        let mut passer = Footing(at:origin,offset:[0.0;2],moving:true,stair:false,aloft:false);
+        let lane = a.offset;
+        assert!(a.separate(mut passer));
+        assert_eq!(a.offset,lane);
+        for p in [a,b] {
+            assert_eq!(p.offset[0],0.0);
+            assert!(p.offset[1].abs()<=0.32);
+        }
+    }
+    let x = 14.0;
+    let y = deck::rail(x);
+    let mut a = Footing(at:[x,y,3.95],offset:[0.70,0.70],moving:true,stair:false,aloft:false);
+    a.bound();
+    assert!(y+a.offset[1]<=deck::rail(x+a.offset[0])+1e-8);
 }
