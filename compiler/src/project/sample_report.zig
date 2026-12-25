@@ -5,11 +5,12 @@ const S = []const u8;
 const fmt = std.fmt;
 const mem = std.mem;
 
-fn rowsOf(text: S) mem.SplitIterator(u8, .scalar) {
+pub fn rowsOf(text: S) mem.SplitIterator(u8, .scalar) {
     return mem.splitScalar(u8, mem.trimEnd(u8, text, "\r\n"), '\n');
 }
 
-fn between(text: S, before: S, after: S) ?S {
+/// What stands between the first `before` and the next `after`.
+pub fn between(text: S, before: S, after: S) ?S {
     const from = (mem.find(u8, text, before) orelse return null) + before.len;
     const to = mem.findPos(u8, text, from, after) orelse return null;
     return text[from..to];

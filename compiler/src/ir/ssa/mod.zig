@@ -587,6 +587,13 @@ pub const Function = struct {
         return self.insts.get(self.blocks.items[blk].inst_end - 1);
     }
 
+    /// The value itself, behind any copies of it. What a copy says about it is lost.
+    pub fn original(self: *const Function, value: ValueId) ValueId {
+        var v = value;
+        while (self.insts.items(.op)[v] == .copy) v = self.insts.items(.lhs)[v];
+        return v;
+    }
+
     /// Whether call `i` is a tail call: the `ret` right after it is marked and returns what it gives.
     pub fn tailCall(self: *const Function, i: usize) bool {
         if (i + 1 >= self.insts.len) return false;

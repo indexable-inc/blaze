@@ -379,16 +379,9 @@ pub fn tail(text: S, count: usize) S {
     return end[from + 1 ..];
 }
 
-pub fn lines(text: S) mem.SplitIterator(u8, .scalar) {
-    return mem.splitScalar(u8, mem.trimEnd(u8, text, "\r\n"), '\n');
-}
-
-/// What stands between the first `before` and the next `after`.
-pub fn between(text: S, before: S, after: S) ?S {
-    const from = (mem.find(u8, text, before) orelse return null) + before.len;
-    const to = mem.findPos(u8, text, from, after) orelse return null;
-    return text[from..to];
-}
+const sample_report = @import("sample_report");
+pub const lines = sample_report.rowsOf;
+pub const between = sample_report.between;
 
 pub fn eql(a: S, b: S) bool {
     return mem.eql(u8, a, b);

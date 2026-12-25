@@ -21,33 +21,25 @@ pub fn mapStatement(m: anytype, st: g.Statement) !g.Statement {
         .set_discriminant => |x| .{ .set_discriminant = .{ .place = try m.place(x.place), .variant = x.variant } },
         .storage_live => |l| .{ .storage_live = (try m.place(.of(l))).local },
         .storage_dead => |l| .{ .storage_dead = (try m.place(.of(l))).local },
-        .assume => |op| .{ .assume = try mapOperand(m, op) },
+        .assume => |op| .{ .assume = try op.at(m) },
         .copy_nonoverlapping => |x| .{ .copy_nonoverlapping = .{
-            .from = try mapOperand(m, x.from),
-            .to = try mapOperand(m, x.to),
-            .count = try mapOperand(m, x.count),
+            .from = try x.from.at(m),
+            .to = try x.to.at(m),
+            .count = try x.count.at(m),
         } },
         .fake_read, .ascribe, .mention => error.BorrowStatementAfterLowering,
-    };
-}
-
-pub fn mapOperand(m: anytype, op: g.Operand) !g.Operand {
-    return switch (op) {
-        .copy => |p| .{ .copy = try m.place(p) },
-        .move => |p| .{ .move = try m.place(p) },
-        .constant => op,
     };
 }
 
 fn mapValue(m: anytype, v: g.Rvalue) !g.Rvalue {
     var out = v;
     switch (out) {
-        .use => |*x| x.* = try mapOperand(m, x.*),
-        inline .repeat, .cast, .unary => |*x| x.value = try mapOperand(m, x.value),
+        .use => |*x| x.* = try x.*.at(m),
+        inline .repeat, .cast, .unary => |*x| x.value = try x.value.at(m),
         inline .ref, .raw_ref => |*x| x.place = try m.place(x.place),
         inline .binary, .checked, .unchecked => |*x| {
-            x.lhs = try mapOperand(m, x.lhs);
-            x.rhs = try mapOperand(m, x.rhs);
+            x.lhs = try x.lhs.at(m);
+            x.rhs = try x.rhs.at(m);
         },
         .discriminant => |*x| x.* = try m.place(x.*),
         .aggregate => |*x| x.fields = try m.list(x.fields),
@@ -63,7 +55,7 @@ pub fn mapTerminator(m: anytype, t: g.Terminator) !g.Terminator {
     switch (out) {
         .goto => |*x| x.* = try m.to(x.*),
         .switch_int => |*x| {
-            x.value = try mapOperand(m, x.value);
+            x.value = try x.value.at(m);
             x.targets = try m.targets(x.targets);
             if (x.otherwise) |to| x.otherwise = try m.to(to);
         },
@@ -75,26 +67,26 @@ pub fn mapTerminator(m: anytype, t: g.Terminator) !g.Terminator {
             x.unwind = try m.unwind(x.unwind);
         },
         .call => |*x| {
-            x.callee = try mapOperand(m, x.callee);
+            x.callee = try x.callee.at(m);
             x.args = try m.list(x.args);
             x.dest = try m.place(x.dest);
             if (x.target) |to| x.target = try m.to(to);
             x.unwind = try m.unwind(x.unwind);
         },
         .assert => |*x| {
-            x.cond = try mapOperand(m, x.cond);
+            x.cond = try x.cond.at(m);
             x.target = try m.to(x.target);
             x.unwind = try m.unwind(x.unwind);
             switch (x.message) {
                 .bounds => |*s| {
-                    s.len = try mapOperand(m, s.len);
-                    s.index = try mapOperand(m, s.index);
+                    s.len = try s.len.at(m);
+                    s.index = try s.index.at(m);
                 },
                 .misaligned => |*s| {
-                    s.required = try mapOperand(m, s.required);
-                    s.found = try mapOperand(m, s.found);
+                    s.required = try s.required.at(m);
+                    s.found = try s.found.at(m);
                 },
-                .invalid_enum => |*op| op.* = try mapOperand(m, op.*),
+                .invalid_enum => |*op| op.* = try op.*.at(m),
                 .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
             }
         },
@@ -118,7 +110,7 @@ pub fn Change(comptime Of: type) type {
         pub fn list(m: *@This(), r: g.Range) !g.Range {
             const start = try index(m.h.operands.items.len);
             for (r.start..r.start + r.len) |i| {
-                const op = try mapOperand(m, m.h.operands.items[i]);
+                const op = try m.h.operands.items[i].at(m);
                 try m.h.operands.append(m.h.a, op);
             }
             return .{ .start = start, .len = r.len };
@@ -364,7 +356,7 @@ fn Guest(comptime Ends: type) type {
         pub fn list(m: *@This(), r: g.Range) !g.Range {
             const start = try index(m.h.operands.items.len);
             for (m.b.operands[r.start..][0..r.len]) |op| {
-                const made = try mapOperand(m, op);
+                const made = try op.at(m);
                 try m.h.operands.append(m.h.a, made);
             }
             return .{ .start = start, .len = r.len };

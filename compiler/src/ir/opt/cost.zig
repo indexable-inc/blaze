@@ -24,9 +24,9 @@ pub fn sinks(f: *const ssa.Function, x: ssa.Inst, condition: ssa.ValueId) bool {
     var held: usize = 0;
     var inputs = x.directOperands();
     var last: ssa.ValueId = ssa.NONE;
-    const asked = named(f, condition);
+    const asked = f.original(condition);
     while (inputs.next()) |input| {
-        if (input.value < f.insts.len and named(f, input.value) == asked) return true;
+        if (input.value < f.insts.len and f.original(input.value) == asked) return true;
         if (input.value == last or input.value >= f.insts.len or f.insts.items(.op)[input.value] == .const_u64) {
             continue;
         }
@@ -34,13 +34,6 @@ pub fn sinks(f: *const ssa.Function, x: ssa.Inst, condition: ssa.ValueId) bool {
         held += 1;
     }
     return held <= 1;
-}
-
-/// The value itself. A copy only says more of it.
-fn named(f: *const ssa.Function, v: ssa.ValueId) ssa.ValueId {
-    var at = v;
-    while (f.insts.items(.op)[at] == .copy) at = f.insts.items(.lhs)[at];
-    return at;
 }
 
 /// How much of a block is copied to save one branch, besides phis and constants. `threaded_insts` counts what is left

@@ -34,7 +34,20 @@ pub const Projection = union(enum) {
     downcast: u32,
 };
 
-pub const Operand = union(enum) { copy: Place, move: Place, constant: Constant };
+pub const Operand = union(enum) {
+    copy: Place,
+    move: Place,
+    constant: Constant,
+
+    /// The same operand at the place that `m.place` gives for its own.
+    pub fn at(op: Operand, m: anytype) !Operand {
+        return switch (op) {
+            .copy => |p| .{ .copy = try m.place(p) },
+            .move => |p| .{ .move = try m.place(p) },
+            .constant => op,
+        };
+    }
+};
 
 pub fn integerTerm(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Const {
     return ts.make(.{ .ct_int = .{

@@ -155,8 +155,7 @@ pub fn unname(f: *Function, scratch: Allocator) !void {
     for (ops, 0..) |op, phi| {
         if (op == .phi) {
             for (f.phi_incomings.items[f.insts.items(.lhs)[phi]..][0..f.insts.items(.rhs)[phi]]) |*arg| {
-                var v = arg.value;
-                while (ops[v] == .copy) v = f.insts.items(.lhs)[v];
+                const v = f.original(arg.value);
                 if (ops[v] == .const_u64) arg.value = v;
             }
         }

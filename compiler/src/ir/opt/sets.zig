@@ -69,8 +69,13 @@ pub fn candidate(f: *const F) bool {
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
+    return fromEach(chain, a, f, scratch);
+}
+
+/// Tries `rewrite` from every block, and cleans up if it changed any.
+fn fromEach(comptime rewrite: anytype, a: A, f: *F, scratch: A) !bool {
     var changed = false;
-    for (0..f.blocks.items.len) |first| changed = try chain(a, f, @intCast(first), scratch) or changed;
+    for (0..f.blocks.items.len) |first| changed = try rewrite(a, f, @intCast(first), scratch) or changed;
     if (!changed) return false;
     _ = try cfg.simplify(a, f, scratch, null);
     try dropComparisons(f, scratch);
@@ -238,12 +243,7 @@ pub fn bounded(f: *const F) bool {
 
 /// Two comparisons of one word that lead to the same place when one of them fails are one.
 pub fn ranges(a: A, f: *F, scratch: A) !bool {
-    var changed = false;
-    for (0..f.blocks.items.len) |first| changed = try range(a, f, @intCast(first), scratch) or changed;
-    if (!changed) return false;
-    _ = try cfg.simplify(a, f, scratch, null);
-    try dropComparisons(f, scratch);
-    return true;
+    return fromEach(range, a, f, scratch);
 }
 
 fn range(a: A, f: *F, first: Block, scratch: A) !bool {

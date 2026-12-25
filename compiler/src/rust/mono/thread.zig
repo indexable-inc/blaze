@@ -480,7 +480,7 @@ fn unwrapOne(h: *Host, answer: g.Local) !void {
             if (st == .assign and st.assign.place.local == answer and st.assign.place.path.len == 0) {
                 const fields = st.assign.value.aggregate.fields;
                 if (fields.len == 0) continue;
-                const op = try graft.mapOperand(&m, h.operands.items[fields.start]);
+                const op = try h.operands.items[fields.start].at(&m);
                 try kept.append(h.a, .{ .assign = .{ .place = .of(payload), .value = .{ .use = op } } });
             } else try kept.append(h.a, try graft.mapStatement(&m, st));
         }

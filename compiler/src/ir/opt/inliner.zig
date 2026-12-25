@@ -112,7 +112,7 @@ fn singleOperation(f: *const ssa.Function) Replacement {
         if (only != null) return .none;
         only = @intCast(i);
     }
-    const answer = named(f, end.lhs);
+    const answer = f.original(end.lhs);
     const i = only orelse {
         if (answer > n or f.insts.items(.ty)[answer] != f.ret_type) return .none;
         if (!f.ret_type.isInt() and f.ret_type != .ptr) return .none;
@@ -121,13 +121,6 @@ fn singleOperation(f: *const ssa.Function) Replacement {
     if (answer != i) return .none;
     if (f.insts.items(.op)[i] == .call) return .{ .forward = i };
     return if (substitutable(f.insts.items(.op)[i])) .{ .operation = i } else .none;
-}
-
-/// The value itself. What a copy says about it is lost, which only costs what a later pass could have made of it.
-fn named(f: *const ssa.Function, value: ValueId) ValueId {
-    var v = value;
-    while (f.insts.items(.op)[v] == .copy) v = f.insts.items(.lhs)[v];
-    return v;
 }
 
 /// Follow only a direct projection. A second forwarder (including a
@@ -139,10 +132,10 @@ fn forwarded(f: *const ssa.Function, i: u32, funcs: []const ssa.Function, eligib
     const args = f.callArgsOf(i);
     if (args.len != callee.param_count or f.ret_type != callee.ret_type) return null;
     for (args, callee.param_types[0..args.len]) |arg, ty| {
-        const value = named(f, arg);
+        const value = f.original(arg);
         if (value == 0 or value > f.param_count or f.insts.items(.ty)[arg] != ty) return null;
     }
-    return named(f, args[callee.insts.items(.aux)[eligible[target].param]]);
+    return f.original(args[callee.insts.items(.aux)[eligible[target].param]]);
 }
 
 /// Arena-backed view borrowing unchanged columns from the input. Always
@@ -170,7 +163,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 map[i] = arg;
             }
             for (args.len + 1..f.blocks.items[0].inst_end) |i| {
-                const value = named(f, @intCast(i));
+                const value = f.original(@intCast(i));
                 if (value <= args.len) map[i] = map[value];
             }
             var result: Inst = switch (eligible[id]) {

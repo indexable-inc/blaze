@@ -31,9 +31,7 @@ const Classes = struct {
 
     /// A copy is what it copies.
     fn class(c: *const Classes, v: Id) Id {
-        var at = v;
-        while (c.f.insts.items(.op)[at] == .copy) at = c.f.insts.items(.lhs)[at];
-        return c.of[at];
+        return c.of[c.f.original(v)];
     }
 
     /// The operation of `i` with classes in the place of its operands.

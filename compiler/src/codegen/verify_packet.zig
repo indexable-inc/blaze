@@ -28,22 +28,23 @@ pub const PacketSummary = struct {
     code_len: u32,
 };
 
-const Reader = struct {
+/// Of a packet, from its start.
+pub const Reader = struct {
     rest: []const u8,
 
-    fn take(r: *Reader, n: usize) ![]const u8 {
+    pub fn take(r: *Reader, n: usize) ![]const u8 {
         if (n > r.rest.len) return error.Truncated;
         const bytes = r.rest[0..n];
         r.rest = r.rest[n..];
         return bytes;
     }
 
-    fn get(r: *Reader, comptime T: type) !T {
+    pub fn get(r: *Reader, comptime T: type) !T {
         const n = @sizeOf(T);
         return mem.readInt(T, (try r.take(n))[0..n], .little);
     }
 
-    fn args(r: *Reader) !void {
+    pub fn args(r: *Reader) !void {
         _ = try r.take(2 * @as(usize, try r.get(u8)));
     }
 

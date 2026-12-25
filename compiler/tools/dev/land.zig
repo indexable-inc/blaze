@@ -124,15 +124,15 @@ fn quick(d: *Dev) !void {
     if (try git.is(d, &.{ "diff", "--quiet", "origin/main", head_ref, "--", "compiler" })) {
         return d.run(.{ .argv = try d.self(&.{"rules"}) });
     }
-    // Merged branches are often unformatted. That is not a reason to run the checks twice.
+    // Merged branches are often untidy. That is not a reason to run the checks twice.
     d.run(.{
-        .argv = try d.self(&.{ "zig", "fmt", "compiler" }),
+        .argv = try d.self(&.{"tidy"}),
         .log = if (builtin.os.tag == .windows) "NUL" else "/dev/null",
     }) catch |err| {
         if (err == error.StepFailed) try d.note("land: a file does not parse\n", .{});
         return err;
     };
-    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Format" });
+    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Tidy" });
     // What main brought may have changed these tools.
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "dev" }), .cwd = d.compiler });
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "quick" }), .cwd = d.compiler });

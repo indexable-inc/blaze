@@ -84,7 +84,7 @@ const Machine = struct {
         return .{ .local = frame, .path = .{ .start = start, .len = @intCast(s.path.len + 1) } };
     }
 
-    fn place(s: *Machine, p: g.Place) !g.Place {
+    pub fn place(s: *Machine, p: g.Place) !g.Place {
         const home = s.homes[@backingInt(p.local)];
         const root: g.Place = switch (home) {
             .frame => |slot| slot,
@@ -115,28 +115,20 @@ const Machine = struct {
         return .{ .local = root.local, .path = .{ .start = start, .len = n } };
     }
 
-    fn operand(s: *Machine, op: g.Operand) !g.Operand {
-        return switch (op) {
-            .copy => |p| .{ .copy = try s.place(p) },
-            .move => |p| .{ .move = try s.place(p) },
-            .constant => op,
-        };
-    }
-
     /// Where they are used: to read one can take a statement of its own.
     fn all(s: *Machine, r: g.Range) !void {
-        for (s.b.operands[r.start..][0..r.len], r.start..) |op, i| s.operands.items[i] = try s.operand(op);
+        for (s.b.operands[r.start..][0..r.len], r.start..) |op, i| s.operands.items[i] = try op.at(s);
     }
 
     fn value(s: *Machine, v: g.Rvalue) !g.Rvalue {
         var out = v;
         switch (out) {
-            .use => |*x| x.* = try s.operand(x.*),
-            inline .repeat, .cast, .unary => |*x| x.value = try s.operand(x.value),
+            .use => |*x| x.* = try x.at(s),
+            inline .repeat, .cast, .unary => |*x| x.value = try x.value.at(s),
             inline .ref, .raw_ref => |*x| x.place = try s.place(x.place),
             inline .binary, .checked, .unchecked => |*x| {
-                x.lhs = try s.operand(x.lhs);
-                x.rhs = try s.operand(x.rhs);
+                x.lhs = try x.lhs.at(s);
+                x.rhs = try x.rhs.at(s);
             },
             .discriminant => |*x| x.* = try s.place(x.*),
             .aggregate => |x| try s.all(x.fields),
@@ -161,12 +153,12 @@ const Machine = struct {
                 .{ .set_discriminant = .{ .place = try s.place(x.place), .variant = x.variant } },
                 o,
             ),
-            .assume => |op| try s.emit(.{ .assume = try s.operand(op) }, o),
+            .assume => |op| try s.emit(.{ .assume = try op.at(s) }, o),
             .copy_nonoverlapping => |x| try s.emit(
                 .{ .copy_nonoverlapping = .{
-                    .from = try s.operand(x.from),
-                    .to = try s.operand(x.to),
-                    .count = try s.operand(x.count),
+                    .from = try x.from.at(s),
+                    .to = try x.to.at(s),
+                    .count = try x.count.at(s),
                 } },
                 o,
             ),
@@ -225,13 +217,13 @@ const Machine = struct {
         switch (out) {
             .goto => |*x| x.* = relocated(x.*),
             .switch_int => |*x| {
-                x.value = try s.operand(x.value);
+                x.value = try x.value.at(s);
                 if (x.otherwise) |to| x.otherwise = relocated(to);
             },
             .return_, .canceled => {
                 if (s.answer) |answer| {
                     const value_: ?g.Operand = if (answer.carries.returned)
-                        try s.operand(.{ .move = .of(.ret) })
+                        try g.Operand.at(.{ .move = .of(.ret) }, s)
                     else
                         null;
                     try s.give(answer.returns, value_, o);
@@ -242,7 +234,7 @@ const Machine = struct {
             .yield => |x| {
                 // The function that ends the coroutine never gets here.
                 const answer = s.answer orelse return .unreachable_;
-                try s.give(answer.yields, if (answer.carries.yielded) try s.operand(x.value) else null, o);
+                try s.give(answer.yields, if (answer.carries.yielded) try x.value.at(s) else null, o);
                 try s.set(suspension, o);
                 return .return_;
             },
@@ -252,26 +244,26 @@ const Machine = struct {
                 relocateUnwind(&x.unwind);
             },
             .call => |*x| {
-                x.callee = try s.operand(x.callee);
+                x.callee = try x.callee.at(s);
                 try s.all(x.args);
                 x.dest = try s.place(x.dest);
                 if (x.target) |to| x.target = relocated(to);
                 relocateUnwind(&x.unwind);
             },
             .assert => |*x| {
-                x.cond = try s.operand(x.cond);
+                x.cond = try x.cond.at(s);
                 x.target = relocated(x.target);
                 relocateUnwind(&x.unwind);
                 switch (x.message) {
                     .bounds => |*m| {
-                        m.len = try s.operand(m.len);
-                        m.index = try s.operand(m.index);
+                        m.len = try m.len.at(s);
+                        m.index = try m.index.at(s);
                     },
                     .misaligned => |*m| {
-                        m.required = try s.operand(m.required);
-                        m.found = try s.operand(m.found);
+                        m.required = try m.required.at(s);
+                        m.found = try m.found.at(s);
                     },
-                    .invalid_enum => |*m| m.* = try s.operand(m.*),
+                    .invalid_enum => |*m| m.* = try m.at(s),
                     .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
                 }
             },

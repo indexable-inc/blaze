@@ -246,9 +246,7 @@ test "a pass that keeps only wanted bits does not lean on the bits it lets go" {
     for (0..3) |_| _ = try run(a, &f, s.settled, tree.rpo_order, a);
     try ssa.validateFunc(a, &f, null);
     // Following copies from the result to the word, a mask or the shifts must be on the way.
-    var id = f.insts.items(.lhs)[f.insts.len - 1];
-    while (f.insts.items(.op)[id] == .copy) id = f.insts.items(.lhs)[id];
-    const last = f.insts.items(.op)[id];
+    const last = f.insts.items(.op)[f.original(f.insts.items(.lhs)[f.insts.len - 1])];
     try t.expect(last == .bit_and or last == .lsr);
 }
 

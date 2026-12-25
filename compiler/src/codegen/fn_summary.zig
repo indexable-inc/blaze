@@ -4,8 +4,11 @@
 //! Check caller reuse and invalidation with `zig build test -Dfilter=fn_summary`.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
+const file_hash = @import("../store/file_hash.zig");
 const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
 const ssa = @import("../ir/ssa/mod.zig");
+const put = file_hash.add;
+const finish = file_hash.finish;
 const Blake3 = std.crypto.hash.Blake3;
 const meta = std.meta;
 const testing = std.testing;
@@ -39,19 +42,6 @@ pub const FnSummary = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(FnSummary) == 56);
-}
-
-fn finish(h: *Blake3) [32]u8 {
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-    return digest;
-}
-
-fn put(h: *Blake3, bytes: []const u8) void {
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, bytes.len, .little);
-    h.update(&len);
-    h.update(bytes);
 }
 
 fn physicalAbi(h: *Blake3, f: *const ssa.Function) void {

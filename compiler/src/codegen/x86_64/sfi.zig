@@ -12,60 +12,42 @@ pub const Ixtv1Summary = verify_packet.PacketSummary;
 
 const Packet = struct {
     const regs = [_]u16{ 7, 6, 2, 1, 8, 9 };
-    const Reader = struct {
-        rest: []const u8,
+    const Reader = verify_packet.Reader;
 
-        fn take(r: *Reader, n: usize) ![]const u8 {
-            if (n > r.rest.len) return error.Truncated;
-            const bytes = r.rest[0..n];
-            r.rest = r.rest[n..];
-            return bytes;
-        }
-
-        fn get(r: *Reader, comptime T: type) !T {
-            const n = @sizeOf(T);
-            return mem.readInt(T, (try r.take(n))[0..n], .little);
-        }
-
-        fn args(r: *Reader) !void {
-            _ = try r.take(2 * @as(usize, try r.get(u8)));
-        }
-
-        fn graph(r: *Reader) !u16 {
-            const count = try r.get(u16);
-            if (count == 0) return error.MissingEntry;
-            for (0..count) |b| {
-                const header = try r.take(5);
-                if (mem.readInt(u16, header[0..2], .little) != b) return error.BadBlock;
-                if (header[2] > 1) return error.BadLoopMarker;
-                const n = try r.get(u16);
-                for (0..n) |_| {
-                    const inst = try r.take(16);
-                    if (inst[0] > 16) return error.BadOpcode;
-                    if (inst[0] == 9 and (inst[7] & 14) > 10) return error.BadComparison;
-                }
-                switch (try r.get(u8)) {
-                    0 => _ = try r.take(2),
-                    1 => {
-                        if (try r.get(u16) >= count) return error.BadTarget;
-                        try r.args();
-                    },
-                    2 => {
-                        _ = try r.take(2);
-                        if (try r.get(u16) >= count or try r.get(u16) >= count) return error.BadTarget;
-                        try r.args();
-                        try r.args();
-                    },
-                    3 => {
-                        _ = try r.take(4);
-                        _ = try r.take(10 * @as(usize, try r.get(u16)));
-                    },
-                    else => return error.BadTerminator,
-                }
+    fn graph(r: *Reader) !u16 {
+        const count = try r.get(u16);
+        if (count == 0) return error.MissingEntry;
+        for (0..count) |b| {
+            const header = try r.take(5);
+            if (mem.readInt(u16, header[0..2], .little) != b) return error.BadBlock;
+            if (header[2] > 1) return error.BadLoopMarker;
+            const n = try r.get(u16);
+            for (0..n) |_| {
+                const inst = try r.take(16);
+                if (inst[0] > 16) return error.BadOpcode;
+                if (inst[0] == 9 and (inst[7] & 14) > 10) return error.BadComparison;
             }
-            return count;
+            switch (try r.get(u8)) {
+                0 => _ = try r.take(2),
+                1 => {
+                    if (try r.get(u16) >= count) return error.BadTarget;
+                    try r.args();
+                },
+                2 => {
+                    _ = try r.take(2);
+                    if (try r.get(u16) >= count or try r.get(u16) >= count) return error.BadTarget;
+                    try r.args();
+                    try r.args();
+                },
+                3 => {
+                    _ = try r.take(4);
+                    _ = try r.take(10 * @as(usize, try r.get(u16)));
+                },
+                else => return error.BadTerminator,
+            }
         }
-    };
+        return count;
+    }
 
     const Interval = struct {
         id: u16,
@@ -104,8 +86,8 @@ pub fn emitIxtv1Packet(
     const template = try verify_packet.emitFromSsa(gpa, pre_fn, post_fn, &.{}, frame_size);
     defer gpa.free(template);
     var r = Packet.Reader{ .rest = template[12..] };
-    _ = try r.graph();
-    _ = try r.graph();
+    _ = try Packet.graph(&r);
+    _ = try Packet.graph(&r);
     const n = try r.get(u16);
     const table = template.len - r.rest.len;
     const live = try gpa.alloc(Packet.Interval, n);
@@ -192,8 +174,8 @@ pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
         .flags = FLAGS_STRICT_SFI,
         .pre_entry = try r.get(u16),
         .post_entry = try r.get(u16),
-        .pre_blocks = try r.graph(),
-        .post_blocks = try r.graph(),
+        .pre_blocks = try Packet.graph(&r),
+        .post_blocks = try Packet.graph(&r),
         .alloc_count = try r.get(u16),
         .saved_count = 0,
         .frame_size = 0,
