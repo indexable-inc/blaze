@@ -3,7 +3,7 @@
 use crate::{Body,Beard,Hair,Hat,Material,Part,shape::Model};
 use math::Vec3;
 
-pub const MAX: usize = 26;
+pub const MAX: usize = 30;
 
 type Point = [i16;3];
 type Cut<'a,F>(model:&'a mut Model<F>, head:Vec3, front:Vec3, side:Vec3, up:Vec3, color:crate::Color, scale:f64)
@@ -27,7 +27,7 @@ impl<F:FnMut(Part)> Model<F> {
             // hat both leave the gathered ends visible from the stern.
             cut.lock([-65,0,5],[-87,0,-73],52.0,19.0,0.79);
             for s in [-1,1] {
-                cut.lock([3,77*s,24],[-73,91*s,2],22.0,4.0,1.15);
+                cut.lock([7,72*s,24],[-65,77*s,2],26.0,13.0,1.15);
             }
         }
         if body.style==Hair::Braid { cut.plait(); }
@@ -50,7 +50,7 @@ impl<F:FnMut(Part)> Cut<'_,F> {
 
     fn wave(mut self, root:Point, crest:Point, tip:Point, r:f64, tone:f64) {
         self.lock(root,crest,r*0.86,r,tone);
-        self.lock(crest,tip,r,r*0.13,tone);
+        self.lock(crest,tip,r,r*0.44,tone);
     }
 
     fn frame(mut self, beard:Beard) {
@@ -58,50 +58,54 @@ impl<F:FnMut(Part)> Cut<'_,F> {
         for s in [-1,1] {
             // Brows, temple, hair behind the ear and two overlapping
             // tufts at the nape. Keep the cheek clear above the beard.
-            self.lock([99,14*s,21],[80,53*s,24+s],6.6,3.0,0.69);
-            self.lock([42,75*s,36],[30,74*s,-29],21.0,5.0,0.83);
-            self.lock([-37,72*s,40],[-64,85*s,-59],33.0,6.0,1.08);
-            self.lock([-77,39*s,37],[-103,58*s,-91],42.0,5.0,0.86);
+            self.lock([99,16*s,25+s],[79,52*s,20],5.8,3.3,0.84);
+            self.lock([37,72*s,39],[27,69*s,-27],29.0,13.0,0.89);
+            self.lock([-32,62*s,34],[-49,59*s,-48],46.0,24.0,1.08);
+            self.lock([-78,38*s,35],[-92,39*s,-71],45.0,20.0,0.86);
 
             if beard!=Beard::None {
-                self.lock([89,8*s,-33],[70,42*s,-48],10.5,4.0,0.84);
+                self.lock([88,9*s,-33],[72,40*s,-42],9.3,6.0,0.94);
             }
             if beard==Beard::Moustache {
                 self.lock([73,35*s,-43],[76,61*s,-32],7.0,1.7,1.05);
             } else if beard!=Beard::None {
-                self.lock([29,69*s,-20],[55,47*s,-83],12.0,20.0,0.72);
-                let end = if pointed { [53,15*s,-131] } else { [53,6*s,-104] };
-                self.lock([58,40*s,-70],end,21.0,8.0,1.07);
+                // A continuous dark jaw under the brighter cheek tufts.
+                self.lock([10,66*s,-26],[22,51*s,-70],17.0,24.0,0.81);
+                self.lock([35,65*s,-25],[54,42*s,-73],17.0,22.0,1.02);
+                self.lock([34,43*s,-64],[46,8*s,-85],29.0,25.0,0.76);
+                let end = if pointed { [53,15*s,-123] } else { [54,12*s,-89] };
+                self.lock([64,39*s,-56],end,16.0,15.0,1.08);
             }
         }
         if pointed {
-            self.lock([70,0,-85],[67,-4,-159],25.0,3.5,0.94);
+            self.lock([66,0,-87],[67,-4,-145],28.0,8.0,0.94);
         } else if beard==Beard::Short {
-            self.lock([73,0,-78],[50,1,-116],21.0,6.0,0.87);
+            self.lock([70,0,-81],[56,1,-99],24.0,14.0,0.98);
         }
     }
 
     // A broken part above the right eye. A short fringe curls against
     // the direction of the three broad locks swept over the crown.
     fn swept(mut self) {
-        self.wave([66,-36,88],[85,13,109],[30,111,99],32.0,1.28);
-        self.wave([38,-49,111],[20,23,139],[-78,94,134],33.0,1.05);
-        self.wave([-19,-44,121],[-59,15,135],[-152,34,77],34.0,1.38);
-        self.wave([74,-20,91],[82,-54,77],[44,-107,31],26.0,1.09);
-        self.lock([88,-7,85],[101,29,38],19.0,2.5,1.46);
-        self.lock([19,86,68],[-105,95,39],30.0,4.2,1.24);
-        self.lock([6,-80,86],[-124,-76,66],32.0,5.0,0.94);
+        self.wave([55,-40,74],[78,6,92],[54,76,59],40.0,1.15);
+        self.wave([36,-41,101],[21,33,124],[-58,75,88],43.0,1.02);
+        self.wave([-6,-43,115],[-60,15,127],[-107,38,64],42.0,1.17);
+        self.wave([66,-12,87],[71,-52,75],[21,-89,43],34.0,1.08);
+        self.lock([92,-12,89],[94,38,48],21.0,7.0,1.33);
+        for s in [-1,1] {
+            self.lock([20,74*s,65],[-85,75*s,23],41.0,18.0,1.15);
+        }
     }
 
     fn quiff(mut self) {
         self.wave([83,7,77],[77,13,158],[-68,54,147],36.0,1.35);
         self.wave([73,-39,70],[61,-43,141],[-82,-26,125],33.0,1.03);
         self.wave([68,52,70],[36,72,108],[-108,66,83],31.0,1.17);
-        self.lock([61,-59,92],[-113,-67,74],33.0,6.0,1.25);
-        self.lock([-28,1,116],[-141,-11,60],40.0,4.0,0.92);
+        self.lock([58,-55,92],[-97,-60,74],33.0,15.0,1.25);
+        self.lock([-28,1,116],[-124,-11,60],40.0,18.0,0.92);
         self.lock([92,4,86],[110,-27,65],13.0,2.0,1.48);
         for s in [-1,1] {
-            self.lock([39,76*s,54],[-99,89*s,29],25.0,3.0,1.14);
+            self.lock([39,76*s,54],[-88,72*s,29],30.0,13.0,1.14);
         }
     }
 
