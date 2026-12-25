@@ -779,13 +779,28 @@ pub fn For(comptime Isa: type) type {
             return if (offset >> 24 != 0) offset else null;
         }
 
-        /// SSE2 widens with a zero vector and counts bits with broadcast masks.
+        /// SSE2 widens with a zero vector and counts bits or masks byte shifts with broadcast masks.
         /// Neither can supply an address or stand in for a missing vector load.
         fn reductionConstant(c: *const Self, r: u8, bits: u64) bool {
             if (!c.in.abi.x86 or r < FP or r >= FLAGS or !c.inlineCall(c.first)) return false;
-            return switch (ssa.VectorOp.decode(c.aux[c.first]) orelse return false) {
+            const op = ssa.VectorOp.decode(c.aux[c.first]) orelse return false;
+            return switch (op) {
                 .sum, .vsum_u8x16, .vsum_u32x4 => bits == 0,
                 .vpopcnt128, .vcnt128 => bits == 0 or bits == 0x5555_5555 or bits == 0x3333_3333 or bits == 0x0f0f_0f0f,
+                .vshli, .vshri, .vroli => if (ssa.VectorOp.turn(c.aux[c.first])) |t| blk: {
+                    if (t.width != 8) break :blk false;
+                    const lane: u8 = if (op == .vshri)
+                        @as(u8, 0xff) >> @intCast(t.by)
+                    else
+                        @truncate(@as(u16, 0xff) << @intCast(t.by));
+                    break :blk bits == @as(u32, lane) * 0x0101_0101;
+                } else false,
+                .vsari => if (ssa.VectorOp.turn(c.aux[c.first])) |t|
+                    t.width == 8 and t.by == 7 and bits == 0
+                else
+                    false,
+                .vshl_u8x16 => bits == 0xf0f0_f0f0 or bits == 0xfcfc_fcfc or bits == 0xfefe_fefe,
+                .vshr_u8x16 => bits == 0x0f0f_0f0f or bits == 0x3f3f_3f3f or bits == 0x7f7f_7f7f,
                 else => false,
             };
         }

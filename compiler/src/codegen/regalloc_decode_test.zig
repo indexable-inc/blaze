@@ -578,10 +578,7 @@ fn neonOnly(op: ssa.VectorOp) bool {
         .vpairs_u16x8,
         .vpairs_u32x4,
         => true,
-        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or
-            op.immediate() and op != .vwindow or
-            op.shifts() != null or
-            op.sources() != null,
+        else => op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128) or op.sources() != null,
     };
 }
 
@@ -818,7 +815,7 @@ fn Planter(comptime D: type) type {
                 if (s.shared) {
                     self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
                 } else if (s.kind == .load and s.base != check.NO) private = s.base;
-                if (s.order == .arith and s.a >= FP and s.a != s.b and s.b < 64) {
+                if (s.order == .arith and (s.a >= FP or s.b == 1) and s.a != s.b and s.b < 64) {
                     self.plant(in, .{ .isa = isa, .at = pos });
                 }
                 if (self.words and s.kind == .store and s.width == 8 and s.base != SP) {
@@ -862,8 +859,8 @@ test "the allocation check reads every instruction and the order of every lane o
                 debug.print("{t}: {t}\n", .{ op, err });
                 continue;
             };
-            // On x86-64 a shift of each input makes a window, and what joins them has no order.
-            const ordered = op.ordered() and !(op == .vwindow and isa == 1);
+            // On x86-64 a window shifts each input, and narrow per-lane shifts blend with masks.
+            const ordered = op.ordered() and !((op == .vwindow or (op.shifts() orelse 8) < 8) and isa == 1);
             if (planter.unread == 0 and (!ordered or planter.refused != 0 and planter.missed == 0)) continue;
             bad += 1;
             debug.print("{t}: {d} instructions unread, {d} exchanged inputs pass\n", .{
