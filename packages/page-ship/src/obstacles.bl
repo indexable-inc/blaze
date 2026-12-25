@@ -131,17 +131,24 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
             else { dy.abs()-b.beam>dx.abs()-b.half };
         let (first,second) = if across { (c,a) } else { (a,c) };
         let candidate = support(from,first);
-        // A head-on move can be entirely consumed by the normal. Use
-        // the remaining step to reach a nearby corner along this face.
+        // A head-on stride can be entirely consumed by the normal.
+        // Walk along the face even when its corner is several strides
+        // away. The cursor pulls back towards the old line each frame,
+        // so a small reverse tangent must not undo the previous step.
         let turn = [a[0],c[1]];
         let advancing = if across { (turn[0]-old[0])*(candidate[0]-old[0])>=0.0 }
             else { (turn[1]-old[1])*(candidate[1]-old[1])>=0.0 };
         let touching = if across { (dy.abs()-b.beam).abs()<1e-5 } else { (dx.abs()-b.half).abs()<1e-5 };
-        p = if !corner && touching && advancing {
-            let step = (u-old[0])*(u-old[0])+(v-old[1])*(v-old[1]);
+        p = if !corner && touching {
+            let (normal,tangent) = if across { (v-old[1],u-old[0]) } else { (u-old[0],v-old[1]) };
+            let step = normal*normal+tangent*tangent;
             let x = turn[0]-old[0];
             let y = turn[1]-old[1];
-            if x*x+y*y<=step { support(from,turn) } else { candidate }
+            if normal.abs()>tangent.abs() && (!advancing || tangent.abs()<1e-7) {
+                let k = math::sqrt(step/(x*x+y*y)).min(1.0);
+                support(from,[old[0]+x*k,old[1]+y*k])
+            } else if advancing && x*x+y*y<=step { support(from,turn) }
+            else { candidate }
         } else { candidate };
         if contact(p[0],p[1],z).is_none() { break; }
         let q = support(from,second);
