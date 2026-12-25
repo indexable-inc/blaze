@@ -118,6 +118,52 @@ test a_step_can_cross_a_fall_with_both_endpoints_clear {
     }
 }
 
+test a_free_or_worked_fall_clears_the_next_sailors_sleeves {
+    // The two files alternate. An unloaded fall used to pass through
+    // the next shoulder even though both torsos cleared the line.
+    let spots = crate::deck::spots(13);
+    for (a,b) in spots.clone().zip(spots.skip(2)) {
+        for (spot,next) in [(a,b),(b,a)] {
+            for tick in 0..8 {
+                let time = tick as f64/(8.0*crate::pose::equipment::HAUL_RATE);
+                let station = |spot,arriving| {
+                    let mut q = Sailor { slot:13,activity:13,spot,time,..Sailor::default() };
+                    q.body.height = figure::HEIGHT*1.05;
+                    q.path.arrive(spot);
+                    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                    let mut pose = Pose { ready:arriving,..Pose::default() };
+                    pose.advance(q,spot,0.0,1.0/60.0,rig);
+                    (q,rig,pose.frame)
+                };
+                let (neighbor,body,frame) = station(next,false);
+                for free in [true,false] {
+                    let (q,mut rig,pose) = station(spot,free);
+                    assert_eq!(pose.tangent==[Vec3::ZERO;2],free);
+                    let mut buf = [[0.0;16];crate::body::LIMIT];
+                    rig.draw(mut buf,q,pose,figure::HairPose::default());
+                    let line = buf.get(rig.count-2..rig.count).unwrap();
+                    let mut sleeves = 0;
+                    figure::parts(neighbor.body,neighbor.clothing,frame,true,|part| {
+                        if let figure::Material::Sleeve(_) = part.kind {
+                            sleeves += 1;
+                            let start = body.origin+body.direction(part.a);
+                            let end_arm = body.origin+body.direction(part.b);
+                            for &span in line {
+                                let (t,_,arm,rope) = math::closest_points_segment_segment(
+                                    start,end_arm,end(span,0),end(span,4));
+                                let radius = part.r+(part.s-part.r)*t;
+                                assert!((arm-rope).length()>=radius+span[3] as f64,
+                                    "fall {spot} crosses sleeve at {next}, phase {tick}, free {free}");
+                            }
+                        }
+                    });
+                    assert_eq!(sleeves,2);
+                }
+            }
+        }
+    }
+}
+
 test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
     use crate::{body::LIMIT,deck,watch::PUMP};
     for job in [13,PUMP] {
