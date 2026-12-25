@@ -9,6 +9,17 @@ fn frame(state: &mut State, id: u32, t: f64) -> std::string::String {
 }
 
 #[test]
+fn the_permission_clause_keeps_its_guide_link_while_switches_change() {
+    let mut state = new();
+    for grants in 0..16 {
+        state.grants = grants;
+        let html = frame(mut state, 30, 1.0);
+        let guide = r#"<a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a>"#;
+        assert_eq!(html.matches(guide).count(), (grants != 0) as usize);
+    }
+}
+
+#[test]
 fn permission_text_and_switches_change_together() {
     let mut state = new();
     let s = frame(mut state, 30, 0.0);
