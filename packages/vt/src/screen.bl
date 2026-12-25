@@ -8,7 +8,7 @@
 //! outlives its last cell. The tables are per screen, so a row moved anywhere in its screen
 //! (scroll, reflow) keeps its ids as they are.
 
-use core::hash::{Hash, Hasher};
+use core::hash::BuildHasher;
 
 use blaze_own::planted::Planted;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec, replace_linear};
@@ -67,13 +67,20 @@ fn screen_index(id: u32) -> usize {
     usize::try_from(id).unwrap_or(usize::MAX)
 }
 
-/// FNV-1a over what `Hash` writes: the styles table's hash (no seed is needed: a style's bytes
-/// come from SGR parameters, at most 65535 live).
+/// Distinguish an unset colour, palette black and RGB black without hashing
+/// a machine-sized discriminant separately from each colour's components.
+fn color_key(color: Color) -> u32 {
+    match color {
+        Color::None => 0,
+        Color::Palette(i) => u32::from_le_bytes([i, 0, 0, 1]),
+        Color::Rgb(rgb) => u32::from_le_bytes([rgb.r, rgb.g, rgb.b, 2]),
+    }
+}
+
 fn style_hash(s: &Style) -> usize {
-    let mut h = blaze_hash::Fnv1a64::new();
-    s.hash(&mut h);
+    let key = (color_key(s.fg), color_key(s.bg), color_key(s.underline_color), s.flags);
     // Only low bits participate in probing (at most 2^17 slots for u16 IDs).
-    let [a, b, c, d, ..] = h.finish().to_le_bytes();
+    let [a, b, c, d, ..] = blaze_hash::FixedState.hash_one(key).to_le_bytes();
     screen_index(u32::from_le_bytes([a, b, c, d]))
 }
 
