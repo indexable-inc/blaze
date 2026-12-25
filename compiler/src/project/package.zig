@@ -440,6 +440,7 @@ pub fn fetchMissing(a: A, io: Io, dir: S, o: graph.Options, w: *Io.Writer) !void
     const corpus = @import("../rust/package/corpus.zig");
     var env = try os_fast.environment(a);
     try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("LC_ALL", "C");
     var said = false;
     while (true) {
         var cache = try registry(a, io, null);
@@ -499,6 +500,7 @@ pub fn lock(a: A, io: Io, dir: S, w: *Io.Writer) !void {
         cache = try registry(a, io, null);
         var env = try os_fast.environment(a);
         try env.put("GIT_TERMINAL_PROMPT", "0");
+        try env.put("LC_ALL", "C");
         cache.download = .{ .allocator = general, .log = w, .env = &env };
         try graph.updateLock(a, &cache, dir);
     };

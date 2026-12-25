@@ -124,22 +124,39 @@ pub const Vendor = struct {
         };
     }
 
-    pub fn github(v: *Vendor, name: S, spec: S) !S {
-        const parsed = try remote.parseRemoteSpec(spec) orelse return error.InvalidRemoteSpec;
-        if (!remote.isCommit(parsed.ref) or parsed.subpath.len != 0) return error.InvalidRemoteSpec;
-        const folder = try std.fmt.allocPrint(v.a, "{s}-{s}", .{ name, parsed.ref });
-        const path = if (v.folders.contains(folder)) try fs.path.join(v.a, &.{ v.root, folder }) else blk: {
-            if (v.cache.home) |home| {
-                if (try remote.cached(v.a, v.cache.io, home, parsed)) |dir| break :blk dir;
-                if (v.cache.download) |d| {
-                    break :blk (try remote.checkout(v.a, v.cache.io, d.env, home, parsed, d.log)).path;
-                }
-            }
-            v.cache.clash = try std.fmt.allocPrint(v.a, "place {s} in vendor/{s} or run blaze lock", .{ spec, folder });
-            return error.MissingRegistrySource;
+    pub fn git(v: *Vendor, name: S, spec: S) !S {
+        const target: struct { url: S, commit: S } = if (mem.startsWith(u8, spec, "github:")) blk: {
+            const parsed = try remote.parseRemoteSpec(spec) orelse return error.InvalidRemoteSpec;
+            if (!remote.isCommit(parsed.ref) or parsed.subpath.len != 0) return error.InvalidRemoteSpec;
+            break :blk .{
+                .url = try std.fmt.allocPrint(v.a, "https://github.com/{s}/{s}", .{ parsed.owner, parsed.repo }),
+                .commit = parsed.ref,
+            };
+        } else blk: {
+            const parsed = @import("package_source.zig").Source.parse(spec) catch return error.InvalidRemoteSpec;
+            const g = if (parsed) |s| switch (s) {
+                .git => |g| g,
+                else => return error.InvalidRemoteSpec,
+            } else return error.InvalidRemoteSpec;
+            if (!remote.isGitCommit(g.commit)) return error.InvalidRemoteSpec;
+            break :blk .{ .url = g.url, .commit = g.commit };
         };
-        if (!mem.eql(u8, (try v.cache.local(path)).name, name)) return error.RegistryMismatch;
-        return path;
+        const folder = try std.fmt.allocPrint(v.a, "{s}-{s}", .{ name, target.commit });
+        if (v.folders.contains(folder)) {
+            const dir = try fs.path.join(v.a, &.{ v.root, folder });
+            if (!mem.eql(u8, (try v.cache.local(dir)).name, name)) return error.RegistryMismatch;
+            return dir;
+        }
+        return v.cache.resolveGit(target.url, target.commit, name, "", "*") catch |err| switch (err) {
+            error.MissingGitHome, error.MissingRegistrySource => {
+                v.cache.clash = try std.fmt.allocPrint(v.a, "place {s} in vendor/{s} or run blaze lock", .{
+                    spec,
+                    folder,
+                });
+                return error.MissingRegistrySource;
+            },
+            else => return err,
+        };
     }
 
     pub fn newest(v: *Vendor, name: S, range: S) !?S {
