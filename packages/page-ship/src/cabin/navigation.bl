@@ -2,13 +2,23 @@
 //! skylight share the same eight points. Distances are in metres.
 use super::*;
 
+// The same solids cast shadows in ship space as the lanterns swing.
+pub const TOP: Aabb3 = Aabb3::new(Vec3::new(-19.15,-1.24,2.20),Vec3::new(-17.60,1.24,2.32));
+pub const CHART: Aabb3 = Aabb3::new(Vec3::new(-18.98,-0.87,TOP.hi.z),Vec3::new(-17.78,0.87,2.329));
+pub const INKSTAND: Aabb3 = Aabb3::new(Vec3::new(-19.06,-1.06,TOP.hi.z),Vec3::new(-18.79,-0.92,2.43));
+pub const LID: Aabb3 = Aabb3::new(Vec3::new(-19.07,-1.075,2.425),Vec3::new(-18.78,-0.905,2.45));
+pub const LEDGER: Aabb3 = Aabb3::new(Vec3::new(-18.61,0.92,TOP.hi.z),Vec3::new(-18.10,1.18,2.385));
+pub const LOG: Aabb3 = Aabb3::new(Vec3::new(-18.58,0.93,LEDGER.hi.z),Vec3::new(-18.16,1.16,2.44));
+pub const HINGE: Vec3 = Vec3::new(-17.93,0.55,CHART.hi.z);
+pub const ARMS: [Vec3;2] = [Vec3::new(-0.36,-0.245,-0.018),Vec3::new(-0.13,-0.415,-0.018)];
+
 const TABLE: &[(Point,Point,Finish)] = &[
-    ([-19.15,-1.24,2.20],[-17.60,1.24,2.32],OAK),
+    (TOP.lo.to_array(),TOP.hi.to_array(),OAK),
     ([-19.17,-1.25,2.26],[-19.11,1.25,2.35],BEAM),
     ([-17.64,-1.25,2.26],[-17.58,1.25,2.35],BEAM),
-    ([-18.98,-0.87,2.32],[-17.78,0.87,2.329],LINEN),
-    ([-19.06,-1.06,2.32],[-18.79,-0.92,2.43],INK),
-    ([-19.07,-1.075,2.425],[-18.78,-0.905,2.45],BRASS),
+    (CHART.lo.to_array(),CHART.hi.to_array(),LINEN),
+    (INKSTAND.lo.to_array(),INKSTAND.hi.to_array(),INK),
+    (LID.lo.to_array(),LID.hi.to_array(),BRASS),
     ([-17.37,-0.99,1.47],[-15.16,0.99,1.484],RED),
     ([-17.26,-0.89,1.484],[-15.27,0.89,1.489],LINEN),
     ([-17.22,-0.85,1.489],[-15.31,0.85,1.494],TEAL),
@@ -103,17 +113,16 @@ impl Mesh<'_> {
             }
         }
         // The hinge and both tips rest on the chart.
-        let hinge = Vec3::new(-17.93,0.55,2.329);
-        self.turn(hinge,Z,X,8,PIN);
-        for axis in [X*(-0.36)-Y*0.245,X*(-0.13)-Y*0.415] {
-            self.turn(hinge+Z*0.018,axis-Z*0.018,Z,6,DIVIDER);
+        self.turn(HINGE,Z,X,8,PIN);
+        for axis in ARMS {
+            self.turn(HINGE-Z*axis.z,axis,Z,6,DIVIDER);
         }
     }
 
     fn navigation(mut self) {
         for &(lo,hi,finish) in TABLE { self.board(lo,hi,finish); }
-        self.folio([-18.61,0.92,2.32],[-18.10,1.18,2.385],RED);
-        self.folio([-18.58,0.93,2.385],[-18.16,1.16,2.44],TEAL);
+        self.folio(LEDGER.lo.to_array(),LEDGER.hi.to_array(),RED);
+        self.folio(LOG.lo.to_array(),LOG.hi.to_array(),TEAL);
         // Framed table with a retaining edge, foot rails and shoes.
         for y in [-1.06,1.06] {
             for x in [-18.965,-17.775] {
@@ -130,5 +139,22 @@ impl Mesh<'_> {
         self.chart();
         self.timepiece();
         self.turn(Vec3::new(-15.88,2.935,2.435),X,Z,8,GLASS);
+    }
+}
+
+#[test]
+fn chart_instruments_rest_on_their_shadow_receivers() {
+    assert_eq!(LEDGER.hi.z,LOG.lo.z);
+    assert_eq!(HINGE.z,CHART.hi.z);
+    for item in [CHART,LEDGER,INKSTAND] {
+        assert_eq!(item.lo.z,TOP.hi.z);
+        assert!(item.lo.x>=TOP.lo.x && item.hi.x<=TOP.hi.x);
+        assert!(item.lo.y>=TOP.lo.y && item.hi.y<=TOP.hi.y);
+    }
+    for arm in ARMS {
+        let tip = HINGE-Z*arm.z+arm.normalized().unwrap()*DIVIDER.last().unwrap().0;
+        assert!((tip.z-CHART.hi.z).abs()<0.0001);
+        assert!(tip.x>CHART.lo.x && tip.x<CHART.hi.x);
+        assert!(tip.y>CHART.lo.y && tip.y<CHART.hi.y);
     }
 }
