@@ -26,18 +26,18 @@ impl Pose {
         let contact = 0.56;
         let bias = row*contact;
         let phase = rig.origin.z/stride;
-        self.hip = 0.79+0.025*math::cos(phase*4.0*PI);
-        self.lean = 0.15;
-        self.yaw = 0.06*math::sin(phase*2.0*PI);
+        self.frame.hip = 0.79+0.025*math::cos(phase*4.0*PI);
+        self.frame.lean = 0.15;
+        self.frame.yaw = 0.06*math::sin(phase*2.0*PI);
         for i in 0..2 {
             let k = phase+0.5*i as f64;
             let (foot,heel) = step(k,stride,contact);
             let (hand,release) = step(k+0.5,stride,contact);
             let foot = up*(bias+foot)+across*(sign(i)*0.14)+inward*(0.12-0.10*heel);
             let hand = up*(3.0*row+bias+hand)+across*(sign(i)*0.18)+inward*(0.12-0.095*release);
-            self.feet[i] = rig.local_offset(foot);
-            self.hands[i] = rig.local_offset(hand);
-            self.tangent[i] = rig.local_axis(across);
+            self.frame.feet[i] = rig.local_offset(foot);
+            self.frame.hands[i] = rig.local_offset(hand);
+            self.frame.tangent[i] = rig.local_axis(across);
         }
     }
 
@@ -57,16 +57,16 @@ impl Pose {
         let reach = span*scale*1.10;
         let f = if walking { station/0.58 } else { q.time*0.51 };
         let beat = math::sin(4.0*PI*f);
-        self.hip = 0.77+0.024*beat;
-        self.lean = 0.51+0.12*beat;
-        self.yaw = 0.24*math::sin(2.0*PI*f);
+        self.frame.hip = 0.77+0.024*beat;
+        self.frame.lean = 0.51+0.12*beat;
+        self.frame.yaw = 0.24*math::sin(2.0*PI*f);
         for i in 0..2 {
             let k = f+0.5*i as f64;
             let side = sign(i);
             let (shift,heel) = if walking { step(k,0.58,0.56) } else { (0.0,0.0) };
             let y = side*0.18+shift;
             let sole = 1.0-sag(station+y,reach)+0.075*heel;
-            self.feet[i] = rig.local_offset(forward*0.12+across*y+height*sole);
+            self.frame.feet[i] = rig.local_offset(forward*0.12+across*y+height*sole);
             let hand = if walking {
                 let (offset,release) = step(k+0.5,0.58,0.56);
                 forward*0.32+across*(side*0.215+offset)+height*(1.105+0.08*release)
@@ -78,8 +78,8 @@ impl Pose {
                 let z = 1.105+reach*(0.07+0.105*math::sin(2.0*PI*u));
                 forward*x+across*along+height*z
             };
-            self.hands[i] = rig.local_offset(hand);
-            self.tangent[i] = rig.local_axis(across);
+            self.frame.hands[i] = rig.local_offset(hand);
+            self.frame.tangent[i] = rig.local_axis(across);
         }
     }
 }

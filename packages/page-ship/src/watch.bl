@@ -14,7 +14,7 @@ const YARDS: core::ops::Range<usize> = 2..13;
 
 #[derive(Clone,Copy,Default)]
 type Sailor(
-    outfit: crate::body::Outfit, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
+    body: figure::Body, clothing: figure::Clothing, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
     path: deck::Path, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3],
 )
@@ -32,6 +32,22 @@ impl Default for Watch {
 }
 
 impl Watch {
+    /// Appearance belongs to the sailor and persists when the job changes.
+    pub fn appearance(self, index:usize) -> Option<(figure::Body,figure::Clothing)> {
+        if self.n==0 { return None; }
+        let q = self.hands.get(index)?;
+        Some((q.body,q.clothing))
+    }
+
+    /// Set an initialized sailor's appearance without changing their work or pose.
+    pub fn dress(mut self, index:usize, body:figure::Body, clothing:figure::Clothing) -> bool {
+        if self.n==0 { return false; }
+        let Some(q) = self.hands.get_mut(index) else { return false; };
+        q.body = body;
+        q.clothing = clothing;
+        true
+    }
+
     fn random(mut self) -> f64 {
         self.seed = self.seed*16807%2147483647;
         self.seed as f64/2147483647.0
@@ -50,7 +66,7 @@ impl Watch {
         // The captain has a uniform. Each scrubbing spot gets a direction.
         for i in 0..40 {
             let mut q = Sailor::default();
-            q.outfit = self.outfit(i == 0);
+            (q.body,q.clothing) = self.outfit(i == 0);
             q.path.stride = self.random()*5.0;
             q.delay = self.random()*1.2;
             q.tired = self.random()*0.6;

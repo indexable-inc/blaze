@@ -38,9 +38,9 @@ impl Gait {
         } else { 0.0 };
         let path = forward*math::sqrt((1.0-grade*grade).max(0.0))+Vec3::new(0.0,0.0,grade);
         let bob = cos(self.step*TAU*2.0);
-        pose.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
-        pose.lean = 0.085+0.155*run+0.14*grade.abs()-(0.018+0.017*run)*bob;
-        pose.yaw = -0.075*sin(self.step*TAU);
+        pose.frame.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
+        pose.frame.lean = 0.085+0.155*run+0.14*grade.abs()-(0.018+0.017*run)*bob;
+        pose.frame.yaw = -0.075*sin(self.step*TAU);
         for i in 0..2 {
             let side = sign(i);
             let k = cycle(self.step+i as f64*0.5);
@@ -58,11 +58,11 @@ impl Gait {
                 self.planted[i] = None;
                 foot
             };
-            pose.feet[i] = rig.local_offset(at-rig.origin);
+            pose.frame.feet[i] = rig.local_offset(at-rig.origin);
             let a = cos(k*TAU+0.46);
             let swing = 0.20+0.10*run;
             let high = 0.865+0.205*run;
-            pose.hands[i] = Vec3::new(0.10-a*swing,side*(0.23+0.035*a),high-0.055*a);
+            pose.frame.hands[i] = Vec3::new(0.10-a*swing,side*(0.23+0.035*a),high-0.055*a);
         }
     }
 }

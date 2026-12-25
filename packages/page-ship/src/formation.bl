@@ -14,6 +14,12 @@ impl Default for Formation {
 }
 
 impl Formation {
+    /// Current body-space targets of a visible sailor.
+    pub fn pose(self, index:usize) -> Option<figure::Pose> {
+        self.station(index)?;
+        Some(self.poses.get(index)?.frame)
+    }
+
     fn station(self, index: usize) -> Option<Station> { *self.stations.get(index)? }
 
     fn update(mut self, crew: Watch, dt:f64, helm:f64, up:[f64;3], scale:f64) {
@@ -25,12 +31,37 @@ impl Formation {
             let first = self.count;
             let mut rig = Rig::new(hand,math::Vec3::from_array(up),scale);
             self.poses[i].advance(hand,i,helm,dt,rig);
-            rig.draw(mut self.instances[first..],hand,self.poses[i],i==0);
+            rig.draw(mut self.instances[first..],hand,self.poses[i].frame);
             self.count += rig.count;
             let at = rig.origin.to_array().map(|v| v as f32);
             self.stations[i] = Some(Station { at, first, end:self.count });
         }
     }
+}
+
+#[test]
+fn dressing_a_sailor_preserves_assignment_and_pose() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    let up = [0.0,0.0,1.0];
+    assert!(crew.appearance(1).is_none() && frame.pose(1).is_none());
+    crew.step(0.0,24,18.0,0.606414,0.0,0.0);
+    frame.update(crew,0.0,0.0,up,1.0);
+    let pose = frame.pose(1).unwrap();
+    let slot = crew.hands[1].slot;
+    let (body,mut clothes) = crew.appearance(1).unwrap();
+    clothes.shirt = [0.02,0.10,0.33];
+    clothes.coat = true;
+    clothes.hat = figure::Hat::Tricorn;
+    assert!(!crew.dress(40,body,clothes));
+    assert!(crew.dress(1,body,clothes));
+    assert_eq!(crew.appearance(1),Some((body,clothes)));
+    frame.update(crew,0.0,0.0,up,1.0);
+    assert_eq!(crew.hands[1].slot,slot);
+    assert_eq!(frame.pose(1).unwrap(),pose);
+    let sailor = frame.station(1).unwrap();
+    let parts = frame.instances.get(sailor.first..sailor.end).unwrap();
+    assert!(parts.iter().any(|v|v[15]==-9.0));
 }
 
 #[test]
@@ -154,7 +185,7 @@ fn hands_follow_the_helm_and_the_lookout() {
             let lookout = frame.station(2).unwrap();
             let palm = frame.instances.get(lookout.first+18).unwrap();
             let rig = Rig::new(crew.hands[2],math::Vec3::from_array(up),scale);
-            let expected = rig.origin+rig.direction(frame.poses[2].hands[1])*rig.size;
+            let expected = rig.origin+rig.direction(frame.poses[2].frame.hands[1])*rig.size;
             for axis in 0..3 {
                 assert!((palm[axis] as f64-expected.to_array()[axis]).abs()<0.00001);
             }
@@ -176,7 +207,7 @@ fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
             let Some(p) = station else { continue; };
             assert_eq!(p.first,end);
             end = p.end;
-            let size = crate::body::BASE+if scale<1.29 { crate::body::DETAIL } else { 0 };
+            let size = figure::BASE+if scale<1.29 { figure::DETAIL } else { 0 };
             let extra = if id==0 {2} else {0};
             assert!((size+extra..=size+extra+2).contains(&(p.end-p.first)));
             for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {

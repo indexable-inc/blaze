@@ -24,12 +24,12 @@ fn lift(x: f64) -> f64 {
 
 impl Pose {
     fn steer(mut self, rig: Rig, helm: f64, speed: f64, t: f64) {
-        self.hip = 0.85-(rig.size-1.0)*0.24;
-        self.lean = 0.23+0.036*sin(helm*2.0);
-        self.yaw = 0.15*sin(t*0.57)+0.10*sin(helm);
+        self.frame.hip = 0.85-(rig.size-1.0)*0.24;
+        self.frame.lean = 0.23+0.036*sin(helm*2.0);
+        self.frame.yaw = 0.15*sin(t*0.57)+0.10*sin(helm);
         for i in 0..2 {
             let side = sign(i);
-            self.feet[i] = rig.local_offset(Vec3::new(0.125*side,0.205*side,0.0));
+            self.frame.feet[i] = rig.local_offset(Vec3::new(0.125*side,0.205*side,0.0));
             // Two spokes per reach. During contact the hand follows the
             // wheel exactly. Stagger releases by one spoke, with a little
             // overlap at either end. A reversal retraces the same arc.
@@ -39,8 +39,8 @@ impl Pose {
             let (s,c) = math::sin_cos(angle);
             let away = 0.105*speed*lift(release);
             let grip = Vec3::new(-13.13-away,c*0.575,5.390+s*0.575);
-            self.hands[i] = rig.local_offset(grip-rig.origin);
-            self.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
+            self.frame.hands[i] = rig.local_offset(grip-rig.origin);
+            self.frame.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
         }
     }
 }
