@@ -17,7 +17,7 @@ pub const usage =
     \\                fetched once. Either way the checksums in versus.zig must match.
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
     \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
-    \\  --tsv FILE    every number behind the table
+    \\  --tsv FILE    every number behind the table, including the measured scale
     \\  --artifacts DIR   save binaries, listings, ARM64 mnemonic counts, backward branches and row reports
     \\                    in a new directory
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
@@ -405,14 +405,37 @@ const Bench = struct {
         return dir;
     }
 
-    fn compare(b: *Bench, row: table.Row) !Result {
+    fn compare(b: *Bench, requested: table.Row) !Result {
+        var row = requested;
         const programs = [2]?S{
             if (row.ours) |ours| try b.program(ours) else null,
             if (row.rival) |rival| try b.program(rival) else null,
         };
         const ours = programs[0] orelse return .{ .row = row, .outcome = .{ .fault = if (row.ours != null and try b.has(row.ours.?)) .build else .missing }, .note = row.note };
         const theirs = programs[1] orelse return .{ .row = row, .outcome = .{ .fault = if (row.rival == null) .missing else .build }, .note = row.note };
-        const sides = b.measure(row, .{ ours, theirs }) catch |err| {
+        var trial = try b.samplePair(row, .{ ours, theirs });
+        var retry: S = "";
+        if (trial == .sides) {
+            if (retryScale(row, trial.sides)) |scale| {
+                retry = try b.d.fmt("Too short at scale {d}. Retried both at scale {d}. ", .{ row.scale, scale });
+                try b.d.note("{s}\n", .{retry});
+                row.scale = scale;
+                trial = try b.samplePair(row, .{ ours, theirs });
+            }
+        }
+        if (trial == .fault) return .{ .row = row, .outcome = trial, .note = try b.d.fmt("{s}{s}", .{ retry, row.note }) };
+        for (trial.sides, [_]S{ "Blaze", row.who }) |side, who| if (judge(side)) |fault| {
+            const work = @as(f64, @floatFromInt(side.once.cycles -| side.start.cycles)) / @as(f64, @floatFromInt(side.start.cycles));
+            const note = try b.d.fmt("{s}{s}: {d:.1} times its start, {d:.2} times the instructions for twice the input", .{ retry, who, work, grown(side) });
+            return .{ .row = row, .outcome = .{ .fault = fault }, .note = note };
+        };
+        const growth = grown(trial.sides[0]);
+        const note = if (growth > most_growth) try b.d.fmt("twice the input costs Blaze {d:.1} times the instructions. {s}", .{ growth, row.note }) else row.note;
+        return .{ .row = row, .outcome = trial, .note = try b.d.fmt("{s}{s}", .{ retry, note }) };
+    }
+
+    fn samplePair(b: *Bench, row: table.Row, programs: [2]S) !Outcome {
+        const sides = b.measure(row, programs) catch |err| {
             const fault: Fault = switch (err) {
                 // A failed build of the shared generator stops the run with the compiler's exit code.
                 error.InputBuildFailed => return error.StepFailed,
@@ -421,16 +444,9 @@ const Bench = struct {
                 error.WrongExit => .exit,
                 else => return err,
             };
-            return .{ .row = row, .outcome = .{ .fault = fault }, .note = row.note };
+            return .{ .fault = fault };
         };
-        for (sides, [_]S{ "Blaze", row.who }) |side, who| if (judge(side)) |fault| {
-            const growth = grown(side);
-            const work = @as(f64, @floatFromInt(side.once.cycles -| side.start.cycles)) / @as(f64, @floatFromInt(side.start.cycles));
-            return .{ .row = row, .outcome = .{ .fault = fault }, .note = try b.d.fmt("{s}: {d:.1} times its start, {d:.2} times the instructions for twice the input", .{ who, work, growth }) };
-        };
-        const growth = grown(sides[0]);
-        const note = if (growth > most_growth) try b.d.fmt("twice the input costs Blaze {d:.1} times the instructions. {s}", .{ growth, row.note }) else row.note;
-        return .{ .row = row, .outcome = .{ .sides = sides }, .note = note };
+        return .{ .sides = sides };
     }
 
     fn has(b: *Bench, program_: table.Program) !bool {
@@ -640,9 +656,25 @@ const Bench = struct {
     }
 };
 
+/// A short run can justify one larger trial, never a verdict. Both sides must already do
+/// enough work at twice the scale. A constant or a different workload cannot qualify.
+fn retryScale(row: table.Row, sides: [2]Side) ?u64 {
+    if (!row.same_work) return null;
+    var short = false;
+    for (sides) |side| {
+        if (grown(side) < least_growth or !enoughWork(side.start, side.twice)) return null;
+        short = short or !enoughWork(side.start, side.once);
+    }
+    return if (short) 2 * row.scale else null;
+}
+
+fn enoughWork(start: Sample, sample: Sample) bool {
+    return sample.cycles -| start.cycles >= least_work * start.cycles;
+}
+
 /// Null: the run measured its work. A program whose loop was computed while it was built, or that only starts, does not.
 fn judge(side: Side) ?Fault {
-    if (side.once.cycles -| side.start.cycles < least_work * side.start.cycles) return .short;
+    if (!enoughWork(side.start, side.once)) return .short;
     if (grown(side) < least_growth) return .flat;
     return null;
 }
@@ -784,12 +816,12 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result, code: *Code) !voi
 
 fn numbers(d: *Dev, results: []const Result) !S {
     var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(d.a, "suite\tworkload\tside\tcycles\tinstructions\tpeak_bytes\tprogram_bytes\twall_hundredths\tstart_cycles\tstart_instructions\tinstructions_for_twice\n");
+    try text.appendSlice(d.a, "suite\tworkload\tside\tcycles\tinstructions\tpeak_bytes\tprogram_bytes\twall_hundredths\tstart_cycles\tstart_instructions\tinstructions_for_twice\tscale\n");
     for (results) |result| if (result.outcome == .sides) for (result.outcome.sides, [_]S{ "Blaze", result.row.who }) |side, who| {
-        try text.appendSlice(d.a, try d.fmt("{s}\t{s}\t{s}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
+        try text.appendSlice(d.a, try d.fmt("{s}\t{s}\t{s}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
             result.row.suite,        result.row.name,         who,            side.once.cycles,  side.once.instructions,
             side.once.memory,        side.numbers.get(.size), side.once.wall, side.start.cycles, side.start.instructions,
-            side.twice.instructions,
+            side.twice.instructions, result.row.scale,
         }));
     };
     return text.items;
@@ -813,6 +845,37 @@ test "versus refuses a run that measures the start of a program or a constant" {
     try std.testing.expectEqual(.short, judge(example(10, 209, 410)));
     try std.testing.expectEqual(.flat, judge(example(10, 210, 210)));
     try std.testing.expectEqual(.short, judge(example(10, 9, 9)));
+}
+
+test "versus doubles a short comparison only when the larger input already clears both starts" {
+    const row: table.Row = .{ .suite = "suite", .name = "case", .scale = 7 };
+    const short = example(10, 209, 408);
+    const enough = example(10, 210, 410);
+    const expect = std.testing.expectEqual;
+    try expect(@as(?u64, 14), retryScale(row, .{ short, enough }));
+    try expect(@as(?u64, 14), retryScale(row, .{ enough, short }));
+    try expect(@as(?u64, 14), retryScale(row, .{ short, example(10, 110, 210) }));
+    try expect(null, retryScale(row, .{ enough, enough }));
+    try expect(null, retryScale(row, .{ short, example(10, 110, 209) }));
+    try expect(null, retryScale(row, .{ short, example(10, 210, 210) }));
+    try expect(null, retryScale(row, .{ example(10, 209, 211), enough }));
+    var other = row;
+    other.same_work = false;
+    try expect(null, retryScale(other, .{ short, enough }));
+}
+
+test "versus records the measured scale on both sides of a comparison" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    var d: Dev = .{ .a = a, .io = std.testing.io, .env = &env, .root = "", .compiler = "", .home = "" };
+    const row: table.Row = .{ .suite = "suite", .name = "case", .scale = 14 };
+    const result: Result = .{ .row = row, .outcome = .{ .sides = .{ example(10, 408, 806), example(10, 410, 810) } } };
+    var lines = r.lines(try numbers(&d, &.{result}));
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, "\tscale"));
+    for (0..2) |_| try std.testing.expect(std.mem.endsWith(u8, lines.next().?, "\t14"));
+    try std.testing.expect(lines.next() == null);
 }
 
 test "versus wins only with less of everything and never with a missing side" {
