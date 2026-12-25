@@ -217,14 +217,18 @@ impl<F:FnMut(Part)> Model<F> {
             self.limb(cap,cap+crown*0.032-look*0.022,HEAD*0.097,HEAD*0.086,o.cap,look,1.08,Material::Fold);
             self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,HEAD*0.026,HEAD*0.014,o.cap);
         } else if o.hat == Hat::None {
-            // At a distance the scalp takes the silhouette of the locks.
-            // Up close it sits inside them, leaving the swept tips visible.
-            let (top,back,r,s) = if self.close { (0.058,0.008,0.078,0.059) }
-                else { (0.067,0.030,0.083,0.078) };
-            self.limb(head+crown*top,head+crown*0.083-look*back,
+            // Cover the temples even where two locks part. The close
+            // crown sits lower, leaving the silhouette to the loose tips.
+            let (root,tip,r,s) = if self.close {
+                (head+crown*0.054-look*0.006,head+crown*0.071-look*0.015,0.090,0.077)
+            } else {
+                (head+crown*0.067,head+crown*0.083-look*0.030,0.083,0.078)
+            };
+            self.limb(root,tip,
                 HEAD*r,HEAD*s,body.hair,look,1.12,Material::Hair);
+            let occiput = if self.close { 0.068 } else { 0.063 };
             self.limb(head-look*0.064+crown*0.025,nape-look*0.072,
-                HEAD*0.063,HEAD*0.035,body.hair,ear,1.18,Material::Hair);
+                HEAD*occiput,HEAD*0.035,body.hair,ear,1.18,Material::Hair);
         } else {
             let hat = o.cap;
             let rim = HEAD*if o.hat == Hat::Tricorn { 0.16 } else { 0.185 };

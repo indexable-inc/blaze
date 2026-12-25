@@ -88,7 +88,10 @@ impl<F:FnMut(Part)> Cut<'_,F> {
 
     fn fibre(mut self, a:Vec3, b:Vec3, r:f64, s:f64, tone:f64) {
         let color = self.color.map(|v| (v*tone).min(1.0));
-        self.model.limb(self.head+a,self.head+b,r*self.scale,s*self.scale,color,a+b,0.68,Material::Hair);
+        // Loose layers lie against the head. Keep the rounder section
+        // of the tied braid, brows and beard.
+        let flat = if self.free { 0.55 } else { 0.68 };
+        self.model.limb(self.head+a,self.head+b,r*self.scale,s*self.scale,color,a+b,flat,Material::Hair);
     }
 
     fn wave(mut self, root:Point, crest:Point, tip:Point, r:f64, tone:f64) {
@@ -130,17 +133,17 @@ impl<F:FnMut(Part)> Cut<'_,F> {
     // Overlapping diagonal rows fan out from the part and tuck back
     // above the ears. Keep the grain running across the whole crown.
     fn swept(mut self) {
-        self.lock([61,36,66],[28,88,38],36.0,17.0,0.89);
-        self.lock([40,49,90],[-78,75,55],38.0,21.0,1.09);
-        self.lock([87,23,77],[74,-52,38],22.0,8.0,1.21);
-        self.lock([78,24,91],[53,-77,47],35.0,18.0,1.06);
-        self.lock([54,32,117],[5,-88,69],43.0,21.0,1.24);
-        self.lock([20,34,138],[-36,-89,97],47.0,23.0,1.11);
-        self.lock([-17,28,140],[-73,-78,90],43.0,20.0,1.24);
-        self.lock([-48,26,129],[-113,-53,61],41.0,19.0,1.07);
-        self.lock([-72,19,102],[-116,41,23],36.0,19.0,1.16);
-        self.lock([32,-70,60],[-84,-60,12],39.0,20.0,1.03);
-        self.lock([22,70,60],[-84,60,12],38.0,19.0,0.98);
+        self.lock([61,36,66],[28,88,38],36.0,10.0,0.89);
+        self.lock([48,61,99],[-93,68,52],38.0,15.0,1.09);
+        self.lock([87,23,77],[74,-52,38],22.0,5.0,1.21);
+        self.lock([78,24,91],[53,-77,47],35.0,11.0,1.06);
+        self.lock([54,44,114],[2,-84,61],43.0,15.0,1.24);
+        self.lock([20,48,130],[-36,-81,84],47.0,17.0,1.11);
+        self.lock([-17,46,137],[-72,-74,81],43.0,15.0,1.24);
+        self.lock([-48,38,127],[-106,-47,56],41.0,15.0,1.07);
+        self.lock([-72,19,102],[-116,41,23],36.0,10.0,1.16);
+        self.lock([32,-70,60],[-86,-60,7],39.0,11.0,1.03);
+        self.lock([22,70,60],[-87,60,12],38.0,12.0,0.98);
     }
 
     fn quiff(mut self) {
@@ -190,6 +193,58 @@ impl<F:FnMut(Part)> Cut<'_,F> {
             from = to;
         }
     }
+}
+
+#[test]
+fn the_hair_beneath_the_locks_covers_both_sides_of_the_crown() {
+    // Sweep the exposed skull from temple to crown. Coverage must come
+    // from the rooted base, even when a gust parts the loose tips.
+    for yaw in [0.0,1.2] {
+        let pose = crate::Pose { yaw, lean:0.24, ..crate::Pose::default() };
+        let [_,side,up] = pose.axes();
+        let mut face = Part::default();
+        let mut scalp = Part::default();
+        crate::parts(Body::default(),crate::Clothing::default(),pose,true,|p| {
+            if p.kind==Material::Face { face=p; }
+            if p.kind==Material::Hair && scalp.r==0.0 { scalp=p; }
+        });
+        let axis = scalp.b-scalp.a;
+        for sign in [-1.0,1.0] {
+            for h in [0.32,0.5,0.68,0.86] {
+                let ray = up*h + side*(sign*math::sqrt(1.0-h*h));
+                let delta = face.b+ray*face.s-scalp.a;
+                let along = (delta.dot(axis)/axis.dot(axis)).clamp(0.0,1.0);
+                let radius = scalp.r+(scalp.s-scalp.r)*along;
+                assert!((delta-axis*along).length() < radius);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gust_moves_the_tapered_ends_of_the_sweep_but_not_the_roots() {
+    let body = Body { style:Hair::Swept, ..Body::default() };
+    let mut rest = [Part::default();MAX];
+    let mut moving = 0;
+    let mut gust = HairPose::default();
+    gust.offset[2] = Vec3::new(-0.012,0.018,-0.004);
+    for pose in [HairPose::default(),gust] {
+        let mut parts = rest.iter_mut();
+        let mut model = Model { scale:1.0, close:true, emit:|p:Part| {
+            let before = parts.next().unwrap();
+            if pose==gust {
+                assert_eq!(before.a,p.a);
+                if (before.b-p.b).length()>1e-5 {
+                    moving += 1;
+                    assert!(p.s<p.r*0.5);
+                    assert!(((before.b-p.a).length()-(p.b-p.a).length()).abs()<1e-9);
+                }
+            } else { *before=p; }
+        }};
+        let [front,side,up] = crate::Pose::default().axes();
+        model.hair(body,Hat::None,Vec3::ZERO,front,side,up,pose);
+    }
+    assert!(moving>0);
 }
 
 #[test]
