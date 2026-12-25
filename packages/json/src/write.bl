@@ -539,15 +539,15 @@ impl<'o, O: Buffer, S: Allocator + Clone> Writer<'o, O, S> {
         let start = self.out.text().len();
         self.out.put_byte(b'"');
         text(self.out, self.quote);
-        self.out.put_byte(b'"');
+        // The closing quote and the separator are one fixed string for each style.
         if self.options.keys == KeyOrder::Sorted {
-            let key_end = self.out.text().len();
+            let key_end = self.out.text().len() + 1;
             self.entries.push(Entry { start, key_end, end: key_end });
         }
-        self.out.put_str(match self.options.style {
-            Style::Compact => ":",
-            Style::Pretty { .. } => ": ",
-        });
+        match self.options.style {
+            Style::Compact => self.out.put_str("\":"),
+            Style::Pretty { .. } => self.out.put_str("\": "),
+        }
         self.due = Due::AfterKey;
         self.events += 1;
         Ok(())
@@ -731,7 +731,18 @@ impl<O: Buffer, S: Allocator + Clone> Sink for Writer<'_, O, S> {
     }
 
     fn key(&mut self, key: &str) -> Result<(), StreamError> {
-        self.key_as(|out, quote| escape_content(key, out, quote))
+        self.key_as(|out, quote| {
+            // A field name usually needs no escapes. Check the bytes even for a renamed field.
+            let at = blaze_memchr::simd::find_json_string_special(key.as_bytes());
+            if at == key.len() {
+                out.put_str(key);
+            } else {
+                // The first special byte is ASCII, so it starts a character.
+                let (plain, rest) = key.split_at(at);
+                out.put_str(plain);
+                escape_content(rest, out, quote);
+            }
+        })
     }
 
     fn key_shown<T: Show + ?Sized>(&mut self, key: &T) -> Result<(), StreamError> {
