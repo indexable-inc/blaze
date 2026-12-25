@@ -29,8 +29,12 @@ impl Balls {
     fn aim(self) -> f64 {
         let mut best = -100.0;
         let mut at = 0.0;
+        let left = R[self.next%9] - 5.0;
+        let right = -left;
         for i in 0..21 {
-            let x = (i as f64 * 0.1 - 1.0) * (5.0 - R[self.next%9]);
+            // Interpolate from the two edges in the same order as the canvas.
+            // Rounding a candidate the other way can break a tie between drops.
+            let x = left + (right - left) * (i as f64 / 20.0);
             let mut top = 6.6;
             let mut bonus = 0.0;
             for b in &self.all[..self.len] {
