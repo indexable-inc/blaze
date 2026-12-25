@@ -7,6 +7,7 @@
 mod shape;
 mod hair;
 pub use shape::parts;
+pub use hair::{Groom,HairPose};
 
 /// Linear RGB.
 pub type Color = [f64;3];

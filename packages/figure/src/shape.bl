@@ -59,8 +59,35 @@ impl Hand {
 /// The detailed view adds hair, fingers, soles, cuffs and fastenings.
 /// Each call emits at most MAX_PARTS. No scratch allocation is required.
 pub fn parts(body:Body, clothing:Clothing, pose:Pose, detail:bool, move emit:impl FnMut(Part)) -> Attachments {
-    let mut model = Model { scale:body.scale(), close:detail, emit };
-    model.draw(body,clothing,pose)
+    crate::HairPose::default().parts(body,clothing,pose,detail,move emit)
+}
+
+impl crate::HairPose {
+    /// Render the same frozen guide in any number of views.
+    pub fn parts(self, body:Body, clothing:Clothing, pose:Pose, detail:bool, move emit:impl FnMut(Part)) -> Attachments {
+        let mut model = Model { scale:body.scale(), close:detail, emit };
+        model.draw(body,clothing,pose,self)
+    }
+}
+
+impl Pose {
+    fn axes(self) -> [Vec3;3] {
+        let (s,c) = math::sin_cos(self.yaw);
+        let (dip,rise) = math::sin_cos(self.lean*0.42);
+        [Vec3::new(c*rise,s*rise,-dip),Vec3::new(-s,c,0.0),Vec3::new(c*dip,s*dip,rise)]
+    }
+
+    fn skull(self, neck:Vec3) -> [Vec3;4] {
+        let [look,ear,crown] = self.axes().map(|v| v*HEAD);
+        [neck+crown*0.137+look*0.022,look,ear,crown]
+    }
+
+    /// The tied point at the nape, in reference metres before body scaling.
+    pub fn hair_root(self) -> Vec3 {
+        let (s,c) = math::sin_cos(self.lean);
+        let [head,look,_,crown] = self.skull(Vec3::new(s*0.5,0.0,self.hip+c*0.5));
+        head-look*0.128-crown*0.023
+    }
 }
 
 type Model<F>(scale:f64, close:bool, emit:F)
@@ -141,19 +168,14 @@ impl<F:FnMut(Part)> Model<F> {
     }
 
 
-    fn draw(mut self, body:Body, o:Clothing, z:Pose) -> Attachments {
+    fn draw(mut self, body:Body, o:Clothing, z:Pose, hair:crate::HairPose) -> Attachments {
         let p = body.proportions;
         let (sn,cs) = math::sin_cos(z.lean);
         let spine = |d:f64| Vec3::new(sn*d,0.0,z.hip+cs*d);
         let front = Vec3::new(cs,0.0,-sn);
         let sh = spine(0.44);
         let neck = spine(0.50);
-        let (s,c) = math::sin_cos(z.yaw);
-        let (dip,rise) = math::sin_cos(z.lean*0.42);
-        let look = Vec3::new(c*rise,s*rise,-dip)*HEAD;
-        let ear = Vec3::new(-s,c,0.0)*HEAD;
-        let crown = Vec3::new(c*dip,s*dip,rise)*HEAD;
-        let head = neck+crown*0.137+look*0.022;
+        let [head,look,ear,crown] = z.skull(neck);
         let nape = head-look*0.019-crown*0.045;
         self.limb(spine(-0.010),spine(0.086),0.155,0.140,o.legs,front,0.75,Material::Fold);
         let outer = o.vest.unwrap_or(o.shirt);
@@ -224,7 +246,7 @@ impl<F:FnMut(Part)> Model<F> {
                 self.limb(nose+ear*(side*0.012)-look*0.005,nose+ear*(side*0.007)+look*0.004,
                     HEAD*0.009,HEAD*0.008,body.skin,crown,0.80,Material::Skin);
             }
-            self.hair(body,o.hat,head,look,ear,crown);
+            self.hair(body,o.hat,head,look,ear,crown,hair);
             if o.hat!=Hat::None {
                 let band = if o.hat==Hat::Bandana { cap } else { cap+crown*0.032 };
                 let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
