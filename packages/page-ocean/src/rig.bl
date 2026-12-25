@@ -1,10 +1,10 @@
 //! Ship placement is shared by the shadow map, reflection and both lenses.
-//! The cloth is sampled on the original 24 by 14 grids. Only a spring and a
-//! crosswind per yard advance on the CPU, independent of the number of vertices.
+//! The cloth is sampled on the original 24 by 14 grids. One loaded panel
+//! per yard advances on the CPU, independent of the number of vertices.
 use math::{sin,sin_cos};
 
 #[derive(Default)]
-type Rig(fill: [physics::Motion;11], settled: bool)
+type Rig(panels: [physics::Panel;11], settled: bool)
 
 // The spars of page_ship::hull, in metres. Fore and main carry four sails
 // apiece. The mizzen starts one yard higher, with no lower course.
@@ -27,22 +27,24 @@ impl crate::Voyage {
         // each yard, including the increasing sweep aloft as the ship rolls.
         let (s,c) = sin_cos(-2.35-crate::voyage::COURSE-self.heading);
         let (side,fore) = sin_cos(0.42);
-        for ((t,fill),[x,z]) in trim.iter_mut().zip(self.rig.fill.iter_mut()).zip(yards()) {
-            let gust = 1.0+0.08*sin(self.seconds*1.68-x*0.15+z*0.34);
-            let wind = self.wind*gust;
-            let dx = c*wind-self.speed+z*self.pitch.v;
-            let dy = s*wind-self.leeway-x*self.rate+z*self.roll.v;
-            let normal = (fore*dx+side*dy).max(0.0);
-            let across = fore*dy-side*dx;
-            // Pressure scales with the square of normal air speed. Sheet
-            // tension limits the draft as the head of wind rises.
-            let target = normal*normal/(normal*normal+52.0);
+        let along = self.speed;
+        let port = self.leeway;
+        for ((t,panel),[x,z]) in trim.iter_mut().zip(self.rig.panels.iter_mut()).zip(yards()) {
+            // A gust crosses the ship from aft, with a smaller disturbance
+            // following it. The different heights feel it at different times.
+            let front = self.seconds-0.12*x+0.055*z;
+            let wind = self.wind*(1.0+0.085*sin(1.52*front)+0.038*sin(3.3*front+0.18*z));
+            let yard = [along-z*self.pitch.v,port+x*self.rate-z*self.roll.v];
+            let air = physics::Airflow::relative([c*wind,s*wind],yard,[fore,side]);
+            // Shorter panels aloft carry more tension per metre of drop.
+            let tension = 26.0+0.42*z;
             if still || !self.rig.settled {
-                *fill = physics::Motion(x:target,v:0.0);
+                *panel = physics::Panel::settled(air,tension);
             } else {
-                fill.spring(target,36.0,7.5,dt);
+                panel.step(air,tension,dt);
             }
-            *t = [fill.x.clamp(0.0,1.0) as f32,(across/(10.0+across.abs())) as f32,x as f32,z as f32];
+            let [draft,twist] = panel.shape();
+            *t = [draft as f32,twist as f32,x as f32,z as f32];
         }
         self.rig.settled = true;
         trim
@@ -122,29 +124,40 @@ fn squareSail(i: u32, uv: vec2f) -> Model {
     let width = mix(a.span,a.width,v);
     let span = 1.-s*s;
     let bow = 4.*v*(1.-v);
-    let phase = u.time*6.4-1.15*a.origin.x+.85*a.origin.z;
-    let fold = sin(phase-9.*v+6.*s)+.47*sin(1.71*phase-14.*v-9.*s);
-    // Oblique flow shifts the peak of the draft to one side.
-    let draft = height*(.060+.254*fill);
-    let curve = sin(2.64*v);
-    let twist = 1.+.36*side*s;
+    // Under load the draft is broad and stable. In oblique, slack flow
+    // the free edges ripple while the span softens. No airflow, no flutter.
+    let drive = min(1.,fill+abs(side));
+    let luff = (1.-fill)*min(1.,2.4*abs(side));
+    let draft = height*(.032+.244*fill);
+    let curve = sin(2.68*v);
+    let twist = 1.+.34*side*s;
     let billow = draft*curve*span*twist;
-    // Flutter dies at every attachment. Most movement is at the
-    // free foot and leeches, particularly while taking in sail.
-    let freeEdge = span*v*v*v*v+s*s*bow;
-    let flutter = freeEdge*fold*(.021+.059*u.blow+.065*(1.-a.open));
-    let tuck = .039*width*s*bow;
+    let phase = u.time*6.4-1.15*a.origin.x+.85*a.origin.z;
+    let wave = phase-8.*v+5.*s;
+    let fold = sin(wave)+.34*sin(1.71*phase-14.*v-9.*s);
+    // The weight and its derivatives respect the fastenings. The lower
+    // corners have no travel even as the folds run out along the foot.
+    let edge = span*v*v*v*v+s*s*bow;
+    let motion = drive*(.014+.059*luff+.037*(1.-a.open));
+    let flutter = motion*edge*fold;
+    let takeup = .018+.029*fill;
+    let tuck = takeup*width*s*bow;
     let arch = .105*height*span*v*v*v;
     let top = bundle(a,s,0.);
     let foot = a.foot+spar*(s*a.width);
     let full = mix(top,foot,v)+ahead*(billow+flutter)-spar*tuck+vertical*arch;
     var r: Model;
     r.l = mix(bundle(a,s,v),full,a.open);
-    // Tangents of the pressure surface, independent of camera or shadow pass.
-    let ds = draft*curve*(.36*side*span-2.*s*twist);
-    let dv = draft*2.64*cos(2.64*v)*span*twist;
-    let along = spar*width+ahead*ds-vertical*(.21*height*s*v*v*v);
-    let down = foot-top+ahead*dv+vertical*(.315*height*span*v*v)-spar*(.156*width*s*(1.-2.*v));
+    // Differentiate the load and the long edge wave. Keep the smaller
+    // ripples out of the normals to avoid sparkle at a distance.
+    let slope = motion*edge*cos(wave);
+    let ds = draft*curve*(.34*side*span-2.*s*twist)
+        +2.*s*motion*(bow-v*v*v*v)*fold+5.*slope;
+    let dv = draft*2.68*cos(2.68*v)*span*twist
+        +4.*motion*(span*v*v*v+s*s*(1.-2.*v))*fold-8.*slope;
+    let along = spar*(width*(1.-takeup*bow))+ahead*ds-vertical*(.21*height*s*v*v*v);
+    let down = foot-top+ahead*dv+vertical*(.315*height*span*v*v)
+        -spar*(takeup*s*((a.width-a.span)*bow+4.*width*(1.-2.*v)));
     r.n = normalize(mix(-ahead,normalize(cross(along,down)),a.open));
     r.tint = vec3f(a.span+a.width,height,fill);
     r.furl = 1.-a.open;
@@ -416,4 +429,44 @@ fn pressure_follows_relative_wind_and_mast_velocity() {
             assert!(height > 10.0);
         }
     }
+}
+
+#[test]
+fn oblique_gust_moves_the_leech_after_the_other_lens_has_drawn() {
+    let mut ship = crate::Voyage::default();
+    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    let initial = ship.trim(0.0,false);
+    ship.roll.v = 0.55;
+    assert_eq!(ship.trim(0.0,false),initial);
+    let moving = ship.trim(0.05,false);
+    let settled = ship.trim(0.0,true);
+    assert!(initial[0][1] < moving[0][1] && moving[0][1] < settled[0][1]);
+}
+
+#[test]
+fn a_gust_crosses_the_masts_at_the_same_rate_on_both_displays() {
+    let mut coarse = crate::Voyage::default();
+    let mut fine = crate::Voyage::default();
+    coarse.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    fine.advance(0.0,18.0,0.0,0,false,0.0,0.0,false);
+    coarse.trim(0.0,false);
+    fine.trim(0.0,false);
+    let mut min = 1.0_f32;
+    let mut max = 0.0_f32;
+    for _ in 0..180 {
+        coarse.seconds += 1.0/30.0;
+        let a = coarse.trim(1.0/30.0,false);
+        for _ in 0..4 {
+            fine.seconds += 1.0/120.0;
+            fine.trim(1.0/120.0,false);
+        }
+        let b = fine.trim(0.0,false);
+        for (x,y) in a.iter().zip(b.iter()) {
+            assert!((x[0]-y[0]).abs() < 0.006);
+            assert!((x[1]-y[1]).abs() < 0.006);
+        }
+        min = min.min(a[0][0]);
+        max = max.max(a[0][0]);
+    }
+    assert!(max-min > 0.05);
 }
