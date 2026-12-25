@@ -626,25 +626,29 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
 // bring small casters back into contact as the filter tightens.
 fn shadowReceiver(p: vec3f, normal: vec3f) -> vec3f {
     let cosine = dot(normal, u.S);
-    let close = u.close * saturate(abs(cosine));
+    let close = u.close * smoothstep(.08,.42,abs(cosine));
     let texel = 68. / f32(textureDimensions(dark).x);
     let towards = normal * sign(cosine);
-    let offset = mix(.075, .65 * texel, close);
-    let bias = mix(.09, .85 * texel, close);
+    let offset = mix(.075, .36 * texel, close);
+    let bias = mix(.09, .38 * texel, close);
     let q = u.light * (p + towards * offset - vec3f(0., 0., 14.));
     return vec3f(q.xy / 68. + .5, (q.z - bias) / 100. + .5);
 }
 
 fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
     let q = shadowReceiver(p, normal);
-    let spread = mix(.00083, .00038, u.close);
+    // Follow the receiver plane across the filter. Light space covers
+    // 68 metres across and 100 deep. Fade the slope at grazing angles.
+    let axis = u.light*normal;
+    let slope = -axis.xy*(.68*u.close*axis.z/max(.09,axis.z*axis.z));
+    let spread = mix(.0009, .00029, u.close);
     var s = 0.;
-    for (var j = 0; j < 12; j++) {
+    for (var j = 0; j < 10; j++) {
         let k = f32(j) * 2.4;
         let offset = vec2f(cos(k), sin(k)) * (sqrt(f32(j) + .5) * spread);
-        s += textureSampleCompareLevel(dark, shadowSampler, q.xy + offset, q.z);
+        s += textureSampleCompareLevel(dark, shadowSampler, q.xy + offset, q.z+dot(slope,offset));
     }
-    return s / 12.;
+    return s / 10.;
 }
 
 // The page silhouette uses red. G and B form a small orthographic map
@@ -931,6 +935,36 @@ fn incidentLight(i: Model, n: vec3f, view: vec3f, f: Finish, pixel: Footprint, c
     return c;
 }
 
+// The ship and its mirror see the same prefiltered sky. A downward
+// reflection picks up the deck or sea instead, even on a polished rim.
+fn finishLight(f: Finish, ray: vec3f, below: vec3f, horizon: f32, sun: vec3f, halfCos: f32) -> vec3f {
+    let polish = saturate(f.sheen*1.5+.56*f.metal);
+    let blur = mix(.26,.055,polish);
+    let skyWeight = smoothstep(-blur,blur,ray.z);
+    var environment = below*mix(1.,.55,u.gale);
+    if skyWeight>0. {
+        var sky = edge(ray.xy)*mix(.86,.48,saturate(ray.z));
+        // Matte surfaces need only the broad sky gradient. Wet wood,
+        // polished metal and glass resolve individual passing clouds.
+        let gloss = smoothstep(.33,.78,polish);
+        if gloss>0. {
+            sky = mix(sky,domeColor(ray,mix(5.5,2.6,polish)),gloss);
+        }
+        environment = mix(environment,sky,skyWeight);
+    }
+    // A conductor returns colour in reflection. A clear finish returns
+    // an untinted glint, strongest where the view skims the surface.
+    let alloy = min(vec3f(.97),f.albedo*1.12+.045);
+    let base = mix(vec3f(.038),alloy,f.metal);
+    let fresnel = mix(base,vec3f(1.),horizon*(.34+.58*polish));
+    let strength = saturate(2.5*f.sheen+f.metal);
+    // GGX normal distribution. Keep a finite width on burnished rims.
+    let alpha2 = mix(.103,.033,polish);
+    let d = 1.-(1.-alpha2)*halfCos*halfCos;
+    let peak = .12*alpha2/(d*d);
+    return strength*(fresnel*environment+base*peak*sun);
+}
+
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
     if i.m>10.5 || lining(i,view) {
         let light = cabinLight(i, view);
@@ -939,9 +973,8 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     }
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
-    let reflected = edge(reflect(-view, n).xy + 1e-4);
     let f = coating(i, pixel, p.z, view, &n);
-    let s = visibleSun(p, n);
+    let s = visibleSun(p,n)*mix(.32,1.,visibility);
     let k = dot(n, u.S);
     let sun = sunAt(p);
     let skyFacing = n.z * .5 + .5;
@@ -952,21 +985,21 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let ambient = mix(below,vec3f(.36,.45,.56),skyFacing)
                 * mix(1.,.64,u.gale)*incoming.w+incoming.rgb;
     let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
-    let rim = pow(1. - clamp(dot(n, view), 0., 1.), 4.);
-    var c = f.albedo * (ambient * visibility + direct * s);
+    let grazing = 1.-saturate(dot(n,view));
+    let rim = grazing*grazing*grazing*grazing;
+    let diffuse = f.albedo*(1.-.87*f.metal);
+    var c = diffuse * (ambient * visibility + direct * s);
     let skin = limbSkin(i);
     let scatter = select(vec3f(1.),vec3f(1.,.72,.58),skin);
-    c += f.albedo * sun * (scatter * f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + vec3f(rim * .08 * s));
+    c += diffuse * sun * (scatter * f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + vec3f(rim * .08 * s));
     let halfVector = normalize(u.S + view);
     let hair = i.m==10. && abs(i.x.y+5.)<.98;
     if hair {
         c = hairLight(i,pixel,n,halfVector,sun*s,c);
     } else {
-        let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
-        let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
-        c += sun * spec * shine * s * (f.sheen + f.metal * .81);
-        let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
-        c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+        let beam = sun*s*saturate(k*5.);
+        let reflection = finishLight(f,reflect(-view,n),below,rim*grazing,beam,saturate(dot(n,halfVector)));
+        c += reflection*incoming.w*visibility;
     }
     c += f.emission;
     if i.m == 1. && (u.hull*n).z > .78 && i.l.z >= 2. && (u.flood.x > 0. || u.close > .25) {

@@ -143,23 +143,23 @@ const SETUP: &str = r#"
   "dome":["full","dome",[0,13,20]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
-  "mirroranchor":["downAnchor","glass",[0,6,16,17,21],"anchor",{"face":"cw"}],
+  "mirroranchor":["downAnchor","glass",[0,6,9,14,16,17,21],"anchor",{"face":"cw"}],
   "litroom":["lookShip","litSurface",[0,6,16,17,21],"room"],
   "litship":["lookShip","litSurface",[0,6,16,17,21],"solid"],
   "litman":["lookMan","litSurface",[0,6,16,17,21],"crew"],
-  "anchor":["lookAnchor","front",[0,6,15,16,17,19,21],"anchor"],
+  "anchor":["lookAnchor","front",[0,6,9,14,15,16,17,19,21],"anchor"],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
-  "mirrorroom":["downShip","glass",[0,6,16,17,21],"room",{"face":"cw"}],
-  "mirrorship":["downShip","glass",[0,6,16,17,21],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
-  "mirrorman":["downMan","glass",[0,6,16,17,21],"crew",{"face":"cw"}],
+  "mirrorroom":["downShip","glass",[0,6,9,14,16,17,21],"room",{"face":"cw"}],
+  "mirrorship":["downShip","glass",[0,6,9,14,16,17,21],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
+  "mirrorman":["downMan","glass",[0,6,9,14,16,17,21],"crew",{"face":"cw"}],
   "heaven":["flatScreen","heaven",[0,13,20]],
   "water":["grid","water",[0,6,7,8,9,10,11,12,13,14,21],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],"silhouette",{"blend":["one","one"],"depth":false}],
-  "room":["lookShip","front",[0,6,15,16,17,19,21],"room"],
-  "frontship":["lookShip","front",[0,6,15,16,17,19,21],"solid",{"blend":["one","one-minus-src-alpha"]}],
+  "room":["lookShip","front",[0,6,9,14,15,16,17,19,21],"room"],
+  "frontship":["lookShip","front",[0,6,9,14,15,16,17,19,21],"solid",{"blend":["one","one-minus-src-alpha"]}],
   "rope":["ropeVertex","ropeFragment",[0,6,21],"rope",{"blend":["one","one-minus-src-alpha"]}],
-  "frontman":["lookMan","front",[0,6,15,16,17,19,21],"crew"],
+  "frontman":["lookMan","front",[0,6,9,14,15,16,17,19,21],"crew"],
   "incident":["incidentVertex","incidentPixel",[0],"embers",{"blend":["one","one-minus-src-alpha"],"write":false}],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}],
   "lightning":["flatScreen","lightning",[0],"strike",{"blend":["one","one"],"depth":false}]
@@ -251,6 +251,17 @@ fn reflection_and_sky_share_one_cloud_field() {
     assert_eq!(out.matches(r#"["draw","weather","#).count(),1);
     assert!(out.contains(r#""dome":["full","dome",[0,13,20]]"#));
     assert!(out.contains(r#""heaven":["flatScreen","heaven",[0,13,20]]"#));
+    // All ship surfaces, including anchor and crew, consume the same sky
+    // in both lenses. Bind both its texture and its wrapping sampler.
+    for (entry,bound) in [
+        (r#","front","#,r#""front",[0,6,9,14,15,16,17,19,21]"#),
+        (r#","glass","#,r#""glass",[0,6,9,14,16,17,21]"#),
+    ] {
+        let passes = out.matches(entry).count();
+        assert!(passes>=4);
+        assert_eq!(out.matches(bound).count(),passes);
+    }
+    assert!(out.find(r#"["mips","dome"]"#).unwrap() < out.find(r#"["draw","mirror","#).unwrap());
 }
 
 #[test]
@@ -277,10 +288,6 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     assert!(out.contains(r#""silhouette":[null,0,"page_shadow"]"#));
     assert!(out.contains(r#""paper":["flatScreen","paper",[0,6,15],"silhouette","#));
     assert!(out.contains(r#""cut":["flatScreen","paper",[0,6,15],null,"#));
-    // All uses of the same entry point must bind its full resource set.
-    for pass in out.lines().filter(|line| line.contains(r#","front","#)) {
-        assert!(pass.contains(r#""front",[0,6,15,16,17,19,21]"#));
-    }
     assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
     out.clear();
     resized(mut out,1340,742).unwrap();
