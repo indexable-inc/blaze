@@ -1,5 +1,8 @@
 //! One channel from the original mixer, including its room and lookahead.
 
+mod beds;
+mod effects;
+
 const PI: f64 = core::f64::consts::PI;
 const TAU: f64 = core::f64::consts::TAU;
 const VOICES: usize = 31;
@@ -78,18 +81,20 @@ fn pan(x: f64) -> (f64, f64) {
 
 #[repr(u8)]
 #[derive(Clone, Copy)]
-type Shot { Kick | Snare | Hat | Clap | Bass | Bell }
+type Shot { Kick | Snare | Hat | Clap | Bass | Bell | Drop | Splash | Thunder | Beep(f64) }
 
 #[derive(Clone, Copy)]
 type Voice(
     kind: Shot, wait: u32, age: u32, end: u32, level: f64, hz: f64,
     left: f64, right: f64, room: f64, phase: [f64; 6], f: Band, g: Band,
+    echoes: effects::Echoes,
 )
 
 impl Voice {
     const ZERO: Self = Self {
         kind: Shot::Kick, wait: 0, age: 0, end: 0, level: 0.0, hz: 0.0,
         left: 0.0, right: 0.0, room: 0.0, phase: [0.0; 6], f: Band::ZERO, g: Band::ZERO,
+        echoes: effects::Echoes::ZERO,
     };
 
     fn init(mut self, sr: f64, mut noise: Noise) {
@@ -109,7 +114,13 @@ impl Voice {
                 self.g.set(2500.0, 1.0, sr);
             },
             .Bass => self.f.set(400.0, 1.5, sr),
-            .Bell => {}
+            .Bell | .Beep(_) => {},
+            .Drop => self.f.set(2600.0 + 2400.0 * self.level, 0.9, sr),
+            .Splash => self.g.set(260.0, 0.8, sr),
+            .Thunder => {
+                self.g.set(2400.0, 0.6, sr);
+                self.echoes.init(sr, mut noise);
+            }
         }
     }
 
@@ -172,6 +183,29 @@ impl Voice {
                 p[2] += TAU * self.hz * 1.0021 / sr;
                 (math::sin(p[0] + 1.5 * math::exp(-t / 0.10) * math::sin(p[1])) * math::exp(-t / 0.42)
                     + 0.4 * math::sin(p[2]) * math::exp(-t / 0.8)) * (t * 1500.0).min(1.0) * v * 0.15
+            },
+            .Drop => self.f.go(noise.next()).1 * math::exp(-t / 0.0035) * v * 0.10,
+            .Splash => {
+                let e = (1.0 - math::exp(-t / 0.006)) * (math::exp(-t / 0.055) + 0.35 * math::exp(-t / 0.26));
+                self.f.set(900.0 + 2600.0 * math::exp(-t / 0.12), 0.7, sr);
+                let w = noise.next();
+                (self.f.go(w).1 * 0.55 + self.g.go(w).0 * 0.8 * math::exp(-t / 0.07)) * e * v * 0.62
+            },
+            .Thunder => {
+                let w = noise.next();
+                let e = self.echoes.envelope(t);
+                self.f.set(110.0 + 520.0 * math::exp(-t / 0.5), 0.7, sr);
+                let low = self.f.go(w).0 * e * 0.95 + self.echoes.low(w * e) * 1.6;
+                (low + self.g.go(w).1 * 0.5 * math::exp(-t / 0.045)) * v * 0.62 *
+                    (t * 900.0).min(1.0) * ((5.5 - t) * 1.2).min(1.0)
+            },
+            .Beep(decay) => {
+                p[0] += TAU * self.hz / sr;
+                p[1] += TAU * self.hz * 3.98 / sr;
+                let dull = (900.0 / self.hz).min(1.0);
+                (math::sin(p[0]) * math::exp(-t / decay)
+                    + 0.26 * dull * math::sin(p[1]) * math::exp(-t / (decay * 0.22))
+                    + noise.next() * 0.10 * math::exp(-t / 0.0016)) * (t * 1800.0).min(1.0) * v * 1.15
             }
         }
     }
@@ -291,14 +325,14 @@ impl Limiter {
 pub type Processor(
     rate: f64, noise: Noise, voices: [Voice; VOICES], count: usize,
     hat: [f64; 6], lap: f64, target: f64, quiet: usize,
-    room: Room, limiter: Limiter,
+    room: Room, limiter: Limiter, effects: effects::Effects,
 )
 
 impl Processor {
     pub const ZERO: Self = Self {
         rate: 0.0, noise: Noise { state: 0 }, voices: [Voice::ZERO; VOICES], count: 0,
         hat: [0.0; 6], lap: 0.0, target: 0.0, quiet: 0,
-        room: Room::ZERO, limiter: Limiter::ZERO,
+        room: Room::ZERO, limiter: Limiter::ZERO, effects: effects::Effects::ZERO,
     };
 
     /// Initialize or reset a channel for a sample rate between 8 and 192 kHz.
@@ -310,6 +344,7 @@ impl Processor {
         self.lap = 0.0;
         self.target = 0.5;
         self.quiet = 0;
+        self.effects = effects::Effects::ZERO;
         for (w, h) in self.hat.iter_mut().zip([205.3, 304.4, 369.6, 522.7, 540.0, 800.0]) {
             *w = h * 1.92 / sample_rate;
         }
@@ -362,7 +397,7 @@ impl Processor {
     }
 
     fn frame(mut self) -> (f32, f32, f64) {
-        let (mut left, mut right, mut send) = (0.0, 0.0, 0.0);
+        let (mut left, mut right, mut send) = self.effects.frame(self.rate, mut self.noise);
         let mut i = 0;
         while i < self.count && i < self.voices.len() {
             let v = &mut self.voices[i];
@@ -397,11 +432,13 @@ impl Processor {
         left[n..].fill(0.0);
         right[n..].fill(0.0);
         let mut loud = 0.0f64;
+        let ease = 1.0 - math::exp(-32.0 / self.rate / 0.035);
         for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             // The original room's slow update consumes randomness even with the beds off.
             if i % 32 == 0 {
                 if math::abs(self.target - self.lap) < 0.04 { self.target = self.noise.chance(); }
                 self.lap += (self.target - self.lap) * (32.0 / self.rate) * 1.3;
+                self.effects.advance(self.rate, ease, self.lap, mut self.noise);
             }
             let (a, b, peak) = self.frame();
             *l = a;
