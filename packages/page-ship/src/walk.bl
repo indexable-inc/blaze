@@ -9,6 +9,10 @@ use math::{Aabb3,Sweep,Vec2,Vec3};
 const STEPS:usize = 7;
 type Stairs(first:Vec3, pitch:Vec3, half:Vec3, sill:Vec3, landing:Vec3)
 
+fn boards(x:f64) -> (usize,usize) {
+    if x<0.0 { (43356,42744) } else { (44556,43944) }
+}
+
 // Newel centres and the widest piece of the post, its brass cap.
 // The mesh, crew and camera all measure from the same tread.
 const CAP:f64 = 0.056;
@@ -18,10 +22,51 @@ impl Stairs {
     fn head(self) -> f64 { self.sill.x+self.first.x.signum()*0.06 }
     fn throat(self,radius:f64) -> f64 { self.post()-CAP-radius }
     fn outer(self,radius:f64) -> f64 { self.post()+CAP+radius }
+
+    // Port treads precede starboard. The last row is one continuous
+    // sill across both flights.
+    fn vertex(self,row:usize,side:f64) -> usize {
+        let (step,sill) = boards(self.first.x);
+        if row>=STEPS { return sill; }
+        step+36*(row+if side<0.0 { STEPS } else { 0 })
+    }
+
+    // Opposite corners, including the underside of the overhang.
+    fn board(self,row:usize,side:f64) -> Aabb3 {
+        let i = self.vertex(row,side);
+        Aabb3::new(planks::corner(i+8),planks::corner(i+4))
+    }
+
+    fn nose(self,row:usize) -> f64 {
+        let i = self.vertex(row,1.0);
+        planks::corner(if self.pitch.x<0.0 { i+4 } else { i }).x
+    }
+
+    // Clip out the portion covered by the next tread, including the
+    // longer overhang where the sill covers the final tread's centre.
+    fn exposed(self,row:usize,side:f64) -> Aabb3 {
+        let mut b = self.board(row,side);
+        if row<STEPS {
+            let x = self.nose(row+1);
+            if self.pitch.x<0.0 { b.lo.x = x; } else { b.hi.x = x; }
+        }
+        b
+    }
+
+    // Pitch locates the two neighbouring boards in constant time.
+    // At the seam compare against the actual f32 edge in the mesh.
+    fn row(self,x:f64) -> Option<usize> {
+        if !x.is_finite() || x.abs()>self.landing.x.abs() { return None; }
+        if (x-self.sill.x).abs()<=(self.landing.x-self.sill.x).abs() { return Some(STEPS); }
+        let along = (x-self.first.x)/self.pitch.x;
+        let upper = (math::floor(along)+1.0).clamp(0.0,(STEPS-1) as f64) as usize;
+        if (x-self.nose(upper))*self.pitch.x>=0.0 { Some(upper) }
+        else { upper.checked_sub(1) }
+    }
 }
 
 fn stairs(x:f64) -> Stairs {
-    let (step,cap) = if x<0.0 { (43356,42744) } else { (44556,43944) };
+    let (step,cap) = boards(x);
     let center = |i| (planks::corner(i)+planks::corner(i+4))*0.5;
     let first = center(step);
     let pitch = (center(step+36*(STEPS-1))-first)*(1.0/(STEPS-1) as f64);
@@ -39,12 +84,7 @@ pub fn step_pitch(x:f64) -> f64 { stairs(x).pitch.length() }
 pub fn tread(x:f64, y:f64) -> Option<f64> {
     let s = stairs(x);
     if !y.is_finite() || (y.abs()-s.first.y).abs()>s.half.y { return None; }
-    if (x-s.sill.x).abs()<=(s.landing.x-s.sill.x).abs() { return Some(s.sill.z); }
-    let along = (x-s.first.x)/s.pitch.x;
-    let lip = s.half.x/s.pitch.x.abs();
-    let last = (STEPS-1) as f64;
-    if !along.is_finite() || along < -lip || along>last+lip { return None; }
-    Some(s.first.z+math::floor(along+lip).min(last)*s.pitch.z)
+    Some(planks::corner(s.vertex(s.row(x)?,y)).z)
 }
 
 // The paired gangways follow the same routes on both sides of the ship.

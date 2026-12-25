@@ -106,6 +106,44 @@ fn both_rail_linings_reach_the_waist_outside_the_walking_lane() {
 }
 
 #[test]
+fn each_tread_and_sill_support_the_boot_up_to_the_next_visible_nose() {
+    // These are the original solids, before the stringers are added.
+    // Measure all 36 vertices independently of the contact query.
+    for (start,sill,end) in [(43356,42744,-1.0),(44556,43944,1.0)] {
+        let stairs = walk::stairs(end);
+        for side in [-1.0,1.0] {
+            let first = if side<0.0 { start+36*walk::STEPS } else { start };
+            let y = side*stairs.first.y;
+            let mut next = None;
+            for row in (0..=walk::STEPS).rev() {
+                let raw = if row==walk::STEPS { sill } else { first+36*row };
+                let vertices:[[f32;3];36] = core::array::from_fn(|i:usize|
+                    crate::gunnery::point(raw+i).to_array().map(|v:f64| v as f32));
+                let bounds = blaze_cad_mesh::Aabb::vertices(&vertices).unwrap();
+                assert_eq!(stairs.board(row,side),bounds);
+                let open = stairs.exposed(row,side);
+                assert!(bounds.contains(open.lo) && bounds.contains(open.hi));
+                let nose = if end<0.0 { bounds.hi.x } else { bounds.lo.x };
+                let back = if end<0.0 { open.lo.x } else { open.hi.x };
+                assert_eq!(stairs.row(nose),Some(row));
+                assert_eq!(walk::tread(nose,y),Some(bounds.hi.z));
+                let below = row.checked_sub(1);
+                assert_eq!(stairs.row(nose-end*1e-6),below);
+                assert_eq!(walk::tread(back-end*1e-6,y),Some(bounds.hi.z));
+                if let Some(edge) = next {
+                    assert_eq!(back,edge);
+                    assert_eq!(stairs.row(back),Some(row+1));
+                } else {
+                    assert_eq!(open,bounds);
+                    assert_eq!(stairs.row(back+end*1e-6),None);
+                }
+                next = Some(nose);
+            }
+        }
+    }
+}
+
+#[test]
 fn each_plank_tenons_into_both_stringers_from_deck_to_sill() {
     let mut vertices = [[0.0;14];COUNT];
     let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
