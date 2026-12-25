@@ -124,7 +124,7 @@ impl Rig {
         let front = unit(dir-up*dir.dot(up));
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
-        Rig { origin, front, left, up, size:q.body.scale()*scale, count:0, close:scale<1.29, time:q.time,
+        Rig { origin, front, left, up, size:q.body.scale(), count:0, close:scale<1.29, time:q.time,
             draft:math::Vec2::ZERO }
     }
 
@@ -170,7 +170,8 @@ impl Rig {
     }
 
     fn draw(mut self, mut buf:[Limb], q:Sailor, pose:figure::Pose, hair:figure::HairPose) {
-        // The ship frame already contains both height and camera scale.
+        // Scale the reference skeleton once, in the ship frame. The
+        // lens chooses detail but never changes the sailor's height.
         let model = Body { height:figure::HEIGHT, ..q.body };
         let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
         if q.path.left==0 { self.tools(mut buf,q,joints.hands[0],joints.hands[1]); }

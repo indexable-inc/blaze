@@ -1,6 +1,42 @@
 use crate::{body::Rig,pose::Pose,watch::Sailor};
 use math::Vec3;
 
+test both_lenses_stage_the_same_skeleton_on_a_rolling_deck {
+    let mut q = Sailor::default();
+    q.body.height = figure::HEIGHT*1.12;
+    q.clothing = figure::Clothing::default();
+    q.path.at = [-13.53,0.0,4.4915];
+    let mut near = Pose::default();
+    let mut far = Pose::default();
+    for tick in 0..30 {
+        let dt = 1.0/60.0;
+        q.time = tick as f64*dt;
+        let motion = physics::platform::Frame {
+            up:Vec3::new(-0.5,2.0*math::sin(q.time*6.0),9.81),
+            ..physics::platform::Frame::default()
+        };
+        let mut a = near.footing.follow(q,motion,dt,1.0);
+        let mut b = far.footing.follow(q,motion,dt,1.32);
+        assert_eq!(a.size,q.body.scale());
+        assert_eq!(b.size,a.size);
+        near.advance(q,1,q.time,dt,a);
+        far.advance(q,1,q.time,dt,b);
+        assert_eq!(near.frame,far.frame);
+        let mut detailed = [[0.0;16];crate::body::LIMIT];
+        let mut distant = [[0.0;16];crate::body::LIMIT];
+        a.draw(mut detailed,q,near.frame,figure::HairPose::default());
+        b.draw(mut distant,q,far.frame,figure::HairPose::default());
+        assert!(a.count>b.count);
+        // The elbow crease changes with detail. The head, boots,
+        // shoulders, wrists and grips stay at the same world points.
+        for (index,offset) in [(3,0),(9,4),(10,0),(11,4),(12,0),(15,4),(16,0),(17,4),(18,0)] {
+            let close = *detailed.get(index).unwrap();
+            let wide = *distant.get(index).unwrap();
+            assert_eq!(end(close,offset),end(wide,offset));
+        }
+    }
+}
+
 fn end(part:[f32;16], i:usize) -> Vec3 {
     assert!(i<14);
     Vec3::new(part[i] as f64,part[i+1] as f64,part[i+2] as f64)

@@ -66,7 +66,7 @@ impl Footing {
 }
 
 /// The walker's centre leaves 42 cm clear. Give 15 cm to the ankle and
-/// keep the rest for the toe and boot radius, including the distant lens.
+/// keep the rest for the toe and boot radius.
 fn inboard(mut pose:figure::Pose, rig:Rig, q:Sailor) {
     let mode = q.path.next().map(|leg|leg.mode);
     if mode.is_some_and(|m|m>=2) || mode.is_none() && !crate::deck::deck(q.path.n) { return; }
