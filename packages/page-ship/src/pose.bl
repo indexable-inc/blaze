@@ -136,6 +136,11 @@ impl Pose {
         let mut to = Pose::default();
         to.gait = self.gait;
         to.footing = self.footing;
+        let mode = q.path.next().map(|leg| leg.mode);
+        let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);
+        self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
+        self.work = work;
+        to.held = self.held;
         if dt>0.0 && self.ready {
             let speed = ((helm-self.wheel).abs()/(dt*1.2)).min(1.0);
             to.speed = self.speed+(speed-self.speed)*physics::response(18.0,dt);
@@ -146,7 +151,6 @@ impl Pose {
         to.footing.support(mut to.frame,rig,q,dt);
         footing::inboard(mut to.frame,rig,q);
         self.footing = to.footing;
-        let mode = q.path.next().map(|leg| leg.mode);
         let walking = matches!(mode,Some(0|1));
         let striding = self.gait.walking && walking;
         self.gait = to.gait;
@@ -162,9 +166,6 @@ impl Pose {
             let drop = math::sqrt((length*length-p.x*p.x-dy*dy).max(0.0));
             to.frame.hip = to.frame.hip.min(drop+p.z+0.10);
         }
-        let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);
-        self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
-        self.work = work;
         let k = if self.ready { physics::response(rate,dt) } else { 1.0 };
         // Ease into a new job. Once grasped, follow the hardware without
         // filtering its angle a second time or sliding a planted foot.

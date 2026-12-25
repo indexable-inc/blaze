@@ -24,6 +24,22 @@ fn cleat(spot:usize) -> Vec3 {
 type Line(tail:Vec3, low:Vec3, high:Vec3)
 
 impl Line {
+    fn through(self, grip:Vec3) -> Self {
+        let d = grip-self.high;
+        if d.z>= -1e-6 { return self; }
+        let low = self.high+d*((self.low.z-self.high.z)/d.z);
+        Self { low, ..self }
+    }
+
+    // The unloaded fall runs directly from the cleat to the yard.
+    // Draw it into the working position only after the first grasp.
+    fn pulled(self, held:f64) -> Self {
+        if held>=0.48 { return self; }
+        let straight = self.through(self.tail).low;
+        let pull = crate::pose::ease(((held-0.24)/0.24).max(0.0));
+        Self { low:straight+(self.low-straight)*pull, ..self }
+    }
+
     fn at(self,z:f64) -> Vec3 {
         let d = self.high-self.low;
         self.low+d*((z-self.low.z)/d.z).clamp(0.0,1.0)
@@ -70,6 +86,35 @@ impl Line {
         }
         if inside { Some(to) } else { hit }
     }
+}
+
+test taking_up_the_fall_starts_open_and_straight {
+    let mut q = Sailor::default();
+    q.slot = 13;
+    q.spot = deck::spots(13).start;
+    q.path.arrive(q.spot);
+    let rig = Rig::new(q,UP,1.0);
+    let mut pose = Pose::default();
+    pose.ready = true;
+    let rope = line(q);
+    let straight = rope.through(rope.tail);
+    for tick in 0..=32 {
+        pose.advance(q,0,0.0,1.0/60.0,rig);
+        let lead = rope.pulled(pose.held);
+        if pose.held<0.24 {
+            assert_eq!(pose.frame.tangent,[Vec3::ZERO;2]);
+            assert_eq!(pose.frame.grip_radius,[0.0;2]);
+            assert_eq!(lead.low,straight.low);
+        } else {
+            assert_ne!(pose.frame.tangent,[Vec3::ZERO;2]);
+            for i in 0..2 {
+                if pose.frame.tangent[i]==Vec3::ZERO { continue; }
+                let p = rig.origin+rig.direction(pose.frame.hands[i])*rig.size;
+                assert!((rope.through(p).low-lead.low).length()<1e-6);
+            }
+        }
+    }
+    assert_eq!(rope.pulled(pose.held).low,rope.low);
 }
 
 fn line(q:Sailor) -> Line {
@@ -124,7 +169,7 @@ impl Pose {
     }
 
     fn haul(mut self, q:Sailor, rig:Rig) {
-        let line = line(q);
+        let line = line(q).pulled(self.held);
         let along = (line.high-line.low).normalized().unwrap_or(UP);
         let (s,c) = math::sin_cos(deck::facing(q.spot));
         let across = Vec3::new(-s,c,0.0);
@@ -142,7 +187,7 @@ impl Pose {
             let (stroke,release) = step(phase+0.5*i as f64,STROKE,CONTACT);
             let hand = middle+(along*stroke+across*(sign(i)*release*0.19))*rig.size;
             self.frame.hands[i] = rig.local_offset(hand-rig.origin);
-            if release==0.0 {
+            if release==0.0 && self.held>=0.24 {
                 self.frame.tangent[i] = rig.local_axis(along);
                 self.frame.grip_radius[i] = HEMP/rig.size;
             }

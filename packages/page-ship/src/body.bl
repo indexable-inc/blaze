@@ -176,7 +176,11 @@ impl Rig {
         // lens chooses detail but never changes the sailor's height.
         let model = Body { height:figure::HEIGHT, ..q.body };
         let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
-        if q.path.left==0 { self.tools(mut buf,q,joints.hands[0],joints.hands[1]); }
+        if q.path.left==0 {
+            let grip = pose.tangent.iter().position(|v| *v!=Vec3::ZERO)
+                .map(|i| self.origin+self.direction(pose.hands[i])*self.size);
+            self.tools(mut buf,q,joints.hands[0],joints.hands[1],grip);
+        }
         joints.hands.map(|p| self.origin+self.direction(p)*self.size)
     }
 
@@ -187,12 +191,13 @@ impl Rig {
         self.tube(mut buf,start,end,r,r,color);
     }
 
-    fn tools(mut self, mut buf:[Limb], q:Sailor, a:Vec3, b:Vec3) {
+    fn tools(mut self, mut buf:[Limb], q:Sailor, a:Vec3, b:Vec3, grip:Option<Vec3>) {
         match q.slot {
             13 => {
                 let rope = [0.36,0.27,0.16];
                 let radius = crate::pose::equipment::HEMP;
                 let line = crate::pose::equipment::line(q);
+                let line = line.through(grip.unwrap_or(line.tail));
                 let hands = [a,b].map(|p| self.origin+self.direction(p)*self.size);
                 let bend = line.bend(q.time,hands);
                 self.fixed(mut buf,line.tail,bend,radius,rope);
