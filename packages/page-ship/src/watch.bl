@@ -911,6 +911,7 @@ fn watch_changes_while_the_ship_sails() {
     let mut longest = 0.0_f64;
     let mut blocked = None;
     let mut nearest = None;
+    let mut flight = [None;40];
     for tick in 600..3600 {
         pump_ticks += crew.pumps();
         crew.step(1.0/30.0,24,18.0,gale,0.0,0.0);
@@ -923,6 +924,16 @@ fn watch_changes_while_the_ship_sails() {
             blocked = Some((tick,i,q.slot,q.path.n,leg.n,q.path.left,q.path.at,q.offset,leg.point()));
             let center = |hand:Sailor| [hand.path.at[0]+hand.offset[0],hand.path.at[1]+hand.offset[1],hand.path.at[2]];
             let at = center(*q);
+            if let Some(stair) = q.passage {
+                flight = crew.hands.map(|o| {
+                    let p = center(o);
+                    let close = |node| deck::distance(p,deck::node(node))<1.0;
+                    if !o.hidden && !o.away && (close(stair.from) || close(stair.to)
+                        || o.passage.is_some_and(|s|s.from==stair.from || s.from==stair.to)) {
+                        Some((o.path.n,o.path.next().map(|l|l.n),p,o.passage.map(|s|(s.from,s.to,s.wait,s.granted))))
+                    } else { None }
+                });
+            }
             let mut closest = f64::INFINITY;
             nearest = None;
             for (j,o) in crew.hands.iter().enumerate() {
@@ -939,7 +950,7 @@ fn watch_changes_while_the_ship_sails() {
     }
     // A routine queue on deck must clear within the time a walking
     // sailor needs to traverse the entire 36 m ship.
-    assert!(longest<30.0,"stationary deck queue for {longest} seconds, (tick,hand,job,from,to,left,at,offset,target) {blocked:?}, nearest (hand,job,from,to,wait,position,gap) {nearest:?}");
+    assert!(longest<30.0,"stationary deck queue for {longest} seconds, (tick,hand,job,from,to,left,at,offset,target) {blocked:?}, nearest (hand,job,from,to,wait,position,gap) {nearest:?}, flight (from,to,position,request) {flight:?}");
     assert!(low < 0.22 && crew.water < 0.35,"{low} {} {pump_ticks}",crew.water);
     // Queues change individual arrival times. Balance 100 seconds of
     // leakage against 1.1 percent of the bilge per occupied pump-second.
