@@ -539,14 +539,20 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     });
                     self.push_rewrite(span, rw.ok());
                 }
-                ast::ItemKind::Struct(ident, ref generics, ref def) => {
-                    self.visit_struct(&StructParts::from_item(item, "struct ", ident, generics, def));
+                ast::ItemKind::Struct(ident, ref generics, ref def, keyword) => {
+                    self.visit_struct(
+                        &StructParts::from_item(item, keyword.words("struct "), ident, generics, def),
+                        keyword,
+                    );
                 }
                 ast::ItemKind::Union(ident, ref generics, ref def) => {
-                    self.visit_struct(&StructParts::from_item(item, "union ", ident, generics, def));
+                    self.visit_struct(
+                        &StructParts::from_item(item, "union ", ident, generics, def),
+                        ast::DataKeyword::Classic,
+                    );
                 }
-                ast::ItemKind::Enum(ident, ref generics, ref def) => {
-                    self.visit_enum(ident, &item.vis, def, generics, item.span);
+                ast::ItemKind::Enum(ident, ref generics, ref def, keyword) => {
+                    self.visit_enum(ident, &item.vis, def, generics, keyword, item.span);
                 }
                 ast::ItemKind::Mod(safety, ident, ref mod_kind) => {
                     self.format_missing_with_indent(item.span.lo());
@@ -1123,7 +1129,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
             | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
             | E::Type(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
-            | E::Use(..) | E::TryBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
+            | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
             | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
             | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
             | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)

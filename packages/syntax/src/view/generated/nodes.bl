@@ -28,7 +28,7 @@ use crate::{
         TYPE_BOUND_LIST, TYPE_PARAM, UNDERSCORE_EXPR, UNION, UNION_TYPE, UNSAFE_BINDER_CAST_EXPR,
         UNSAFE_BINDER_TYPE, UNSAFE_META, USE, USE_BOUND_GENERIC_ARGS, USE_TREE, USE_TREE_LIST,
         VARIANT, VARIANT_LIST, VISIBILITY, VISIBILITY_INNER, WHERE_CLAUSE, WHERE_PRED, WHILE_EXPR,
-        WILDCARD_PAT, YEET_EXPR, YIELD_EXPR,
+        WILDCARD_PAT, WITH_EXPR, YEET_EXPR, YIELD_EXPR,
     },
     view::{self as ast, AstChildren, AstNode, Node, Token, support},
 };
@@ -11549,6 +11549,49 @@ impl<'t> YeetExpr<'t> {
     }
 }
 
+/// `with alloc = pool, mut clock = c { .. }`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
+pub struct WithExpr<'t> {
+    pub(crate) syntax: Node<'t>,
+}
+
+impl<'t> core::fmt::Display for WithExpr<'t> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax(), f)
+    }
+}
+
+impl<'t> ast::HasAttrs<'t> for WithExpr<'t> {}
+
+impl<'t> AstNode<'t> for WithExpr<'t> {
+    #[inline]
+    fn kind() -> SyntaxKind
+    where
+        Self: Sized,
+    {
+        WITH_EXPR
+    }
+
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        kind == WITH_EXPR
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(Self { syntax })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        self.syntax
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
 pub struct YieldExpr<'t> {
     pub(crate) syntax: Node<'t>,
@@ -12108,6 +12151,7 @@ pub enum Expr<'t> {
     UnsafeBinderCastExpr(UnsafeBinderCastExpr<'t>),
     WhileExpr(WhileExpr<'t>),
     YeetExpr(YeetExpr<'t>),
+    WithExpr(WithExpr<'t>),
     YieldExpr(YieldExpr<'t>),
 }
 
@@ -12129,6 +12173,7 @@ impl<'t> AstNode<'t> for Expr<'t> {
             SyntaxKind::ARRAY_EXPR
                 | SyntaxKind::ASM_EXPR
                 | SyntaxKind::AWAIT_EXPR
+                | SyntaxKind::WITH_EXPR
                 | SyntaxKind::BECOME_EXPR
                 | SyntaxKind::BIN_EXPR
                 | SyntaxKind::BLOCK_EXPR
@@ -12288,6 +12333,9 @@ impl<'t> AstNode<'t> for Expr<'t> {
         if kind == SyntaxKind::YIELD_EXPR {
             return Some(Self::YieldExpr(ast::YieldExpr { syntax }));
         }
+        if kind == SyntaxKind::WITH_EXPR {
+            return Some(Self::WithExpr(ast::WithExpr { syntax }));
+        }
         None
     }
 
@@ -12332,6 +12380,7 @@ impl<'t> AstNode<'t> for Expr<'t> {
             Self::UnsafeBinderCastExpr(it) => it.syntax(),
             Self::WhileExpr(it) => it.syntax(),
             Self::YeetExpr(it) => it.syntax(),
+            Self::WithExpr(it) => it.syntax(),
             Self::YieldExpr(it) => it.syntax(),
         }
     }
@@ -12600,6 +12649,13 @@ impl<'t> From<YeetExpr<'t>> for Expr<'t> {
     #[inline]
     fn from(node: YeetExpr<'t>) -> Expr<'t> {
         Expr::YeetExpr(node)
+    }
+}
+
+impl<'t> From<WithExpr<'t>> for Expr<'t> {
+    #[inline]
+    fn from(node: WithExpr<'t>) -> Expr<'t> {
+        Expr::WithExpr(node)
     }
 }
 

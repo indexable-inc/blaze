@@ -339,6 +339,10 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
         }
         at_clause = at_where_tail(p);
         if !comma && !at_clause {
+            // `type Pair<T>(T, T) where T: Copy` ends without a `;`, at the next item.
+            if p.blaze_enabled_at(0) {
+                break;
+            }
             p.error("expected comma");
         }
     }

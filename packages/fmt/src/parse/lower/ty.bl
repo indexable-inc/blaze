@@ -168,7 +168,106 @@ impl Lower<'_> {
                 self.unsupported(self.tsp(token), "an unexpected token in an effect row");
             }
         }
-        ast::EffectRow { text, span: self.nsp(row) }
+        ast::EffectRow { text, span: self.nsp(row), has_using: false }
+    }
+
+    /// The `using` clause and the effects of `f`, in the order in which they are written.
+    pub(super) fn signature_tail(&self, f: ra::Fn<'_>) -> Option<ast::EffectRow> {
+        let mut tail: Option<ast::EffectRow> = None;
+        let mut before_where = None;
+        for child in f.syntax().children() {
+            let part = if let Some(row) = ra::EffectRow::cast(child) {
+                self.effect_row(row)
+            } else if child.kind() == SyntaxKind::USING_CLAUSE {
+                self.using_clause(child)
+            } else {
+                if child.kind() == SyntaxKind::WHERE_CLAUSE {
+                    before_where = Some(tail.is_some());
+                }
+                if child.kind() == SyntaxKind::RET_TYPE && tail.is_some() {
+                    self.unsupported(self.nsp(child), "a return type after `using`");
+                }
+                continue;
+            };
+            tail = Some(match tail {
+                None => part,
+                Some(first) => {
+                    if before_where == Some(true) {
+                        self.unsupported(part.span, "a `where` between `using` and the effects");
+                    }
+                    ast::EffectRow {
+                        text: format!("{} {}", first.text, part.text),
+                        span: first.span.to(part.span),
+                        has_using: first.has_using || part.has_using,
+                    }
+                }
+            });
+        }
+        tail
+    }
+
+    /// `using alloc: Alloc<'_>, mut clock: Clock` as it is written, but for the spaces.
+    fn using_clause(&self, clause: ra::Node<'_>) -> ast::EffectRow {
+        let mut text = String::new();
+        // Delay separators so that a trailing comma disappears.
+        let mut comma = false;
+        for child in clause.children_with_tokens() {
+            let part = match child {
+                NodeOrToken::Node(param) => self.using_param(param),
+                NodeOrToken::Token(token) => token.text().to_owned(),
+            };
+            match child.kind() {
+                SyntaxKind::WHITESPACE => continue,
+                SyntaxKind::COMMA => {
+                    comma = true;
+                    continue;
+                }
+                SyntaxKind::R_PAREN | SyntaxKind::R_CURLY => {
+                    text.push_str(&part);
+                    comma = false;
+                    continue;
+                }
+                _ => {}
+            }
+            if comma {
+                text.push(',');
+                comma = false;
+            }
+            if !text.is_empty() && !text.ends_with(['(', '{']) {
+                text.push(' ');
+            }
+            text.push_str(&part);
+        }
+        ast::EffectRow { text, span: self.nsp(clause), has_using: true }
+    }
+
+    /// `mut alloc: Alloc<'_>`.
+    fn using_param(&self, param: ra::Node<'_>) -> String {
+        let mark = if param.child_token(SyntaxKind::MUT_KW).is_some() { "mut " } else { "" };
+        let name = param.children().find_map(ra::Name::cast).map(|name| self.written(name.syntax()));
+        let ty = param.children().find_map(ra::Type::cast).map(|ty| self.written(ty.syntax()));
+        match (name, ty) {
+            (Some(name), Some(ty)) => format!("{mark}{name}: {ty}"),
+            _ => {
+                self.unsupported(self.nsp(param), "a `using` parameter without a name and a type");
+                String::new()
+            }
+        }
+    }
+
+    /// The text of `node` with each run of white space as one space.
+    fn written(&self, node: ra::Node<'_>) -> String {
+        let mut text = String::new();
+        for token in node.descendants_with_tokens().filter_map(NodeOrToken::into_token) {
+            match token.kind() {
+                SyntaxKind::WHITESPACE => text.push(' '),
+                SyntaxKind::COMMENT => {
+                    self.unsupported(self.tsp(token), "a comment inside a `using` parameter");
+                }
+                _ => text.push_str(token.text()),
+            }
+        }
+        text
     }
 
     /// rustc's `parse_ty_fn_ptr`: `decl_span` runs from the qualifiers (after any `for<..>`)

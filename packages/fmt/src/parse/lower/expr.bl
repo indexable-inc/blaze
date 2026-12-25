@@ -307,7 +307,10 @@ impl Lower<'_> {
                     Some(ra::UnaryOp::Deref) => ast::UnOp::Deref,
                     Some(ra::UnaryOp::Not) => ast::UnOp::Not,
                     Some(ra::UnaryOp::Neg) => ast::UnOp::Neg,
-                    None => return self.expr_err(span),
+                    None => match argument_mark(p.syntax()) {
+                        Some(mark) => mark,
+                        None => return self.expr_err(span),
+                    },
                 };
                 ast::ExprKind::Unary(op, self.opt_expr(p.expr(), span))
             }
@@ -425,6 +428,7 @@ impl Lower<'_> {
                 };
                 ast::ExprKind::While(cond, body, label)
             }
+            ra::Expr::WithExpr(w) => return self.with_expr(w.syntax(), attrs),
             ra::Expr::YeetExpr(y) => ast::ExprKind::Yeet(y.expr().map(|e| self.expr(e))),
             ra::Expr::YieldExpr(y) => {
                 ast::ExprKind::Yield(ast::YieldKind::Prefix(y.expr().map(|e| self.expr(e))))
@@ -725,6 +729,7 @@ impl Lower<'_> {
             span,
             is_placeholder: false,
             has_const_keyword: false,
+            passing: None,
         }
     }
 
@@ -774,9 +779,9 @@ impl Lower<'_> {
             if m.bikeshed_token().is_some() {
                 self.unsupported(span, "a typed `try` block");
             }
-            ast::ExprKind::TryBlock(
+            ast::ExprKind::PrefixedBlock(
+                ast::BlockPrefix::Try,
                 self.block_from(b, braces, ast::BlockCheckMode::Default),
-                None,
             )
         } else {
             let rules = if b.unsafe_token().is_some() {
@@ -787,6 +792,37 @@ impl Lower<'_> {
             ast::ExprKind::Block(self.block_from(b, span, rules), label)
         };
         self.mk_expr(span, kind, attrs)
+    }
+
+    /// `with alloc = pool, mut clock = c { .. }`.
+    fn with_expr(&self, node: ra::Node<'_>, mut attrs: ast::AttrVec) -> Box<ast::Expr> {
+        let span = self.nsp(node);
+        let mut bindings = ThinVec::new();
+        for binding in node.children().filter(|n| n.kind() == SyntaxKind::WITH_BINDING) {
+            let binding_span = self.nsp(binding);
+            let Some(name) = binding.children().find_map(ra::Name::cast) else {
+                return self.expr_err(binding_span);
+            };
+            bindings.push(ast::WithBinding {
+                mutable: binding.child_token(SyntaxKind::MUT_KW).is_some(),
+                name: self.name(name),
+                value: binding.children().find_map(ra::Expr::cast).map(|value| self.expr(value)),
+                span: binding_span,
+            });
+        }
+        if node.child_token(SyntaxKind::L_PAREN).is_some() {
+            self.unsupported(span, "a `with` whose bindings stand in parentheses");
+        }
+        let Some(body) = node.children().filter_map(ra::BlockExpr::cast).last() else {
+            return self.expr_err(span);
+        };
+        attrs.extend(self.block_inner_attrs(body));
+        let block = self.block_expr_inner(body);
+        self.mk_expr(
+            span,
+            ast::ExprKind::PrefixedBlock(ast::BlockPrefix::With(bindings), block),
+            attrs,
+        )
     }
 
     /// The block of a function body, loop or `if` branch: its braces.
@@ -1064,5 +1100,17 @@ fn assign_op(op: ra::ArithOp) -> ast::AssignOpKind {
         ArithOp::BitOr => BitOrAssign,
         ArithOp::Shl => ShlAssign,
         ArithOp::Shr => ShrAssign,
+    }
+}
+
+/// What `mut x`, `move x` or `move mut x` says about the argument `x`.
+fn argument_mark(node: ra::Node<'_>) -> Option<ast::UnOp> {
+    let moved = node.child_token(SyntaxKind::MOVE_KW).is_some();
+    let mutable = node.child_token(SyntaxKind::MUT_KW).is_some();
+    match (moved, mutable) {
+        (true, true) => Some(ast::UnOp::MoveMut),
+        (true, false) => Some(ast::UnOp::Move),
+        (false, true) => Some(ast::UnOp::Mut),
+        (false, false) => None,
     }
 }

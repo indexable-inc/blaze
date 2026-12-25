@@ -156,7 +156,12 @@ impl Lower<'_> {
                     .variant_list()
                     .map(|l| l.variants().map(|v| self.variant(v)).collect())
                     .unwrap_or_default();
-                ast::ItemKind::Enum(ident, generics, ast::EnumDef { variants })
+                ast::ItemKind::Enum(
+                    ident,
+                    generics,
+                    ast::EnumDef { variants },
+                    self.data_keyword(node),
+                )
             }
             ra::Item::ExternBlock(b) => {
                 let safety = self.safety(b.unsafe_token(), None);
@@ -265,7 +270,7 @@ impl Lower<'_> {
                 let ident = self.item_name(s.name(), span);
                 let (data, tuple_end) = self.variant_data(s.field_list());
                 let generics = self.adt_generics(s, ident.span, tuple_end);
-                ast::ItemKind::Struct(ident, generics, data)
+                ast::ItemKind::Struct(ident, generics, data, self.data_keyword(node))
             }
             ra::Item::Trait(t) => {
                 let (tr, attrs) = self.trait_item(t, span);
@@ -290,6 +295,22 @@ impl Lower<'_> {
             }
         };
         Some(self.mk_item(node, vis, inner, kind))
+    }
+
+    /// Which keyword declared the struct or enum `node`.
+    fn data_keyword(&self, node: ra::Node<'_>) -> ast::DataKeyword {
+        if node.child_token(SyntaxKind::TYPE_KW).is_none() {
+            return ast::DataKeyword::Classic;
+        }
+        // A name is a node: the only identifier that is a direct child stands before `type`.
+        match node.child_token(SyntaxKind::IDENT) {
+            None => ast::DataKeyword::Type,
+            Some(word) if word.text() == "sealed" => ast::DataKeyword::SealedType,
+            Some(word) => {
+                self.unsupported(self.tsp(word), "an unknown word before `type`");
+                ast::DataKeyword::Type
+            }
+        }
     }
 
     fn item_err<T>(&self, span: Span) -> Option<T> {
@@ -352,7 +373,7 @@ impl Lower<'_> {
         let params = f.param_list();
         let params_span = params.map(|p| self.nsp(p.syntax())).unwrap_or(ident.span);
         let mut decl = self.fn_decl(params, f.ret_type(), span);
-        decl.effects = f.effect_row().map(|row| self.effect_row(row));
+        decl.effects = self.signature_tail(f);
         let decl_end = match &decl.output {
             ast::FnRetTy::Ty(ty) => ty.span,
             ast::FnRetTy::Default(_) => params_span,
@@ -722,7 +743,16 @@ impl Lower<'_> {
             ),
             Some(ra::FieldList::TupleFieldList(list)) => (
                 ast::VariantData::Tuple(
-                    list.fields().map(|f| self.tuple_field(f)).collect(),
+                    list.syntax()
+                        .children()
+                        .filter_map(|child| {
+                            if let Some(named) = ra::RecordField::cast(child) {
+                                Some(self.record_field(named))
+                            } else {
+                                ra::TupleField::cast(child).map(|f| self.tuple_field(f))
+                            }
+                        })
+                        .collect(),
                     DUMMY_NODE_ID,
                 ),
                 Some(self.nsp(list.syntax())),

@@ -56,6 +56,8 @@ enum Operation {
     /// Format files and their child modules.
     Format {
         files: Vec<(PathBuf, Option<Edition>)>,
+        /// A directory was named, so `files` has the modules too.
+        each_alone: bool,
         minimal_config_output: Option<ConfigOutput>,
     },
     /// Print the help message.
@@ -353,7 +355,7 @@ fn execute<'a>(
     alloc: Alloc<'a>,
 ) -> Result<'a, i32> {
     let matches = opts.parse(args)?;
-    let options = GetOptsOptions::from_matches(&matches)?;
+    let mut options = GetOptsOptions::from_matches(&matches)?;
     let mut sink = io::sink();
     let mut stdout = stdout();
     let mut out: &mut dyn Write = if quiet { &mut sink } else { &mut stdout };
@@ -405,10 +407,12 @@ fn execute<'a>(
             Ok(0)
         }
         Operation::Stdin { input } => format_string(input, options, out, alloc),
-        Operation::Format {
-            files,
-            minimal_config_output,
-        } => format(files, minimal_config_output, options, out, alloc),
+        Operation::Format { files, each_alone, minimal_config_output } => {
+            if each_alone {
+                options.skip_children = Some(true);
+            }
+            format(files, minimal_config_output, options, out, alloc)
+        }
     }
 }
 
@@ -466,6 +470,21 @@ fn apply_file_lines(config: &mut Config, lines: FileLines) {
     }
 }
 
+/// The configuration of the files in `dir`: the one of Blaze, or the nearest rustfmt.toml's.
+fn config_for<'a>(
+    blaze: bool,
+    dir: Option<&Path>,
+    options: &GetOptsOptions,
+    alloc: Alloc<'a>,
+) -> Result<'a, (Config, Option<PathBuf>)> {
+    if !blaze {
+        return Ok(load_config(dir, Some(options.clone()), alloc)?);
+    }
+    let mut config = Config::for_blaze();
+    options.clone().apply_to(&mut config);
+    Ok((config, None))
+}
+
 fn format<'a>(
     files: Vec<(PathBuf, Option<Edition>)>,
     minimal_config_output: Option<ConfigOutput>,
@@ -481,7 +500,8 @@ fn format<'a>(
     let explicit_edition = options.edition;
     let dir = files.first().and_then(|(file, _)| file.parent());
     options.edition = explicit_edition.or_else(|| files.first().and_then(|(_, edition)| *edition));
-    let (config, config_path) = load_config(dir, Some(options.clone()), alloc)?;
+    let mut blaze = files.first().is_some_and(|(file, _)| crate::source_file::is_blaze(file));
+    let (config, config_path) = config_for(blaze, dir, &options, alloc)?;
 
     if config.verbose() == Verbosity::Verbose {
         if let Some(path) = config_path.as_ref() {
@@ -501,11 +521,18 @@ fn format<'a>(
             session.add_operational_error();
         } else {
             let edition = explicit_edition.or(edition);
-            if index != 0 && (options.config_path.is_none() || options.edition != edition) {
+            let same_style = blaze && crate::source_file::is_blaze(&file);
+            if index != 0
+                && !same_style
+                && (options.config_path.is_none()
+                    || options.edition != edition
+                    || blaze != crate::source_file::is_blaze(&file))
+            {
                 options.edition = edition;
+                blaze = crate::source_file::is_blaze(&file);
                 let dir = file.parent().ok_or_else(|| ConfigError::NoParent { file: file.clone() })?;
                 let (local_config, config_path) =
-                    load_config(Some(dir), Some(options.clone()), alloc)?;
+                    config_for(blaze, Some(dir), &options, alloc)?;
                 if session.minimal_config_target.is_some() {
                     local_config.inherit_usage(&session.config);
                 }
@@ -705,6 +732,16 @@ fn determine_operation<'a>(
     for path in free_matches {
         add_file(path, common)?;
     }
+    // Every file below a directory is there by name, so none has to be found from its parent.
+    let mut below = Vec::new();
+    let each_alone = files.iter().any(|(path, _)| path.is_dir());
+    for (directory, _) in files.iter().filter(|(path, _)| path.is_dir()) {
+        crate::source_file::blaze_files(directory, &mut below)?;
+    }
+    if !below.is_empty() {
+        files.retain(|(path, _)| !path.is_dir());
+        files.extend(below.into_iter().filter(|path| seen.insert(path.clone())).map(|path| (path, None)));
+    }
 
     // if no file argument is supplied, read from stdin
     if files.is_empty() {
@@ -732,6 +769,7 @@ fn determine_operation<'a>(
     options.verify_file_lines(&seen);
     Ok(Operation::Format {
         files,
+        each_alone,
         minimal_config_output,
     })
 }

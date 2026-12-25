@@ -7,11 +7,11 @@ use super::{
     patterns, types, uniq,
 };
 use crate::SyntaxKind::{
-    AMP, AMP2, AMPEQ, ARG_LIST, AS_KW, AT, AWAIT_EXPR, AWAIT_KW, BANG, BIN_EXPR, CALL_EXPR, CARET,
+    AMP, AMP2, AMPEQ, ARG_LIST, ASYNC_KW, AS_KW, AT, AWAIT_EXPR, AWAIT_KW, BANG, BIN_EXPR, CALL_EXPR, CARET,
     CARETEQ, CAST_EXPR, COLON, COLON2, COMMA, CONST_KW, CRATE_KW, DOT, DOT2, DOT2EQ, DO_EXPR, DO_KW,
-    ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, GHOST_KW, GTEQ, IDENT,
+    ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, FN_KW, GHOST_KW, GTEQ, IDENT,
     INDEX_EXPR, INT_NUMBER, IS_KW, LET_ELSE, LET_EXPR, LET_KW, LET_STMT, LTEQ, L_ANGLE, L_BRACK,
-    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MUT_KW,
+    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MOVE_KW, MUT_KW,
     NEQ, OUT_KW, PATH_EXPR, PERCENT, PERCENTEQ, PIPE, PIPE2, PIPEEQ, PLUS, PLUSEQ, POUND,
     PREFIX_EXPR, QUESTION, RANGE_EXPR, RAW_KW, RECORD_EXPR, RECORD_EXPR_FIELD,
     RECORD_EXPR_FIELD_LIST, REF_EXPR, REGION_KW, REGION_STMT, R_ANGLE, R_BRACK, R_CURLY, R_PAREN,
@@ -855,18 +855,36 @@ fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
                 // Malformed attribute recovery can leave us short of the predicted colon.
                 if p.at(COLON) {
                     p.bump(COLON);
-                    expr(p);
+                    argument(p);
                 } else {
                     p.error("expected `:`");
                 }
                 field.complete(p, RECORD_EXPR_FIELD);
                 true
             } else {
-                expr(p).is_some()
+                argument(p)
             }
         },
     );
     m.complete(p, ARG_LIST);
+}
+
+/// An argument, marked where the call changes or takes the value: `f(mut x)`, `f(move x)`.
+fn argument<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    let marked = p.blaze_enabled_at(0)
+        && (p.at(MUT_KW)
+            || (p.at(MOVE_KW)
+                && !matches!(p.nth(1), PIPE | ASYNC_KW | FN_KW)
+                && (p.nth_at(1, MUT_KW) || EXPR_FIRST.contains(p.nth(1)))));
+    if !marked {
+        return expr(p).is_some();
+    }
+    let m = p.start();
+    p.bump_any();
+    p.eat(MUT_KW);
+    let parsed = expr(p).is_some();
+    m.complete(p, PREFIX_EXPR);
+    parsed
 }
 
 // test path_expr

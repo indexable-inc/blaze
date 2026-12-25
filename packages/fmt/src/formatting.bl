@@ -248,6 +248,13 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             snippet_provider.entire_snippet(),
         );
 
+        if source_file::is_blaze_name(&path)
+            && let Err(difference) =
+                crate::fidelity::compare(snippet_provider.entire_snippet(), &visitor.buffer)
+        {
+            return Err(ErrorKind::Unfaithful { file: path, difference });
+        }
+
         if visitor.macro_rewrite_failure {
             self.report.add_macro_format_failure();
         }
@@ -354,6 +361,7 @@ impl FormattingError {
             ErrorKind::DeprecatedAttr
             | ErrorKind::BadAttr
             | ErrorKind::VersionMismatch
+            | ErrorKind::Unfaithful { .. }
             | ErrorKind::ModuleResolutionError(_)
             | ErrorKind::InvalidGlobPattern(_) => false,
         }
@@ -584,6 +592,7 @@ impl<'a> FormatLines<'a> {
             | ErrorKind::ModuleResolutionError(_)
             | ErrorKind::ParseError
             | ErrorKind::VersionMismatch
+            | ErrorKind::Unfaithful { .. }
             | ErrorKind::InvalidGlobPattern(_) => true,
         }
     }

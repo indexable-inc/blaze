@@ -410,6 +410,10 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         consts::konst(p, m);
     } else if kind == TYPE_KW {
         type_alias(p, m);
+    } else if kind == IDENT && la == TYPE_KW && p.blaze_enabled_at(0) {
+        // `sealed type`. The parser sees kinds only: whoever reads the tree checks the word.
+        p.bump(IDENT);
+        type_alias(p, m);
     } else if kind == STRUCT_KW {
         adt::strukt(p, m);
     } else if kind == ENUM_KW {
@@ -500,6 +504,15 @@ fn type_alias<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     // test type_item_where_clause_deprecated
     // type Foo where Foo: Copy = ();
     generic_params::opt_where_clause(p);
+    if p.blaze_enabled_at(0) {
+        // `type Point(x: f64, y: f64)` is a record and `type Shape { Dot | Line(f64) }` a choice.
+        if p.at(L_PAREN) {
+            return adt::record_type_item(p, m);
+        }
+        if p.at(L_CURLY) {
+            return adt::choice_type_item(p, m);
+        }
+    }
     if p.eat(EQ) {
         let rhs = p.start();
         types::type_(p);

@@ -10,7 +10,7 @@ use crate::view::Expr::{
     CfgPredExpr, ClosureExpr, ContinueExpr, FieldExpr, ForExpr, FormatArgsExpr, IfExpr,
     IncludeBytesExpr, IndexExpr, LetExpr, Literal, LoopExpr, MacroExpr, MatchExpr, MethodCallExpr,
     OffsetOfExpr, ParenExpr, PathExpr, PrefixExpr, RangeExpr, RecordExpr, RefExpr, ReturnExpr,
-    TryExpr, TupleExpr, UnderscoreExpr, UnsafeBinderCastExpr, WhileExpr, YeetExpr, YieldExpr,
+    TryExpr, TupleExpr, UnderscoreExpr, UnsafeBinderCastExpr, WhileExpr, WithExpr, YeetExpr, YieldExpr,
 };
 
 pub use crate::ast::prec::{ExprPrecedence, Fixity};
@@ -77,7 +77,7 @@ impl<'t> Expr<'t> {
             | Expr::RecordExpr(_)
             | Expr::TupleExpr(_)
             | Expr::UnderscoreExpr(_)
-            | Expr::WhileExpr(_)
+            | Expr::WhileExpr(_) | Expr::WithExpr(_)
             | Expr::IncludeBytesExpr(_)
             | Expr::CfgPredExpr(_)
             | Expr::UnsafeBinderCastExpr(_) => ExprPrecedence::Unambiguous,
@@ -121,7 +121,7 @@ impl<'t> Expr<'t> {
             | PathExpr(_)
             | ParenExpr(_)
             | IfExpr(_)
-            | WhileExpr(_)
+            | WhileExpr(_) | WithExpr(_)
             | ForExpr(_)
             | LoopExpr(_)
             | MatchExpr(_)
@@ -162,7 +162,7 @@ impl<'t> Expr<'t> {
             | MatchExpr(_) | MethodCallExpr(_) | OffsetOfExpr(_) | ParenExpr(_)
             | PathExpr(_) | PrefixExpr(_) | RangeExpr(_) | RecordExpr(_) | RefExpr(_)
             | TryExpr(_) | TupleExpr(_) | UnderscoreExpr(_) | UnsafeBinderCastExpr(_)
-            | WhileExpr(_) => false,
+            | WhileExpr(_) | WithExpr(_) => false,
         }
     }
 
@@ -174,7 +174,7 @@ impl<'t> Expr<'t> {
         loop {
             match current {
                 MatchExpr(_) if !current.is_block_like() => {}
-                ForExpr(_) | IfExpr(_) | MatchExpr(_) | WhileExpr(_) => return true,
+                ForExpr(_) | IfExpr(_) | MatchExpr(_) | WhileExpr(_) | WithExpr(_) => return true,
                 BinExpr(_) | RangeExpr(_) | BreakExpr(_) | ContinueExpr(_) | PrefixExpr(_)
                 | RefExpr(_) | ReturnExpr(_) | BecomeExpr(_) | YieldExpr(_) | YeetExpr(_)
                 | LetExpr(_) | AwaitExpr(_) | CallExpr(_) | CastExpr(_) | FieldExpr(_)
@@ -271,7 +271,7 @@ impl<'t> Expr<'t> {
                 | MatchExpr(_) | MethodCallExpr(_) | OffsetOfExpr(_) | ParenExpr(_)
                 | PathExpr(_) | PrefixExpr(_) | RangeExpr(_) | RecordExpr(_) | RefExpr(_)
                 | ReturnExpr(_) | TryExpr(_) | TupleExpr(_) | UnderscoreExpr(_)
-                | UnsafeBinderCastExpr(_) | WhileExpr(_) | YeetExpr(_) | YieldExpr(_) => break,
+                | UnsafeBinderCastExpr(_) | WhileExpr(_) | WithExpr(_) | YeetExpr(_) | YieldExpr(_) => break,
             };
 
             if let Some(next) = next {
@@ -360,7 +360,7 @@ impl<'t> Expr<'t> {
                 | ContinueExpr(_) | ForExpr(_) | FormatArgsExpr(_) | IfExpr(_)
                 | IncludeBytesExpr(_) | Literal(_) | LoopExpr(_) | MacroExpr(_)
                 | MatchExpr(_) | OffsetOfExpr(_) | ParenExpr(_) | PathExpr(_) | TupleExpr(_)
-                | UnderscoreExpr(_) | UnsafeBinderCastExpr(_) | WhileExpr(_) => None,
+                | UnderscoreExpr(_) | UnsafeBinderCastExpr(_) | WhileExpr(_) | WithExpr(_) => None,
             };
         }
         false
@@ -542,7 +542,7 @@ impl<'t> Expr<'t> {
                 | PathExpr(_)
                 | ParenExpr(_)
                 | IfExpr(_)
-                | WhileExpr(_)
+                | WhileExpr(_) | WithExpr(_)
                 | ForExpr(_)
                 | LoopExpr(_)
                 | BlockExpr(_)

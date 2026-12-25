@@ -1123,6 +1123,12 @@ pub type AssignOp = Spanned<AssignOpKind>;
 /// Note that `&data` is not an operator, it's an `AddrOf` expression.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UnOp {
+    /// `mut x` as an argument: the call may change `x`.
+    Mut,
+    /// `move x` as an argument: the call takes `x`.
+    Move,
+    /// `move mut x` as an argument.
+    MoveMut,
     /// The `*` operator for dereferencing
     Deref,
     /// The `!` operator for logical inversion
@@ -1134,6 +1140,9 @@ pub enum UnOp {
 impl UnOp {
     pub fn as_str(&self) -> &'static str {
         match self {
+            UnOp::Mut => "mut ",
+            UnOp::Move => "move ",
+            UnOp::MoveMut => "move mut ",
             UnOp::Deref => "*",
             UnOp::Not => "!",
             UnOp::Neg => "-",
@@ -1506,7 +1515,7 @@ impl Expr {
             | ExprKind::Gen(..)
             | ExprKind::Await(..)
             | ExprKind::Use(..)
-            | ExprKind::TryBlock(..)
+            | ExprKind::PrefixedBlock(..)
             | ExprKind::Assign(..)
             | ExprKind::AssignOp(..)
             | ExprKind::Field(..)
@@ -1731,7 +1740,7 @@ pub enum ExprKind {
     /// syntax to avoid deciding what keyword or symbol should go there.
     /// It's that way for experimentation only; an RFC to decide the final
     /// semantics and syntax would be needed to put it on stabilization-track.
-    TryBlock(Box<Block>, Option<Box<Ty>>),
+    PrefixedBlock(BlockPrefix, Box<Block>),
 
     /// An assignment (`a = foo()`).
     /// The `Span` argument is the span of the `=` token.
@@ -2749,6 +2758,7 @@ pub struct Param {
     /// Records whether `const` was written before the parameter.
     /// This only tracks syntax, not whether it's a valid const generic param.
     pub has_const_keyword: bool,
+    pub passing: Option<Passing>,
 }
 
 /// Alternative representation for `Arg`s describing `self` parameter of methods.
@@ -2845,6 +2855,7 @@ impl Param {
             id: DUMMY_NODE_ID,
             is_placeholder: false,
             has_const_keyword: false,
+            passing: None,
         }
     }
 
@@ -2866,10 +2877,60 @@ impl Param {
     }
 }
 
+/// The word before a parameter that says how it is passed: `move`, `move mut`, `mut` before a
+/// pattern in parentheses, `code`.
+#[derive(Clone, Debug)]
+pub struct Passing {
+    pub words: String,
+    pub span: Span,
+}
+
+/// What stands after a function's return type besides its `where`: a `using` clause, a row of
+/// effects, or both.
 #[derive(Clone, Debug)]
 pub struct EffectRow {
     pub text: String,
     pub span: Span,
+    pub has_using: bool,
+}
+
+/// The words that open a block other than those of `unsafe`, `const` and the loops.
+#[derive(Clone, Debug)]
+pub enum BlockPrefix {
+    Try,
+    TypedTry(Box<Ty>),
+    /// `with alloc = pool, mut clock = c { .. }`.
+    With(ThinVec<WithBinding>),
+}
+
+#[derive(Clone, Debug)]
+pub struct WithBinding {
+    pub mutable: bool,
+    pub name: Ident,
+    pub value: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+/// The keyword that declared a struct or an enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataKeyword {
+    /// `struct` or `enum`.
+    Classic,
+    /// `type Point(x: f64)` or `type Shape { Dot | Line(f64) }`.
+    Type,
+    /// The same after `sealed`.
+    SealedType,
+}
+
+impl DataKeyword {
+    /// The header's words, where `classic` is what Rust writes.
+    pub fn words(self, classic: &'static str) -> &'static str {
+        match self {
+            DataKeyword::Classic => classic,
+            DataKeyword::Type => "type ",
+            DataKeyword::SealedType => "sealed type ",
+        }
+    }
 }
 
 /// A signature (not the body) of a function declaration.
@@ -4031,11 +4092,11 @@ pub enum ItemKind {
     /// An enum definition (`enum`).
     ///
     /// E.g., `enum Foo<A, B> { C<A>, D<B> }`.
-    Enum(Ident, Generics, EnumDef),
+    Enum(Ident, Generics, EnumDef, DataKeyword),
     /// A struct definition (`struct`).
     ///
     /// E.g., `struct Foo<A> { x: A }`.
-    Struct(Ident, Generics, VariantData),
+    Struct(Ident, Generics, VariantData, DataKeyword),
     /// A union definition (`union`).
     ///
     /// E.g., `union Foo<A, B> { x: A, y: B }`.

@@ -37,14 +37,12 @@ pub(super) fn unsupported_syntax(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::SPEC_CLAUSE
-            | SyntaxKind::USING_CLAUSE
             | SyntaxKind::IMPL_DELEGATE
             | SyntaxKind::MACHINE_DEF
             | SyntaxKind::REGION_STMT
             | SyntaxKind::DEFER_EXPR
             | SyntaxKind::ERRDEFER_EXPR
             | SyntaxKind::DO_EXPR
-            | SyntaxKind::WITH_EXPR
             | SyntaxKind::IN_REGION_TYPE
             | SyntaxKind::REFINED_TYPE
             | SyntaxKind::UNION_TYPE
@@ -1057,7 +1055,37 @@ impl<'a> Lower<'a> {
                 (ty, p.syntax().child_token(SyntaxKind::CONST_KW).is_some())
             }
         };
-        self.typed_param(p.pat(), attrs, span, ty, has_const_keyword)
+        let mut param = self.typed_param(p.pat(), attrs, span, ty, has_const_keyword);
+        param.passing = self.passing(p.syntax());
+        param
+    }
+
+    /// The words of `param` that say how it is passed.
+    fn passing(&self, param: ra::Node<'_>) -> Option<ast::Passing> {
+        let mut passing: Option<ast::Passing> = None;
+        for child in param.children_with_tokens() {
+            let NodeOrToken::Token(token) = child else {
+                if super::lower::is_attr_node(child.kind()) {
+                    continue;
+                }
+                break;
+            };
+            match token.kind() {
+                SyntaxKind::MOVE_KW | SyntaxKind::MUT_KW => {}
+                SyntaxKind::IDENT if token.text() == "code" => {}
+                SyntaxKind::WHITESPACE => continue,
+                _ => break,
+            }
+            let span = self.tsp(token);
+            passing = Some(match passing {
+                None => ast::Passing { words: format!("{} ", token.text()), span },
+                Some(first) => ast::Passing {
+                    words: format!("{}{} ", first.words, token.text()),
+                    span: first.span.to(span),
+                },
+            });
+        }
+        passing
     }
 
     fn typed_param(
@@ -1084,6 +1112,7 @@ impl<'a> Lower<'a> {
             span,
             is_placeholder: false,
             has_const_keyword,
+            passing: None,
         }
     }
 
@@ -1119,7 +1148,12 @@ impl<'a> Lower<'a> {
             node: kind,
             span: lo.to(eself_ident.span),
         };
-        ast::Param::from_self(attrs, eself, eself_ident)
+        let mut param = ast::Param::from_self(attrs, eself, eself_ident);
+        param.passing = sp.syntax().child_token(SyntaxKind::MOVE_KW).map(|token| ast::Passing {
+            words: "move ".to_owned(),
+            span: self.tsp(token),
+        });
+        param
     }
 
     // ---- bounds ----

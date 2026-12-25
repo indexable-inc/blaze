@@ -2120,6 +2120,23 @@ impl Config {
         }
     }
 
+    /// The one style of `.bl` files. Lines are as wide as the ones that people wrote, and a
+    /// construct stays on one line while it fits. The options that make rustfmt add, drop or
+    /// move tokens are off, so that [`crate::fidelity`] can hold the result against its source.
+    pub fn for_blaze() -> Config {
+        const WIDTH: usize = 120;
+        let mut config = Config::default_with_style_edition(StyleEdition::Edition2024);
+        let mut set = config.set();
+        set.edition(Edition::Edition2024);
+        set.max_width(WIDTH);
+        set.use_small_heuristics(Heuristics::Max);
+        set.merge_derives(false);
+        set.remove_nested_parens(false);
+        set.force_explicit_abi(false);
+        set.match_arm_leading_pipes(MatchArmLeadingPipe::Preserve);
+        config
+    }
+
     /// Whether rustfmt's version meets `required_version`, the versions read in `alloc`.
     pub(crate) fn version_meets_requirement(&self, alloc: Alloc<'_>) -> bool {
         if self.was_set().required_version() {

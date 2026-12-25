@@ -93,6 +93,7 @@ fn error_kind_to_level(error_kind: &ErrorKind) -> Level {
         | ErrorKind::LostComment
         | ErrorKind::BadAttr
         | ErrorKind::InvalidGlobPattern(_)
+        | ErrorKind::Unfaithful { .. }
         | ErrorKind::VersionMismatch => Level::Error,
         ErrorKind::DeprecatedAttr => Level::Warning,
     }

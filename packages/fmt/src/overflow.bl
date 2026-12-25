@@ -608,7 +608,7 @@ impl<'a> Context<'a> {
                     E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..)
                     | E::Tup(..) | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..)
                     | E::Cast(..) | E::Type(..) | E::Let(..) | E::Block(..) | E::Gen(..)
-                    | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+                    | E::Await(..) | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..)
                     | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
                     | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
                     | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)

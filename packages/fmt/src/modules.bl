@@ -475,9 +475,11 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 DirectoryOwnership::Owned { relative } => relative,
                 DirectoryOwnership::UnownedViaBlock => None,
             };
+            let declared_in = self.psess.span_to_filename(sub_mod.span);
+            let extension = crate::source_file::module_extension(&declared_in);
             match self
                 .psess
-                .default_submod_path(mod_name, relative, &self.directory.path)
+                .default_submod_path(mod_name, relative, &self.directory.path, extension)
             {
                 Ok(ModulePathSuccess {
                     file_path,

@@ -457,9 +457,9 @@ impl<'a> FmtVisitor<'a> {
         self.push_rewrite(static_parts.span, rewrite);
     }
 
-    pub(crate) fn visit_struct(&mut self, struct_parts: &StructParts<'_>) {
+    pub(crate) fn visit_struct(&mut self, struct_parts: &StructParts<'_>, keyword: ast::DataKeyword) {
         let is_tuple = match struct_parts.def {
-            ast::VariantData::Tuple(..) => true,
+            ast::VariantData::Tuple(..) => keyword == ast::DataKeyword::Classic,
             ast::VariantData::Unit(..) | ast::VariantData::Struct { .. } => false,
         };
         let rewrite = format_struct(&self.get_context(), struct_parts, self.block_indent, None)
@@ -473,10 +473,11 @@ impl<'a> FmtVisitor<'a> {
         vis: &ast::Visibility,
         enum_def: &ast::EnumDef,
         generics: &ast::Generics,
+        keyword: ast::DataKeyword,
         span: Span,
     ) -> Option<String> {
         let enum_header =
-            format_header(&self.get_context(), "enum ", ident, vis, self.block_indent);
+            format_header(&self.get_context(), keyword.words("enum "), ident, vis, self.block_indent);
 
         let enum_snippet = self.snippet(span);
         let brace_pos = enum_snippet.find_uncommented("{")?;
@@ -500,6 +501,11 @@ impl<'a> FmtVisitor<'a> {
             last_line_width(&enum_header, self.get_context().config.tab_spaces()),
         )?;
 
+        if keyword != ast::DataKeyword::Classic && !enum_def.variants.is_empty() {
+            let header = format!("{enum_header}{generics_str}");
+            return self.format_choices(header, enum_def, body_start, span.hi());
+        }
+
         match self.format_variant_list(enum_def, body_start, span.hi()) {
             Some(ref s) if enum_def.variants.is_empty() => {
                 Some(format!("{enum_header}{generics_str}{s}"))
@@ -522,10 +528,61 @@ impl<'a> FmtVisitor<'a> {
         vis: &ast::Visibility,
         enum_def: &ast::EnumDef,
         generics: &ast::Generics,
+        keyword: ast::DataKeyword,
         span: Span,
     ) {
-        let rewrite = self.format_enum(ident, vis, enum_def, generics, span);
+        let rewrite = self.format_enum(ident, vis, enum_def, generics, keyword, span);
         self.push_rewrite(span, rewrite);
+    }
+
+    /// `type Shape { Dot | Line(f64) }`: on one line where it fits and nothing is said about a
+    /// variant, else one variant per line with the bar at the end of the line.
+    fn format_choices(
+        &mut self,
+        header: String,
+        enum_def: &ast::EnumDef,
+        body_lo: BytePos,
+        body_hi: BytePos,
+    ) -> Option<String> {
+        const BAR: &str = " |";
+        let outer = self.block_indent;
+        self.block_indent = outer.block_indent(self.config);
+        let one_line_width = self.config.struct_variant_width();
+        let items: Vec<_> = itemize_list(
+            self.snippet_provider,
+            enum_def.variants.iter(),
+            "}",
+            "|",
+            |variant| variant.attrs.first().map_or(variant.span.lo(), |attr| attr.span.lo()),
+            |variant| variant.span.hi(),
+            |variant| self.format_variant(variant, one_line_width, 0).unknown_error(),
+            body_lo,
+            body_hi,
+            false,
+        )
+        .collect();
+        let shape = self.shape();
+        self.block_indent = outer;
+        // 2 = ` }`, and the space after the brace.
+        let one_line = self.config.max_width().saturating_sub(outer.width() + header.len() + 3);
+        let described = enum_def.variants.iter().any(|variant| !variant.attrs.is_empty());
+        let tactic = if described {
+            DefinitiveListTactic::Vertical
+        } else {
+            definitive_tactic(&items, ListTactic::HorizontalVertical, Separator::VerticalBar, one_line)
+        };
+        let formatting = ListFormatting::new(shape.sub_width_opt(BAR.len())?, self.config)
+            .tactic(tactic)
+            .separator(BAR)
+            .trailing_separator(SeparatorTactic::Never)
+            .preserve_newline(true);
+        let list = write_list(&items, &formatting).ok()?;
+        if tactic == DefinitiveListTactic::Horizontal && !list.contains('\n') {
+            return Some(format!("{header} {list} }}"));
+        }
+        let inner = shape.indent.to_string_with_newline(self.config);
+        let close = outer.to_string_with_newline(self.config);
+        Some(format!("{header}{inner}{list}{close}}}"))
     }
 
     // Format the body of an enum definition
@@ -1586,6 +1643,10 @@ fn format_tuple_struct(
             .span_before(mk_sp(body_lo, span.hi()), ")");
         let inner_span = mk_sp(body_lo, body_hi);
         format_empty_struct_or_tuple(context, inner_span, offset, &mut result, "(", ")");
+    } else if fields.iter().any(|field| field.ident.is_some()) {
+        let named_hi = struct_parts.generics.map_or(struct_parts.ident.span.hi(), |g| g.span.hi());
+        let opened = context.snippet_provider.span_after(mk_sp(named_hi, span.hi()), "(");
+        result.push_str(&rewrite_named_fields(context, &result, fields, offset, mk_sp(opened, body_hi))?);
     } else {
         let lo = if let Some(generics) = struct_parts.generics {
             generics.span.hi()
@@ -1622,6 +1683,53 @@ fn format_tuple_struct(
     result.push_str(&where_clause_str);
 
     Some(result)
+}
+
+/// `(x: f64, y: f64)` after `header`: on one line where it fits, else one field per line. Blank
+/// lines between fields stay, as they group them.
+fn rewrite_named_fields(
+    context: &RewriteContext<'_>,
+    header: &str,
+    fields: &[ast::FieldDef],
+    offset: Indent,
+    span: Span,
+) -> Option<String> {
+    let inner = offset.block_indent(context.config);
+    // 1 = `,`
+    let shape = Shape::indented(inner, context.config).sub_width_opt(1)?;
+    let items: Vec<_> = itemize_list(
+        context.snippet_provider,
+        fields.iter(),
+        ")",
+        ",",
+        |field| field.attrs.first().map_or(field.span.lo(), |attr| attr.span.lo()),
+        |field| field.span.hi(),
+        |field| field.rewrite_result(context, shape),
+        span.lo(),
+        span.hi(),
+        false,
+    )
+    .collect();
+    let described = fields.iter().any(|field| !field.attrs.is_empty());
+    // 3 = `(`, `)` and the comma or bar after a variant.
+    let used = last_line_used_width(header, offset.width(), context.config.tab_spaces()) + 3;
+    let tactic = if described {
+        DefinitiveListTactic::Vertical
+    } else {
+        definitive_tactic(&items, ListTactic::HorizontalVertical, Separator::Comma, context.budget(used))
+    };
+    let one_line = tactic == DefinitiveListTactic::Horizontal;
+    let formatting = ListFormatting::new(shape, context.config)
+        .tactic(tactic)
+        .trailing_separator(if one_line { SeparatorTactic::Never } else { SeparatorTactic::Always })
+        .preserve_newline(true);
+    let list = write_list(&items, &formatting).ok()?;
+    if one_line && !list.contains('\n') {
+        return Some(format!("({list})"));
+    }
+    let open = inner.to_string_with_newline(context.config);
+    let close = offset.to_string_with_newline(context.config);
+    Some(format!("({open}{list}{close})"))
 }
 
 #[derive(Clone, Copy)]
@@ -1873,9 +1981,8 @@ pub(crate) fn rewrite_struct_field(
     shape: Shape,
     lhs_max_width: usize,
 ) -> RewriteResult {
-    // FIXME(default_field_values): Implement formatting.
-    if field.default_value().is_some() {
-        return Err(RewriteError::Unknown);
+    if let Some(default) = field.default_value() {
+        return rewrite_defaulted_field(context, field, default, shape);
     }
 
     if contains_skip(&field.attrs) {
@@ -1933,6 +2040,26 @@ pub(crate) fn rewrite_struct_field(
         &field_str
     };
     combine_strs_with_missing_comments(context, &attrs_str, field_str, missing_span, shape, false)
+}
+
+/// `name: T = value`.
+fn rewrite_defaulted_field(
+    context: &RewriteContext<'_>,
+    field: &ast::FieldDef,
+    default: &ast::AnonConst,
+    shape: Shape,
+) -> RewriteResult {
+    let mut plain = field.clone();
+    if let Some(extras) = plain.extras.as_mut() {
+        extras.default = None;
+    }
+    plain.span = mk_sp(field.span.lo(), field.ty.span.hi());
+    let declared = rewrite_struct_field(context, &plain, shape, 0)?;
+    let comments = context.snippet(mk_sp(field.ty.span.hi(), default.value.span.lo()));
+    if contains_comment(comments) {
+        return Err(RewriteError::Unknown);
+    }
+    rewrite_assign_rhs(context, format!("{declared} ="), &*default.value, shape)
 }
 
 pub(crate) struct StaticParts<'a> {
@@ -2263,7 +2390,7 @@ impl Rewrite for ast::Param {
         // in the presence of certain macros - https://github.com/rust-lang/rustfmt/issues/4936
         let (span, has_multiple_attr_lines, has_doc_comments) = if let Some(attr) = self.attrs.last() {
             (
-                mk_sp(attr.span.hi(), self.pat.span.lo()),
+                mk_sp(attr.span.hi(), named_param_lo(self)),
                 param_attrs_result.contains('\n'),
                 self.attrs.iter().any(|a| a.is_doc_comment()),
             )
@@ -2275,15 +2402,18 @@ impl Rewrite for ast::Param {
             rewrite_explicit_self(
                 context,
                 explicit_self,
+                self.passing.as_ref(),
                 &param_attrs_result,
                 span,
                 shape,
                 has_multiple_attr_lines,
             )
         } else if is_named_param(self) {
+            let words = self.passing.as_ref().map_or("", |passing| passing.words.as_str());
             let param_name = &self
                 .pat
                 .rewrite_result(context, Shape::legacy(shape.width, shape.indent))?;
+            let param_name = &format!("{words}{param_name}");
             let mut result = combine_strs_with_missing_comments(
                 context,
                 &param_attrs_result,
@@ -2371,6 +2501,7 @@ fn rewrite_opt_lifetime(
 fn rewrite_explicit_self(
     context: &RewriteContext<'_>,
     explicit_self: &ast::ExplicitSelf,
+    passing: Option<&ast::Passing>,
     param_attrs: &str,
     span: Span,
     shape: Shape,
@@ -2396,10 +2527,11 @@ fn rewrite_explicit_self(
         }
         ast::SelfKind::Value(mutability) => format!("{}self", format_mutability(mutability)),
     };
+    let words = passing.map_or("", |passing| passing.words.as_str());
     Ok(combine_strs_with_missing_comments(
         context,
         param_attrs,
-        &self_str,
+        &format!("{words}{self_str}"),
         span,
         shape,
         !has_multiple_attr_lines,
@@ -2410,10 +2542,15 @@ pub(crate) fn span_lo_for_param(param: &ast::Param) -> BytePos {
     if let Some(attr) = param.attrs.first() {
         attr.span.lo()
     } else if is_named_param(param) {
-        param.pat.span.lo()
+        named_param_lo(param)
     } else {
         param.ty.span.lo()
     }
+}
+
+/// Where a parameter starts after its attributes.
+fn named_param_lo(param: &ast::Param) -> BytePos {
+    param.passing.as_ref().map_or(param.pat.span.lo(), |passing| passing.span.lo())
 }
 
 pub(crate) fn span_hi_for_param(context: &RewriteContext<'_>, param: &ast::Param) -> BytePos {
@@ -2500,7 +2637,8 @@ fn rewrite_fn_base(
     let multi_line_ret_str = ret_str.contains('\n');
     let ret_str_len = if multi_line_ret_str { 0 } else { ret_str.len() };
     let suffix_len = ret_str_len
-        + before_where.map_or(0, |row| {
+        // A `using` clause goes to its own line before the parameters are broken.
+        + before_where.filter(|row| !row.has_using).map_or(0, |row| {
             row.first_line_width(context) + usize::from(ret_str_len != 0)
         });
 
@@ -2693,7 +2831,8 @@ fn rewrite_fn_base(
             &row.indented(indent, context),
             mk_sp(pos_before_where, row.span.lo()),
             Shape::indented(indent, context.config),
-            true,
+            // `using` and `where` each start a line where both are there.
+            !(row.has_using && !where_clause.predicates.is_empty()),
         )?;
         pos_before_where = row.span.hi();
     }
@@ -2804,7 +2943,7 @@ fn rewrite_fn_base(
             &row.indented(row_shape.indent, context),
             mk_sp(where_end, row.span.lo()),
             row_shape,
-            !last_line_contains_single_line_comment(&result),
+            !row.has_using && !last_line_contains_single_line_comment(&result),
         )?;
         result.push_str(&recover_missing_comment_in_span(
             mk_sp(row.span.hi(), span.hi()),
