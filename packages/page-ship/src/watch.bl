@@ -594,6 +594,7 @@ impl Watch {
             for i in 1..40 {
                 let (earlier,after) = visible.split_at_mut(i);
                 let Some(Some(q)) = after.first_mut() else { continue; };
+                let Some(hand) = self.hands.get(i) else { continue; };
                 for (j,p) in earlier.iter_mut().enumerate() {
                     let Some(o) = p.as_mut() else { continue; };
                     if q.old.is_none() || o.old.is_none() || q.sweep(*o,CORE).is_none() { continue; }
@@ -601,8 +602,7 @@ impl Watch {
                     if q.held().sweep(o.held(),CORE).is_some() { continue; }
                     // A hand who has waited longer goes first whenever
                     // the other can safely hold. Stable index breaks ties.
-                    let age = self.hands[i].queued;
-                    let first = self.hands.get(j).is_some_and(|h|h.queued>age);
+                    let first = self.hands.get(j).is_some_and(|h|h.queued>hand.queued);
                     if q.sweep(o.held(),CORE).is_some() || (first && q.held().sweep(*o,CORE).is_none()) {
                         *q = q.held();
                         waiting |= 1<<i;

@@ -158,13 +158,13 @@ fn every_shirt_keeps_momentum_when_cameras_change() {
     frame.update(crew,1.0/60.0,0.0,up,1.32);
     let after = frame.shirts;
     let mut seen = 0;
-    for (i,shirt) in after.iter().enumerate() {
+    for (i,(old,shirt)) in before.iter().zip(after.iter()).enumerate() {
         if frame.station(i).is_none() { continue; }
         seen += 1;
-        assert_ne!(shirt.drape,before[i].drape);
+        assert_ne!(shirt.drape,old.drape);
         // The breeze reversed just one tick ago. The fabric is moving
         // but still lies on the previous side of the torso.
-        let a = before[i].drape.shape();
+        let a = old.drape.shape();
         let b = shirt.drape.shape();
         assert!(a.dot(b)>0.0);
     }
