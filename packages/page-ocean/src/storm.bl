@@ -203,7 +203,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
     let q = unit(f[1],-f[0],0.0);
     let up = cross(q,f);
-    if !photo { ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall }; }
+    if !photo {
+        ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall };
+        if sinking { ship.deck.pointing = false; }
+        ship.deck.refresh_hover();
+    }
     let mut hot = [0,0];
     if !photo && !aboard && ship.deck.hover > 0 {
         if let Some(p) = ship.deck.actors.station(ship.deck.hover-1) {

@@ -6,6 +6,10 @@ fn exploring_the_ship_does_not_change_the_helm_or_steal_keys_on_exit() {
     assert!(!d.key("w",true));
     d.explore();
     d.key("w",true);
+    assert!(!d.key("Control",true));
+    assert!(d.key("w",false));
+    assert_eq!(d.keys,0);
+    d.key("w",true);
     let pool = own::Inline::<81920>::new();
     let store = own::Erased::new(&pool);
     let mut room = with alloc = store.handle() { page_ship::cabin::Interior::new().unwrap() };
@@ -49,7 +53,7 @@ impl Lens {
 }
 
 #[derive(Default)]
-type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, down: bool, x: f64, y: f64,
+type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, pointing:bool, down: bool, x: f64, y: f64,
     walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
     travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64, bolt_y:f64,
     sheets:crate::lightning::Canvas, contact:Option<crate::lightning::Contact>)
@@ -66,6 +70,8 @@ impl Deck {
         self.keys = 0;
         self.pitch = -0.13;
         self.selected = sailor;
+        self.down = false;
+        self.pointing = false;
         self.hover = 0;
         self.dirty = true;
     }
@@ -118,13 +124,18 @@ impl Deck {
         if self.selected > 0 && self.actors.station(self.selected-1).is_none() {
             self.choose(0);
         }
-        if self.hover > 0 && self.actors.station(self.hover-1).is_none() {
-            self.hover = 0;
-            self.dirty = true;
-        }
     }
 
-    fn hit(self, x: f64, y: f64, radius: f64) -> usize {
+    // Reproject a stationary pointer as the ship, crew and lens move.
+    // The highlight is in the frame. Only a cursor change needs the panel.
+    fn refresh_hover(mut self) {
+        let next = if self.pointing { self.hit(self.x,self.y,false) } else { 0 };
+        if (next==0)!=(self.hover==0) { self.dirty = true; }
+        self.hover = next;
+    }
+
+    fn hit(self, x: f64, y: f64, touch:bool) -> usize {
+        let radius = if self.selected!=0 { 0.20 } else if touch { 0.12 } else { 0.07 };
         let mut nearest = 0;
         let mut best = radius*radius;
         // Sailors are still visible while they make their way below deck.
@@ -150,7 +161,9 @@ impl Deck {
             self.y=y;
             return false;
         }
-        let aboard = self.selected != 0;
+        self.pointing = kind==0 && !self.down && !touch;
+        if self.pointing { self.x=x; self.y=y; }
+        self.refresh_hover();
         if kind == 1 {
             self.down = true;
             self.travel = 0.0;
@@ -167,11 +180,10 @@ impl Deck {
             if kind == 2 {
                 self.down = false;
                 if self.travel > 0.03 { return false; }
-                let radius = if aboard { 0.20 } else if touch { 0.12 } else { 0.07 };
-                let hit = self.hit(x,y,radius);
+                let hit = self.hit(x,y,touch);
                 if hit > 0 && hit != self.selected {
                     self.choose(hit);
-                } else if aboard {
+                } else if self.selected!=0 {
                     self.choose(0);
                 } else {
                     self.bolt = x;
@@ -181,10 +193,6 @@ impl Deck {
                 }
             }
         }
-        let hover = if kind == 0 && !self.down && !touch {
-            self.hit(x,y,if aboard { 0.16 } else { 0.07 })
-        } else { 0 };
-        if hover != self.hover { self.dirty = true; self.hover = hover; }
         false
     }
 
@@ -213,6 +221,33 @@ fn click_each_sailor_in_the_current_view() {
         assert_eq!(ship.deck.selected,hit);
         ship.deck.choose(0);
     }
+}
+
+#[test]
+fn a_stationary_pointer_tracks_the_main_lens_until_it_leaves() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    let at = ship.deck.actors.station(1).unwrap().at;
+    let [x,y] = ship.deck.lens.project(at).unwrap();
+    ship.deck.pointer(0,x,y,0.0,24,false);
+    let hit = ship.deck.hover;
+    assert!(hit>0);
+    ship.deck.dirty = false;
+    ship.deck.refresh_hover();
+    assert!(!ship.deck.dirty);
+    for i in 0..3 {
+        ship.deck.lens.eye[i] += 1000.0*ship.deck.lens.right[i];
+    }
+    ship.deck.refresh_hover();
+    assert_eq!(ship.deck.hover,0);
+    assert!(ship.deck.dirty);
+    out.clear();
+    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    assert_eq!(ship.deck.hover,hit);
+    ship.deck.pointer(3,x,y,0.0,24,false);
+    ship.deck.refresh_hover();
+    assert_eq!(ship.deck.hover,0);
 }
 
 #[test]
