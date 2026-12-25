@@ -171,12 +171,12 @@ fn every_option_writes_what_the_plain_way_writes() {
 }
 
 #[test]
-fn field_names_and_dynamic_keys_match_the_plain_writer_at_every_escape_position() {
+fn keys_and_string_values_match_the_plain_writer_at_every_escape_position() {
     for len in [0, 1, 3, 4, 7, 8, 12, 15, 16, 17, 31, 32, 33] {
         for at in 0..=len {
-            for middle in ["", "\"", "\\", "\0", "\u{1f}", "\n", "é", "𐀀"] {
+            for middle in ["", "\"", "\\", "\0", "\u{1f}", "\n", "é", "𐀀", "Ω\\\"\t\n"] {
                 let key = std::format!("{}{}{}", "a".repeat(at), middle, "z".repeat(len - at));
-                let value = V::record(heap()).field("first", &true).field(&key, &false).build();
+                let value = V::record(heap()).field("first", &true).field(&key, key.as_str()).build();
                 for keys in [KeyOrder::Insertion, KeyOrder::Sorted] {
                     for style in [Style::Compact, Style::Pretty { indent: 3 }] {
                         let options = WriteOptions { keys, style, bytes: BytesAs::Refuse };

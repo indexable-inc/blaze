@@ -94,6 +94,7 @@ fn branches_and_units() {
     assert!(step(&mut s, 127, 13).contains("52 m"));
     assert!(step(&mut s, 129, 1).contains("3.25 m/s²"));
     assert!(step(&mut s, 130, 11).contains("[2, 3, 5, 7]"));
+    assert!(step(&mut s, 130, 11).contains("#early .count\">4</template>"));
     assert!(step(&mut s, 117, 2).contains("next(0)"));
     assert!(step(&mut s, 126, 0).contains("Missing | "));
     assert!(step(&mut s, 123, 0).contains("can’t write"));

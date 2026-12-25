@@ -37,7 +37,12 @@ impl crate::Voyage {
         self.deck.dirty = false;
         self.deck.next = t+0.4;
         let cursor = if self.deck.hover > 0 { "pointer" } else { "grab" };
-        let button = if self.deck.selected > 0 { "Whole ship" } else { "Go aboard" };
+        let walking = self.deck.walk.is_some();
+        let button = if self.deck.selected > 0 || walking { "Whole ship" } else { "Go aboard" };
+        let help = if walking { "block" } else { "none" };
+        let destination = if self.deck.walk.as_ref().is_some_and(|w| w.inside) { "Deck" } else { "Cabin" };
+        write!(out,r##"<template data-target="#ocean [data-control='30']" data-attr="style">display:{help}</template><template data-target="#ocean [data-control='30']">{destination}</template>"##)?;
+        write!(out,r##"<template data-target="#ocean [data-control='29']" data-attr="aria-pressed">{walking}</template><template data-target="#ocean .walk-help" data-attr="style">display:{help}</template>"##)?;
         let show = if self.deck.selected>0 { "flex" } else { "none" };
         write!(out,r##"<template data-target="#ocean canvas" data-attr="style">cursor: {cursor}</template><template data-target="#ocean [data-do]">{button}</template><template data-target="#ocean .wardrobe" data-attr="style">display:{show}</template><template data-target="#ocean .mind">"##)?;
         if self.deck.selected > 0 {

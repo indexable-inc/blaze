@@ -103,7 +103,7 @@ struct WaterPoint {
     }
     let e = w - u.eye;
     let f = dot(e, u.F);
-    let pos = vec4f(dot(e, u.Q) / (u.T * u.A), dot(e, u.U) / u.T, f * far(f), f);
+    let pos = vec4f(dot(e, u.Q) / (u.T * u.A), dot(e, u.U) / u.T, clipDepth(f), f);
     return WaterPoint(pos, q, w, bow, wakeSlope);
 }
 

@@ -821,6 +821,68 @@ const ArchiveImage = struct {
         }
     }
 };
+test "base.nm reads Linux objects on either host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const tool = @import("../../base/tool.zig");
+    const nm = @import("../../base/nm.zig");
+    const Archive = @import("../../codegen/object.zig").Archive;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var x86 = Archive.init(@embedFile("x86_64-linux-gnu.a")).?;
+    const bytes = (try x86.next()).?.bytes;
+    var cmd: tool.Tool = .{
+        .a = arena.allocator(),
+        .name = "nm",
+        .args = &.{ "-B", "-" },
+        .env = &.empty,
+        .input = bytes,
+        .out = .{ .fd = null },
+    };
+    try t.expectEqual(0, try nm.run(&cmd));
+    try t.expectEqualStrings(
+        \\                 U __tls_get_addr
+        \\0000000000000040 T answer
+        \\0000000000000070 T get_local
+        \\0000000000000000 d init
+        \\0000000000000000 D local
+        \\                 U marker
+        \\0000000000000000 R once
+        \\0000000000000004 C shared
+        \\0000000000000050 t start
+        \\                 U value
+        \\
+    , cmd.out.text.items);
+
+    var arm = Archive.init(@embedFile("archive_linux.a")).?;
+    cmd.input = (try arm.next()).?.bytes;
+    cmd.out.text.clearRetainingCapacity();
+    cmd.args = &.{ "-gU", "-" };
+    try t.expectEqual(0, try nm.run(&cmd));
+    try t.expectEqualStrings(
+        \\0000000000000000 W chosen
+        \\0000000000000008 T first
+        \\0000000000000010 C shared
+        \\
+    , cmd.out.text.items);
+
+    cmd.out.text.clearRetainingCapacity();
+    cmd.args = &.{ "-j", "-" };
+    try t.expectEqual(0, try nm.run(&cmd));
+    try t.expectEqualStrings("abs\nchosen\ncounter\nenviron\nfirst\nfrom_rust\nnames\none\nsecond\nshared\ntable\ntwo\nzeros\n", cmd.out.text.items);
+
+    cmd.out.text.clearRetainingCapacity();
+    cmd.args = &.{ "-a", "-" };
+    try t.expectEqual(0, try nm.run(&cmd));
+    try t.expect(std.mem.find(u8, cmd.out.text.items, " t $x\n") != null);
+    try t.expect(std.mem.find(u8, cmd.out.text.items, " a archive.c\n") != null);
+    try t.expect(std.mem.find(u8, cmd.out.text.items, " b zeros\n") != null);
+
+    cmd.input = bytes[0 .. bytes.len - 1];
+    try t.expectError(tool.Error.Unsupported, nm.run(&cmd));
+    try t.expectEqualStrings("nm: the malformed ELF object -", cmd.why);
+}
+
 test "rust.code x86 archive ELF relocation bytes" {
     try ArchiveImage.check(false);
 }

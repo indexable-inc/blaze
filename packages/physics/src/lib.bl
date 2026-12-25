@@ -1,9 +1,11 @@
-//! Motion along one axis and the response of a tensioned panel to wind.
+//! Motion, balance on a moving support, and the response of fabric and lines to load.
 //! Times are in seconds and mass is normalized to one.
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod balance;
 mod panel;
+pub mod platform;
 pub mod tether;
 pub use panel::{Airflow,Panel};
 

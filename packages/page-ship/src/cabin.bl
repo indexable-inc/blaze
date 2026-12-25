@@ -1,91 +1,78 @@
-//! Furniture and joinery behind the gallery windows. One cabin spans the
-//! stern so a single table can be seen through several panes and the skylight.
+//! The aft cabin sits between the quarterdeck and the gun deck. Stern
+//! lights, quarter galleries and the skylight all look into the same room.
 use math::{Aabb3,Vec3};
 
-type Board = ([f64;3],[f64;3],[f32;3]);
-const OAK: [f32;3] = [0.34,0.15,0.053];
-const BEAM: [f32;3] = [0.087,0.032,0.013];
-const LINEN: [f32;3] = [0.84,0.71,0.45];
-const BRASS: [f32;3] = [0.56,0.27,0.051];
-const LAMP: [f32;3] = [6.0,2.0,0.39];
-const TEAL: [f32;3] = [0.026,0.102,0.093];
+mod lights;
+mod joinery;
+mod navigation;
 
-// Opposite corners, in ship coordinates. The three lamps hang over
-// the navigation table, desk and companionway.
-const BOARDS: &[Board] = &[
-    ([-19.4,-3.45,1.34],[-14.4,3.45,1.47],OAK),
-    ([-14.8,-3.32,1.45],[-14.7,3.32,4.47],OAK),
-    ([-14.9,-0.58,1.46],[-14.81,0.58,3.61],TEAL),
-    ([-15.02,-0.55,2.35],[-14.88,-0.45,2.46],BRASS),
-    ([-14.94,-3.2,2.47],[-14.83,-0.62,2.57],BEAM),
-    ([-14.94,0.62,2.47],[-14.83,3.2,2.57],BEAM),
-    ([-15.0,-2.1,1.44],[-14.81,-1.98,4.42],BEAM),
-    ([-15.0,1.98,1.44],[-14.81,2.1,4.42],BEAM),
-    ([-15.1,-2.58,3.04],[-14.86,-1.38,3.15],OAK),
-    ([-15.1,1.38,3.04],[-14.86,2.58,3.15],OAK),
-    ([-15.06,1.46,3.16],[-14.9,1.88,3.51],TEAL),
-    ([-15.06,2.15,3.16],[-14.9,2.49,3.46],BEAM),
-    ([-15.06,-2.44,3.16],[-14.9,-2.32,3.57],LINEN),
-    ([-15.06,-2.31,3.16],[-14.9,-2.11,3.49],TEAL),
-    ([-15.0,-0.70,3.56],[-14.9,0.70,3.71],BRASS),
-    ([-19.42,-3.22,4.20],[-19.26,3.22,4.45],BEAM),
-    ([-17.35,-3.36,4.20],[-17.19,3.36,4.45],BEAM),
-    ([-19.40,-1.72,1.43],[-19.28,-1.60,4.25],BEAM),
-    ([-19.40,1.60,1.43],[-19.28,1.72,4.25],BEAM),
-    ([-19.15,-1.24,2.20],[-17.60,1.24,2.32],OAK),
-    ([-19.03,-1.12,1.4],[-18.90,-0.99,2.21],BEAM),
-    ([-19.03,0.99,1.4],[-18.90,1.12,2.21],BEAM),
-    ([-17.84,-1.12,1.4],[-17.71,-0.99,2.21],BEAM),
-    ([-17.84,0.99,1.4],[-17.71,1.12,2.21],BEAM),
-    ([-18.99,-0.84,2.321],[-17.84,0.82,2.335],LINEN),
-    ([-18.78,-0.09,2.34],[-17.95,-0.055,2.37],BRASS),
-    ([-18.91,0.59,2.34],[-18.72,0.78,2.46],TEAL),
-    ([-17.23,-2.87,1.46],[-15.12,-2.34,2.11],OAK),
-    ([-17.27,-2.90,2.11],[-15.08,-2.31,2.26],LINEN),
-    ([-16.77,2.17,1.46],[-15.30,2.89,2.40],TEAL),
-    ([-16.80,2.14,2.40],[-15.28,2.94,2.48],OAK),
-    ([-18.46,-0.025,3.68],[-18.41,0.025,4.53],BEAM),
-    ([-18.61,-0.17,3.58],[-18.27,0.17,3.73],BRASS),
-    ([-18.57,-0.12,3.19],[-18.31,0.12,3.58],LAMP),
-    ([-18.61,-0.17,3.12],[-18.27,0.17,3.19],BRASS),
-    ([-17.31,-2.29,3.66],[-17.25,-2.23,4.27],BEAM),
-    ([-17.40,-2.37,3.32],[-17.17,-2.14,3.66],LAMP),
-    ([-17.44,-2.41,3.26],[-17.13,-2.10,3.32],BRASS),
-    ([-17.31,2.23,3.66],[-17.25,2.29,4.27],BEAM),
-    ([-17.40,2.14,3.32],[-17.17,2.37,3.66],LAMP),
-    ([-17.44,2.10,3.26],[-17.13,2.41,3.32],BRASS),
-];
+/// Lantern suspension points in ship space, in metres, followed by
+/// each drop from the pivot to the centre of its light.
+pub const PIVOTS: [[f64;3];3] = [[-18.44,0.0,4.35],[-17.29,2.25,4.20],[-17.29,-2.25,4.20]];
+pub const DROPS: [f64;3] = [0.97,0.70,0.70];
 
-pub const VERTICES: usize = BOARDS.len()*36;
+// The shader reads a finish from the second material lane. Only the
+// lanterns have a nonzero joint. Their suspension points are fixed.
+type Finish = ([f32;3],f32);
+type Section = (f64,f64,Finish);
+type Point = [f64;3];
+const OAK: Finish = ([0.26,0.115,0.046],0.0);
+const BEAM: Finish = ([0.059,0.023,0.011],0.0);
+const WALNUT: Finish = ([0.139,0.044,0.015],0.0);
+const PAINT: Finish = ([0.009,0.056,0.071],0.0);
+const BRASS: Finish = ([0.54,0.26,0.057],1.0);
+const BRONZE: Finish = ([0.115,0.054,0.022],1.0);
+const INK: Finish = ([0.014,0.012,0.016],2.0);
+const LINEN: Finish = ([0.52,0.45,0.32],2.0);
+const RED: Finish = ([0.18,0.018,0.012],2.0);
+const TEAL: Finish = ([0.012,0.091,0.122],2.0);
+const X: Vec3 = Vec3::new(1.0,0.0,0.0);
+const Y: Vec3 = Vec3::new(0.0,1.0,0.0);
+const Z: Vec3 = Vec3::new(0.0,0.0,1.0);
+
+pub const VERTICES: usize = joinery::COUNT+navigation::COUNT+lights::COUNT;
 pub type Cabin(vertices: [[f32;14];VERTICES])
+type Mesh<'a>(vertices:&'a mut [[f32;14]], cursor:usize, joint:f32)
 
 impl Cabin {
     /// Same interleaved vertex format as the hull. Bake once per upload.
     pub fn furnish(mut self) {
-        let mut cursor = 0;
-        for &(lo,hi,[r,g,b]) in BOARDS {
-            let board = Aabb3::new(Vec3::from_array(lo),Vec3::from_array(hi));
-            for [p,q,s,t] in board.faces() {
-                let n = (q-p).cross(t-p).normalized().unwrap_or(Vec3::ZERO);
-                let [nx,ny,nz] = n.to_array().map(|v| v as f32);
-                for point in [p,q,s,p,s,t] {
-                    let [x,y,z] = point.to_array().map(|v| v as f32);
-                    let vertex = [x,y,z,nx,ny,nz,x+y,z,11.0,0.0,r,g,b,0.0];
-                    if let Some(slot) = self.vertices.get_mut(cursor) { *slot = vertex; }
-                    cursor += 1;
-                }
-            }
-        }
+        let mut mesh = Mesh { vertices:&mut self.vertices, cursor:0, joint:0.0 };
+        mesh.joinery();
+        debug_assert_eq!(mesh.cursor,joinery::COUNT);
+        mesh.navigation();
+        debug_assert_eq!(mesh.cursor,joinery::COUNT+navigation::COUNT);
+        mesh.lamps();
+        debug_assert_eq!(mesh.cursor,VERTICES);
     }
 }
 
-#[test]
-fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
-    let mut cabin = Cabin { vertices:[[0.0;14];VERTICES] };
-    cabin.furnish();
-    for v in cabin.vertices {
-        assert_eq!(v[3]*v[3]+v[4]*v[4]+v[5]*v[5],1.0);
-        assert_eq!(v[8],11.0);
-        assert!(v[2] > 1.0 && v[2] < 4.55);
+impl Mesh<'_> {
+    fn emit(mut self, p:Vec3, n:Vec3, finish:Finish) {
+        let [x,y,z] = p.to_array().map(|v|v as f32);
+        let [nx,ny,nz] = n.to_array().map(|v|v as f32);
+        let ([r,g,b],kind) = finish;
+        if let Some(slot) = self.vertices.get_mut(self.cursor) {
+            *slot = [x,y,z,nx,ny,nz,x+y,z,11.0,kind,r,g,b,self.joint];
+        }
+        self.cursor += 1;
+    }
+
+    fn face(mut self, p:Vec3, q:Vec3, s:Vec3, t:Vec3, finish:Finish) {
+        let n = (q-p).cross(t-p).normalized().unwrap_or(Vec3::ZERO);
+        for point in [p,q,s,p,s,t] { self.emit(point,n,finish); }
+    }
+
+    fn board(mut self, lo:Point, hi:Point, finish:Finish) {
+        let board = Aabb3::new(Vec3::from_array(lo),Vec3::from_array(hi));
+        for [p,q,s,t] in board.faces() { self.face(p,q,s,t,finish); }
+    }
+
+    fn turn(mut self, p:Vec3, axis:Vec3, seam:Vec3, sides:usize, sections:[Section]) {
+        let valid = math::revolve(p,axis,seam,sides,sections,|v,n,color| self.emit(v,n,color));
+        debug_assert!(valid.is_some());
     }
 }
+
+#[cfg(test)]
+mod tests;

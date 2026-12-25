@@ -159,15 +159,26 @@ const fn multiply(mut a: u32, mut b: u32) -> u32 {
 /// The register after the rounds of three streams of `WORDS` words that `words` begins with, and the words after them.
 #[inline(always)]
 fn crc_streams<const WORDS: usize>(mut c: u32, words: &[[u8; 8]], past: u32) -> (u32, &[[u8; 8]]) {
+    const { assert!(WORDS % 4 == 0); }
     let mut rest = words;
     while let Some((first, after)) = rest.split_first_chunk::<WORDS>() {
         let Some((second, after)) = after.split_first_chunk::<WORDS>() else { break };
         let Some((third, after)) = after.split_first_chunk::<WORDS>() else { break };
         let (mut a, mut b, mut d) = (c, 0, 0);
-        for ((x, y), z) in first.iter().zip(second).zip(third) {
-            a = crc_word(a, u64::from_le_bytes(*x));
-            b = crc_word(b, u64::from_le_bytes(*y));
-            d = crc_word(d, u64::from_le_bytes(*z));
+        // Four rounds per branch. Keep the three independent streams interleaved.
+        let mut next = |x, y, z| {
+            a = crc_word(a, u64::from_le_bytes(x));
+            b = crc_word(b, u64::from_le_bytes(y));
+            d = crc_word(d, u64::from_le_bytes(z));
+        };
+        let x = first.as_chunks::<4>().0;
+        let y = second.as_chunks::<4>().0;
+        let z = third.as_chunks::<4>().0;
+        for ((x, y), z) in x.iter().zip(y).zip(z) {
+            next(x[0], y[0], z[0]);
+            next(x[1], y[1], z[1]);
+            next(x[2], y[2], z[2]);
+            next(x[3], y[3], z[3]);
         }
         // A register is linear in its bytes and its start: each stream's, with the later streams' bytes as zeros, add up.
         c = multiply(multiply(a, past) ^ b, past) ^ d;
@@ -245,7 +256,7 @@ mod tests {
     fn streams_agree_with_one_bit_at_a_time_around_every_round() {
         let mut state = 9;
         let bytes: [u8; 40_000] = core::array::from_fn(|_| drawn(&mut state).to_le_bytes()[0]);
-        for near in [0, 8, 1536, 3072, 12_288, 13_824, 24_576, 39_990] {
+        for near in [0, 8, 1536, 3072, 10_752, 12_288, 13_824, 23_040, 24_576, 39_990] {
             for len in near.max(9) - 9..near + 10 {
                 for from in [0, 1, 7] {
                     let Some(piece) = bytes.get(from..from + len) else { continue };

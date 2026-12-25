@@ -113,7 +113,7 @@ impl Code {
             if len == 0 { continue; }
             if len >= slot.len() { return Err(Error::Invalid); }
             // Ten bits hold the symbol. Six hold the total bit count, including
-            // any distance suffix. Reserve the all-ones entry for long codes.
+            // any fused suffix. Reserve the all-ones entry for long codes.
             let packed = (sym as u16) << 6 | suffix(sym) as u16;
             if used == 1 {
                 c.root.fill(packed);

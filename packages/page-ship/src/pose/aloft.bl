@@ -15,6 +15,22 @@ fn sag(at:f64, reach:f64) -> f64 {
 }
 
 impl Pose {
+    // A hand waiting for the next rung stands with both boots down.
+    // Distance drives the last steps, so they slow to rest in a queue.
+    fn approach(mut self, q:Sailor, rig:Rig) {
+        let speed = (q.path.speed/1.1).min(1.0);
+        let (s,c) = math::sin_cos(q.path.facing);
+        self.frame.hip = 0.87;
+        for i in 0..2 {
+            let k = cycle(q.path.stride+0.5*i as f64);
+            let (step,heel) = step(k,0.9,0.62);
+            let x = speed*step+sign(i)*0.05;
+            let y = sign(i)*0.14;
+            self.frame.feet[i] = rig.local_offset(Vec3::new(x*c-y*s,x*s+y*c,speed*heel*0.08));
+            self.frame.hands[i] = Vec3::new(0.07-speed*step,sign(i)*0.27,0.82);
+        }
+    }
+
     fn climb(mut self, q: Sailor, rig: Rig, end: Vec3) {
         let (s,c) = math::sin_cos(q.path.target);
         let inward = Vec3::new(c,s,0.0);
