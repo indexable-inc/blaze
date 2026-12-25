@@ -106,8 +106,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     }
     let trim = ship.trim(dt,still);
     let set = if still { page_ship::sails(0.0,ship.wind as f32).map(|x| x as f64) } else { ship.watch.set };
+    let axes = ship.axes();
+    let winch = ship.mooring.length/page_ship::helm::WINDING_RADIUS;
     let sheets = crate::lightning::Canvas(trim:trim,set:set,time:(ship.seconds+46.3) as f32,
-        gale:gale as f32,wheel:ship.wheel as f32);
+        gale:gale as f32,wheel:ship.wheel as f32,winch:winch as f32,
+        card:[axes.rows[1][0] as f32,axes.rows[1][1] as f32]);
     // Pointer release belongs to the last main lens, even when a small
     // portrait has since drawn the same voyage through a different camera.
     if !photo { ship.deck.sheets = sheets; }
@@ -149,7 +152,6 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
-    let axes = ship.axes();
     let hull = axes.rows.as_flattened();
     let columns = axes.transpose();
     let [a,b,c] = columns.rows;
@@ -252,7 +254,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let footprints = if close>0.25 { 6 } else { 0 };
     let page_shadow = if over>0.0 && footprints==0 { 3 } else { 0 };
     write!(out,r#""lamps":{:?},"footprints":{footprints},"page_shadow":{page_shadow},"#,ship.lights()?)?;
-    write!(out,r#""winch":{},"#,ship.mooring.length/page_ship::helm::WINDING_RADIUS)?;
+    write!(out,r#""winch":{winch},"#)?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

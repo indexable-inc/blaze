@@ -6,6 +6,16 @@ use math::{cos,sin};
 const BANDS: u32 = 3;
 const EDGE: u32 = 256;
 
+// Half-open vertex spans of the original CAD mesh after replacing the
+// deck guns, wheel, capstan and bower. Picking consumes the same spans.
+const HULL_SPANS:[(usize,usize);5] = [
+    (0,page_ship::gunnery::FIRST),
+    (page_ship::helm::END,page_ship::helm::CAPSTAN_FIRST),
+    (page_ship::helm::CAPSTAN_END,66666),
+    (66858,66906), // Keep the cathead between the old bower and its strop.
+    (66936,page_ship::SOLID as usize),
+];
+
 fn resized(out: &mut impl core::fmt::Write, width: u32, height: u32) -> core::fmt::Result {
     let half = |n: u32| (n / 2).max(32);
     let quarter = |n: u32| (n / 4).max(32);
@@ -21,13 +31,6 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let wheel = page_ship::helm::VERTICES;
     let guns = page_ship::gunnery::VERTICES;
     let standing = page_ship::standing::VERTICES;
-    let first = page_ship::gunnery::FIRST;
-    let end = page_ship::helm::END;
-    // Keep the cathead between the old bower and its strop.
-    let glass = page_ship::helm::CAPSTAN_FIRST-end;
-    let deck = page_ship::helm::CAPSTAN_END;
-    let ahead = 66666-deck;
-    let rest = solid-66936;
     let lines = (all-solid)/2;
     let offset = solid*56;
     let curve = crate::rope::VERTICES;
@@ -44,7 +47,11 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
   {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
-  "solid":[["ship",0,{first}],["ship",{end},{glass}],["ship",{deck},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}],["standing_mesh",0,{standing}]],
+  "solid":["#)?;
+    for (first,end) in HULL_SPANS {
+        write!(out,r#"["ship",{first},{}],"#,end-first)?;
+    }
+    write!(out,r#"["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}],["standing_mesh",0,{standing}]],
   "anchor":[null,0,"iron"],
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],

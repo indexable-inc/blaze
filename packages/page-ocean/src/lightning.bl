@@ -3,7 +3,7 @@
 use gpu::vec::{Vec3,vec3};
 
 #[derive(Clone,Copy,Default)]
-type Canvas(trim:[[f32;4];11],set:[f64;12],time:f32,gale:f32,wheel:f32)
+type Canvas(trim:[[f32;4];11],set:[f64;12],time:f32,gale:f32,wheel:f32,winch:f32,card:[f32;2])
 
 const VERTEX:usize = 14*4;
 const FACE:usize = 3*VERTEX;
@@ -11,13 +11,27 @@ const FACE:usize = 3*VERTEX;
 // Keep material coordinates on one triangle. A second lens or a change
 // of tack never needs to cast another ray or search the hull again.
 #[derive(Clone,Copy)]
-type Contact(face:u32,u:f32,v:f32,cloth:bool)
+type Contact(surface:Surface,depth:f32,cloth:bool)
+
+#[derive(Clone,Copy)]
+enum Surface {
+    Hull(usize,f32,f32),
+    Fitting(Vec3,f32),
+}
+
+fn location(tri:gpu::Triangle, u:f32, v:f32) -> Vec3 {
+    tri.v0+(tri.v1-tri.v0)*u+(tri.v2-tri.v0)*v
+}
 
 impl Contact {
     fn point(self, sheets:Canvas) -> Option<[f64;3]> {
-        let start = self.face as usize*FACE;
-        let tri = sheets.triangle(page_ship::hull().get(start..start+FACE)?)?;
-        let p = tri.v0+(tri.v1-tri.v0)*self.u+(tri.v2-tri.v0)*self.v;
+        let p = match self.surface {
+            Surface::Hull(face,u,v) => {
+                let start = face*FACE;
+                location(sheets.triangle(page_ship::hull().get(start..start+FACE)?)?,u,v)
+            }
+            Surface::Fitting(p,material) => sheets.rigid(p,material),
+        };
         Some([p.x as f64,p.y as f64,p.z as f64])
     }
 }
@@ -34,17 +48,37 @@ fn value(data:&[u8], index:usize) -> f32 {
 }
 
 impl Canvas {
+    // The same pivots and material codes as placeShip in rig.bl.
+    fn rigid(self, p:Vec3, material:f32) -> Vec3 {
+        if material==8.0 {
+            let (s,c) = math::sin_cos(self.wheel as f64);
+            let (y,z) = (p.y,p.z-5.39);
+            return vec3(p.x,c as f32*y-s as f32*z,5.39+s as f32*y+c as f32*z);
+        }
+        if material==13.0 || material==14.0 {
+            if material==14.0 && self.winch==0.0 { return vec3(12.7,0.0,4.0); }
+            let (s,c) = math::sin_cos(self.winch as f64);
+            let x = p.x-12.7;
+            return vec3(12.7+c as f32*x-s as f32*p.y,s as f32*x+c as f32*p.y,p.z);
+        }
+        if material==12.0 {
+            let pivot = vec3(-12.25,0.0,5.61);
+            let north = vec3(0.8,0.0,0.6);
+            let normal = vec3(-0.6,0.0,0.8);
+            let d = vec3(self.card[0],self.card[1],0.0).normalize();
+            let q = p-pivot;
+            let x = north.dot(q);
+            return pivot+north*(d.x*x-d.y*q.y)+vec3(0.0,d.y*x+d.x*q.y,0.0)+normal*normal.dot(q);
+        }
+        p
+    }
+
     fn triangle(self, tri:&[u8]) -> Option<gpu::Triangle> {
         let material = value(tri,8);
         let corner = |i:usize| {
             let data = &tri[i*VERTEX..];
             let p = vec3(value(data,0),value(data,1),value(data,2));
-            if material==8.0 {
-                let (s,c) = math::sin_cos(self.wheel as f64);
-                let (y,z) = (p.y,p.z-5.39);
-                return Some(vec3(p.x,c as f32*y-s as f32*z,5.39+s as f32*y+c as f32*z));
-            }
-            if material!=3.0 && material!=4.0 { return Some(p); }
+            if material!=3.0 && material!=4.0 { return Some(self.rigid(p,material)); }
             let u = value(data,6);
             if material==4.0 {
                 let flag = |t:f32| math::sin(t as f64) as f32*u;
@@ -59,6 +93,28 @@ impl Canvas {
     }
 
     fn pick(self, lens:crate::deck::Lens, x:f64, y:f64) -> Option<Contact> {
+        let ray = Ray::cast(lens,x,y)?;
+        let mut depth = 3000.0;
+        let mut found = None;
+        let hull = page_ship::hull();
+        for (first,end) in crate::graph::HULL_SPANS {
+            let hit = ray.nearest(first,end,depth,|face| {
+                self.triangle(hull.get(face*FACE..face*FACE+FACE)?)
+            });
+            if let Some((face,u,v,t)) = hit {
+                let material = value(hull.get(face*FACE..face*FACE+FACE)?,8);
+                depth = t;
+                found = Some(Contact(surface:Surface::Hull(face,u,v),depth:t,cloth:material==3.0 || material==4.0));
+            }
+        }
+        found
+    }
+}
+
+type Ray(start:Vec3,dir:Vec3)
+
+impl Ray {
+    fn cast(lens:crate::deck::Lens, x:f64, y:f64) -> Option<Self> {
         if lens.tall<=0.0 || !x.is_finite() || !y.is_finite() { return None; }
         let mut eye = lens.eye;
         eye[2] -= lens.lift;
@@ -66,34 +122,65 @@ impl Canvas {
         let mut ray = lens.forward;
         for i in 0..3 { ray[i] += lens.tall*(x*lens.right[i]+y*lens.up[i]); }
         let dir = local(lens.body,ray);
-        // Stream exactly the solid CAD triangles, including the deck, yards
-        // and cloth. Ignore the line list and never allocate a second hull.
+        Some(Ray(start:start,dir:dir))
+    }
+
+    // Stream triangles directly from each vertex buffer in draw order.
+    fn nearest(self, first:usize, end:usize, limit:f32,
+        triangle:impl Fn(usize)->Option<gpu::Triangle>) -> Option<(usize,f32,f32,f32)> {
         let zero = Vec3::splat(0.0);
         let mut batch = [gpu::Triangle::new(zero,zero,zero);32];
-        let mut depth = 3000.0;
+        let mut depth = limit;
         let mut found = None;
-        let mut face = 0;
-        let hull = &page_ship::hull()[..page_ship::SOLID as usize*VERTEX];
-        for block in hull.chunks(batch.len()*FACE) {
+        let mut face = first/3;
+        while face<end/3 {
             let mut used = 0;
-            for (slot,tri) in batch.iter_mut().zip(block.chunks_exact(FACE)) {
-                *slot = self.triangle(tri)?.with_geometry(0,face);
+            for slot in &mut batch {
+                if face>=end/3 { break; }
+                *slot = triangle(face)?.with_geometry(0,face as u32);
                 face += 1;
                 used += 1;
             }
             let mesh = gpu::Tlas::from_triangles(&batch[..used]);
-            let hit = mesh.trace_closest(start,dir,0.12,depth,255);
-            if hit.hit!=0 {
+            let hit = mesh.trace_closest(self.start,self.dir,0.12,depth,255);
+            if hit.hit!=0 && hit.t<depth {
                 depth = hit.t;
-                let material = value(&hull[hit.primitive_id as usize*FACE..],8);
-                found = Some(Contact(face:hit.primitive_id,u:hit.bary.x,v:hit.bary.y,
-                    cloth:material==3.0 || material==4.0));
+                found = Some((hit.primitive_id as usize,hit.bary.x,hit.bary.y,depth));
             }
         }
-        if (start+dir*depth).z<0.0 { return None; }
+        if (self.start+self.dir*depth).z<0.0 { return None; }
         found
     }
+}
 
+fn fitting(vertices:&[[f32;14]], face:usize) -> Option<(gpu::Triangle,f32)> {
+    let corner = |row:&[f32;14]| vec3(row[0],row[1],row[2]);
+    let a = vertices.get(face*3)?;
+    let b = vertices.get(face*3+1)?;
+    let c = vertices.get(face*3+2)?;
+    Some((gpu::Triangle::new(corner(a),corner(b),corner(c)),a[8]))
+}
+
+impl crate::deck::Deck {
+    // The browser already holds these replacement buffers. Store only the
+    // hit in the fitting's own coordinates, so it follows the next turn.
+    pub fn fittings(mut self, vertices:&[[f32;14]]) {
+        let Some(ray) = Ray::cast(self.lens,self.bolt,self.bolt_y) else { return; };
+        let sheets = self.sheets;
+        let depth = self.contact.map_or(3000.0,|p|p.depth);
+        let hit = ray.nearest(0,vertices.len(),depth,|face| {
+            let (tri,material) = fitting(vertices,face)?;
+            Some(gpu::Triangle::new(sheets.rigid(tri.v0,material),
+                sheets.rigid(tri.v1,material),sheets.rigid(tri.v2,material)))
+        });
+        let Some((face,u,v,t)) = hit else { return; };
+        let Some((tri,material)) = fitting(vertices,face) else { return; };
+        let rest = location(tri,u,v);
+        self.contact = Some(Contact(surface:Surface::Fitting(rest,material),depth:t,cloth:false));
+    }
+}
+
+impl Canvas {
     fn yard(self, i:usize) -> Option<Vec3> {
         let t = self.trim.get(i)?;
         Some(vec3(t[2],0.0,t[3]))
@@ -165,6 +252,36 @@ impl Canvas {
         Some(base+(top-base)*v+vec3(v*spread*(0.19+0.14*fill),4.0*(1.0-s+v)*depth,
             (1.0-s)*spread*(0.27+0.19*fill))*(s*(1.0-v)))
     }
+}
+
+#[test]
+fn replacing_a_deck_face_respects_depth_and_follows_the_moving_gear() {
+    for (first,end) in crate::graph::HULL_SPANS {
+        assert!(first<end && first%3==0 && end%3==0);
+        assert!(end<=page_ship::gunnery::FIRST || first>=page_ship::helm::END);
+        assert!(end<=page_ship::helm::CAPSTAN_FIRST || first>=page_ship::helm::CAPSTAN_END);
+    }
+    let mut deck = crate::deck::Deck::default();
+    deck.lens = crate::deck::Lens {
+        eye:[4.0,2.1,8.0],forward:[0.0,0.0,-1.0],right:[1.0,0.0,0.0],up:[0.0,1.0,0.0],
+        body:[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],lift:0.0,tall:1.0,
+    };
+    deck.contact = deck.sheets.pick(deck.lens,0.0,0.0);
+    let hull = deck.strike().unwrap();
+    let mut face = [[0.0f32;14];3];
+    for (row,(x,y)) in face.iter_mut().zip([(3.0,1.0),(5.0,1.0),(4.0,3.0)]) {
+        row[0] = x;
+        row[1] = y;
+        row[2] = 0.5;
+    }
+    deck.fittings(&face);
+    assert_eq!(deck.strike(),Some(hull));
+    for row in &mut face { row[2] = 6.0; row[8] = 8.0; }
+    deck.fittings(&face);
+    assert!((deck.strike().unwrap()[2]-6.0).abs()<0.001);
+    deck.sheets.wheel = core::f32::consts::FRAC_PI_2;
+    let [x,y,z] = deck.strike().unwrap();
+    assert!((x-4.0).abs()+(y+0.61).abs()+(z-7.49).abs()<0.001);
 }
 
 #[test]
