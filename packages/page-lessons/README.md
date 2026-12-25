@@ -37,10 +37,12 @@ The page test compiles [the displayed function](/packages/page/src/next.bl)
 and compares it with the text inside the markup.
 The package query reads the [directory](/packages/page-directory/README.md)
 snapshot at build time. Each CSV row gives the path under packages, source
-lines, named functions, test attributes and unsafe tokens. The Blaze REPL
+lines, named functions, test declarations and unsafe tokens. The Blaze REPL
 counts .bl and .rs files under each member's src folder using rustc_lexer.
+In .bl files, `test adds_two { assert_eq!(2 + 2, 4); }` counts as one test
+and one function, just like `#[test] fn adds_two() { assert_eq!(2 + 2, 4); }`.
 Comments and literals do not count as code tokens. A member without these
-source files has zero counts. Test counts describe declarations, not results.
+source files has zero counts. The census includes ignored tests.
 The query accepts
 numeric comparisons joined with `&&` and `||`, plus `sort`, `take`, `count` and
 `sum` on numeric fields. It shows the first seven matches.

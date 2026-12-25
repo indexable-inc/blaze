@@ -122,7 +122,15 @@ fn start() -> *mut Browser {
     let Ok(room) = (with alloc = alloc { page_ship::cabin::Interior::new() }) else { core::arch::wasm32::unreachable(); };
     let field = unsafe(ptr) { &raw mut (*p).voyage };
     unsafe(contract) { field.write(page_ocean::Voyage::furnished(move room)); }
-    let s = unsafe(ptr) { &mut *p };
+    configure(unsafe(ptr) { &mut *p });
+    STATE.store(p, RELAXED);
+    p
+}
+
+// Keep the large defaults for the other exhibits off the stack while
+// constructing the ship. Publish the page only when all are ready.
+#[inline(never)]
+fn configure(s:&mut Browser) {
     s.wind = 18;
     s.crew = 24;
     s.flash = -5.0;
@@ -134,8 +142,6 @@ fn start() -> *mut Browser {
     s.mobile = page_relations::Mobile::new();
     s.diagrams = page_diagrams::new();
     s.lessons = page_lessons::Lessons::default();
-    STATE.store(p, RELAXED);
-    p
 }
 
 fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
@@ -379,21 +385,27 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
         },
         24..=28 => s.voyage.dress(id),
         23 => {
-            let down = !s.voyage.mooring.down;
-            s.voyage.mooring.down = down;
-            s.voyage.deck.dirty = true;
-            let label = if down { "Weigh anchor" } else { "Drop anchor" };
-            write!(out,r##"<template data-target="#ocean [data-control='23']">{label}</template>"##)?;
-        }
+            s.voyage.mooring.down = !s.voyage.mooring.down;
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
+        31 => {
+            s.voyage.flood.ports_open = !s.voyage.flood.ports_open;
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
+        32 => {
+            s.voyage.reset_incidents();
+            s.flash = -5.0;
+            s.voyage.panel(mut *out,s.voyage.last)?;
+        },
         30 => {
             s.voyage.deck.change_level();
             s.voyage.panel(mut *out,s.voyage.last)?;
         },
-        29 => {
+        29 if s.voyage.flood.sunk == 0.0 => {
             if s.voyage.deck.walk.is_some() { s.voyage.deck.choose(0); } else { s.voyage.deck.explore(); }
             s.voyage.panel(mut *out,s.voyage.last)?;
         },
-        21 | 22 => {
+        21 | 22 if s.voyage.flood.sunk == 0.0 => {
             let select = if id == 21 && s.voyage.deck.selected == 0 && s.voyage.deck.walk.is_none() { 2 } else { 0 };
             s.voyage.deck.choose(select);
             s.voyage.panel(mut *out,s.voyage.last)?;
@@ -438,11 +450,12 @@ pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top:
     if width <= 0.0 || height <= 0.0 { return; }
     let (u, v, aspect) = ((x-left)/width, (y-top)/height, width/height);
     browser(|s| {
-        if view == 1 {
+        if view == 1 && s.voyage.flood.sunk == 0.0 {
             let kind = if cancel != 0 { 3 } else { event };
             let pose = s.voyage.pose as f32;
             if s.voyage.deck.pointer(kind,(2.0*u-1.0)*aspect,1.0-2.0*v,pose,s.crew,touch!=0) {
                 s.flash = t;
+                s.voyage.lightning();
                 s.fx.send((9,0.9,(u-0.5)*aspect,0.0,0.0));
             }
         }
@@ -696,8 +709,8 @@ pub extern "C" fn limb_count(_t: f32) -> usize { browser(|s| s.voyage.deck.actor
 
 /// Heights from the most recent completed GPU sample across the hull.
 #[unsafe(no_mangle)]
-pub extern "C" fn soundings(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,i:f32,j:f32,k:f32) {
-    browser(|s| s.voyage.soundings([a,b,c,d,e,f,g,h,i,j,k]))
+pub extern "C" fn soundings(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,i:f32,j:f32,k:f32,probe:u32) -> u32 {
+    browser(|s| s.voyage.readback(probe,[a,b,c,d,e,f,g,h,i,j,k]) as u32)
 }
 
 #[unsafe(no_mangle)]

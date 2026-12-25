@@ -1,9 +1,10 @@
-//! Motion, balance on a moving support, and the response of fabric and lines to load.
-//! Times are in seconds and mass is normalized to one.
+//! Motion, balance on a moving support, and loads on fabric, lines and blades.
+//! Times are in seconds. Motion takes forces divided by mass.
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod balance;
+pub mod blade;
 mod panel;
 pub mod platform;
 pub mod tether;
