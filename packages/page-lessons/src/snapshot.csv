@@ -102,7 +102,7 @@ enum_int,154,10,1,0
 env,621,48,8,0
 error,1517,89,19,0
 eval,1863,154,11,0
-figure,1954,96,29,0
+figure,2035,96,29,0
 figure-cad,146,6,2,0
 file-diff,247,9,1,0
 file-effects,445,9,1,0
@@ -114,7 +114,7 @@ find-files,323,12,1,0
 fixed,613,46,4,12
 fixture-range,48,3,2,0
 flat,291,5,1,3
-fmt,50145,2465,70,0
+fmt,51577,2522,77,0
 foldhash,642,30,0,10
 format,5447,297,54,1
 format-core,9269,605,60,62
@@ -262,14 +262,14 @@ page-games,2320,106,28,0
 page-hill,647,35,7,14
 page-lessons,1316,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,8315,192,74,0
+page-ocean,8344,192,74,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,11907,533,182,0
+page-ship,11955,533,182,0
 page-wasm,1370,120,4,109
 parallel,1642,81,11,2
 parquet,325,19,3,0
-parser,30427,1403,323,24
+parser,30646,1414,323,24
 path,736,52,11,0
 paths,813,40,15,0
 pattern_domain,868,53,4,0
@@ -366,7 +366,7 @@ strand,224,14,9,0
 streams,340,18,1,0
 strx,1068,45,10,0
 swiss,2082,114,25,9
-syntax,46467,5010,147,1
+syntax,46523,5016,147,1
 syntax-tree,10340,724,56,24
 sys,63431,2612,285,1845
 sysmon,3332,95,21,0
