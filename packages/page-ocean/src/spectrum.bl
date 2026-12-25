@@ -197,7 +197,10 @@ fn foamSoft(uv: vec2f, count: f32) -> f32 {
     let spray = 1.0 - smoothstep(0.0, 0.6, foamCell(v, 97.0, 4.0));
     let n = foamSoft(v, 5.0) * 0.5 + foamSoft(v, 11.0) * 0.3 + foamSoft(v, 29.0) * 0.2;
     let pattern = coarse * 0.50 + medium * 0.34 + fine * 0.17 + spray * 0.07;
-    return vec4f(saturate(pattern + (n - 0.5) * 0.74 + 0.10), fine * 0.6 + spray * 0.4, n, 1.0);
+    // Preserve open cells separately from the high-frequency bubbles.
+    // A mip of this channel measures the area covered by bubble walls.
+    let walls = coarse * .32 + medium * .48 + fine * .20;
+    return vec4f(saturate(pattern + (n - 0.5) * 0.74 + 0.10), fine * 0.6 + spray * 0.4, n, walls);
 }
 
 // Advect all four channels together as the ship moves. The red channel
