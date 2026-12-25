@@ -25,6 +25,30 @@ impl Station {
         q.slot==13 && frame.tangent!=[math::Vec3::ZERO;2]
     }
 
+    // A crossed arm can run out of sleeve clearance while the other
+    // hand is releasing. Take a lower bite on the same straight run.
+    // Move only the unplanted upper grip, by at most one rope radius.
+    fn catch_fall(mut frame:figure::Pose, rig:Rig, q:crate::watch::Sailor, solved:[math::Vec3;2]) -> bool {
+        for j in 0..2 {
+            if frame.holds(j,rig.local_offset(solved[j]-rig.origin)) { return false; }
+        }
+        for j in 0..2 {
+            let axis = frame.tangent[j];
+            let along = (frame.hands[j]-frame.hands[1-j]).dot(axis);
+            if frame.grip_radius[j]<=0.0 || along<=frame.grip_radius[j]+2.0*q.body.grip_extent()/rig.size { continue; }
+            let mut hands = frame.hands;
+            hands[j] -= axis*frame.grip_radius[j];
+            let trial = figure::Pose { hands,..frame };
+            let model = figure::Body { height:figure::HEIGHT,..q.body };
+            let next = figure::parts(model,q.clothing,trial,false,|_|{});
+            if trial.holds(j,next.hands[j]) {
+                frame.hands[j] = hands[j];
+                return true;
+            }
+        }
+        false
+    }
+
     // The sailor may have turned or stepped sideways since the last
     // solve. Start each reach at the actual palm in the new body frame.
     fn reach(self, mut pose:Pose, rig:Rig, q:crate::watch::Sailor, dt:f64) {
@@ -302,7 +326,12 @@ impl Formation {
                 }
             }
             let mut solved = rig.draw(mut self.instances[first..],hand,pose,hair);
-            if let Some(old) = self.stations[i] && old.recover(mut pose,rig,hand,dt,solved) {
+            let retry = if hand.path.left==0 && hand.slot==13 && pose.grip_radius!=[0.0;2] {
+                Station::catch_fall(mut pose,rig,hand,solved)
+            } else if let Some(old) = self.stations[i] {
+                old.recover(mut pose,rig,hand,dt,solved)
+            } else { false };
+            if retry {
                 rig.count = 0;
                 solved = rig.draw(mut self.instances[first..],hand,pose,hair);
                 self.poses[i].frame = pose;
@@ -356,6 +385,38 @@ fn turning_into_and_out_of_deck_work_starts_at_the_last_solved_palm() {
             assert!(step<0.40,"tick {tick}, hand {j}, step {step}");
         }
     }
+}
+
+// Replay the instant the lower hand released during a partial take-up.
+// Preserve the filtered posture and deck tilt independently of the clock.
+test a_crossed_hand_catches_the_same_line_when_the_sleeve_limits_reach {
+    use math::Vec3;
+    let spot = crate::deck::spots(13).start+2;
+    let mut q = crate::watch::Sailor { slot:13,spot,time:0.14480345,
+        offset:[-0.223665,-0.005387],..crate::watch::Sailor::default() };
+    q.path.arrive(spot);
+    q.body.height = figure::HEIGHT*1.02383418;
+    let mut rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    rig.up = Vec3::new(-0.01124281,0.02836523,0.99953440).normalized().unwrap();
+    rig.front = Vec3::new(0.99993616,-0.0008118,0.01127036).normalized().unwrap();
+    rig.left = rig.up.cross(rig.front).normalized().unwrap();
+    rig.front = rig.left.cross(rig.up);
+    let mut pose = Pose { held:0.31660042,..Pose::default() };
+    pose.haul(q,rig);
+    pose.frame.hip = 0.79448146;
+    pose.frame.lean = 0.358;
+    let mut buf = [[0.0;16];crate::body::LIMIT];
+    let free = rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+    let target = rig.origin+rig.direction(pose.frame.hands[0])*rig.size;
+    let axis = rig.direction(pose.frame.tangent[0]);
+    assert_eq!(pose.frame.tangent[1],Vec3::ZERO);
+    assert!(Station::catch_fall(mut pose.frame,rig,q,free));
+    rig.count = 0;
+    let caught = rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+    assert!(pose.frame.holds(0,rig.local_offset(caught[0]-rig.origin)));
+    assert!((caught[0]-target).cross(axis).length()<1e-6);
+    assert!((caught[0]-target).length()<=crate::pose::equipment::HEMP+1e-6);
+    assert!(!Station::catch_fall(mut pose.frame,rig,q,caught));
 }
 
 test a_reach_between_rungs_opens_the_hand_while_a_loaded_handle_carries_it {
