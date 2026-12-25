@@ -3,23 +3,33 @@
 use crate::{body::Rig,walk::{Stairs,stairs,STEPS}};
 use math::{Aabb3,Vec3};
 
-// The two flattened Shoe capsules in figure::shape. Rig::part keeps
-// the shoe axis horizontal apart from the 16 mm drop of the toe.
-// Include the outsole even when its separate draw is culled.
-fn shoe(rig:Rig) -> Aabb3 {
+// Rig::part rotates the heel with the skeleton but levels the shoe
+// axis in ship space, preserving the shape's own heel-to-toe drop.
+fn ends(rig:Rig,part:figure::Part) -> (Vec3,Vec3) {
     let front = Vec3::new(rig.front.x,rig.front.y,0.0).normalized().unwrap_or(rig.front);
-    let heel = rig.up*0.016-rig.front*0.023;
-    let toe = heel+front*0.160;
-    let upper = rig.up*0.054-rig.front*0.014;
-    let tip = upper+front*0.150;
-    let lo = |a:f64,b:f64,c:f64,d:f64| (a-0.059).min(b-0.056).min(c-0.058).min(d-0.054);
-    let hi = |a:f64,b:f64,c:f64,d:f64| -lo(-a,-b,-c,-d);
-    // Projecting the pitched axis into z increases the upper's 0.59
-    // radial factor to just under 0.60, including the rounded caps.
-    let bottom = (heel.z-0.059*0.22).min(upper.z-0.016-0.054*0.60).min(0.0);
-    let top = upper.z+0.058*0.60;
-    Aabb3::new(Vec3::new(lo(heel.x,toe.x,upper.x,tip.x),lo(heel.y,toe.y,upper.y,tip.y),bottom)*rig.size,
-        Vec3::new(hi(heel.x,toe.x,upper.x,tip.x),hi(heel.y,toe.y,upper.y,tip.y),top)*rig.size)
+    let heel = rig.direction(part.a+Vec3::new(0.0,0.0,figure::ANKLE));
+    let d = part.b-part.a;
+    let toe = heel+front*d.x+Vec3::new(0.0,0.0,d.z);
+    (heel*rig.size,toe*rig.size)
+}
+
+// Include both layers even when the separate outsole draw is culled.
+// The rounded end projects its axial and flattened radial axes into z.
+fn shoe(rig:Rig) -> Aabb3 {
+    let mut bounds = Aabb3::EMPTY;
+    for part in figure::SHOE {
+        let (heel,toe) = ends(rig,part);
+        let d = part.b-part.a;
+        let x = d.x*part.flat;
+        let height = math::sqrt((x*x+d.z*d.z)/d.dot(d));
+        let radius = Vec3::new(1.0,1.0,height)*rig.size;
+        for (center,r) in [(heel,part.r),(toe,part.s)] {
+            bounds.lo = bounds.lo.min(center-radius*r);
+            bounds.hi = bounds.hi.max(center+radius*r);
+        }
+    }
+    bounds.lo.z = bounds.lo.z.min(0.0);
+    bounds
 }
 
 // The forbidden interval is open at both ends: touching either face
@@ -36,7 +46,12 @@ fn overlap(p:Vec3,boot:Aabb3,board:Aabb3) -> bool {
 fn near(p:Vec3,rig:Rig) -> Option<Stairs> {
     // Reject the long stretches of open deck before reading any boards.
     let s = stairs(p.x);
-    let reach = 0.25*rig.size;
+    let mut reach = 0.0_f64;
+    for part in figure::SHOE {
+        let start = part.a.x.abs()+(figure::ANKLE+part.a.z).abs();
+        reach = reach.max(start+(part.b.x-part.a.x).abs()+part.r.max(part.s));
+    }
+    let reach = reach*rig.size;
     if p.x.abs()<s.first.x.abs()-s.half.x-reach || p.x.abs()>s.landing.x.abs()+reach { return None; }
     Some(s)
 }

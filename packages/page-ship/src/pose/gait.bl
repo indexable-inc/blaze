@@ -134,13 +134,15 @@ fn over_coils(at:Vec3, rig:Rig, clearance:f64) -> Vec3 {
         let rim = point(start);
         if (at.y-rim.y).abs()>0.65 || (at.x-rim.x).abs()>1.0 || (at.z-rim.z).abs()>0.6 { continue; }
         let centre = (rim+point(start+7*6))*0.5;
-        let axis = Vec2::new(rig.front.x,rig.front.y);
-        let along = axis*(1.0/axis.length().max(1e-6));
-        let heel = Vec2::new(at.x-centre.x,at.y-centre.y)-along*(0.023*rig.size);
-        let length = 0.16*rig.size;
-        let toe = heel+along*length;
-        let near = (heel-along*(-heel.dot(along)).clamp(0.0,length)).length()-0.06*rig.size;
-        let far = heel.length().max(toe.length())+0.06*rig.size;
+        let sole = figure::SHOE[1];
+        let (a,b) = treads::ends(rig,sole);
+        let heel = Vec2::new(at.x+a.x-centre.x,at.y+a.y-centre.y);
+        let toe = Vec2::new(at.x+b.x-centre.x,at.y+b.y-centre.y);
+        let span = toe-heel;
+        let u = (-heel.dot(span)/span.dot(span).max(f64::EPSILON)).clamp(0.0,1.0);
+        let width = rig.size*sole.r.max(sole.s);
+        let near = (heel+span*u).length()-width;
+        let far = heel.length().max(toe.length())+width;
         if near>rim.x-centre.x { continue; }
         let mut z = at.z;
         for turn in 0..3 {
