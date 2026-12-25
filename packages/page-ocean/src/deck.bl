@@ -58,6 +58,7 @@ impl Lens {
 #[derive(Default)]
 type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, pointing:bool, down: bool, x: f64, y: f64,
     walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
+    drive:Option<f64>, swipe:f64,
     travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64, bolt_y:f64,
     sheets:crate::lightning::Canvas, contact:Option<crate::lightning::Contact>)
 
@@ -70,6 +71,8 @@ impl Deck {
 
     fn choose(mut self, sailor: usize) {
         self.walk = None;
+        self.drive = None;
+        self.swipe = 0.0;
         self.keys = 0;
         self.pitch = -0.13;
         self.selected = sailor;
@@ -87,7 +90,7 @@ impl Deck {
     fn change_level(mut self) {
         let Some(w) = self.walk.as_ref() else { return; };
         if w.inside { self.explore(); } else {
-            self.keys = 0;
+            self.choose(0);
             self.pitch = -0.22;
             self.walk = Some(page_ship::walk::Walker::cabin());
         }
@@ -117,7 +120,16 @@ impl Deck {
         if let Some(walker) = self.walk.as_mut() {
             let bits = self.keys;
             let axis = |bit:u32| (bits&bit!=0) as u32 as f64-(bits&(bit<<1)!=0) as u32 as f64;
-            walker.advance(dt,(axis(1)+axis(256)).clamp(-1.0,1.0),axis(4),axis(16),crew,mut *room)?;
+            // Touch starts on the left to move. Hold the drag to keep
+            // walking. With a stopped clock consume only fresh finger travel.
+            let drive = self.drive.map_or(0.0,|start| ((self.y-start)*3.0).clamp(-1.0,1.0));
+            if dt==0.0 && self.swipe!=0.0 {
+                walker.advance(self.swipe.abs(),self.swipe.signum(),0.0,0.0,crew,mut *room)?;
+            } else {
+                let forward = (axis(1)+axis(256)+drive).clamp(-1.0,1.0);
+                walker.advance(dt,forward,axis(4),axis(16),crew,mut *room)?;
+            }
+            self.swipe = 0.0;
             self.pitch = (self.pitch+axis(64)*1.3*dt).clamp(-1.35,1.35);
         }
         Ok(())
@@ -154,8 +166,18 @@ impl Deck {
     /// Return true only for a lightning strike. A drag must never select or strike.
     fn pointer(mut self, kind: u32, x: f64, y: f64, _t: f32, _crew: u32, touch: bool) -> bool {
         if let Some(walker) = self.walk.as_mut() {
-            if kind==1 { self.down=true; }
-            else if kind==3 || kind==2 { self.down=false; }
+            // Lock the gesture to its starting half even if it crosses
+            // the middle. Mouse drag and right-thumb drag always look.
+            if kind==1 {
+                self.down = true;
+                self.drive = (touch && x<0.0).then_some(y);
+            }
+            else if kind==3 || kind==2 {
+                self.down = false;
+                self.drive = None;
+                if kind==3 { self.swipe = 0.0; }
+            }
+            else if self.down && self.drive.is_some() { self.swipe += y-self.y; }
             else if self.down {
                 walker.yaw += (x-self.x)*1.4;
                 self.pitch = (self.pitch+self.y-y).clamp(-1.35,1.35);
@@ -269,6 +291,41 @@ fn departing_sailors_can_be_followed_until_they_go_below() {
     ship.deck.actors.update(ship.watch,0.0,0.0,[0.0,0.0,1.0],1.32);
     ship.deck.check();
     assert_eq!(ship.deck.selected,0);
+}
+
+#[test]
+fn touch_walk_keeps_look_separate_and_only_consumes_a_swipe_once() {
+    let mut d = Deck::default();
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let mut room = with alloc = store.handle() { page_ship::cabin::Interior::new().unwrap() };
+    let crew = page_ship::Watch::default();
+    d.explore();
+    let start = d.walk.as_ref().unwrap().eye();
+    let pitch = d.pitch;
+    d.pointer(1,-0.3,0.0,0.0,0,true);
+    d.pointer(0,0.1,0.3,0.0,0,true);
+    d.follow(0.0,crew,mut room).unwrap();
+    let moved = d.walk.as_ref().unwrap().eye();
+    assert!(moved[0]>start[0]);
+    assert_eq!(d.pitch,pitch);
+    assert_eq!(d.walk.as_ref().unwrap().yaw,0.0);
+    d.follow(0.0,crew,mut room).unwrap();
+    assert_eq!(d.walk.as_ref().unwrap().eye(),moved);
+    d.follow(0.1,crew,mut room).unwrap();
+    assert!(d.walk.as_ref().unwrap().eye()[0]>moved[0]);
+    d.pointer(3,0.1,0.3,0.0,0,true);
+    assert!(d.drive.is_none() && !d.down);
+    d.pointer(1,0.2,0.0,0.0,0,true);
+    d.pointer(0,-0.2,0.1,0.0,0,true);
+    assert_ne!(d.pitch,pitch);
+    assert_ne!(d.walk.as_ref().unwrap().yaw,0.0);
+    assert!(d.drive.is_none());
+    d.pointer(2,-0.2,0.1,0.0,0,true);
+    d.pointer(1,-0.3,0.0,0.0,0,true);
+    d.change_level();
+    assert!(d.drive.is_none() && !d.down);
+    assert_eq!(d.steer,0.0);
 }
 
 #[test]
