@@ -136,6 +136,25 @@ fn discarded_and_rejected_edits_do_not_enter_the_next_transaction() {
 }
 
 #[test]
+fn removing_a_shared_callee_collapses_the_graph_and_names_every_broken_call() {
+    let mut s = Lessons::default();
+    step(mut s, 103, 0);
+    step(mut s, 105, 0);
+    let mut html = String::new();
+    s.ask(mut html, r#"code.item("amount").remove()"#).unwrap();
+    assert_eq!(html.matches("<div>").count(), 1);
+    assert!(html.contains("`receipt` still calls `total`, `pay` still calls `total`, `refund` still calls `total`."));
+    assert!(!html.contains("vector-effect"));
+    assert_eq!(step(mut s, 113, 0).matches("<div>").count(), 3);
+    for name in ["receipt", "pay", "refund"] {
+        html.clear();
+        s.ask(mut html, &std::format!(r#"code.item("{name}").remove()"#)).unwrap();
+    }
+    assert_eq!(html.matches("<div>").count(), 2);
+    assert_eq!(html.matches("vector-effect").count(), 2);
+}
+
+#[test]
 fn the_calls_view_tracks_renamed_endpoints() {
     let mut s = Lessons::default();
     step(mut s, 105, 0);

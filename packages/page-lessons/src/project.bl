@@ -50,13 +50,9 @@ impl Rows {
         }
     }
 
-    fn broken(self) -> Option<(usize, usize)> {
-        for i in 0..7 {
-            for j in 0..3 {
-                if self.calls(i, j) && !self.live(j) { return Some((i, j)); }
-            }
-        }
-        None
+    fn broken(self) -> impl Iterator<Item = (usize, usize)> {
+        (0..7).flat_map(|i| (0..i).map(move |j| (i, j)))
+            .filter(move |&(i, j)| self.calls(i, j) && !self.live(j))
     }
 }
 
@@ -167,7 +163,7 @@ impl Project {
                 self.mode = (id - 101) as usize;
                 effects.strike(super::KEY, 0.5, 1.0);
             }
-            112 if self.draft.broken().is_none() && self.commands.pending() => {
+            112 if self.draft.broken().next().is_none() && self.commands.pending() => {
                 self.record(count, None, 0);
                 self.main = self.draft;
                 effects.strike(super::WOOD, 0.6, 0.9);
@@ -182,7 +178,7 @@ impl Project {
                 self.draw(mut *out)?;
                 return super::say(mut *out, "ask", true, format_args!("Draft discarded. Main is unchanged."));
             }
-            114 if !self.main.gift && self.draft.broken().is_none() && self.draft.live(2) => {
+            114 if !self.main.gift && self.draft.broken().next().is_none() && self.draft.live(2) => {
                 self.record(1, Some("someone else added `gift`"), 0);
                 self.main.gift = true;
                 self.draft.gift = true;
@@ -310,19 +306,26 @@ impl Project {
             }
         }
         write!(out, "</template><template data-target=\"#ask .view\" data-attr=\"data-mode\">{mode}</template><template data-target=\"#ask .acts\">")?;
-        let broken = self.draft.broken();
+        let broken = self.draft.broken().next().is_some();
         if self.commands.pending() {
-            let disabled = if broken.is_some() { " disabled" } else { "" };
+            let disabled = if broken { " disabled" } else { "" };
             write!(out, r#"<button type="button" data-control="112"{disabled}>Apply draft</button><button type="button" data-control="113">Discard</button>"#)?;
-            if !self.main.gift && broken.is_none() && self.draft.live(2) {
+            if !self.main.gift && !broken && self.draft.live(2) {
                 out.write_str(r#"<button type="button" data-control="114">Simulate another edit to main</button>"#)?;
             }
         } else if self.undoable().is_some() {
             out.write_str(r#"<button type="button" data-control="115">Undo last change</button>"#)?;
         }
         out.write_str("</template>")?;
-        if let Some((i, j)) = broken {
-            super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. `{}` still calls `{}`.", self.draft.name(i), self.draft.name(j)))
+        if broken {
+            let calls = core::fmt::from_fn(|out| {
+                for (k, (i, j)) in self.draft.broken().enumerate() {
+                    if k != 0 { out.write_str(", ")?; }
+                    write!(out, "`{}` still calls `{}`", self.draft.name(i), self.main.name(j))?;
+                }
+                Ok(())
+            });
+            super::say(mut *out, "ask", false, format_args!("Can’t apply this draft. {calls}."))
         } else if self.commands.pending() {
             let n = self.changed();
             let plural = if n == 1 { "" } else { "s" };
@@ -348,7 +351,7 @@ impl Project {
     fn reference(self, out: &mut impl core::fmt::Write, i: usize) -> core::fmt::Result {
         let name = self.draft.name(i);
         if !self.draft.live(i) {
-            write!(out, "<u class=\"lost\">{name}</u>")
+            write!(out, "<u class=\"lost\">{}</u>", self.main.name(i))
         } else if name != self.main.name(i) {
             write!(out, "<u>{name}</u>")
         } else { out.write_str(name) }
@@ -452,29 +455,38 @@ impl Project {
         out.write_str("</table>")
     }
 
-    fn y(self, i: usize) -> f64 {
-        let group = if i < 2 { 0..2 } else if i == 2 { 2..3 } else { 3..7 };
-        let rank = group.clone().filter(|&j| j < i && self.draft.live(j)).count();
-        let count = group.filter(|&j| self.draft.live(j)).count();
-        100.0 * (rank + 1) as f64 / (count + 1) as f64
-    }
-
     fn graph(self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        // Definitions follow their callees. Group by the longest live call
+        // chain so removing the last edge in a column also removes its gap.
+        let mut depth = [0usize; 7];
+        for i in 0..depth.len() {
+            for j in 0..i {
+                if self.draft.calls(i, j) && self.draft.live(j) {
+                    depth[i] = depth[i].max(depth[j] + 1);
+                }
+            }
+        }
+        let columns = depth.iter().copied().max().unwrap_or(0) + 1;
+        let group = |d| depth.iter().enumerate().filter_map(move |(i, &k)| (k == d && self.draft.live(i)).then_some(i));
+        let y = |i, d| {
+            let rank = group(d).take_while(|&j| j < i).count();
+            100.0 * (rank + 1) as f64 / (group(d).count() + 1) as f64
+        };
         // Keep space for each name and its arrow even on narrow screens.
         let longest = (0..7).filter(|&i| self.draft.live(i)).map(|i| self.draft.name(i).len()).max().unwrap_or(0);
-        write!(out, r#"<div style="overflow-x:auto"><div class="graph" style="min-width:calc({}ch + 96px)"><svg aria-hidden="true">"#, 3 * longest)?;
-        for i in 2..7 {
-            for j in 0..3 {
+        write!(out, r#"<div style="overflow-x:auto"><div class="graph" style="min-width:calc({}ch + 96px)"><svg aria-hidden="true">"#, columns * longest)?;
+        for i in 0..depth.len() {
+            for j in 0..i {
                 if !self.draft.calls(i, j) || !self.draft.live(j) { continue; }
-                let column = if i == 2 { 1 } else { 0 };
+                let column = columns - depth[i] - 1;
                 let n = self.draft.name(i).len();
-                let a = self.y(i);
-                let b = self.y(j);
+                let a = y(i, depth[i]);
+                let b = y(j, depth[j]);
                 let dim = if self.dim(i) == "" { "" } else { self.dim(j) };
                 // One monospace column per letter. Space-evenly positions the
                 // label centres across a box extended by half a label at each end.
                 // Scale only the curve, keeping the arrowhead in screen pixels.
-                write!(out, r#"<svg class="{dim}" x="calc(100% * {column} / 3 + {n}ch + 10px)" width="calc(100% / 3 - {n}ch - 22px)"
+                write!(out, r#"<svg class="{dim}" x="calc(100% * {column} / {columns} + {n}ch + 10px)" width="calc(100% / {columns} - {n}ch - 22px)"
                     y="calc(-.625em - .5px)" height="calc(100% + 1.25em + 1px)" style="overflow:visible">
                     <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="overflow:visible">
                     <path vector-effect="non-scaling-stroke" d="M0 {a}C50 {a} 50 {b} 100 {b}"/></svg>
@@ -482,11 +494,9 @@ impl Project {
             }
         }
         out.write_str("</svg>")?;
-        for group in [3..7, 2..3, 0..2] {
+        for d in (0..columns).rev() {
             out.write_str("<div>")?;
-            for i in group.start..group.end {
-                if self.draft.live(i) { self.label(mut *out, i)?; }
-            }
+            for i in group(d) { self.label(mut *out, i)?; }
             out.write_str("</div>")?;
         }
         out.write_str("</div></div>")
