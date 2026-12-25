@@ -52,6 +52,7 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "soles":["capsule",0,"footprints"],
   "grid":[null,0,"strip","triangle-strip"],
   "embers":[null,0,"incident_count","triangle-list",6],
+  "strike":[null,0,"bolt_count"],
   "mist":[null,0,"points","triangle-list",6]
 }},"#)?;
     out.write_str(SETUP)?;
@@ -150,7 +151,7 @@ const SETUP: &str = r#"
   "frontman":["lookMan","front",[0,6,15,16,17,19,21],"crew"],
   "incident":["incidentVertex","incidentPixel",[0],"embers",{"blend":["one","one-minus-src-alpha"],"write":false}],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}],
-  "lightning":["flatScreen","lightning",[0],null,{"blend":["one","one"],"depth":false}]
+  "lightning":["flatScreen","lightning",[0],"strike",{"blend":["one","one"],"depth":false}]
 },
 "mip":["full","mip",[6,18]],"samples":4,
 "targets":{
@@ -201,6 +202,8 @@ fn incident_particles_and_lightning_share_the_storm_frame() {
     assert!(out.contains(r#""floats":356"#));
     assert!(out.contains(r#""flood":[344],"fire":[348],"damage":[352]"#));
     assert!(out.contains(r#""embers":[null,0,"incident_count","triangle-list",6]"#));
+    assert!(out.contains(r#""strike":[null,0,"bolt_count"]"#));
+    assert!(out.contains(r#""lightning":["flatScreen","lightning",[0],"strike","#));
     assert!(out.contains(r#"["frontman"],["incident"],["spray"],["lightning"]"#));
     out.clear();
     crate::wgsl(mut out).unwrap();

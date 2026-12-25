@@ -246,8 +246,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"probe":{},"#,body,hull,light,lift,ship.probe)?;
     write!(out, r#""close":{},"bounce":{},"over":{},"lean":[{},{}],"night":{},"#,close,close>0.25,over,-3.0*pan,tilt-0.62,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
-    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"#,gale,gale,
-        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt)?;
+    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{},"#,gale,gale,
+        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,if bolt>0.0 { 3 } else { 0 })?;
     let fire = ship.fire.uniform();
     write!(out, r#""fire":{:?},"damage":{:?},"incident_count":{},"flood":{:?},"#,
         &fire[..4],&fire[4..],crate::fire::count(fire),flood)?;
@@ -268,6 +268,7 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    assert!(out.contains(r#""bolt_count":0,"#));
     // Through the fore topsail in the initial view.
     ship.deck.pointer(1,-0.42,0.196,0.0,24,false);
     assert!(ship.deck.pointer(2,-0.42,0.196,0.0,24,false));
@@ -278,9 +279,13 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     render(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
     assert_eq!(ship.fire.uniform(),fire);
     assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
+    assert!(out.contains(r#""bolt_count":3,"#));
     assert!(out.contains(r#""flash":0,"#));
     assert!(out.contains(r#""incident_count":64,"#));
     assert!(out.contains(r#""panel":1"#));
+    out.clear();
+    frame(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,0,0.0,0.0,false,0,Some(1)).unwrap();
+    assert!(out.contains(r#""bolt_count":0,"#));
 }
 
 #[test]
