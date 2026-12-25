@@ -40,9 +40,16 @@ fn repeatDist(u: f32) -> f32 {
     return abs(fract(u + .5) - .5);
 }
 
+// Keep salt, damp ends and plugs registered to the same board.
+struct Plank {
+    grain: f32,
+    cut: f32,
+    endWet: f32,
+}
+
 // One board spans a unit square. Stagger the butts between courses and
 // bend the grain around each pin knot in the plane of its own board.
-fn timber(uv: vec2f, px: vec2f) -> f32 {
+fn sawnPlank(uv: vec2f, px: vec2f) -> Plank {
     let course = floor(uv.y);
     let run = uv.x + rnd(vec2f(course, 8.));
     let index = vec2f(floor(run), course);
@@ -56,7 +63,7 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
     let bevel = repeating_stripe(uv.y - .031, .013, px.y);
     let edge = repeating_stripe(uv.y, .059, px.y) - caulk;
     var tone = (.82 + .36 * board) * (1. - .78 * max(caulk, joint) - .15 * edge + .32 * bevel);
-    if scale > .68 { return tone; }
+    if scale > .68 { return Plank(tone,board,0.); }
 
     let seed = vec2f(rnd(index + 17.), rnd(index + 30.));
     let delta = (face - .18 - .64 * seed) * vec2f(25., 6.);
@@ -66,11 +73,16 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
              - delta.y * exp(-ring * .46) * .18;
     let fibre = uv.y + bend + 3. * cut;
     let broad = val(vec2f(run * 3.3, fibre * 8.));
-    let fine = val(vec2f(run * 11., fibre * 34. + broad));
-    let pore = val(vec2f(run * 51., fibre * 111.));
-    let tree = .32 * (broad - .5) * (1. - smoothstep(.065, .23, px.y))
-             + .51 * (fine - .5) * (1. - smoothstep(.012, .07, px.y))
-             + .46 * (pore - .5) * (1. - smoothstep(.003, .024, px.y));
+    let width = max(px.y,.5*px.x);
+    var tree = .32 * (broad - .5) * (1. - smoothstep(.065, .23, width));
+    if width < .055 {
+        let fine = val(vec2f(run * 11., fibre * 34. + broad));
+        tree += .51 * (fine - .5) * (1. - smoothstep(.012, .055, width));
+        if width < .016 {
+            let pore = val(vec2f(run * 51., fibre * 111.));
+            tree += .46 * (pore - .5) * (1. - smoothstep(.003, .016, width));
+        }
+    }
     tone *= 1. + tree - .52 * pit * (1. - smoothstep(.09, .5, scale));
 
     // Two plugged fasteners at each end. Their socket, head and bright
@@ -79,7 +91,12 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
     let socket = disc_coverage(length(seat), .068, scale);
     let head = disc_coverage(length(seat), .044, scale);
     let glint = disc_coverage(length(seat + vec2f(.016, .014)), .021, scale);
-    return tone * (1. - .77 * socket + .27 * head) + .56 * glint;
+    let stain = (1.-smoothstep(.005,.052,repeatDist(run)))*(1.-smoothstep(.19,.68,scale));
+    return Plank(tone * (1. - .77 * socket + .27 * head) + .56 * glint,board,stain);
+}
+
+fn timber(uv: vec2f, px: vec2f) -> f32 {
+    return sawnPlank(uv,px).grain;
 }
 
 // Both sides of the gun deck share one set of ports. The outer hull
@@ -415,12 +432,18 @@ fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
 }
 
 fn longGrain(uv: vec2f, pixel: vec2f) -> f32 {
+    let driftWidth = max(pixel.x,.5*pixel.y);
+    if driftWidth>=.21 { return .95; }
     let drift = val(uv * vec2f(6., 3.));
+    var grain = .95+.29*(drift-.5)*(1.-smoothstep(.08,.21,driftWidth));
+    let width = max(pixel.x,.25*pixel.y);
+    if width>=.046 { return grain; }
     let broad = val(uv * vec2f(28., 7.) + drift);
+    grain += .35*(broad-.5)*(1.-smoothstep(.012,.046,width));
+    let fine = max(pixel.x,.17*pixel.y);
+    if fine>=.015 { return grain; }
     let streak = val(vec2f(106. * uv.x + 7. * broad, 18. * uv.y));
-    return .95 + .29 * (drift - .5)
-         + .35 * (broad - .5) * (1. - smoothstep(.012, .046, pixel.x))
-         + .53 * (streak - .5) * (1. - smoothstep(.004, .015, pixel.x));
+    return grain+.53*(streak-.5)*(1.-smoothstep(.004,.015,fine));
 }
 
 // Sky glints reflected from a broken water surface into wet paint.
@@ -438,6 +461,12 @@ fn wetVarnish(i: Model, pixel: Footprint, height: f32, view: vec3f) -> vec3f {
     let wet = 1.-smoothstep(.2,1.22,i.l.z-.22*swell);
     let sky = edge(ray.xy+1e-4)*vec3f(.49,.74,.89);
     return sky * wet * (.008+.04*fresnel+.102*broken) * (.82-.59*u.gale);
+}
+
+// The face owns a separate latitude interval. On exposed limbs the hand
+// mesh stores pad shelter in x and a signed nail or fold weight in furl.
+fn limbSkin(i: Model) -> bool {
+    return i.m==10. && abs(i.x.y+3.)<.015;
 }
 
 fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function, vec3f>) -> Finish {
@@ -469,13 +498,22 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
     if m < 1.5 {
         let scale = vec2f(.28, 4.2);
         let boards = l.xy * scale;
-        let plank = timber(boards, pixel.local.xy * scale);
-        // Rain darkens the low side and the seams before the ridges.
+        let width = pixel.local.xy * scale;
+        let plank = sawnPlank(boards,width);
+        // A scrubbed board goes silver on the exposed crown. Its open
+        // ends wick water along the grain before the rest darkens.
         let wear = val(l.xy * vec2f(.59, 1.8));
-        let seam = repeating_stripe(boards.y, .067, pixel.local.y * scale.y);
-        let wet = u.gale * smoothstep(.05, .90, wear + .23 * seam);
-        let timberColor = mix(vec3f(.35,.257,.165),vec3f(.485,.397,.278),wear);
-        return surface(timberColor * plank * (1. - .46 * wet), .14 + .55 * wet);
+        let seam = repeating_stripe(boards.y,.067,width.y);
+        let wet = u.gale*smoothstep(.05,.90,wear+.23*seam+.29*plank.endWet);
+        let salt = saturate(.36*plank.cut+.66*wear-.22*seam-.26*plank.endWet);
+        let oak = mix(vec3f(.306,.192,.104),vec3f(.486,.413,.325),salt);
+        // Roll the two lips towards the caulking. Fade both slopes together
+        // when the gap becomes narrower than a pixel.
+        let across = fract(boards.y+.5)-.5;
+        let tilt = clamp(across*28.,-1.,1.)*seam*(1.-smoothstep(.025,.11,width.y));
+        *n = normalize(*n-u.body[1]*(.125*tilt));
+        let pigment = oak*plank.grain*(1.-.46*wet)*(1.-.17*plank.endWet);
+        return surface(pigment,.18-.092*salt+.52*wet);
     }
     if m < 2.5 {
         // Spar grain runs lengthwise. Dark iron hoops reinforce the
@@ -539,8 +577,21 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         let scale = vec2f(1.9, .62);
         let axis = select(board, l.zx, face.y > .68);
         let footprint = select(size, pixel.local.zx, face.y > .68);
-        let grain = longGrain(select(axis * scale, x, m > 7.5), select(footprint * scale, px, m > 7.5));
-        return surface(tint * grain, .19);
+        var grain = longGrain(select(axis * scale, x, m > 7.5), select(footprint * scale, px, m > 7.5));
+        // Across the end of a fore-and-aft timber the growth layers
+        // appear as arcs. Integrate the narrow dark latewood per pixel.
+        var endCut = 0.;
+        if m==7. && face.x>.94 {
+            let width = length(pixel.local.yz);
+            endCut = smoothstep(.94,.999,face.x);
+            if width<.022 {
+                let radius = length(l.yz*vec2f(.88,1.)+vec2f(.29,-.18));
+                let layers = 74.*radius+.42*sin(8.*l.y+5.*l.z)+.18*sin(19.*radius);
+                let latewood = repeating_stripe(layers,.12,82.*width)-.24;
+                grain -= .24*endCut*latewood*(1.-smoothstep(.007,.022,width));
+            }
+        }
+        return surface(tint*grain*(1.-.14*endCut), .19-.08*endCut);
     }
     if m < 9.5 {
         var light = surface(vec3f(.018, .012, .008), .05);
@@ -552,7 +603,20 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         }
         return light;
     }
-    return dressed(i, pixel, view, n);
+    var finish = dressed(i, pixel, view, n);
+    if limbSkin(i) {
+        let resolve = 1.-smoothstep(.002,.014,max(pixel.local.x,max(pixel.local.y,pixel.local.z)));
+        let nail = resolve*smoothstep(.14,.92,i.furl);
+        let crease = resolve*saturate(-i.furl);
+        let pad = saturate(i.x.x);
+        // The translucent nail plate retains the colour of the bed below
+        // it. Across the folds more red than blue escapes the shadow.
+        finish.albedo = mix(finish.albedo,vec3f(.68,.47,.39),.23*nail);
+        finish.albedo *= vec3f(1.)-vec3f(.22,.38,.43)*crease-vec3f(.16,.22,.24)*pad;
+        finish.sheen = mix(finish.sheen,.23,nail)*(1.-.54*pad);
+        finish.scatter *= 1.-.48*nail;
+    }
+    return finish;
 }
 
 @group(0) @binding(16) var dark: texture_depth_2d;
@@ -681,9 +745,12 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     let uv = i.pos.xy/u.view;
     let depth = dot(i.w-u.eye,u.F);
     let metres = 2.*depth*u.T/size.y;
-    let radius = mix(2.4,.82,u.close);
+    // At arm's length gather around the knuckle instead of picking up
+    // unrelated bright surfaces behind the fingers. Keep the same taps.
+    let closeSkin = select(0.,1.-smoothstep(.004,.024,metres),limbSkin(i));
+    let radius = mix(mix(2.4,.82,u.close),.095,closeSkin);
     let span = clamp(radius/metres,2.,38.);
-    let bias = max(.003,depth*.00065);
+    let bias = max(mix(.003,.0014,closeSkin),depth*.00065);
     let axis = u.Q*u.A;
     var rgb = vec3f(0.);
     var cover = 0.;
@@ -887,7 +954,9 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
     let rim = pow(1. - clamp(dot(n, view), 0., 1.), 4.);
     var c = f.albedo * (ambient * visibility + direct * s);
-    c += f.albedo * sun * (f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + rim * .08 * s);
+    let skin = limbSkin(i);
+    let scatter = select(vec3f(1.),vec3f(1.,.72,.58),skin);
+    c += f.albedo * sun * (scatter * f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + vec3f(rim * .08 * s));
     let halfVector = normalize(u.S + view);
     let hair = i.m==10. && abs(i.x.y+5.)<.98;
     if hair {
@@ -911,7 +980,9 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w;
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
-        let rimWeight = select(1.,.38,hair);
+        // A tucked thumb sees little sky at its edge. Preserve the soft
+        // outline on open fingers without outlining the grip in shadow.
+        let rimWeight = select(select(1.,.38,hair),.62*incoming.w*(1.-saturate(i.x.x)),skin);
         c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
