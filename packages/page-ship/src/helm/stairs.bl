@@ -66,7 +66,7 @@ fn each_plank_tenons_into_both_stringers_from_deck_to_sill() {
     assert_eq!(mesh.cursor,COUNT);
     // Test the half-spaces of the emitted boards, including their rake.
     let contains = |board:&[[f32;14]], p:Vec3| board.chunks_exact(6).all(|face| {
-        let a = face[0];
+        let Some(a) = face.first() else { return false; };
         let point = Vec3::new(a[0] as f64,a[1] as f64,a[2] as f64);
         let normal = Vec3::new(a[3] as f64,a[4] as f64,a[5] as f64);
         (p-point).dot(normal)<1e-5
