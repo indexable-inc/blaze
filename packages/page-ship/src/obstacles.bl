@@ -109,9 +109,40 @@ fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
 // side of each fitting as the actual goal of a deck leg. Some fittings
 // are wider than the original grid allowed for.
 fn waypoint(p:deck::Point) -> deck::Point {
-    if clear(p[0],p[1]) { return p; }
+    let [x,y,z] = p;
+    let Some(first) = block(x,y) else { return p; };
+    // Overlapping shoulder clearances form one obstacle. Two points
+    // snapped to its individual faces can cut the corner in between.
+    // Use the outer tangent along the row on the side facing the path.
+    let mut tangent = None;
+    let mut best = RECOVERY;
+    solids::visit(first.x,first.y,first.half,first.beam,|b:Block| {
+        let u = (b.x-first.x).abs()/(b.half+first.half);
+        let v = (b.y-first.y).abs()/(b.beam+first.beam);
+        if u>=1.0 || v>=1.0 || u==v { return; }
+        let (at,a,h,c,k) = if u<v { (x,first.x,first.half,b.x,b.half) }
+            else { (y,first.y,first.beam,b.y,b.beam) };
+        if (at-a)*(at-c)<=0.0 || (at-c).abs()>=k { return; }
+        let side = (at-a).signum();
+        let d = (h-(at-a).abs()).max(k-(at-c).abs())+1e-6;
+        if d<best {
+            best = d;
+            tangent = Some(if u<v { [x+side*d,y] } else { [x,y+side*d] });
+        }
+    });
+    if let Some([u,v]) = tangent && support(p,[u,v])==[u,v] && contact(u,v,z).is_none() {
+        return [u,v,z];
+    }
     let [a,b] = slide(p,[0.0;2],p);
     [p[0]+a,p[1]+b,p[2]]
+}
+
+test both_sides_of_a_shared_fitting_face_are_visible_from_the_middle {
+    let middle = waypoint(deck::node(198));
+    for n in [197,199] {
+        let end = waypoint(deck::node(n));
+        assert!(unobstructed(middle,end) && unobstructed(end,middle),"{middle:?} to {end:?}");
+    }
 }
 
 // Stay on the face approached last frame. The route can cut across
