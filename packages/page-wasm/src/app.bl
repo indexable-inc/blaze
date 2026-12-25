@@ -29,7 +29,7 @@ pub extern "C" fn animated(view: u32, reduced: u32, hovered: u32) -> u32 {
     // The hill handles reduced motion by stopping its camera. Its grains
     // still need frames to respond to pouring and changes to the formula.
     // A pointer can play a single preview even with automatic motion off.
-    (reduced == 0 || view == 8 || view == 22 || view == 47 || (40..47).contains(&view) && hovered != 0 ||
+    (reduced == 0 || view == 8 || view == 22 || view == 47 || view == 399 || (40..47).contains(&view) && hovered != 0 ||
         view == 6 && browser(|s| s.over || s.motion.active())) as u32
 }
 
@@ -111,6 +111,83 @@ pub extern "C" fn navigate(id: u32, clicked: u32, marked: u32, still: u32, touch
 
 #[unsafe(no_mangle)]
 pub extern "C" fn playing() -> u32 { browser(|s| s.play.active as u32) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_event(id: u32) -> u32 { (200..=399).contains(&id) as u32 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_blocked(hidden: u32) -> u32 {
+    browser(|s| (s.mixer.active() && (hidden != 0 || s.play.active)) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_graph() -> usize {
+    browser(|s| {
+        s.frame.len = 0;
+        let result = s.frame.write_str(page_mixer::GRAPH);
+        s.frame.finish(result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_plan(now: f64, ready: u32) -> usize {
+    browser(|s| {
+        s.frame.len = 0;
+        let result = s.mixer.plan(mut s.frame, now, ready != 0);
+        s.frame.finish(result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_drive(i: u32) -> f32 { page_mixer::drive(i) }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixer_samples(plane: usize, offset: usize, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) {
+    browser(|s| s.mixer.scope.observe(plane, offset, [a,b,c,d,e,f,g,h]))
+}
+
+// A worklet has its own instance of this module. Only reserve the processor
+// and two output planes there, never the graphics or page state.
+type Channel(processor: page_mixer::processor::Processor, left: [f32; 2048], right: [f32; 2048])
+static CHANNEL: core::sync::atomic::AtomicPtr<Channel> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+fn channel<R>(move run: impl FnOnce(&mut Channel) -> R) -> R {
+    let mut p = CHANNEL.load(RELAXED);
+    if p.is_null() {
+        let pages = core::arch::wasm32::memory_grow::<0>(core::mem::size_of::<Channel>().div_ceil(PAGE_BYTES));
+        if pages == usize::MAX { core::arch::wasm32::unreachable(); }
+        p = (pages * PAGE_BYTES) as *mut Channel;
+        CHANNEL.store(p, RELAXED);
+    }
+    // SAFETY: the zeroed, aligned pages hold one Channel. Zero represents
+    // Processor::ZERO and two silent planes. The instance has no imports or
+    // shared memory, and the host reads the planes only between calls.
+    run(unsafe(ptr) { &mut *p })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_setup(rate: f64) -> u32 {
+    channel(|c| c.processor.setup(rate) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_trigger(now: f64, kind: u32, when: f64, level: f64, hz: f64) -> u32 {
+    channel(|c| c.processor.drum(kind, when - now, level, hz) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_plane(side: u32) -> usize {
+    channel(|c| if side == 0 { c.left.as_ptr() as usize } else { c.right.as_ptr() as usize })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn channel_render(n: usize) -> u32 {
+    channel(|c| {
+        if n > c.left.len() || n > c.right.len() { return 0; }
+        c.processor.render(&mut c.left[..n], &mut c.right[..n]);
+        1
+    })
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {

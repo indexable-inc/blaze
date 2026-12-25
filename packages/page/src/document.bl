@@ -567,7 +567,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
 </section>
 
 <section class="pack wide" id="audio">
-<div class="stage" role="group" aria-label="Blaze DJ mixer and step sequencer" data-track-a="" data-track-b="" data-surface="399" data-pointer="none" data-fps="24">
+<div class="stage" role="group" aria-label="Blaze DJ mixer and step sequencer" data-render="mixer" data-surface="399" data-pointer="none" data-fps="24">
 <div class="console">
   <div class="rail"><strong>Blaze <span>MX-16</span></strong><div class="stripes"></div><span>Dual deck mixer</span></div>
   <div class="decks">
@@ -656,7 +656,7 @@ part<span class="q">.</span>save<span class="q">(</span>"impeller.step"<span cla
     </div>
   </div>
 </div></div>
-<div class="say"><h2><i>packages/</i>audio</h2><p>Press Play to spin both decks in this silent preview. Move the crossfader and watch the meters change.</p><p class="hint">Tap a pad to change its light. Drag a dial to adjust it or double-click to centre it. Label a deck with a file name from your device. The file stays on your device.</p></div>
+<div class="say"><h2><i>packages/</i>audio</h2><p>Press Play, then slide the crossfader between drums and bass. Tap a pad to change the beat or drag across a row to fill it.</p><p class="hint">Drag a dial to adjust it or double-click to centre it. Load a track on either deck and turn the record to seek. Your files stay on your device.</p></div>
 <div class="code"><pre><span class="q">let</span> beat <span class="q">=</span> <a class="p more" data-more="audio" href="https://github.com/indexable-inc/blaze/tree/main/packages/audio">audio</a><span class="q">::</span>beat<span class="q">(</span>
     keys<span class="q">,</span> tempo<span class="q">:</span> <b data-of="audio.tempo" data-silent="" data-min="60" data-max="200" data-step="1" tabindex="0" role="slider" aria-label="tempo" aria-valuemin="60" aria-valuemax="200" aria-valuenow="128" data-control="205">128</b> bpm
 <span class="q">)</span>

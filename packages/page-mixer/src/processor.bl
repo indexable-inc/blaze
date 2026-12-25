@@ -53,7 +53,7 @@ impl Band {
     }
 }
 
-fn tanh(x: f64) -> f64 {
+pub(crate) fn tanh(x: f64) -> f64 {
     let a = math::abs(x);
     if a < 1e-8 { return x; }
     let e = math::exp(-2.0 * a);

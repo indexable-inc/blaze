@@ -1,5 +1,5 @@
-//! Silent mixer controls. A frame uses only the time and the current panel state.
-//! The browser keeps file names local. Neither files nor samples enter the module.
+//! Mixer controls and audio clock. The browser retains the user's files.
+//! Only stream metadata, analyser readings and control events cross the boundary.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -7,6 +7,10 @@
 extern crate std;
 #[cfg(test)]
 mod tests;
+mod decks;
+mod playback;
+pub mod processor;
+pub use playback::{GRAPH, drive};
 
 #[derive(Default)]
 pub type Mixer(
@@ -15,8 +19,12 @@ pub type Mixer(
     level: [i32; 2],
     cross: i32,
     second: bool,
-    last: f64,
-    phase: f64,
+    files: [decks::Deck; 2],
+    eq: [[i32; 3]; 2],
+    clock: playback::Clock,
+    restart: bool,
+    pub scope: playback::Scope,
+    paint: bool,
     angle: [f64; 2],
     tick: i32,
     pads: [u16; 6],
@@ -50,8 +58,8 @@ impl core::fmt::Display for Reading {
             return write!(out, "{:.1} dB", n as f64 * 0.12);
         }
         if n == 0 { return out.write_str("Open"); }
-        let (kind, base) = if n < 0 { ("LP", 19000.0) } else { ("HP", 24.0) };
-        let hz = base * math::pow(180.0, n as f64 / 100.0);
+        let kind = if n < 0 { "LP" } else { "HP" };
+        let hz = playback::cutoff(n);
         write!(out, "{kind} {} Hz", (hz + 0.5) as u32)
     }
 }
@@ -66,24 +74,25 @@ impl Mixer {
             self.cross = 50;
             self.level = [85; 2];
             self.pads = PRESSED;
-            self.last = t;
-        }
-        let dt = (t - self.last).clamp(0.0, 0.25);
-        self.last = t;
-        if self.running[0] || self.running[1] {
-            self.phase = (self.phase + dt * self.bpm as f64 / 15.0) % 16.0;
-            for i in 0..2 {
-                if self.running[i] { self.angle[i] = (self.angle[i] + 200.0 * dt) % 360.0; }
-            }
         }
         if self.adjusting > 0.0 && t >= self.adjusting {
             self.adjusting = 0.0;
             attr(mut out, ".display", "class", "display")?;
         }
         match id {
-            200 => {
-                let start = !(self.running[0] || self.running[1]);
-                self.running = [start; 2];
+            200 | 397 | 398 => {
+                let start = id == 200 && !self.active();
+                self.fade = 0;
+                if start && self.files[0].loaded() && self.files[1].loaded() {
+                    let b = self.cross > 50;
+                    self.move_cross(mut out, if b { 100 } else { 0 })?;
+                    self.running = [!b, b];
+                } else {
+                    self.running = [start; 2];
+                }
+                text(mut out, ".says", if id == 398 {
+                    "Playback unavailable. Check audio permissions and press Play to retry."
+                } else { "" })?;
                 self.transport(mut out)?;
             }
             201 | 202 | 205 => {
@@ -92,25 +101,27 @@ impl Mixer {
                     202 => self.bpm + 1,
                     _ => value as i32,
                 }.clamp(60, 200);
-                text(mut out, ".bpm", self.bpm)?;
-                attr(mut out, "[data-control='205']", "aria-valuenow", self.bpm)?;
-                text(mut out, "[data-control='205']", self.bpm)?;
+                self.tempo(mut out)?;
             }
             203 => {
                 self.fade = 0;
                 self.move_cross(mut out, (value as i32).clamp(0, 100))?;
             }
             204 => {
-                self.from = self.cross;
-                self.since = t;
-                self.fade = if self.cross <= 50 { 1 } else { -1 };
+                if self.fade != 0 {
+                    self.fade = 0;
+                } else {
+                    self.from = self.cross;
+                    self.since = t;
+                    self.fade = if self.toward_b() { 1 } else { -1 };
+                    self.running[(self.fade > 0) as usize] = true;
+                }
+                self.transport(mut out)?;
             }
             206 | 207 => {
                 self.pads = if id == 207 { PRESSED } else { [0; 6] };
-                self.muted = 0;
-                attr(mut out, ".pad, #audio .mute", "aria-pressed", "false")?;
-                attr(mut out, ".track.off", "class", "track")?;
-                if id == 207 { attr(mut out, ".pad[data-default='true']", "aria-pressed", "true")?; }
+                attr(mut out, ".pad", "aria-pressed", false)?;
+                if id == 207 { self.reset(mut out, t)?; }
             }
             208 | 209 => {
                 self.second = id == 209;
@@ -118,7 +129,14 @@ impl Mixer {
                 attr(mut out, ".banks button:last-child", "aria-pressed", self.second)?;
                 self.console(mut out)?;
             }
-            210..=229 => self.deck(mut out, id, value, t)?,
+            215..=219 | 225..=229 | 236..=239 | 336..=339 => {
+                if matches!(id, 215 | 225) && value > 0.0 || matches!(id, 216 | 217 | 226 | 227) ||
+                   matches!(id, 238 | 239) && value < 0.0 {
+                    self.fade = 0;
+                }
+                self.file(mut out, id, value, t)?;
+            }
+            210..=214 | 220..=224 => self.deck(mut out, id, value, t)?,
             230..=235 => {
                 let n = id - 228;
                 let bit = 1 << (id - 230);
@@ -131,45 +149,107 @@ impl Mixer {
                 let pad = (id - 240) as usize;
                 let row = self.pads.get_mut(pad / 16).ok_or(core::fmt::Error)?;
                 let bit = 1 << (pad % 16);
-                *row ^= bit;
-                attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", *row & bit != 0)?;
+                if value != 2.0 { self.paint = *row & bit == 0; }
+                if self.paint { *row |= bit; } else { *row &= !bit; }
+                attr(mut out, format_args!("[data-control='{id}']"), "aria-pressed", self.paint)?;
+                if self.paint && value == 1.0 && !self.active() {
+                    self.running = [true; 2];
+                    self.transport(mut out)?;
+                }
             }
-            399 => {}
+            396 | 399 => {}
             _ => return Ok(()),
         }
         if self.fade != 0 {
-            let p = ((t - self.since) / 1.2).clamp(0.0, 1.0);
+            let p = ((t - self.since) / 6.0).clamp(0.0, 1.0);
             let goal = if self.fade > 0 { 100 } else { 0 };
-            let next = self.from + ((goal - self.from) as f64 * p * p * (3.0 - 2.0 * p)) as i32;
+            let next = self.from + ((goal - self.from) as f64 * p) as i32;
             if next != self.cross { self.move_cross(mut out, next)?; }
-            if p == 1.0 { self.fade = 0; }
+            if p == 1.0 {
+                self.running[(self.fade < 0) as usize] = false;
+                self.fade = 0;
+                self.transport(mut out)?;
+            }
         }
+        if !self.active() {
+            self.clock = playback::Clock::default();
+            self.restart = false;
+        }
+        if id == 396 { return Ok(()); }
         self.frame(mut out, redraw)
+    }
+
+    fn tempo(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        for (button, limit) in [(".minus",60), (".plus",200)] {
+            if self.bpm == limit { attr(mut out, button, "disabled", "disabled")?; }
+            else { write!(out, r##"<template data-target="#audio {button}" data-remove="disabled"></template>"##)?; }
+        }
+        text(mut out, ".bpm", self.bpm)?;
+        attr(mut out, "[data-control='205']", "aria-valuenow", self.bpm)?;
+        text(mut out, "[data-control='205']", self.bpm)
+    }
+
+    fn reset(mut self, mut out: impl core::fmt::Write, t: f64) -> core::fmt::Result {
+        self.muted = 0;
+        self.bpm = 128;
+        self.second = false;
+        self.fade = 0;
+        self.level = [85; 2];
+        self.restart = self.active();
+        self.clock = playback::Clock::default();
+        if self.active() { self.running = [true; 2]; }
+        attr(mut out, ".mute", "aria-pressed", false)?;
+        attr(mut out, ".track.off", "class", "track")?;
+        attr(mut out, ".pad[data-default='true']", "aria-pressed", true)?;
+        attr(mut out, ".channel input", "value", 85)?;
+        attr(mut out, ".banks button:first-child", "aria-pressed", true)?;
+        attr(mut out, ".banks button:last-child", "aria-pressed", false)?;
+        for id in [212, 213, 214, 222, 223, 224] { self.deck(mut out, id, 0.0, t)?; }
+        self.adjusting = 0.0;
+        attr(mut out, ".display", "class", "display")?;
+        self.tempo(mut out)?;
+        self.move_cross(mut out, 50)?;
+        self.transport(mut out)
+    }
+
+    fn toward_b(self) -> bool {
+        self.cross < 50 || self.cross == 50 && self.running != [false, true]
+    }
+
+    fn blend(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        text(mut out, ".blend", if self.fade != 0 { "Cancel fade" } else if self.toward_b() { "Fade to B" } else { "Fade to A" })
     }
 
     fn console(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
         let play = if self.running[0] || self.running[1] { " playing" } else { "" };
         let bank = if self.second { " second" } else { "" };
-        attr(mut out, ".console", "class", format_args!("console{play}{bank}"))
+        let a = if self.files[0].loaded() { " file-A" } else { "" };
+        let b = if self.files[1].loaded() { " file-B" } else { "" };
+        let songs = if !a.is_empty() && !b.is_empty() { " songs" } else { "" };
+        attr(mut out, ".console", "class", format_args!("console{play}{bank}{a}{b}{songs}"))
     }
 
     fn move_cross(mut self, mut out: impl core::fmt::Write, x: i32) -> core::fmt::Result {
         self.cross = x;
         attr(mut out, ".cross input", "value", x)?;
         attr(mut out, ".cross input", "aria-valuetext", format_args!("{}% A, {x}% B", 100 - x))?;
-        text(mut out, ".blend", if x <= 50 { "Fade to B" } else { "Fade to A" })
+        self.blend(mut out)
     }
 
     fn transport(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
         let active = self.running[0] || self.running[1];
+        if active { text(mut out, ".says", "")?; }
         self.console(mut out)?;
+        self.blend(mut out)?;
         attr(mut out, ".run", "aria-pressed", active)?;
         text(mut out, ".run span", if active { "Stop" } else { "Play" })?;
         for i in 0..2 {
             let name = SIDES[i];
             let verb = if self.running[i] { "Pause" } else { "Play" };
             let running = if self.running[i] { " running" } else { "" };
-            attr(mut out, format_args!(".deck-{name}"), "class", format_args!("deck deck-{name}{running}"))?;
+            let loaded = if self.files[i].loaded() { " loaded" } else { "" };
+            attr(mut out, format_args!(".deck-{name}"), "class", format_args!("deck deck-{name}{running}{loaded}"))?;
+            text(mut out, format_args!(".deck-{name} .cue"), if self.running[i] { "Cue" } else { "Set cue" })?;
             attr(mut out, format_args!(".deck-{name} .start"), "aria-pressed", self.running[i])?;
             attr(mut out, format_args!(".deck-{name} .record"), "aria-label", format_args!("{verb} {name}"))?;
             text(mut out, format_args!(".deck-{name} .start"), format_args!("{verb} {name}"))?;
@@ -183,12 +263,14 @@ impl Mixer {
         let name = SIDES[side];
         match id % 10 {
             0 => {
+                self.fade = 0;
                 self.running[side] = !self.running[side];
                 self.transport(mut out)?;
             }
             1 => self.level[side] = (value as i32).clamp(0, 100),
             2..=4 => {
                 let x = (value as i32).clamp(-100, 100);
+                self.eq[side][(id % 10 - 2) as usize] = x;
                 let label = match id % 10 { 2 => "Filter", 3 => "High", _ => "Low" };
                 let reading = Reading { filter: id % 10 == 2, value: x };
                 let angle = x as f64 * 1.38;
@@ -202,14 +284,6 @@ impl Mixer {
                 text(mut out, ".adjust strong", &reading)?;
                 self.adjusting = t + 0.9;
             }
-            5 | 6 => {
-                if id % 10 == 6 {
-                    text(mut out, format_args!(".deck-{name} .title"), if side == 0 { "Drums" } else { "Bass" })?;
-                }
-                let rules = if id % 10 == 5 { "display:flex" } else { "" };
-                attr(mut out, format_args!(".deck-{name} .eject"), "style", rules)?;
-            }
-            9 => text(mut out, format_args!(".deck-{name} .speed + output"), format_args!("{}%", value.clamp(84.0, 116.0)))?,
             _ => {}
         }
         Ok(())
@@ -217,10 +291,14 @@ impl Mixer {
 
     // The template passes through an HTML parser before it reaches the SVG.
     // Close each shape explicitly so that the bars remain siblings.
-    fn idle(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+    fn grid(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
         out.write_str(r##"<template data-target="#audio .scope"><path fill="none" stroke="#26302f" d="M0 42.5H400"##)?;
         for col in 0..16 { write!(out, "M{}.5 0V84", col * 25)?; }
-        out.write_str(r#""></path>"#)?;
+        out.write_str(r#""></path>"#)
+    }
+
+    fn idle(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        self.grid(mut out)?;
         for col in 0..16 {
             let mut count = 0;
             for (row, bits) in self.pads.iter().enumerate() {
@@ -236,7 +314,7 @@ impl Mixer {
 
     fn frame(mut self, mut out: impl core::fmt::Write, redraw: bool) -> core::fmt::Result {
         let active = self.running[0] || self.running[1];
-        let tick = if active { 1 + self.phase as i32 } else { 0 };
+        let tick = if !active { 0 } else if self.clock.head == 0 { -1 } else { self.clock.head };
         if tick == 0 && self.tick == 0 {
             return if redraw { self.idle(mut out) } else { Ok(()) };
         }
@@ -244,32 +322,21 @@ impl Mixer {
             self.tick = tick;
             attr(mut out, ".ticks .now", "class", "")?;
             attr(mut out, ".pad.now", "class", "pad")?;
-            if active {
+            if tick > 0 {
                 attr(mut out, format_args!(".ticks span:nth-child({})", tick + 1), "class", "now")?;
                 attr(mut out, format_args!(".pad[data-col='{}']", tick - 1), "class", "pad now")?;
             }
         }
-        let mut total = 0;
         for i in 0..2 {
-            let mut level = 0;
-            if self.running[i] {
+            if self.running[i] && !self.files[i].loaded() {
                 let angle = self.angle[i] as i32;
-                let weight = if i == 0 { 100 - self.cross } else { self.cross };
-                let sway = (math::sin(self.phase * 2.3 + i as f64) * 10.0) as i32;
-                level = (self.level[i] * (90 + sway) * weight / 6000).min(100);
-                total += level;
                 attr(mut out, format_args!(".deck-{} .record i", SIDES[i]), "style", format_args!("transform:rotate({angle}deg)"))?;
             }
+            let level = if active { self.scope.meter(i) } else { 0 };
             attr(mut out, format_args!(".meters div:nth-child({})", i + 1), "style", format_args!("--meter:{level}%"))?;
         }
         if !active { return self.idle(mut out); }
-        out.write_str(r##"<template data-target="#audio .scope"><path fill="none" stroke="#ffb066" stroke-width="4" d="M0 42"##)?;
-        for x in 1..=64 {
-            let a = x as f64 * 0.45;
-            let u = math::sin(a - self.phase) * math::sin(a * 0.3 + self.phase) * 0.2;
-            let y = 42 + (u * total as f64) as i32;
-            write!(out, "L{} {y}", x * 400 / 64)?;
-        }
-        out.write_str(r#""/></template>"#)
+        self.grid(mut out)?;
+        self.scope.draw(mut out)
     }
 }

@@ -15,6 +15,7 @@ import {cadGraphics} from './cad.js';
 import {blockGraphics} from './blocks.js';
 import {cityGraphics} from './city.js';
 import {mountHill} from './hill.js';
+import {audio} from './audio.js';
 
 const pick = s => document.querySelector(s);
 const templates = document.createElement('template');
@@ -63,7 +64,7 @@ function patch(source, surface) {
 async function start() {
   const response = await fetch('page.wasm');
   if (!response.ok) throw Error('Cannot load Blaze (' + response.status + ').');
-  const {instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
+  const {module,instance: {exports: w}} = await WebAssembly.instantiate(await response.arrayBuffer());
   w.visit(performance.timeOrigin);
   function text(ptr, len = w.length()) {
     if (!ptr) throw Error('A Blaze view could not write its frame.');
@@ -82,8 +83,10 @@ async function start() {
   }
   function send(id, value = 0, query) {
     if (id) patch(control(id,value,query));
+    if (w.mixer_event(id)) mixer.sync();
     refresh();
   }
+  const mixer = audio(w,module,text,send,control,patch);
   // Blaze positions a hint from the DOM bounds of its owner and the rendered card.
   const card = document.getElementById('card');
   let owner, dismiss, touch, pageX, pageY;
@@ -154,7 +157,7 @@ async function start() {
       last = t;
     };
   }
-  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill};
+  const adapters = {ocean,city:cityGraphics,cloth:graphics,cad:cadGraphics,blocks:blockGraphics,hill,mixer:mixer.view};
   for (const el of document.querySelectorAll('[data-surface]')) {
     const id = +el.dataset.surface;
     const {render,pointer} = el.dataset;
@@ -262,6 +265,7 @@ async function start() {
   const coarse = matchMedia('(pointer: coarse)');
   function navigate(control,clicked) {
     patch(text(w.navigate(control,+clicked,+(history.state?.fromGallery === true),+still.matches,+coarse.matches,clock())));
+    mixer.visibility();
     refresh();
   }
   function syncLocation() {
@@ -273,7 +277,7 @@ async function start() {
   addEventListener('blur',() => { if (w.playing()) send(dialog.dataset.blur); });
   syncLocation();
   document.addEventListener('click',async e => {
-    const node = e.target.closest('[data-control],[data-set],[data-copy],.load,[data-id],[data-of]');
+    const node = e.target.closest('[data-control],[data-set],[data-copy],[data-id],[data-of]');
     if (!node || node.matches('input,form,[data-min]')) return;
     if (node.dataset.copy) {
       const pre = node.parentElement.querySelector(node.dataset.copy);
@@ -284,7 +288,6 @@ async function start() {
       setTimeout(()=>node.textContent=label,+feedbackMs);
       return;
     }
-    if (node.matches('.load')) return node.closest('.deck').querySelector('.pick').click();
     if (node.dataset.id) return send(node.closest('[data-select]')?.dataset.select,+node.dataset.id);
     if (node.closest('[data-route]')) {
       if (node.href && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
@@ -308,11 +311,6 @@ async function start() {
   document.addEventListener('input',e => {
     const node=e.target;
     if (!node.dataset.control) return;
-    if (node.type === 'file') {
-      if (!node.files.length) return;
-      node.closest('.deck').querySelector('.title').textContent=node.files[0].name;
-      return send(node.dataset.control,1);
-    }
     if (node.type === 'search') return send(node.dataset.control,0,node.value);
     send(node.dataset.control,+node.value);
   });
