@@ -33,7 +33,7 @@ fn reversals_keep_one_grip_and_do_not_teleport_the_released_hand() {
         for frame in 0..600 {
             q.time = frame as f64/60.0;
             let helm = 2.61*math::sin(q.time*1.52);
-            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),scale);
+            let rig = Rig::new(q,Vec3::new(0.12*math::sin(q.time),0.28*math::cos(q.time),1.0),scale);
             pose.advance(q,1,helm,1.0/60.0,rig);
             let mut holding = 0;
             for i in 0..2 {
@@ -90,5 +90,50 @@ fn stance_stays_fixed_on_a_rolling_deck() {
         if frame==0 { anchor = foot; }
         assert!((foot-anchor).length()<1e-6);
         assert!(pose.gait.planted[0].is_some());
+    }
+}
+
+#[test]
+fn climbing_up_and_down_holds_the_same_rung() {
+    let mut q = Sailor::default();
+    q.outfit.height = 1.03;
+    let mut anchor = Vec3::ZERO;
+    let mut grip = Vec3::ZERO;
+    for frame in 0..61 {
+        let step = if frame<30 { frame } else { 60-frame };
+        q.path.at = [0.0,0.0,8.40+0.01*step as f64];
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let end = if frame<30 { 9.4 } else { 7.5 };
+        let mut pose = Pose::default();
+        pose.climb(q,rig,Vec3::new(0.0,0.0,end));
+        let foot = rig.origin+rig.direction(pose.feet[0])*rig.size;
+        let hand = rig.origin+rig.direction(pose.hands[1])*rig.size;
+        if frame==0 { anchor = foot; grip = hand; }
+        assert!((foot-anchor).length()<1e-6);
+        assert!((hand-grip).length()<1e-6);
+    }
+}
+
+#[test]
+fn shuffling_along_the_footrope_keeps_a_grip() {
+    let mut q = Sailor::default();
+    q.slot = 2;
+    q.path.arrive(crate::deck::spots(2).start);
+    q.outfit.height = 1.05;
+    let (s,c) = math::sin_cos(q.path.target);
+    let across = Vec3::new(-s,c,0.0);
+    let mut grip = [Vec3::ZERO;2];
+    for frame in 0..100 {
+        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let mut pose = Pose::default();
+        pose.yard(rig,q,true);
+        let mut held = false;
+        for i in 0..2 {
+            let hand = rig.origin+rig.direction(pose.hands[i])*rig.size;
+            held |= (hand-grip[i]).length()<1e-6;
+            grip[i] = hand;
+        }
+        assert!(frame==0 || held);
+        q.path.at = (Vec3::from_array(q.path.at)+across*0.01).to_array();
     }
 }
