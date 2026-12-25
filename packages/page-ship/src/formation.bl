@@ -237,8 +237,17 @@ impl Formation {
                 }
             }
             let solved = rig.draw(mut self.instances[first..],hand,pose,hair);
+            // Keep the reach target, but carry contact into the next
+            // step only if the solved fingers actually closed on it.
+            let mut loaded = [false;2];
+            for j in 0..2 {
+                loaded[j] = pose.holds(j,rig.local_offset(solved[j]-rig.origin));
+                if !loaded[j] {
+                    self.poses[i].frame.tangent[j] = math::Vec3::ZERO;
+                    self.poses[i].frame.grip_radius[j] = 0.0;
+                }
+            }
             let palms = solved.map(|p|p.to_array().map(|v|v as f32));
-            let loaded = pose.tangent.map(|t|t!=math::Vec3::ZERO);
             self.count += rig.count;
             let at = rig.origin.to_array().map(|v| v as f32);
             self.stations[i] = Some(Station { at, palms, loaded, first, end:self.count });
