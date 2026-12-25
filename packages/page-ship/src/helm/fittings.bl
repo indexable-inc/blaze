@@ -36,7 +36,8 @@ const RIM: &[Section] = &[
 const CAP: usize = 2*6*3;
 const WELL: usize = turn_count(8,&FERRULE)+turn_count(8,PIN)+2*36;
 const KEG: usize = 2*turn_count(10,HOOP)+turn_count(10,RIM);
-const COUNT: usize = 2*turn_count(12,&FERRULE)+2*WELL+6*CAP+5*KEG;
+const CLEATS: usize = 10*2*36;
+const COUNT: usize = 2*turn_count(12,&FERRULE)+2*WELL+6*CAP+5*KEG+CLEATS;
 
 /// Axis of the pump handle, clear of the well even at full stroke.
 pub fn pump(y:f64) -> Vec3 { Vec3::new(-1.75,y,3.23) }
@@ -89,6 +90,36 @@ impl Mesh<'_> {
             }
             self.turn(center(a+4*60,10),Z,seam,10,RIM);
         }
+        self.cleats();
+    }
+
+    fn cleats(mut self) {
+        for spot in crate::deck::spots(13) {
+            let pin = crate::pose::equipment::cleat(spot);
+            let at = pin+Y*(0.029*pin.y.signum());
+            self.board(at-Z*0.028,Vec3::new(0.045,0.032,0.027),IRON);
+            self.board(at+Z*0.011,Vec3::new(0.102,0.026,0.016),WALNUT);
+        }
+    }
+}
+
+test each_fall_meets_a_cleat_seated_in_the_planks {
+    let mut vertices = [[0.0;14];CLEATS];
+    let mut mesh = Mesh { vertices:&mut vertices,cursor:0,material:7.0 };
+    mesh.cleats();
+    assert_eq!(mesh.cursor,CLEATS);
+    for (spot,boards) in crate::deck::spots(13).zip(mesh.vertices.chunks_exact(72)) {
+        let pin = crate::pose::equipment::cleat(spot);
+        let bottom = boards.get(..36).unwrap();
+        for p in bottom {
+            let z = p[2] as f64;
+            if z<pin.z-0.03 {
+                assert!(z<crate::planks::waist(p[0] as f64,p[1] as f64));
+            }
+        }
+        // The inboard face of the horn overlaps the 16 mm hemp.
+        let lip = boards.get(36..).unwrap();
+        assert!(lip.iter().any(|p|(p[1] as f64-pin.y).abs()<0.016 && (p[2] as f64-pin.z).abs()<0.016));
     }
 }
 

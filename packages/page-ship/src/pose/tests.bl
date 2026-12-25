@@ -130,6 +130,9 @@ test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
             for scale in [1.0,1.51] {
                 let mut pose = Pose::default();
                 let mut held = [0;2];
+                let mut previous:Option<Vec3> = None;
+                let mut low = f64::INFINITY;
+                let mut high = f64::NEG_INFINITY;
                 for tick in 0..120 {
                     q.time = tick as f64/60.0;
                     q.start = if (60..90).contains(&tick) { 0.5 } else { 0.0 };
@@ -155,7 +158,15 @@ test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
                         assert!(start.z-slope.abs()*0.13-thickness>3.10);
                     } else {
                         assert!((joint-a).length()<1e-5);
-                        assert!((start.z-2.1).abs()<1e-5);
+                        assert!((start-crate::pose::equipment::cleat(spot)).length()<1e-5);
+                        let line = crate::pose::equipment::line(q);
+                        let mid = (start+a)*0.5;
+                        let at = Vec3::new(mid.x,mid.y,start.z);
+                        assert!(line.crossing(at,at,0.001).is_some());
+                        if let Some(p) = previous { assert!((a-p).length()<0.09); }
+                        previous = Some(a);
+                        low = low.min(a.z);
+                        high = high.max(a.z);
                         assert!((b.z-(33.0*0.455+0.12)).abs()<1e-5);
                         assert!(b.y*q.path.at[1]>0.0);
                     }
@@ -176,7 +187,10 @@ test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
                     assert!(grips>=if job==PUMP { 2 } else { 1 });
                     assert!((joints.hands[0]-joints.hands[1]).length()>0.105);
                 }
-                if job==13 { assert!(held.iter().all(|&n| n>=50 && n<95)); }
+                if job==13 {
+                    assert!(held.iter().all(|&n| n>=50 && n<95));
+                    assert!(high-low>0.14);
+                }
             }
         }
     }

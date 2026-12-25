@@ -193,8 +193,10 @@ impl Rig {
             13 => {
                 let rope = [0.36,0.27,0.16];
                 let line = crate::pose::equipment::line(q);
-                self.fixed(mut buf,line.tail,line.low,0.016,rope);
-                self.fixed(mut buf,line.low,line.high,0.016,rope);
+                let hands = [a,b].map(|p| self.origin+self.direction(p)*self.size);
+                let bend = line.bend(q.time,hands);
+                self.fixed(mut buf,line.tail,bend,0.016,rope);
+                self.fixed(mut buf,bend,line.high,0.016,rope);
             }
             PUMP => {
                 let bar = crate::pose::equipment::pump(q);

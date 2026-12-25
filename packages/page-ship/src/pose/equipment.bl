@@ -5,6 +5,18 @@ use math::{Vec3,sin};
 
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const BRUSH:f64 = 0.060;
+const HAUL_RATE:f64 = 0.66;
+const CONTACT:f64 = 0.59;
+const STROKE:f64 = 0.45;
+
+// The return sits under the inboard lip of a low horn cleat. Share
+// the contact point with the static iron foot and wooden crosspiece.
+fn cleat(spot:usize) -> Vec3 {
+    let [x,y,_] = deck::station(spot);
+    let x = x-0.30*y.signum();
+    let y = y+0.24*y.signum();
+    Vec3::new(x,y,crate::planks::waist(x,y)+0.048)
+}
 
 #[derive(Clone,Copy,Default)]
 type Line(tail:Vec3, low:Vec3, high:Vec3)
@@ -15,8 +27,22 @@ impl Line {
         self.low+d*((z-self.low.z)/d.z).clamp(0.0,1.0)
     }
 
-    // Project both runs as far as the crown of a passing sailor. Use the
-    // closest point to the whole step, including a crossing between frames.
+    // The lowest closed hand takes the bend. When it releases, let
+    // tension straighten the short section up to the other grip over
+    // the first part of the return, without snapping between palms.
+    fn bend(self, time:f64, hands:[Vec3;2]) -> Vec3 {
+        let mut z = f64::INFINITY;
+        let [a,b] = hands;
+        for (i,(p,next)) in [(a,b),(b,a)].into_iter().enumerate() {
+            let phase = crate::pose::cycle(time*HAUL_RATE+0.5*i as f64);
+            let release = ((phase-CONTACT)/0.065).clamp(0.0,1.0);
+            z = z.min(p.z+(next.z-p.z)*crate::pose::ease(release));
+        }
+        self.at(z-0.016)
+    }
+
+    // As the bend travels with the hands the return sweeps a triangle.
+    // Keep the old lower limit and include the fan up to head height.
     fn crossing(self, from:Vec3, to:Vec3, radius:f64) -> Option<Vec3> {
         let height = from.z.max(to.z)+1.94;
         if height<self.tail.z || from.z.min(to.z)>self.low.z { return None; }
@@ -29,15 +55,18 @@ impl Line {
         let flat = |p:Vec3| Vec3::new(p.x,p.y,to.z);
         let mut best = radius*radius;
         let mut hit = None;
-        for end in [self.tail,top] {
-            let (_,_,walk,line) = math::closest_points_segment_segment(flat(from),flat(to),flat(self.low),flat(end));
+        let mut inside = true;
+        let area = (self.low-self.tail).cross(top-self.tail).z;
+        for (a,b) in [(self.tail,self.low),(self.low,top),(top,self.tail)] {
+            inside &= (b-a).cross(to-a).z*area>0.0;
+            let (_,_,walk,line) = math::closest_points_segment_segment(flat(from),flat(to),flat(a),flat(b));
             let d = walk-line;
             if d.dot(d)<best {
                 best = d.dot(d);
                 hit = Some(line);
             }
         }
-        hit
+        if inside { Some(to) } else { hit }
     }
 }
 
@@ -57,7 +86,7 @@ fn line(q:Sailor) -> Line {
     let outside = front.cross(UP);
     let centre = base+front*0.42+outside*0.10+UP*1.36;
     let low = centre+(centre-yard)*(0.32/(yard.z-centre.z));
-    Line { tail:base+front*0.30+outside*0.24-UP*0.08, low, high:yard }
+    Line { tail:cleat(q.spot), low, high:yard }
 }
 
 #[derive(Clone,Copy)]
@@ -97,7 +126,7 @@ impl Pose {
         let along = (line.high-line.low).normalized().unwrap_or(UP);
         let (s,c) = math::sin_cos(deck::facing(q.spot));
         let across = Vec3::new(-s,c,0.0);
-        let phase = q.time*0.66;
+        let phase = q.time*HAUL_RATE;
         let pull = sin(phase*4.0*core::f64::consts::PI);
         self.frame.hip = 0.80+pull*0.032;
         self.frame.lean = 0.050+pull*0.041;
@@ -108,7 +137,7 @@ impl Pose {
         let base = Vec3::from_array(deck::station(q.spot));
         let middle = line.at(base.z+1.245*rig.size);
         for i in 0..2 {
-            let (stroke,release) = step(phase+0.5*i as f64,0.45,0.59);
+            let (stroke,release) = step(phase+0.5*i as f64,STROKE,CONTACT);
             let hand = middle+(along*stroke+across*(sign(i)*release*0.19))*rig.size;
             self.frame.hands[i] = rig.local_offset(hand-rig.origin);
             if release==0.0 { self.frame.tangent[i] = rig.local_axis(along); }
