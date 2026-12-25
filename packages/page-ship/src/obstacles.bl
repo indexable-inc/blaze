@@ -106,11 +106,11 @@ fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
 }
 
 // Keep the graph's distances for route planning, but use the walkable
-// side of each fitting as the actual goal of a deck leg. Some fittings
-// are wider than the original grid allowed for.
+// side of each fitting as the actual goal of a deck leg. Use the same
+// height-dependent clearance as a stride, including the stair wall.
 fn waypoint(p:deck::Point) -> deck::Point {
     let [x,y,z] = p;
-    let Some(first) = block(x,y) else { return p; };
+    let Some(first) = contact(x,y,z) else { return p; };
     // Overlapping shoulder clearances form one obstacle. Two points
     // snapped to its individual faces can cut the corner in between.
     // Use the outer tangent along the row on the side facing the path.
@@ -135,6 +135,16 @@ fn waypoint(p:deck::Point) -> deck::Point {
     }
     let [a,b] = slide(p,[0.0;2],p);
     [p[0]+a,p[1]+b,p[2]]
+}
+
+test deck_approaches_stop_on_the_accessible_face_of_the_stairs {
+    for (n,entry) in [(99,247),(102,245)] {
+        let [x,y,z] = waypoint(deck::node(n));
+        let [toe,lane,_] = deck::node(entry);
+        assert!(contact(x,y,z).is_none() && (x-toe).abs()<1e-5,
+            "inaccessible approach to {entry} at {x}, {y}, {z}");
+        assert!((y-lane).abs()<walk::stairs(x).throat(crate::watch::CORE*0.5));
+    }
 }
 
 test both_sides_of_a_shared_fitting_face_are_visible_from_the_middle {
