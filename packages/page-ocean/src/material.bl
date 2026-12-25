@@ -2,7 +2,32 @@
 //! with the sail as it fills. Wood is measured in ship space as the hull rolls.
 mod chart;
 
+// The brightest part of the deck map must include the camera's feet,
+// a portrait subject and the helm at the start of a walk, at any yaw.
+const AHEAD:f64 = 3.75;
+const EXTENT:[f64;2] = [12.0,10.0];
+
+test contact_map_covers_the_near_deck_and_the_working_distance {
+    for distance in [0.0,0.32,2.42,2.82,6.2,7.2] {
+        for width in EXTENT {
+            // The mask fades beyond 41% of either axis. Include the
+            // contact patch around the receiver, even across the beam.
+            assert!((distance-AHEAD).abs()+0.30 < 0.41*width);
+        }
+    }
+}
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out,"const contactAhead:f32 = {AHEAD};")?;
+    writeln!(out,"const contactSize = vec2f({},{});",EXTENT[0],EXTENT[1])?;
+    // Only the broad falloff on a fitting needs a deck estimate. Sample
+    // the centreline slopes once. Receivers use the actual hull triangles.
+    out.write_str("const plankCrown = array<f32,5>(")?;
+    for x in [-18.0,-9.0,0.0,9.0,18.0] {
+        let z = page_ship::planks::height(x,0.0).ok_or(core::fmt::Error)?;
+        write!(out,"{},",z as f32)?;
+    }
+    out.write_str(");\n")?;
     let [w,h] = page_ship::gunnery::LOWER_SIZE;
     let battery = page_ship::gunnery::battery();
     writeln!(out,"const lowerSize = vec2f({w},{h});")?;
@@ -738,53 +763,128 @@ fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
     return s / 10.;
 }
 
-// The page silhouette uses red. G and B form a small orthographic map
-// around the boarding lens, independent of roll and perspective. Each sole
-// contributes its coverage and coverage times elevation. The ratio lets a
-// raised foot leave the deck without darkening a lower deck or a hatch.
+// The page silhouette and this ship-space map are mutually exclusive.
+// Aboard, red is incident light on the real planks, green and blue store
+// sole coverage and coverage times elevation, alpha is blocked skylight.
 struct Sole {
     @builtin(position) pos: vec4f,
     @location(0) offset: vec2f,
     @location(1) base: f32,
+    @location(2) cover: f32,
 }
 
 fn deckMap(p: vec2f) -> vec2f {
-    let center = ship(u.eye + 6.2 * u.F);
-    return .5 + (p - center.xy) / vec2f(12., 10.);
+    let center = ship(u.eye + contactAhead * u.F);
+    return .5 + (p - center.xy) / contactSize;
+}
+
+fn deckFade(uv: vec2f) -> f32 {
+    return 1. - smoothstep(.41, .50, max(abs(uv.x - .5), abs(uv.y - .5)));
+}
+
+fn crown(x: f32) -> f32 {
+    if x < -8.27 { return mix(plankCrown[0],plankCrown[1],(x+18.)/9.); }
+    if x > 8.10 { return mix(plankCrown[3],plankCrown[4],(x-9.)/9.); }
+    return plankCrown[2];
+}
+
+struct DeckPatch {
+    @builtin(position) pos: vec4f,
+    @location(0) p: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) @interpolate(flat) material: f32,
+}
+
+@vertex fn deckVertex(v: ShipVertex) -> DeckPatch {
+    let m = v.material.x;
+    // Exclude canvas, flags and rigging before deforming the moving gear.
+    if m>=3. && m<6. { return DeckPatch(vec4f(2,2,2,1),vec3f(0.),vertical,m); }
+    let model = placeShip(v);
+    let clip = (2.*deckMap(model.l.xy)-1.)*vec2f(1.,-1.);
+    // Clip tall spars, the keel and submerged hull before rasterisation.
+    return DeckPatch(vec4f(clip,(model.l.z-1.95)/4.35,1.),model.l,model.n,m);
+}
+
+@fragment fn deckMask(input: DeckPatch) -> @location(0) vec4f {
+    let p = input.p;
+    let h = p.z-crown(p.x);
+    if input.material==1. {
+        // Ignore the vertical risers and the lower deck under an overhang.
+        if abs(h)>.18 || abs((u.hull*input.normal).z)<.78 { discard; }
+        let n = normalize(input.normal)*sign(dot(input.normal,u.body[2]));
+        let w = u.body*p+vec3f(0,0,u.lift);
+        let q = shadowReceiver(w,n);
+        let clear = textureSampleCompareLevel(dark,shadowSampler,q.xy,q.z);
+        let sun = sunAt(w).g*clear*saturate(dot(n,u.S));
+        return vec4f(.18*(1.-.4*u.gale)+.22*sun,0.,0.,0.);
+    }
+    // The top and underside of a solid contribute together. A carriage
+    // close to its trucks blocks more of the sky than its raised barrel.
+    let coverage = smoothstep(-.19,-.08,h)*(1.-smoothstep(.02,1.37,h));
+    return vec4f(0.,0.,0.,.42*coverage*coverage);
 }
 
 @vertex fn soleVertex(limb: LimbVertex, @builtin(vertex_index) id: u32) -> Sole {
     // Boot and sole share the SHOE swatch. Only the thin sole touches the deck.
-    if u.close == 0. || limb.color.w != -7. || limb.side.w > .3 || limb.a.z > 5. {
-        return Sole(vec4f(2,2,2,1), vec2f(0), 0.);
+    let shoe = limb.color.w == -7. && limb.side.w <= .3;
+    let leg = limb.color.w == -6.;
+    if !shoe && !leg {
+        return Sole(vec4f(2,2,2,1),vec2f(0),0.,0.);
     }
     let center = .5 * (limb.a.xyz + limb.b.xyz);
-    let axis = unitFibre(vec3f(limb.b.xy - limb.a.xy, 0.)).xy;
+    let delta = limb.b.xyz-limb.a.xyz;
+    let h = center.z-crown(center.x);
+    if h < -.18 || h>1.4 || (leg && dot(delta,delta)<.01) {
+        return Sole(vec4f(2,2,2,1),vec2f(0),0.,0.);
+    }
+    let span = length(delta.xy);
+    let axis = select(vec2f(1.,0.),delta.xy/max(.001,span),span>.001);
     let side = vec2f(-axis.y, axis.x);
     let corner = quadCorners[id];
-    let p = center.xy + (axis * (7.8 * corner.x) + side * (6.4 * corner.y)) * limb.a.w;
+    // The lower leg blocks a wider, softer cone of skylight. Let its
+    // footprint broaden and weaken continuously as the knee rises.
+    let radius = 3.6*limb.a.w+.45*max(0.,h);
+    let extent = select(vec2f(7.8,6.4)*limb.a.w,vec2f(radius+.5*span,radius),leg);
+    let p = center.xy + axis*extent.x*corner.x + side*extent.y*corner.y;
     let clip = (2. * deckMap(p) - 1.) * vec2f(1., -1.);
     let height = center.z - limb.a.w * limb.side.w;
-    return Sole(vec4f(clip, 0., 1.), corner, (height - 1.7) / 3.5);
+    let cover = select(-1.,.44*(1.-smoothstep(.1,1.4,h)),leg);
+    return Sole(vec4f(clip, 0., 1.),corner,(height-1.7)/3.5,cover);
 }
 
 @fragment fn soleMask(input: Sole) -> @location(0) vec4f {
     // A tight contact strip under the sole and soft falloff from the ankle.
     let p = input.offset;
+    if input.cover>=0. {
+        return vec4f(0.,0.,0.,input.cover*exp(-4.2*dot(p,p)));
+    }
     let d = vec2f(max(0., abs(p.x) - .18), p.y);
-    let weight = .34 * exp(-20. * dot(d,d)) + .17 * exp(-3.8 * dot(p,p));
+    let weight = .45 * exp(-20. * dot(d,d)) + .21 * exp(-3.8 * dot(p,p));
     return vec4f(0., weight, weight * input.base, 0.);
 }
 
 fn deckVisibility(p: vec3f) -> f32 {
     let uv = deckMap(p.xy);
-    let sample = textureSampleLevel(ghost, smoothSampler, saturate(uv), 0.).gb;
+    let fade = deckFade(uv);
+    if fade<=0. { return 1.; }
+    let mask = textureSampleLevel(ghost, smoothSampler, uv, 0.);
+    let sample = mask.gb;
     // Compare weighted heights directly. Each channel can round by half
     // a byte, so allow that much error even at the edge of a soft shadow.
     let delta = abs(3.5 * sample.y - (p.z - 1.7) * sample.x);
     let contact = 1. - smoothstep(.014 + .03 * sample.x, .015 + .225 * sample.x, delta);
-    let fade = 1. - smoothstep(.41, .50, max(abs(uv.x - .5), abs(uv.y - .5)));
     let feet = min(.78, 1.48 * sample.x) * contact * fade;
+
+    // A small tent in metres, independent of resolution. The centre
+    // retains contact under narrow wheels. The shoulders soften edges
+    // under lockers, rails and the sides of the gun carriages.
+    let d = vec2f(.068)/contactSize;
+    let across = vec2f(d.x,-d.y);
+    let edge = textureSampleLevel(ghost,smoothSampler,uv+d,0.).a
+             + textureSampleLevel(ghost,smoothSampler,uv-d,0.).a
+             + textureSampleLevel(ghost,smoothSampler,uv+across,0.).a
+             + textureSampleLevel(ghost,smoothSampler,uv-across,0.).a;
+    let blocked = fade*(.24*mask.a+.104*edge);
 
     // Distance to the quarterdeck bases in metres. The pedestal and
     // binnacle seats follow page-ship/helm. The hatch edge meets the
@@ -797,8 +897,27 @@ fn deckVisibility(p: vec3f) -> f32 {
         let d = min(min(length(wheel),length(compass)),length(hatch));
         furniture = .42 * exp(-17. * d) + .27 * exp(-3.7 * d);
     }
-    let ambient = (1. - feet) * (1. - furniture);
+    let ambient = (1. - feet) * (1. - max(blocked,furniture));
     return mix(1., ambient, smoothstep(.25, .92, u.close));
+}
+
+// View-independent fill from the lit deck below the receiver. Sample
+// toward the exposed side and either side of that direction so a sailor
+// can stand in shadow and catch light from adjacent sunlit planks.
+fn boardLight(p: vec3f, n: vec3f) -> f32 {
+    let h = p.z-crown(p.x);
+    if h < -.12 || h>3.5 { return 0.; }
+    let local = u.hull*n;
+    let spread = .11+.32*max(0.,h);
+    let uv = deckMap(p.xy+.92*spread*local.xy);
+    let fade = deckFade(uv)*(1.-smoothstep(1.,3.5,h));
+    if fade<=0. { return 0.; }
+    let d = spread/contactSize;
+    let a = textureSampleLevel(ghost,smoothSampler,uv+vec2f(0.,d.y),0.);
+    let b = textureSampleLevel(ghost,smoothSampler,uv-d*vec2f(.866,.5),0.);
+    let c = textureSampleLevel(ghost,smoothSampler,uv+d*vec2f(.866,-.5),0.);
+    let light = vec3f(a.r,b.r,c.r)*(1.-.84*vec3f(a.a,b.a,c.a));
+    return fade*(1.-local.z)*dot(light,vec3f(1./6.));
 }
 
 // Visible-surface irradiance cache, half resolution in both axes. The
@@ -822,6 +941,8 @@ fn deckVisibility(p: vec3f) -> f32 {
     else if i.m<1.5 { pigment=vec3f(.44,.265,.119); }
     else if i.m<2.5 { pigment=vec3f(.19,.085,.036); }
     else if i.m<3.5 { pigment=vec3f(.77,.71,.58); }
+    // A hand line carries palm distances in the tint lanes.
+    else if i.m==10. && abs(i.x.y+.5)<.24 { pigment=vec3f(.18,.111,.056); }
     let open = mix(vec3f(.10,.08,.06),vec3f(.32,.39,.47),.5+.5*n.z);
     return vec4f(pigment*(open+sunAt(i.w)*(sunlit*saturate(dot(n,u.S))*.52)),depth);
 }
@@ -836,12 +957,13 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     let uv = i.pos.xy/u.view;
     let depth = dot(i.w-u.eye,u.F);
     let metres = 2.*depth*u.T/size.y;
-    // At arm's length gather around the knuckle instead of picking up
-    // unrelated bright surfaces behind the fingers. Keep the same taps.
-    let closeSkin = select(0.,1.-smoothstep(.004,.024,metres),limbSkin(i));
-    let radius = mix(mix(2.4,.82,u.close),.095,closeSkin);
+    // Resolve the same small crevices on a sleeve as on a bare wrist.
+    // Bias is in metres, below one sample even in the portrait lens.
+    let person = select(0.,1.-smoothstep(.004,.024,metres),i.m==10.);
+    let radius = mix(mix(2.4,.82,u.close),.18,person);
     let span = clamp(radius/metres,2.,38.);
-    let bias = max(mix(.003,.0014,closeSkin),depth*.00065);
+    let bias = max(.00045,.27*metres);
+    let core = max(2.*metres,.17*radius);
     let axis = u.Q*u.A;
     var rgb = vec3f(0.);
     var cover = 0.;
@@ -854,12 +976,15 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
         let xy = (cell+.5)/size*2.-1.;
         let delta = u.eye-i.w+sample.w*(u.F+u.T*(axis*xy.x-u.U*xy.y));
         let d2 = dot(delta,delta);
-        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+.0001)-.065);
+        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+bias*bias)-.045);
         let w = select(0.,cosIn*saturate(1.-d2/(radius*radius)),sample.w>0. && all(cell>=vec2f(0)) && all(cell<size));
         rgb += w*sample.rgb;
-        cover += w;
+        // Keep broad colour transfer but give occluders in contact a
+        // larger share of the blocked hemisphere than distant surfaces.
+        cover += w*(.7+1.25*core*core/(core*core+d2));
     }
-    let light = vec4f(rgb*(1.45/12.),1.-min(.61,cover*(1.95/12.)));
+    let open = max(.19,1./(1.+cover*.32));
+    let light = vec4f(rgb*((.64/12.)*open),open*open*.68+.32*open);
     return mix(neutral,light,smoothstep(.25,.85,u.close));
 }
 
@@ -1094,16 +1219,17 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         c = runoff(i.l.xy,width,c,view,sun*s,visibility*incoming.w);
     }
     if i.m==10. {
-        // Cool fill from the sky, warm reflected light from the deck and
-        // a narrow edge light keep faces legible in the shadow of the sails.
+        // Keep some cool skylight on faces even in the shadow of the sails.
+        // Warm light is already accounted for by the planks and neighbours.
         let sky = smoothstep(-.35,.58,n.z);
-        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w;
+        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w
+                   * mix(1.,.46,u.close);
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
         // A tucked thumb sees little sky at its edge. Preserve the soft
         // outline on open fingers without outlining the grip in shadow.
         let rimWeight = select(select(1.,.38,hair),.62*incoming.w*(1.-saturate(i.x.x)),skin);
-        c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
+        c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*incoming.w*vec3f(1.,.73,.42);
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
@@ -1125,7 +1251,12 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         visibility = deckVisibility(i.l);
     }
     let normal = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
-    let c = shadeShip(i, facing, i.w, pixel, view, visibility, indirect(i,normal));
+    var incoming = indirect(i,normal);
+    if u.close>.25 && i.m>=2. && i.m<=10. {
+        let fill = boardLight(i.l,normal)*incoming.w*smoothstep(.25,.85,u.close);
+        incoming += vec4f(vec3f(.50,.32,.18)*fill,0.);
+    }
+    let c = shadeShip(i, facing, i.w, pixel, view, visibility, incoming);
     return vec4f(tone(c), 1.);
 }
 

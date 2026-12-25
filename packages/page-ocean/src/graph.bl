@@ -137,6 +137,7 @@ const SETUP: &str = r#"
   "probe":["full","probe",[0,7,13]],
   "churn":["full","churn",[0,4,6,7,13]],
   "veil":["veilShip","veil",[0],"solid"],
+  "planks":["deckVertex","deckMask",[0,6,16,17,21],"solid",{"blend":["one","one"]}],
   "soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}],
   "weather":["full","weather",[]],
   "sunlight":["full","sunlight",[0,13,20]],
@@ -192,11 +193,11 @@ const PASSES: &str = r#"],
   ["read","under","soundings",11],
   ["draw","wake",[["churn"]]],
   ["draw","ghost",[["veil"]],null,0,"page_shadow"],
-  ["draw","ghost",[["soles"]],null,0,"footprints"],
   ["draw","sunlight",[["sunlight"]]],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
+  ["draw","ghost",[["planks"],["soles"]],null,0,"footprints"],
   ["draw","radiance",[["litroom"],["litship"],["litman"]],null,0,"bounce"],
   ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirroranchor"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
@@ -238,10 +239,10 @@ fn spray_and_receiver_offsets_follow_the_current_lens() {
     assert!(out.contains("let clearance = f - nearPlane();"));
     assert!(out.contains("smoothstep(0., 2. * radius, clearance)"));
     assert!(out.contains("if slash(screen) > u.over { discard; }"));
-    // Both the full surface and its half-resolution bounce use the
-    // same receiver bias, measured against the actual depth texture.
+    // Direct light, deck irradiance and the half-resolution bounce use
+    // the same receiver bias, measured against the actual depth texture.
     assert!(out.contains("68. / f32(textureDimensions(dark).x)"));
-    assert_eq!(out.matches("shadowReceiver(").count(),3);
+    assert_eq!(out.matches("shadowReceiver(").count(),4);
 }
 
 #[test]
@@ -284,7 +285,10 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     write(mut out).unwrap();
     assert!(out.contains(r#""soles":["capsule",0,"footprints"]"#));
     assert!(out.contains(r#"["draw","ghost",[["veil"]],null,0,"page_shadow"]"#));
-    assert!(out.contains(r#"["draw","ghost",[["soles"]],null,0,"footprints"]"#));
+    let contact = out.find(r#"["draw","ghost",[["planks"],["soles"]],null,0,"footprints"]"#).unwrap();
+    assert!(contact > out.find(r#"["draw","dark","#).unwrap());
+    assert!(contact < out.find(r#"["draw","radiance","#).unwrap());
+    assert!(out.contains(r#""planks":["deckVertex","deckMask",[0,6,16,17,21],"solid",{"blend":["one","one"]}]"#));
     assert!(out.contains(r#""silhouette":[null,0,"page_shadow"]"#));
     assert!(out.contains(r#""paper":["flatScreen","paper",[0,6,15],"silhouette","#));
     assert!(out.contains(r#""cut":["flatScreen","paper",[0,6,15],null,"#));
