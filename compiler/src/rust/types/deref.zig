@@ -13,7 +13,9 @@ pub fn method(ts: ty.Types, q: anytype, mut: ty.Mutability) !ids.Def {
         if (terms.len != 2) continue;
         const receiver = ts.get(terms[0].term());
         const result = ts.get(terms[1].term());
-        if (receiver != .ref or result != .ref or receiver.ref.mutability != mut or result.ref.mutability != mut) continue;
+        if (receiver != .ref or result != .ref or receiver.ref.mutability != mut or result.ref.mutability != mut) {
+            continue;
+        }
         if (receiver.ref.region != result.ref.region or (try q.generics(id)).count() != 1) continue;
         if (found != null) return error.GapAmbiguousDerefMethod;
         found = id;

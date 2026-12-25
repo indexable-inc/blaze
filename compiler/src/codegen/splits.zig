@@ -7,12 +7,12 @@
 //! webs that need it less there: those go to memory around these blocks, such as a value that lives across a loop which
 //! does not read it. Each step is judged by what it saves and what it costs, and every other web keeps its place.
 //!
-//! What was made while in memory never changes, so its slot holds it for good and only the ways into a register load it.
-//! What was made in a register is also stored on the ways out of it.
+//! What was made while in memory never changes, so its slot holds it for good and only the ways into a register load
+//! it. What was made in a register is also stored on the ways out of it.
 //!
 //! The cut is made in the function, with copies and phis, before anything else looks at it. So both back ends and the
-//! check of the allocation know nothing of it. `splits_check.zig` proves that the new function does the same. It is kept
-//! only if the whole function costs less.
+//! check of the allocation know nothing of it. `splits_check.zig` proves that the new function does the same. It is
+//! kept only if the whole function costs less.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
@@ -24,6 +24,8 @@ const Span = alive_.Span;
 const webs_ = @import("webs.zig");
 const Given = webs_.Given;
 const splits_check = @import("splits_check.zig");
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 /// For tests: a split stays though it costs more, so that random programs have many.
 pub threadlocal var always_in_test = false;
@@ -99,7 +101,7 @@ pub fn For(comptime Ra: type) type {
             plan: *Plan,
             /// Webs in memory, those with the most to win first.
             waiting: []const Id,
-            cuts: std.ArrayList(Cut) = .empty,
+            cuts: ArrayList(Cut) = .empty,
             /// The cut of each web, or NONE.
             of: []u32,
             /// The values of each web are `members[first[w]..first[w + 1]]`.
@@ -120,13 +122,15 @@ pub fn For(comptime Ra: type) type {
                 const f = plan.func;
                 const n = f.insts.len;
                 const webs = plan.placing.webs;
-                var waiting: std.ArrayList(Id) = .empty;
+                var waiting: ArrayList(Id) = .empty;
                 for (0..n) |v| {
                     const w: Id = @intCast(v);
-                    if (webs.find(w) == w and plan.alive.of(v).len != 0 and plan.at(w).tag == .spill) try waiting.append(a, w);
+                    if (webs.find(w) == w and plan.alive.of(v).len != 0 and plan.at(w).tag == .spill) {
+                        try waiting.append(a, w);
+                    }
                 }
                 if (waiting.items.len == 0) return null;
-                std.mem.sort(Id, waiting.items, plan, struct {
+                mem.sort(Id, waiting.items, plan, struct {
                     fn before(p: *Plan, x: Id, y: Id) bool {
                         const l = p.placing.webs.web[x].worth;
                         const r = p.placing.webs.web[y].worth;
@@ -172,18 +176,24 @@ pub fn For(comptime Ra: type) type {
                 const often = s.plan.often;
                 const webs = s.plan.placing.webs;
                 @memset(s.heads, NONE);
-                var all: std.ArrayList(Read) = .empty;
-                for (f.blocks.items, 0..) |block, b| for (block.inst_start..block.inst_end) |i| {
-                    const phi = f.insts.items(.op)[i] == .phi;
-                    if (phi and s.plan.alive.of(i).len == 0) continue;
-                    var inputs = f.operands(i);
-                    while (inputs.next()) |x| {
-                        if (phi and webs.find(x.value) == webs.find(@intCast(i))) continue;
-                        const from = x.block orelse @as(u32, @intCast(b));
-                        try all.append(s.a, .{ .block = from, .often = @min(often[from], often[b]), .next = s.heads[x.value] });
-                        s.heads[x.value] = @intCast(all.items.len - 1);
+                var all: ArrayList(Read) = .empty;
+                for (f.blocks.items, 0..) |block, b| {
+                    for (block.inst_start..block.inst_end) |i| {
+                        const phi = f.insts.items(.op)[i] == .phi;
+                        if (phi and s.plan.alive.of(i).len == 0) continue;
+                        var inputs = f.operands(i);
+                        while (inputs.next()) |x| {
+                            if (phi and webs.find(x.value) == webs.find(@intCast(i))) continue;
+                            const from = x.block orelse @as(u32, @intCast(b));
+                            try all.append(s.a, .{
+                                .block = from,
+                                .often = @min(often[from], often[b]),
+                                .next = s.heads[x.value],
+                            });
+                            s.heads[x.value] = @intCast(all.items.len - 1);
+                        }
                     }
-                };
+                }
                 s.reads = all.items;
             }
 
@@ -207,7 +217,7 @@ pub fn For(comptime Ra: type) type {
                 const alive = s.plan.alive;
                 const often = s.plan.often;
                 const spans = s.plan.placing.webs.web[w].spans;
-                var blocks: std.ArrayList(u32) = .empty;
+                var blocks: ArrayList(u32) = .empty;
                 for (spans) |span| {
                     const from = 32 * @as(usize, span.chunk);
                     var bits = span.bits;
@@ -228,7 +238,9 @@ pub fn For(comptime Ra: type) type {
                     if (alive.of(v).len == 0) continue;
                     if (f.insts.items(.op)[v] == .phi) {
                         for (f.phiArgsOf(v)) |inc| {
-                            if (s.plan.placing.webs.find(inc.value) != w) inside[s.place[home]] += @min(often[home], often[inc.block]);
+                            if (s.plan.placing.webs.find(inc.value) != w) {
+                                inside[s.place[home]] += @min(often[home], often[inc.block]);
+                            }
                         }
                     } else inside[s.place[home]] += often[home];
                     var k = s.heads[v];
@@ -237,7 +249,7 @@ pub fn For(comptime Ra: type) type {
                         if (s.place[s.reads[k].block] != NONE) inside[s.place[s.reads[k].block]] += s.reads[k].often;
                     }
                 }
-                var edges: std.ArrayList(Life.Edge) = .empty;
+                var edges: ArrayList(Life.Edge) = .empty;
                 for (blocks.items) |b| {
                     const start = alive_.reads(f.blocks.items[b].inst_start);
                     if (b == 0 or !alive_.holds(spans, start)) continue;
@@ -245,8 +257,17 @@ pub fn For(comptime Ra: type) type {
                         if (alive_.holds(alive.of(v), start)) break v;
                     } else unreachable;
                     for (f.predsOf(b)) |p| {
-                        if (s.place[p] == NONE or !alive_.holds(spans, alive_.reads(f.blocks.items[p].inst_end - 1) + 1)) continue;
-                        try edges.append(s.a, .{ .from = p, .to = b, .often = @min(often[p], often[b]), .home = alive.home[v] });
+                        if (s.place[p] == NONE or
+                            !alive_.holds(spans, alive_.reads(f.blocks.items[p].inst_end - 1) + 1))
+                        {
+                            continue;
+                        }
+                        try edges.append(s.a, .{
+                            .from = p,
+                            .to = b,
+                            .often = @min(often[p], often[b]),
+                            .home = alive.home[v],
+                        });
                     }
                 }
                 for (blocks.items) |b| s.place[b] = NONE;
@@ -256,8 +277,8 @@ pub fn For(comptime Ra: type) type {
                 return life;
             }
 
-            /// Leaves in `side` a number for each part of the life of `w` that hangs together and runs at least as often as
-            /// `limit`. A landing pad goes with its call, as nothing can stand on the way into it.
+            /// Leaves in `side` a number for each part of the life of `w` that hangs together and runs at least as
+            /// often as `limit`. A landing pad goes with its call, as nothing can stand on the way into it.
             fn parts(s: *Search, life: *const Life, limit: u32) !u16 {
                 const f = s.f;
                 var count: u16 = 0;
@@ -273,12 +294,14 @@ pub fn For(comptime Ra: type) type {
                     while (len != 0) {
                         len -= 1;
                         const x = s.work[len];
-                        for ([_][]const u32{ f.predsOf(x), &f.terminator(x).edges() }) |list| for (list) |y| {
-                            if (y == NONE or s.side[y] != unseen) continue;
-                            s.side[y] = count;
-                            s.work[len] = y;
-                            len += 1;
-                        };
+                        for ([_][]const u32{ f.predsOf(x), &f.terminator(x).edges() }) |list| {
+                            for (list) |y| {
+                                if (y == NONE or s.side[y] != unseen) continue;
+                                s.side[y] = count;
+                                s.work[len] = y;
+                                len += 1;
+                            }
+                        }
                     }
                 }
                 return count;
@@ -286,7 +309,10 @@ pub fn For(comptime Ra: type) type {
 
             fn callOf(s: *const Search, b: u32) u32 {
                 const from = s.f.predsOf(b);
-                return if (from.len == 1 and s.f.terminator(from[0]).op == .unwind and s.f.terminator(from[0]).rhs == b) from[0] else b;
+                return if (from.len == 1 and s.f.terminator(from[0]).op == .unwind and s.f.terminator(from[0]).rhs == b)
+                    from[0]
+                else
+                    b;
             }
 
             fn clear(s: *Search, life: *const Life) void {
@@ -304,7 +330,11 @@ pub fn For(comptime Ra: type) type {
                     if (from == to) continue;
                     // Both ends are of one side if both are registers.
                     std.debug.assert(from == 0 or to == 0);
-                    if (to != 0) sums[to] -= @intCast(e.often) else if (s.side[e.home] != 0) sums[from] -= @intCast(e.often);
+                    if (to != 0) {
+                        sums[to] -= @intCast(e.often);
+                    } else if (s.side[e.home] != 0) {
+                        sums[from] -= @intCast(e.often);
+                    }
                 }
                 return sums;
             }
@@ -313,7 +343,7 @@ pub fn For(comptime Ra: type) type {
             fn spansOf(s: *Search, w: Id, life: *const Life, side: u16) ![]const Span {
                 const f = s.f;
                 const home = s.plan.alive.home;
-                var list: std.ArrayList(Span) = .empty;
+                var list: ArrayList(Span) = .empty;
                 for (s.plan.placing.webs.web[w].spans) |span| {
                     var bits = span.bits;
                     var kept: u64 = 0;
@@ -326,7 +356,10 @@ pub fn For(comptime Ra: type) type {
                 for (life.edges) |e| {
                     if (s.side[e.from] != side or s.side[e.to] == side or f.predsOf(e.to).len != 1) continue;
                     for (f.blocks.items[e.to].inst_start..f.bodyOf(e.to) + 1) |i| {
-                        const one = [1]Span{.{ .chunk = @intCast(i / 32), .bits = @as(u64, 3) << @intCast(2 * (i % 32)) }};
+                        const one = [1]Span{.{
+                            .chunk = @intCast(i / 32),
+                            .bits = @as(u64, 3) << @intCast(2 * (i % 32)),
+                        }};
                         const more = try alive_.join(s.a, list.items, &one);
                         list = .fromOwnedSlice(@constCast(more));
                     }
@@ -339,12 +372,12 @@ pub fn For(comptime Ra: type) type {
                 var n: usize = 0;
                 for (life.blocks, life.inside) |b, cost| {
                     const x = s.plan.often[b];
-                    if (cost == 0 or std.mem.findScalar(u32, limits[0..n], x) != null) continue;
+                    if (cost == 0 or mem.findScalar(u32, limits[0..n], x) != null) continue;
                     if (n < limits.len) {
                         limits[n] = x;
                         n += 1;
                     } else if (x > limits[n - 1]) limits[n - 1] = x else continue;
-                    std.mem.sort(u32, limits[0..n], {}, std.sort.desc(u32));
+                    mem.sort(u32, limits[0..n], {}, std.sort.desc(u32));
                 }
                 return limits[0..n];
             }
@@ -361,15 +394,18 @@ pub fn For(comptime Ra: type) type {
                 return if (loc.tag == .reg) loc.val else NONE;
             }
 
-            /// For each register, how often `w` is moved to or from another one on side `k` if it is in that one. In memory
-            /// each of these is a load or a store.
+            /// For each register, how often `w` is moved to or from another one on side `k` if it is in that one. In
+            /// memory each of these is a load or a store.
             fn moves(s: *const Search, w: Id, k: u16) [Ra.MAX_REGS]i64 {
                 const p = &s.plan.placing;
                 var saved: [Ra.MAX_REGS]i64 = @splat(0);
                 var all: i64 = 0;
                 for (p.wishes[p.first_wish[w]..p.first_wish[w + 1]]) |x| {
                     if (s.side[x.at] != k) continue;
-                    const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else s.registerOf(x.other, x.other_at);
+                    const r = if (x.other >= webs_.Wish.fixed)
+                        x.other - webs_.Wish.fixed
+                    else
+                        s.registerOf(x.other, x.other_at);
                     if (r == NONE) continue;
                     const often: i64 = @min(s.plan.often[x.at], s.plan.often[x.other_at]);
                     all += often;
@@ -387,11 +423,13 @@ pub fn For(comptime Ra: type) type {
                 const costs = p.prices(w, spans);
                 const moved = s.moves(w, k);
                 var best: ?Offer = null;
-                for ([_][]const u5{ p.pool, p.kept }) |pool| for (pool) |r| {
-                    const net = gain - costs[r] - moved[r];
-                    if (net <= (if (best) |b| b.net else 0) or !p.free(r, spans)) continue;
-                    best = .{ .net = net, .register = r };
-                };
+                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                    for (pool) |r| {
+                        const net = gain - costs[r] - moved[r];
+                        if (net <= (if (best) |b| b.net else 0) or !p.free(r, spans)) continue;
+                        best = .{ .net = net, .register = r };
+                    }
+                }
                 return best;
             }
 
@@ -419,9 +457,11 @@ pub fn For(comptime Ra: type) type {
                     }
                     if (net <= most) continue;
                     most = net;
-                    for (life.blocks) |b| if (drop[s.side[b]]) {
-                        s.side[b] = 0;
-                    };
+                    for (life.blocks) |b| {
+                        if (drop[s.side[b]]) {
+                            s.side[b] = 0;
+                        }
+                    }
                     best = .{ .web = w, .side = try s.a.dupe(u16, s.side), .registers = registers };
                 }
                 const cut = best orelse return;
@@ -467,7 +507,9 @@ pub fn For(comptime Ra: type) type {
                     const side = try s.a.alloc(u16, s.f.blocks.items.len);
                     @memset(side, 0);
                     for (theirs.blocks) |b| side[b] = @intFromBool(x.side[b] == 0);
-                    for (p.webs.web[v].spans) |span| p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
+                    for (p.webs.web[v].spans) |span| {
+                        p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
+                    }
                     try s.commit(.{ .web = v, .side = side, .registers = try s.a.dupe(u5, &.{x.register}) });
                 }
                 try s.commit(.{ .web = w, .side = x.side, .registers = try s.a.dupe(u5, &.{x.register}) });
@@ -481,33 +523,43 @@ pub fn For(comptime Ra: type) type {
                 const costs = p.prices(w, spans);
                 const moved = s.moves(w, k);
                 var best: ?Theft = null;
-                for ([_][]const u5{ p.pool, p.kept }) |pool| for (pool) |r| {
-                    const bound = if (best) |b| b.net else least;
-                    var x: Theft = .{ .net = gain - costs[r] - moved[r], .register = r, .side = &.{}, .victims = undefined, .count = 0 };
-                    if (x.net <= bound) continue;
-                    const stolen = try s.a.alloc(u64, spans.len);
-                    for (spans, stolen) |span, *left| left.* = span.bits & p.taken[@as(usize, r) * p.chunks + span.chunk];
-                    for (p.where, 0..) |loc, v| {
-                        if (loc.tag != .reg or loc.val != r or p.webs.of[v] != v) continue;
-                        const theirs = p.webs.web[v].spans;
-                        if (!alive_.meet(theirs, spans)) continue;
-                        if (s.of[v] != NONE or x.count == most_victims or !s.words(@intCast(v))) break;
-                        x.net -= try s.loss(@intCast(v), k, r);
-                        if (x.net <= bound) break;
-                        x.victims[x.count] = @intCast(v);
-                        x.count += 1;
-                        var at: usize = 0;
+                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                    for (pool) |r| {
+                        const bound = if (best) |b| b.net else least;
+                        var x: Theft = .{
+                            .net = gain - costs[r] - moved[r],
+                            .register = r,
+                            .side = &.{},
+                            .victims = undefined,
+                            .count = 0,
+                        };
+                        if (x.net <= bound) continue;
+                        const stolen = try s.a.alloc(u64, spans.len);
                         for (spans, stolen) |span, *left| {
-                            while (at < theirs.len and theirs[at].chunk < span.chunk) at += 1;
-                            if (at < theirs.len and theirs[at].chunk == span.chunk) left.* &= ~theirs[at].bits;
+                            left.* = span.bits & p.taken[@as(usize, r) * p.chunks + span.chunk];
                         }
-                    } else {
-                        // What is still there is a piece of a web that was cut, or lies where this one only stores.
-                        for (stolen) |left| {
-                            if (left != 0) break;
-                        } else best = x;
+                        for (p.where, 0..) |loc, v| {
+                            if (loc.tag != .reg or loc.val != r or p.webs.of[v] != v) continue;
+                            const theirs = p.webs.web[v].spans;
+                            if (!alive_.meet(theirs, spans)) continue;
+                            if (s.of[v] != NONE or x.count == most_victims or !s.words(@intCast(v))) break;
+                            x.net -= try s.loss(@intCast(v), k, r);
+                            if (x.net <= bound) break;
+                            x.victims[x.count] = @intCast(v);
+                            x.count += 1;
+                            var at: usize = 0;
+                            for (spans, stolen) |span, *left| {
+                                while (at < theirs.len and theirs[at].chunk < span.chunk) at += 1;
+                                if (at < theirs.len and theirs[at].chunk == span.chunk) left.* &= ~theirs[at].bits;
+                            }
+                        } else {
+                            // What is still there is a piece of a web that was cut, or lies where this one only stores.
+                            for (stolen) |left| {
+                                if (left != 0) break;
+                            } else best = x;
+                        }
                     }
-                };
+                }
                 if (best) |*b| {
                     const side = try s.a.alloc(u16, s.side.len);
                     for (side, s.side) |*to, from| to.* = @intFromBool(from == k);
@@ -547,10 +599,12 @@ pub fn For(comptime Ra: type) type {
                 }
                 const p = &s.plan.placing;
                 var saves: i64 = 0;
-                if (std.mem.findScalar(u5, p.pool, r) != null) {
+                if (mem.findScalar(u5, p.pool, r) != null) {
                     var calls = p.crossed(v);
                     while (calls.next()) |c| {
-                        if (c.lost >> @intCast(r) & 1 != 0 and s.side[s.plan.alive.home[c.at]] == k) saves += 2 * @as(i64, c.often);
+                        if (c.lost >> @intCast(r) & 1 != 0 and s.side[s.plan.alive.home[c.at]] == k) {
+                            saves += 2 * @as(i64, c.often);
+                        }
                     }
                 }
                 return @as(i64, @intCast(sum)) - s.moves(v, k)[r] - saves;
@@ -563,8 +617,8 @@ pub fn For(comptime Ra: type) type {
             /// Of each value that is cut, its line in `names`.
             row: []u32,
             /// What a value is called where a block begins, a line of all blocks for each value.
-            names: std.ArrayList(Id) = .empty,
-            fresh: std.ArrayList(Fresh) = .empty,
+            names: ArrayList(Id) = .empty,
+            fresh: ArrayList(Fresh) = .empty,
 
             const Fresh = struct { block: u32, value: Id, given: Given };
 
@@ -575,14 +629,19 @@ pub fn For(comptime Ra: type) type {
             fn placeOf(e: *const Edit, cut: u32, side: u16) Given {
                 // Behind the numbers of the webs that stay whole.
                 const web: u32 = @intCast(e.s.f.insts.len + cut);
-                return .{ .web = web, .place = if (side == 0) Given.memory else e.s.cuts.items[cut].registers[side - 1] };
+                return .{
+                    .web = web,
+                    .place = if (side == 0) Given.memory else e.s.cuts.items[cut].registers[side - 1],
+                };
             }
 
             fn make(e: *Edit) !Parted {
                 @memset(e.row, NONE);
-                for (e.s.cuts.items, 0..) |cut, k| for (e.s.webOf(cut.web)) |v| {
-                    if (e.s.plan.alive.of(v).len != 0) try e.name(@intCast(k), v);
-                };
+                for (e.s.cuts.items, 0..) |cut, k| {
+                    for (e.s.webOf(cut.web)) |v| {
+                        if (e.s.plan.alive.of(v).len != 0) try e.name(@intCast(k), v);
+                    }
+                }
                 return e.build();
             }
 
@@ -593,7 +652,8 @@ pub fn For(comptime Ra: type) type {
                 return if (name_ == NONE) v else name_;
             }
 
-            /// A block has a name of its own where the side changes on some way into it, or where the ways bring different ones.
+            /// A block has a name of its own where the side changes on some way into it, or where the ways bring
+            /// different ones.
             fn name(e: *Edit, cut: u32, v: Id) !void {
                 const f = e.s.f;
                 const n = f.blocks.items.len;
@@ -609,7 +669,9 @@ pub fn For(comptime Ra: type) type {
                     for (line, 0..) |*here, i| {
                         const b: u32 = @intCast(i);
                         if (b == home) continue;
-                        const own = here.* != NONE and here.* >= f.insts.len and e.fresh.items[here.* - f.insts.len].block == b;
+                        const own = here.* != NONE and
+                            here.* >= f.insts.len and
+                            e.fresh.items[here.* - f.insts.len].block == b;
                         if (own) continue;
                         if (!alive_.holds(alive.of(v), alive_.reads(f.blocks.items[b].inst_start))) continue;
                         const side = e.sideOf(cut, b);
@@ -617,13 +679,15 @@ pub fn For(comptime Ra: type) type {
                         // The slot of a value that was made in memory holds it for good.
                         const old = kept and side == 0;
                         var brought = if (old) v else NONE;
-                        if (!old) for (f.predsOf(b)) |p| {
-                            const x = if (e.sideOf(cut, p) != side) several else if (p == home) v else line[p];
-                            // A way that was not looked at yet is a way back. It counts once it has a name.
-                            if (x == NONE or x == brought) continue;
-                            brought = if (brought == NONE) x else several;
-                            if (brought == several) break;
-                        };
+                        if (!old) {
+                            for (f.predsOf(b)) |p| {
+                                const x = if (e.sideOf(cut, p) != side) several else if (p == home) v else line[p];
+                                // A way that was not looked at yet is a way back. It counts once it has a name.
+                                if (x == NONE or x == brought) continue;
+                                brought = if (brought == NONE) x else several;
+                                if (brought == several) break;
+                            }
+                        }
                         if (brought == NONE or brought == here.*) continue;
                         if (brought == several) {
                             brought = @intCast(f.insts.len + e.fresh.items.len);
@@ -657,7 +721,7 @@ pub fn For(comptime Ra: type) type {
                 const given = try a.alloc(Given, map.len);
                 const by_block = try a.alloc(u32, e.fresh.items.len);
                 for (by_block, 0..) |*x, i| x.* = @intCast(i);
-                std.mem.sort(u32, by_block, e.fresh.items, struct {
+                mem.sort(u32, by_block, e.fresh.items, struct {
                     fn before(all: []const Fresh, x: u32, y: u32) bool {
                         if (all[x].block != all[y].block) return all[x].block < all[y].block;
                         // One leaves the register that another takes, so what goes to memory goes first.
@@ -673,12 +737,14 @@ pub fn For(comptime Ra: type) type {
                     to.inst_start = @intCast(out.insts.len);
                     for (block.inst_start..block.inst_end) |i| {
                         const here = if (joins) block.inst_start + 1 else f.bodyOf(@intCast(b));
-                        if (i == here) for (by_block[start..next]) |k| {
-                            const x = e.fresh.items[k];
-                            map[n + k] = @intCast(out.insts.len);
-                            given[out.insts.len] = x.given;
-                            out.insts.appendAssumeCapacity(try e.enters(out, x, joins));
-                        };
+                        if (i == here) {
+                            for (by_block[start..next]) |k| {
+                                const x = e.fresh.items[k];
+                                map[n + k] = @intCast(out.insts.len);
+                                given[out.insts.len] = x.given;
+                                out.insts.appendAssumeCapacity(try e.enters(out, x, joins));
+                            }
+                        }
                         map[i] = @intCast(out.insts.len);
                         given[out.insts.len] = e.givenTo(@intCast(i));
                         out.insts.appendAssumeCapacity(try e.renamed(out, @intCast(i), @intCast(b)));
@@ -711,11 +777,15 @@ pub fn For(comptime Ra: type) type {
             fn renamed(e: *const Edit, out: *Function, i: Id, b: u32) !ssa.Inst {
                 var inst = e.s.f.insts.get(i);
                 if (inst.op == .phi) {
-                    for (out.phi_incomings.items[inst.lhs..][0..inst.rhs]) |*inc| inc.value = e.atEnd(inc.value, inc.block);
+                    for (out.phi_incomings.items[inst.lhs..][0..inst.rhs]) |*inc| {
+                        inc.value = e.atEnd(inc.value, inc.block);
+                    }
                     return inst;
                 }
                 if (inst.op.operands() == .arguments or inst.op.operands() == .indirect) {
-                    for (out.call_args.items[inst.lhs..][0..inst.rhs], e.s.f.callArgsOf(i)) |*arg, v| arg.* = e.atEnd(v, b);
+                    for (out.call_args.items[inst.lhs..][0..inst.rhs], e.s.f.callArgsOf(i)) |*arg, v| {
+                        arg.* = e.atEnd(v, b);
+                    }
                 }
                 var uses = inst.directOperands();
                 while (uses.next()) |use| use.setDirect(&inst, if (use.value == NONE) NONE else e.atEnd(use.value, b));
@@ -803,11 +873,15 @@ test "a value that waits through a loop gives its register to one that the loop 
         try t.expect(x.plan.func.insts.len > f.insts.len);
         // What is new is in a register or takes a value out of one.
         const ops = x.plan.func.insts.items(.op);
-        for (f.blocks.items, x.plan.func.blocks.items) |old, new| try t.expect(new.inst_end - new.inst_start >= old.inst_end - old.inst_start);
-        try t.expect(std.mem.findScalar(ssa.Op, ops, .copy) != null or std.mem.count(ssa.Op, ops, &.{.phi}) > std.mem.count(ssa.Op, f.insts.items(.op), &.{.phi}));
+        for (f.blocks.items, x.plan.func.blocks.items) |old, new| {
+            try t.expect(new.inst_end - new.inst_start >= old.inst_end - old.inst_start);
+        }
+        try t.expect(mem.findScalar(ssa.Op, ops, .copy) != null or
+            mem.count(ssa.Op, ops, &.{.phi}) > mem.count(ssa.Op, f.insts.items(.op), &.{.phi}));
     }
     try t.expect(split != 0);
 }
+
 const Whole = @import("aarch64/regalloc.zig").Splits.Plan;
 
 test "the proof of a split finds each wrong name" {
@@ -830,16 +904,18 @@ test "the proof of a split finds each wrong name" {
         for (0..good.insts.len) |i| {
             var uses = good.operands(i);
             var k: usize = 0;
-            while (uses.next()) |use| : (k += 1) for (good.insts.items(.ty), 0..) |ty, v| {
-                if (v == use.value or ty != good.insts.items(.ty)[use.value]) continue;
-                if (originOf(good, x.map, @intCast(v)) == originOf(good, x.map, use.value)) continue;
-                var bad = try good.clone(a);
-                replace(&bad, i, k, @intCast(v));
-                var fault: splits_check.Fault = .{};
-                try t.expectError(error.WrongAllocation, splits_check.run(a, &f, &bad, x.map, &fault));
-                try t.expect(fault.what.len != 0);
-                planted += 1;
-            };
+            while (uses.next()) |use| : (k += 1) {
+                for (good.insts.items(.ty), 0..) |ty, v| {
+                    if (v == use.value or ty != good.insts.items(.ty)[use.value]) continue;
+                    if (originOf(good, x.map, @intCast(v)) == originOf(good, x.map, use.value)) continue;
+                    var bad = try good.clone(a);
+                    replace(&bad, i, k, @intCast(v));
+                    var fault: splits_check.Fault = .{};
+                    try t.expectError(error.WrongAllocation, splits_check.run(a, &f, &bad, x.map, &fault));
+                    try t.expect(fault.what.len != 0);
+                    planted += 1;
+                }
+            }
         }
     }
     try t.expect(planted > 100);
@@ -849,7 +925,7 @@ test "the proof of a split finds each wrong name" {
 fn originOf(f: *const Function, map: []const Id, v: Id) Id {
     var x = v;
     for (0..f.insts.len) |_| {
-        if (std.mem.findScalar(Id, map, x)) |old| return @intCast(old);
+        if (mem.findScalar(Id, map, x)) |old| return @intCast(old);
         x = if (f.insts.items(.op)[x] == .copy) f.insts.items(.lhs)[x] else for (f.phiArgsOf(x)) |inc| {
             if (inc.value != x) break inc.value;
         } else unreachable;
@@ -862,10 +938,12 @@ fn replace(f: *Function, i: usize, k: usize, v: Id) void {
     var inst = f.insts.get(i);
     var direct = inst.directOperands();
     var at: usize = 0;
-    while (direct.next()) |use| : (at += 1) if (at == k) {
-        use.setDirect(&inst, v);
-        return f.insts.set(i, inst);
-    };
+    while (direct.next()) |use| : (at += 1) {
+        if (at == k) {
+            use.setDirect(&inst, v);
+            return f.insts.set(i, inst);
+        }
+    }
     const start = inst.lhs + k - at;
     if (inst.op == .phi) f.phi_incomings.items[start].value = v else f.call_args.items[start] = v;
 }

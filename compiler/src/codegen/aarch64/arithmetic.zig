@@ -16,8 +16,19 @@ const dstRegOr = emit.dstRegOr;
 const emitLoadFromLoc = emit.emitLoadFromLoc;
 const emitStoreToLoc = emit.emitStoreToLoc;
 const enc = @import("enc.zig");
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const math = std.math;
 
-pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, scratch: Allocator, div_trap_patches: *std.ArrayListUnmanaged(u32)) CodegenError!void {
+pub fn integer(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    i: u32,
+    scratch: Allocator,
+    div_trap_patches: *ArrayListUnmanaged(u32),
+) CodegenError!void {
     const ops = func.insts.items(.op);
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
@@ -33,7 +44,12 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (rhs.tag == .remat and ra != XZR) {
         const imm = func.constValueAt(rhs.val);
         const shift: u6 = @truncate(imm);
-        const mask = if (mode == .native and (op == .bit_and or op == .bit_or or op == .bit_xor)) enc.encodeLogicalImm64(imm) else if (op == .bit_and) enc.LogicalImm64.lowMask(imm) else null;
+        const mask = if (mode == .native and (op == .bit_and or op == .bit_or or op == .bit_xor))
+            enc.encodeLogicalImm64(imm)
+        else if (op == .bit_and)
+            enc.LogicalImm64.lowMask(imm)
+        else
+            null;
         const word: ?u32 = switch (op) {
             .add => if (imm <= 4095) enc.addImm(rd, ra, @intCast(imm), false) else null,
             .sub => if (imm <= 4095) enc.subImm(rd, ra, @intCast(imm), false) else null,
@@ -43,7 +59,12 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             .ror => if (shift == 0) enc.movReg(rd, ra) else enc.extrReg(rd, ra, ra, shift),
             .ror32 => enc.rorW(rd, ra, @truncate(imm)),
             .bit_or => if (mask) |m| enc.orrImm(rd, ra, m) else null,
-            .bit_xor => if (imm == std.math.maxInt(u64)) enc.mvnReg(rd, ra) else if (mask) |m| enc.eorImm(rd, ra, m) else null,
+            .bit_xor => if (imm == math.maxInt(u64))
+                enc.mvnReg(rd, ra)
+            else if (mask) |m|
+                enc.eorImm(rd, ra, m)
+            else
+                null,
             .bit_and => if (mask) |m| enc.andImm(rd, ra, m) else null,
             else => null,
         };
@@ -102,7 +123,14 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
-pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!Cond {
+pub fn flags(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    i: u32,
+) CodegenError!Cond {
     const ops = func.insts.items(.op);
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
@@ -111,7 +139,12 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
         else => false,
     };
-    if (!floating) return if (joined.isJoin(op)) joined.flags(allocator, code, func, locs, i, false, null) else integerFlags(allocator, code, func, mode, locs, i, false, null);
+    if (!floating) {
+        return if (joined.isJoin(op))
+            joined.flags(allocator, code, func, locs, i, false, null)
+        else
+            integerFlags(allocator, code, func, mode, locs, i, false, null);
+    }
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
     const single = func.insts.items(.ty)[lhss[i]] == .f32;
     const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
@@ -188,7 +221,16 @@ fn inHalf(f: *const Function, v: u32) bool {
 
 /// Compares the two sides of `i` and returns the condition under which it holds, or with `not` does not hold. With
 /// `held` it compares only where that holds, and the condition is false everywhere else.
-pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, not: bool, held: ?Cond) CodegenError!Cond {
+pub fn integerFlags(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    i: u32,
+    not: bool,
+    held: ?Cond,
+) CodegenError!Cond {
     const says: Cond = switch (func.insts.items(.op)[i]) {
         .cmp_eq => .eq,
         .cmp_ne => .ne,
@@ -211,7 +253,10 @@ pub fn integerFlags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), fu
         try code.append(allocator, if (held) |c| k.under(ra, c, cond.invert().example()) else k.word(ra));
     } else {
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
-        try code.append(allocator, if (held) |c| enc.ccmpReg(ra, rb, c, cond.invert().example()) else enc.cmpReg(ra, rb));
+        try code.append(
+            allocator,
+            if (held) |c| enc.ccmpReg(ra, rb, c, cond.invert().example()) else enc.cmpReg(ra, rb),
+        );
     }
     return cond;
 }
@@ -224,7 +269,14 @@ fn field(f: *const Function, mode: CodegenMode, v: u32, loc: Loc, held: bool) ?F
 }
 
 /// The truth value of `i` in its place. Natively the flags say it too, under the condition that comes back.
-pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!Cond {
+pub fn compare(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    i: u32,
+) CodegenError!Cond {
     const dst = locs[i];
     const rd = dstRegOr(dst, SCR0);
     const cond = try flags(allocator, code, func, mode, locs, i);
@@ -252,11 +304,20 @@ pub fn floatHome(loc: Loc) ?u5 {
 /// transfer to clear its upper word. Keep the sandbox's instruction set.
 fn doubleSpill(mode: CodegenMode, loc: Loc, single: bool) ?u12 {
     if (single or mode.isSfi() or loc.tag != .spill) return null;
-    if (loc.val % 8 != 0 or loc.val / 8 > std.math.maxInt(u12)) return null;
+    if (loc.val % 8 != 0 or loc.val / 8 > math.maxInt(u12)) return null;
     return @intCast(loc.val / 8);
 }
 
-fn floatOperand(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, loc: Loc, single: bool, scratch: u5, temp: u5) CodegenError!u5 {
+fn floatOperand(
+    a: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    f: *const Function,
+    mode: CodegenMode,
+    loc: Loc,
+    single: bool,
+    scratch: u5,
+    temp: u5,
+) CodegenError!u5 {
     if (floatHome(loc)) |r| return r;
     if (doubleSpill(mode, loc, single)) |at| {
         try code.append(a, enc.ldrD(temp, types.SP, at));
@@ -278,7 +339,16 @@ fn floatOperand(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Func
     return temp;
 }
 
-pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, inst: mir.Inst, held: mir.VReg) CodegenError!void {
+pub fn emitFloat(
+    a: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    f: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    i: u32,
+    inst: mir.Inst,
+    held: mir.VReg,
+) CodegenError!void {
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
     const single = inst.fp.bank == .s;
     // A held operand is already in v0, including in the right-hand position
@@ -286,8 +356,18 @@ pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Fun
     const temp: u5 = @intFromBool(held != .zero and inst.lhs != held);
     const x = inst.fp.left;
     const y = inst.fp.right;
-    const left = if (inst.lhs == held) 0 else if (x.ready) x.reg else try floatOperand(a, code, f, mode, locs[inst.lhs.id()], single, SCR0, if (x.reg != 0) x.reg else temp);
-    const right = if (inst.rhs == .zero or inst.rhs == held) 0 else if (y.ready) y.reg else try floatOperand(a, code, f, mode, locs[inst.rhs.id()], single, SCR1, if (y.reg != 0) y.reg else 1 - temp);
+    const left = if (inst.lhs == held)
+        0
+    else if (x.ready)
+        x.reg
+    else
+        try floatOperand(a, code, f, mode, locs[inst.lhs.id()], single, SCR0, if (x.reg != 0) x.reg else temp);
+    const right = if (inst.rhs == .zero or inst.rhs == held)
+        0
+    else if (y.ready)
+        y.reg
+    else
+        try floatOperand(a, code, f, mode, locs[inst.rhs.id()], single, SCR1, if (y.reg != 0) y.reg else 1 - temp);
     const dst = locs[i];
     const target = floatHome(dst) orelse 0;
     const word = switch (inst.fp.op) {
@@ -316,7 +396,14 @@ fn precisionOf(ty: ssa.IrType) CodegenError!enc.Precision {
     };
 }
 
-pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!void {
+pub fn convert(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    i: u32,
+) CodegenError!void {
     const ops = func.insts.items(.op);
     const lhss = func.insts.items(.lhs);
     const op = ops[i];
@@ -396,11 +483,28 @@ pub const Changed = struct {
         const x = f.insts.get(v);
         const l = constant(f, x.op, x.lhs);
         const r = constant(f, x.op, x.rhs);
-        const ones = std.math.maxInt(u64);
+        const ones = math.maxInt(u64);
         return switch (x.op) {
-            .add => if (r == 1) .{ .of = x.lhs, .how = .more } else if (l == 1) .{ .of = x.rhs, .how = .more } else null,
-            .sub => if (l == 0) .{ .of = x.rhs, .how = .negated } else if (l == ones) .{ .of = x.rhs, .how = .inverse } else if (r == ones) .{ .of = x.lhs, .how = .more } else null,
-            .bit_xor => if (r == ones) .{ .of = x.lhs, .how = .inverse } else if (l == ones) .{ .of = x.rhs, .how = .inverse } else null,
+            .add => if (r == 1)
+                .{ .of = x.lhs, .how = .more }
+            else if (l == 1)
+                .{ .of = x.rhs, .how = .more }
+            else
+                null,
+            .sub => if (l == 0)
+                .{ .of = x.rhs, .how = .negated }
+            else if (l == ones)
+                .{ .of = x.rhs, .how = .inverse }
+            else if (r == ones)
+                .{ .of = x.lhs, .how = .more }
+            else
+                null,
+            .bit_xor => if (r == ones)
+                .{ .of = x.lhs, .how = .inverse }
+            else if (l == ones)
+                .{ .of = x.rhs, .how = .inverse }
+            else
+                null,
             else => null,
         };
     }
@@ -411,9 +515,21 @@ pub const Changed = struct {
     }
 };
 
-/// `folded`: the one of the two values that is computed here, by the select itself. `extrema`: the least and the greatest are one instruction. Returns the condition under which the flags say afterwards
-/// what this asked. Null: they do not.
-pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, extrema: bool, locs: []const Loc, i: u32, asked: types.Asked, folded: ?u32, byte_only: bool) CodegenError!?Cond {
+/// `folded`: the one of the two values that is computed here, by the select itself. `extrema`: the least and the
+/// greatest are one instruction. Returns the condition under which the flags say afterwards what this asked. Null: they
+/// do not.
+pub fn select(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    extrema: bool,
+    locs: []const Loc,
+    i: u32,
+    asked: types.Asked,
+    folded: ?u32,
+    byte_only: bool,
+) CodegenError!?Cond {
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
@@ -421,7 +537,9 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     const rd = dstRegOr(dst, SCR0);
     const t = locs[rhss[i]];
     const f = locs[auxs[i]];
-    if (extrema and asked == .comparison and try extremum(allocator, code, func, locs, i, asked.comparison)) return null;
+    if (extrema and asked == .comparison and try extremum(allocator, code, func, locs, i, asked.comparison)) {
+        return null;
+    }
     const held: ?Cond = switch (asked) {
         .value => null,
         .comparison => |cmp| try flags(allocator, code, func, mode, locs, cmp),
@@ -453,7 +571,7 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
             const tv = func.constValueAt(t.val);
             const fv = func.constValueAt(f.val);
             const value = tv | fv;
-            const mask = value == std.math.maxInt(u64) or (byte_only and value == 0xff);
+            const mask = value == math.maxInt(u64) or (byte_only and value == 0xff);
             if ((tv == 0 or fv == 0) and (mask or value == 1)) {
                 const cc = if (tv == 0) cond.invert() else cond;
                 try code.append(allocator, if (mask) enc.csetm(rd, cc) else enc.cset(rd, cc));
@@ -465,7 +583,7 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
         for ([_]Loc{ t, f }, [_]Loc{ f, t }, [_]Cond{ cond.invert(), cond }) |made, other, cc| {
             if (made.tag != .remat) continue;
             const k = func.constValueAt(made.val);
-            if (k != 1 and k != std.math.maxInt(u64)) continue;
+            if (k != 1 and k != math.maxInt(u64)) continue;
             const r = try emit.emitLoadFromLocZero(allocator, code, func, mode, other, SCR0);
             try code.append(allocator, if (k == 1) enc.csinc(rd, r, XZR, cc) else enc.csinv(rd, r, XZR, cc));
             if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
@@ -494,7 +612,15 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     return held orelse if (mode == .native) .ne else null;
 }
 
-pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, inst: mir.Inst, i: u32) CodegenError!void {
+pub fn shifted(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    locs: []const Loc,
+    inst: mir.Inst,
+    i: u32,
+) CodegenError!void {
     std.debug.assert(mode == .native);
     const k = inst.shift.amount;
     const how = inst.shift.how;
@@ -532,6 +658,7 @@ fn count(p: Pattern, i: u32) ?Unary {
         .trailing => if (c.wide) .ctz else .ctz32,
     } };
 }
+
 fn absolute(p: Pattern, i: u32) ?Unary {
     const cmp = p.l[i];
     if (p.ops[cmp] != .cmp_lt and p.ops[cmp] != .cmp_le) return null;
@@ -580,18 +707,20 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     var kinds: []emit.Scalar = &.{};
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
-        if (op == .bit_and) if (p.narrow(u32, i)) |inner| {
-            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .rev32)) {
-                if (!usedOutside(&lowered.*.?, inner, i)) {
-                    const src = lowered.*.?.insts.items(.lhs)[inner];
-                    lowered.*.?.insts.set(inner, f.insts.get(inner));
-                    kinds[i] = kinds[inner];
-                    kinds[inner] = .ordinary;
-                    lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = src });
+        if (op == .bit_and) {
+            if (p.narrow(u32, i)) |inner| {
+                if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .rev32)) {
+                    if (!usedOutside(&lowered.*.?, inner, i)) {
+                        const src = lowered.*.?.insts.items(.lhs)[inner];
+                        lowered.*.?.insts.set(inner, f.insts.get(inner));
+                        kinds[i] = kinds[inner];
+                        kinds[inner] = .ordinary;
+                        lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = src });
+                    }
+                    continue;
                 }
-                continue;
             }
-        };
+        }
         const match = switch (op) {
             .bit_and => if (p.reverseBits(i, u32)) |src|
                 Unary{ .kind = .rbit32, .src = src }
@@ -680,7 +809,14 @@ fn movableWord(x: ssa.Inst) bool {
     };
 }
 
-fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, locs: []const Loc, i: u32, cmp: u32) !bool {
+fn extremum(
+    a: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    f: *const Function,
+    locs: []const Loc,
+    i: u32,
+    cmp: u32,
+) !bool {
     const signed = switch (f.insts.items(.op)[cmp]) {
         .cmp_lt, .cmp_le => true,
         .cmp_ult, .cmp_ule => false,
@@ -714,8 +850,12 @@ fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function
         if (other.tag == .remat) {
             const k = f.constValueAt(other.val);
             if (signed) {
-                if (std.math.cast(i8, @as(i64, @bitCast(k)))) |imm| break :blk if (min) enc.sminImm(rd, rn, imm) else enc.smaxImm(rd, rn, imm);
-            } else if (std.math.cast(u8, k)) |imm| break :blk if (min) enc.uminImm(rd, rn, imm) else enc.umaxImm(rd, rn, imm);
+                if (math.cast(i8, @as(i64, @bitCast(k)))) |imm| {
+                    break :blk if (min) enc.sminImm(rd, rn, imm) else enc.smaxImm(rd, rn, imm);
+                }
+            } else if (math.cast(u8, k)) |imm| {
+                break :blk if (min) enc.uminImm(rd, rn, imm) else enc.umaxImm(rd, rn, imm);
+            }
         }
         const rm = try emitLoadFromLoc(a, code, f, .native, other, SCR1);
         if (signed) break :blk if (min) enc.smin(rd, rn, rm) else enc.smax(rd, rn, rm);

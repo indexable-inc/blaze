@@ -26,6 +26,7 @@ const IrType = ssa.IrType;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
+const mem = std.mem;
 
 const max_domain: usize = 16;
 
@@ -115,7 +116,8 @@ const EntryEnv = struct {
                 .reinterpret => {
                     const src = env.slot_vals[inst.lhs];
                     if (src != .unknown) {
-                        env.slot_vals[i] = evalUnary(inst.op, f.insts.items(.ty)[inst.lhs], inst.ty, src) catch .unknown;
+                        env.slot_vals[i] = evalUnary(inst.op, f.insts.items(.ty)[inst.lhs], inst.ty, src) catch
+                            .unknown;
                     }
                 },
                 .stack_alloc => if (eligible.get(i)) {
@@ -132,13 +134,19 @@ const EntryEnv = struct {
                     const lv = env.slot_vals[inst.lhs];
                     const rv = env.slot_vals[inst.rhs];
                     if (lv != .unknown and rv != .unknown) {
-                        env.slot_vals[i] = env.interp.binary(inst.op, f.insts.items(.ty)[inst.lhs], lv, rv) catch .unknown;
+                        env.slot_vals[i] = env.interp.binary(inst.op, f.insts.items(.ty)[inst.lhs], lv, rv) catch
+                            .unknown;
                     }
                 },
                 .store8, .store16, .store32, .store64, .store128 => {
                     const root = origin[inst.lhs];
                     if (root == NONE or !eligible.get(root)) continue;
-                    env.interp.store(env.slot_vals[inst.lhs], inst.aux, inst.op.accessWidth(), env.slot_vals[inst.rhs]) catch {
+                    env.interp.store(
+                        env.slot_vals[inst.lhs],
+                        inst.aux,
+                        inst.op.accessWidth(),
+                        env.slot_vals[inst.rhs],
+                    ) catch {
                         // A pointer into the slot may have a value already, so forgetting the slot alone is not enough.
                         if (env.slot_vals[root] == .slot) env.interp.forget(env.slot_vals[root].slot);
                         eligible.clear(root);
@@ -148,7 +156,11 @@ const EntryEnv = struct {
                 },
                 .load8, .load16, .load32, .load64, .load128 => {
                     if (env.slot_vals[inst.lhs] != .unknown) {
-                        env.slot_vals[i] = env.interp.load(env.slot_vals[inst.lhs], inst.rhs, inst.op.accessWidth()) catch .unknown;
+                        env.slot_vals[i] = env.interp.load(
+                            env.slot_vals[inst.lhs],
+                            inst.rhs,
+                            inst.op.accessWidth(),
+                        ) catch .unknown;
                     }
                 },
                 else => {},
@@ -225,7 +237,22 @@ fn evalArgExpr(env: *const EntryEnv, f: *const Function, id: ValueId, dom: *Doma
             };
             return evalArgExpr(env, f, if (cw) inst.rhs else inst.aux, dom, k, depth - 1);
         },
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .udiv, .urem, .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule => {
+        .add,
+        .sub,
+        .mul,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .lsr,
+        .asr,
+        .udiv,
+        .urem,
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_ult,
+        .cmp_ule,
+        => {
             // Check if this instruction itself is a bounded variable we should bind.
             if (boundedRange(f, id)) |cnt| {
                 if (dom.var_id == NONE) {
@@ -252,12 +279,30 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
     if (all_same) return plan.emit(Inst.makeConst(ty, vals[0]));
     // Values on a line are arithmetic. A load costs more, and nothing is known of what it brings.
     const step = vals[1] -% vals[0];
-    if (ty == .u64) for (vals, 0..) |v, k| {
-        if (v != vals[0] +% step *% k) break;
-    } else {
-        const scaled = if (step == 1) k_id else try plan.emit(.{ .op = .mul, .ty = .u64, .lhs = k_id, .rhs = try plan.emit(Inst.makeConst(.u64, step)) });
-        return if (vals[0] == 0) scaled else plan.emit(.{ .op = .add, .ty = .u64, .lhs = scaled, .rhs = try plan.emit(Inst.makeConst(.u64, vals[0])) });
-    };
+    if (ty == .u64) {
+        for (vals, 0..) |v, k| {
+            if (v != vals[0] +% step *% k) break;
+        } else {
+            const scaled = if (step == 1)
+                k_id
+            else
+                try plan.emit(.{
+                    .op = .mul,
+                    .ty = .u64,
+                    .lhs = k_id,
+                    .rhs = try plan.emit(Inst.makeConst(.u64, step)),
+                });
+            return if (vals[0] == 0)
+                scaled
+            else
+                plan.emit(.{
+                    .op = .add,
+                    .ty = .u64,
+                    .lhs = scaled,
+                    .rhs = try plan.emit(Inst.makeConst(.u64, vals[0])),
+                });
+        }
+    }
     if (all_bool and (ty == .u64 or ty == .u32 or ty == .u8 or ty == .i1)) {
         var mask: u64 = 0;
         for (vals, 0..) |v, idx| {
@@ -271,7 +316,7 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
     // Emit a read-only 8-byte aligned lookup table in module.rodata.
     var bytes: [max_domain * 8]u8 = undefined;
     for (vals, 0..) |v, idx| {
-        std.mem.writeInt(u64, bytes[idx * 8 ..][0..8], v, .little);
+        mem.writeInt(u64, bytes[idx * 8 ..][0..8], v, .little);
     }
     const len = vals.len * 8;
     const off = try module.addAlignedRodata(a, bytes[0..len], 8);
@@ -288,8 +333,15 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
 
 fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: usize) !bool {
     const f = &module.functions.items[fn_idx];
-    if (f.machine != null or f.attrs.cold or f.blocks.items.len == 0 or f.blocks.items[0].inst_start != 0 or f.insts.len > 4096) return false;
-    if (std.mem.findScalar(Op, f.insts.items(.op), .call) == null) return false;
+    if (f.machine != null or
+        f.attrs.cold or
+        f.blocks.items.len == 0 or
+        f.blocks.items[0].inst_start != 0 or
+        f.insts.len > 4096)
+    {
+        return false;
+    }
+    if (mem.findScalar(Op, f.insts.items(.op), .call) == null) return false;
 
     const env = try EntryEnv.build(scratch, module, f);
     var plan = Plan{ .a = scratch, .base = f.insts.len };
@@ -304,7 +356,9 @@ fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: us
         const target = auxs[i];
         if (target >= module.functions.items.len or target == fn_idx) continue;
         const callee = &module.functions.items[target];
-        if (callee.machine != null or callee.blocks.items.len == 0 or callee.attrs.noreturn_ or callee.attrs.cold) continue;
+        if (callee.machine != null or callee.blocks.items.len == 0 or callee.attrs.noreturn_ or callee.attrs.cold) {
+            continue;
+        }
         const ty = tys[i];
         const is_pair = ty == .pair64;
         if (!is_pair and !ty.isInt() and !ty.isFloat()) continue;
@@ -455,7 +509,12 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
     db.switchToBlock(try db.createBlock());
     const x = try db.param(0);
     const tab = try db.stackAlloc(64, 8);
-    const strs = [_]struct { off: u32, len: u64 }{ .{ .off = s0, .len = 2 }, .{ .off = s1, .len = 3 }, .{ .off = s2, .len = 3 }, .{ .off = s3, .len = 4 } };
+    const strs = [_]struct { off: u32, len: u64 }{
+        .{ .off = s0, .len = 2 },
+        .{ .off = s1, .len = 3 },
+        .{ .off = s2, .len = 3 },
+        .{ .off = s3, .len = 4 },
+    };
     for (strs, 0..) |st, si| {
         const p_val = try db.strPtr(st.off, @intCast(st.len));
         try db.store64(tab, p_val, @intCast(si * 16));
@@ -473,7 +532,7 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
     try ssa.validateModule(a, &m);
     const caller = &m.functions.items[caller_id];
     // Call is gone and replaced by bitmask 0b0101 (= 5) >> k & 1!
-    try t.expect(std.mem.findScalar(Op, caller.insts.items(.op), .call) == null);
+    try t.expect(mem.findScalar(Op, caller.insts.items(.op), .call) == null);
     var found_mask = false;
     for (caller.insts.items(.op), 0..) |op, i| {
         if (op == .const_u64 and caller.constValueAt(i) == 0b0101) found_mask = true;
@@ -500,7 +559,7 @@ test "peval makes values on a line by arithmetic and no table" {
         try t.expectEqual(1, try runModule(a, &m, null));
         try ssa.validateModule(a, &m);
         const ops = m.functions.items[id].insts.items(.op);
-        for ([_]Op{ .call, .str_ptr, .load64 }) |op| try t.expectEqual(null, std.mem.findScalar(Op, ops, op));
+        for ([_]Op{ .call, .str_ptr, .load64 }) |op| try t.expectEqual(null, mem.findScalar(Op, ops, op));
         for ([_]u64{ 0, 9, 10, 23 }) |x| {
             var run: Interp = .init(a, &m, .{});
             try t.expectEqual(line[0] +% line[1] *% (x % 10), (try run.call(@intCast(id), &.{.{ .word = x }})).word);
@@ -537,6 +596,6 @@ test "peval leaves a call whose table is not what the load reads" {
 
         const f = &m.functions.items[caller];
         try t.expectEqual(@as(u32, @intFromBool(change == .same)), try runModule(a, &m, null));
-        try t.expectEqual(change != .same, std.mem.findScalar(Op, f.insts.items(.op), .call) != null);
+        try t.expectEqual(change != .same, mem.findScalar(Op, f.insts.items(.op), .call) != null);
     }
 }

@@ -7,6 +7,8 @@ const std = @import("std");
 const Linkage = std.zig.llvm.Builder.Linkage;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 /// Codes and field places from LLVM's bitcode format, after the code of the record.
 const block = struct {
@@ -28,9 +30,58 @@ const constant = struct {
     const aggregate = 7;
     const block_address = 21;
 };
-const VariableField = enum(u8) { name, name_len, type, is_const, init, linkage, alignment, section, visibility, thread_local, unnamed_addr, externally_initialized, dll, comdat, attributes, preemption };
-const FunctionField = enum(u8) { name, name_len, type, call_conv, is_proto, linkage, attributes, alignment, section, visibility, gc, unnamed_addr, prologue, dll, comdat, prefix, personality, preemption, addr_space };
-const AliasField = enum(u8) { name, name_len, type, addr_space, aliasee, linkage, visibility, dll, thread_local, unnamed_addr, preemption };
+const VariableField = enum(u8) {
+    name,
+    name_len,
+    type,
+    is_const,
+    init,
+    linkage,
+    alignment,
+    section,
+    visibility,
+    thread_local,
+    unnamed_addr,
+    externally_initialized,
+    dll,
+    comdat,
+    attributes,
+    preemption,
+};
+const FunctionField = enum(u8) {
+    name,
+    name_len,
+    type,
+    call_conv,
+    is_proto,
+    linkage,
+    attributes,
+    alignment,
+    section,
+    visibility,
+    gc,
+    unnamed_addr,
+    prologue,
+    dll,
+    comdat,
+    prefix,
+    personality,
+    preemption,
+    addr_space,
+};
+const AliasField = enum(u8) {
+    name,
+    name_len,
+    type,
+    addr_space,
+    aliasee,
+    linkage,
+    visibility,
+    dll,
+    thread_local,
+    unnamed_addr,
+    preemption,
+};
 const hidden = 1;
 const dso_local = 1;
 
@@ -43,11 +94,12 @@ const Cursor = struct {
         var out: u64 = 0;
         for (0..n) |i| {
             const at = c.bit + i;
-            out |= @as(u64, std.mem.littleToNative(u32, c.words[at / 32]) >> @intCast(at % 32) & 1) << @intCast(i);
+            out |= @as(u64, mem.littleToNative(u32, c.words[at / 32]) >> @intCast(at % 32) & 1) << @intCast(i);
         }
         c.bit += n;
         return out;
     }
+
     fn vbr(c: *Cursor, n: usize) !u64 {
         var out: u64 = 0;
         var shift: usize = 0;
@@ -59,14 +111,16 @@ const Cursor = struct {
             if (chunk & top == 0) return out;
         }
     }
+
     fn set(c: *Cursor, at: usize, n: usize, value: u64) void {
         for (0..n) |i| {
             const bit = at + i;
-            const mask = std.mem.nativeToLittle(u32, @as(u32, 1) << @intCast(bit % 32));
+            const mask = mem.nativeToLittle(u32, @as(u32, 1) << @intCast(bit % 32));
             const word = &c.words[bit / 32];
             word.* = if (value >> @intCast(i) & 1 == 1) word.* | mask else word.* & ~mask;
         }
     }
+
     /// A zero as long as the number that is there.
     fn clearVbr(c: *Cursor, f: Field) void {
         var at = f.bit;
@@ -75,8 +129,9 @@ const Cursor = struct {
             if (at + f.chunk < f.end) c.set(at + f.chunk - 1, 1, 1);
         }
     }
+
     fn alignWord(c: *Cursor) void {
-        c.bit = std.mem.alignForward(usize, c.bit, 32);
+        c.bit = mem.alignForward(usize, c.bit, 32);
     }
 };
 
@@ -128,7 +183,11 @@ const Symbol = struct {
     }
 
     fn set(s: Symbol, c: *Cursor, linkage: Linkage) !void {
-        for ([_]Field{ s.linkage, s.visibility, s.preemption }, [_]u64{ @backingInt(linkage), hidden, dso_local }) |f, value| {
+        for ([_]Field{
+            s.linkage,
+            s.visibility,
+            s.preemption,
+        }, [_]u64{ @backingInt(linkage), hidden, dso_local }) |f, value| {
             if (f.width == 0) return error.UnsupportedSymbolField;
             c.set(f.bit, f.width, value);
         }
@@ -146,9 +205,9 @@ const Module = struct {
     fn parse(a: A, words: []align(1) u32) !Module {
         var c = Cursor{ .words = words };
         if (try c.get(32) != 0xdec04342) return error.NotBitcode;
-        var symbols: std.ArrayList(Symbol) = .empty;
-        var assembly: std.ArrayList(Field) = .empty;
-        var bodies: std.ArrayList([2]usize) = .empty;
+        var symbols: ArrayList(Symbol) = .empty;
+        var assembly: ArrayList(Field) = .empty;
+        var bodies: ArrayList([2]usize) = .empty;
         // The function that a constant is a block address of, by the number of the constant.
         var blocks: std.AutoHashMapUnmanaged(u64, u64) = .empty;
         var length: ?usize = null;
@@ -192,7 +251,12 @@ const Module = struct {
                 to.everywhere = true;
             },
         };
-        return .{ .words = words, .length = length orelse return error.NoModule, .symbols = symbols.items, .assembly = assembly.items };
+        return .{
+            .words = words,
+            .length = length orelse return error.NoModule,
+            .symbols = symbols.items,
+            .assembly = assembly.items,
+        };
     }
 
     const Block = struct { id: u64, width: usize, start: usize, body: usize, end: usize };
@@ -207,13 +271,30 @@ const Module = struct {
         const len = try c.get(32);
         const body = c.bit / 32;
         if (len > c.words.len - body) return error.TruncatedBitcode;
-        return .{ .id = id, .width = @intCast(inner), .start = start, .body = body, .end = body + @as(usize, @intCast(len)) };
+        return .{
+            .id = id,
+            .width = @intCast(inner),
+            .start = start,
+            .body = body,
+            .end = body + @as(usize, @intCast(len)),
+        };
     }
 
-    fn readModule(a: A, c: *Cursor, module: Block, symbols: *std.ArrayList(Symbol), assembly: *std.ArrayList(Field), bodies: *std.ArrayList([2]usize), blocks: *std.AutoHashMapUnmanaged(u64, u64)) !void {
+    fn readModule(
+        a: A,
+        c: *Cursor,
+        module: Block,
+        symbols: *ArrayList(Symbol),
+        assembly: *ArrayList(Field),
+        bodies: *ArrayList([2]usize),
+        blocks: *std.AutoHashMapUnmanaged(u64, u64),
+    ) !void {
         var records = Records{ .a = a, .c = c, .width = module.width };
         while (try records.next()) |item| switch (item) {
-            .record => |fields| if (fields[0].value == record.assembly) try assembly.appendSlice(a, fields[1..]) else try addSymbol(a, fields[0].value, fields[1..], symbols),
+            .record => |fields| if (fields[0].value == record.assembly)
+                try assembly.appendSlice(a, fields[1..])
+            else
+                try addSymbol(a, fields[0].value, fields[1..], symbols),
             .block => |b| {
                 switch (b.id) {
                     block.function => {
@@ -229,7 +310,13 @@ const Module = struct {
         };
     }
 
-    fn readConstants(a: A, c: *Cursor, constants: Block, symbols: []const Symbol, blocks: *std.AutoHashMapUnmanaged(u64, u64)) !void {
+    fn readConstants(
+        a: A,
+        c: *Cursor,
+        constants: Block,
+        symbols: []const Symbol,
+        blocks: *std.AutoHashMapUnmanaged(u64, u64),
+    ) !void {
         var records = Records{ .a = a, .c = c, .width = constants.width };
         var id: u64 = symbols.len;
         while (try records.next()) |item| switch (item) {
@@ -257,8 +344,8 @@ const Module = struct {
         a: A,
         c: *Cursor,
         width: usize,
-        abbrevs: std.ArrayList([]const Op) = .empty,
-        fields: std.ArrayList(Field) = .empty,
+        abbrevs: ArrayList([]const Op) = .empty,
+        fields: ArrayList(Field) = .empty,
 
         /// The first field of a record is its code. The caller moves past a block.
         fn next(r: *Records) !?union(enum) { record: []const Field, block: Block } {
@@ -273,16 +360,22 @@ const Module = struct {
                         return .{ .block = try enter(c, r.width) };
                     },
                     2 => {
-                        var ops: std.ArrayList(Op) = .empty;
+                        var ops: ArrayList(Op) = .empty;
                         const n = try c.vbr(5);
-                        while (ops.items.len < n) try ops.append(r.a, if (try c.get(1) == 1) .{ .literal = try c.vbr(8) } else switch (try c.get(3)) {
-                            1 => .{ .fixed = std.math.cast(u8, try c.vbr(5)) orelse return error.InvalidBitcode },
-                            2 => .{ .vbr = std.math.cast(u8, try c.vbr(5)) orelse return error.InvalidBitcode },
-                            3 => .array,
-                            4 => .char6,
-                            5 => .blob,
-                            else => return error.InvalidBitcode,
-                        });
+                        while (ops.items.len < n) {
+                            try ops.append(
+                                r.a,
+                                if (try c.get(1) == 1) .{ .literal = try c.vbr(8) } else switch (try c.get(3)) {
+                                    1 => .{ .fixed = std.math.cast(u8, try c.vbr(5)) orelse
+                                        return error.InvalidBitcode },
+                                    2 => .{ .vbr = std.math.cast(u8, try c.vbr(5)) orelse return error.InvalidBitcode },
+                                    3 => .array,
+                                    4 => .char6,
+                                    5 => .blob,
+                                    else => return error.InvalidBitcode,
+                                },
+                            );
+                        }
                         try r.abbrevs.append(r.a, ops.items);
                     },
                     3 => {
@@ -298,7 +391,9 @@ const Module = struct {
                         for (ops, 0..) |op, i| switch (op) {
                             .array => {
                                 if (i + 2 != ops.len) return error.InvalidBitcode;
-                                for (0..@intCast(try c.vbr(6))) |_| try r.fields.append(r.a, try readScalar(c, ops[i + 1]));
+                                for (0..@intCast(try c.vbr(6))) |_| {
+                                    try r.fields.append(r.a, try readScalar(c, ops[i + 1]));
+                                }
                                 break;
                             },
                             .blob => return error.UnsupportedBlob,
@@ -313,18 +408,43 @@ const Module = struct {
     };
 
     /// Every symbol, since values are numbered in their order.
-    fn addSymbol(a: A, code: u64, fields: []const Field, symbols: *std.ArrayList(Symbol)) !void {
+    fn addSymbol(a: A, code: u64, fields: []const Field, symbols: *ArrayList(Symbol)) !void {
         const f = Fields{ .all = fields };
         switch (code) {
-            record.function => try symbols.append(a, .{ .kind = .function, .name = try f.name(FunctionField), .linkage = f.get(FunctionField.linkage), .visibility = f.get(FunctionField.visibility), .preemption = f.get(FunctionField.preemption), .is_proto = f.get(FunctionField.is_proto) }),
+            record.function => try symbols.append(a, .{
+                .kind = .function,
+                .name = try f.name(FunctionField),
+                .linkage = f.get(FunctionField.linkage),
+                .visibility = f.get(FunctionField.visibility),
+                .preemption = f.get(FunctionField.preemption),
+                .is_proto = f.get(FunctionField.is_proto),
+            }),
             record.variable => {
-                const s: Symbol = .{ .kind = .variable, .name = try f.name(VariableField), .linkage = f.get(VariableField.linkage), .visibility = f.get(VariableField.visibility), .preemption = f.get(VariableField.preemption), .init = f.get(VariableField.init) };
+                const s: Symbol = .{
+                    .kind = .variable,
+                    .name = try f.name(VariableField),
+                    .linkage = f.get(VariableField.linkage),
+                    .visibility = f.get(VariableField.visibility),
+                    .preemption = f.get(VariableField.preemption),
+                    .init = f.get(VariableField.init),
+                };
                 // Each part has its own copy, which nobody may notice.
-                if (s.name[1] == 0 and (f.get(VariableField.is_const).value & 1 == 0 or f.get(VariableField.unnamed_addr).value != 1)) return error.UnsupportedVariableWithoutName;
+                if (s.name[1] == 0 and
+                    (f.get(VariableField.is_const).value & 1 == 0 or f.get(VariableField.unnamed_addr).value != 1))
+                {
+                    return error.UnsupportedVariableWithoutName;
+                }
                 try symbols.append(a, s);
             },
             record.alias => {
-                const s: Symbol = .{ .kind = .alias, .name = try f.name(AliasField), .linkage = f.get(AliasField.linkage), .visibility = f.get(AliasField.visibility), .preemption = f.get(AliasField.preemption), .beside = @intCast(f.get(AliasField.aliasee).value) };
+                const s: Symbol = .{
+                    .kind = .alias,
+                    .name = try f.name(AliasField),
+                    .linkage = f.get(AliasField.linkage),
+                    .visibility = f.get(AliasField.visibility),
+                    .preemption = f.get(AliasField.preemption),
+                    .beside = @intCast(f.get(AliasField.aliasee).value),
+                };
                 // Functions and variables come before.
                 if (s.beside.? >= symbols.items.len) return error.UnsupportedAlias;
                 try symbols.append(a, s);
@@ -340,6 +460,7 @@ const Module = struct {
             if (f.all.len != @typeInfo(Names).@"enum".field_names.len) return error.InvalidBitcode;
             return .{ f.get(Names.name).value, f.get(Names.name_len).value };
         }
+
         fn get(f: Fields, field: anytype) Field {
             return f.all[@backingInt(field)];
         }
@@ -354,9 +475,11 @@ const Module = struct {
             s.owner = @min(parts - 1, before * parts / @max(total, 1));
             before += s.to - s.from;
         }
-        for (m.symbols) |*s| if (s.beside) |of| {
-            s.owner = m.symbols[of].owner;
-        };
+        for (m.symbols) |*s| {
+            if (s.beside) |of| {
+                s.owner = m.symbols[of].owner;
+            }
+        }
     }
 
     /// `inlined`: bodies up to this many words are in every part, for inlining only.
@@ -364,12 +487,14 @@ const Module = struct {
         const words = try a.alloc(u32, m.words.len);
         @memcpy(words, m.words);
         var c = Cursor{ .words = words };
-        var out: std.ArrayList(u32) = try .initCapacity(a, words.len);
+        var out: ArrayList(u32) = try .initCapacity(a, words.len);
         var from: usize = 0;
-        if (index != 0) for (m.assembly) |char| {
-            if (char.width != 8) return error.UnsupportedAssembly;
-            c.set(char.bit, char.width, ' ');
-        };
+        if (index != 0) {
+            for (m.assembly) |char| {
+                if (char.width != 8) return error.UnsupportedAssembly;
+                c.set(char.bit, char.width, ' ');
+            }
+        }
         for (m.symbols) |s| {
             if (!s.defined()) continue;
             const linkage: Linkage = @fromBackingInt(@intCast(s.linkage.value));
@@ -377,7 +502,14 @@ const Module = struct {
             switch (linkage) {
                 .private, .internal => {},
                 .external, .weak_odr => if (mine) continue,
-                .weak, .linkonce, .linkonce_odr, .available_externally, .appending, .common, .extern_weak => return error.UnsupportedLinkage,
+                .weak,
+                .linkonce,
+                .linkonce_odr,
+                .available_externally,
+                .appending,
+                .common,
+                .extern_weak,
+                => return error.UnsupportedLinkage,
             }
             if (mine) {
                 // Nothing outside its function names a table of blocks.
@@ -396,8 +528,8 @@ const Module = struct {
         }
         const dropped = from - out.items.len;
         out.appendSliceAssumeCapacity(words[from..]);
-        const length = std.mem.littleToNative(u32, out.items[m.length]);
-        out.items[m.length] = std.mem.nativeToLittle(u32, length - @as(u32, @intCast(dropped)));
+        const length = mem.littleToNative(u32, out.items[m.length]);
+        out.items[m.length] = mem.nativeToLittle(u32, length - @as(u32, @intCast(dropped)));
         return out.items;
     }
 };
@@ -410,9 +542,9 @@ pub fn main(init: std.process.Init) !void {
     var parts: usize = 0;
     var inlined: usize = 0;
     for (args[3..]) |arg| {
-        if (std.mem.startsWith(u8, arg, "--parts=")) {
+        if (mem.startsWith(u8, arg, "--parts=")) {
             parts = try std.fmt.parseInt(usize, arg["--parts=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "--inline=")) {
+        } else if (mem.startsWith(u8, arg, "--inline=")) {
             inlined = try std.fmt.parseInt(usize, arg["--inline=".len..], 10);
         } else return error.UnknownArgument;
     }
@@ -420,12 +552,15 @@ pub fn main(init: std.process.Init) !void {
     const cwd = std.Io.Dir.cwd();
     const bytes = try cwd.readFileAlloc(io, args[1], a, .limited(1 << 30));
     if (bytes.len % 4 != 0) return error.NotBitcode;
-    const m = try Module.parse(a, std.mem.bytesAsSlice(u32, bytes));
+    const m = try Module.parse(a, mem.bytesAsSlice(u32, bytes));
     m.share(parts);
     try cwd.createDirPath(io, args[2]);
     for (0..parts) |i| {
         const words = try m.part(a, i, inlined);
-        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{d}.bc", .{ args[2], i }), .data = std.mem.sliceAsBytes(words) });
+        try cwd.writeFile(io, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/{d}.bc", .{ args[2], i }),
+            .data = mem.sliceAsBytes(words),
+        });
     }
 }
 
@@ -451,24 +586,36 @@ test "each part has its own bodies, and numbers stay in place" {
     const v = try b.addVariable(try b.strtabString("count"), .i32, .default);
     try v.setInitializer(try b.intConst(.i32, 7), &b);
     v.ptrConst(&b).global.setLinkage(.internal, &b);
-    const words = try a.dupe(u32, try b.toBitcode(a, .{ .name = "t", .version = .{ .major = 0, .minor = 1, .patch = 0 } }));
+    const words = try a.dupe(
+        u32,
+        try b.toBitcode(a, .{ .name = "t", .version = .{ .major = 0, .minor = 1, .patch = 0 } }),
+    );
     const m = try Module.parse(a, words);
     try t.expectEqual(4, m.symbols.len);
     m.share(2);
-    try t.expectEqualSlices(usize, &.{ 0, 0, 0, 1 }, &.{ m.symbols[0].owner, m.symbols[1].owner, m.symbols[2].owner, 1 });
+    try t.expectEqualSlices(
+        usize,
+        &.{ 0, 0, 0, 1 },
+        &.{ m.symbols[0].owner, m.symbols[1].owner, m.symbols[2].owner, 1 },
+    );
     m.symbols[3].owner = 1;
-    for (0..2) |i| for ([_]usize{ 0, 1 << 20 }) |inlined| {
-        const part = try Module.parse(a, @constCast(try m.part(a, i, inlined)));
-        try t.expect(inlined == 0 or part.words.len == words.len);
-        for (m.symbols, part.symbols) |old, new| {
-            const mine = old.owner == i;
-            const copied = old.kind == .variable or inlined != 0;
-            try t.expectEqualSlices(u64, &old.name, &new.name);
-            try t.expectEqual(@as(u64, @backingInt(@as(Linkage, if (mine or !copied) .external else .available_externally))), new.linkage.value);
-            try t.expectEqual(hidden, new.visibility.value);
-            try t.expectEqual(old.defined() and (mine or copied), new.defined());
+    for (0..2) |i| {
+        for ([_]usize{ 0, 1 << 20 }) |inlined| {
+            const part = try Module.parse(a, @constCast(try m.part(a, i, inlined)));
+            try t.expect(inlined == 0 or part.words.len == words.len);
+            for (m.symbols, part.symbols) |old, new| {
+                const mine = old.owner == i;
+                const copied = old.kind == .variable or inlined != 0;
+                try t.expectEqualSlices(u64, &old.name, &new.name);
+                try t.expectEqual(
+                    @as(u64, @backingInt(@as(Linkage, if (mine or !copied) .external else .available_externally))),
+                    new.linkage.value,
+                );
+                try t.expectEqual(hidden, new.visibility.value);
+                try t.expectEqual(old.defined() and (mine or copied), new.defined());
+            }
         }
-    };
+    }
     // Truncated anywhere: an error, never a read past the end.
     for (1..words.len) |n| try t.expect(std.meta.isError(Module.parse(a, words[0..n])));
 }

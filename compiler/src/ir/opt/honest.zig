@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ssa = @import("../ssa/mod.zig");
 const F = ssa.Function;
+const mem = std.mem;
 
 const checks = builtin.mode == .debug or builtin.is_test;
 
@@ -31,16 +32,16 @@ pub const Before = struct {
 /// Of what the instructions and blocks say. What no instruction reaches in the side tables is not part of it.
 fn digest(f: *const F) u64 {
     var h: std.hash.Wyhash = .init(0);
-    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |column| h.update(std.mem.sliceAsBytes(f.insts.items(column)));
+    inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |column| h.update(mem.sliceAsBytes(f.insts.items(column)));
     for (f.insts.items(.op), 0..) |op, i| switch (op.operands()) {
-        .arguments, .indirect => h.update(std.mem.sliceAsBytes(f.callArgsOf(i))),
-        else => if (op == .phi) h.update(std.mem.sliceAsBytes(f.phiArgsOf(i))),
+        .arguments, .indirect => h.update(mem.sliceAsBytes(f.callArgsOf(i))),
+        else => if (op == .phi) h.update(mem.sliceAsBytes(f.phiArgsOf(i))),
     };
     for (f.blocks.items, 0..) |b, i| {
-        h.update(std.mem.asBytes(&[_]u32{ b.inst_start, b.inst_end, b.preds_len }));
-        h.update(std.mem.sliceAsBytes(f.predsOf(@intCast(i))));
+        h.update(mem.asBytes(&[_]u32{ b.inst_start, b.inst_end, b.preds_len }));
+        h.update(mem.sliceAsBytes(f.predsOf(@intCast(i))));
     }
-    h.update(std.mem.asBytes(&f.param_noalias_mask));
+    h.update(mem.asBytes(&f.param_noalias_mask));
     return h.final();
 }
 
@@ -70,11 +71,15 @@ test "a pass that hides a change is found, whether it is in an instruction, a ph
         var g = try f.clone(a);
         switch (what) {
             0 => g.insts.items(.aux)[1] = 1,
-            1 => std.mem.swap(ssa.ValueId, &g.phi_incomings.items[0].value, &g.phi_incomings.items[1].value),
+            1 => mem.swap(ssa.ValueId, &g.phi_incomings.items[0].value, &g.phi_incomings.items[1].value),
             else => g.blocks.items[exit].preds_len -= 1,
         }
         // An edge that is missing on one side makes it no function at all.
-        if (what == 2) try t.expectError(error.BrokenFunction, before.check(&g, "honest", true)) else try before.check(&g, "honest", true);
+        if (what == 2) {
+            try t.expectError(error.BrokenFunction, before.check(&g, "honest", true));
+        } else {
+            try before.check(&g, "honest", true);
+        }
         try t.expect(before.digest != digest(&g));
     }
 }

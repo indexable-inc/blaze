@@ -8,6 +8,7 @@ const Def = ids.Def;
 const SelfKey = query.SelfKey;
 const Shape = @import("../types/match.zig").Shape;
 const Reads = @import("../types/reads.zig").Reads;
+const ArrayList = std.ArrayList;
 const impl_topic = @backingInt(@import("../types/cache.zig").Topic.impl);
 const A = std.mem.Allocator;
 
@@ -110,7 +111,7 @@ pub const Index = struct {
     ranges: IdMap(Key, Range) = .empty,
     defs: []const Def = &.{},
     shapes: Shapes = &.{},
-    unplaced: std.ArrayList(Def) = .empty,
+    unplaced: ArrayList(Def) = .empty,
 
     pub fn build(self: *Index, q: anytype, defs: []const Def) query.Error!void {
         var scratch = std.heap.ArenaAllocator.init(q.types.allocator());
@@ -118,57 +119,98 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         b.index.base = self.base;
         if (self.base) |base| try b.index.unplaced.appendSlice(q.a, base.unplaced.items);
-        for (defs) |d| if (d != Def.none) switch (q.kind(d)) {
-            .impl => {
-                const path = q.node(d).item_impl.trait;
-                var tr = Def.none;
-                if (path != .none) {
-                    if (q.path(d, path)) |p| {
-                        // The names step has the fault, which can be the want of a script's output.
-                        if (p.res == .err) {
-                            try b.refuse(q.report(d, .blocked, "refused name"), d);
+        for (defs) |d| {
+            if (d != Def.none) switch (q.kind(d)) {
+                .impl => {
+                    const path = q.node(d).item_impl.trait;
+                    var tr = Def.none;
+                    if (path != .none) {
+                        if (q.path(d, path)) |p| {
+                            // The names step has the fault, which can be the want of a script's output.
+                            if (p.res == .err) {
+                                try b.refuse(q.report(d, .blocked, "refused name"), d);
+                                continue;
+                            }
+                            if (p.unresolved == 0 and
+                                p.res == .def and
+                                (q.kind(p.res.def) == .trait or q.kind(p.res.def) == .trait_alias))
+                            {
+                                tr = p.res.def;
+                            }
+                        }
+                        if (tr == Def.none) {
+                            try b.reject(q, d, "unresolved impl trait");
                             continue;
                         }
-                        if (p.unresolved == 0 and p.res == .def and (q.kind(p.res.def) == .trait or q.kind(p.res.def) == .trait_alias)) tr = p.res.def;
                     }
-                    if (tr == Def.none) {
-                        try b.reject(q, d, "unresolved impl trait");
+                    // A failed self type may match any receiver for this trait.
+                    var reported = false;
+                    const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
+                        error.OutOfMemory, error.GapTermSpace => return err,
+                        error.Reported => blk: {
+                            reported = true;
+                            break :blk .any;
+                        },
+                        error.Cycle => .any,
+                    };
+                    if (tr == Def.none and k == .any) {
+                        if (reported) {
+                            try b.refuse(error.Reported, d);
+                        } else {
+                            try b.reject(q, d, "unresolved inherent impl self type");
+                        }
+                        for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                         continue;
                     }
-                }
-                // A failed self type may match any receiver for this trait.
-                var reported = false;
-                const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
-                    error.OutOfMemory, error.GapTermSpace => return err,
-                    error.Reported => blk: {
-                        reported = true;
-                        break :blk .any;
-                    },
-                    error.Cycle => .any,
-                };
-                if (tr == Def.none and k == .any) {
-                    if (reported) try b.refuse(error.Reported, d) else try b.reject(q, d, "unresolved inherent impl self type");
-                    for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
-                    continue;
-                }
-                try b.add(.keyed(tr, k), d);
-                try b.add(.all(tr), d);
-                if (tr == Def.none) for (q.children(d)) |item| {
-                    if (q.name(item) == .empty) continue;
-                    try b.add(.own(k, q.name(item)), item);
-                    try b.add(.own(.any, q.name(item)), item);
-                };
-            },
-            .trait => {
-                for (try @import("data.zig").members(q, d, .associated)) |item| try b.add(.member(q.name(item)), d);
-            },
-            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait_alias, .type_alias, .foreign_type, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .use, .extern_crate, .foreign_mod, .global_asm, .macro => {},
-        };
+                    try b.add(.keyed(tr, k), d);
+                    try b.add(.all(tr), d);
+                    if (tr == Def.none) {
+                        for (q.children(d)) |item| {
+                            if (q.name(item) == .empty) continue;
+                            try b.add(.own(k, q.name(item)), item);
+                            try b.add(.own(.any, q.name(item)), item);
+                        }
+                    }
+                },
+                .trait => {
+                    for (try @import("data.zig").members(q, d, .associated)) |item| try b.add(.member(q.name(item)), d);
+                },
+                .module,
+                .struct_,
+                .union_,
+                .enum_,
+                .variant,
+                .constructor,
+                .trait_alias,
+                .type_alias,
+                .foreign_type,
+                .fn_,
+                .const_,
+                .static,
+                .assoc_type,
+                .assoc_fn,
+                .assoc_const,
+                .field,
+                .param_type,
+                .param_const,
+                .param_lifetime,
+                .closure,
+                .anon_const,
+                .opaque_type,
+                .param_impl,
+                .use,
+                .extern_crate,
+                .foreign_mod,
+                .global_asm,
+                .macro,
+                => {},
+            };
+        }
         self.* = try b.finish();
     }
 
-    /// New items of inherent impls that are here, and their names. No other item of the crates here is called so. Gives the
-    /// keys that say something else now, or null where an impl of `items` is not found by its type.
+    /// New items of inherent impls that are here, and their names. No other item of the crates here is called so. Gives
+    /// the keys that say something else now, or null where an impl of `items` is not found by its type.
     pub fn extend(self: *Index, a: A, items: []const New) A.Error!?[]const Key {
         if (items.len == 0) return &.{};
         const homes = try a.alloc(?Key, items.len);
@@ -178,24 +220,30 @@ pub const Index = struct {
             const k = e.key_ptr.*;
             // Those of the index's own come after `SelfKey`'s.
             if (k.owner != Def.none.raw() or k.name != .empty or k.tag >= Key.all(.none).tag) continue;
-            for (self.defs[e.value_ptr.start..][0..e.value_ptr.len]) |d| for (items, homes) |x, *home| if (x.impl == d) {
-                home.* = k;
-            };
+            for (self.defs[e.value_ptr.start..][0..e.value_ptr.len]) |d| {
+                for (items, homes) |x, *home| {
+                    if (x.impl == d) {
+                        home.* = k;
+                    }
+                }
+            }
         }
-        var defs: std.ArrayList(Def) = .empty;
+        var defs: ArrayList(Def) = .empty;
         try defs.appendSlice(a, self.defs);
         const keys = try a.alloc(Key, 2 * items.len);
-        for (items, homes, 0..) |x, home, i| for ([_]Key{ home orelse return null, .all(.none) }, keys[2 * i ..][0..2]) |k, *key| {
-            key.* = k;
-            key.name = x.name;
-            const start: u32 = @intCast(defs.items.len);
-            // An earlier one of `items` is only in `defs`.
-            if (self.ranges.get(key.*)) |r| {
-                for (0..r.len) |n| try defs.append(a, defs.items[r.start + n]);
-            } else if (self.base) |base| try defs.appendSlice(a, base.get(key.*));
-            try defs.append(a, x.item);
-            try self.ranges.put(a, key.*, .{ .start = start, .len = @intCast(defs.items.len - start) });
-        };
+        for (items, homes, 0..) |x, home, i| {
+            for ([_]Key{ home orelse return null, .all(.none) }, keys[2 * i ..][0..2]) |k, *key| {
+                key.* = k;
+                key.name = x.name;
+                const start: u32 = @intCast(defs.items.len);
+                // An earlier one of `items` is only in `defs`.
+                if (self.ranges.get(key.*)) |r| {
+                    for (0..r.len) |n| try defs.append(a, defs.items[r.start + n]);
+                } else if (self.base) |base| try defs.appendSlice(a, base.get(key.*));
+                try defs.append(a, x.item);
+                try self.ranges.put(a, key.*, .{ .start = start, .len = @intCast(defs.items.len - start) });
+            }
+        }
         const shapes = try a.alloc(std.atomic.Value(u64), defs.items.len);
         @memcpy(shapes[0..self.shapes.len], self.shapes);
         // Only an impl has one.
@@ -208,7 +256,7 @@ pub const Index = struct {
     /// Takes out what is `gone`, and puts in the impls and traits among `added`. Gives the keys that say something else
     /// now, or null where one of these has no place.
     pub fn renew(self: *Index, q: anytype, gone: []const Def, added: []const Def) query.Error!?[]const Key {
-        var keys: std.ArrayList(Key) = .empty;
+        var keys: ArrayList(Key) = .empty;
         const indexed = struct {
             fn any(w: @TypeOf(q), list: []const Def) bool {
                 return for (list) |d| {
@@ -225,11 +273,13 @@ pub const Index = struct {
             while (it.next()) |e| {
                 const range = e.value_ptr;
                 var kept: u32 = 0;
-                for (range.start..range.start + range.len) |i| if (!without.contains(defs[i])) {
-                    defs[range.start + kept] = defs[i];
-                    self.shapes[range.start + kept].store(self.shapes[i].load(.monotonic), .monotonic);
-                    kept += 1;
-                };
+                for (range.start..range.start + range.len) |i| {
+                    if (!without.contains(defs[i])) {
+                        defs[range.start + kept] = defs[i];
+                        self.shapes[range.start + kept].store(self.shapes[i].load(.monotonic), .monotonic);
+                        kept += 1;
+                    }
+                }
                 if (kept == range.len) continue;
                 range.len = kept;
                 try keys.append(q.a, e.key_ptr.*);
@@ -293,13 +343,14 @@ const Builder = struct {
     a: A,
     scratch: A,
     index: Index = .{},
-    links: std.ArrayList(Link) = .empty,
+    links: ArrayList(Link) = .empty,
 
     const Link = struct { prev: u32, def: Def };
 
     fn reject(b: *Builder, q: anytype, d: Def, reason: []const u8) A.Error!void {
         return b.refuse(q.fail(d, reason), d);
     }
+
     /// `said` is what the report of why gave.
     fn refuse(b: *Builder, said: anyerror, d: Def) A.Error!void {
         try b.index.unplaced.append(b.a, d);
@@ -316,6 +367,7 @@ const Builder = struct {
         }
         return b.appendDef(r, d);
     }
+
     fn appendDef(b: *Builder, r: *Range, d: Def) A.Error!void {
         // A trait can declare the same spelling in two namespaces.
         if (r.len != 0 and b.links.items[r.start].def == d) return;

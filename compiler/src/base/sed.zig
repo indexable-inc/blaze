@@ -7,6 +7,11 @@ const Tool = tool.Tool;
 const S = tool.S;
 const Error = tool.Error;
 const eql = tool.eql;
+const ArrayList = std.ArrayList;
+const ascii = std.ascii;
+const mem = std.mem;
+
+const blanks = " \t";
 
 const Address = union(enum) { line: usize, last, re: ?regex.Regex, step: [2]usize, more: usize };
 
@@ -35,8 +40,8 @@ const Parser = struct {
     text: S,
     at: usize = 0,
     extended: bool,
-    list: std.ArrayList(Command) = .empty,
-    blocks: std.ArrayList(usize) = .empty,
+    list: ArrayList(Command) = .empty,
+    blocks: ArrayList(usize) = .empty,
 
     fn bad(p: *Parser, comptime what: S) Error {
         p.t.say("{s} at byte {d} of `{s}`", .{ what, p.at, p.text[0..@min(p.text.len, 200)] });
@@ -44,7 +49,7 @@ const Parser = struct {
     }
 
     fn skip(p: *Parser, chars: S) void {
-        while (p.at < p.text.len and std.mem.findScalar(u8, chars, p.text[p.at]) != null) p.at += 1;
+        while (p.at < p.text.len and mem.findScalar(u8, chars, p.text[p.at]) != null) p.at += 1;
     }
 
     fn peek(p: *const Parser) u8 {
@@ -53,13 +58,13 @@ const Parser = struct {
 
     fn number(p: *Parser) usize {
         const start = p.at;
-        while (std.ascii.isDigit(p.peek())) p.at += 1;
+        while (ascii.isDigit(p.peek())) p.at += 1;
         return std.fmt.parseInt(usize, p.text[start..p.at], 10) catch std.math.maxInt(usize);
     }
 
     /// Up to the next `end` that neither `\` nor a bracket hides. `\` before it goes.
     fn part(p: *Parser, end: u8, is_regex: bool) Error!S {
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         const a = p.t.a;
         while (p.at < p.text.len) {
             const c = p.text[p.at];
@@ -86,7 +91,10 @@ const Parser = struct {
         if (i < text.len and text[i] == ']') i += 1;
         while (i < text.len and text[i] != '\n') {
             if (text[i] == ']') return i + 1;
-            i = if (std.mem.startsWith(u8, text[i..], "[:")) (std.mem.findPos(u8, text, i, ":]") orelse return null) + 2 else i + 1;
+            i = if (mem.startsWith(u8, text[i..], "[:"))
+                (mem.findPos(u8, text, i, ":]") orelse return null) + 2
+            else
+                i + 1;
         }
         return null;
     }
@@ -104,7 +112,7 @@ const Parser = struct {
 
     fn address(p: *Parser, second: bool) Error!?Address {
         const c = p.peek();
-        if (std.ascii.isDigit(c)) {
+        if (ascii.isDigit(c)) {
             const n = p.number();
             if (p.peek() != '~') return .{ .line = n };
             p.at += 1;
@@ -129,13 +137,13 @@ const Parser = struct {
 
     /// The lines after `a`, `i` and `c`.
     fn lines(p: *Parser) Error!S {
-        p.skip(" \t");
+        p.skip(blanks);
         if (p.peek() == '\\') {
             p.at += 1;
-            p.skip(" \t");
+            p.skip(blanks);
             if (p.peek() == '\n') p.at += 1;
         }
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         while (p.at < p.text.len) : (p.at += 1) {
             const c = p.text[p.at];
             if (c == '\n') break;
@@ -147,10 +155,10 @@ const Parser = struct {
     }
 
     fn word(p: *Parser, ends: S) S {
-        p.skip(" \t");
+        p.skip(blanks);
         const start = p.at;
-        while (p.at < p.text.len and std.mem.findScalar(u8, ends, p.text[p.at]) == null) p.at += 1;
-        return std.mem.trimEnd(u8, p.text[start..p.at], " \t");
+        while (p.at < p.text.len and mem.findScalar(u8, ends, p.text[p.at]) == null) p.at += 1;
+        return mem.trimEnd(u8, p.text[start..p.at], blanks);
     }
 
     fn all(p: *Parser) Error![]Command {
@@ -161,18 +169,18 @@ const Parser = struct {
             var c: Command = .{ .name = undefined };
             c.from = try p.address(false);
             if (c.from != null) {
-                p.skip(" \t");
+                p.skip(blanks);
                 if (p.peek() == ',') {
                     p.at += 1;
-                    p.skip(" \t");
+                    p.skip(blanks);
                     c.to = try p.address(true) orelse return p.bad("no second address");
                 }
             }
-            p.skip(" \t");
+            p.skip(blanks);
             while (p.peek() == '!') {
                 c.not = true;
                 p.at += 1;
-                p.skip(" \t");
+                p.skip(blanks);
             }
             c.name = p.peek();
             p.at += 1;
@@ -188,8 +196,8 @@ const Parser = struct {
                 },
                 '=', 'd', 'D', 'g', 'G', 'h', 'H', 'n', 'N', 'p', 'P', 'x', 'l' => {},
                 'q' => {
-                    p.skip(" \t");
-                    c.nth = if (std.ascii.isDigit(p.peek())) p.number() else 0;
+                    p.skip(blanks);
+                    c.nth = if (ascii.isDigit(p.peek())) p.number() else 0;
                 },
                 'a', 'i', 'c' => c.text = try p.lines(),
                 ':' => c.text = p.word("\n;"),
@@ -206,24 +214,34 @@ const Parser = struct {
                     for (c.table.?, 0..) |*x, i| x.* = @intCast(i);
                     for (from, to) |x, y| c.table.?[x] = y;
                 },
-                else => return p.t.unsupported("the command `{c}` in `{s}`", .{ c.name, p.text[0..@min(p.text.len, 200)] }),
+                else => return p.t.unsupported("the command `{c}` in `{s}`", .{
+                    c.name,
+                    p.text[0..@min(p.text.len, 200)],
+                }),
             }
             try p.list.append(a, c);
-            p.skip(" \t");
-            if (p.at < p.text.len and std.mem.findScalar(u8, "\n;}#", p.peek()) == null and std.mem.findScalar(u8, "{aic:", c.name) == null) return p.bad("more after a command");
+            p.skip(blanks);
+            if (p.at < p.text.len and
+                mem.findScalar(u8, "\n;}#", p.peek()) == null and
+                mem.findScalar(u8, "{aic:", c.name) == null)
+            {
+                return p.bad("more after a command");
+            }
         }
         if (p.blocks.items.len != 0) return p.bad("a block without an end");
-        for (p.list.items) |*c| if (c.name == 'b' or c.name == 't') {
-            c.target = p.list.items.len;
-            if (c.text.len != 0) c.target = for (p.list.items, 0..) |other, i| {
-                if (other.name == ':' and eql(other.text, c.text)) break i;
-            } else return p.bad("no such label");
-        };
+        for (p.list.items) |*c| {
+            if (c.name == 'b' or c.name == 't') {
+                c.target = p.list.items.len;
+                if (c.text.len != 0) c.target = for (p.list.items, 0..) |other, i| {
+                    if (other.name == ':' and eql(other.text, c.text)) break i;
+                } else return p.bad("no such label");
+            }
+        }
         return p.list.items;
     }
 
     fn plain(p: *Parser, text: S) Error!S {
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         var i: usize = 0;
         while (i < text.len) : (i += 1) {
             var c = text[i];
@@ -269,7 +287,7 @@ const Lines = struct {
 
     fn next(l: *Lines, ended: *bool) ?S {
         if (l.at == l.text.len) return null;
-        const end = std.mem.findScalarPos(u8, l.text, l.at, '\n');
+        const end = mem.findScalarPos(u8, l.text, l.at, '\n');
         defer l.at = if (end) |e| e + 1 else l.text.len;
         ended.* = end != null;
         return l.text[l.at .. end orelse l.text.len];
@@ -287,7 +305,7 @@ const Run = struct {
     hold: S = "",
     /// Whether the line had a newline. A last line without one stays without.
     ended: bool = true,
-    after: std.ArrayList(S) = .empty,
+    after: ArrayList(S) = .empty,
     last_re: ?regex.Regex = null,
     files: std.StringHashMapUnmanaged(*tool.Out) = .empty,
     /// Lives for one line.
@@ -363,7 +381,7 @@ const Run = struct {
         const a = r.t.a;
         const re = c.re orelse r.last_re orelse return error.Usage;
         r.last_re = re;
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         var caps: [10]?regex.Span = @splat(null);
         var from: usize = 0;
         var kept: usize = 0;
@@ -399,10 +417,17 @@ const Run = struct {
         const found = try r.files.getOrPut(r.t.a, name);
         if (!found.found_existing) {
             const o = try r.t.a.create(tool.Out);
-            o.* = .{ .fd = if (eql(name, "/dev/stdout")) 1 else if (eql(name, "/dev/stderr")) 2 else tool.open(r.t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse {
-                r.t.say("{s}: {s}", .{ name, tool.reason() });
-                return error.Usage;
-            } };
+            o.* = .{
+                .fd = if (eql(name, "/dev/stdout"))
+                    1
+                else if (eql(name, "/dev/stderr"))
+                    2
+                else
+                    tool.open(r.t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse {
+                        r.t.say("{s}: {s}", .{ name, tool.reason() });
+                        return error.Usage;
+                    },
+            };
             found.value_ptr.* = o;
         }
         return found.value_ptr.*;
@@ -437,7 +462,7 @@ const Run = struct {
                     },
                     'd' => continue :lines,
                     'D' => {
-                        const end = std.mem.findScalar(u8, r.space, '\n') orelse continue :lines;
+                        const end = mem.findScalar(u8, r.space, '\n') orelse continue :lines;
                         r.space = r.space[end + 1 ..];
                         for (r.after.items) |text| try r.out.add(a, text);
                         r.after.clearRetainingCapacity();
@@ -445,10 +470,10 @@ const Run = struct {
                         continue :lines;
                     },
                     'g' => r.space = r.hold,
-                    'G' => r.space = try std.mem.concat(a, u8, &.{ r.space, "\n", r.hold }),
+                    'G' => r.space = try mem.concat(a, u8, &.{ r.space, "\n", r.hold }),
                     'h' => r.hold = r.space,
-                    'H' => r.hold = try std.mem.concat(a, u8, &.{ r.hold, "\n", r.space }),
-                    'x' => std.mem.swap(S, &r.space, &r.hold),
+                    'H' => r.hold = try mem.concat(a, u8, &.{ r.hold, "\n", r.space }),
+                    'x' => mem.swap(S, &r.space, &r.hold),
                     'l' => try r.literal(),
                     'n' => {
                         if (r.in.at == r.in.text.len) {
@@ -465,10 +490,10 @@ const Run = struct {
                         }
                         const before = r.space;
                         _ = try r.next();
-                        r.space = try std.mem.concat(a, u8, &.{ before, "\n", r.space });
+                        r.space = try mem.concat(a, u8, &.{ before, "\n", r.space });
                     },
                     'p' => try r.put(r.space),
-                    'P' => try r.put(r.space[0 .. std.mem.findScalar(u8, r.space, '\n') orelse r.space.len]),
+                    'P' => try r.put(r.space[0 .. mem.findScalar(u8, r.space, '\n') orelse r.space.len]),
                     'q' => {
                         if (!r.quiet) try r.show();
                         for (r.after.items) |text| try r.out.add(a, text);
@@ -514,14 +539,14 @@ const Run = struct {
             '\\' => try r.out.add(r.t.a, "\\\\"),
             '\n' => try r.out.add(r.t.a, "\\n"),
             '\t' => try r.out.add(r.t.a, "\\t"),
-            else => if (std.ascii.isPrint(c)) try r.out.add(r.t.a, &.{c}) else try r.out.print(r.t.a, "\\{o:0>3}", .{c}),
+            else => if (ascii.isPrint(c)) try r.out.add(r.t.a, &.{c}) else try r.out.print(r.t.a, "\\{o:0>3}", .{c}),
         };
         try r.out.add(r.t.a, "$\n");
     }
 };
 
 /// Puts a replacement with its `&` and `\1`.
-fn expand(a: tool.A, out: *std.ArrayList(u8), text: S, space: S, caps: []const ?regex.Span, groups: usize) Error!void {
+fn expand(a: tool.A, out: *ArrayList(u8), text: S, space: S, caps: []const ?regex.Span, groups: usize) Error!void {
     var i: usize = 0;
     while (i < text.len) : (i += 1) switch (text[i]) {
         '&' => try out.appendSlice(a, space[caps[0].?.from..caps[0].?.to]),
@@ -529,13 +554,17 @@ fn expand(a: tool.A, out: *std.ArrayList(u8), text: S, space: S, caps: []const ?
             i += 1;
             if (i == text.len) return error.Usage;
             const c = text[i];
-            if (std.ascii.isDigit(c)) {
+            if (ascii.isDigit(c)) {
                 if (c - '0' >= groups) return error.Usage;
                 if (caps[c - '0']) |s| try out.appendSlice(a, space[s.from..s.to]);
-            } else if (std.mem.findScalar(u8, "LUElu", c) != null) return error.Unsupported else try out.append(a, switch (c) {
-                'n', 't', 'r', 'f', 'v', 'a' => regex.control(c).?,
-                else => c,
-            });
+            } else if (mem.findScalar(u8, "LUElu", c) != null) {
+                return error.Unsupported;
+            } else {
+                try out.append(a, switch (c) {
+                    'n', 't', 'r', 'f', 'v', 'a' => regex.control(c).?,
+                    else => c,
+                });
+            }
         },
         else => |c| try out.append(a, c),
     };
@@ -543,12 +572,12 @@ fn expand(a: tool.A, out: *std.ArrayList(u8), text: S, space: S, caps: []const ?
 
 pub fn run(t: *Tool) Error!u8 {
     const a = t.a;
-    var script: std.ArrayList(u8) = .empty;
+    var script: ArrayList(u8) = .empty;
     var has = false;
     var quiet = false;
     var extended = false;
     var in_place: ?S = null;
-    var files: std.ArrayList(S) = .empty;
+    var files: ArrayList(S) = .empty;
     var rest = t.args;
     while (rest.len != 0) {
         var l: tool.Letters = .{ .args = rest };
@@ -563,7 +592,7 @@ pub fn run(t: *Tool) Error!u8 {
             },
             'f' => {
                 if (has) try script.append(a, '\n');
-                try script.appendSlice(a, std.mem.trimEnd(u8, try t.read(try l.value()) orelse return 1, "\n"));
+                try script.appendSlice(a, mem.trimEnd(u8, try t.read(try l.value()) orelse return 1, "\n"));
                 has = true;
             },
             // GNU's form: the suffix belongs to the same word.
@@ -584,7 +613,7 @@ pub fn run(t: *Tool) Error!u8 {
         try script.appendSlice(a, names[0]);
         names = names[1..];
     }
-    if (std.mem.startsWith(u8, script.items, "#n\n")) quiet = true;
+    if (mem.startsWith(u8, script.items, "#n\n")) quiet = true;
     var p: Parser = .{ .t = t, .text = script.items, .extended = extended };
     const list = p.all() catch |err| return if (err == error.Usage) 1 else err;
     if (names.len == 0) names = &.{"-"};
@@ -600,13 +629,13 @@ pub fn run(t: *Tool) Error!u8 {
             const ended = try r.whole();
             for (r.after.items) |x| try to.add(a, x);
             r.after.clearRetainingCapacity();
-            if (suffix.len != 0) try save(t, try std.mem.concat(a, u8, &.{ name, suffix }), text);
+            if (suffix.len != 0) try save(t, try mem.concat(a, u8, &.{ name, suffix }), text);
             try save(t, name, to.text.items);
             if (ended) |code| return code;
         }
     } else {
         // All files are one stream.
-        var text: std.ArrayList(u8) = .empty;
+        var text: ArrayList(u8) = .empty;
         for (names) |name| {
             const one = try t.read(name) orelse {
                 status = 1;

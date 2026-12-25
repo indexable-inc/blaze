@@ -5,6 +5,7 @@ const lexer = @import("../syntax/lexer.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
+const mem = std.mem;
 
 /// The cfg names that rustc and Cargo set themselves, besides those that begin with `target_`.
 const known = std.StaticStringMap(void).initComptime(.{
@@ -36,8 +37,8 @@ fn inSource(a: A, source: S) !?S {
     var i: usize = 0;
     while (i < tags.len) : (i += 1) {
         const word = source[starts[i]..][0..lens[i]];
-        const attribute = std.mem.eql(u8, word, "cfg_attr");
-        if (!attribute and !std.mem.eql(u8, word, "cfg")) continue;
+        const attribute = mem.eql(u8, word, "cfg_attr");
+        if (!attribute and !mem.eql(u8, word, "cfg")) continue;
         var at = i + 1;
         if (at < tags.len and tags[at] == .bang) at += 1;
         if (at >= tags.len or tags[at] != .l_paren) continue;
@@ -52,9 +53,14 @@ fn inSource(a: A, source: S) !?S {
                 .comma => if (attribute and depth == 1) break,
                 else => {
                     const name = source[starts[at]..][0..lens[at]];
-                    if (name.len == 0 or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_') or std.mem.findAny(u8, name, "\"'") != null) continue;
+                    if (name.len == 0 or
+                        !(std.ascii.isAlphabetic(name[0]) or name[0] == '_') or
+                        mem.findAny(u8, name, "\"'") != null)
+                    {
+                        continue;
+                    }
                     if (at + 1 < tags.len and tags[at + 1] == .l_paren) continue;
-                    if (!known.has(name) and !std.mem.startsWith(u8, name, "target_")) return name;
+                    if (!known.has(name) and !mem.startsWith(u8, name, "target_")) return name;
                 },
             }
         }
@@ -68,7 +74,10 @@ test "rust.host a cfg that only a build script sets is found in any form" {
     defer arena.deinit();
     for ([_]struct { S, ?S }{
         .{ "#[cfg(any(feature = \"v2_66\", docsrs))] #[cfg_attr(docsrs, doc(cfg(feature = \"v2\")))] fn f() {}", null },
-        .{ "// cfg(comment)\nconst S: &str = \"cfg(text)\"; #[cfg(all(unix, not(target_os = \"ios\")))] fn cfg() {}", null },
+        .{
+            "// cfg(comment)\nconst S: &str = \"cfg(text)\"; #[cfg(all(unix, not(target_os = \"ios\")))] fn cfg() {}",
+            null,
+        },
         .{ "fn f() -> bool { cfg!(not(have_x)) }", "have_x" },
         .{ "#[cfg_attr(all(unix, have_y = \"1\"), link(name = \"y\"))] extern \"C\" {}", "have_y" },
         .{ "macro_rules! m { () => { #[cfg(have_z)] fn f() {} } }", "have_z" },

@@ -2,6 +2,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const order = ssa.order;
+const assert = std.debug.assert;
 const Plan = @This();
 const Id = ssa.ValueId;
 const A = std.mem.Allocator;
@@ -32,7 +33,7 @@ pub const Results = struct {
 };
 
 pub fn retain(p: *Plan, id: Id) !Handle {
-    std.debug.assert(id < p.base + p.code.items.len);
+    assert(id < p.base + p.code.items.len);
     if (p.retained.items.len >= ssa.NONE) return error.OutOfMemory;
     const handle: Handle = @fromBackingInt(@as(u32, @intCast(p.retained.items.len)));
     try p.retained.append(p.a, id);
@@ -55,8 +56,8 @@ pub fn emit(p: *Plan, inst: ssa.Inst) !Id {
     return @intCast(id);
 }
 
-/// Takes back what was emitted since the last edit. An attempt that is given up calls this: the next edit would take its
-/// instructions along, to where their operands need not exist, and after the last edit they have no place at all.
+/// Takes back what was emitted since the last edit. An attempt that is given up calls this: the next edit would take
+/// its instructions along, to where their operands need not exist, and after the last edit they have no place at all.
 pub fn giveUp(p: *Plan) void {
     const end: usize = if (p.edits.items.len != 0) p.edits.getLast().end else p.base;
     p.code.shrinkRetainingCapacity(end - p.base);
@@ -73,7 +74,7 @@ pub fn immediate(p: *Plan, op: ssa.Op, lhs: Id, value: u64) !Id {
 fn stageRange(p: *Plan, at: Id, result: ?Id) !void {
     const first: Id = if (p.edits.items.len != 0) p.edits.getLast().end else @intCast(p.base);
     const end: Id = @intCast(p.base + p.code.items.len);
-    std.debug.assert(first < end or result != null);
+    assert(first < end or result != null);
     try p.edits.append(p.a, .{ .at = at, .first = first, .end = end, .result = result });
 }
 
@@ -101,12 +102,14 @@ fn resolve(p: *Plan, aliases: []Id) !void {
     for (p.edits.items) |e| {
         if ((e.result orelse ssa.NONE) < p.base) break;
     } else return;
-    std.debug.assert(aliases.len == p.base);
+    assert(aliases.len == p.base);
     for (aliases, 0..) |*id, i| id.* = @intCast(i);
-    for (p.edits.items) |e| if (e.result) |to| {
-        if (to == e.at or aliases[e.at] != e.at) return error.InvalidRewrite;
-        aliases[e.at] = to;
-    };
+    for (p.edits.items) |e| {
+        if (e.result) |to| {
+            if (to == e.at or aliases[e.at] != e.at) return error.InvalidRewrite;
+            aliases[e.at] = to;
+        }
+    }
     for (p.edits.items) |*e| {
         var id = e.result orelse continue;
         var fuel = p.edits.items.len;
@@ -127,16 +130,16 @@ fn resolve(p: *Plan, aliases: []Id) !void {
 
 /// After this succeeds, callers can publish phi inputs or retire dead stores.
 pub fn prepare(p: *Plan, a: A, f: *ssa.Function) !Prepared {
-    std.debug.assert(p.base == f.insts.len);
+    assert(p.base == f.insts.len);
     if (p.move) |m| try p.replace(m.old, m.to);
     // An instruction of no edit has no place in the function. `giveUp` takes such back.
-    std.debug.assert(p.code.items.len == 0 or p.edits.items.len != 0 and p.edits.getLast().end == p.base + p.code.items.len);
+    assert(p.code.items.len == 0 or p.edits.items.len != 0 and p.edits.getLast().end == p.base + p.code.items.len);
     if (p.direct) return .{ .plan = p, .f = f, .links = &.{} };
     var removed: usize = 0;
     var sorted = true;
     for (p.edits.items, 0..) |e, i| {
-        std.debug.assert(e.at < p.base and f.insts.items(.op)[e.at] != .block);
-        std.debug.assert(e.result == null or !f.insts.items(.op)[e.at].isTerminator());
+        assert(e.at < p.base and f.insts.items(.op)[e.at] != .block);
+        assert(e.result == null or !f.insts.items(.op)[e.at].isTerminator());
         if (e.result) |id| if (id != ssa.NONE and id >= p.base + p.code.items.len) return error.InvalidRewrite;
         removed += @intFromBool(e.result != null);
         if (i != 0 and earlier({}, e, p.edits.items[i - 1])) sorted = false;
@@ -168,8 +171,8 @@ const Prepared = struct {
     pub fn apply(prepared: Prepared) Results {
         const p = prepared.plan;
         const f = prepared.f;
-        std.debug.assert(f.insts.len == p.base);
-        std.debug.assert(prepared.links.len == if (p.direct) 0 else p.base + p.code.items.len);
+        assert(f.insts.len == p.base);
+        assert(prepared.links.len == if (p.direct) 0 else p.base + p.code.items.len);
         const kept = p.retained.items;
         if (p.direct) {
             for (p.edits.items, p.code.items) |e, inst| f.insts.set(e.at, inst);
@@ -189,15 +192,19 @@ pub fn compact(f: *ssa.Function, links: []Id, code: []ssa.Inst, edits: []const o
     const remap = ssa.remap;
     const base = f.insts.len;
     const len = order.finish(links, f.blocks.items);
-    for (edits) |e| if (e.result) |to| {
-        links[e.at] = if (to == ssa.NONE) ssa.NONE else links[to];
-    };
+    for (edits) |e| {
+        if (e.result) |to| {
+            links[e.at] = if (to == ssa.NONE) ssa.NONE else links[to];
+        }
+    }
     for (kept) |*id| id.* = links[id.*];
     remap.values(f, links);
     for (code) |*inst| remap.operands(inst, links);
-    for (edits) |e| if (e.result != null) {
-        links[e.at] = ssa.NONE;
-    };
+    for (edits) |e| {
+        if (e.result != null) {
+            links[e.at] = ssa.NONE;
+        }
+    }
 
     // Each chain ends at a dropped slot, a new slot, or a visited source.
     // Cycles need only one carried instruction, regardless of their length.
@@ -265,7 +272,9 @@ test "SSA rewrite remaps moved values, calls and phi inputs in non-topological e
     try t.expectEqual(args[0], results.get(phi));
     try t.expectEqual(7, f.constValueAt(args[1]));
     try t.expectEqual(ssa.Op.phi, f.insts.get(args[0]).op);
-    for (f.phiArgsOf(args[0])) |inc| try t.expectEqual(if (inc.block == left) args[1] else f.terminator(entry).lhs, inc.value);
+    for (f.phiArgsOf(args[0])) |inc| {
+        try t.expectEqual(if (inc.block == left) args[1] else f.terminator(entry).lhs, inc.value);
+    }
 }
 
 test "SSA rewrite removes adjacent calls and resolves forward aliases before compaction" {

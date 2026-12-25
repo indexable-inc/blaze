@@ -9,6 +9,7 @@ const Numbers = numbers.Numbers;
 const Step = numbers.Step;
 const End = numbers.End;
 const Held = numbers.Held;
+const ArrayList = std.ArrayList;
 
 /// What runs when a jump reaches a block.
 pub const Trace = struct {
@@ -23,8 +24,21 @@ const none = std.math.maxInt(u32);
 const many = none - 1;
 
 /// Null for a block that no jump reaches, and for one whose statements the body does not have.
-pub fn build(a: A, n: *const Numbers, body: *const graph.Body, steps: []const Step, ends: []End) A.Error!struct { steps: []Step, traces: []?Trace } {
-    var b: Builder = .{ .n = n, .body = body, .raw = steps, .ends = ends, .traces = try a.alloc(?Trace, body.blocks.len), .registers = &.{} };
+pub fn build(
+    a: A,
+    n: *const Numbers,
+    body: *const graph.Body,
+    steps: []const Step,
+    ends: []End,
+) A.Error!struct { steps: []Step, traces: []?Trace } {
+    var b: Builder = .{
+        .n = n,
+        .body = body,
+        .raw = steps,
+        .ends = ends,
+        .traces = try a.alloc(?Trace, body.blocks.len),
+        .registers = &.{},
+    };
     errdefer a.free(b.traces);
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
@@ -103,9 +117,9 @@ const Builder = struct {
     /// The block that each one runs into, in the same trace.
     after: []u32 = &.{},
     registers: []Register,
-    out: std.ArrayList(Step) = .empty,
-    reads: std.ArrayList(struct { site: Site, step: u32, next: u32 }) = .empty,
-    copies: std.ArrayList(u32) = .empty,
+    out: ArrayList(Step) = .empty,
+    reads: ArrayList(struct { site: Site, step: u32, next: u32 }) = .empty,
+    copies: ArrayList(u32) = .empty,
     now: u32 = 0,
     /// Past the steps of the trace, at its end.
     ending: bool = false,
@@ -119,6 +133,7 @@ const Builder = struct {
         const r = b.body.blocks[i].statements;
         return if (r.start > b.raw.len or r.len > b.raw.len - r.start) null else r;
     }
+
     /// The jumps that the evaluator takes: it refuses to unwind.
     fn next(b: *const Builder, i: u32, k: usize) ?graph.Block {
         return switch (b.ends[i]) {
@@ -129,11 +144,30 @@ const Builder = struct {
                 .call => |x| if (k == 0) x.target else null,
                 .assert => |x| if (k == 0) x.target else null,
                 .drop => |x| if (k == 0) x.target else null,
-                .switch_int => |x| if (x.targets.start > b.body.targets.len or x.targets.len > b.body.targets.len - x.targets.start) null else if (k < x.targets.len) b.body.targets[x.targets.start + k].block else if (k == x.targets.len) x.otherwise else null,
-                .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call, .yield, .false_edge, .false_unwind => null,
+                .switch_int => |x| if (x.targets.start > b.body.targets.len or
+                    x.targets.len > b.body.targets.len - x.targets.start)
+                    null
+                else if (k < x.targets.len)
+                    b.body.targets[x.targets.start + k].block
+                else if (k == x.targets.len)
+                    x.otherwise
+                else
+                    null,
+                .goto,
+                .return_,
+                .unwind_resume,
+                .unwind_terminate,
+                .unreachable_,
+                .canceled,
+                .tail_call,
+                .yield,
+                .false_edge,
+                .false_unwind,
+                => null,
             },
         };
     }
+
     fn join(b: *Builder) A.Error!void {
         const count: u32 = @intCast(b.body.blocks.len);
         @memset(b.traces, null);
@@ -143,8 +177,8 @@ const Builder = struct {
         const ways = try b.a.alloc(u32, count);
         @memset(ways, 0);
         ways[0] = 2;
-        var work: std.ArrayList(u32) = .empty;
-        var reached: std.ArrayList(u32) = .empty;
+        var work: ArrayList(u32) = .empty;
+        var reached: ArrayList(u32) = .empty;
         try work.append(b.a, 0);
         while (work.pop()) |i| {
             try reached.append(b.a, i);
@@ -170,9 +204,11 @@ const Builder = struct {
             b.after[i] = t;
             inside[t] = true;
         }
-        for (reached.items) |i| if (!inside[i] and b.range(i) != null) {
-            b.traces[i] = .{ .steps = .{}, .end = .other, .tail = @fromBackingInt(i) };
-        };
+        for (reached.items) |i| {
+            if (!inside[i] and b.range(i) != null) {
+                b.traces[i] = .{ .steps = .{}, .end = .other, .tail = @fromBackingInt(i) };
+            }
+        }
     }
 
     fn all(b: *Builder) A.Error!void {
@@ -183,11 +219,14 @@ const Builder = struct {
             const home, const first = .{ r.home, r.first };
             r.* = .{ .home = home, .first = first };
         }
-        for (b.traces, 0..) |*t, i| if (t.*) |*trace| {
-            b.now = @intCast(i);
-            try b.one(trace);
-        };
+        for (b.traces, 0..) |*t, i| {
+            if (t.*) |*trace| {
+                b.now = @intCast(i);
+                try b.one(trace);
+            }
+        }
     }
+
     fn one(b: *Builder, trace: *Trace) A.Error!void {
         b.reads.clearRetainingCapacity();
         b.copies.clearRetainingCapacity();
@@ -198,7 +237,9 @@ const Builder = struct {
             for (b.raw[r.start..][0..r.len]) |s| try b.step(s);
             const then = b.after[i];
             if (then == none) break;
-            if (b.ends[i] == .check) try b.step(.{ .check = .{ .of = b.ends[i].check.of, .expected = b.ends[i].check.expected } });
+            if (b.ends[i] == .check) {
+                try b.step(.{ .check = .{ .of = b.ends[i].check.of, .expected = b.ends[i].check.expected } });
+            }
             i = then;
         }
         trace.tail = @fromBackingInt(i);
@@ -214,10 +255,12 @@ const Builder = struct {
         for (b.copies.items) |r| b.settle(r);
         // A step taken away leaves its place to the ones after it.
         var n = start;
-        for (b.out.items[start..]) |s| if (s != .nothing) {
-            b.out.items[n] = s;
-            n += 1;
-        };
+        for (b.out.items[start..]) |s| {
+            if (s != .nothing) {
+                b.out.items[n] = s;
+                n += 1;
+            }
+        }
         b.out.items.len = n;
         trace.steps = .{ .start = @intCast(start), .len = @intCast(n - start) };
     }
@@ -250,7 +293,9 @@ const Builder = struct {
                     b.out.items[x.last.live] = .nothing;
                 }
                 x.last = .unseen;
-                if (!b.surveying and !b.plain and q.does == .use and x.home == b.now and x.first != .read) try b.copied(i, x, q);
+                if (!b.surveying and !b.plain and q.does == .use and x.home == b.now and x.first != .read) {
+                    try b.copied(i, x, q);
+                }
             },
             .compute => |*c| {
                 inline for (.{ &c.a, &c.b }) |x| switch (x.*) {
@@ -267,6 +312,7 @@ const Builder = struct {
             .put => |x| b.statement(b.body.statements[x.statement]),
         }
     }
+
     /// The register, for something that happens to it here.
     fn at(b: *Builder, r: u32, first: @FieldType(Register, "first")) *Register {
         const x = &b.registers[r];
@@ -285,6 +331,7 @@ const Builder = struct {
         }
         return x;
     }
+
     /// Whether the end of the life of `r` needs no step.
     fn unsaid(b: *Builder, r: u32) bool {
         // The end of a life counts for no trace: one that starts with a new life cannot see it.
@@ -308,6 +355,7 @@ const Builder = struct {
         x.version += 1;
         return false;
     }
+
     /// Whether the read that now ends the life of `x` is the only copy of its bits. That copy hands the end of the life
     /// on to its own last read. Any other copy would find the register dead.
     fn alone(b: *const Builder, x: *const Register) bool {
@@ -315,6 +363,7 @@ const Builder = struct {
         const by = &b.out.items[x.lent];
         return by.* == .quick and by.quick.a == .held and &by.quick.a.held == x.last.read;
     }
+
     fn write(b: *Builder, r: u32) *Register {
         const x = b.at(r, .write);
         if (x.copy) |i| {
@@ -331,6 +380,7 @@ const Builder = struct {
         x.taken = false;
         return x;
     }
+
     fn read(b: *Builder, site: Site) A.Error!void {
         const held = site.get();
         if (held.part == .nothing) return;
@@ -342,13 +392,18 @@ const Builder = struct {
             // The move may have gone with a copy of the copy.
             if (x.moved) b.unordered = true;
             const same = switch (x.from) {
-                .held => |from| b.registers[from.register].version == x.from_version and b.registers[from.register].trace == b.now,
+                .held => |from| b.registers[from.register].version == x.from_version and
+                    b.registers[from.register].trace == b.now,
                 .bits => site != .held,
             };
             if (x.needed or x.moved or !same or held.part != .bits) {
                 x.needed = true;
             } else {
-                try b.reads.append(b.a, .{ .site = site, .step = if (site == .held and b.ending) none else @intCast(b.out.items.len - 1), .next = x.reads });
+                try b.reads.append(b.a, .{
+                    .site = site,
+                    .step = if (site == .held and b.ending) none else @intCast(b.out.items.len - 1),
+                    .next = x.reads,
+                });
                 x.reads = @intCast(b.reads.items.len - 1);
                 // It may turn into a read of `from`, whose life cannot end before it.
                 if (x.from == .held) b.registers[x.from.held.register].last = .unseen;
@@ -359,6 +414,7 @@ const Builder = struct {
         if (held.after != .kept or x.taken) x.version += 1;
         x.taken = x.taken or held.after != .kept;
     }
+
     /// Something reads or writes the register that has no `Site`.
     fn mention(b: *Builder, r: u32) void {
         const x = b.at(r, .read);
@@ -368,6 +424,7 @@ const Builder = struct {
         x.last = .unseen;
         x.version += 1;
     }
+
     /// `x` now holds what the source of `q` does.
     fn copied(b: *Builder, i: u32, x: *Register, q: *const numbers.Quick) A.Error!void {
         x.copy = i;
@@ -400,6 +457,7 @@ const Builder = struct {
         s.lent_version = s.version;
         s.lent = i;
     }
+
     /// Nothing reads the copy in `r` from here on. If all that did can read its source, the copy goes.
     fn settle(b: *Builder, r: u32) void {
         if (b.surveying) return;
@@ -433,21 +491,26 @@ const Builder = struct {
         const h = b.n.home(p.local);
         if (h == .register) b.mention(h.register);
         if (p.path.start > b.body.projections.len or p.path.len > b.body.projections.len - p.path.start) return;
-        for (b.body.projections[p.path.start..][0..p.path.len]) |x| if (x == .index) {
-            const by = b.n.home(x.index);
-            if (by == .register) b.mention(by.register);
-        };
+        for (b.body.projections[p.path.start..][0..p.path.len]) |x| {
+            if (x == .index) {
+                const by = b.n.home(x.index);
+                if (by == .register) b.mention(by.register);
+            }
+        }
     }
+
     fn operand(b: *Builder, op: graph.Operand) void {
         switch (op) {
             .copy, .move => |p| b.place(p),
             .constant => {},
         }
     }
+
     fn operands(b: *Builder, r: graph.Range) void {
         if (r.start > b.body.operands.len or r.len > b.body.operands.len - r.start) return;
         for (b.body.operands[r.start..][0..r.len]) |op| b.operand(op);
     }
+
     fn statement(b: *Builder, s: graph.Statement) void {
         switch (s) {
             .assign => |x| {
@@ -481,6 +544,7 @@ const Builder = struct {
             .storage_live, .storage_dead => |l| b.place(.of(l)),
         }
     }
+
     fn terminator(b: *Builder, t: graph.Terminator) void {
         switch (t) {
             .switch_int => |x| b.operand(x.value),
@@ -499,7 +563,15 @@ const Builder = struct {
                 b.operand(x.value);
                 b.place(x.resume_arg);
             },
-            .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
+            .goto,
+            .return_,
+            .unwind_resume,
+            .unwind_terminate,
+            .unreachable_,
+            .canceled,
+            .false_edge,
+            .false_unwind,
+            => {},
         }
     }
 };
@@ -514,60 +586,90 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
     defer g.deinit();
     const ts: ty.Types = .{ .global = g };
     const two = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, .i32), .of(.ty, .bool) }) } });
-    const origin: @import("../body/hir.zig").Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const origin: @import("../body/hir.zig").Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = .none },
+        .token = @fromBackingInt(0),
+    };
     // The result, two arguments, five numbers, two pairs, two truth values, and a pointer to each of them.
     const types = [_]ty.Ty{ .i32, .i32, .i32, .i32, .i32, .i32, .i32, .i32, two, two, .bool, .bool };
     var locals: [2 * types.len]graph.LocalInfo = undefined;
     for (types, 0..) |x, i| {
         locals[i] = .{ .ty = x, .mutable = true, .origin = origin };
-        locals[types.len + i] = .{ .ty = try ts.make(.{ .ptr = .{ .ty = x, .mutability = .mut } }), .mutable = true, .origin = origin };
+        locals[types.len + i] = .{
+            .ty = try ts.make(.{ .ptr = .{ .ty = x, .mutability = .mut } }),
+            .mutable = true,
+            .origin = origin,
+        };
     }
     const Make = struct {
         a: A,
         ts: ty.Types,
         random: std.Random,
-        statements: std.ArrayList(graph.Statement) = .empty,
-        blocks: std.ArrayList(graph.BlockInfo) = .empty,
-        targets: std.ArrayList(graph.Target) = .empty,
+        statements: ArrayList(graph.Statement) = .empty,
+        blocks: ArrayList(graph.BlockInfo) = .empty,
+        targets: ArrayList(graph.Target) = .empty,
         start: u32 = 0,
 
         const M = @This();
+
         fn local(i: u32) graph.Place {
             return .of(@fromBackingInt(i));
         }
+
         fn number(m: *M) u32 {
             return m.random.intRangeAtMost(u32, 0, 7);
         }
+
         fn own(m: *M) u32 {
             return m.random.intRangeAtMost(u32, 3, 7);
         }
+
         fn operand(m: *M) !graph.Operand {
             return switch (m.random.uintLessThan(u8, 8)) {
-                0, 1 => .{ .constant = .{ .ty = .i32, .value = .{ .term = try m.ts.make(.{ .ct_int = .{ .ty = .i32, .w0 = m.random.int(u32) >> m.random.int(u5), .w1 = 0, .w2 = 0, .w3 = 0 } }) } } },
+                0, 1 => .{ .constant = .{
+                    .ty = .i32,
+                    .value = .{ .term = try m.ts.make(.{ .ct_int = .{
+                        .ty = .i32,
+                        .w0 = m.random.int(u32) >> m.random.int(u5),
+                        .w1 = 0,
+                        .w2 = 0,
+                        .w3 = 0,
+                    } }) },
+                } },
                 2 => .{ .move = local(m.number()) },
                 else => .{ .copy = local(m.number()) },
             };
         }
+
         fn set(m: *M, to: graph.Place, value: graph.Rvalue) !void {
             try m.statements.append(m.a, .{ .assign = .{ .place = to, .value = value } });
         }
+
         fn life(m: *M, i: u32, starts: bool) !void {
             const l: graph.Local = @fromBackingInt(i);
             try m.statements.append(m.a, if (starts) .{ .storage_live = l } else .{ .storage_dead = l });
         }
+
         fn end(m: *M, terminator: graph.Terminator) !void {
             const n: u32 = @intCast(m.statements.items.len);
-            try m.blocks.append(m.a, .{ .origin = origin, .statements = .{ .start = m.start, .len = n - m.start }, .terminator = terminator });
+            try m.blocks.append(m.a, .{
+                .origin = origin,
+                .statements = .{ .start = m.start, .len = n - m.start },
+                .terminator = terminator,
+            });
             m.start = n;
         }
+
         fn here(m: *M) u32 {
             return @intCast(m.blocks.items.len);
         }
+
         fn any(m: *M, count: u32) graph.Block {
             // The most of all jumps go forward, for programs that end.
             const from = if (m.random.uintLessThan(u8, 4) == 0) 1 else @min(m.here() + 1, count - 1);
             return @fromBackingInt(m.random.intRangeLessThan(u32, from, count));
         }
+
         fn some(m: *M) !void {
             switch (m.random.uintLessThan(u8, 10)) {
                 0, 1, 2 => {
@@ -578,8 +680,16 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
                     }
                     try m.set(local(to), .{ .use = try m.operand() });
                 },
-                3, 4 => try m.set(local(m.number()), .{ .binary = .{ .op = ([_]graph.BinaryOp{ .add, .sub, .mul, .bit_xor, .shr })[m.random.uintLessThan(usize, 5)], .lhs = try m.operand(), .rhs = try m.operand() } }),
-                5 => try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .binary = .{ .op = .lt, .lhs = try m.operand(), .rhs = try m.operand() } }),
+                3, 4 => try m.set(local(m.number()), .{ .binary = .{
+                    .op = ([_]graph.BinaryOp{ .add, .sub, .mul, .bit_xor, .shr })[m.random.uintLessThan(usize, 5)],
+                    .lhs = try m.operand(),
+                    .rhs = try m.operand(),
+                } }),
+                5 => try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .binary = .{
+                    .op = .lt,
+                    .lhs = try m.operand(),
+                    .rhs = try m.operand(),
+                } }),
                 6 => try m.set(local(m.number()), .{ .unary = .{ .op = .not, .value = try m.operand() } }),
                 7 => {
                     // As a temporary of the source: born, written, read and dead.
@@ -587,7 +697,11 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
                     try m.life(to, false);
                     try m.life(to, true);
                     try m.set(local(to), .{ .use = try m.operand() });
-                    try m.set(local(0), .{ .binary = .{ .op = .add, .lhs = .{ .copy = local(0) }, .rhs = .{ .move = local(to) } } });
+                    try m.set(local(0), .{ .binary = .{
+                        .op = .add,
+                        .lhs = .{ .copy = local(0) },
+                        .rhs = .{ .move = local(to) },
+                    } });
                     try m.life(to, false);
                     try m.life(to, true);
                     try m.set(local(to), .{ .use = .{ .copy = local(0) } });
@@ -595,37 +709,66 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
                 8 => {
                     const p = 8 + m.random.uintLessThan(u32, 2);
                     try m.life(p, true);
-                    try m.set(local(p), .{ .checked = .{ .op = .add, .lhs = try m.operand(), .rhs = try m.operand() } });
+                    try m.set(local(p), .{ .checked = .{
+                        .op = .add,
+                        .lhs = try m.operand(),
+                        .rhs = try m.operand(),
+                    } });
                     const field = struct {
                         fn of(pair: u32, i: u32) graph.Place {
                             return .{ .local = @fromBackingInt(pair), .path = .{ .start = i, .len = 1 } };
                         }
                     }.of;
-                    if (m.random.boolean()) try m.end(.{ .assert = .{ .cond = .{ .move = field(p, 1) }, .expected = false, .message = .{ .overflow = .add }, .target = @fromBackingInt(m.here() + 1), .unwind = .unreachable_ } });
+                    if (m.random.boolean()) {
+                        try m.end(.{ .assert = .{
+                            .cond = .{ .move = field(p, 1) },
+                            .expected = false,
+                            .message = .{ .overflow = .add },
+                            .target = @fromBackingInt(m.here() + 1),
+                            .unwind = .unreachable_,
+                        } });
+                    }
                     // Both parts, as `overflowing_mul` reads them, or one.
                     const first = m.random.boolean();
                     const bits = field(p, 0);
                     const flag = field(p, 1);
-                    if (!first and m.random.boolean()) try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .use = .{ .copy = flag } });
-                    try m.set(local(m.own()), .{ .use = if (m.random.boolean()) .{ .copy = bits } else .{ .move = bits } });
+                    if (!first and m.random.boolean()) {
+                        try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .use = .{ .copy = flag } });
+                    }
+                    try m.set(local(m.own()), .{
+                        .use = if (m.random.boolean()) .{ .copy = bits } else .{ .move = bits },
+                    });
                     if (m.random.boolean()) try m.set(local(m.own()), .{ .use = .{ .copy = bits } });
-                    if (first and m.random.boolean()) try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .use = .{ .copy = flag } });
+                    if (first and m.random.boolean()) {
+                        try m.set(local(10 + m.random.uintLessThan(u32, 2)), .{ .use = .{ .copy = flag } });
+                    }
                     try m.life(p, false);
                 },
                 9 => {
                     // Copies that outlive what they copy, and are read in another order than they were made.
                     const p = 8 + m.random.uintLessThan(u32, 2);
                     try m.life(p, true);
-                    try m.set(local(p), .{ .checked = .{ .op = .add, .lhs = try m.operand(), .rhs = try m.operand() } });
+                    try m.set(local(p), .{ .checked = .{
+                        .op = .add,
+                        .lhs = try m.operand(),
+                        .rhs = try m.operand(),
+                    } });
                     const path: @FieldType(graph.Place, "path") = .{ .start = 0, .len = 1 };
                     for ([_]u32{ 3, 4 }) |to| {
                         try m.life(to, true);
                         try m.set(local(to), .{ .use = .{ .copy = .{ .local = @fromBackingInt(p), .path = path } } });
                     }
-                    try m.set(local(10), .{ .use = .{ .copy = .{ .local = @fromBackingInt(p), .path = .{ .start = 1, .len = 1 } } } });
+                    try m.set(local(10), .{ .use = .{ .copy = .{
+                        .local = @fromBackingInt(p),
+                        .path = .{ .start = 1, .len = 1 },
+                    } } });
                     try m.life(p, false);
                     const last = m.random.intRangeAtMost(u32, 3, 4);
-                    try m.set(local(0), .{ .binary = .{ .op = .add, .lhs = .{ .copy = local(0) }, .rhs = .{ .copy = local(last) } } });
+                    try m.set(local(0), .{ .binary = .{
+                        .op = .add,
+                        .lhs = .{ .copy = local(0) },
+                        .rhs = .{ .copy = local(last) },
+                    } });
                     try m.set(local(5), .{ .use = .{ .copy = local(7 - last) } });
                 },
                 else => unreachable,
@@ -641,11 +784,23 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
         var prng: std.Random.DefaultPrng = .init(seed);
         var m: Make = .{ .a = a, .ts = ts, .random = prng.random() };
         const count = 24;
-        for (0..12) |i| if (i == 0 or i > 2) {
-            if (i != 0) try m.life(@intCast(i), true);
-            if (i < 8) try m.set(Make.local(@intCast(i)), .{ .use = .{ .copy = Make.local(1 + @as(u32, @intCast(i % 2))) } });
-        };
-        for (10..12) |i| try m.set(Make.local(@intCast(i)), .{ .binary = .{ .op = .lt, .lhs = .{ .copy = Make.local(1) }, .rhs = .{ .copy = Make.local(2) } } });
+        for (0..12) |i| {
+            if (i == 0 or i > 2) {
+                if (i != 0) try m.life(@intCast(i), true);
+                if (i < 8) {
+                    try m.set(Make.local(@intCast(i)), .{ .use = .{
+                        .copy = Make.local(1 + @as(u32, @intCast(i % 2))),
+                    } });
+                }
+            }
+        }
+        for (10..12) |i| {
+            try m.set(Make.local(@intCast(i)), .{ .binary = .{
+                .op = .lt,
+                .lhs = .{ .copy = Make.local(1) },
+                .rhs = .{ .copy = Make.local(2) },
+            } });
+        }
         while (m.here() < count - 2) {
             for (0..m.random.uintLessThan(u8, 6)) |_| try m.some();
             if (m.here() >= count - 2) break;
@@ -655,18 +810,32 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
                 3 => {
                     const at: u32 = @intCast(m.targets.items.len);
                     try m.targets.append(a, .{ .value = 0, .block = m.any(count) });
-                    try m.end(.{ .switch_int = .{ .value = .{ .copy = Make.local(10 + m.random.uintLessThan(u32, 2)) }, .ty = .bool, .targets = .{ .start = at, .len = 1 }, .otherwise = m.any(count) } });
+                    try m.end(.{ .switch_int = .{
+                        .value = .{ .copy = Make.local(10 + m.random.uintLessThan(u32, 2)) },
+                        .ty = .bool,
+                        .targets = .{ .start = at, .len = 1 },
+                        .otherwise = m.any(count),
+                    } });
                 },
                 else => unreachable,
             }
         }
         while (m.here() < count) {
-            try m.set(Make.local(0), .{ .binary = .{ .op = .bit_xor, .lhs = .{ .copy = Make.local(0) }, .rhs = .{ .copy = Make.local(m.own()) } } });
+            try m.set(Make.local(0), .{ .binary = .{
+                .op = .bit_xor,
+                .lhs = .{ .copy = Make.local(0) },
+                .rhs = .{ .copy = Make.local(m.own()) },
+            } });
             try m.end(.return_);
         }
         const n = m.statements.items.len;
         // Nobody runs it, and it keeps every local in memory.
-        for (0..types.len) |i| try m.set(Make.local(@intCast(types.len + i)), .{ .raw_ref = .{ .mutability = .mut, .place = Make.local(@intCast(i)) } });
+        for (0..types.len) |i| {
+            try m.set(Make.local(@intCast(types.len + i)), .{ .raw_ref = .{
+                .mutability = .mut,
+                .place = Make.local(@intCast(i)),
+            } });
+        }
         try m.end(.return_);
         var body: graph.Body = .{
             .phase = .lowered,
@@ -689,9 +858,11 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
         body.blocks = m.blocks.items[0..count];
         const got = eval.evalWithFuel(a, ts, &body, &args, 300);
         const known: Numbers = try .create(a, ts, null, &body, .outermost);
-        for (known.traces, 0..) |trace, i| if (trace) |x| {
-            joined += @intFromBool(@backingInt(x.tail) != i);
-        };
+        for (known.traces, 0..) |trace, i| {
+            if (trace) |x| {
+                joined += @intFromBool(@backingInt(x.tail) != i);
+            }
+        }
         // Which of two faults comes first may differ, and so may how often a jump that only jumps on uses fuel.
         errdefer std.debug.print("seed {d}: want {!}, got {!}\n", .{ seed, want, got });
         if (want) |bits| {

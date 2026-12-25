@@ -8,6 +8,12 @@ const S = tool.S;
 const A = tool.A;
 const Error = tool.Error;
 const eql = tool.eql;
+const ArrayList = std.ArrayList;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const array_hash_map = std.array_hash_map;
+const ascii = std.ascii;
+const fmt = std.fmt;
+const mem = std.mem;
 
 const Value = union(enum) {
     unset,
@@ -17,9 +23,28 @@ const Value = union(enum) {
     both: struct { text: S, number: f64 },
 };
 
-const Array = std.array_hash_map.String(Value);
+const Array = array_hash_map.String(Value);
 
-const Op = enum { add, sub, mul, div, mod, pow, less, less_equal, equal, not_equal, more, more_equal, match, no_match, @"and", @"or", join, in };
+const Op = enum {
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+    pow,
+    less,
+    less_equal,
+    equal,
+    not_equal,
+    more,
+    more_equal,
+    match,
+    no_match,
+    @"and",
+    @"or",
+    join,
+    in,
+};
 
 const Expr = union(enum) {
     number: f64,
@@ -45,7 +70,30 @@ const Expr = union(enum) {
     keys: []const *const Expr,
 };
 
-const Builtin = enum { length, substr, index, split, sub, gsub, match, sprintf, tolower, toupper, system, close, int, sqrt, exp, log, sin, cos, atan2, rand, srand, fflush };
+const Builtin = enum {
+    length,
+    substr,
+    index,
+    split,
+    sub,
+    gsub,
+    match,
+    sprintf,
+    tolower,
+    toupper,
+    system,
+    close,
+    int,
+    sqrt,
+    exp,
+    log,
+    sin,
+    cos,
+    atan2,
+    rand,
+    srand,
+    fflush,
+};
 
 const Stmt = union(enum) {
     block: []const Stmt,
@@ -69,10 +117,45 @@ const Print = struct { args: []const *const Expr, to: ?*const Expr = null, how: 
 const Rule = struct { from: ?*const Expr, to: ?*const Expr, body: ?Stmt, open: bool = false };
 const Function = struct { args: []const S, body: Stmt = undefined };
 
-const Token = union(enum) { end, newline, number: f64, text: S, re: S, name: S, call: S, builtin: Builtin, word: Word, sign: S };
-const Word = enum { BEGIN, END, function, func, @"if", @"else", @"while", @"for", do, @"break", @"continue", next, nextfile, exit, @"return", delete, in, getline, print, printf };
+const Token = union(enum) {
+    end,
+    newline,
+    number: f64,
+    text: S,
+    re: S,
+    name: S,
+    call: S,
+    builtin: Builtin,
+    word: Word,
+    sign: S,
+};
+const Word = enum {
+    BEGIN,
+    END,
+    function,
+    func,
+    @"if",
+    @"else",
+    @"while",
+    @"for",
+    do,
+    @"break",
+    @"continue",
+    next,
+    nextfile,
+    exit,
+    @"return",
+    delete,
+    in,
+    getline,
+    print,
+    printf,
+};
 
-const specials = [_]S{ "NF", "NR", "FNR", "FS", "OFS", "ORS", "RS", "FILENAME", "SUBSEP", "CONVFMT", "OFMT", "RSTART", "RLENGTH", "ENVIRON", "ARGC", "ARGV" };
+const specials = [_]S{
+    "NF",      "NR",   "FNR",    "FS",      "OFS",     "ORS",  "RS",   "FILENAME", "SUBSEP",
+    "CONVFMT", "OFMT", "RSTART", "RLENGTH", "ENVIRON", "ARGC", "ARGV",
+};
 
 fn special(comptime name: S) usize {
     return comptime for (specials, 0..) |s, i| {
@@ -86,18 +169,18 @@ const Parser = struct {
     src: S,
     at: usize = 0,
     now: Token = .newline,
-    names: *std.array_hash_map.String(void),
-    functions: std.StringHashMapUnmanaged(Function) = .empty,
+    names: *array_hash_map.String(void),
+    functions: StringHashMapUnmanaged(Function) = .empty,
     locals: []const S = &.{},
-    begin: std.ArrayList(Stmt) = .empty,
-    end: std.ArrayList(Stmt) = .empty,
-    rules: std.ArrayList(Rule) = .empty,
+    begin: ArrayList(Stmt) = .empty,
+    end: ArrayList(Stmt) = .empty,
+    rules: ArrayList(Rule) = .empty,
     /// `>` writes and `in` belongs to a `for`, where these are set.
     no_more: bool = false,
     no_in: bool = false,
 
     fn bad(p: *Parser, what: S) Error {
-        const line = 1 + std.mem.count(u8, p.src[0..@min(p.at, p.src.len)], "\n");
+        const line = 1 + mem.count(u8, p.src[0..@min(p.at, p.src.len)], "\n");
         p.t.say("syntax error in line {d}: {s}", .{ line, what });
         return error.Usage;
     }
@@ -126,13 +209,13 @@ const Parser = struct {
             p.at += 1;
             return .newline;
         }
-        if (std.ascii.isDigit(c) or c == '.' and start + 1 < src.len and std.ascii.isDigit(src[start + 1])) {
+        if (ascii.isDigit(c) or c == '.' and start + 1 < src.len and ascii.isDigit(src[start + 1])) {
             const n = numberLength(src[start..]);
             p.at += n;
-            return .{ .number = std.fmt.parseFloat(f64, src[start..p.at]) catch return p.bad("a number") };
+            return .{ .number = fmt.parseFloat(f64, src[start..p.at]) catch return p.bad("a number") };
         }
-        if (std.ascii.isAlphabetic(c) or c == '_') {
-            while (p.at < src.len and (std.ascii.isAlphanumeric(src[p.at]) or src[p.at] == '_')) p.at += 1;
+        if (ascii.isAlphabetic(c) or c == '_') {
+            while (p.at < src.len and (ascii.isAlphanumeric(src[p.at]) or src[p.at] == '_')) p.at += 1;
             const name = src[start..p.at];
             if (std.meta.stringToEnum(Word, name)) |w| return .{ .word = w };
             if (std.meta.stringToEnum(Builtin, name)) |b| return .{ .builtin = b };
@@ -158,18 +241,23 @@ const Parser = struct {
                     ']' => bracket = false,
                     '/' => if (!bracket) {
                         p.at += 1;
-                        return .{ .re = try std.mem.replaceOwned(u8, p.a, src[start + 1 .. p.at - 1], "\\/", "/") };
+                        return .{ .re = try mem.replaceOwned(u8, p.a, src[start + 1 .. p.at - 1], "\\/", "/") };
                     },
                     else => {},
                 };
                 return p.bad("a pattern without an end");
             }
         }
-        for ([_]S{ "**=", "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "**", "==", "<=", ">=", "!=", ">>", "&&", "||", "!~" }) |s| if (std.mem.startsWith(u8, src[start..], s)) {
-            p.at += s.len;
-            return .{ .sign = if (eql(s, "**")) "^" else if (eql(s, "**=")) "^=" else s };
-        };
-        if (std.mem.findScalar(u8, "{}()[];,+-*/%^!<>~?:=$|", c) == null) return p.bad("an unknown character");
+        for ([_]S{
+            "**=", "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "**", "==", "<=", ">=", "!=", ">>",
+            "&&",  "||", "!~",
+        }) |s| {
+            if (mem.startsWith(u8, src[start..], s)) {
+                p.at += s.len;
+                return .{ .sign = if (eql(s, "**")) "^" else if (eql(s, "**=")) "^=" else s };
+            }
+        }
+        if (mem.findScalar(u8, "{}()[];,+-*/%^!<>~?:=$|", c) == null) return p.bad("an unknown character");
         p.at += 1;
         return .{ .sign = src[start..p.at] };
     }
@@ -251,7 +339,7 @@ const Parser = struct {
         };
         try p.step();
         try p.want("(");
-        var args: std.ArrayList(S) = .empty;
+        var args: ArrayList(S) = .empty;
         while (p.now == .name) {
             try args.append(p.a, p.now.name);
             try p.step();
@@ -268,7 +356,7 @@ const Parser = struct {
 
     fn block(p: *Parser) Error!Stmt {
         try p.want("{");
-        var list: std.ArrayList(Stmt) = .empty;
+        var list: ArrayList(Stmt) = .empty;
         try p.separators();
         while (!p.is("}")) : (try p.separators()) {
             if (p.now == .end) return p.bad("no }");
@@ -410,14 +498,18 @@ const Parser = struct {
         var out: Print = .{ .args = &.{} };
         p.no_more = true;
         if (!p.finished() and !p.is(">") and !p.is(">>") and !p.is("|")) {
-            var args: std.ArrayList(*const Expr) = .empty;
+            var args: ArrayList(*const Expr) = .empty;
             try args.append(p.a, try p.expr());
             while (try p.take(",")) {
                 try p.lines();
                 try args.append(p.a, try p.expr());
             }
             // `print (a, b) > "file"`
-            if (args.items.len == 1 and args.items[0].* == .keys) out.args = args.items[0].keys else out.args = args.items;
+            if (args.items.len == 1 and args.items[0].* == .keys) {
+                out.args = args.items[0].keys;
+            } else {
+                out.args = args.items;
+            }
         }
         if (p.is(">") or p.is(">>") or p.is("|")) {
             out.how = if (p.is(">")) .write else if (p.is("|")) .pipe else .append;
@@ -451,7 +543,7 @@ const Parser = struct {
             p.no_more = more;
             p.no_in = in;
         }
-        var list: std.ArrayList(*const Expr) = .empty;
+        var list: ArrayList(*const Expr) = .empty;
         try list.append(p.a, try p.expr());
         while (try p.take(",")) try list.append(p.a, try p.expr());
         try p.want("]");
@@ -469,10 +561,20 @@ const Parser = struct {
             return p.new(.{ .choose = .{ of, yes, try p.expr() } });
         }
         if (of.* == .name or of.* == .local or of.* == .field or of.* == .item) {
-            for ([_]S{ "=", "+=", "-=", "*=", "/=", "%=", "^=" }, [_]?Op{ null, .add, .sub, .mul, .div, .mod, .pow }) |sign, op| if (try p.take(sign)) {
-                try p.lines();
-                return p.new(.{ .set = .{ .op = op, .to = of, .from = try p.expr() } });
-            };
+            for ([_]S{ "=", "+=", "-=", "*=", "/=", "%=", "^=" }, [_]?Op{
+                null,
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .mod,
+                .pow,
+            }) |sign, op| {
+                if (try p.take(sign)) {
+                    try p.lines();
+                    return p.new(.{ .set = .{ .op = op, .to = of, .from = try p.expr() } });
+                }
+            }
         }
         return of;
     }
@@ -518,7 +620,14 @@ const Parser = struct {
 
     fn compared(p: *Parser) Error!*const Expr {
         const l = try p.joined(true);
-        for ([_]S{ "<", "<=", "==", "!=", ">", ">=" }, [_]Op{ .less, .less_equal, .equal, .not_equal, .more, .more_equal }) |sign, op| {
+        for ([_]S{ "<", "<=", "==", "!=", ">", ">=" }, [_]Op{
+            .less,
+            .less_equal,
+            .equal,
+            .not_equal,
+            .more,
+            .more_equal,
+        }) |sign, op| {
             if (op == .more and p.no_more) continue;
             if (try p.take(sign)) return p.two(op, l, try p.joined(true));
         }
@@ -530,7 +639,13 @@ const Parser = struct {
         while (true) {
             const starts = switch (p.now) {
                 .number, .text, .name, .call, .builtin => true,
-                .sign => |s| eql(s, "$") or eql(s, "!") or eql(s, "(") or eql(s, "-") or eql(s, "+") or eql(s, "++") or eql(s, "--"),
+                .sign => |s| eql(s, "$") or
+                    eql(s, "!") or
+                    eql(s, "(") or
+                    eql(s, "-") or
+                    eql(s, "+") or
+                    eql(s, "++") or
+                    eql(s, "--"),
                 else => false,
             };
             if (starts) {
@@ -582,10 +697,14 @@ const Parser = struct {
     }
 
     fn postfix(p: *Parser) Error!*const Expr {
-        for ([_]S{ "++", "--" }, [_]f64{ 1, -1 }) |sign, by| if (try p.take(sign)) return p.new(.{ .step = .{ .to = try p.primary(), .by = by, .before = true } });
+        for ([_]S{ "++", "--" }, [_]f64{ 1, -1 }) |sign, by| {
+            if (try p.take(sign)) return p.new(.{ .step = .{ .to = try p.primary(), .by = by, .before = true } });
+        }
         const l = try p.primary();
         if (l.* == .name or l.* == .local or l.* == .field or l.* == .item) {
-            for ([_]S{ "++", "--" }, [_]f64{ 1, -1 }) |sign, by| if (try p.take(sign)) return p.new(.{ .step = .{ .to = l, .by = by, .before = false } });
+            for ([_]S{ "++", "--" }, [_]f64{ 1, -1 }) |sign, by| {
+                if (try p.take(sign)) return p.new(.{ .step = .{ .to = l, .by = by, .before = false } });
+            }
         }
         return l;
     }
@@ -627,7 +746,9 @@ const Parser = struct {
             .sign => |s| {
                 if (eql(s, "$")) {
                     try p.step();
-                    return p.new(.{ .field = if (p.is("++") or p.is("--") or p.is("-")) try p.unary() else try p.primary() });
+                    return p.new(.{
+                        .field = if (p.is("++") or p.is("--") or p.is("-")) try p.unary() else try p.primary(),
+                    });
                 }
                 if (eql(s, "(")) {
                     const list = try p.arguments();
@@ -652,7 +773,7 @@ const Parser = struct {
         }
         try p.want("(");
         try p.lines();
-        var list: std.ArrayList(*const Expr) = .empty;
+        var list: ArrayList(*const Expr) = .empty;
         while (!p.is(")")) {
             try list.append(p.a, try p.expr());
             try p.lines();
@@ -681,18 +802,18 @@ fn pattern(t: *Tool, a: A, text: S) Error!regex.Regex {
 
 fn numberLength(text: S) usize {
     var i: usize = 0;
-    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    while (i < text.len and ascii.isDigit(text[i])) i += 1;
     const whole = i;
     if (i < text.len and text[i] == '.') {
         i += 1;
-        while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+        while (i < text.len and ascii.isDigit(text[i])) i += 1;
         if (i == 1 and whole == 0) return 0;
     }
     if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
         var j = i + 1;
         if (j < text.len and (text[j] == '+' or text[j] == '-')) j += 1;
         const digits = j;
-        while (j < text.len and std.ascii.isDigit(text[j])) j += 1;
+        while (j < text.len and ascii.isDigit(text[j])) j += 1;
         if (j != digits) i = j;
     }
     return i;
@@ -700,12 +821,12 @@ fn numberLength(text: S) usize {
 
 /// The number at the start of `text`, and whether nothing but blanks is around it.
 fn parse(text: S) struct { f64, bool } {
-    const t = std.mem.trimStart(u8, text, " \t\n\r");
+    const t = mem.trimStart(u8, text, " \t\n\r");
     const sign = @intFromBool(t.len != 0 and (t[0] == '-' or t[0] == '+'));
     const n = numberLength(t[sign..]);
     if (n == 0) return .{ 0, false };
-    const v = std.fmt.parseFloat(f64, t[sign..][0..n]) catch 0;
-    return .{ if (t[0] == '-') -v else v, std.mem.trim(u8, t[sign + n ..], " \t\n\r").len == 0 };
+    const v = fmt.parseFloat(f64, t[sign..][0..n]) catch 0;
+    return .{ if (t[0] == '-') -v else v, mem.trim(u8, t[sign + n ..], " \t\n\r").len == 0 };
 }
 
 const Jump = error{ Next, NextFile, Exit, Return, Break, Continue };
@@ -717,21 +838,21 @@ const Writer = struct { out: tool.Out, pipe: bool };
 const Machine = struct {
     t: *Tool,
     a: A,
-    names: *std.array_hash_map.String(void),
+    names: *array_hash_map.String(void),
     globals: []Value,
     arrays: []Array,
-    functions: std.StringHashMapUnmanaged(Function),
+    functions: StringHashMapUnmanaged(Function),
     /// Of the function that runs.
     frame: []Slot = &.{},
     record: S = "",
-    fields: std.ArrayList(Value) = .empty,
+    fields: ArrayList(Value) = .empty,
     split: bool = true,
     whole: bool = true,
     result: Value = .unset,
     code: u8 = 0,
-    readers: std.StringHashMapUnmanaged(Reader) = .empty,
-    writers: std.array_hash_map.String(Writer) = .empty,
-    patterns: std.StringHashMapUnmanaged(regex.Regex) = .empty,
+    readers: StringHashMapUnmanaged(Reader) = .empty,
+    writers: array_hash_map.String(Writer) = .empty,
+    patterns: StringHashMapUnmanaged(regex.Regex) = .empty,
     args: []const S,
     next_arg: usize = 0,
     seen_file: bool = false,
@@ -750,7 +871,7 @@ const Machine = struct {
     }
 
     fn format(m: *Machine, n: f64, by: usize) Fault!S {
-        if (n == @trunc(n) and @abs(n) < 1e30) return std.fmt.allocPrint(m.a, "{d}", .{n + 0});
+        if (n == @trunc(n) and @abs(n) < 1e30) return fmt.allocPrint(m.a, "{d}", .{n + 0});
         return @import("printf.zig").number(m.a, try m.text(m.globals[by]), n);
     }
 
@@ -795,13 +916,13 @@ const Machine = struct {
         return re.search(m.t.a, s, 0, true, &caps);
     }
 
-    fn cut(m: *Machine, s: S, by: S, out: *std.ArrayList(Value)) Fault!void {
+    fn cut(m: *Machine, s: S, by: S, out: *ArrayList(Value)) Fault!void {
         if (s.len == 0) return;
         if (eql(by, " ")) {
-            var it = std.mem.tokenizeAny(u8, s, " \t\n");
+            var it = mem.tokenizeAny(u8, s, " \t\n");
             while (it.next()) |part| try out.append(m.a, given(part));
         } else if (by.len == 1 and by[0] != '\\') {
-            var it = std.mem.splitScalar(u8, s, by[0]);
+            var it = mem.splitScalar(u8, s, by[0]);
             while (it.next()) |part| try out.append(m.a, given(part));
         } else if (by.len == 0) {
             for (0..s.len) |i| try out.append(m.a, given(s[i .. i + 1]));
@@ -841,7 +962,7 @@ const Machine = struct {
     fn field(m: *Machine, i: usize) Fault!Value {
         if (i == 0) {
             if (!m.whole) {
-                var out: std.ArrayList(u8) = .empty;
+                var out: ArrayList(u8) = .empty;
                 const by = try m.text(m.globals[special("OFS")]);
                 for (m.fields.items, 0..) |f, n| {
                     if (n != 0) try out.appendSlice(m.a, by);
@@ -889,7 +1010,7 @@ const Machine = struct {
 
     fn keyOf(m: *Machine, e: *const Expr) Fault!S {
         if (e.* != .keys) return m.text(try m.eval(e));
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         for (e.keys, 0..) |one, i| {
             if (i != 0) try out.appendSlice(m.a, try m.text(m.globals[special("SUBSEP")]));
             try out.appendSlice(m.a, try m.text(try m.eval(one)));
@@ -928,7 +1049,7 @@ const Machine = struct {
 
     fn compare(m: *Machine, l: Value, r: Value) Fault!std.math.Order {
         if (l != .text and r != .text) return std.math.order(m.number(l), m.number(r));
-        return std.mem.order(u8, try m.text(l), try m.text(r));
+        return mem.order(u8, try m.text(l), try m.text(r));
     }
 
     fn math(m: *Machine, op: Op, l: f64, r: f64) Fault!f64 {
@@ -1008,7 +1129,7 @@ const Machine = struct {
         const l = try m.eval(le);
         const r = try m.eval(re);
         return switch (op) {
-            .join => .{ .text = try std.mem.concat(m.a, u8, &.{ try m.text(l), try m.text(r) }) },
+            .join => .{ .text = try mem.concat(m.a, u8, &.{ try m.text(l), try m.text(r) }) },
             .less => yes(try m.compare(l, r) == .lt),
             .less_equal => yes(try m.compare(l, r) != .gt),
             .equal => yes(try m.compare(l, r) == .eq),
@@ -1032,11 +1153,16 @@ const Machine = struct {
         for (args, frame[0..args.len]) |arg, *to| {
             to.* = switch (arg.*) {
                 // An array goes by reference. A name that nothing used may become one.
-                .name => |i| if (m.arrays[i].count() != 0 or m.globals[i] == .unset) .{ .array = &m.arrays[i] } else .{ .value = try m.eval(arg) },
+                .name => |i| if (m.arrays[i].count() != 0 or m.globals[i] == .unset)
+                    .{ .array = &m.arrays[i] }
+                else
+                    .{ .value = try m.eval(arg) },
                 .local => |i| m.frame[i],
                 else => .{ .value = try m.eval(arg) },
             };
-            if (to.* == .array and to.array.count() == 0 and !usesArray(f.body, to - frame.ptr)) to.* = .{ .value = .unset };
+            if (to.* == .array and to.array.count() == 0 and !usesArray(f.body, to - frame.ptr)) {
+                to.* = .{ .value = .unset };
+            }
         }
         const old = m.frame;
         m.frame = frame;
@@ -1051,7 +1177,7 @@ const Machine = struct {
         var line: S = undefined;
         if (file orelse command) |from| {
             const name = try m.text(try m.eval(from));
-            const key = if (command != null) try std.mem.concat(m.a, u8, &.{ "|", name }) else name;
+            const key = if (command != null) try mem.concat(m.a, u8, &.{ "|", name }) else name;
             const slot = try m.readers.getOrPut(m.a, key);
             if (!slot.found_existing) {
                 slot.value_ptr.* = .{ .text = "" };
@@ -1086,15 +1212,20 @@ const Machine = struct {
 
     fn cutRecord(m: *Machine, r: *Reader) Fault!?S {
         const by = try m.text(m.globals[special("RS")]);
-        if (by.len == 0) while (r.at < r.text.len and r.text[r.at] == '\n') {
-            r.at += 1;
-        };
+        if (by.len == 0) {
+            while (r.at < r.text.len and r.text[r.at] == '\n') {
+                r.at += 1;
+            }
+        }
         if (r.at >= r.text.len) return null;
         const start = r.at;
         if (by.len > 1) return m.t.unsupported("a pattern as RS", .{});
-        const end = (if (by.len == 0) std.mem.findPos(u8, r.text, start, "\n\n") else std.mem.findScalarPos(u8, r.text, start, by[0])) orelse {
+        const end = (if (by.len == 0)
+            mem.findPos(u8, r.text, start, "\n\n")
+        else
+            mem.findScalarPos(u8, r.text, start, by[0])) orelse {
             r.at = r.text.len;
-            return if (by.len == 0) std.mem.trimEnd(u8, r.text[start..], "\n") else r.text[start..];
+            return if (by.len == 0) mem.trimEnd(u8, r.text[start..], "\n") else r.text[start..];
         };
         r.at = end + 1;
         return r.text[start..end];
@@ -1114,7 +1245,11 @@ const Machine = struct {
             var name: ?S = null;
             while (m.next_arg + 1 < argc) {
                 m.next_arg += 1;
-                const arg = try m.text(m.arrays[special("ARGV")].get(try std.fmt.allocPrint(m.a, "{d}", .{m.next_arg})) orelse .unset);
+                const arg = try m.text(m.arrays[special("ARGV")].get(try fmt.allocPrint(
+                    m.a,
+                    "{d}",
+                    .{m.next_arg},
+                )) orelse .unset);
                 if (arg.len == 0) continue;
                 if (try m.given_name(arg)) continue;
                 name = arg;
@@ -1136,8 +1271,10 @@ const Machine = struct {
 
     /// `name=value` among the files.
     fn given_name(m: *Machine, arg: S) Fault!bool {
-        const at = std.mem.findScalar(u8, arg, '=') orelse return false;
-        for (arg[0..at], 0..) |c, i| if (!(std.ascii.isAlphabetic(c) or c == '_' or i != 0 and std.ascii.isDigit(c))) return false;
+        const at = mem.findScalar(u8, arg, '=') orelse return false;
+        for (arg[0..at], 0..) |c, i| {
+            if (!(ascii.isAlphabetic(c) or c == '_' or i != 0 and ascii.isDigit(c))) return false;
+        }
         if (at == 0) return false;
         if (m.names.getIndex(arg[0..at])) |i| m.globals[i] = given(try unescape(m.a, arg[at + 1 ..]));
         return true;
@@ -1178,13 +1315,16 @@ const Machine = struct {
             },
             .index => {
                 const s = try m.text(try m.eval(args[0]));
-                const at = std.mem.find(u8, s, try m.text(try m.eval(args[1])));
+                const at = mem.find(u8, s, try m.text(try m.eval(args[1])));
                 return .{ .number = if (at) |i| @floatFromInt(i + 1) else 0 };
             },
             .split => {
                 const s = try m.text(try m.eval(args[0]));
-                const by = if (args.len == 3) (if (args[2].* == .re) null else try m.text(try m.eval(args[2]))) else try m.text(m.globals[special("FS")]);
-                var parts: std.ArrayList(Value) = .empty;
+                const by = if (args.len == 3)
+                    (if (args[2].* == .re) null else try m.text(try m.eval(args[2])))
+                else
+                    try m.text(m.globals[special("FS")]);
+                var parts: ArrayList(Value) = .empty;
                 if (by) |b| try m.cut(s, b, &parts) else {
                     const key = "\x00the pattern of a split";
                     try m.patterns.put(m.a, key, args[2].re);
@@ -1192,7 +1332,7 @@ const Machine = struct {
                 }
                 const array = try m.arrayOf(args[1]);
                 array.clearRetainingCapacity();
-                for (parts.items, 1..) |v, i| try array.put(m.a, try std.fmt.allocPrint(m.a, "{d}", .{i}), v);
+                for (parts.items, 1..) |v, i| try array.put(m.a, try fmt.allocPrint(m.a, "{d}", .{i}), v);
                 return .{ .number = @floatFromInt(parts.items.len) };
             },
             .sub, .gsub => return m.replace(name == .gsub, args),
@@ -1200,14 +1340,17 @@ const Machine = struct {
                 const s = try m.text(try m.eval(args[0]));
                 const re = try m.regexOf(args[1]);
                 var caps: [1]?regex.Span = undefined;
-                const at: f64, const size: f64 = if (try re.search(m.t.a, s, 0, true, &caps)) .{ @floatFromInt(caps[0].?.from + 1), @floatFromInt(caps[0].?.to - caps[0].?.from) } else .{ 0, -1 };
+                const at: f64, const size: f64 = if (try re.search(m.t.a, s, 0, true, &caps))
+                    .{ @floatFromInt(caps[0].?.from + 1), @floatFromInt(caps[0].?.to - caps[0].?.from) }
+                else
+                    .{ 0, -1 };
                 m.globals[special("RSTART")] = .{ .number = at };
                 m.globals[special("RLENGTH")] = .{ .number = size };
                 return .{ .number = at };
             },
             .sprintf => return .{ .text = try m.formatted(args) },
-            .tolower => return .{ .text = try std.ascii.allocLowerString(m.a, try m.text(try m.eval(args[0]))) },
-            .toupper => return .{ .text = try std.ascii.allocUpperString(m.a, try m.text(try m.eval(args[0]))) },
+            .tolower => return .{ .text = try ascii.allocLowerString(m.a, try m.text(try m.eval(args[0]))) },
+            .toupper => return .{ .text = try ascii.allocUpperString(m.a, try m.text(try m.eval(args[0]))) },
             .system => {
                 const line = try m.text(try m.eval(args[0]));
                 try m.flush();
@@ -1217,7 +1360,7 @@ const Machine = struct {
             .close => {
                 const s = try m.text(try m.eval(args[0]));
                 _ = m.readers.remove(s);
-                _ = m.readers.remove(try std.mem.concat(m.a, u8, &.{ "|", s }));
+                _ = m.readers.remove(try mem.concat(m.a, u8, &.{ "|", s }));
                 if (m.writers.fetchOrderedRemove(s)) |w| {
                     var writer = w.value;
                     return .{ .number = @floatFromInt(try m.closeWriter(s, &writer)) };
@@ -1234,7 +1377,10 @@ const Machine = struct {
             .log => return .{ .number = @log(m.number(try m.eval(args[0]))) },
             .sin => return .{ .number = @sin(m.number(try m.eval(args[0]))) },
             .cos => return .{ .number = @cos(m.number(try m.eval(args[0]))) },
-            .atan2 => return .{ .number = std.math.atan2(m.number(try m.eval(args[0])), m.number(try m.eval(args[1]))) },
+            .atan2 => return .{ .number = std.math.atan2(
+                m.number(try m.eval(args[0])),
+                m.number(try m.eval(args[1])),
+            ) },
             // No two of these agree between implementations.
             .rand, .srand => return m.t.unsupported("{t}()", .{name}),
         }
@@ -1247,7 +1393,7 @@ const Machine = struct {
         const re = try m.regexOf(args[0]);
         const by = try m.text(try m.eval(args[1]));
         const s = try m.text(try m.eval(to));
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         var caps: [1]?regex.Span = undefined;
         var from: usize = 0;
         var kept: usize = 0;
@@ -1284,7 +1430,8 @@ const Machine = struct {
             const v = try m.eval(arg);
             to.* = .{ .text = try m.text(v), .number = m.number(v), .is_number = v == .number };
         }
-        return @import("printf.zig").format(m.a, how, list) catch |err| if (err == error.Unsupported) m.t.unsupported("the format `{s}`", .{how}) else err;
+        return @import("printf.zig").format(m.a, how, list) catch |err|
+            if (err == error.Unsupported) m.t.unsupported("the format `{s}`", .{how}) else err;
     }
 
     fn write(m: *Machine, p: Print, s: S) Fault!void {
@@ -1294,10 +1441,20 @@ const Machine = struct {
         const slot = try m.writers.getOrPut(m.a, name);
         if (!slot.found_existing) {
             slot.value_ptr.* = .{ .pipe = p.how == .pipe, .out = .{ .fd = null } };
-            if (p.how != .pipe) slot.value_ptr.out.fd = if (eql(name, "/dev/stderr")) 2 else tool.open(m.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = p.how == .write, .APPEND = p.how == .append }) orelse {
-                m.t.say("{s}: {s}", .{ name, tool.reason() });
-                return error.Usage;
-            };
+            if (p.how != .pipe) {
+                slot.value_ptr.out.fd = if (eql(name, "/dev/stderr"))
+                    2
+                else
+                    tool.open(m.a, name, .{
+                        .ACCMODE = .WRONLY,
+                        .CREAT = true,
+                        .TRUNC = p.how == .write,
+                        .APPEND = p.how == .append,
+                    }) orelse {
+                        m.t.say("{s}: {s}", .{ name, tool.reason() });
+                        return error.Usage;
+                    };
+            }
         }
         try slot.value_ptr.out.add(m.a, s);
     }
@@ -1323,12 +1480,15 @@ const Machine = struct {
             .block => |list| for (list) |*one| try m.exec(one),
             .expr => |e| _ = try m.eval(e),
             .print => |p| {
-                var out: std.ArrayList(u8) = .empty;
+                var out: ArrayList(u8) = .empty;
                 if (p.args.len == 0) try out.appendSlice(m.a, try m.text(try m.field(0)));
                 for (p.args, 0..) |arg, i| {
                     if (i != 0) try out.appendSlice(m.a, try m.text(m.globals[special("OFS")]));
                     const v = try m.eval(arg);
-                    try out.appendSlice(m.a, if (v == .number) try m.format(v.number, special("OFMT")) else try m.text(v));
+                    try out.appendSlice(
+                        m.a,
+                        if (v == .number) try m.format(v.number, special("OFMT")) else try m.text(v),
+                    );
                 }
                 try out.appendSlice(m.a, try m.text(m.globals[special("ORS")]));
                 try m.write(p, out.items);
@@ -1416,7 +1576,9 @@ fn usesArray(body: Stmt, i: usize) bool {
         .expr => |e| exprUses(e, i),
         .print, .printf => |p| anyUses(p.args, i) or (p.to != null and exprUses(p.to.?, i)),
         .@"if" => |s| exprUses(s.of, i) or usesArray(s.then.*, i) or (s.other != null and usesArray(s.other.?.*, i)),
-        .@"while" => |s| (s.of != null and exprUses(s.of.?, i)) or usesArray(s.body.*, i) or (s.step != null and usesArray(s.step.?.*, i)),
+        .@"while" => |s| (s.of != null and exprUses(s.of.?, i)) or
+            usesArray(s.body.*, i) or
+            (s.step != null and usesArray(s.step.?.*, i)),
         .each => |s| isLocal(s.array, i) or usesArray(s.body.*, i),
         .delete => |d| isLocal(d.array, i),
         .exit, .@"return" => |e| e != null and exprUses(e.?, i),
@@ -1459,12 +1621,12 @@ pub fn run(t: *Tool) Error!u8 {
     const a = t.a;
     var src: ?S = null;
     var sep: ?S = null;
-    var sets: std.ArrayList(S) = .empty;
+    var sets: ArrayList(S) = .empty;
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |c| switch (c) {
         'f' => {
             const more = try t.read(try l.value()) orelse return 2;
-            src = if (src) |old| try std.mem.concat(a, u8, &.{ old, "\n", more }) else more;
+            src = if (src) |old| try mem.concat(a, u8, &.{ old, "\n", more }) else more;
         },
         'F' => sep = try l.value(),
         'v' => try sets.append(a, try l.value()),
@@ -1476,13 +1638,21 @@ pub fn run(t: *Tool) Error!u8 {
         src = rest[0];
         rest = rest[1..];
     }
-    var names: std.array_hash_map.String(void) = .empty;
+    var names: array_hash_map.String(void) = .empty;
     for (specials) |name| try names.put(a, name, {});
-    for (sets.items) |set| try names.put(a, set[0 .. std.mem.findScalar(u8, set, '=') orelse return error.Usage], {});
+    for (sets.items) |set| try names.put(a, set[0 .. mem.findScalar(u8, set, '=') orelse return error.Usage], {});
     var p: Parser = .{ .t = t, .a = a, .src = src.?, .names = &names };
     p.program() catch |err| return if (err == error.Usage) 2 else err;
     const n = names.count();
-    var m: Machine = .{ .t = t, .a = a, .names = &names, .globals = try a.alloc(Value, n), .arrays = try a.alloc(Array, n), .functions = p.functions, .args = rest };
+    var m: Machine = .{
+        .t = t,
+        .a = a,
+        .names = &names,
+        .globals = try a.alloc(Value, n),
+        .arrays = try a.alloc(Array, n),
+        .functions = p.functions,
+        .args = rest,
+    };
     @memset(m.globals, .unset);
     @memset(m.arrays, .empty);
     m.globals[special("FS")] = .{ .text = if (sep) |s| (if (eql(s, "t")) "\t" else try unescape(a, s)) else " " };
@@ -1495,7 +1665,7 @@ pub fn run(t: *Tool) Error!u8 {
     m.globals[special("ARGC")] = .{ .number = @floatFromInt(rest.len + 1) };
     const argv = &m.arrays[special("ARGV")];
     try argv.put(a, "0", .{ .text = "awk" });
-    for (rest, 1..) |arg, i| try argv.put(a, try std.fmt.allocPrint(a, "{d}", .{i}), Machine.given(arg));
+    for (rest, 1..) |arg, i| try argv.put(a, try fmt.allocPrint(a, "{d}", .{i}), Machine.given(arg));
     for (t.env.keys(), t.env.values()) |key, v| try m.arrays[special("ENVIRON")].put(a, key, Machine.given(v));
     var code: ?u8 = null;
     for (sets.items) |set| _ = m.given_name(set) catch return 2;

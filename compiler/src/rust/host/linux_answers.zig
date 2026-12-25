@@ -9,6 +9,11 @@ const Tree = @import("linux_tree.zig").Tree;
 const S = []const u8;
 const Fd = linux.fd_t;
 const Pid = linux.pid_t;
+const fmt = std.fmt;
+const mem = std.mem;
+
+const descriptor_of = "/proc/{d}/fd/{d}";
+const own_descriptor = "/proc/self/fd/{d}";
 
 const Notice = extern struct {
     id: u64,
@@ -30,7 +35,42 @@ comptime {
     std.debug.assert(@sizeOf(Notice) == 80 and @sizeOf(Reply) == 24);
 }
 
-const Call = enum { open, openat, fork, vfork, clone, execve, stat, lstat, newfstatat, statx, access, faccessat, faccessat2, readlink, readlinkat, chdir, chmod, fchmod, fchmodat, fchmodat2, chown, lchown, fchown, fchownat, utimensat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr, kill, tkill, tgkill };
+const Call = enum {
+    open,
+    openat,
+    fork,
+    vfork,
+    clone,
+    execve,
+    stat,
+    lstat,
+    newfstatat,
+    statx,
+    access,
+    faccessat,
+    faccessat2,
+    readlink,
+    readlinkat,
+    chdir,
+    chmod,
+    fchmod,
+    fchmodat,
+    fchmodat2,
+    chown,
+    lchown,
+    fchown,
+    fchownat,
+    utimensat,
+    setxattr,
+    lsetxattr,
+    fsetxattr,
+    removexattr,
+    lremovexattr,
+    fremovexattr,
+    kill,
+    tkill,
+    tgkill,
+};
 const at_cwd: u64 = @bitCast(@as(i64, linux.AT.FDCWD));
 
 const Answer = union(enum) {
@@ -44,6 +84,7 @@ const Answer = union(enum) {
     crowded,
 
     const done: Answer = .{ .value = 0 };
+
     fn of(result: usize) Answer {
         const e = linux.errno(result);
         return if (e == .SUCCESS) .{ .value = @intCast(result) } else .{ .refused = e };
@@ -60,9 +101,10 @@ pub const Supervisor = struct {
     tree: ?*Tree,
 
     pub const Served = enum { served, crowded };
+
     /// Waits for one call and answers it.
     pub fn serve(s: Supervisor) !Served {
-        var n: Notice = std.mem.zeroes(Notice);
+        var n: Notice = mem.zeroes(Notice);
         switch (linux.errno(linux.ioctl(s.listener, receive, @intFromPtr(&n)))) {
             .SUCCESS => {},
             // The caller ended before we looked.
@@ -79,7 +121,13 @@ pub const Supervisor = struct {
                 defer _ = linux.close(f.fd);
                 const and_answer = 2;
                 const cloexec: u32 = @bitCast(linux.O{ .CLOEXEC = true });
-                var give: Give = .{ .id = n.id, .flags = and_answer, .from = @intCast(f.fd), .to = 0, .to_flags = if (f.close) cloexec else 0 };
+                var give: Give = .{
+                    .id = n.id,
+                    .flags = and_answer,
+                    .from = @intCast(f.fd),
+                    .to = 0,
+                    .to_flags = if (f.close) cloexec else 0,
+                };
                 var result = linux.errno(linux.ioctl(s.listener, put, @intFromPtr(&give)));
                 // Older kernels use fget instead of fget_raw for ADDFD and reject O_PATH.
                 // Reopen only a readable directory, relative to the descriptor we checked.
@@ -115,9 +163,12 @@ pub const Supervisor = struct {
         const itself = linux.AT.EMPTY_PATH;
         return switch (call) {
             // Those of a thread do not come here.
-            .fork, .vfork, .clone => if (try (s.tree orelse return .{ .refused = .PERM }).room()) .proceed else .crowded,
-            // Landlock says which. This only refuses one that has the rights of another user, although it would run with
-            // the guest's.
+            .fork, .vfork, .clone => if (try (s.tree orelse return .{ .refused = .PERM }).room())
+                .proceed
+            else
+                .crowded,
+            // Landlock says which. This only refuses one that has the rights of another user, although it would run
+            // with the guest's.
             .execve => blk: {
                 const file = switch (s.find(n, at_cwd, x[0], 0)) {
                     .file => |f| f,
@@ -128,7 +179,10 @@ pub const Supervisor = struct {
                 var words: Stat align(8) = undefined;
                 const got = linux.syscall4(.newfstatat, fdArg(file.fd), @intFromPtr(""), @intFromPtr(&words), itself);
                 if (linux.errno(got) != .SUCCESS) return .of(got);
-                break :blk if (std.mem.readInt(u32, words[mode_at..][0..4], .native) & foreign_rights != 0) .{ .refused = .PERM } else .proceed;
+                break :blk if (mem.readInt(u32, words[mode_at..][0..4], .native) & foreign_rights != 0)
+                    .{ .refused = .PERM }
+                else
+                    .proceed;
             },
             .open => s.place(n, at_cwd, x[0], x[1]),
             .openat => s.place(n, x[0], x[1], x[2]),
@@ -162,14 +216,21 @@ pub const Supervisor = struct {
             .fchown => s.setOwner(s.held(n, x[0]), x[1], x[2]),
             .fchownat => s.setOwner(s.find(n, x[0], x[1], x[4]), x[2], x[3]),
             .setxattr => s.attribute(n, s.find(n, at_cwd, x[0], 0), x[1], .{ .at = x[2], .size = x[3], .flags = x[4] }),
-            .lsetxattr => s.attribute(n, s.find(n, at_cwd, x[0], nofollow), x[1], .{ .at = x[2], .size = x[3], .flags = x[4] }),
+            .lsetxattr => s.attribute(n, s.find(n, at_cwd, x[0], nofollow), x[1], .{
+                .at = x[2],
+                .size = x[3],
+                .flags = x[4],
+            }),
             .fsetxattr => s.attribute(n, s.held(n, x[0]), x[1], .{ .at = x[2], .size = x[3], .flags = x[4] }),
             .removexattr => s.attribute(n, s.find(n, at_cwd, x[0], 0), x[1], null),
             .lremovexattr => s.attribute(n, s.find(n, at_cwd, x[0], nofollow), x[1], null),
             .fremovexattr => s.attribute(n, s.held(n, x[0]), x[1], null),
             // Without a path it changes an open file.
             .utimensat => blk: {
-                const file = switch (if (x[1] == 0) s.held(n, x[0]) else s.find(n, x[0], x[1], x[3] & (nofollow | itself))) {
+                const file = switch (if (x[1] == 0)
+                    s.held(n, x[0])
+                else
+                    s.find(n, x[0], x[1], x[3] & (nofollow | itself))) {
                     .file => |f| f,
                     .above => return .{ .refused = .PERM },
                     .refused => |e| return .{ .refused = e },
@@ -178,7 +239,13 @@ pub const Supervisor = struct {
                 if (!file.access.writable) return .{ .refused = .PERM };
                 var times: [32]u8 align(8) = undefined;
                 if (x[2] != 0 and !read(n.pid, x[2], &times)) return .{ .refused = .FAULT };
-                break :blk .of(linux.syscall4(.utimensat, fdArg(file.fd), @intFromPtr(""), if (x[2] == 0) 0 else @intFromPtr(&times), itself));
+                break :blk .of(linux.syscall4(
+                    .utimensat,
+                    fdArg(file.fd),
+                    @intFromPtr(""),
+                    if (x[2] == 0) 0 else @intFromPtr(&times),
+                    itself,
+                ));
             },
         };
     }
@@ -204,7 +271,11 @@ pub const Supervisor = struct {
             _ = linux.close(file.fd);
             return .{ .refused = .NOTDIR };
         }
-        return .{ .file = .{ .fd = file.fd, .close = how.CLOEXEC, .read_dir = how.DIRECTORY and file.access.read_dir } };
+        return .{ .file = .{
+            .fd = file.fd,
+            .close = how.CLOEXEC,
+            .read_dir = how.DIRECTORY and file.access.read_dir,
+        } };
     }
 
     const Access = struct { writable: bool = false, read_dir: bool = false };
@@ -215,17 +286,22 @@ pub const Supervisor = struct {
         above,
         refused: linux.E,
     };
+
     /// The file that the guest names. `flags` are those of the `*at` calls.
     fn find(s: Supervisor, n: Notice, dir: u64, path_at: u64, flags: u64) Found {
         var name: [4096]u8 = undefined;
         var other: [4096]u8 = undefined;
-        const path = theirs(n.pid, readText(n.pid, path_at, &name) orelse return .{ .refused = .FAULT }, &other) orelse return .{ .refused = .NAMETOOLONG };
+        const path = theirs(n.pid, readText(n.pid, path_at, &name) orelse return .{ .refused = .FAULT }, &other) orelse
+            return .{ .refused = .NAMETOOLONG };
         const at: i32 = @bitCast(@as(u32, @truncate(dir)));
         var buffer: [64]u8 = undefined;
         if (path.len == 0) {
             if (flags & linux.AT.EMPTY_PATH == 0) return .{ .refused = .NOENT };
             // What it holds open it may look at, wherever that came from. Changing it is another question.
-            const from = if (at == linux.AT.FDCWD) print(&buffer, "/proc/{d}/cwd", .{n.pid}) else print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
+            const from = if (at == linux.AT.FDCWD)
+                print(&buffer, "/proc/{d}/cwd", .{n.pid})
+            else
+                print(&buffer, descriptor_of, .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .CLOEXEC = true }, 0);
             if (linux.errno(opened) != .SUCCESS) return .{ .refused = .BADF };
             if (!s.alive(n, @intCast(opened))) return .{ .refused = .PERM };
@@ -237,31 +313,45 @@ pub const Supervisor = struct {
             _ = linux.close(base);
         };
         if (path[0] != '/') {
-            const from = if (at == linux.AT.FDCWD) print(&buffer, "/proc/{d}/cwd", .{n.pid}) else print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
+            const from = if (at == linux.AT.FDCWD)
+                print(&buffer, "/proc/{d}/cwd", .{n.pid})
+            else
+                print(&buffer, descriptor_of, .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-            if (linux.errno(opened) != .SUCCESS) return .{ .refused = if (linux.errno(opened) == .NOTDIR) .NOTDIR else .BADF };
+            if (linux.errno(opened) != .SUCCESS) {
+                return .{ .refused = if (linux.errno(opened) == .NOTDIR) .NOTDIR else .BADF };
+            }
             base = @intCast(opened);
         }
-        const opened = linux.openat(base, path, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = flags & linux.AT.SYMLINK_NOFOLLOW != 0 }, 0);
+        const opened = linux.openat(
+            base,
+            path,
+            .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = flags & linux.AT.SYMLINK_NOFOLLOW != 0 },
+            0,
+        );
         // A missing file is one also where nothing is granted. So it is on macOS.
         if (linux.errno(opened) != .SUCCESS) return .{ .refused = linux.errno(opened) };
         return s.judged(n, @intCast(opened));
     }
 
-    /// The file that the guest has open under this number. That it is open says nothing of what may be done with it: it can
-    /// be open for reading only, or have come from outside, as a file that the shell made its input. The path is that by
-    /// which it was opened, as for Landlock, so a second name elsewhere gives no right, and nothing of the guest's moves a
-    /// file across the border of what it may write. What is judged here is also what is changed, whatever the guest does
-    /// with its number meanwhile.
+    /// The file that the guest has open under this number. That it is open says nothing of what may be done with it: it
+    /// can be open for reading only, or have come from outside, as a file that the shell made its input. The path is
+    /// that by which it was opened, as for Landlock, so a second name elsewhere gives no right, and nothing of the
+    /// guest's moves a file across the border of what it may write. What is judged here is also what is changed,
+    /// whatever the guest does with its number meanwhile.
     fn held(s: Supervisor, n: Notice, number: u64) Found {
         var buffer: [64]u8 = undefined;
-        const opened = linux.open(print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, @as(u32, @truncate(number)) }), .{ .PATH = true, .CLOEXEC = true }, 0);
+        const opened = linux.open(
+            print(&buffer, descriptor_of, .{ n.pid, @as(u32, @truncate(number)) }),
+            .{ .PATH = true, .CLOEXEC = true },
+            0,
+        );
         if (linux.errno(opened) != .SUCCESS) return .{ .refused = if (linux.errno(opened) == .NOENT) .BADF else .PERM };
         return s.judged(n, @intCast(opened));
     }
 
-    /// Whether the guest still waits. If not, its number could be another process's by now, so `fd` is closed: it was opened
-    /// through that number.
+    /// Whether the guest still waits. If not, its number could be another process's by now, so `fd` is closed: it was
+    /// opened through that number.
     fn alive(s: Supervisor, n: Notice, fd: Fd) bool {
         if (linux.errno(linux.ioctl(s.listener, valid, @intFromPtr(&n.id))) == .SUCCESS) return true;
         _ = linux.close(fd);
@@ -282,10 +372,11 @@ pub const Supervisor = struct {
         above,
         no,
     };
+
     fn judge(s: Supervisor, real: S) Judged {
         var out: Judged = .no;
         for (s.grants) |g| {
-            const root = std.mem.span(g.path);
+            const root = mem.span(g.path);
             if (within(real, root)) {
                 if (out == .no) out = .{ .granted = .{} };
                 if (g.rights.write_file and g.rights.make_reg) out.granted.writable = true;
@@ -300,10 +391,16 @@ pub const Supervisor = struct {
         var words: Stat align(8) = @splat(0);
         switch (s.find(n, dir, path, flags)) {
             .refused => |e| return .{ .refused = e },
-            .above => std.mem.writeInt(u32, words[mode_at..][0..4], directory, .native),
+            .above => mem.writeInt(u32, words[mode_at..][0..4], directory, .native),
             .file => |f| {
                 defer _ = linux.close(f.fd);
-                const got = linux.syscall4(.newfstatat, fdArg(f.fd), @intFromPtr(""), @intFromPtr(&words), linux.AT.EMPTY_PATH);
+                const got = linux.syscall4(
+                    .newfstatat,
+                    fdArg(f.fd),
+                    @intFromPtr(""),
+                    @intFromPtr(&words),
+                    linux.AT.EMPTY_PATH,
+                );
                 if (linux.errno(got) != .SUCCESS) return .of(got);
             },
         }
@@ -316,12 +413,19 @@ pub const Supervisor = struct {
             .refused => |e| return .{ .refused = e },
             .above => {
                 const basic = 0x7ff;
-                std.mem.writeInt(u32, words[0..4], basic, .native);
-                std.mem.writeInt(u16, words[28..30], directory, .native);
+                mem.writeInt(u32, words[0..4], basic, .native);
+                mem.writeInt(u16, words[28..30], directory, .native);
             },
             .file => |f| {
                 defer _ = linux.close(f.fd);
-                const got = linux.syscall5(.statx, fdArg(f.fd), @intFromPtr(""), linux.AT.EMPTY_PATH, x[3], @intFromPtr(&words));
+                const got = linux.syscall5(
+                    .statx,
+                    fdArg(f.fd),
+                    @intFromPtr(""),
+                    linux.AT.EMPTY_PATH,
+                    x[3],
+                    @intFromPtr(&words),
+                );
                 if (linux.errno(got) != .SUCCESS) return .of(got);
             },
         }
@@ -338,7 +442,12 @@ pub const Supervisor = struct {
                 defer _ = linux.close(f.fd);
                 if (mode & writes != 0 and !f.access.writable) return .{ .refused = .ACCES };
                 var buffer: [64]u8 = undefined;
-                return .of(linux.syscall3(.faccessat, at_cwd, @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr), mode));
+                return .of(linux.syscall3(
+                    .faccessat,
+                    at_cwd,
+                    @intFromPtr(print(&buffer, own_descriptor, .{f.fd}).ptr),
+                    mode,
+                ));
             },
         }
     }
@@ -346,22 +455,29 @@ pub const Supervisor = struct {
     fn readlink(s: Supervisor, n: Notice, dir: u64, path: u64, to: u64, size: u64) Answer {
         var name: [4096]u8 = undefined;
         var target: [4096]u8 = undefined;
-        // How a program asks for its own file, and for the path of one that it has open. Here `self` would be the supervisor.
+        // How a program asks for its own file, and for the path of one that it has open. Here `self` would be the
+        // supervisor.
         const text = readText(n.pid, path, &name) orelse return .{ .refused = .FAULT };
-        const own: ?S = std.mem.cutPrefix(u8, text, "/proc/self/");
+        const own: ?S = mem.cutPrefix(u8, text, "/proc/self/");
         var buffer: [64]u8 = undefined;
-        const length = if (own != null and std.mem.eql(u8, own.?, "exe"))
+        const length = if (own != null and mem.eql(u8, own.?, "exe"))
             linux.readlink(print(&buffer, "/proc/{d}/exe", .{n.pid}), &target, target.len)
-        else if (own != null and std.mem.startsWith(u8, own.?, "fd/") and std.fmt.parseInt(u31, own.?[3..], 10) catch null != null)
-            linux.readlink(print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, std.fmt.parseInt(u31, own.?[3..], 10) catch unreachable }), &target, target.len)
+        else if (own != null and
+            mem.startsWith(u8, own.?, "fd/") and
+            fmt.parseInt(u31, own.?[3..], 10) catch null != null)
+            linux.readlink(
+                print(&buffer, descriptor_of, .{ n.pid, fmt.parseInt(u31, own.?[3..], 10) catch unreachable }),
+                &target,
+                target.len,
+            )
         else switch (s.find(n, dir, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.EMPTY_PATH)) {
             .refused => |e| return .{ .refused = e },
             .above => return .{ .refused = .INVAL },
             .file => |f| blk: {
                 defer _ = linux.close(f.fd);
                 const got = linux.syscall4(.readlinkat, fdArg(f.fd), @intFromPtr(""), @intFromPtr(&target), target.len);
-                // Asked by our empty name, the kernel says NOENT of a file that is no link. The guest named the file, and
-                // realpath, which asks of every part of a path, takes only INVAL to mean "no link".
+                // Asked by our empty name, the kernel says NOENT of a file that is no link. The guest named the file,
+                // and realpath, which asks of every part of a path, takes only INVAL to mean "no link".
                 if (text.len != 0 and linux.errno(got) == .NOENT) return .{ .refused = .INVAL };
                 break :blk got;
             },
@@ -380,7 +496,12 @@ pub const Supervisor = struct {
                 defer _ = linux.close(f.fd);
                 if (!f.access.writable) return .{ .refused = .PERM };
                 var buffer: [64]u8 = undefined;
-                return .of(linux.syscall3(.fchmodat, at_cwd, @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr), mode));
+                return .of(linux.syscall3(
+                    .fchmodat,
+                    at_cwd,
+                    @intFromPtr(print(&buffer, own_descriptor, .{f.fd}).ptr),
+                    mode,
+                ));
             },
         }
     }
@@ -395,7 +516,12 @@ pub const Supervisor = struct {
             .file => |f| {
                 defer _ = linux.close(f.fd);
                 const as_is = std.math.maxInt(u32);
-                if (!f.access.writable or (user != as_is and user != linux.geteuid()) or (group != as_is and group != linux.getegid())) return .{ .refused = .PERM };
+                if (!f.access.writable or
+                    (user != as_is and user != linux.geteuid()) or
+                    (group != as_is and group != linux.getegid()))
+                {
+                    return .{ .refused = .PERM };
+                }
                 return .of(linux.fchownat(f.fd, "", user, group, linux.AT.EMPTY_PATH));
             },
         }
@@ -403,7 +529,13 @@ pub const Supervisor = struct {
 
     /// Only the program's own: the others hold who may read a file, and with whose rights a program runs.
     /// `null` removes it.
-    fn attribute(_: Supervisor, n: Notice, found: Found, name_at: u64, to: ?struct { at: u64, size: u64, flags: u64 }) Answer {
+    fn attribute(
+        _: Supervisor,
+        n: Notice,
+        found: Found,
+        name_at: u64,
+        to: ?struct { at: u64, size: u64, flags: u64 },
+    ) Answer {
         switch (found) {
             .refused => |e| return .{ .refused = e },
             .above => return .{ .refused = .PERM },
@@ -412,16 +544,23 @@ pub const Supervisor = struct {
                 if (!f.access.writable) return .{ .refused = .PERM };
                 var text: [4096]u8 = undefined;
                 const name = readText(n.pid, name_at, &text) orelse return .{ .refused = .FAULT };
-                if (!std.mem.startsWith(u8, name, "user.")) return .{ .refused = .PERM };
+                if (!mem.startsWith(u8, name, "user.")) return .{ .refused = .PERM };
                 var buffer: [64]u8 = undefined;
-                const file = @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr);
+                const file = @intFromPtr(print(&buffer, own_descriptor, .{f.fd}).ptr);
                 const given = to orelse return .of(linux.syscall2(.removexattr, file, @intFromPtr(name.ptr)));
                 // The kernel takes no larger one.
                 var value: [1 << 16]u8 = undefined;
                 if (given.size > value.len) return .{ .refused = .@"2BIG" };
                 const bytes = value[0..@intCast(given.size)];
                 if (bytes.len != 0 and !read(n.pid, given.at, bytes)) return .{ .refused = .FAULT };
-                return .of(linux.syscall5(.setxattr, file, @intFromPtr(name.ptr), @intFromPtr(bytes.ptr), bytes.len, given.flags));
+                return .of(linux.syscall5(
+                    .setxattr,
+                    file,
+                    @intFromPtr(name.ptr),
+                    @intFromPtr(bytes.ptr),
+                    bytes.len,
+                    given.flags,
+                ));
             },
         }
     }
@@ -441,7 +580,13 @@ pub const Beside = struct {
         errdefer for (ends) |fd| {
             _ = linux.close(fd);
         };
-        return .{ .thread = try .spawn(.{}, answerAll, .{ Supervisor{ .grants = grants, .known = &.{}, .listener = listener, .tree = null }, ends[0] }), .stop = ends[1] };
+        return .{
+            .thread = try .spawn(.{}, answerAll, .{
+                Supervisor{ .grants = grants, .known = &.{}, .listener = listener, .tree = null },
+                ends[0],
+            }),
+            .stop = ends[1],
+        };
     }
 
     pub fn end(b: Beside) void {
@@ -454,7 +599,10 @@ pub const Beside = struct {
         defer _ = linux.close(stopped);
         defer _ = linux.close(s.listener);
         while (true) {
-            var ready = [_]linux.pollfd{ .{ .fd = s.listener, .events = linux.POLL.IN, .revents = 0 }, .{ .fd = stopped, .events = linux.POLL.IN, .revents = 0 } };
+            var ready = [_]linux.pollfd{
+                .{ .fd = s.listener, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = stopped, .events = linux.POLL.IN, .revents = 0 },
+            };
             const n = linux.poll(&ready, ready.len, -1);
             if (linux.errno(n) == .INTR) continue;
             if (linux.errno(n) != .SUCCESS or ready[1].revents != 0) return;
@@ -476,22 +624,22 @@ const foreign_rights = rules.foreign_rights;
 /// The path of a file that this process has open. Empty where it has none that could be granted.
 fn whereabouts(fd: Fd, to: *[4096]u8) S {
     var buffer: [64]u8 = undefined;
-    const length = linux.readlink(print(&buffer, "/proc/self/fd/{d}", .{fd}), to, to.len);
+    const length = linux.readlink(print(&buffer, own_descriptor, .{fd}), to, to.len);
     return if (linux.errno(length) == .SUCCESS and length < to.len) to[0..length] else "";
 }
 
 fn isDirectory(fd: Fd) bool {
     var words: Stat align(8) = undefined;
     const got = linux.syscall4(.newfstatat, fdArg(fd), @intFromPtr(""), @intFromPtr(&words), linux.AT.EMPTY_PATH);
-    return linux.errno(got) == .SUCCESS and std.mem.readInt(u32, words[mode_at..][0..4], .native) & 0o170000 == 0o40000;
+    return linux.errno(got) == .SUCCESS and mem.readInt(u32, words[mode_at..][0..4], .native) & 0o170000 == 0o40000;
 }
 
-/// In a path of the guest `self` is the guest, and what it names as open is what it has open. libc changes the mode of a
-/// file that it does not want to follow through such a path.
+/// In a path of the guest `self` is the guest, and what it names as open is what it has open. libc changes the mode of
+/// a file that it does not want to follow through such a path.
 fn theirs(pid: u32, path: [:0]const u8, to: *[4096]u8) ?[:0]const u8 {
     for ([_][2]S{ .{ "/proc/self/", "" }, .{ "/proc/thread-self/", "" }, .{ "/dev/fd/", "fd/" } }) |known| {
-        const rest = std.mem.cutPrefix(u8, path, known[0]) orelse continue;
-        return std.fmt.bufPrintSentinel(to, "/proc/{d}/{s}{s}", .{ pid, known[1], rest }, 0) catch null;
+        const rest = mem.cutPrefix(u8, path, known[0]) orelse continue;
+        return fmt.bufPrintSentinel(to, "/proc/{d}/{s}{s}", .{ pid, known[1], rest }, 0) catch null;
     }
     return path;
 }
@@ -499,14 +647,20 @@ fn theirs(pid: u32, path: [:0]const u8, to: *[4096]u8) ?[:0]const u8 {
 test "rust.host a path of a guest names the guest's own open files" {
     const t = std.testing;
     var buffer: [4096]u8 = undefined;
-    for ([_][2][:0]const u8{ .{ "/proc/self/fd/3", "/proc/77/fd/3" }, .{ "/proc/thread-self/fd/4", "/proc/77/fd/4" }, .{ "/dev/fd/5", "/proc/77/fd/5" }, .{ "/proc/selfish", "/proc/selfish" }, .{ "a/proc/self/fd/3", "a/proc/self/fd/3" } }) |row|
+    for ([_][2][:0]const u8{
+        .{ "/proc/self/fd/3", "/proc/77/fd/3" },
+        .{ "/proc/thread-self/fd/4", "/proc/77/fd/4" },
+        .{ "/dev/fd/5", "/proc/77/fd/5" },
+        .{ "/proc/selfish", "/proc/selfish" },
+        .{ "a/proc/self/fd/3", "a/proc/self/fd/3" },
+    }) |row|
         try t.expectEqualStrings(row[1], theirs(77, row[0], &buffer).?);
     const long = "/proc/self/" ++ @as([4090:0]u8, @splat('a'));
     try t.expectEqual(null, theirs(77, long, &buffer));
 }
 
 fn within(path: S, root: S) bool {
-    if (!std.mem.startsWith(u8, path, root)) return false;
+    if (!mem.startsWith(u8, path, root)) return false;
     return path.len == root.len or root.len == 1 or path[root.len] == '/';
 }
 
@@ -516,21 +670,24 @@ fn fdArg(fd: Fd) usize {
 
 /// Every caller's buffer has room for its words and three numbers.
 fn print(buffer: []u8, comptime words: S, args: anytype) [:0]const u8 {
-    return std.fmt.bufPrintSentinel(buffer, words, args, 0) catch unreachable;
+    return fmt.bufPrintSentinel(buffer, words, args, 0) catch unreachable;
 }
 
 const Span = extern struct { base: usize, len: usize };
+
 fn read(pid: u32, from: u64, to: []u8) bool {
     const here: Span = .{ .base = @intFromPtr(to.ptr), .len = to.len };
     const there: Span = .{ .base = @intCast(from), .len = to.len };
     return linux.syscall6(.process_vm_readv, pid, @intFromPtr(&here), 1, @intFromPtr(&there), 1, 0) == to.len;
 }
+
 fn write(pid: u32, to: u64, from: S) bool {
     if (from.len == 0) return true;
     const here: Span = .{ .base = @intFromPtr(from.ptr), .len = from.len };
     const there: Span = .{ .base = @intCast(to), .len = from.len };
     return linux.syscall6(.process_vm_writev, pid, @intFromPtr(&here), 1, @intFromPtr(&there), 1, 0) == from.len;
 }
+
 /// Page by page, because the next one may not be there.
 fn readText(pid: u32, from: u64, to: *[4096]u8) ?[:0]const u8 {
     const page = 4096;
@@ -539,42 +696,77 @@ fn readText(pid: u32, from: u64, to: *[4096]u8) ?[:0]const u8 {
         const start = std.math.add(u64, from, n) catch return null;
         const part = to[n..][0..@min(to.len - n, page - start % page)];
         if (!read(pid, start, part)) return null;
-        if (std.mem.findScalar(u8, part, 0)) |i| return to[0 .. n + i :0];
+        if (mem.findScalar(u8, part, 0)) |i| return to[0 .. n + i :0];
         n += part.len;
     }
     return null;
 }
 
 const Files = extern struct { head: linux.cmsghdr, fd: Fd };
+
 /// Only one system call, for a child after a fork.
 pub fn sendFile(to: Fd, fd: Fd) usize {
     const byte = [1]u8{0};
     const part = [1]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
-    const files: Files = .{ .head = .{ .len = @offsetOf(Files, "fd") + @sizeOf(Fd), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS }, .fd = fd };
-    return linux.sendmsg(to, &.{ .name = null, .namelen = 0, .iov = &part, .iovlen = 1, .control = &files, .controllen = @sizeOf(Files), .flags = 0 }, linux.MSG.NOSIGNAL);
+    const files: Files = .{
+        .head = .{ .len = @offsetOf(Files, "fd") + @sizeOf(Fd), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS },
+        .fd = fd,
+    };
+    return linux.sendmsg(
+        to,
+        &.{
+            .name = null,
+            .namelen = 0,
+            .iov = &part,
+            .iovlen = 1,
+            .control = &files,
+            .controllen = @sizeOf(Files),
+            .flags = 0,
+        },
+        linux.MSG.NOSIGNAL,
+    );
 }
+
 fn receiveFile(from: Fd) !Fd {
     var byte: [1]u8 = undefined;
     var part = [1]std.posix.iovec{.{ .base = &byte, .len = 1 }};
     var files: Files = undefined;
-    var message: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &part, .iovlen = 1, .control = &files, .controllen = @sizeOf(Files), .flags = 0 };
+    var message: linux.msghdr = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &part,
+        .iovlen = 1,
+        .control = &files,
+        .controllen = @sizeOf(Files),
+        .flags = 0,
+    };
     while (true) {
         const n = linux.recvmsg(from, &message, linux.MSG.CMSG_CLOEXEC);
         if (linux.errno(n) == .INTR) continue;
-        if (linux.errno(n) != .SUCCESS or n != 1 or message.controllen < @offsetOf(Files, "fd") + @sizeOf(Fd) or files.head.type != linux.SCM.RIGHTS) return error.NoListener;
+        if (linux.errno(n) != .SUCCESS or
+            n != 1 or
+            message.controllen < @offsetOf(Files, "fd") + @sizeOf(Fd) or
+            files.head.type != linux.SCM.RIGHTS)
+        {
+            return error.NoListener;
+        }
         return files.fd;
     }
 }
 
 /// What a confined child does with its two ends.
 pub const Ends = struct { tell: Fd, hear: Fd };
+
 /// In the child, which leads a session: confined when it returns. `null`: no failure. Only system calls.
 pub fn enter(grants: []const rules.Grant, program: []const rules.Filter, ends: Ends) ?rules.Step {
     switch (rules.landlock(grants, false)) {
         .done => {},
         .failed => |f| return f.step,
     }
-    const prog: extern struct { len: u16, filter: [*]const rules.Filter } = .{ .len = @intCast(program.len), .filter = program.ptr };
+    const prog: extern struct {
+        len: u16,
+        filter: [*]const rules.Filter,
+    } = .{ .len = @intCast(program.len), .filter = program.ptr };
     const new_listener = 1 << 3;
     const listener = linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, new_listener, &prog);
     if (linux.errno(listener) != .SUCCESS) return .filter;

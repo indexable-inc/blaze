@@ -4,6 +4,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const Landing = common.Landing;
+const math = std.math;
 const Bytes = std.ArrayListUnmanaged(u8);
 const A = std.mem.Allocator;
 
@@ -17,11 +18,13 @@ pub const Frame = struct {
     len: u8 = 0,
 
     pub const Saved = struct { reg: u8, below: u32 };
+
     /// `reg` lies `below` bytes under the end of the caller's stack.
     pub fn keep(f: *Frame, reg: u8, below: u32) void {
         f.saved[f.len] = .{ .reg = reg, .below = below };
         f.len += 1;
     }
+
     /// `reg` lies at `base + at`.
     pub fn save(f: *Frame, reg: u8, at: u32) void {
         f.keep(reg, f.size - at);
@@ -92,29 +95,36 @@ const Out = struct {
     fn at(o: Out) usize {
         return o.base + o.bytes.items.len;
     }
+
     fn byte(o: Out, value: u8) !void {
         try o.bytes.append(o.a, value);
     }
+
     fn number(o: Out, value: u32) !void {
         var rest = value;
         while (rest >= 0x80) : (rest >>= 7) try o.byte(@as(u8, @truncate(rest)) | 0x80);
         try o.byte(@intCast(rest));
     }
+
     fn word(o: Out, value: u32) !void {
         try o.bytes.appendSlice(o.a, &std.mem.toBytes(std.mem.nativeToLittle(u32, value)));
     }
+
     fn relative(o: Out, target: usize) Error!void {
         const delta = @as(i64, @intCast(target)) - @as(i64, @intCast(o.at()));
-        try o.word(@bitCast(std.math.cast(i32, delta) orelse return error.AdrOutOfRange));
+        try o.word(@bitCast(math.cast(i32, delta) orelse return error.AdrOutOfRange));
     }
+
     fn pad(o: Out, alignment: usize) !void {
         while (o.at() % alignment != 0) try o.byte(cfa.nop);
     }
+
     /// A record starts with its length, which `close` fills in.
     fn open(o: Out) !usize {
         try o.word(0);
         return o.bytes.items.len;
     }
+
     fn close(o: Out, start: usize) !void {
         try o.pad(4);
         std.mem.writeInt(u32, o.bytes.items[start - 4 ..][0..4], @intCast(o.bytes.items.len - start), .little);
@@ -123,7 +133,14 @@ const Out = struct {
 
 /// Appends the tables to `bytes`, whose first byte lies at `base` in the image. `personality` is the function
 /// that the unwinder asks about a frame with landing pads.
-pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32, functions: []const Function) Error!Tables {
+pub fn write(
+    a: A,
+    bytes: *Bytes,
+    base: u32,
+    machine: Machine,
+    personality: u32,
+    functions: []const Function,
+) Error!Tables {
     const o: Out = .{ .a = a, .bytes = bytes, .base = base };
     const entries = try a.alloc(Tables.Entry, functions.len);
     errdefer a.free(entries);
@@ -132,12 +149,14 @@ pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32,
     var scratch: Bytes = .empty;
     defer scratch.deinit(a);
     var out: Tables = .{ .entries = entries };
-    for (functions, sites) |f, *at| if (f.landings.len != 0) {
-        if (f.frame == null) return error.InvalidLanding;
-        out.pads = true;
-        at.* = o.at();
-        try callSites(o, &scratch, machine.unit, f);
-    };
+    for (functions, sites) |f, *at| {
+        if (f.landings.len != 0) {
+            if (f.frame == null) return error.InvalidLanding;
+            out.pads = true;
+            at.* = o.at();
+            try callSites(o, &scratch, machine.unit, f);
+        }
+    }
     try o.pad(8);
     const start = o.at();
     const plain = try shared(o, machine, null);
@@ -145,7 +164,7 @@ pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32,
     for (functions, entries, sites) |f, *entry, lsda| {
         entry.* = .{ .function = f.start, .at = null };
         const frame = f.frame orelse continue;
-        entry.at = std.math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
+        entry.at = math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
         const record = try o.open();
         const cie = if (f.landings.len != 0) landing else plain;
         try o.word(@intCast(o.at() - cie));
@@ -169,8 +188,8 @@ pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32,
         try o.close(record);
     }
     try o.word(0);
-    out.frames = std.math.cast(u32, start) orelse return error.AdrOutOfRange;
-    out.len = std.math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
+    out.frames = math.cast(u32, start) orelse return error.AdrOutOfRange;
+    out.len = math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
     return out;
 }
 

@@ -10,7 +10,13 @@ const S = []const u8;
 pub fn propose(a: A, f: check.Fault, bytes: S) ![]const check.Fix {
     if (f.cause != .typed) return &.{};
     const code = f.cause.typed;
-    if (code != .unmarked_change and code != .unmarked_keep and code != .needless_change and code != .mismatched_types) return &.{};
+    if (code != .unmarked_change and
+        code != .unmarked_keep and
+        code != .needless_change and
+        code != .mismatched_types)
+    {
+        return &.{};
+    }
     const at = f.at orelse return &.{};
     const view = at.crate.view(at.place.buffer);
     if (view.tokens.origin != .file or at.place.node == .none) return &.{};
@@ -19,7 +25,15 @@ pub fn propose(a: A, f: check.Fault, bytes: S) ![]const check.Fix {
     return alternatives(a, tree, view, at.place.node, code == .mismatched_types, spot.file, bytes);
 }
 
-fn alternatives(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, explicit_only: bool, file: S, bytes: S) ![]const check.Fix {
+fn alternatives(
+    a: A,
+    tree: *const syntax.Tree,
+    view: tt.View,
+    node: syntax.Index,
+    explicit_only: bool,
+    file: S,
+    bytes: S,
+) ![]const check.Fix {
     const starts = view.tokens.starts orelse return &.{};
     for (1..tree.len()) |i| {
         const call: syntax.Index = @fromBackingInt(@as(u32, @intCast(i)));
@@ -54,10 +68,18 @@ fn alternatives(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Inde
             const changes = try a.alloc(check.Edit, 2);
             const fixes = try a.alloc(check.Fix, 2);
             var n: usize = 0;
-            for ([_]syntax.Mode{ .look, .change, .keep }, [_]S{ "", "mut ", "move " }, [_]S{ "look", "mut", "move" }) |next, text, name| {
+            for ([_]syntax.Mode{
+                .look,
+                .change,
+                .keep,
+            }, [_]S{ "", "mut ", "move " }, [_]S{ "look", "mut", "move" }) |next, text, name| {
                 if (next == mode) continue;
                 changes[n] = .{ .file = file, .start = start, .end = end, .text = text };
-                fixes[n] = .{ .name = try std.fmt.allocPrint(a, "pass {s} as {s}", .{ operand, name }), .kind = .sure, .edits = changes[n..][0..1] };
+                fixes[n] = .{
+                    .name = try std.fmt.allocPrint(a, "pass {s} as {s}", .{ operand, name }),
+                    .kind = .sure,
+                    .edits = changes[n..][0..1],
+                };
                 n += 1;
             }
             return fixes;
@@ -81,7 +103,11 @@ test "cell borrow trials change only the mark of a whole argument" {
     const args = tree.list(tree.as(.expr_method, parsed.node).args);
     const field = tree.as(.expr_mode, args[1]).value;
     const w = tree.as(.expr_paren, tree.as(.expr_mode, args[2]).value).value;
-    for ([_]syntax.Index{ args[0], field, w }, [_]S{ "", "mut ", "move " }, [_][2]S{ .{ "mut ", "move " }, .{ "", "move " }, .{ "", "mut " } }) |node, old, pair| {
+    for ([_]syntax.Index{ args[0], field, w }, [_]S{ "", "mut ", "move " }, [_][2]S{
+        .{ "mut ", "move " },
+        .{ "", "move " },
+        .{ "", "mut " },
+    }) |node, old, pair| {
         const fixes = try alternatives(a, tree, view, node, false, "cell", bytes);
         try t.expectEqual(2, fixes.len);
         for (fixes, pair) |fix, expected| {
@@ -91,5 +117,8 @@ test "cell borrow trials change only the mark of a whole argument" {
         }
     }
     try t.expectEqual(0, (try alternatives(a, tree, view, args[0], true, "cell", bytes)).len);
-    try t.expectEqual(0, (try alternatives(a, tree, view, tree.as(.expr_field, field).value, false, "cell", bytes)).len);
+    try t.expectEqual(
+        0,
+        (try alternatives(a, tree, view, tree.as(.expr_field, field).value, false, "cell", bytes)).len,
+    );
 }

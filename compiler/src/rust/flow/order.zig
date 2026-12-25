@@ -2,6 +2,7 @@
 const std = @import("std");
 const g = @import("graph.zig");
 const A = std.mem.Allocator;
+const testing = std.testing;
 
 pub const none = std.math.maxInt(u32);
 
@@ -127,7 +128,12 @@ pub const Next = struct {
             n.at += 1;
             const found: ?g.Block = switch (n.t) {
                 .goto => |to| if (i == 0) to else return null,
-                .switch_int => |x| if (i < x.targets.len) n.b.targets[x.targets.start + i].block else if (i == x.targets.len) x.otherwise else return null,
+                .switch_int => |x| if (i < x.targets.len)
+                    n.b.targets[x.targets.start + i].block
+                else if (i == x.targets.len)
+                    x.otherwise
+                else
+                    return null,
                 inline .drop, .assert => |x| if (i == 0) x.target else if (i == 1) cleanup(x.unwind) else return null,
                 .call => |x| if (i == 0) x.target else if (i == 1) cleanup(x.unwind) else return null,
                 .yield => |x| if (i == 0) x.resume_at else if (i == 1) x.on_drop else return null,
@@ -138,16 +144,20 @@ pub const Next = struct {
             if (found) |to| return to;
         }
     }
+
     fn cleanup(u: g.Unwind) ?g.Block {
         return if (u == .cleanup) u.cleanup else null;
     }
 };
 
 test "rust.flow block order and predecessors, with loops and blocks that nothing reaches" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const origin: @import("../body/hir.zig").Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) }, .token = @fromBackingInt(0) };
+    const origin: @import("../body/hir.zig").Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) },
+        .token = @fromBackingInt(0),
+    };
     // 0 -> 3 | 1, 3 -> 4, 4 -> 3 | 1, 1 ends, 2 is not reached.
     const ends = [_]g.Terminator{
         .{ .false_edge = .{ .real = @fromBackingInt(3), .imaginary = @fromBackingInt(1) } },
@@ -158,18 +168,38 @@ test "rust.flow block order and predecessors, with loops and blocks that nothing
     };
     var blocks: [ends.len]g.BlockInfo = undefined;
     for (&blocks, ends) |*block, end| block.* = .{ .origin = origin, .statements = .{}, .terminator = end };
-    const o: Order = try .init(a, &.{ .owner = .none, .phase = .built, .args = 0, .locals = &.{}, .blocks = &blocks, .statements = &.{}, .statement_origins = &.{}, .operands = &.{}, .projections = &.{}, .targets = &.{}, .promoted = &.{}, .asms = &.{}, .annotations = &.{} });
-    try std.testing.expectEqualSlices(u32, &.{ 0, 3, none, 1, 2 }, o.at);
-    try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, o.before(1));
-    try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, o.before(3));
-    try std.testing.expectEqual(0, o.before(0).len);
+    const o: Order = try .init(
+        a,
+        &.{
+            .owner = .none,
+            .phase = .built,
+            .args = 0,
+            .locals = &.{},
+            .blocks = &blocks,
+            .statements = &.{},
+            .statement_origins = &.{},
+            .operands = &.{},
+            .projections = &.{},
+            .targets = &.{},
+            .promoted = &.{},
+            .asms = &.{},
+            .annotations = &.{},
+        },
+    );
+    try testing.expectEqualSlices(u32, &.{ 0, 3, none, 1, 2 }, o.at);
+    try testing.expectEqualSlices(u32, &.{ 2, 0 }, o.before(1));
+    try testing.expectEqualSlices(u32, &.{ 2, 0 }, o.before(3));
+    try testing.expectEqual(0, o.before(0).len);
 
-    for ([_]Work{ try .init(a, 130, .forward), try .init(a, 130, .backward) }, [_][3]usize{ .{ 3, 64, 129 }, .{ 129, 64, 3 } }) |start, want| {
+    for ([_]Work{
+        try .init(a, 130, .forward),
+        try .init(a, 130, .backward),
+    }, [_][3]usize{ .{ 3, 64, 129 }, .{ 129, 64, 3 } }) |start, want| {
         var w = start;
         for ([_]usize{ 64, 129, 3, 64 }) |i| w.put(i);
-        try std.testing.expectEqual(want[0], w.pop());
+        try testing.expectEqual(want[0], w.pop());
         w.put(want[0]);
-        for (want) |i| try std.testing.expectEqual(i, w.pop());
-        try std.testing.expectEqual(null, w.pop());
+        for (want) |i| try testing.expectEqual(i, w.pop());
+        try testing.expectEqual(null, w.pop());
     }
 }

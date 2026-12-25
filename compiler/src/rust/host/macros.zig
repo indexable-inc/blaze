@@ -5,11 +5,12 @@ const host = @import("mod.zig");
 const names = @import("../names/crate.zig");
 const stability = @import("../names/stability.zig");
 const defs = @import("../names/defs.zig");
-const cfg = @import("../names/cfg.zig");
 const ids = @import("../ids.zig");
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
+const Io = std.Io;
+const mem = std.mem;
 
 pub const program = @embedFile("macro_program.rs");
 
@@ -35,7 +36,10 @@ pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
         const d = try ids.Def.init(c.options.id, @intCast(i));
         const row = c.row(d);
         if (kind != .fn_ or row.parent != c.table.root) continue;
-        const found: Kind = for ([_]struct { S, Kind }{ .{ "proc_macro", .bang }, .{ "proc_macro_attribute", .attribute }, .{ "proc_macro_derive", .derive } }) |pair| {
+        const found: Kind = for ([_]struct { S, Kind }{
+            .{ "proc_macro", .bang },          .{ "proc_macro_attribute", .attribute },
+            .{ "proc_macro_derive", .derive },
+        }) |pair| {
             if (stability.attribute(c, d, pair[0]) != null) break pair[1];
         } else continue;
         try out.append(a, .{ .def = d, .kind = found });
@@ -63,9 +67,12 @@ fn inRoot(c: *const names.Crate, place: defs.Place) bool {
         for (t.list(t.as(.root, .none).items)) |item| {
             if (item == at.node) break;
             const attrs = switch (t.get(item)) {
-                inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct" and @hasField(@TypeOf(x), "attrs")) x.attrs else continue,
+                inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct" and @hasField(@TypeOf(x), "attrs"))
+                    x.attrs
+                else
+                    continue,
             };
-            if (std.mem.indexOfScalar(@import("../syntax/tree.zig").Index, t.list(attrs), at.node) != null) break;
+            if (mem.indexOfScalar(@import("../syntax/tree.zig").Index, t.list(attrs), at.node) != null) break;
         } else return false;
         switch (c.sources()[@backingInt(at.buffer)].from) {
             .file => return @backingInt(at.buffer) == 0,
@@ -84,7 +91,7 @@ pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
 /// The source of what a session for another system has in place of `c`: its macros and nothing else. They run as a
 /// program of this system, so what they are made of means nothing there. The order is that of `registered`.
 pub fn face(a: A, c: *const names.Crate) !S {
-    var out = std.Io.Writer.Allocating.init(a);
+    var out = Io.Writer.Allocating.init(a);
     const w = &out.writer;
     for (try registered(a, c)) |m| {
         switch (c.metadata.items[m.def.index].procedural orelse return error.MacroWithoutAttribute) {
@@ -92,7 +99,9 @@ pub fn face(a: A, c: *const names.Crate) !S {
             .attribute => try w.writeAll("#[proc_macro_attribute]"),
             .derive => |d| {
                 try w.print("#[proc_macro_derive({s}", .{c.text(d.name)});
-                for (d.helpers, 0..) |helper, i| try w.print("{s}{s}", .{ if (i == 0) ", attributes(" else ", ", c.text(helper) });
+                for (d.helpers, 0..) |helper, i| {
+                    try w.print("{s}{s}", .{ if (i == 0) ", attributes(" else ", ", c.text(helper) });
+                }
                 try w.writeAll(if (d.helpers.len == 0) ")]" else "))]");
             },
         }
@@ -103,11 +112,14 @@ pub fn face(a: A, c: *const names.Crate) !S {
 
 /// The root file of the program, for a crate linked as `macros`.
 pub fn source(a: A, list: []const Macro) !S {
-    var out = std.Io.Writer.Allocating.init(a);
+    var out = Io.Writer.Allocating.init(a);
     try out.writer.print("{s}\nstatic ENTRIES: [Entry; {d}] = [\n", .{ program, list.len });
     for (list) |m| {
-        if (std.mem.eql(u8, m.name, "macros")) return error.UnsupportedMacroName;
-        try out.writer.print("    Entry {{ client: Client::expand{s}(macros::r#{s}), attribute: {d} }},\n", .{ if (m.kind == .attribute) "2" else "1", m.name, @intFromBool(m.kind == .attribute) });
+        if (mem.eql(u8, m.name, "macros")) return error.UnsupportedMacroName;
+        try out.writer.print("    Entry {{ client: Client::expand{s}(macros::r#{s}), attribute: {d} }},\n", .{
+            if (m.kind == .attribute) "2" else "1", m.name,
+            @intFromBool(m.kind == .attribute),
+        });
     }
     try out.writer.writeAll("];\n");
     return out.written();
@@ -115,14 +127,14 @@ pub fn source(a: A, list: []const Macro) !S {
 
 /// The program that runs the macros of `units[index]`, as the unit after the last one it links. It exports nothing
 /// and `dir` holds only its source, which this writes. The caller plans up to that unit.
-pub fn programUnits(a: A, io: std.Io, units: []const Unit, index: usize, list: []const Macro, dir: S) ![]const Unit {
+pub fn programUnits(a: A, io: Io, units: []const Unit, index: usize, list: []const Macro, dir: S) ![]const Unit {
     const crate = units[index];
     if (crate.target.kind != .proc_macro) return error.ExpectedMacroCrate;
     const root = try std.fs.path.join(a, &.{ dir, "main.rs" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root, .data = try source(a, list) });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = root, .data = try source(a, list) });
     var flags: std.ArrayList(S) = .empty;
     for (crate.cfgs) |flag| {
-        if (!std.mem.eql(u8, flag, "proc_macro") and !std.mem.startsWith(u8, flag, "feature=")) try flags.append(a, flag);
+        if (!mem.eql(u8, flag, "proc_macro") and !mem.startsWith(u8, flag, "feature=")) try flags.append(a, flag);
     }
     const out = try a.alloc(Unit, index + 2);
     @memcpy(out[0 .. index + 1], units[0 .. index + 1]);
@@ -136,7 +148,10 @@ pub fn programUnits(a: A, io: std.Io, units: []const Unit, index: usize, list: [
         .cfgs = flags.items,
         .env = &.{},
         .run_env = &.{},
-        .dependencies = try a.dupe(std.meta.Elem(@FieldType(Unit, "dependencies")), &.{.{ .extern_name = "macros", .unit = index }}),
+        .dependencies = try a.dupe(
+            std.meta.Elem(@FieldType(Unit, "dependencies")),
+            &.{.{ .extern_name = "macros", .unit = index }},
+        ),
         .build_script = null,
         .host = true,
         .harness = false,
@@ -149,7 +164,9 @@ test "rust.host macro crates list the functions their flags leave and other crat
     const t = std.testing;
     const fixture = struct {
         fn read(_: A, file: S) !S {
-            if (std.mem.eql(u8, file, "lib")) return "#![no_std] #[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro_attribute] pub fn $n(_: u8, i: u8) -> u8 { i } } }";
+            if (mem.eql(u8, file, "lib")) {
+                return "#![no_std] #[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro_attribute] pub fn $n(_: u8, i: u8) -> u8 { i } } }";
+            }
             return "#![no_std] extern crate lib;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: u8) -> u8 { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: u8) -> u8 { i }\nlib::made!(at); fn plain() {}";
         }
     };
@@ -158,17 +175,43 @@ test "rust.host macro crates list the functions their flags leave and other crat
     const a = arena.allocator();
     const symbols = try a.create(names.Symbols);
     try symbols.init(a);
-    const lib = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "lib", .file = "lib", .read = fixture.read, .edition = .rust2021 });
-    const c = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    const lib = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "lib",
+        .file = "lib",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    const c = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(1),
+        .name = "m",
+        .file = "m",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .libraries = &.{&lib},
+    });
     try t.expect(complete(&c));
     inline for (.{
         .{ "lib::made!(at);", false },
         .{ "macro_rules! mine { () => { lib::made!(at); } } mine!();", false },
         .{ "#[lib::over] #[proc_macro] pub fn at(i: u8) -> u8 { i }", false },
-        .{ "#[proc_macro] pub fn at(i: u8) -> u8 { lib::quote!(i) } mod kw { lib::made!(at); #[derive(lib::D)] struct S; }", true },
+        .{
+            "#[proc_macro] pub fn at(i: u8) -> u8 { lib::quote!(i) } mod kw { lib::made!(at); #[derive(lib::D)] struct S; }",
+            true,
+        },
         .{ "#[derive(lib::D)] struct S;", false },
     }) |case| {
-        const alone = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .source = "#![no_std] " ++ case[0], .read = fixture.read, .edition = .rust2021 });
+        const alone = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "m",
+            .file = "m",
+            .source = "#![no_std] " ++ case[0],
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
         errdefer for (alone.faults()) |f| std.debug.print("{s}: {t} {s}\n", .{ case[0], f.code, f.text });
         try t.expectEqual(case[1], complete(&alone));
     }
@@ -188,7 +231,8 @@ test "rust.host macro crates list the functions their flags leave and other crat
 
 test "rust.host the face of a macro crate has the same macros in the same order" {
     const t = std.testing;
-    const whole = "#![no_core] #[proc_macro_derive(Give, attributes(give, r#type))] pub fn give(i: u8) -> u8 { i } mod m { pub struct Give; }\n#[cfg(any())] #[proc_macro] pub fn gone(i: u8) -> u8 { i }\n#[proc_macro_attribute] pub fn at(_: u8, i: u8) -> u8 { i } #[proc_macro_derive(Bare)] pub fn bare(i: u8) -> u8 { i } #[proc_macro] pub fn r#match(i: u8) -> u8 { i }";
+    const whole =
+        "#![no_core] #[proc_macro_derive(Give, attributes(give, r#type))] pub fn give(i: u8) -> u8 { i } mod m { pub struct Give; }\n#[cfg(any())] #[proc_macro] pub fn gone(i: u8) -> u8 { i }\n#[proc_macro_attribute] pub fn at(_: u8, i: u8) -> u8 { i } #[proc_macro_derive(Bare)] pub fn bare(i: u8) -> u8 { i } #[proc_macro] pub fn r#match(i: u8) -> u8 { i }";
     const fixture = struct {
         fn read(_: A, _: S) !S {
             return whole;
@@ -199,9 +243,24 @@ test "rust.host the face of a macro crate has the same macros in the same order"
     const a = arena.allocator();
     const symbols = try a.create(names.Symbols);
     try symbols.init(a);
-    const c = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "m", .file = "m", .read = fixture.read, .edition = .rust2021 });
+    const c = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "m",
+        .file = "m",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
     const text = try face(a, &c);
-    const f = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .source = text, .read = fixture.read, .edition = .rust2021 });
+    const f = try names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(1),
+        .name = "m",
+        .file = "m",
+        .source = text,
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
     try t.expectEqual(0, f.faults().len);
     try t.expectEqual(4, (try listed(a, &c)).len);
     try t.expectEqualDeep(try listed(a, &c), try listed(a, &f));

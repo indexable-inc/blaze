@@ -26,12 +26,17 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
             try ops.place(c, p);
         },
         .const_ => |d| {
-            const value = if (c.q.kind(d) == .anon_const) c.table.shallow(try c.anonymous(d, null)) else try c.q.typeOf(d);
+            const value = if (c.q.kind(d) == .anon_const)
+                c.table.shallow(try c.anonymous(d, null))
+            else
+                try c.q.typeOf(d);
             if (c.ts.tag(value) == .infer and c.ts.field(value, .infer, .kind) == .int) continue;
             if (!ops.integer(ops.class(c.ts, value))) return error.AssemblyConstantType;
         },
         .sym => |p| {
-            if (p.base != .res or p.base.res != .def or p.rest.len != 0 or p.args.len != 0) return error.AssemblySymbolPath;
+            if (p.base != .res or p.base.res != .def or p.rest.len != 0 or p.args.len != 0) {
+                return error.AssemblySymbolPath;
+            }
             const d = p.base.res.def;
             switch (c.q.kind(d)) {
                 .fn_ => if ((try c.q.generics(d)).count() != 0) return error.GenericAssemblySymbol,
@@ -53,6 +58,7 @@ fn inputValue(c: anytype, e: h.Expr) !void {
     const to = try passed(c, from);
     if (to != from) _ = try ops.coerce(c, e, from, to);
 }
+
 fn passed(c: anytype, v: T) !T {
     return switch (c.ts.get(v)) {
         .ref => |r| c.ts.make(.{ .ptr = .{ .ty = r.ty, .mutability = r.mutability } }),
@@ -118,7 +124,9 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
             if (terms.len != 2) return error.FormatConstructorSignature;
             const input = c.ts.get(terms[0].term());
             if (input != .ref or input.ref.mutability != .not) return error.FormatConstructorSignature;
-            if (!try @import("../../types/relate.zig").eq(&c.table, value, input.ref.ty)) return error.FormatConstructorInput;
+            if (!try @import("../../types/relate.zig").eq(&c.table, value, input.ref.ty)) {
+                return error.FormatConstructorInput;
+            }
             try calls.bounds(c, e, ctor, args);
             for ([_]h.Format.Amount{ p.options.width, p.options.precision }) |count| {
                 if (count != .arg) continue;
@@ -129,7 +137,9 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
                 while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.field(actual, .ref, .ty));
                 // An overloaded `Deref` coerces too.
                 if (c.ts.tag(actual) == .adt) return error.GapFormatCountDeref;
-                if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) return c.fault(at, .mismatched_types, actual, .usize);
+                if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) {
+                    return c.fault(at, .mismatched_types, actual, .usize);
+                }
             }
         },
     };
@@ -164,13 +174,17 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
                 }
                 const variant = adt.variants[step.variant];
                 const fs = try body.indexFields(c, variant.def, variant.fields);
-                step.field = try body.fieldIndex(c, variant.def, fs, names[at]) orelse return c.fault(e, .no_field, value, .err);
+                step.field = try body.fieldIndex(c, variant.def, fs, names[at]) orelse
+                    return c.fault(e, .no_field, value, .err);
                 const f = fs[step.field];
-                if (adt.kind != .enum_ and !try @import("../visibility.zig").visible(c.q, f, c.b.owner)) return c.fault(e, .private, value, .err);
+                if (adt.kind != .enum_ and !try @import("../visibility.zig").visible(c.q, f, c.b.owner)) {
+                    return c.fault(e, .private, value, .err);
+                }
                 value = try body.fieldType(c, f, a.args);
             },
             .tuple => |tuple| {
-                step.field = std.fmt.parseUnsigned(u32, c.q.text(names[at]), 10) catch return c.fault(e, .no_field, value, .err);
+                step.field = std.fmt.parseUnsigned(u32, c.q.text(names[at]), 10) catch
+                    return c.fault(e, .no_field, value, .err);
                 const elems = c.ts.items(tuple.elems);
                 if (step.field >= elems.len) return c.fault(e, .no_field, value, .err);
                 value = elems[step.field].term();
@@ -184,6 +198,9 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
         const tr = c.q.lang(.sized) orelse continue;
         try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.traitGoal(tr, try c.ts.list(&.{.of(.ty, value)})) });
     }
-    c.resolution[@backingInt(e)] = .{ .offset = .{ .start = @intCast(start), .len = @intCast(c.offsets.items.len - start) } };
+    c.resolution[@backingInt(e)] = .{ .offset = .{
+        .start = @intCast(start),
+        .len = @intCast(c.offsets.items.len - start),
+    } };
     return .usize;
 }

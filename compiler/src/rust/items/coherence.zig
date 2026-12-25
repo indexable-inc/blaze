@@ -11,6 +11,7 @@ const orphans = @import("../types/solve/orphan.zig");
 const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
+const ArrayList = std.ArrayList;
 
 /// Whether `member` of the inherent impl `d` may belong to `t`, when the type that `d` names is not known.
 pub fn mayOwn(q: anytype, ts: ty.Types, d: Def, member: Def, t: ty.Term) bool {
@@ -77,9 +78,12 @@ fn valued(q: anytype, d: Def, i: *const query.Impl) anyerror!void {
     defer table.deinit();
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
-    var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+    var aliases: ArrayList(types.relate.Deferred) = .empty;
     defer aliases.deinit(a);
-    const open = try types.fold.eraseFree(ts, try types.fold.subst(ts, i.trait.?.args, try specialize.fresh(q, d, &table)));
+    const open = try types.fold.eraseFree(
+        ts,
+        try types.fold.subst(ts, i.trait.?.args, try specialize.fresh(q, d, &table)),
+    );
     const head = try types.relate.generalize(&table, open, &aliases, .refuse);
     // The first pass also takes projections apart that are asked of projections. Each later one needs a new value.
     var pass: u32 = 0;
@@ -99,7 +103,9 @@ fn covered(q: anytype, ts: ty.Types, d: Def, i: *const query.Impl, args: ty.List
         if (arg.sort != .ty) continue;
         switch (orphans.coverage(q, ts, d.owner(), arg.term(), .foreign, 0) catch |e| return propagate(q, d, e)) {
             // A parameter that only the value of a projection shows is no reason to refuse: rustc warns.
-            .uncovered => uncovered = uncovered or (orphans.coverage(q, q.types, d.owner(), written.term(), .foreign, 0) catch |e| return propagate(q, d, e)) == .uncovered,
+            .uncovered => uncovered = uncovered or
+                (orphans.coverage(q, q.types, d.owner(), written.term(), .foreign, 0) catch |e|
+                    return propagate(q, d, e)) == .uncovered,
             .foreign => {},
             .local => {
                 if (uncovered) return q.fail(d, "E0210");
@@ -127,10 +133,10 @@ pub fn propagate(q: anytype, d: Def, err: anyerror) Error {
 
 /// Compares each alias that has a value by now with what stands in its place.
 /// The rest stay in `aliases`. False when a value differs. Only a value that no other crate can change counts.
-fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred)) !bool {
+fn settle(q: anytype, solver: anytype, d: Def, aliases: *ArrayList(types.relate.Deferred)) !bool {
     const table = solver.table;
     const ts = table.ts;
-    var goals: std.ArrayList(ty.Term) = .empty;
+    var goals: ArrayList(ty.Term) = .empty;
     defer goals.deinit(table.a);
     var left: usize = 0;
     var i: usize = 0;
@@ -171,7 +177,7 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
 }
 
 /// `settle`, which leaves the table as it was and drops the aliases when their values have no end.
-fn settleSome(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred), endless: *bool) !bool {
+fn settleSome(q: anytype, solver: anytype, d: Def, aliases: *ArrayList(types.relate.Deferred), endless: *bool) !bool {
     const before = solver.table.snapshot();
     const apart = !(settle(q, solver, d, aliases) catch |err| {
         solver.table.rollback(before);
@@ -195,14 +201,19 @@ fn fixed(q: anytype, ts: ty.Types, d: Def, t: ty.Term) !bool {
 
 /// The value of an alias whose arguments are still open, when one impl gives
 /// it for all of them and no other crate may add an impl.
-fn onlyValue(q: anytype, solver: anytype, d: Def, alias: types.relate.Deferred, goals: *std.ArrayList(ty.Term)) !?ty.Term {
+fn onlyValue(q: anytype, solver: anytype, d: Def, alias: types.relate.Deferred, goals: *ArrayList(ty.Term)) !?ty.Term {
     const ts = solver.ts;
     const term = try solver.table.resolve(alias.alias);
     if (ts.tag(term) != .alias or ts.get(term).alias.kind != .projection or !try fixed(q, ts, d, term)) return null;
     const p = ts.get(term).alias;
     // That the impl's conditions hold is not asked: a header with this alias needs them anyway.
     goals.clearRetainingCapacity();
-    const goal = try ts.make(.{ .is_projection = .{ .regions = 0, .def = p.def, .args = p.args, .term = .of(.ty, alias.target) } });
+    const goal = try ts.make(.{ .is_projection = .{
+        .regions = 0,
+        .def = p.def,
+        .args = p.args,
+        .term = .of(.ty, alias.target),
+    } });
     const found = try solver.expand(goal, goals) orelse return null;
     return found.value;
 }
@@ -229,36 +240,48 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     }
     // An alias is unknown until the heads around it have matched: `impl<I> P<I, <I as S>::X> for &str`
     // and `impl<F, I, O> P<I, O> for F` meet for every O, and only the bound on F keeps them apart.
-    var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+    var aliases: ArrayList(types.relate.Deferred) = .empty;
     defer aliases.deinit(a);
     // Different named regions cannot prove disjointness.
-    for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
+    for (&heads) |*head| {
+        head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
+    }
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
     // `?T = Matrix<<?T as S>::X>` has values without end where `Matrix<_>` has an X. A condition can still keep
     // the impls apart, so the search goes on without them; unanswered, it ends as an overflow.
     var overflowed = false;
     if (!try settleSome(q, &solver, first, &aliases, &overflowed)) return false;
-    var goals: std.ArrayList(ty.Term) = .empty;
+    var goals: ArrayList(ty.Term) = .empty;
     defer goals.deinit(a);
-    for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
-        const goal = try types.fold.subst(ts, bound, args);
-        switch (ts.tag(goal)) {
-            .outlives_region, .outlives_ty, .const_has_type, .const_holds => {},
-            .is_trait => {
-                // Overlap at runtime suffices even if only one impl can run in const contexts.
-                var pred = ts.get(goal).is_trait;
-                if (pred.constness == .maybe) pred.constness = .not;
-                try goals.append(a, try ts.make(.{ .is_trait = pred }));
-            },
-            else => try goals.append(a, goal),
+    for (defs, substitutions) |d, args| {
+        for (try q.predicates(d)) |bound| {
+            const goal = try types.fold.subst(ts, bound, args);
+            switch (ts.tag(goal)) {
+                .outlives_region, .outlives_ty, .const_has_type, .const_holds => {},
+                .is_trait => {
+                    // Overlap at runtime suffices even if only one impl can run in const contexts.
+                    var pred = ts.get(goal).is_trait;
+                    if (pred.constness == .maybe) pred.constness = .not;
+                    try goals.append(a, try ts.make(.{ .is_trait = pred }));
+                },
+                else => try goals.append(a, goal),
+            }
         }
-    };
+    }
     // `R: Ranged<O = Def>` says no for `G<?T>` as soon as its only impl says `O = NoDef`, whatever T is. The goal
     // alone stays open until T is known.
     for (goals.items) |goal| switch (ts.get(goal)) {
         .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) {
-            const target = try types.relate.generalize(&table, try types.fold.eraseFree(ts, p.term.term()), &aliases, .refuse);
-            const alias = try types.fold.eraseFree(ts, try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } }));
+            const target = try types.relate.generalize(
+                &table,
+                try types.fold.eraseFree(ts, p.term.term()),
+                &aliases,
+                .refuse,
+            );
+            const alias = try types.fold.eraseFree(
+                ts,
+                try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } }),
+            );
             try aliases.append(a, .{ .alias = alias, .target = target });
         },
         else => {},
@@ -329,7 +352,11 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
     const g = solver.ts.get(asked);
     if (g != .is_trait or g.is_trait.regions != 0 or g.is_trait.polarity != .positive) return false;
     if (!try q.enables(d, "with_negative_coherence")) return false;
-    var it = q.implsOf(d.owner(), g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
+    var it = q.implsOf(
+        d.owner(),
+        g.is_trait.trait,
+        query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()),
+    );
     each: while (it.next()) |id| {
         const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
         if (header.polarity != .negative) continue;
@@ -337,10 +364,15 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
         defer table.rollback(probe);
         const owed = table.owed.items.len;
         const vars = try specialize.fresh(q, id, table);
-        var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+        var aliases: ArrayList(types.relate.Deferred) = .empty;
         defer aliases.deinit(table.a);
         // Its lifetimes stay: `&'static T` says nothing about `&T`.
-        const head = try types.relate.generalize(table, try types.fold.subst(solver.ts, header.args, vars), &aliases, .refuse);
+        const head = try types.relate.generalize(
+            table,
+            try types.fold.subst(solver.ts, header.args, vars),
+            &aliases,
+            .refuse,
+        );
         if (aliases.items.len != 0 or !try types.relate.eq(table, head, g.is_trait.args)) continue;
         bounds: for (try q.predicates(id)) |bound| {
             const one = try table.resolve(try types.fold.subst(solver.ts, bound, vars));
@@ -358,9 +390,11 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
 /// Whether some two of the goals cannot hold together. Only the traits that the language answers
 /// from the kind of a type exclude one another.
 fn contradictory(q: anytype, solver: anytype, d: Def, goals: []const ty.Term) anyerror!bool {
-    for (goals, 0..) |x, i| for (goals[i + 1 ..]) |y| {
-        if (try exclusive(solver, x, y) or try exclusive(solver, y, x)) return true;
-    };
+    for (goals, 0..) |x, i| {
+        for (goals[i + 1 ..]) |y| {
+            if (try exclusive(solver, x, y) or try exclusive(solver, y, x)) return true;
+        }
+    }
     for (goals, 0..) |fact, i| {
         const lang = sealed(solver, fact) orelse continue;
         if (lang != .int_from and lang != .int_try_from) continue;
@@ -398,9 +432,17 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
     const ts = solver.ts;
     const table = solver.table;
     const goal = ts.get(try table.resolve(input));
-    if (depth == 4 or goal != .is_trait or goal.is_trait.regions != 0 or goal.is_trait.polarity != .positive) return true;
+    if (depth == 4 or goal != .is_trait or goal.is_trait.regions != 0 or goal.is_trait.polarity != .positive) {
+        return true;
+    }
     const p = goal.is_trait;
-    if (p.trait.crate != d.crate or q.kind(p.trait) != .trait or q.langOf(p.trait) != null or (try q.trait(p.trait)).flags.auto) return true;
+    if (p.trait.crate != d.crate or
+        q.kind(p.trait) != .trait or
+        q.langOf(p.trait) != null or
+        (try q.trait(p.trait)).flags.auto)
+    {
+        return true;
+    }
     const integers = ts.items(try table.resolve(ts.field(fact, .is_trait, .args)));
     for (ts.items(p.args)) |arg| if (std.mem.indexOfScalar(ty.Arg, integers, arg) == null) return true;
     var it = q.implsOf(d.owner(), p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
@@ -410,9 +452,14 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
         const probe = table.snapshot();
         defer table.rollback(probe);
         const vars = try specialize.fresh(q, id, table);
-        var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+        var aliases: ArrayList(types.relate.Deferred) = .empty;
         defer aliases.deinit(table.a);
-        const head = try types.relate.generalize(table, try types.fold.substEraseFree(ts, header.args, vars), &aliases, .refuse);
+        const head = try types.relate.generalize(
+            table,
+            try types.fold.substEraseFree(ts, header.args, vars),
+            &aliases,
+            .refuse,
+        );
         if (!try types.relate.eq(table, head, p.args)) continue;
         if ((try solver.prove(fact)).status == .no) continue;
         for (try q.predicates(id)) |bound| {
@@ -421,7 +468,9 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
             if (next.is_trait.constness == .maybe) next.is_trait.constness = .not;
             const term = try ts.make(next);
             if (try exclusive(solver, fact, term) or try exclusive(solver, term, fact)) continue :each;
-            if ((try solver.prove(term)).status == .ambiguous and !try reachable(q, solver, d, fact, term, depth + 1)) continue :each;
+            if ((try solver.prove(term)).status == .ambiguous and !try reachable(q, solver, d, fact, term, depth + 1)) {
+                continue :each;
+            }
         }
         return true;
     }
@@ -493,7 +542,11 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         for (i.items) |item| try names.put(a, Member.key(q, item), item);
         for (q.inherentImpls(key)) |other| {
             // Both are in the bucket, which has its order.
-            if (d == other or if (d.crate == other.crate) !q.db.crates.bucketOrder(d, other) else d.crate < other.crate) continue;
+            if (d == other or
+                if (d.crate == other.crate) !q.db.crates.bucketOrder(d, other) else d.crate < other.crate)
+            {
+                continue;
+            }
             const j = try q.impl(other);
             if (types.match.apart(q.types, i.self, j.self)) continue;
             for (j.items) |item| {

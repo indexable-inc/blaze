@@ -51,7 +51,12 @@ fn attribute(p: *P, at: t.Token, inner: bool) E!t.Index {
     }
     const end = p.at();
     if (unsafe_) _ = try p.expect(.r_paren);
-    return p.add(at, .{ .attr = .{ .path = path, .inner = if (inner) .inner else .outer, .is_unsafe = if (unsafe_) .yes else .no, .args = .{ .start = start, .end = end } } });
+    return p.add(at, .{ .attr = .{
+        .path = path,
+        .inner = if (inner) .inner else .outer,
+        .is_unsafe = if (unsafe_) .yes else .no,
+        .args = .{ .start = start, .end = end },
+    } });
 }
 
 pub fn vis(p: *P) E!t.Index {

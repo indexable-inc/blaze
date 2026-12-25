@@ -26,6 +26,7 @@ pub const Choice = enum(u8) {
             .win64 => .win64,
         };
     }
+
     /// Null if code for `system` cannot follow `wanted`.
     pub fn of(wanted: Target, system: Target) ?Choice {
         if (wanted == system) return .system;
@@ -79,6 +80,7 @@ pub const Convention = struct {
     pub fn savedGp(row: *const Convention) u32 {
         return @intCast(row.gp.len * 8);
     }
+
     pub fn saved(row: *const Convention) u32 {
         return row.savedGp() + if (row.positional) 0 else @as(u32, @intCast(row.fp.len * 16));
     }
@@ -204,13 +206,16 @@ pub fn set(regs: []const u5) u32 {
 
 comptime {
     for (@typeInfo(Convention).@"struct".field_names, @typeInfo(Convention).@"struct".field_attrs) |name, attrs| {
-        if (attrs.default_value_ptr != null) @compileError("convention rule " ++ name ++ " has a default, so a row could leave it out");
+        if (attrs.default_value_ptr != null) {
+            @compileError("convention rule " ++ name ++ " has a default, so a row could leave it out");
+        }
     }
     for (std.enums.values(Target)) |target| {
         const row = of(target);
         const bad: ?[]const u8 = if (row.positional and row.gp.len != row.fp.len)
             "positional classes differ in length"
-        else if ((set(row.gp) | set(row.result_gp)) & ~row.clobbers.gp != 0 or (set(row.fp) | set(row.result_fp)) & ~row.clobbers.fp != 0)
+        else if ((set(row.gp) | set(row.result_gp)) & ~row.clobbers.gp != 0 or
+            (set(row.fp) | set(row.result_fp)) & ~row.clobbers.fp != 0)
             "an argument or result register survives a call"
         else if (row.indirect == .register and set(row.gp) & set(&.{row.indirect.register}) != 0)
             "the indirect result register is also an argument"

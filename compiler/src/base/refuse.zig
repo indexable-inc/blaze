@@ -3,6 +3,7 @@
 const std = @import("std");
 const tool = @import("tool.zig");
 const c = std.c;
+const fmt = std.fmt;
 
 pub fn now(why: tool.S) noreturn {
     // A fork can come here when the shell's own memory is spent.
@@ -14,18 +15,24 @@ pub fn now(why: tool.S) noreturn {
 }
 
 fn tell(a: tool.A, why: tool.S) !void {
-    try tool.put(2, try std.fmt.allocPrint(a, "blaze: the base programs cannot do this: {s}\n", .{why}));
+    try tool.put(2, try fmt.allocPrint(a, "blaze: the base programs cannot do this: {s}\n", .{why}));
     const root = std.mem.span(c.getenv("BLAZE_TOOLS") orelse return);
     var at: c.timespec = undefined;
     if (c.clock_gettime(.MONOTONIC, &at) != 0) return;
-    const name = try std.fmt.allocPrint(a, "{d}-{d}-{d}", .{ c.getpid(), at.sec, at.nsec });
-    const part = tool.z(a, try std.fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name }));
+    const name = try fmt.allocPrint(a, "{d}-{d}-{d}", .{ c.getpid(), at.sec, at.nsec });
+    const part = tool.z(a, try fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name }));
     const fd = tool.open(a, part, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }) orelse return;
     const words = [_]tool.S{why};
-    try tool.put(fd, try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .program = @as(tool.S, "+unsupported"), .cwd = @as(tool.S, "/"), .args = @as([]const tool.S, &words) }, .{})}));
+    try tool.put(
+        fd,
+        try fmt.allocPrint(a, "{f}", .{std.json.fmt(
+            .{ .program = @as(tool.S, "+unsupported"), .cwd = @as(tool.S, "/"), .args = @as([]const tool.S, &words) },
+            .{},
+        )}),
+    );
     _ = c.close(fd);
-    if (c.rename(part, tool.z(a, try std.fmt.allocPrint(a, "{s}/ask/{s}.json", .{ root, name }))) != 0) return;
-    const status = tool.z(a, try std.fmt.allocPrint(a, "{s}/answer/{s}.status", .{ root, name }));
+    if (c.rename(part, tool.z(a, try fmt.allocPrint(a, "{s}/ask/{s}.json", .{ root, name }))) != 0) return;
+    const status = tool.z(a, try fmt.allocPrint(a, "{s}/answer/{s}.status", .{ root, name }));
     while (c.access(status, 0) != 0) _ = c.poll(&.{}, 0, 1);
     c._exit(125);
 }

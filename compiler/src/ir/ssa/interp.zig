@@ -173,7 +173,11 @@ pub fn offset(m: *const Interp, base: Value, index: Value, scale: u32) Error!Val
             if (next < 0 or next > m.module.rodata.items.len) return .unknown;
             return .{ .rodata = @intCast(next) };
         },
-        .slot => |object| return .{ .slot = .{ .base = object.base, .size = object.size, .off = object.off +% i *% scale } },
+        .slot => |object| return .{ .slot = .{
+            .base = object.base,
+            .size = object.size,
+            .off = object.off +% i *% scale,
+        } },
         .word => |w| return .{ .word = w +% i *% scale },
         .packet, .unknown => return error.Unknown,
     }
@@ -185,7 +189,12 @@ fn packet(aux: u32, l: Value, r: Value) Error!Value {
     switch (op) {
         .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
         .vsplat64, .vsplat32, .splat => return .{ .packet = meaning.packet(aux, @splat(try l.bits()), .{ 0, 0 }).? },
-        .shrn => return .{ .word = (meaning.packet(aux, if (l == .packet) l.packet else return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown)[0] },
+        .shrn => return .{
+            .word = (meaning.packet(aux, if (l == .packet)
+                l.packet
+            else
+                return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown)[0],
+        },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
     const both = meaning.packet(aux, l.packet, r.packet) orelse return error.Unknown;
@@ -202,13 +211,18 @@ fn peek(m: *const Interp, ptr: Value, off: u32) Error!Value {
     const low = (place +% object.base +% object.off) % smallest_page;
     // The offset may lie before the object, as far as the page goes.
     const ahead = 0 -% object.off;
-    const shares = if (object.off < object.size) true else ahead <= smallest_page and object.size != 0 and low + ahead < smallest_page;
+    const shares = if (object.off < object.size)
+        true
+    else
+        ahead <= smallest_page and object.size != 0 and low + ahead < smallest_page;
     if (!shares or low + off + 16 > smallest_page) return error.FalseClaim;
     var bytes: [16]u8 = undefined;
     std.mem.writeInt(u128, &bytes, @as(u128, m.fuel + 1) *% 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835, .little);
     for (&bytes, 0..) |*byte, k| {
         const at = object.off +% off +% k;
-        if (at < object.size and m.written.isSet(@intCast(object.base + at))) byte.* = m.mem[@intCast(object.base + at)];
+        if (at < object.size and m.written.isSet(@intCast(object.base + at))) {
+            byte.* = m.mem[@intCast(object.base + at)];
+        }
     }
     return .{ .packet = @bitCast(bytes) };
 }
@@ -232,7 +246,12 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
         return if (r == .word) m.offset(l, r, 1) else m.offset(r, l, 1);
     } else if (op == .sub and l == .slot and r == .word) {
         return m.offset(l, .{ .word = 0 -% r.word }, 1);
-    } else if (op == .bit_and and l == .slot and r == .word and m.place != null and (r.word < smallest_page or ~r.word < smallest_page)) {
+    } else if (op == .bit_and and
+        l == .slot and
+        r == .word and
+        m.place != null and
+        (r.word < smallest_page or ~r.word < smallest_page))
+    {
         const low = (m.place.? +% l.slot.base +% l.slot.off) % smallest_page;
         if (r.word < smallest_page) return .{ .word = low & r.word };
         return .{ .slot = .{ .base = l.slot.base, .size = l.slot.size, .off = l.slot.off -% (low & ~r.word) } };
@@ -240,7 +259,11 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
         // Two pointers into one object differ by their offsets, wherever it is.
         if (op != .sub and op != .cmp_eq and op != .cmp_ne and op != .cmp_ult and op != .cmp_ule) return error.Unknown;
         // Nothing lies at address zero.
-        if (op != .sub and (l == .word and l.word == 0 or r == .word and r.word == 0) and l != .unknown and r != .unknown) {
+        if (op != .sub and
+            (l == .word and l.word == 0 or r == .word and r.word == 0) and
+            l != .unknown and
+            r != .unknown)
+        {
             words = .{ @intFromBool(l != .word), @intFromBool(r != .word) };
         } else if (l == .rodata and r == .rodata) {
             words = .{ l.rodata, r.rodata };
@@ -352,13 +375,15 @@ const Frame = struct {
             .str_ptr => return .{ .rodata = x.lhs },
             .copy => {
                 // It was moved to where that does not hold, or got a value that it was not said of.
-                if (ssa.Known.decode(x)) |k| if (v[x.lhs] == .word) {
-                    const w = v[x.lhs].word;
-                    if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) {
-                        m.lie = .{ .in = c.f.name, .copy = i, .of = x.lhs, .known = k, .word = w };
-                        return error.FalseClaim;
+                if (ssa.Known.decode(x)) |k| {
+                    if (v[x.lhs] == .word) {
+                        const w = v[x.lhs].word;
+                        if (k.nonzero and w == 0 or k.below != 0 and w >= k.below) {
+                            m.lie = .{ .in = c.f.name, .copy = i, .of = x.lhs, .known = k, .word = w };
+                            return error.FalseClaim;
+                        }
                     }
-                };
+                }
                 return v[x.lhs];
             },
             // Nothing here has an address outside of the program, but a program may name one and not use it.
@@ -374,7 +399,12 @@ const Frame = struct {
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
             .v128 => return packet(x.aux, v[x.lhs], v[x.rhs]),
             .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
-            .store8, .store16, .store32, .store64, .store128 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
+            .store8, .store16, .store32, .store64, .store128 => try m.store(
+                v[x.lhs],
+                x.aux,
+                x.op.accessWidth(),
+                v[x.rhs],
+            ),
             .global_addr => return m.global(x.lhs),
             .atomic_fence => {},
             .atomic_load => return m.ordered(x, v[x.lhs], .unknown),
@@ -382,7 +412,20 @@ const Frame = struct {
             .peek128 => return m.peek(v[x.lhs], x.rhs),
             .memchr => return m.find(v[x.lhs], v[x.rhs], v[x.aux]),
             .select => return if (try v[x.lhs].bits() != 0) v[x.rhs] else v[x.aux],
-            .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return unary(x.op, tys[x.lhs], x.ty, v[x.lhs]),
+            .fneg,
+            .fsqrt,
+            .reinterpret,
+            .float_resize,
+            .u64_to_f64,
+            .i64_to_f64,
+            .f64_to_u64,
+            .f64_to_i64,
+            => return unary(
+                x.op,
+                tys[x.lhs],
+                x.ty,
+                v[x.lhs],
+            ),
             .call => {
                 var args: [ssa.MAX_PARAMS + 1]Value = undefined;
                 const ids = c.f.callArgsOf(i);
@@ -390,7 +433,10 @@ const Frame = struct {
                 for (ids, args[0..ids.len]) |id, *arg| arg.* = v[id];
                 return m.call(x.aux, args[0..ids.len]);
             },
-            else => return if (x.op.operands() == .pair) m.binary(x.op, tys[x.lhs], v[x.lhs], v[x.rhs]) else error.Unknown,
+            else => return if (x.op.operands() == .pair)
+                m.binary(x.op, tys[x.lhs], v[x.lhs], v[x.rhs])
+            else
+                error.Unknown,
         }
         return .unknown;
     }
@@ -426,7 +472,10 @@ test "f64x2 arithmetic keeps the order, sign and precision of each lane" {
         .{ 18.75, -0.0 },
         .{ 3, -0.0 },
     }) |op, expected| {
-        try std.testing.expectEqual(@as([2]u64, @bitCast(expected)), (try packet(op.encode(), .{ .packet = x }, .{ .packet = y })).packet);
+        try std.testing.expectEqual(
+            @as([2]u64, @bitCast(expected)),
+            (try packet(op.encode(), .{ .packet = x }, .{ .packet = y })).packet,
+        );
     }
 }
 

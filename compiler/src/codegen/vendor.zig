@@ -7,6 +7,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const asmr = @import("assembler.zig");
 const arm_asm = @import("aarch64/asm.zig");
 const Target = ssa.convention.Target;
+const mem = std.mem;
 
 /// A two-register instruction whose meaning is already in the portable IR.
 /// Require the exact encoding, including operand widths and destination use.
@@ -47,7 +48,8 @@ pub const Row = union(enum) {
         };
     }
 
-    /// The feature whose processors have an encoding of their own for it, where the name of the intrinsic does not say so.
+    /// The feature whose processors have an encoding of their own for it, where the name of the intrinsic does not say
+    /// so.
     pub fn older(row: Row) ?[]const u8 {
         return switch (row) {
             .arm, .wasm => null,
@@ -56,7 +58,7 @@ pub const Row = union(enum) {
     }
 
     /// `vex`: in the encoding that `older` speaks of.
-    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape, vex: bool) !Call {
+    pub fn call(row: Row, a: mem.Allocator, args: []const Shape, out: []const Shape, vex: bool) !Call {
         return switch (row) {
             .arm => |r| r.call(a, args, out),
             .x86 => |r| r.call(a, args, out, vex),
@@ -72,7 +74,7 @@ pub const Row = union(enum) {
 /// register needs neighbours. A sum of four floats is two instructions. A conversion between a float and an integer of
 /// 32 or 64 bits has a general register on one side and a vector register on the other. On x86-64 every one does: its
 /// vectors are in memory between two operations, so there is no register to choose yet.
-pub fn single(a: std.mem.Allocator, target: Target, called: Call) !?ssa.Machine.One {
+pub fn single(a: mem.Allocator, target: Target, called: Call) !?ssa.Machine.One {
     if (target != .apple_arm64 and target != .aapcs64) return null;
     const count = called.in.len;
     if (count == 0 or count > ssa.Encoded.most or called.out.len != 1) return null;
@@ -100,19 +102,22 @@ pub fn single(a: std.mem.Allocator, target: Target, called: Call) !?ssa.Machine.
 }
 
 /// The word that the text means with these registers in the place of 0, 1 and 2. The first register stays: it is the
-/// result. Null if it is not one word, or no text for the assembler. `widest`: how many bytes each register has under the
-/// widest of its names. An instruction reads no more of it than its name says.
-fn assembled(a: std.mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5, widest: *[ssa.Encoded.most]u8) !?u32 {
+/// result. Null if it is not one word, or no text for the assembler. `widest`: how many bytes each register has under
+/// the widest of its names. An instruction reads no more of it than its name says.
+fn assembled(a: mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5, widest: *[ssa.Encoded.most]u8) !?u32 {
     var out: std.ArrayList(u8) = .empty;
     var results: usize = 1;
-    var i = (std.mem.findScalar(u8, text, ' ') orelse return null) + 1;
+    var i = (mem.findScalar(u8, text, ' ') orelse return null) + 1;
     try out.appendSlice(a, text[0..i]);
     while (i < text.len) {
         const start = i;
         while (i < text.len and std.ascii.isAlphanumeric(text[i])) i += 1;
         const token = text[start..i];
-        if (token.len == 2 and std.mem.findScalar(u8, "vbhsdqwx", token[0]) != null and token[1] < '0' + ssa.Encoded.most and token[1] >= '0' and
-            (start == 0 or std.mem.findScalar(u8, ".#", text[start - 1]) == null))
+        if (token.len == 2 and
+            mem.findScalar(u8, "vbhsdqwx", token[0]) != null and
+            token[1] < '0' + ssa.Encoded.most and
+            token[1] >= '0' and
+            (start == 0 or mem.findScalar(u8, ".#", text[start - 1]) == null))
         {
             const bytes = &widest[token[1] - '0'];
             bytes.* = @max(bytes.*, @as(u8, switch (token[0]) {
@@ -131,9 +136,10 @@ fn assembled(a: std.mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5
     var o: asmr.Output = .{ .a = a, .underscore = false };
     // Not `inline_asm`, which ends a block that goes on with a trap.
     var t: arm_asm.Target = .{};
-    asmr.assemble(&o, out.items, arm_asm.Target.comments, &t) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    asmr.assemble(&o, out.items, arm_asm.Target.comments, &t) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
     o.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
-    return if (o.bytes.items.len == 4) std.mem.readInt(u32, o.bytes.items[0..4], .little) else null;
+    return if (o.bytes.items.len == 4) mem.readInt(u32, o.bytes.items[0..4], .little) else null;
 }
 
 /// Null for a name that no row covers.
@@ -185,7 +191,7 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
     }) |case| {
         const name, const args, const out, const want = case;
         errdefer std.debug.print("{s}\n", .{name});
-        const row = find(.apple_arm64, try std.mem.concat(a, u8, &.{ "llvm.aarch64.", name })) orelse return error.NoRow;
+        const row = find(.apple_arm64, try mem.concat(a, u8, &.{ "llvm.aarch64.", name })) orelse return error.NoRow;
         try t.expect(row.arm.registerOnly());
         const found = try single(a, .apple_arm64, try row.call(a, args, &.{out}, false));
         if (want) |x| {
@@ -193,11 +199,20 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
             const got = found orelse return error.StaysACall;
             try t.expectEqual(@as(?ssa.VectorOp, if (word == 0x4e000000) .tbl else null), binaryVector(got));
             try t.expectEqual(word, got.code.with(0, (&[_]u5{ 0, 0, 0 })[0 .. count - @intFromBool(onto)]));
-            const parts: [3]?u32 = if (std.mem.eql(u8, name, "crypto.sha1c")) .{ null, 4, null } else if (std.mem.eql(u8, name, "crypto.sha1h")) .{ 4, null, null } else if (std.mem.eql(u8, name, "crc32cx")) .{ 4, 8, null } else if (std.mem.eql(u8, name, "crc32b")) .{ 4, 4, null } else @splat(null);
+            const parts: [3]?u32 = if (mem.eql(u8, name, "crypto.sha1c"))
+                .{ null, 4, null }
+            else if (mem.eql(u8, name, "crypto.sha1h"))
+                .{ 4, null, null }
+            else if (mem.eql(u8, name, "crc32cx"))
+                .{ 4, 8, null }
+            else if (mem.eql(u8, name, "crc32b"))
+                .{ 4, 4, null }
+            else
+                @splat(null);
             for (parts[0..count], 0..) |part, j| try t.expectEqual(part, got.code.reads(j));
             try t.expectEqual(onto, got.code.onto);
             try t.expectEqual(count, got.count);
-            try t.expectEqual(std.mem.startsWith(u8, name, "crc32"), got.words);
+            try t.expectEqual(mem.startsWith(u8, name, "crc32"), got.words);
         } else try t.expectEqual(null, found);
     }
 }

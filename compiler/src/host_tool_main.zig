@@ -11,8 +11,10 @@ const File = @import("rust/host/probes.zig").File;
 const programs = @import("base/programs.zig");
 const shell = @import("base/sh.zig");
 const tool = @import("base/tool.zig");
+const fmt = std.fmt;
+const process = std.process;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: process.Init) !void {
     try base(init);
     ask(init) catch |err| {
         // Its own fault is no answer either.
@@ -22,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Returns when the name is not one of the base set.
-fn base(init: std.process.Init) !void {
+fn base(init: process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const kind = programs.find(std.fs.path.basename(args[0])) orelse return;
@@ -32,11 +34,14 @@ fn base(init: std.process.Init) !void {
     var env: tool.Env = .empty;
     for (init.environ_map.keys(), init.environ_map.values()) |name, value| try env.put(a, name, value);
     // The shell runs every program of the set in itself. `"$0" "$@"` is the program with its own words.
-    const line = if (kind == .shell) words else try std.mem.concat(a, S, &.{ &.{ "sh", "-c", "\"$0\" \"$@\"" }, words });
-    std.process.exit(shell.run(a, line, &env, @import("base/refuse.zig").now));
+    const line = if (kind == .shell)
+        words
+    else
+        try std.mem.concat(a, S, &.{ &.{ "sh", "-c", "\"$0\" \"$@\"" }, words });
+    process.exit(shell.run(a, line, &env, @import("base/refuse.zig").now));
 }
 
-fn ask(init: std.process.Init) !void {
+fn ask(init: process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
@@ -46,24 +51,42 @@ fn ask(init: std.process.Init) !void {
     const cwd = Io.Dir.cwd();
     const program = std.fs.path.basename(args[0]);
     var files: std.ArrayList(File) = .empty;
-    if (std.mem.eql(u8, program, "rustc")) for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "-")) {
-            var buffer: [4096]u8 = undefined;
-            var in = Io.File.stdin().readerStreaming(io, &buffer);
-            try files.append(a, .{ .name = arg, .text = try in.interface.allocRemaining(a, .limited(1 << 20)) });
-        } else if (arg.len != 0 and arg[0] != '-') {
-            // A name that is no file is no source: the driver says so if it needed one.
-            const info = cwd.statFile(io, arg, .{}) catch continue;
-            if (info.kind == .file) try files.append(a, .{ .name = arg, .text = try cwd.readFileAlloc(io, arg, a, .limited(1 << 20)) });
+    if (std.mem.eql(u8, program, "rustc")) {
+        for (args[1..]) |arg| {
+            if (std.mem.eql(u8, arg, "-")) {
+                var buffer: [4096]u8 = undefined;
+                var in = Io.File.stdin().readerStreaming(io, &buffer);
+                try files.append(a, .{ .name = arg, .text = try in.interface.allocRemaining(a, .limited(1 << 20)) });
+            } else if (arg.len != 0 and arg[0] != '-') {
+                // A name that is no file is no source: the driver says so if it needed one.
+                const info = cwd.statFile(io, arg, .{}) catch continue;
+                if (info.kind == .file) {
+                    try files.append(a, .{ .name = arg, .text = try cwd.readFileAlloc(io, arg, a, .limited(1 << 20)) });
+                }
+            }
         }
+    }
+    const request: Request = .{
+        .files = files.items,
+        .program = program,
+        .cwd = try cwd.realPathFileAlloc(io, ".", a),
+        .args = @ptrCast(args[1..]),
     };
-    const request: Request = .{ .files = files.items, .program = program, .cwd = try cwd.realPathFileAlloc(io, ".", a), .args = @ptrCast(args[1..]) };
-    const name = try std.fmt.allocPrint(a, "{d}-{d}", .{ std.c.getpid(), Io.Clock.awake.now(io).nanoseconds });
-    const part = try std.fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name });
-    try cwd.writeFile(io, .{ .sub_path = part, .data = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(request, .{})}), .flags = .{ .exclusive = true } });
-    try cwd.rename(part, cwd, try std.fmt.allocPrint(a, "{s}/ask/{s}.json", .{ root, name }), io);
+    const name = try fmt.allocPrint(a, "{d}-{d}", .{ std.c.getpid(), Io.Clock.awake.now(io).nanoseconds });
+    const part = try fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name });
+    try cwd.writeFile(io, .{
+        .sub_path = part,
+        .data = try fmt.allocPrint(a, "{f}", .{std.json.fmt(request, .{})}),
+        .flags = .{ .exclusive = true },
+    });
+    try cwd.rename(part, cwd, try fmt.allocPrint(a, "{s}/ask/{s}.json", .{ root, name }), io);
     const status = while (true) {
-        break cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/answer/{s}.status", .{ root, name }), a, .limited(16)) catch |err| switch (err) {
+        break cwd.readFileAlloc(
+            io,
+            try fmt.allocPrint(a, "{s}/answer/{s}.status", .{ root, name }),
+            a,
+            .limited(16),
+        ) catch |err| switch (err) {
             error.FileNotFound => {
                 try Io.sleep(io, .fromMilliseconds(1), .awake);
                 continue;
@@ -72,12 +95,17 @@ fn ask(init: std.process.Init) !void {
         };
     };
     for ([_]S{ "out", "err" }, [_]Io.File{ .stdout(), .stderr() }) |kind, to| {
-        const text = cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/answer/{s}.{s}", .{ root, name, kind }), a, .limited(64 << 20)) catch |err| switch (err) {
+        const text = cwd.readFileAlloc(
+            io,
+            try fmt.allocPrint(a, "{s}/answer/{s}.{s}", .{ root, name, kind }),
+            a,
+            .limited(64 << 20),
+        ) catch |err| switch (err) {
             // A refused command has only a status.
             error.FileNotFound => continue,
             else => return err,
         };
         try to.writeStreamingAll(io, text);
     }
-    std.process.exit(try std.fmt.parseInt(u8, status, 10));
+    process.exit(try fmt.parseInt(u8, status, 10));
 }

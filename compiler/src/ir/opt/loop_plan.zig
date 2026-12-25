@@ -3,11 +3,11 @@
 //!
 //! The rule that every way keeps: a group of turns first computes, and writes nothing. Then one branch asks whether any
 //! of these turns might have left the loop. If none would, the group writes. If one might, its results are thrown away,
-//! the old loop runs these turns one by one, and gives control back. So a wrong "might" costs time and nothing else, and
-//! the old loop is the one that leaves, at the turn and in the order that the program says.
+//! the old loop runs these turns one by one, and gives control back. So a wrong "might" costs time and nothing else,
+//! and the old loop is the one that leaves, at the turn and in the order that the program says.
 //!
-//! What a group reads before its branch may be more than the loop would have read: the reads that a question needs which
-//! is not only about counters. All others wait behind the branch, where every turn is known to happen.
+//! What a group reads before its branch may be more than the loop would have read: the reads that a question needs
+//! which is not only about counters. All others wait behind the branch, where every turn is known to happen.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const loop_form = @import("loop_form.zig");
@@ -102,8 +102,8 @@ pub const Plan = struct {
     }
 };
 
-/// Twelfths of a cycle that an instruction takes from a machine which starts six words, four vectors, three reads and two
-/// writes or branches in each. A guess to sort loops by. What is emitted is decided by measured cycles.
+/// Twelfths of a cycle that an instruction takes from a machine which starts six words, four vectors, three reads and
+/// two writes or branches in each. A guess to sort loops by. What is emitted is decided by measured cycles.
 const price = struct {
     const word = 2;
     const vector = 3;
@@ -128,10 +128,12 @@ pub fn of(r: *Reader, form: *const Form, wanted: *const Wanted) !Plan {
         b.plan.at = no.at;
         if (no.why.both()) {
             // It says more of the loop, where both stand against lanes.
-            for (form.carried) |c| if (c.kind == .chain) {
-                b.plan.why = .chain;
-                b.plan.at = c.phi;
-            };
+            for (form.carried) |c| {
+                if (c.kind == .chain) {
+                    b.plan.why = .chain;
+                    b.plan.at = c.phi;
+                }
+            }
             return b.plan;
         }
         b.beside();
@@ -217,15 +219,19 @@ const Build = struct {
                     if (id == c.phi or m == b.form.head and b.f.insts.items(.op)[i] == .phi) continue;
                     var most: ?u64 = null;
                     var inputs = b.f.operands(id);
-                    while (inputs.next()) |input| if (far.get(input.value)) |d| {
-                        most = @max(most orelse 0, d);
-                    };
+                    while (inputs.next()) |input| {
+                        if (far.get(input.value)) |d| {
+                            most = @max(most orelse 0, d);
+                        }
+                    }
                     if (most) |d| try far.put(b.r.a, id, d + waits(b.f.insts.get(i)));
                 }
             }
-            for (b.f.phiArgsOf(c.phi)) |arg| if (b.form.has(arg.block)) {
-                b.longest = @max(b.longest, far.get(arg.value) orelse 0);
-            };
+            for (b.f.phiArgsOf(c.phi)) |arg| {
+                if (b.form.has(arg.block)) {
+                    b.longest = @max(b.longest, far.get(arg.value) orelse 0);
+                }
+            }
         }
     }
 
@@ -251,7 +257,8 @@ const Build = struct {
             .apart => if (p.within) return .{ .why = .write_read, .at = form.accesses[p.other].inst },
             .ask => b.plan.needs.ask = true,
             .unknown => return .{ .why = .write_unknown, .at = form.accesses[p.write].inst },
-            .later => if (!form.accesses[p.other].write and (p.turns < 2 or p.within)) return .{ .why = .write_read, .at = form.accesses[p.other].inst },
+            .later => if (!form.accesses[p.other].write and (p.turns < 2 or p.within))
+                return .{ .why = .write_read, .at = form.accesses[p.other].inst },
         };
         var late: ?No = null;
         for (form.exits) |e| {
@@ -274,7 +281,9 @@ const Build = struct {
             .last => {},
             .add => if (c.running) {
                 b.plan.needs.scan = true;
-                for (form.accesses) |*x| for (x.place.list()) |p| if (p.value == c.phi) return .{ .why = .packs, .at = c.phi };
+                for (form.accesses) |*x| {
+                    for (x.place.list()) |p| if (p.value == c.phi) return .{ .why = .packs, .at = c.phi };
+                }
             } else {
                 b.plan.needs.sum = true;
             },
@@ -348,7 +357,10 @@ const Build = struct {
         const s = b.r.store.settled[v];
         const high = 64 - @clz(@min(s.umax, b.wanted.bits[v]));
         const most: i64 = @max(s.smax, 0);
-        const signed: u32 = if (s.smin < 0) 65 - @min(@clz(~@as(u64, @bitCast(s.smin))), @clz(@as(u64, @bitCast(most)))) else 64;
+        const signed: u32 = if (s.smin < 0)
+            65 - @min(@clz(~@as(u64, @bitCast(s.smin))), @clz(@as(u64, @bitCast(most))))
+        else
+            64;
         return width(@min(@as(u32, high), signed));
     }
 
@@ -368,7 +380,16 @@ const Build = struct {
             // A count of a shift, a constant that fits and a mask bring no width of their own.
             if ((x.op == .shl or x.op == .lsr or x.op == .asr) and input.kind == .rhs) continue;
             if (x.op == .bit_and and op == .const_u64) continue;
-            if (x.op == .add or x.op == .sub or x.op == .mul or x.op == .bit_and or x.op == .bit_or or x.op == .bit_xor or x.op == .shl) continue;
+            if (x.op == .add or
+                x.op == .sub or
+                x.op == .mul or
+                x.op == .bit_and or
+                x.op == .bit_or or
+                x.op == .bit_xor or
+                x.op == .shl)
+            {
+                continue;
+            }
             most = @max(most, b.bits(input.value));
         }
         return most;
@@ -380,13 +401,17 @@ const Build = struct {
         for (b.needed.keys()) |v| {
             if (b.f.insts.items(.op)[v] != .phi) least = @min(least, b.lane(v));
         }
-        for (form.accesses) |*x| if (x.write) {
-            least = @min(least, 8 * @as(u32, x.width));
-        };
+        for (form.accesses) |*x| {
+            if (x.write) {
+                least = @min(least, 8 * @as(u32, x.width));
+            }
+        }
         var n = @max(4, 128 / least);
-        for (form.pairs) |p| if (p.how == .later and !form.accesses[p.other].write) {
-            n = @min(n, p.turns);
-        };
+        for (form.pairs) |p| {
+            if (p.how == .later and !form.accesses[p.other].write) {
+                n = @min(n, p.turns);
+            }
+        }
         b.plan.turns = n;
         var all: u64 = price.control;
         for (b.needed.keys()) |v| all += (try b.compute(v, n)) orelse return .{ .why = .no_lane, .at = v };
@@ -402,7 +427,10 @@ const Build = struct {
                 .fixed => price.write,
                 .steps => if (x.stride() == x.width) price.write * regs else strided: {
                     b.plan.needs.strided = true;
-                    break :strided if (@abs(x.stride()) <= 4 * @as(u64, x.width)) 2 * price.write * regs else (price.write + price.vector) * n;
+                    break :strided if (@abs(x.stride()) <= 4 * @as(u64, x.width))
+                        2 * price.write * regs
+                    else
+                        (price.write + price.vector) * n;
                 },
                 .strided, .scattered, .chased => apart: {
                     b.plan.needs.scatter = true;
@@ -415,22 +443,31 @@ const Build = struct {
         for (form.carried) |c| {
             const wide = b.bits(c.phi);
             var narrow: u32 = 64;
-            for (b.f.phiArgsOf(c.phi)) |arg| if (form.has(arg.block) and b.inside(arg.value)) {
-                const x = b.f.insts.get(arg.value);
-                if (x.op == .add or x.op == .bit_or or x.op == .bit_and or x.op == .bit_xor) for ([_]Id{ x.lhs, x.rhs }) |v| {
-                    if (v != c.phi and b.inside(v)) narrow = @min(narrow, b.bits(v));
-                };
-            };
+            for (b.f.phiArgsOf(c.phi)) |arg| {
+                if (form.has(arg.block) and b.inside(arg.value)) {
+                    const x = b.f.insts.get(arg.value);
+                    if (x.op == .add or x.op == .bit_or or x.op == .bit_and or x.op == .bit_xor) {
+                        for ([_]Id{ x.lhs, x.rhs }) |v| {
+                            if (v != c.phi and b.inside(v)) narrow = @min(narrow, b.bits(v));
+                        }
+                    }
+                }
+            }
             all += switch (c.kind) {
                 .last => price.vector,
                 .ordered => @as(u64, 36) * n,
-                .add => if (c.running) @as(u64, 6) * std.math.log2_int(u32, @max(2, 128 / wide)) * registers(n, wide) else 9 * registers(n, narrow) + price.vector,
+                .add => if (c.running)
+                    @as(u64, 6) * std.math.log2_int(u32, @max(2, 128 / wide)) * registers(n, wide)
+                else
+                    9 * registers(n, narrow) + price.vector,
                 else => price.vector * registers(n, wide),
             };
         }
-        for (form.exits) |e| if (!e.asks.onlyCount()) {
-            all += price.question;
-        };
+        for (form.exits) |e| {
+            if (!e.asks.onlyCount()) {
+                all += price.question;
+            }
+        }
         b.plan.old *= n;
         b.plan.new = all;
         return null;
@@ -440,7 +477,8 @@ const Build = struct {
         return @max(1, n * w / 128);
     }
 
-    /// The price of the instruction for `n` turns, with what makes its operands as wide as it. Null when lanes cannot do it.
+    /// The price of the instruction for `n` turns, with what makes its operands as wide as it. Null when lanes cannot
+    /// do it.
     fn compute(b: *Build, v: Id, n: u32) !?u64 {
         const x = b.f.insts.get(v);
         const w = b.lane(v);
@@ -456,7 +494,10 @@ const Build = struct {
                 .steps => {
                     if (a.stride() == a.width) return price.read * regs;
                     b.plan.needs.strided = true;
-                    return if (@abs(a.stride()) <= 4 * @as(u64, a.width)) 2 * price.read * regs else @as(u64, price.read + price.vector) * n;
+                    return if (@abs(a.stride()) <= 4 * @as(u64, a.width))
+                        2 * price.read * regs
+                    else
+                        @as(u64, price.read + price.vector) * n;
                 },
                 .scattered => if (a.width == 1) if (a.reach) |reach| if (reach <= 256) {
                     b.plan.needs.table = true;
@@ -472,14 +513,40 @@ const Build = struct {
         while (inputs.next()) |input| {
             if (!b.inside(input.value) or b.f.insts.items(.op)[input.value] == .const_u64) continue;
             // The number of a turn, as words.
-            if (b.regular(input.value)) wider += price.vector * regs else if (b.lane(input.value) < w) wider += price.vector * regs;
+            if (b.regular(input.value)) {
+                wider += price.vector * regs;
+            } else if (b.lane(input.value) < w) {
+                wider += price.vector * regs;
+            }
         }
         const one: u64 = switch (x.op) {
             .const_u64, .copy, .reinterpret => return 0,
-            .add, .sub, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .select, .phi, .gep => price.vector,
+            .add,
+            .sub,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .lsr,
+            .asr,
+            .ror,
+            .ror32,
+            .select,
+            .phi,
+            .gep,
+            => price.vector,
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => price.vector,
             .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => price.vector,
-            .fadd, .fsub, .fmul, .fneg, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .float_resize => price.vector,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fneg,
+            .u64_to_f64,
+            .i64_to_f64,
+            .f64_to_u64,
+            .f64_to_i64,
+            .float_resize,
+            => price.vector,
             .fdiv, .fsqrt => 4 * price.vector,
             .mul => if (w == 64) 5 * price.vector else price.vector,
             .adds_c, .subs_b => 2 * price.vector,

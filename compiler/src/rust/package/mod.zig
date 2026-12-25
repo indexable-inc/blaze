@@ -26,6 +26,13 @@ pub const debug = @import("units.zig").debug;
 pub const manifest = @import("manifest.zig");
 pub const from_cargo = @import("from_cargo.zig");
 pub const fetch = @import("fetch.zig").batch;
+const Io = std.Io;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const fmt = std.fmt;
+const fs = std.fs;
+const heap = std.heap;
+const mem = std.mem;
+
 test {
     _ = fetch;
     _ = from_cargo;
@@ -45,7 +52,7 @@ pub const corpus_date = "2026-12-22T00:00:00Z";
 
 pub const Cache = struct {
     a: A,
-    io: std.Io,
+    io: Io,
     index_dir: S,
     src_dir: S,
     /// Versions published later than this do not exist. No default: a score asks the same question every time, whatever
@@ -55,8 +62,8 @@ pub const Cache = struct {
     online: ?A = null,
     configure_registry: ?*const fn (*Cache, S) anyerror!void = null,
     mirror: ?@import("fetch.zig").Mirror = null,
-    headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
-    missing: std.StringHashMapUnmanaged(void) = .empty,
+    headers: StringHashMapUnmanaged([]const index.Record) = .empty,
+    missing: StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
     together: ?*const m.Together = null,
     /// What `error.VersionConflict` or `error.UnknownFeature` is about.
@@ -67,13 +74,13 @@ pub const Cache = struct {
     cargo: bool = false,
     project_root: ?S = null,
     /// Projects that a package outside them has a path into, by root.
-    projects: std.StringHashMapUnmanaged(*project.Provider) = .empty,
+    projects: StringHashMapUnmanaged(*project.Provider) = .empty,
     options: m.Options = .own,
     home: ?S = null,
-    download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,
-    sources: std.StringHashMapUnmanaged(m.Package) = .empty,
-    checkouts: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(?S)) = .empty,
-    git_sources: std.StringHashMapUnmanaged(m.Package) = .empty,
+    download: ?struct { allocator: A, log: *Io.Writer, env: *const std.process.Environ.Map } = null,
+    sources: StringHashMapUnmanaged(m.Package) = .empty,
+    checkouts: StringHashMapUnmanaged(StringHashMapUnmanaged(?S)) = .empty,
+    git_sources: StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
     pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
@@ -82,18 +89,19 @@ pub const Cache = struct {
         next: for (requests) |r| {
             const d = deps[r.dep];
             if (d.path != null or d.git != null or c.headers.contains(d.package)) continue;
-            for (patches) |patch| if (std.mem.eql(u8, patch.package, d.package)) continue :next;
+            for (patches) |patch| if (mem.eql(u8, patch.package, d.package)) continue :next;
             try names.put(a, d.package, {});
         }
         try @import("fetch.zig").batchFrom(allocator, c.io, c.index_dir, names.keys(), c.mirror);
         for (names.keys()) |name| _ = try c.records(name);
     }
+
     pub fn records(c: *Cache, name: S) ![]const index.Record {
         if (c.headers.get(name)) |rs| return rs;
         if (name.len == 0) return error.InvalidRegistryName;
         for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.InvalidRegistryName;
-        const path = try std.fs.path.join(c.a, &.{ c.index_dir, name });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(c.io, path, c.a, .limited(32 << 20)) catch |err| switch (err) {
+        const path = try fs.path.join(c.a, &.{ c.index_dir, name });
+        const bytes = Io.Dir.cwd().readFileAlloc(c.io, path, c.a, .limited(32 << 20)) catch |err| switch (err) {
             error.FileNotFound => {
                 c.last_missing = try c.a.dupe(u8, name);
                 return error.MissingIndex;
@@ -104,12 +112,14 @@ pub const Cache = struct {
         try c.headers.put(c.a, try c.a.dupe(u8, name), rs);
         return rs;
     }
+
     fn checkoutDirs(c: *Cache, a: A) ![]const S {
         const out = try a.alloc(S, c.checkouts.count());
         var roots = c.checkouts.keyIterator();
         for (out) |*to| to.* = roots.next().?.*;
         return out;
     }
+
     pub fn local(c: *Cache, dir: S) !m.Package {
         var roots = c.checkouts.keyIterator();
         while (roots.next()) |root| {
@@ -131,6 +141,7 @@ pub const Cache = struct {
         try c.sources.put(c.a, key, p);
         return p;
     }
+
     pub fn readPublished(c: *Cache, dir: S) !m.Package {
         if (c.sources.get(dir)) |pkg| return pkg;
         const key = try c.a.dupe(u8, dir);
@@ -139,9 +150,10 @@ pub const Cache = struct {
         try c.sources.put(c.a, key, p);
         return p;
     }
+
     pub fn registry(c: *Cache, name: S, r: index.Record) !m.Package {
         var buf: [4096]u8 = undefined;
-        const dir = try std.fmt.bufPrint(&buf, "{s}/{s}-{s}", .{ c.src_dir, name, r.text });
+        const dir = try fmt.bufPrint(&buf, "{s}/{s}-{s}", .{ c.src_dir, name, r.text });
         if (c.missing.getKey(dir)) |key| {
             c.last_missing = key;
             return error.MissingRegistrySource;
@@ -155,10 +167,12 @@ pub const Cache = struct {
             },
             else => return err,
         };
-        if (p.checksum == null) if (try r.checksum()) |digest| {
-            p.checksum = digest;
-            c.sources.getPtr(dir).?.checksum = digest;
-        };
+        if (p.checksum == null) {
+            if (try r.checksum()) |digest| {
+                p.checksum = digest;
+                c.sources.getPtr(dir).?.checksum = digest;
+            }
+        }
         return p;
     }
 };
@@ -180,21 +194,22 @@ fn published(a: A, p: m.Package) !m.Package {
 }
 
 fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
-    if (c.src_dir.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(dir) orelse "", c.src_dir)) return ws.read(a, c.io, dir);
+    if (c.src_dir.len == 0 or !mem.eql(u8, fs.path.dirname(dir) orelse "", c.src_dir)) return ws.read(a, c.io, dir);
     // A published root is independent of any workspace enclosing the corpus.
     const roots = try a.alloc(m.Package, 1);
     roots[0] = try c.readPublished(dir);
     return .{ .roots = roots, .dir = dir, .patches = &.{}, .profile = try ws.profileOf(a, c.io, dir) };
 }
 
-pub fn readLock(a: A, io: std.Io, dir: S) !Lock {
-    const file = try std.fs.path.join(a, &.{ dir, "Cargo.lock" });
-    const src = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20)) catch |err| switch (err) {
+pub fn readLock(a: A, io: Io, dir: S) !Lock {
+    const file = try fs.path.join(a, &.{ dir, "Cargo.lock" });
+    const src = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20)) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
     return Lock.parse(a, src);
 }
+
 pub const Options = m.Options;
 pub const machine = m.machine;
 pub const Together = m.Together;
@@ -218,17 +233,26 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
 
 /// What a tool asks about the package in `dir`, from Cargo.toml or from the project.
 pub const About = struct { name: S, call_grant: ?S = null, call_context: ?S = null };
+
 pub fn about(a: A, c: *Cache, dir: S) !About {
     if (try project.locate(a, c, dir)) |location| {
         const it = try Project.open(a, c, location.root);
-        for (it.members) |member| if (std.mem.eql(u8, member.dir, location.dir)) {
-            const facts = try @import("package_file.zig").read(a, c.io, member.dir, &c.clash) orelse return .{ .name = member.name };
-            return .{ .name = member.name, .call_grant = facts.call_grant, .call_context = facts.call_context };
-        };
+        for (it.members) |member| {
+            if (mem.eql(u8, member.dir, location.dir)) {
+                const facts = try @import("package_file.zig").read(a, c.io, member.dir, &c.clash) orelse
+                    return .{ .name = member.name };
+                return .{ .name = member.name, .call_grant = facts.call_grant, .call_context = facts.call_context };
+            }
+        }
         return error.FileNotFound;
     }
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(c.io, try std.fs.path.join(a, &.{ dir, "Cargo.toml" }), a, .limited(16 << 20));
-    const read = try @import("manifest.zig").parse(a, bytes);
+    const bytes = try Io.Dir.cwd().readFileAlloc(
+        c.io,
+        try fs.path.join(a, &.{ dir, "Cargo.toml" }),
+        a,
+        .limited(16 << 20),
+    );
+    const read = try manifest.parse(a, bytes);
     return .{ .name = read.package.name, .call_grant = read.call_grant, .call_context = read.call_context };
 }
 
@@ -247,11 +271,21 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
     if (c.configure_registry) |configure| try configure(c, w.dir);
     for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
-    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const nodes = try resolve(a, Selection{ .c = c }, .{
+        .roots = w.roots,
+        .patches = w.patches,
+        .clash = &c.clash,
+        .together = c.together,
+        .opts = opts,
+        .cutoff = c.until,
+        .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{},
+    });
     c.clash = "";
-    if (w.profile.len != 0) for (nodes) |*n| {
-        n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
-    };
+    if (w.profile.len != 0) {
+        for (nodes) |*n| {
+            n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
+        }
+    }
     try @import("build_reads.zig").settle(a, c.io, w.dir, c.src_dir, try c.checkoutDirs(a), nodes, &c.clash);
     if (opts.testing) try @import("test_writes.zig").settle(a, c.io, w.dir, .cargo, nodes, &c.clash);
     return nodes;
@@ -265,7 +299,9 @@ fn selected(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
 }
 
 pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
-    if (c.src_dir.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(dir) orelse "", c.src_dir)) return error.ExpectedPublishedRoot;
+    if (c.src_dir.len == 0 or !mem.eql(u8, fs.path.dirname(dir) orelse "", c.src_dir)) {
+        return error.ExpectedPublishedRoot;
+    }
     const nodes = try c.a.dupe(m.Node, try selected(a, c, dir, opts));
     for (nodes) |*n| {
         n.edges = try c.a.dupe(m.Edge, n.edges);
@@ -283,10 +319,24 @@ pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
     const nodes = try selected(a, c, dir, opts);
     if (opts.testing) {
         const own = try a.dupe(m.Node, nodes);
-        for (own) |*n| if (n.root) {
-            const src = try std.Io.Dir.cwd().readFileAlloc(c.io, try std.fs.path.join(a, &.{ n.pkg.dir, "Cargo.toml" }), a, .limited(32 << 20));
-            n.pkg.targets = try std.mem.concat(a, m.Target, &.{ n.pkg.targets, try @import("targets.zig").integration(a, c.io, try @import("toml.zig").parse(a, src), n.pkg) });
-        };
+        for (own) |*n| {
+            if (n.root) {
+                const src = try Io.Dir.cwd().readFileAlloc(
+                    c.io,
+                    try fs.path.join(a, &.{ n.pkg.dir, "Cargo.toml" }),
+                    a,
+                    .limited(32 << 20),
+                );
+                n.pkg.targets = try mem.concat(
+                    a,
+                    m.Target,
+                    &.{
+                        n.pkg.targets,
+                        try @import("targets.zig").integration(a, c.io, try @import("toml.zig").parse(a, src), n.pkg),
+                    },
+                );
+            }
+        }
         return @import("units.zig").emit(a, own, opts);
     }
     return @import("units.zig").emit(a, nodes, opts);
@@ -299,16 +349,22 @@ pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
 pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
     const nodes = try select(a, c, dir, opts);
     var out: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for (nodes) |n| if (n.pkg.dir.len == 0) try out.put(a, try std.fmt.allocPrint(a, "{s}-{s}", .{ n.pkg.name, n.pkg.version }), {});
+    for (nodes) |n| {
+        if (n.pkg.dir.len == 0) try out.put(a, try fmt.allocPrint(a, "{s}-{s}", .{ n.pkg.name, n.pkg.version }), {});
+    }
     return out.keys();
 }
+
 /// Reads the source when it is there and the index record otherwise.
 const Selection = struct {
     c: *Cache,
+
     pub fn git(s: Selection, pin: Lock.GitPin) !S {
         const remote = @import("gh_fetch.zig");
         const c = s.c;
-        if (!std.mem.startsWith(u8, pin.url, "https://github.com/") or std.mem.indexOfScalar(u8, pin.url, '@') != null) return error.UnsupportedGitDependency;
+        if (!mem.startsWith(u8, pin.url, "https://github.com/") or mem.indexOfScalar(u8, pin.url, '@') != null) {
+            return error.UnsupportedGitDependency;
+        }
         var spec = try remote.parseRemoteSpec(pin.url) orelse return error.InvalidRemoteSpec;
         if (spec.subpath.len != 0 or !remote.isCommit(pin.commit)) return error.InvalidRemoteSpec;
         spec.ref = pin.commit;
@@ -317,24 +373,34 @@ const Selection = struct {
             const d = c.download orelse return error.MissingRegistrySource;
             break :blk (try remote.checkout(c.a, c.io, d.env, home, spec, d.log)).path;
         };
-        const root = try std.fs.path.resolveAlloc(c.a, &.{checkout});
+        const root = try fs.path.resolveAlloc(c.a, &.{checkout});
         if (!c.checkouts.contains(root)) try c.checkouts.put(c.a, root, try ws.gitPackages(c.a, c.io, root));
         const packages = c.checkouts.get(root).?;
         const folder = packages.get(pin.name) orelse return error.MissingGitPackage;
         const dir = folder orelse return error.AmbiguousGitPackage;
         const p = try c.local(dir);
-        if (!std.mem.eql(u8, p.version, pin.version)) return error.GitVersionMismatch;
+        if (!mem.eql(u8, p.version, pin.version)) return error.GitVersionMismatch;
         return dir;
     }
-    pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
+
+    pub fn prepare(
+        s: Selection,
+        a: A,
+        deps: []const m.Dep,
+        requests: []const m.Request,
+        patches: []const m.Patch,
+    ) !void {
         return s.c.prepare(a, deps, requests, patches);
     }
+
     pub fn records(s: Selection, name: S) ![]const index.Record {
         return s.c.records(name);
     }
+
     pub fn local(s: Selection, dir: S) !m.Package {
         return s.c.local(dir);
     }
+
     pub fn registry(s: Selection, name: S, r: index.Record) !m.Package {
         return s.c.registry(name, r) catch |err| switch (err) {
             error.MissingRegistrySource => (Historical{ .c = s.c }).registry(name, r),
@@ -347,12 +413,15 @@ const Selection = struct {
 pub const Historical = struct {
     c: *Cache,
     pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
+
     pub fn records(h: Historical, name: S) ![]const index.Record {
         return h.c.records(name);
     }
+
     pub fn local(_: Historical, _: S) error{LocalOracleDependency}!m.Package {
         return error.LocalOracleDependency;
     }
+
     pub fn registry(h: Historical, _: S, r: index.Record) !m.Package {
         const id = @intFromPtr(r.line.ptr);
         if (h.c.decoded.get(id)) |p| return p;
@@ -362,6 +431,7 @@ pub const Historical = struct {
     }
 };
 pub const Comparison = @import("oracle.zig").Comparison;
+
 pub fn compare(a: A, c: *Cache, dir: S) !Comparison {
     const lock = try readLock(a, c.io, dir);
     if (lock.registry.count() == 0) return error.NoPublishedLock;
@@ -371,7 +441,7 @@ pub fn compare(a: A, c: *Cache, dir: S) !Comparison {
 
 test "rust.package backtrack a compatible selection and split build features" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
@@ -394,18 +464,34 @@ test "rust.package backtrack a compatible selection and split build features" {
         try t.expectEqual(@as(usize, @intFromBool(resolver == 1)), nodes[1].features.len);
         try t.expectEqualStrings("extra", nodes[2].features[0]);
     }
-    root.deps = &.{ .{ .package = "child", .name = "child", .req = "=1.1.0" }, .{ .package = "child", .name = "other", .req = "=1.0.0" } };
+    root.deps = &.{
+        .{ .package = "child", .name = "child", .req = "=1.1.0" },
+        .{ .package = "child", .name = "other", .req = "=1.0.0" },
+    };
     var clash: S = "";
-    try t.expectError(error.VersionConflict, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .clash = &clash }));
-    try t.expectEqualStrings("parent 0.1.0 needs child =1.0.0, which no version chosen for another package is: 1.1.0", clash);
+    try t.expectError(
+        error.VersionConflict,
+        resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .clash = &clash }),
+    );
+    try t.expectEqualStrings(
+        "parent 0.1.0 needs child =1.0.0, which no version chosen for another package is: 1.1.0",
+        clash,
+    );
     root.deps = &.{};
-    try t.expectError(error.UnknownFeature, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .opts = .{ .host = m.machine, .target = m.machine, .features = &.{"absent"} }, .clash = &clash }));
+    try t.expectError(
+        error.UnknownFeature,
+        resolve(a, Historical{ .c = &c }, .{
+            .roots = &.{root},
+            .opts = .{ .host = m.machine, .target = m.machine, .features = &.{"absent"} },
+            .clash = &clash,
+        }),
+    );
     try t.expectEqualStrings("parent 0.1.0 has no feature absent", clash);
 }
 
 test "rust.package resolver preference, links and locked yanks" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
@@ -435,33 +521,61 @@ test "rust.package resolver preference, links and locked yanks" {
         .{ .resolver = 2, .links = "native", .want = "1.0.0" },
         .{ .resolver = 3, .locked = true, .want = "1.2.0" },
     }) |case| {
-        const root: m.Package = .{ .name = "parent", .version = "0.1.0", .resolver = case.resolver, .rust_version = "1.75", .links = case.links, .deps = &.{.{ .package = "child", .name = "alias", .req = "1" }} };
-        const nodes = try resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .lock = if (case.locked) lock else .{} });
+        const root: m.Package = .{
+            .name = "parent",
+            .version = "0.1.0",
+            .resolver = case.resolver,
+            .rust_version = "1.75",
+            .links = case.links,
+            .deps = &.{.{ .package = "child", .name = "alias", .req = "1" }},
+        };
+        const nodes = try resolve(a, Historical{ .c = &c }, .{
+            .roots = &.{root},
+            .lock = if (case.locked) lock else .{},
+        });
         try t.expectEqualStrings(case.want, nodes[1].pkg.version);
     }
 }
 
 test "rust.package a published crate ignores its author's paths" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][2]S{ .{ "outer-1.0.0", "[dependencies]\nmiddle = { version = \"1\", path = \"../..\" }" }, .{ "middle-1.0.0", "[dependencies]\ninner = { version = \"1\", path = \"gone\" }" }, .{ "inner-1.0.0", "" } }) |c| {
-        const src = try std.fmt.allocPrint(a, "{s}/src", .{c[0]});
+    for ([_][2]S{
+        .{ "outer-1.0.0", "[dependencies]\nmiddle = { version = \"1\", path = \"../..\" }" },
+        .{ "middle-1.0.0", "[dependencies]\ninner = { version = \"1\", path = \"gone\" }" },
+        .{ "inner-1.0.0", "" },
+    }) |c| {
+        const src = try fmt.allocPrint(a, "{s}/src", .{c[0]});
         try tmp.dir.createDirPath(t.io, src);
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/lib.rs", .{src}), .data = "" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try fmt.allocPrint(a, "{s}/lib.rs", .{src}), .data = "" });
         const name = c[0][0 .. c[0].len - "-1.0.0".len];
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/Cargo.toml", .{c[0]}), .data = try std.fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ name, c[1] }) });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "{s}/Cargo.toml", .{c[0]}),
+            .data = try fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ name, c[1] }),
+        });
     }
     const src_dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = src_dir, .index_dir = "" };
-    try c.headers.put(a, "middle", try index.parse(a, "{\"name\":\"middle\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"inner\",\"req\":\"^1\",\"features\":[],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"features\":{},\"yanked\":false}"));
-    try c.headers.put(a, "inner", try index.parse(a, "{\"name\":\"inner\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{},\"yanked\":false}"));
-    const units = try plan(a, &c, try std.fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .own);
+    try c.headers.put(
+        a,
+        "middle",
+        try index.parse(
+            a,
+            "{\"name\":\"middle\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"inner\",\"req\":\"^1\",\"features\":[],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"features\":{},\"yanked\":false}",
+        ),
+    );
+    try c.headers.put(
+        a,
+        "inner",
+        try index.parse(a, "{\"name\":\"inner\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{},\"yanked\":false}"),
+    );
+    const units = try plan(a, &c, try fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .own);
     try t.expectEqual(3, units.len);
-    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    var scratch = heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .own);
     _ = scratch.reset(.free_all);
@@ -470,7 +584,7 @@ test "rust.package a published crate ignores its author's paths" {
 
 test "rust.package Git patches apply only to active registry dependencies" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = t.io;
@@ -525,7 +639,7 @@ test "rust.package Git patches apply only to active registry dependencies" {
 
 test "rust.package locked git plans a nested proc macro from the pinned tree" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -533,8 +647,8 @@ test "rust.package locked git plans a nested proc macro from the pinned tree" {
     const rev = "abcdef0123456789abcdef0123456789abcdef01";
     const root = ".blaze/gh/org/tool/" ++ rev;
     for ([_]S{ "app", root, root ++ "/impl" }) |folder| {
-        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ folder, "src" }));
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "src/lib.rs" }), .data = "" });
+        try tmp.dir.createDirPath(t.io, try fs.path.join(a, &.{ folder, "src" }));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ folder, "src/lib.rs" }), .data = "" });
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
         \\[package]
@@ -582,7 +696,7 @@ test "rust.package locked git plans a nested proc macro from the pinned tree" {
 
 test "rust.package locked git rejects checkout escapes before probing targets and workspaces" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -595,7 +709,7 @@ test "rust.package locked git rejects checkout escapes before probing targets an
         "[lib]\npath = \"../outside.rs\"",
         "[dependencies]\nother = { path = \"../other\" }",
     }) |snippet| {
-        const toml_text = try std.mem.concat(a, u8, &.{ "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n", snippet });
+        const toml_text = try mem.concat(a, u8, &.{ "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n", snippet });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = toml_text });
         try t.expectError(error.OutsideGitCheckout, ws.singleBelow(a, t.io, root, root));
     }
@@ -604,7 +718,7 @@ test "rust.package locked git rejects checkout escapes before probing targets an
 test "rust.package locked git permits links only to regular files in the same tree" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});

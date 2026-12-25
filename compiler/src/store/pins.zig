@@ -46,7 +46,12 @@ pub const Zig = struct {
         const name = "zig-" ++ system ++ "-" ++ zig_version;
         return .{
             .system = system,
-            .input = .{ .name = name, .sha256 = sha256, .form = .xz, .says = "Zig, whose C compiler build scripts use" },
+            .input = .{
+                .name = name,
+                .sha256 = sha256,
+                .form = .xz,
+                .says = "Zig, whose C compiler build scripts use",
+            },
             .source = "https://ziglang.org/download/" ++ zig_version ++ "/" ++ name ++ ".tar.xz",
         };
     }

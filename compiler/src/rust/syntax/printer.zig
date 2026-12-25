@@ -9,6 +9,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const Symbols = @import("../symbols.zig").Symbols;
 const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
+const testing = std.testing;
 
 const Printer = struct {
     tree: *const t.Tree,
@@ -46,7 +47,9 @@ const Printer = struct {
                 }
                 if (item.flags.is_safe or (kind == .item_fn and item.flags.is_final)) {
                     for (first..@backingInt(item.name)) |i| {
-                        if (self.source.text.at(i) == known("safe") or self.source.text.at(i) == known("final")) self.emit(i);
+                        if (self.source.text.at(i) == known("safe") or self.source.text.at(i) == known("final")) {
+                            self.emit(i);
+                        }
                     }
                 }
             },
@@ -77,7 +80,11 @@ const Printer = struct {
                 const x = self.tree.as(.ty_pattern, n);
                 if (x.ty != .none) {
                     self.emit(first);
-                    if (x.non_null.unwrap()) |tok| self.emit(@backingInt(tok) - 2) else self.emit(@backingInt(self.tree.token(x.pat)) - 1);
+                    if (x.non_null.unwrap()) |tok| {
+                        self.emit(@backingInt(tok) - 2);
+                    } else {
+                        self.emit(@backingInt(self.tree.token(x.pat)) - 1);
+                    }
                 }
             },
             .pat_deref => {
@@ -117,7 +124,25 @@ const Printer = struct {
         for (self.tags, 0..) |tag, i| {
             if (tag != .invalid) continue;
             switch (self.source.tags[i]) {
-                .ident, .raw_ident, .lifetime, .doc_inner, .doc_outer, .invalid, .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => return error.MissingLeaf,
+                .ident,
+                .raw_ident,
+                .lifetime,
+                .doc_inner,
+                .doc_outer,
+                .invalid,
+                .int_lit,
+                .float_lit,
+                .char_lit,
+                .byte_lit,
+                .str_lit,
+                .raw_str_lit,
+                .byte_str_lit,
+                .raw_byte_str_lit,
+                .c_str_lit,
+                .raw_c_str_lit,
+                .kw_true,
+                .kw_false,
+                => return error.MissingLeaf,
                 else => {},
             }
             self.emit(i);
@@ -152,12 +177,12 @@ pub fn roundTrip(a: A, symbols: *Symbols, bytes: []const u8, edition: @import(".
         return error.ParseFailed;
     }
     const result = try print(a, &parsed.tree, &input);
-    try std.testing.expectEqualSlices(Tag, input.tags, result.tags);
-    try std.testing.expectEqualSlices(Symbol, input.text.all, result.text.all);
+    try testing.expectEqualSlices(Tag, input.tags, result.tags);
+    try testing.expectEqualSlices(Symbol, input.text.all, result.text.all);
 }
 
 test "rust.syntax print includes opaque tokens and rejects a missing item" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(Symbols);
@@ -173,11 +198,11 @@ test "rust.syntax print includes opaque tokens and rejects a missing item" {
     const input = try @import("source.zig").lex(a, symbols, "fn f() {}", .rust2021);
     var empty: t.Tree = .{};
     _ = try empty.add(a, @fromBackingInt(0), .{ .root = .{ .attrs = .{}, .items = .{} } });
-    try std.testing.expectError(error.MissingLeaf, print(a, &empty, &input));
+    try testing.expectError(error.MissingLeaf, print(a, &empty, &input));
 }
 
 test "rust.syntax print retains contextual words in 2027 expressions and signatures" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(Symbols);

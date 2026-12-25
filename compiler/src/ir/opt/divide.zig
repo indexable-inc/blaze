@@ -5,7 +5,9 @@ const facts = @import("facts.zig");
 const Plan = @import("rewrite.zig");
 const F = ssa.Function;
 const Id = ssa.ValueId;
-const full = std.math.maxInt(u64);
+const math = std.math;
+const testing = std.testing;
+const full = math.maxInt(u64);
 
 /// Stages what takes the place of `id`, if there is something. The facts are those of the place of `id`.
 /// Until the `last` round a division stays one, because a division cancels against a product and a multiplication by a
@@ -69,12 +71,12 @@ const Magic = struct {
     shift: u6,
 
     fn of(most: u64, by: u64) ?Magic {
-        if (by <= 1 or std.math.isPowerOfTwo(by) or most == 0 or most > std.math.maxInt(u32)) return null;
+        if (by <= 1 or math.isPowerOfTwo(by) or most == 0 or most > math.maxInt(u32)) return null;
         for (1..64) |n| {
             const shift: u6 = @intCast(n);
             const power = @as(u64, 1) << shift;
-            const mul = std.math.divCeil(u64, power, by) catch unreachable;
-            if (mul > std.math.maxInt(u32)) return null;
+            const mul = math.divCeil(u64, power, by) catch unreachable;
+            if (mul > math.maxInt(u32)) return null;
             // The quotient is too large by `over / power` of one for each unit of `x`.
             const over = @as(u128, mul) * by - power;
             if (over * most < power and @as(u128, mul) * most <= full) return .{ .mul = mul, .shift = shift };
@@ -90,14 +92,17 @@ fn floored(plan: *Plan, f: *const F, s: *const facts.Store, id: Id, x: ssa.Inst)
     if (x.ty != .u64 or s.of(c.rhs).single() != 0) return false;
     const rest = made(f, c.lhs, .sub) orelse return false;
     const product = made(f, rest.rhs, .mul) orelse return false;
-    const quotient, const by = if (s.of(product.rhs).single()) |by| .{ product.lhs, by } else .{ product.rhs, s.of(product.lhs).single() orelse return false };
+    const quotient, const by = if (s.of(product.rhs).single()) |by|
+        .{ product.lhs, by }
+    else
+        .{ product.rhs, s.of(product.lhs).single() orelse return false };
     const q = made(f, quotient, .sdiv) orelse return false;
-    if (by <= 1 or by > std.math.maxInt(i64) or q.lhs != rest.lhs or s.of(q.rhs).single() != by) return false;
+    if (by <= 1 or by > math.maxInt(i64) or q.lhs != rest.lhs or s.of(q.rhs).single() != by) return false;
     const r = s.of(rest.lhs);
     // A dividend without a negative value has a simpler rule.
-    if (r.smin >= 0 or r.smin == std.math.minInt(i64)) return false;
+    if (r.smin >= 0 or r.smin == math.minInt(i64)) return false;
     const multiples = (@as(u64, @intCast(-r.smin)) - 1) / by + 1;
-    const added = std.math.mul(u64, multiples, by) catch return false;
+    const added = math.mul(u64, multiples, by) catch return false;
     if (@as(i128, r.smax) + added > full) return false;
     const taken = f.insts.get(x.rhs);
     const rounds = x.aux == quotient and steps(s, taken, .sub, quotient, 1);
@@ -129,24 +134,24 @@ test "divide by a multiplication is exact for every dividend it is used for" {
     for ([_]u64{ 3, 5, 6, 7, 9, 10, 11, 12, 13, 24, 60, 100, 255, 1000, 1461, 65535 }) |by| {
         for ([_]u64{ 1, by - 1, by, 63, 255, 1000, 4095, 65535 }) |most| {
             const m = Magic.of(most, by) orelse continue;
-            for (0..most + 1) |x| try std.testing.expectEqual(x / by, (x * m.mul) >> m.shift);
+            for (0..most + 1) |x| try testing.expectEqual(x / by, (x * m.mul) >> m.shift);
         }
     }
     // The last word below a multiple is the first one that a bad multiplier gets wrong.
-    for ([_][2]u64{ .{ 146_099, 1461 }, .{ 86_399, 3600 }, .{ 56_250_168, 675 }, .{ std.math.maxInt(u32), 7 } }) |case| {
+    for ([_][2]u64{ .{ 146_099, 1461 }, .{ 86_399, 3600 }, .{ 56_250_168, 675 }, .{ math.maxInt(u32), 7 } }) |case| {
         const most, const by = case;
         const m = Magic.of(most, by) orelse continue;
         var x = by - 1;
         while (x <= most) : (x += by) {
-            try std.testing.expectEqual(x / by, (x * m.mul) >> m.shift);
-            if (x < most) try std.testing.expectEqual(x / by + 1, ((x + 1) * m.mul) >> m.shift);
+            try testing.expectEqual(x / by, (x * m.mul) >> m.shift);
+            if (x < most) try testing.expectEqual(x / by + 1, ((x + 1) * m.mul) >> m.shift);
         }
-        try std.testing.expectEqual(most / by, (most * m.mul) >> m.shift);
+        try testing.expectEqual(most / by, (most * m.mul) >> m.shift);
     }
 }
 
 test "a quotient and the remainder beside it are one multiplication" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var b = try ssa.SsaBuilder.init(a, "digit", &.{.u64}, .u64);
     defer b.deinit();

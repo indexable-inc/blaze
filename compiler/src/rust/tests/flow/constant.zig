@@ -15,6 +15,7 @@ const items =
 ;
 
 threadlocal var source: []const u8 = "";
+
 fn read(_: std.mem.Allocator, path: []const u8) error{NoFile}![]const u8 {
     return if (std.mem.eql(u8, path, "constant.rs")) source else error.NoFile;
 }
@@ -39,11 +40,26 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const fn f(_x: K) {}", 493 },
         .{ "#![feature(const_destruct)] const fn f(_x: K) {}", 0 },
         // A type that owns more of itself.
-        .{ "#![feature(const_destruct)] const fn f(_x: R) {} #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 493 },
-        .{ "const fn f(_x: R) {} #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 493 },
-        .{ "const fn f(x: R) -> R { x } #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 0 },
-        .{ "#![feature(const_destruct)] const fn f() { let _x = O; } const O: Option<R> = Option::None; #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 0 },
-        .{ "#![feature(const_destruct)] const fn f() { let _x = O; } const O: R = R(Option::None); #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 0 },
+        .{
+            "#![feature(const_destruct)] const fn f(_x: R) {} #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);",
+            493,
+        },
+        .{
+            "const fn f(_x: R) {} #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);",
+            493,
+        },
+        .{
+            "const fn f(x: R) -> R { x } #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);",
+            0,
+        },
+        .{
+            "#![feature(const_destruct)] const fn f() { let _x = O; } const O: Option<R> = Option::None; #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);",
+            0,
+        },
+        .{
+            "#![feature(const_destruct)] const fn f() { let _x = O; } const O: R = R(Option::None); #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);",
+            0,
+        },
         .{ "const fn f() { let _x: Option<D> = Option::None; }", 0 },
         .{ "const fn f() { let mut _x: Option<D> = Option::None; _x = Option::Some(D); }", 493 },
         .{ "const fn f() { let _x = N; }", 0 },
@@ -51,18 +67,54 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const fn f() { let _x = keep(N); }", 493 },
         .{ "const fn f(x: S) -> D { x.0 }", 493 },
         .{ "const fn f(x: (D, u8)) -> u8 { x.1 }", 493 },
-        .{ "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }", 0 },
-        .{ "#![feature(const_precise_live_drops, const_destruct)] const fn f(x: Option<D>) -> Option<D> { match x { Option::Some(v) => Option::Some(v), Option::None => Option::None } }", 0 },
-        .{ "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(x: Option<Option<T>>) -> Option<T> { match x { Option::Some(Option::Some(v)) => Option::Some(v), Option::Some(Option::None) => Option::None, Option::None => Option::None } }", 0 },
-        .{ "#![feature(const_precise_live_drops, const_destruct)] const fn f(x: Option<D>) -> bool { match x { Option::Some(_) => true, Option::None => false } }", 493 },
-        .{ "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(x: (Option<T>, T)) -> Option<T> { match x.0 { Option::Some(v) => Option::Some(v), Option::None => Option::None } }", 493 },
-        .{ "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(mut x: Option<T>, y: Option<T>) -> u8 { match x { Option::Some(v) => { x = y; loop {} } Option::None => { x = y; 1 } } }", 493 },
-        .{ "#![feature(const_precise_live_drops, const_destruct, staged_api)] #[rustc_const_unstable(feature = \"x\", issue = \"1\")] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }", 0 },
-        .{ "#![feature(const_precise_live_drops, const_destruct, staged_api)] #[rustc_const_stable(feature = \"x\", since = \"1.0.0\")] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }", 493 },
-        .{ "#![feature(const_precise_live_drops, const_destruct, staged_api)] #[rustc_const_stable(feature = \"x\", since = \"1.0.0\")] #[rustc_allow_const_fn_unstable(other, const_precise_live_drops)] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }", 0 },
-        .{ "const fn f<K>(e: Option<&mut K>) -> bool { match e { Option::Some(_) => true, Option::None => false } }", 0 },
-        .{ "const fn f<K>(e: Option<(&mut K, u8)>) -> u8 { match e { Option::Some((_, n)) => n, Option::None => 0 } }", 0 },
-        .{ "const fn f<K>(e: Option<(u8, K)>) -> u8 { match e { Option::Some((n, _)) => n, Option::None => 0 } }", 493 },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }",
+            0,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct)] const fn f(x: Option<D>) -> Option<D> { match x { Option::Some(v) => Option::Some(v), Option::None => Option::None } }",
+            0,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(x: Option<Option<T>>) -> Option<T> { match x { Option::Some(Option::Some(v)) => Option::Some(v), Option::Some(Option::None) => Option::None, Option::None => Option::None } }",
+            0,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct)] const fn f(x: Option<D>) -> bool { match x { Option::Some(_) => true, Option::None => false } }",
+            493,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(x: (Option<T>, T)) -> Option<T> { match x.0 { Option::Some(v) => Option::Some(v), Option::None => Option::None } }",
+            493,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct)] const fn f<T>(mut x: Option<T>, y: Option<T>) -> u8 { match x { Option::Some(v) => { x = y; loop {} } Option::None => { x = y; 1 } } }",
+            493,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct, staged_api)] #[rustc_const_unstable(feature = \"x\", issue = \"1\")] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }",
+            0,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct, staged_api)] #[rustc_const_stable(feature = \"x\", since = \"1.0.0\")] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }",
+            493,
+        },
+        .{
+            "#![feature(const_precise_live_drops, const_destruct, staged_api)] #[rustc_const_stable(feature = \"x\", since = \"1.0.0\")] #[rustc_allow_const_fn_unstable(other, const_precise_live_drops)] const fn f<T>(x: Option<T>) -> T { match x { Option::Some(v) => v, Option::None => loop {} } }",
+            0,
+        },
+        .{
+            "const fn f<K>(e: Option<&mut K>) -> bool { match e { Option::Some(_) => true, Option::None => false } }",
+            0,
+        },
+        .{
+            "const fn f<K>(e: Option<(&mut K, u8)>) -> u8 { match e { Option::Some((_, n)) => n, Option::None => 0 } }",
+            0,
+        },
+        .{
+            "const fn f<K>(e: Option<(u8, K)>) -> u8 { match e { Option::Some((n, _)) => n, Option::None => 0 } }",
+            493,
+        },
         .{ "const fn f<T>(x: Holds<T>) { see(&x.0); forget(x); }", 0 },
         .{ "const fn f<T>(mut x: T) -> T { change(&mut x); x }", 0 },
         .{ "const fn f(mut x: S) -> S { change(&mut x); let y = x; y }", 0 },
@@ -95,11 +147,23 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const F: &[for<'a> fn(&'a u8) -> &'static u8] = &[g]; fn g<'a>(x: &'a u8) -> &'a u8 { x }", 308 },
         .{ "fn f<'a>(_x: &'a u8) -> &'static [&'static u8] { const { &[&1, &2] } }", 0 },
         .{ "fn f<'a>() -> &'static [Option<&'static u8>] { &[Option::None::<&'a u8>] }", 1 },
-        .{ "fn f<'a>() -> &'static [&'static u8] { &[Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl<'a> Sam<'a> { const X: &'a u8 = &1; }", 1 },
+        .{
+            "fn f<'a>() -> &'static [&'static u8] { &[Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl<'a> Sam<'a> { const X: &'a u8 = &1; }",
+            1,
+        },
         .{ "fn f<'a>() -> &'static [Wr<'static>] { &[Wr::<'a> { v: &1 }] } struct Wr<'a> { v: &'a u8 }", 1 },
-        .{ "fn f<'a>() -> &'static [&'static u8] { &[&Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl Sam<'static> { const X: u8 = 1; }", 1 },
-        .{ "fn f<'a>() -> &'static [u8] { &[Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl Sam<'static> { const X: u8 = 1; }", 1 },
-        .{ "fn f<'a>() -> &'static [u8] { &[<&'a u8 as Q>::X] } trait Q { const X: u8; } impl Q for &'static u8 { const X: u8 = 1; }", 1 },
+        .{
+            "fn f<'a>() -> &'static [&'static u8] { &[&Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl Sam<'static> { const X: u8 = 1; }",
+            1,
+        },
+        .{
+            "fn f<'a>() -> &'static [u8] { &[Sam::<'a>::X] } struct Sam<'a>(&'a u8); impl Sam<'static> { const X: u8 = 1; }",
+            1,
+        },
+        .{
+            "fn f<'a>() -> &'static [u8] { &[<&'a u8 as Q>::X] } trait Q { const X: u8; } impl Q for &'static u8 { const X: u8 = 1; }",
+            1,
+        },
     }) |row| {
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
@@ -107,12 +171,31 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         try global.init(a);
         source = try std.mem.concat(a, u8, &.{ row[0], items });
         const names = try a.create(rust.names.Crate);
-        names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "constant", .file = "constant.rs", .read = read, .edition = .rust2024 });
+        names.* = try rust.names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "constant",
+            .file = "constant.rs",
+            .read = read,
+            .edition = .rust2024,
+        });
         try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
+        var db = try rust.items.Database(rust.names.Crate).init(
+            a,
+            symbols,
+            global,
+            &.{names},
+            &.{names.rows.len},
+            1,
+            &rust.mono.above,
+        );
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const got: anyerror!u16 = switch ((try @import("../../flow/stored.zig").graph(&q, names.children(names.table.root)[0], false)).*) {
+        const got: anyerror!u16 = switch ((try @import("../../flow/stored.zig").graph(
+            &q,
+            names.children(names.table.root)[0],
+            false,
+        )).*) {
             .family => 0,
             .fault => |f| @backingInt(f.code),
             .refused => |r| r.err,

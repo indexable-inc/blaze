@@ -8,6 +8,7 @@ const variance = @import("../types/variance.zig");
 const Cache = @import("../types/solve/root.zig").Cache;
 const Way = variance.Way;
 const T = ty.Term;
+const array_hash_map = std.array_hash_map;
 
 /// `long` can be a type parameter as well.
 pub const Edge = struct { long: T, short: T };
@@ -32,7 +33,7 @@ pub fn Relation(comptime Q: type) type {
         table: *infer.Table,
         q: Q,
         cache: *Cache,
-        edges: std.array_hash_map.Auto(Edge, void) = .empty,
+        edges: array_hash_map.Auto(Edge, void) = .empty,
 
         pub fn deinit(s: *S) void {
             s.edges.deinit(s.table.a);
@@ -44,24 +45,31 @@ pub fn Relation(comptime Q: type) type {
             const given = s.table.ts.items(x);
             const wanted = s.table.ts.items(y);
             if (given.len != wanted.len) return false;
-            for (given, wanted, 1..) |a, b, i| if (!try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth)) return false;
+            for (given, wanted, 1..) |a, b, i| {
+                if (!try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth)) return false;
+            }
             return true;
         }
 
         pub fn same(s: *S, x: T, y: T) !bool {
             return s.relate(x, y, .exact, 0);
         }
+
         /// `subject`, a lifetime or a type parameter, outlives the lifetime `bound`.
         pub fn longer(s: *S, subject: T, bound: T) !void {
             const edge: Edge = .{ .long = s.table.shallow(subject), .short = s.table.shallow(bound) };
-            if (edge.long != edge.short and edge.long != T.err and edge.short != T.err) try s.edges.put(s.table.a, edge, {});
+            if (edge.long != edge.short and edge.long != T.err and edge.short != T.err) {
+                try s.edges.put(s.table.a, edge, {});
+            }
         }
 
         fn lists(s: *S, x: ty.List, y: ty.List, depth: usize) !bool {
             const left = s.table.ts.items(x);
             const right = s.table.ts.items(y);
             if (left.len != right.len) return false;
-            for (left, right) |a, b| if (a.sort != b.sort or !try s.relate(a.term(), b.term(), .exact, depth)) return false;
+            for (left, right) |a, b| {
+                if (a.sort != b.sort or !try s.relate(a.term(), b.term(), .exact, depth)) return false;
+            }
             return true;
         }
 
@@ -69,7 +77,9 @@ pub fn Relation(comptime Q: type) type {
             const ts = s.table.ts;
             const wanted = ts.get(try open(s.table, y.sig, y.regions, true)).sig;
             const given = ts.get(try open(s.table, x.sig, x.regions, false)).sig;
-            return given.abi == wanted.abi and std.meta.eql(given.flags, wanted.flags) and try s.function(given.tys, wanted.tys, depth);
+            return given.abi == wanted.abi and
+                std.meta.eql(given.flags, wanted.flags) and
+                try s.function(given.tys, wanted.tys, depth);
         }
 
         fn object(s: *S, x: @FieldType(ty.Kind, "dynamic"), y: @FieldType(ty.Kind, "dynamic"), depth: usize) !bool {
@@ -98,12 +108,16 @@ pub fn Relation(comptime Q: type) type {
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return false;
             switch (p) {
                 .ref => |r| {
-                    if (r.mutability != k.ref.mutability or !try s.relate(r.region, k.ref.region, w, depth)) return false;
+                    if (r.mutability != k.ref.mutability or !try s.relate(r.region, k.ref.region, w, depth)) {
+                        return false;
+                    }
                     return s.relate(r.ty, k.ref.ty, if (r.mutability == .mut) .exact else w, depth);
                 },
-                .ptr => |r| return r.mutability == k.ptr.mutability and try s.relate(r.ty, k.ptr.ty, if (r.mutability == .mut) .exact else w, depth),
+                .ptr => |r| return r.mutability == k.ptr.mutability and
+                    try s.relate(r.ty, k.ptr.ty, if (r.mutability == .mut) .exact else w, depth),
                 .slice => |v| return s.relate(v.elem, k.slice.elem, w, depth),
-                .array => |v| return try s.relate(v.elem, k.array.elem, w, depth) and try s.relate(v.len, k.array.len, .exact, depth),
+                .array => |v| return try s.relate(v.elem, k.array.elem, w, depth) and
+                    try s.relate(v.len, k.array.len, .exact, depth),
                 .tuple => |v| {
                     const a = ts.items(v.elems);
                     const b = ts.items(k.tuple.elems);
@@ -129,24 +143,59 @@ pub fn Relation(comptime Q: type) type {
                 .dynamic => |v| return try s.relate(v.region, k.dynamic.region, w, depth) and
                     (@backingInt(w) & 1 == 0 or try s.object(v, k.dynamic, depth)) and
                     (@backingInt(w) & 2 == 0 or try s.object(k.dynamic, v, depth)),
-                .exists_trait => |v| return v.trait == k.exists_trait.trait and try s.lists(v.args, k.exists_trait.args, depth),
-                .exists_projection => |v| return v.def == k.exists_projection.def and try s.lists(v.args, k.exists_projection.args, depth) and
-                    v.term.sort == k.exists_projection.term.sort and try s.relate(v.term.term(), k.exists_projection.term.term(), .exact, depth),
-                .alias => |v| return v.kind == k.alias.kind and v.def == k.alias.def and try s.lists(v.args, k.alias.args, depth),
-                .ct_unevaluated => |v| return v.def == k.ct_unevaluated.def and try s.lists(v.args, k.ct_unevaluated.args, depth) or
+                .exists_trait => |v| return v.trait == k.exists_trait.trait and
+                    try s.lists(v.args, k.exists_trait.args, depth),
+                .exists_projection => |v| return v.def == k.exists_projection.def and
+                    try s.lists(v.args, k.exists_projection.args, depth) and
+                    v.term.sort == k.exists_projection.term.sort and
+                    try s.relate(
+                        v.term.term(),
+                        k.exists_projection.term.term(),
+                        .exact,
+                        depth,
+                    ),
+                .alias => |v| return v.kind == k.alias.kind and
+                    v.def == k.alias.def and
+                    try s.lists(v.args, k.alias.args, depth),
+                .ct_unevaluated => |v| return v.def == k.ct_unevaluated.def and
+                    try s.lists(v.args, k.ct_unevaluated.args, depth) or
                     try @import("inline_const.zig").equivalent(s.q, x, y),
                 inline .fn_def, .closure, .coroutine, .coroutine_closure => |v, tag| {
                     const other = @field(k, @tagName(tag));
                     return v.def == other.def and try s.lists(v.args, other.args, depth);
                 },
                 .pattern => |v| return v.kind == k.pattern.kind and try s.relate(v.ty, k.pattern.ty, w, depth) and
-                    try s.relate(v.start, k.pattern.start, .exact, depth) and try s.relate(v.end, k.pattern.end, .exact, depth) and
+                    try s.relate(
+                        v.start,
+                        k.pattern.start,
+                        .exact,
+                        depth,
+                    ) and try s.relate(v.end, k.pattern.end, .exact, depth) and
                     v.alternatives == k.pattern.alternatives,
                 // Each is one interned term, and those two differ.
-                .prim, .arbitrary_int, .foreign, .param, .placeholder, .exists_auto, .ct_param, .ct_int, .ct_tree, .ct_str => return false,
+                .prim,
+                .arbitrary_int,
+                .foreign,
+                .param,
+                .placeholder,
+                .exists_auto,
+                .ct_param,
+                .ct_int,
+                .ct_tree,
+                .ct_str,
+                => return false,
                 .infer, .ct_infer, .err => unreachable,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder => return false,
-                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds => return error.UnexpectedItemType,
+                .list,
+                .sig,
+                .is_trait,
+                .is_projection,
+                .outlives_region,
+                .outlives_ty,
+                .const_has_type,
+                .each_field,
+                .const_holds,
+                => return error.UnexpectedItemType,
             }
         }
 
@@ -156,7 +205,9 @@ pub fn Relation(comptime Q: type) type {
             const a = s.table.a;
             // A proof since then can have chosen some of them.
             var chosen: @TypeOf(s.edges) = .empty;
-            for (s.edges.keys()) |e| try chosen.put(a, .{ .long = s.table.shallow(e.long), .short = s.table.shallow(e.short) }, {});
+            for (s.edges.keys()) |e| {
+                try chosen.put(a, .{ .long = s.table.shallow(e.long), .short = s.table.shallow(e.short) }, {});
+            }
             s.edges.deinit(a);
             s.edges = chosen;
             // An open lifetime that has to outlive one of a binder further in is `'static`.
@@ -164,35 +215,46 @@ pub fn Relation(comptime Q: type) type {
             while (i < s.edges.count()) : (i += 1) {
                 const from = s.edges.keys()[i].long;
                 if (!s.free(from)) continue;
-                var seen: std.array_hash_map.Auto(T, void) = .empty;
+                var seen: array_hash_map.Auto(T, void) = .empty;
                 defer seen.deinit(a);
                 try s.reach(&seen, from);
                 for (seen.keys()) |to| switch (s.table.ts.get(to)) {
-                    .re_placeholder => |p| if (s.table.universeOf(from) < p.universe) try s.edges.put(a, .{ .long = from, .short = .re_static }, {}),
+                    .re_placeholder => |p| if (s.table.universeOf(from) < p.universe)
+                        try s.edges.put(a, .{ .long = from, .short = .re_static }, {}),
                     else => {},
                 };
             }
             for (0..s.edges.count()) |n| {
                 const from = s.edges.keys()[n].long;
                 if (s.free(from)) continue;
-                var seen: std.array_hash_map.Auto(T, void) = .empty;
+                var seen: array_hash_map.Auto(T, void) = .empty;
                 defer seen.deinit(a);
                 try s.reach(&seen, from);
                 for (seen.keys()) |to| if (!s.free(to) and !try s.follows(known, from, to))
-                    return if (s.table.ts.tag(from) == .param) if (to == T.re_static) "E0310" else "E0309" else if (s.edges.contains(.{ .long = from, .short = to })) "E0478" else "E0803";
+                    return if (s.table.ts.tag(from) == .param)
+                        if (to == T.re_static) "E0310" else "E0309"
+                    else if (s.edges.contains(.{ .long = from, .short = to }))
+                        "E0478"
+                    else
+                        "E0803";
             }
             return null;
         }
+
         fn free(s: *S, r: T) bool {
             return s.table.ts.tag(r) == .re_infer;
         }
-        fn reach(s: *S, seen: *std.array_hash_map.Auto(T, void), from: T) !void {
+
+        fn reach(s: *S, seen: *array_hash_map.Auto(T, void), from: T) !void {
             try seen.put(s.table.a, from, {});
             var i: usize = 0;
-            while (i < seen.count()) : (i += 1) for (s.edges.keys()) |e| if (e.long == seen.keys()[i]) try seen.put(s.table.a, e.short, {});
+            while (i < seen.count()) : (i += 1) {
+                for (s.edges.keys()) |e| if (e.long == seen.keys()[i]) try seen.put(s.table.a, e.short, {});
+            }
         }
+
         fn follows(s: *S, known: []const Edge, from: T, to: T) !bool {
-            var seen: std.array_hash_map.Auto(T, void) = .empty;
+            var seen: array_hash_map.Auto(T, void) = .empty;
             defer seen.deinit(s.table.a);
             try seen.put(s.table.a, from, {});
             var i: usize = 0;

@@ -3,6 +3,7 @@
 //! between equal-size encodings. Identical bytes give identical names.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const mem = std.mem;
 const Bytes = std.ArrayList(u8);
 const assert = std.debug.assert;
 
@@ -23,7 +24,7 @@ pub fn encode(a: Allocator, entries: []const Entry) ![]const u8 {
 
     @memcpy(out.items[0..8], "BLZTREE1");
     put(out.items[8..], 1);
-    std.mem.writeInt(u64, out.items[16..24], out.items.len, .little);
+    mem.writeInt(u64, out.items[16..24], out.items.len, .little);
     var schema = std.crypto.hash.Blake3.initKdf("blaze v2 schema 1", .{});
     schema.update("store.tree(front,ids32)");
     schema.final(out.items[24..56]);
@@ -31,7 +32,7 @@ pub fn encode(a: Allocator, entries: []const Entry) ![]const u8 {
 }
 
 fn put(slot: []u8, value: usize) void {
-    std.mem.writeInt(u32, slot[0..4], @intCast(value), .little);
+    mem.writeInt(u32, slot[0..4], @intCast(value), .little);
 }
 
 fn length(a: Allocator, out: *Bytes, n: usize) !void {
@@ -55,7 +56,7 @@ fn names(a: Allocator, entries: []const Entry, out: *Bytes) !void {
             if (c < 32 or c > 126 or c == '/' or c == '\\') return error.InvalidTreeName;
         }
         if (name[0] == '.' and (name.len == 1 or (name.len == 2 and name[1] == '.'))) return error.InvalidTreeName;
-        if (std.mem.order(u8, prev, name) != .lt) return error.TreeOrder;
+        if (mem.order(u8, prev, name) != .lt) return error.TreeOrder;
         longest = @max(longest, name.len);
         var shared: usize = 0;
         if (i % bucket == 0) {
@@ -101,8 +102,8 @@ fn ids(a: Allocator, entries: []const Entry, out: *Bytes) !void {
         const chunk = codes[i * block .. @min((i + 1) * block, codes.len)];
         const plan = choose(chunk);
         const slot = out.items[directory + i * 24 ..][0..24];
-        std.mem.writeInt(i64, slot[0..8], plan.base, .little);
-        std.mem.writeInt(i64, slot[8..16], plan.slope, .little);
+        mem.writeInt(i64, slot[0..8], plan.base, .little);
+        mem.writeInt(i64, slot[8..16], plan.slope, .little);
         put(slot[16..], out.items.len - bodies);
         slot[20] = plan.width;
         slot[21] = if (plan.slope == 0) 1 else 2;

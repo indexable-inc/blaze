@@ -3,10 +3,10 @@
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const g = @import("../flow/graph.zig");
-const Ty = @import("../types/ty.zig").Ty;
+const Ty = ty.Ty;
 const ssa = @import("../../ir/ssa/mod.zig");
 const C = @import("lower.zig").Context;
-const Slot = @import("places.zig").Slot;
+const Slot = places.Slot;
 const eval = @import("eval.zig");
 const wide = @import("wide.zig");
 const floats = @import("floats.zig");
@@ -18,33 +18,91 @@ pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
 pub const heap = @import("heap.zig");
 pub const float_calls = @import("float_calls.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, pointer_equal, raw_equal, square_root, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
-pub const Reflection = enum { info, size, signed, vtable, variants, variant_name, fields, field_id, actual, field_name, offset, element, pointee, generics, function, diagnostic_name };
-pub const Binding = union(enum) { reflection: Reflection, simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
+const ty = @import("../types/ty.zig");
+const places = @import("places.zig");
+const arrays = @import("arrays.zig");
+const math = std.math;
+const Allocator = std.mem.Allocator;
+pub const Op = enum {
+    va_arg,
+    widen_add_pairs,
+    byte_sign_mask,
+    rotate_left,
+    rotate_right,
+    caller_location,
+    pointer_distance,
+    pointer_equal,
+    raw_equal,
+    square_root,
+    volatile_load,
+    volatile_store,
+    unaligned_volatile_load,
+    unaligned_volatile_store,
+    value_size,
+    value_alignment,
+    vtable_size,
+    vtable_alignment,
+    catch_panic,
+};
+pub const Reflection = enum {
+    info,
+    size,
+    signed,
+    vtable,
+    variants,
+    variant_name,
+    fields,
+    field_id,
+    actual,
+    field_name,
+    offset,
+    element,
+    pointee,
+    generics,
+    function,
+    diagnostic_name,
+};
+pub const Binding = union(enum) {
+    reflection: Reflection,
+    simple: Op,
+    atomic: atomic.Spec,
+    vector: vectors.Op,
+    transfer: transfer.Spec,
+    barrier: ssa.Barrier.Kind,
+    heap: heap.Op,
+    float: float_calls.Op,
+};
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
-    pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
+
+    pub fn put(self: *Table, a: Allocator, t: Ty, op: Op) !void {
         try self.entries.put(a, t, .{ .simple = op });
     }
-    pub fn putAtomic(self: *Table, a: std.mem.Allocator, t: Ty, spec: atomic.Spec) !void {
+
+    pub fn putAtomic(self: *Table, a: Allocator, t: Ty, spec: atomic.Spec) !void {
         try self.entries.put(a, t, .{ .atomic = spec });
     }
-    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
+
+    pub fn bind(self: *Table, a: Allocator, t: Ty, binding: Binding) !void {
         try self.entries.put(a, t, binding);
     }
+
     pub fn contains(self: *const Table, t: Ty) bool {
         return self.entries.contains(t);
     }
+
     pub fn get(self: *const Table, t: Ty) ?Binding {
         return self.entries.get(t);
     }
+
     /// What generated code does itself. For the rest of them it calls the library's body.
     pub fn native(self: *const Table, t: Ty) ?Binding {
         const found = self.entries.get(t) orelse return null;
         return if (found == .heap or found == .float) null else found;
     }
-    pub fn deinit(self: *Table, a: std.mem.Allocator) void {
+
+    pub fn deinit(self: *Table, a: Allocator) void {
         self.entries.deinit(a);
     }
 };
@@ -68,7 +126,7 @@ pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
     const row = convention.of(cursor.target);
     const b = c.b;
     const offset = std.mem.alignForward(u32, cursor.bytes, 8);
-    const incoming = try b.argumentArea(.incoming, try std.math.add(u32, offset, 8), .system);
+    const incoming = try b.argumentArea(.incoming, try math.add(u32, offset, 8), .system);
     const stack = try b.add(incoming, try b.constU64(offset));
     const list = if (plan.fixed == c.body.args) raw: {
         c.va_list = try b.stackAlloc(listSize(row), 8);
@@ -127,13 +185,13 @@ fn next(c: *C, dest: Slot, args: []const g.Operand) !void {
     const b = c.b;
     const row = convention.of(c.target orelse return error.GapCTarget);
     const list = if (args.len == 1) ref: {
-        const t = try @import("places.zig").pointee(c.ts, try c.operandType(args[0]));
+        const t = try places.pointee(c.ts, try c.operandType(args[0]));
         try checkList(c, t, row);
         break :ref try c.operand(args[0]);
     } else if (args.len == 0 and c.va_list != ssa.NONE) c.va_list else return error.CallArity;
     const fp = dest.t == Ty.prim(.f64);
     const small = if (c.ts.tag(dest.t) == .ptr) ptr: {
-        try @import("places.zig").thinWith(c.ts, dest.t, c.records);
+        try places.thinWith(c.ts, dest.t, c.records);
         break :ptr false;
     } else try variadicSize(dest.t) == 4;
     const overflow: u32 = if (row.variadic == .vector_count) 8 else 0;
@@ -151,7 +209,10 @@ fn next(c: *C, dest: Slot, args: []const g.Operand) !void {
             const base = try b.load64(list, if (arm and !fp) 8 else 16);
             const offset = try b.load32(list, field);
             const limit = if (fp) row.saved() else row.savedGp();
-            const fits = if (arm) try b.cmp(.cmp_ult, try b.constU64(0x7fffffff), offset) else try b.cmp(.cmp_ult, offset, try b.constU64(limit));
+            const fits = if (arm)
+                try b.cmp(.cmp_ult, try b.constU64(0x7fffffff), offset)
+            else
+                try b.cmp(.cmp_ult, offset, try b.constU64(limit));
             const reg = try b.add(base, if (arm) try b.sub(offset, try b.constU64(1 << 32)) else offset);
             const advance = try b.add(offset, try b.constU64(if (fp) 16 else 8));
             try b.store32(list, try b.select(.u64, fits, advance, offset), field);
@@ -164,7 +225,9 @@ fn next(c: *C, dest: Slot, args: []const g.Operand) !void {
 }
 
 fn rotation(result: Ty, x: Ty, n: Ty) !void {
-    if (result != x or (x != Ty.prim(.u128) and x != Ty.prim(.i128)) or n != Ty.prim(.u32)) return error.InvalidRotation;
+    if (result != x or (x != Ty.prim(.u128) and x != Ty.prim(.i128)) or n != Ty.prim(.u32)) {
+        return error.InvalidRotation;
+    }
 }
 
 /// The instruction holds its operand, so the operand must be a constant.
@@ -188,7 +251,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     switch (op) {
         .caller_location => {
             if (args.len != 0) return error.CallArity;
-            if (!@import("places.zig").pointer(c.ts, dest.t)) return error.InvalidCallerLocation;
+            if (!places.pointer(c.ts, dest.t)) return error.InvalidCallerLocation;
             try dest.put(c, try c.callerLocation());
         },
         .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
@@ -200,7 +263,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
             const bytes = try b.sub(try c.operand(args[0]), try c.operand(args[1]));
             const signed = dest.t == Ty.prim(.isize);
             // The library asserts that an element has a size before it comes here.
-            const n = if (size == 0) try b.constU64(0) else if (std.math.isPowerOfTwo(size)) blk: {
+            const n = if (size == 0) try b.constU64(0) else if (math.isPowerOfTwo(size)) blk: {
                 const by = try b.constU64(@ctz(size));
                 break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
             } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size));
@@ -213,27 +276,53 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
         },
         .raw_equal => {
             if (args.len != 2) return error.CallArity;
-            const elem = try compared(c.ts, c.records, dest.t, args.len, try c.operandType(args[0]), try c.operandType(args[1]));
+            const elem = try compared(
+                c.ts,
+                c.records,
+                dest.t,
+                args.len,
+                try c.operandType(args[0]),
+                try c.operandType(args[1]),
+            );
             const size = (try @import("values.zig").layoutOf(c.ts, c.records, elem)).size;
-            try dest.put(c, try @import("arrays.zig").equalBytes(c, try c.operand(args[0]), try c.operand(args[1]), size));
+            try dest.put(c, try arrays.equalBytes(c, try c.operand(args[0]), try c.operand(args[1]), size));
         },
         .square_root => {
             if (args.len != 1) return error.CallArity;
-            if (dest.t != try c.operandType(args[0]) or dest.t != Ty.prim(.f32) and dest.t != Ty.prim(.f64)) return error.InvalidIntrinsic;
+            if (dest.t != try c.operandType(args[0]) or dest.t != Ty.prim(.f32) and dest.t != Ty.prim(.f64)) {
+                return error.InvalidIntrinsic;
+            }
             try dest.put(c, try c.b.fsqrt(try c.operand(args[0])));
         },
         .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => {
             const values = @import("values.zig");
             if (args.len == 0) return error.CallArity;
-            const elem = try accessed(c.ts, c.records, op, dest.t, args.len, try c.operandType(args[0]), if (args.len == 2) try c.operandType(args[1]) else dest.t);
+            const elem = try accessed(
+                c.ts,
+                c.records,
+                op,
+                dest.t,
+                args.len,
+                try c.operandType(args[0]),
+                if (args.len == 2) try c.operandType(args[1]) else dest.t,
+            );
             const ptr = try c.operand(args[0]);
             const aligned = op == .volatile_load or op == .volatile_store;
-            if (loads(op)) try values.readVolatile(c, dest, ptr, aligned) else try values.writeVolatile(c, elem, ptr, args[1], aligned);
+            if (loads(op)) {
+                try values.readVolatile(c, dest, ptr, aligned);
+            } else {
+                try values.writeVolatile(c, elem, ptr, args[1], aligned);
+            }
         },
         .catch_panic => try @import("unwind.zig").catching(c, dest, args),
         .value_size => try measure.emit(c, .size, dest, args),
         .value_alignment => try measure.emit(c, .alignment, dest, args),
-        .vtable_size, .vtable_alignment => try measure.emitTable(c, if (op == .vtable_size) .size else .alignment, dest, args),
+        .vtable_size, .vtable_alignment => try measure.emitTable(
+            c,
+            if (op == .vtable_size) .size else .alignment,
+            dest,
+            args,
+        ),
         .va_arg => try next(c, dest, args),
         .rotate_left, .rotate_right => {
             if (args.len != 2) return error.CallArity;
@@ -249,18 +338,18 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
 }
 
 /// The element that the distance of two pointers counts.
-fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !Ty {
+fn counted(ts: ty.Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !Ty {
     if (x != y or (result != Ty.prim(.isize) and result != Ty.prim(.usize))) return error.PointerTypeMismatch;
-    return @import("arrays.zig").element(ts, records, x);
+    return arrays.element(ts, records, x);
 }
 
 /// The answer about two addresses is a byte: they differ, they are the same, or only the program can say.
-fn guaranteed(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !void {
+fn guaranteed(ts: ty.Types, records: ?*const @import("records.zig").Table, result: Ty, x: Ty, y: Ty) !void {
     if (x != y or result != Ty.prim(.u8) or @import("slices.zig").fat(ts, records, x)) return error.PointerTypeMismatch;
 }
 
 /// The type whose bytes two references compare.
-fn compared(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, count: usize, x: Ty, y: Ty) !Ty {
+fn compared(ts: ty.Types, records: ?*const @import("records.zig").Table, result: Ty, count: usize, x: Ty, y: Ty) !Ty {
     if (count != 2) return error.CallArity;
     if (ts.tag(x) != .ref or ts.tag(y) != .ref or result != Ty.bool) return error.PointerTypeMismatch;
     const elem = ts.get(x).ref.ty;
@@ -273,10 +362,20 @@ fn loads(op: Op) bool {
     return op == .volatile_load or op == .unaligned_volatile_load;
 }
 
-fn accessed(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, op: Op, result: Ty, count: usize, pointer: Ty, value: ?Ty) !Ty {
+fn accessed(
+    ts: ty.Types,
+    records: ?*const @import("records.zig").Table,
+    op: Op,
+    result: Ty,
+    count: usize,
+    pointer: Ty,
+    value: ?Ty,
+) !Ty {
     if (count != @as(usize, if (loads(op)) 1 else 2)) return error.CallArity;
-    const elem = try @import("arrays.zig").element(ts, records, pointer);
-    if ((value orelse elem) != elem or (!loads(op) and (result != Ty.unit or ts.get(pointer).ptr.mutability != .mut))) return error.PointerTypeMismatch;
+    const elem = try arrays.element(ts, records, pointer);
+    if ((value orelse elem) != elem or (!loads(op) and (result != Ty.unit or ts.get(pointer).ptr.mutability != .mut))) {
+        return error.PointerTypeMismatch;
+    }
     return elem;
 }
 
@@ -297,7 +396,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
     switch (op) {
         .caller_location => {
             if (args.len != 0) return error.CallArity;
-            if (!@import("places.zig").pointer(f.ts, dest.t)) return error.InvalidCallerLocation;
+            if (!places.pointer(f.ts, dest.t)) return error.InvalidCallerLocation;
             try f.callerLocation(dest);
         },
         .catch_panic, .square_root => return error.NonConstCall,
@@ -311,8 +410,10 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const q = try f.mem.readPointer(y.address, y.by(f.mem.word));
             if (p.id != q.id or (p.id == 0 and p.offset != q.offset)) return error.UnrelatedPointers;
             const bytes = @as(i128, p.offset) - q.offset;
-            if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
-            const n = std.math.cast(i64, @divExact(bytes, size)) orelse return error.InvalidPointerDistance;
+            if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) {
+                return error.InvalidPointerDistance;
+            }
+            const n = math.cast(i64, @divExact(bytes, size)) orelse return error.InvalidPointerDistance;
             try f.write(dest, @as(u64, @bitCast(n)));
         },
         .pointer_equal => {
@@ -320,7 +421,10 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             try guaranteed(f.ts, f.table, dest.t, x.t, y.t);
-            const known = f.mem.same(try f.mem.readPointer(x.address, x.by(f.mem.word)), try f.mem.readPointer(y.address, y.by(f.mem.word)));
+            const known = f.mem.same(
+                try f.mem.readPointer(x.address, x.by(f.mem.word)),
+                try f.mem.readPointer(y.address, y.by(f.mem.word)),
+            );
             try f.write(dest, if (known) |same| @intFromBool(same) else 2);
         },
         .raw_equal => {
@@ -336,7 +440,13 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             // No early end: a later byte without a value, or part of a pointer, is still an error.
             while (at < info.size) {
                 const unit: u8 = @intCast(@min(16, info.size - at));
-                if (try f.mem.read(try f.mem.offset(p, @intCast(at)), unit, 1) != try f.mem.read(try f.mem.offset(q, @intCast(at)), unit, 1)) same = false;
+                if (try f.mem.read(
+                    try f.mem.offset(p, @intCast(at)),
+                    unit,
+                    1,
+                ) != try f.mem.read(try f.mem.offset(q, @intCast(at)), unit, 1)) {
+                    same = false;
+                }
                 at += unit;
             }
             try f.write(dest, @intFromBool(same));
@@ -360,7 +470,12 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
         },
         .value_size => try measure.evaluate(f, .size, dest, args),
         .value_alignment => try measure.evaluate(f, .alignment, dest, args),
-        .vtable_size, .vtable_alignment => try measure.evaluateTable(f, if (op == .vtable_size) .size else .alignment, dest, args),
+        .vtable_size, .vtable_alignment => try measure.evaluateTable(
+            f,
+            if (op == .vtable_size) .size else .alignment,
+            dest,
+            args,
+        ),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             const values = f.varargs orelse return error.MissingVariadicFrame;
@@ -376,7 +491,10 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const n = try f.operand(args[1]);
             try rotation(dest.t, x.t, n.t);
             const shift: u7 = @truncate(n.bits);
-            try f.write(dest, if (op == .rotate_left) std.math.rotl(u128, x.bits, shift) else std.math.rotr(u128, x.bits, shift));
+            try f.write(
+                dest,
+                if (op == .rotate_left) math.rotl(u128, x.bits, shift) else math.rotr(u128, x.bits, shift),
+            );
         },
     }
 }
@@ -389,8 +507,8 @@ fn source(args: []const g.Operand) !g.Place {
     };
 }
 
-fn checkLanes(ts: @import("../types/ty.zig").Types, op: Op, input: Ty, result: Ty) !void {
-    const length = @import("arrays.zig").length;
+fn checkLanes(ts: ty.Types, op: Op, input: Ty, result: Ty) !void {
+    const length = arrays.length;
     if (ts.tag(input) != .array) return error.InvalidLaneType;
     const arr = ts.get(input).array;
     if (arr.elem != Ty.prim(.u8)) return error.InvalidLaneType;
@@ -427,7 +545,14 @@ fn evalLanes(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !
     for (bytes[0..n], 0..) |*v, i| v.* = @intCast(try f.mem.read(try f.mem.offset(src.address, @intCast(i)), 1, 1));
     try f.consume(args[0], src);
     if (op == .widen_add_pairs) {
-        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, dest.by(2), @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
+        for (0..8) |i| {
+            try f.mem.write(
+                try f.mem.offset(dest.address, @intCast(i * 2)),
+                2,
+                dest.by(2),
+                @as(u16, bytes[2 * i]) + bytes[2 * i + 1],
+            );
+        }
     } else {
         var result: u32 = 0;
         for (bytes, 0..) |byte, i| result |= @as(u32, byte >> 7) << @intCast(i);

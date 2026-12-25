@@ -7,8 +7,12 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const path = "compiler/know.md";
+const gone = "is gone";
 const max_file = 64 * 1024 * 1024;
 
 /// One condition on the tree, written `holds: <file> has|lacks `text``.
@@ -17,23 +21,23 @@ pub const Check = struct {
     want: union(enum) { exists, has: Bytes, lacks: Bytes, tests: Bytes },
 
     fn parse(line: Bytes) !Check {
-        if (std.mem.endsWith(u8, line, " tests")) {
+        if (mem.endsWith(u8, line, " tests")) {
             const file = line[0 .. line.len - " tests".len];
-            if (file.len == 0 or std.mem.findScalar(u8, file, ' ') != null) return error.BadCheck;
+            if (file.len == 0 or mem.findScalar(u8, file, ' ') != null) return error.BadCheck;
             return .{ .file = file, .want = .{ .tests = "" } };
         }
-        const open = std.mem.findScalar(u8, line, '`') orelse {
-            if (line.len == 0 or std.mem.findScalar(u8, line, ' ') != null) return error.BadCheck;
+        const open = mem.findScalar(u8, line, '`') orelse {
+            if (line.len == 0 or mem.findScalar(u8, line, ' ') != null) return error.BadCheck;
             return .{ .file = line, .want = .exists };
         };
         if (line.len < open + 3 or line[line.len - 1] != '`') return error.BadCheck;
         const text = line[open + 1 .. line.len - 1];
-        const head = std.mem.trimEnd(u8, line[0..open], " ");
-        const space = std.mem.findScalar(u8, head, ' ') orelse return error.BadCheck;
-        const verb = std.mem.trim(u8, head[space..], " ");
+        const head = mem.trimEnd(u8, line[0..open], " ");
+        const space = mem.findScalar(u8, head, ' ') orelse return error.BadCheck;
+        const verb = mem.trim(u8, head[space..], " ");
         const file = head[0..space];
-        if (std.mem.eql(u8, verb, "has")) return .{ .file = file, .want = .{ .has = text } };
-        if (std.mem.eql(u8, verb, "lacks")) return .{ .file = file, .want = .{ .lacks = text } };
+        if (mem.eql(u8, verb, "has")) return .{ .file = file, .want = .{ .has = text } };
+        if (mem.eql(u8, verb, "lacks")) return .{ .file = file, .want = .{ .lacks = text } };
         return error.BadCheck;
     }
 };
@@ -66,14 +70,14 @@ pub const Fact = struct {
 /// A lone `Cargo.toml` is about every directory below it, which says nothing, so
 /// parents count only from a real directory.
 fn related(raw_known: Bytes, raw_asked: Bytes) bool {
-    const known = std.mem.trimEnd(u8, raw_known, "/");
-    const asked = std.mem.trimEnd(u8, if (std.mem.startsWith(u8, raw_asked, "./")) raw_asked[2..] else raw_asked, "/");
+    const known = mem.trimEnd(u8, raw_known, "/");
+    const asked = mem.trimEnd(u8, if (mem.startsWith(u8, raw_asked, "./")) raw_asked[2..] else raw_asked, "/");
     return within(known, asked) or within(asked, known) or
-        (std.mem.findScalar(u8, asked, '/') == null and std.ascii.findIgnoreCase(known, asked) != null);
+        (mem.findScalar(u8, asked, '/') == null and std.ascii.findIgnoreCase(known, asked) != null);
 }
 
 fn within(child: Bytes, parent: Bytes) bool {
-    return parent.len != 0 and std.mem.startsWith(u8, child, parent) and
+    return parent.len != 0 and mem.startsWith(u8, child, parent) and
         (child.len == parent.len or child[parent.len] == '/');
 }
 
@@ -83,54 +87,77 @@ pub const Facts = struct { list: []const Fact, problem: ?Problem = null };
 
 /// Text before the first `## ` heading is for readers and is skipped.
 pub fn parse(a: Allocator, text: Bytes) !Facts {
-    var list: std.ArrayList(Fact) = .empty;
-    var about: std.ArrayList(Bytes) = .empty;
-    var checks: std.ArrayList(Check) = .empty;
+    var list: ArrayList(Fact) = .empty;
+    var about: ArrayList(Bytes) = .empty;
+    var checks: ArrayList(Check) = .empty;
     var fact: ?Fact = null;
     var body_start: ?usize = null;
     var at: usize = 0;
     var number: u32 = 0;
     while (at <= text.len) {
-        const end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
-        const line = std.mem.trimEnd(u8, text[at..end], " \r");
+        const end = mem.findScalarPos(u8, text, at, '\n') orelse text.len;
+        const line = mem.trimEnd(u8, text[at..end], " \r");
         number += 1;
-        const heading = std.mem.startsWith(u8, line, "## ");
-        if (heading) if (fact) |done| {
-            if (try finish(a, done, &about, &checks, text[body_start orelse at .. at], &list)) |p| return .{ .list = &.{}, .problem = p };
-            body_start = null;
-        };
+        const heading = mem.startsWith(u8, line, "## ");
+        if (heading) {
+            if (fact) |done| {
+                if (try finish(a, done, &about, &checks, text[body_start orelse at .. at], &list)) |p| {
+                    return .{ .list = &.{}, .problem = p };
+                }
+                body_start = null;
+            }
+        }
         if (heading) {
             fact = .{ .line = number, .claim = line[3..], .about = &.{}, .checks = &.{}, .seen = "", .body = "" };
-        } else if (fact) |*open| if (body_start == null and line.len != 0) {
-            if (field(line, "holds:")) |v| {
-                try checks.append(a, Check.parse(v) catch
-                    return .{ .list = &.{}, .problem = .{ .line = number, .what = "write `holds: <file>`, `holds: <ledger> tests`, `holds: <file> has `text`` or `holds: <file> lacks `text``" } });
-            } else if (field(line, "about:")) |v| {
-                var it = std.mem.tokenizeAny(u8, v, ", ");
-                while (it.next()) |p| try about.append(a, p);
-            } else if (field(line, "seen:")) |v| {
-                open.seen = v;
-            } else body_start = at;
-        };
+        } else if (fact) |*open| {
+            if (body_start == null and line.len != 0) {
+                if (field(line, "holds:")) |v| {
+                    try checks.append(a, Check.parse(v) catch
+                        return .{
+                            .list = &.{},
+                            .problem = .{
+                                .line = number,
+                                .what = "write `holds: <file>`, `holds: <ledger> tests`, `holds: <file> has `text`` or `holds: <file> lacks `text``",
+                            },
+                        });
+                } else if (field(line, "about:")) |v| {
+                    var it = mem.tokenizeAny(u8, v, ", ");
+                    while (it.next()) |p| try about.append(a, p);
+                } else if (field(line, "seen:")) |v| {
+                    open.seen = v;
+                } else body_start = at;
+            }
+        }
         at = end + 1;
     }
-    if (fact) |done| if (try finish(a, done, &about, &checks, text[body_start orelse text.len ..], &list)) |p| return .{ .list = &.{}, .problem = p };
+    if (fact) |done| {
+        if (try finish(a, done, &about, &checks, text[body_start orelse text.len ..], &list)) |p| {
+            return .{ .list = &.{}, .problem = p };
+        }
+    }
     return .{ .list = try list.toOwnedSlice(a) };
 }
 
-fn finish(a: Allocator, open: Fact, about: *std.ArrayList(Bytes), checks: *std.ArrayList(Check), body: Bytes, list: *std.ArrayList(Fact)) !?Problem {
+fn finish(
+    a: Allocator,
+    open: Fact,
+    about: *ArrayList(Bytes),
+    checks: *ArrayList(Check),
+    body: Bytes,
+    list: *ArrayList(Fact),
+) !?Problem {
     if (checks.items.len == 0 and open.seen.len == 0)
         return .{ .line = open.line, .what = "needs a `holds:` check, or `seen: <date>` if no file can confirm it" };
     var fact = open;
     fact.about = try about.toOwnedSlice(a);
     fact.checks = try checks.toOwnedSlice(a);
-    fact.body = std.mem.trim(u8, body, " \r\n");
+    fact.body = mem.trim(u8, body, " \r\n");
     try list.append(a, fact);
     return null;
 }
 
 fn field(line: Bytes, name: Bytes) ?Bytes {
-    return if (std.mem.startsWith(u8, line, name)) std.mem.trim(u8, line[name.len..], " ") else null;
+    return if (mem.startsWith(u8, line, name)) mem.trim(u8, line[name.len..], " ") else null;
 }
 
 /// Reads each named file once however many facts mention it.
@@ -142,19 +169,26 @@ pub const Tree = struct {
 
     fn read(tree: *Tree, file: Bytes) !?Bytes {
         const slot = try tree.files.getOrPut(tree.a, file);
-        if (!slot.found_existing) slot.value_ptr.* = tree.dir.readFileAlloc(tree.io, file, tree.a, .limited(max_file)) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => null,
-            error.IsDir => "",
-            else => {
-                _ = tree.files.remove(file);
-                return err;
-            },
-        };
+        if (!slot.found_existing) {
+            slot.value_ptr.* = tree.dir.readFileAlloc(
+                tree.io,
+                file,
+                tree.a,
+                .limited(max_file),
+            ) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => null,
+                error.IsDir => "",
+                else => {
+                    _ = tree.files.remove(file);
+                    return err;
+                },
+            };
+        }
         return slot.value_ptr.*;
     }
 
     fn linkedTest(tree: *Tree, file: Bytes, link: Bytes) !bool {
-        const sep = std.mem.find(u8, link, "](") orelse return false;
+        const sep = mem.find(u8, link, "](") orelse return false;
         if (sep < 2 or link[0] != '[' or link[link.len - 1] != ')') return false;
         const name = link[1..sep];
         const target = link[sep + 2 .. link.len - 1];
@@ -166,7 +200,11 @@ pub const Tree = struct {
             if (token.tag == .eof) return false;
             if (token.tag != .keyword_test) continue;
             const literal = tokens.next();
-            if (literal.tag == .string_literal and std.mem.eql(u8, code[literal.loc.start + 1 .. literal.loc.end - 1], name)) return true;
+            if (literal.tag == .string_literal and
+                mem.eql(u8, code[literal.loc.start + 1 .. literal.loc.end - 1], name))
+            {
+                return true;
+            }
         }
     }
 
@@ -176,23 +214,24 @@ pub const Tree = struct {
             const text = try tree.read(c.file) orelse return c;
             const ok = switch (c.want) {
                 .tests => {
-                    var rows = std.mem.tokenizeScalar(u8, text, '\n');
+                    var rows = mem.tokenizeScalar(u8, text, '\n');
                     while (rows.next()) |raw| {
-                        const line = std.mem.trim(u8, raw, " \t\r");
+                        const line = mem.trim(u8, raw, " \t\r");
                         if (line.len == 0 or line[0] != '|') continue;
                         const row = if (line[line.len - 1] == '|') line[0 .. line.len - 1] else line;
                         // Written forms can contain escaped pipes.
-                        var cells = std.mem.splitBackwardsScalar(u8, row, '|');
-                        const link = std.mem.trim(u8, cells.next().?, " \t");
-                        const state = std.mem.trim(u8, cells.next() orelse continue, " \t");
-                        if (std.mem.eql(u8, link, "done") or (std.mem.eql(u8, state, "done") and !try tree.linkedTest(c.file, link)))
+                        var cells = mem.splitBackwardsScalar(u8, row, '|');
+                        const link = mem.trim(u8, cells.next().?, " \t");
+                        const state = mem.trim(u8, cells.next() orelse continue, " \t");
+                        if (mem.eql(u8, link, "done") or
+                            (mem.eql(u8, state, "done") and !try tree.linkedTest(c.file, link)))
                             return .{ .file = c.file, .want = .{ .tests = row } };
                     }
                     continue;
                 },
                 .exists => true,
-                .has => |want| std.mem.find(u8, text, want) != null,
-                .lacks => |want| std.mem.find(u8, text, want) == null,
+                .has => |want| mem.find(u8, text, want) != null,
+                .lacks => |want| mem.find(u8, text, want) == null,
             };
             if (!ok) return c;
         }
@@ -213,20 +252,28 @@ const usage =
 ;
 
 pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *Io.Writer) !u8 {
-    var words: std.ArrayList(Bytes) = .empty;
+    var words: ArrayList(Bytes) = .empty;
     var only_check = false;
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--check")) only_check = true else if (std.mem.eql(u8, arg, "--help") or std.mem.startsWith(u8, arg, "-")) {
+        if (mem.eql(u8, arg, "--check")) {
+            only_check = true;
+        } else if (mem.eql(u8, arg, "--help") or mem.startsWith(u8, arg, "-")) {
             try out.writeAll(usage);
-            return if (std.mem.eql(u8, arg, "--help")) 0 else 2;
-        } else try words.append(a, arg);
+            return if (mem.eql(u8, arg, "--help")) 0 else 2;
+        } else {
+            try words.append(a, arg);
+        }
     }
 
     // The nearest parent with a fact file is the repository root.
     var dir = start;
     var prefix: Bytes = "";
     const text = for (0..64) |_| {
-        if (dir.readFileAlloc(io, path, a, .limited(max_file))) |found| break found else |err| if (err != error.FileNotFound) return err;
+        if (dir.readFileAlloc(io, path, a, .limited(max_file))) |found| {
+            break found;
+        } else |err| if (err != error.FileNotFound) {
+            return err;
+        }
         prefix = try std.fmt.allocPrint(a, "{s}../", .{prefix});
         dir = start.openDir(io, prefix, .{}) catch break null;
     } else null;
@@ -242,7 +289,7 @@ pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *I
     }
     var tree: Tree = .{ .a = a, .io = io, .dir = dir };
     var shown: usize = 0;
-    var bad: std.ArrayList(struct { fact: Fact, check: Check }) = .empty;
+    var bad: ArrayList(struct { fact: Fact, check: Check }) = .empty;
     for (facts.list) |fact| {
         if (!fact.matches(words.items)) continue;
         if (try tree.broken(fact)) |c| {
@@ -262,10 +309,19 @@ pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *I
     for (bad.items) |b| {
         try out.print("{s}:{d}: no longer holds: {s}\n  {s} ", .{ path, b.fact.line, b.fact.claim, b.check.file });
         switch (b.check.want) {
-            .tests => |row| if (row.len == 0) try out.writeAll("is gone") else try out.print("missing test for {s}", .{row}),
-            .exists => try out.writeAll("is gone"),
-            .has => |t| if (try tree.read(b.check.file) == null) try out.writeAll("is gone") else try out.print("no longer has `{s}`", .{t}),
-            .lacks => |t| if (try tree.read(b.check.file) == null) try out.writeAll("is gone") else try out.print("now has `{s}`", .{t}),
+            .tests => |row| if (row.len == 0)
+                try out.writeAll(gone)
+            else
+                try out.print("missing test for {s}", .{row}),
+            .exists => try out.writeAll(gone),
+            .has => |t| if (try tree.read(b.check.file) == null)
+                try out.writeAll(gone)
+            else
+                try out.print("no longer has `{s}`", .{t}),
+            .lacks => |t| if (try tree.read(b.check.file) == null)
+                try out.writeAll(gone)
+            else
+                try out.print("now has `{s}`", .{t}),
         }
         try out.writeAll(". Correct the fact or delete it.\n");
     }
@@ -281,11 +337,11 @@ pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *I
 }
 
 test "a fact shows only while the tree agrees with it" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "compiler");
     try tmp.dir.createDirPath(io, "src/deep");
@@ -310,13 +366,13 @@ test "a fact shows only while the tree agrees with it" {
     const run = struct {
         fn f(arena_: Allocator, dir: Io.Dir, args: []const Bytes, code: u8) ![]const u8 {
             var w: Io.Writer.Allocating = .init(arena_);
-            try std.testing.expectEqual(code, try command(arena_, std.testing.io, dir, args, &w.writer));
+            try testing.expectEqual(code, try command(arena_, testing.io, dir, args, &w.writer));
             return w.written();
         }
     }.f;
     const has = struct {
         fn f(text: []const u8, want: []const u8) !void {
-            if (std.mem.find(u8, text, want) == null) {
+            if (mem.find(u8, text, want) == null) {
                 std.debug.print("missing '{s}' in:\n{s}\n", .{ want, text });
                 return error.Missing;
             }
@@ -328,7 +384,7 @@ test "a fact shows only while the tree agrees with it" {
     try has(all, "src/a.zig no longer has `fn drop`");
     const by_path = try run(a, tmp.dir, &.{"src/a.zig"}, 0);
     try has(by_path, "Second paragraph.");
-    try std.testing.expect(std.mem.find(u8, by_path, "Secret advice") == null);
+    try testing.expect(mem.find(u8, by_path, "Secret advice") == null);
     try has(try run(a, tmp.dir, &.{ "laptops", "plug" }, 0), "(seen 2026-12-21)");
     try has(try run(a, tmp.dir, &.{"nothing-here"}, 1), "No fact matches");
     try has(try run(a, tmp.dir, &.{"--check"}, 1), "2 facts hold, 1 do not");
@@ -342,21 +398,21 @@ test "a fact shows only while the tree agrees with it" {
 }
 
 test "every fact about this repository holds" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var out: Io.Writer.Allocating = .init(arena.allocator());
-    const code = try command(arena.allocator(), std.testing.io, .cwd(), &.{"--check"}, &out.writer);
+    const code = try command(arena.allocator(), testing.io, .cwd(), &.{"--check"}, &out.writer);
     if (code != 0) std.debug.print("{s}", .{out.written()});
-    try std.testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqual(@as(u8, 0), code);
 }
 
 test "rust.ext_types ledger requires exact Zig test declarations" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "// test \"old\" {}\ntest \"current\" {}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "// test \"old\" {}\ntest \"current\" {}" });
     const fact = (try parse(a, "## Tests\nholds: ledger.md tests\n")).list[0];
     for ([_]struct { row: Bytes, broken: bool }{
         .{ .row = "| A \\| B | done | [current](a.zig) |", .broken = false },
@@ -366,8 +422,8 @@ test "rust.ext_types ledger requires exact Zig test declarations" {
         .{ .row = "| A | done | |", .broken = true },
         .{ .row = "| A | done | — |", .broken = true },
     }) |case| {
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ledger.md", .data = case.row });
-        var tree: Tree = .{ .a = a, .io = std.testing.io, .dir = tmp.dir };
-        try std.testing.expectEqual(case.broken, try tree.broken(fact) != null);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "ledger.md", .data = case.row });
+        var tree: Tree = .{ .a = a, .io = testing.io, .dir = tmp.dir };
+        try testing.expectEqual(case.broken, try tree.broken(fact) != null);
     }
 }

@@ -14,7 +14,12 @@ const Shape = struct {
 
     fn of(t: ty.Kind) ?Shape {
         return switch (t) {
-            .arbitrary_int => |v| .{ .signed = v.value.signed, .arbitrary = true, .least = v.value.bits, .most = v.value.bits },
+            .arbitrary_int => |v| .{
+                .signed = v.value.signed,
+                .arbitrary = true,
+                .least = v.value.bits,
+                .most = v.value.bits,
+            },
             .prim => |p| switch (p) {
                 .isize, .usize => .{ .signed = p == .isize, .arbitrary = false, .least = 16, .most = 64 },
                 inline .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128 => |k| blk: {
@@ -67,7 +72,9 @@ pub fn decide(ts: ty.Types, lang: ?LangItem, args: []const ty.Term) ?Status {
             }
             // A literal has a standard type unless something names another: `let x: u8 = 0.into()` has one
             // impl, that of `T` for `T`.
-            for (keys, 0..) |k, i| if (k == .infer and k.infer.kind == .int) if (shapes[1 - i]) |other| if (!other.arbitrary) return .no;
+            for (keys, 0..) |k, i| {
+                if (k == .infer and k.infer.kind == .int) if (shapes[1 - i]) |other| if (!other.arbitrary) return .no;
+            }
             const to = shapes[0] orelse return .ambiguous;
             const from = shapes[1] orelse return .ambiguous;
             if (!to.arbitrary and !from.arbitrary) return .no;

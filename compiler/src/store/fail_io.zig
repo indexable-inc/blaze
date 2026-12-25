@@ -3,23 +3,24 @@
 const std = @import("std");
 const Io = std.Io;
 const real = std.testing.io;
+const testing = std.testing;
 const Context = ?*anyopaque;
 const Event = struct { name: []const u8, errors: []const anyerror };
 pub const Failure = struct { operation: []const u8, err: anyerror };
 
 pub fn check(comptime run: anytype) !void {
     var events: std.ArrayList(Event) = .empty;
-    defer events.deinit(std.testing.allocator);
+    defer events.deinit(testing.allocator);
     var trace: Trace = .{ .events = &events };
     const io: Io = .{ .userdata = &trace, .vtable = &table };
     try run(io, null);
-    try std.testing.expect(events.items.len != 0);
+    try testing.expect(events.items.len != 0);
     for (events.items, 0..) |event, index| {
         for (event.errors) |err| {
             errdefer std.debug.print("operation {d} {s} with {t}\n", .{ index, event.name, err });
             trace = .{ .events = &events, .index = index, .failure = err };
             try run(io, Failure{ .operation = event.name, .err = err });
-            try std.testing.expect(trace.fired);
+            try testing.expect(trace.fired);
         }
     }
 }
@@ -42,7 +43,8 @@ const Trace = struct {
             }
             self.count += 1;
         } else {
-            self.events.append(std.testing.allocator, .{ .name = name, .errors = errors(E) }) catch @panic("cannot record test operations");
+            self.events.append(testing.allocator, .{ .name = name, .errors = errors(E) }) catch
+                @panic("cannot record test operations");
         }
     }
 };
@@ -92,18 +94,23 @@ fn wrapper(comptime name: []const u8) @FieldType(Io.VTable, name) {
             if (R != void) try Trace.inject(ctx, name, @typeInfo(R).error_union.error_set);
             return @call(.auto, @field(real.vtable, name), .{real.userdata} ++ args);
         }
+
         fn one(ctx: Context, a: P[1].?) R {
             return call(ctx, .{a});
         }
+
         fn two(ctx: Context, a: P[1].?, b: P[2].?) R {
             return call(ctx, .{ a, b });
         }
+
         fn three(ctx: Context, a: P[1].?, b: P[2].?, c: P[3].?) R {
             return call(ctx, .{ a, b, c });
         }
+
         fn four(ctx: Context, a: P[1].?, b: P[2].?, c: P[3].?, d: P[4].?) R {
             return call(ctx, .{ a, b, c, d });
         }
+
         fn five(ctx: Context, a: P[1].?, b: P[2].?, c: P[3].?, d: P[4].?, e: P[5].?) R {
             return call(ctx, .{ a, b, c, d, e });
         }

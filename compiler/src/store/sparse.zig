@@ -78,7 +78,10 @@ pub fn Sparse(comptime T: type) type {
                 if (from.len != group) @memcpy(own[0..from.len], from);
                 const here: *const [group]T = if (from.len == group) from[0..group] else &own;
                 const words: *align(@alignOf(T)) const [group]u32 = @ptrCast(here);
-                const has: u32 = @bitCast(@as(Row, words.*) != @as(Row, @splat(@as(*align(@alignOf(T)) const u32, @ptrCast(&none)).*)));
+                const has: u32 = @bitCast(@as(Row, words.*) != @as(
+                    Row,
+                    @splat(@as(*align(@alignOf(T)) const u32, @ptrCast(&none)).*),
+                ));
                 to.* = .{ .has = has, .before = before };
                 var left = has;
                 while (left != 0) : (left &= left - 1) {
@@ -133,22 +136,26 @@ pub fn Sparse(comptime T: type) type {
 test "store.sparse every number finds its own value or none" {
     const t = std.testing;
     var random = std.Random.DefaultPrng.init(7);
-    for ([_]u32{ 0, 1, 31, 32, 33, 64, 300 }) |n| for ([_]u8{ 0, 20, 200, 255 }) |chance| {
-        var want: [300]?u32 = @splat(null);
-        var count: usize = 0;
-        for (want[0..n]) |*w| if (random.random().int(u8) <= chance and chance != 0) {
-            w.* = random.random().int(u32);
-            count += 1;
-        };
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        var b: Sparse(u32).Builder = try .init(arena.allocator(), n, count);
-        for (want[0..n], 0..) |w, i| if (w) |x| b.put(@intCast(i), x);
-        var list: [300]u32 = undefined;
-        for (&list, want) |*x, w| x.* = w orelse 7;
-        for ([_]Sparse(u32){ b.finish(), try .of(arena.allocator(), list[0..n], 7) }) |s| {
-            try t.expectEqual(16, @sizeOf(@TypeOf(s)));
-            for (want, 0..) |w, i| try t.expectEqual(w, s.get(@intCast(i)));
+    for ([_]u32{ 0, 1, 31, 32, 33, 64, 300 }) |n| {
+        for ([_]u8{ 0, 20, 200, 255 }) |chance| {
+            var want: [300]?u32 = @splat(null);
+            var count: usize = 0;
+            for (want[0..n]) |*w| {
+                if (random.random().int(u8) <= chance and chance != 0) {
+                    w.* = random.random().int(u32);
+                    count += 1;
+                }
+            }
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            var b: Sparse(u32).Builder = try .init(arena.allocator(), n, count);
+            for (want[0..n], 0..) |w, i| if (w) |x| b.put(@intCast(i), x);
+            var list: [300]u32 = undefined;
+            for (&list, want) |*x, w| x.* = w orelse 7;
+            for ([_]Sparse(u32){ b.finish(), try .of(arena.allocator(), list[0..n], 7) }) |s| {
+                try t.expectEqual(16, @sizeOf(@TypeOf(s)));
+                for (want, 0..) |w, i| try t.expectEqual(w, s.get(@intCast(i)));
+            }
         }
-    };
+    }
 }

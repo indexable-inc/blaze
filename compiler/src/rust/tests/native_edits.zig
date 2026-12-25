@@ -41,7 +41,15 @@ const State = struct {
             \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {{
             \\    change(body(5)) + generic(2u16) + other() {s}
             \\}}
-        , .{ s.step, if (s.wide) "u64" else "u32", s.body, s.generic, if (s.twice) "x + x" else "x", if (s.extra) "fn extra() -> i32 { 11 }" else "", if (s.extra) "+ extra()" else "" });
+        , .{
+            s.step,
+            if (s.wide) "u64" else "u32",
+            s.body,
+            s.generic,
+            if (s.twice) "x + x" else "x",
+            if (s.extra) "fn extra() -> i32 { 11 }" else "",
+            if (s.extra) "+ extra()" else "",
+        });
         return std.mem.concat(a, u8, &.{ @import("programs.zig").items, body });
     }
 
@@ -51,11 +59,21 @@ const State = struct {
     }
 };
 
-fn build(a: A, source: S, files: ?*native.TestFiles, fault: bool, hits: *usize) !struct { executable.Image, u32, mono.footprint.Test } {
+fn build(
+    a: A,
+    source: S,
+    files: ?*native.TestFiles,
+    fault: bool,
+    hits: *usize,
+) !struct { executable.Image, u32, mono.footprint.Test } {
     const target = executable.Target.host orelse return error.SkipZigTest;
     var product: mono.Product = .{ .target = target.convention() };
     const test_case = try @import("../compile.zig").child(a, source, &product);
-    const image = try native.build(a, t.io, if (files == null) null else "memory", target, &product.module, hits, .{ .name = "edit", .files = files, .omit_instructions = fault });
+    const image = try native.build(a, t.io, if (files == null) null else "memory", target, &product.module, hits, .{
+        .name = "edit",
+        .files = files,
+        .omit_instructions = fault,
+    });
     return .{ image, product.entry, test_case };
 }
 
@@ -90,7 +108,14 @@ fn sequence(fault: bool) !void {
         const got = try hot.link(a, at, "edit");
         if (!std.mem.eql(u8, want, got)) return error.DifferentProgram;
         var code = switch (hot) {
-            inline .aarch64_macos, .aarch64_linux, .x86_64_linux, .x86_64_windows => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
+            inline .aarch64_macos,
+            .aarch64_linux,
+            .x86_64_linux,
+            .x86_64_windows,
+            => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(
+                a,
+                compiled,
+            ),
             .wasm32 => unreachable,
         };
         defer code.deinit();

@@ -12,6 +12,7 @@ const FP = check.FP;
 const SP = check.SP;
 const ZERO = check.ZERO;
 const NO = check.NO;
+const Allocator = std.mem.Allocator;
 
 /// Lets a test plant faults in what the check is about to see.
 pub const Witness = struct { see: *const fn (*Witness, check.Input, Decoder) void };
@@ -87,7 +88,7 @@ const native = check.Abi{
 
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects. `peephole_check` covers what changes the words afterwards.
-pub fn verify(a: std.mem.Allocator, in: check.Input, words: []const u32) types.CodegenError!void {
+pub fn verify(a: Allocator, in: check.Input, words: []const u32) types.CodegenError!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const isa = Decoder{ .words = words };
@@ -96,7 +97,7 @@ pub fn verify(a: std.mem.Allocator, in: check.Input, words: []const u32) types.C
 }
 
 /// What each call word reads and loses, from the signatures alone.
-pub fn calls(a: std.mem.Allocator, in: check.Input, words: []const u32) ![]const peephole_check.Call {
+pub fn calls(a: Allocator, in: check.Input, words: []const u32) ![]const peephole_check.Call {
     var out: std.ArrayListUnmanaged(peephole_check.Call) = .empty;
     const isa = Decoder{ .words = words };
     const tys = in.f.insts.items(.ty);
@@ -141,7 +142,15 @@ pub fn returned(in: check.Input) u64 {
     return out;
 }
 
-pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMode, allocation: anytype, masks: ?[]const u32, e: Emitted, linux: bool) !check.Input {
+pub fn input(
+    a: Allocator,
+    f: *const ssa.Function,
+    mode: types.CodegenMode,
+    allocation: anytype,
+    masks: ?[]const u32,
+    e: Emitted,
+    linux: bool,
+) !check.Input {
     var abi = native;
     if (linux) abi.syscall_number = 8;
     if (mode.isSfi()) {
@@ -153,8 +162,13 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMo
     for (jumps, e.branches) |*j, b| j.* = .{ .pos = b.word_idx, .target = b.target_block };
     const end: u32 = @intCast(e.code.len);
     // The shared trap exit follows the last block.
-    const tail: u32 = if (!e.trapped) 0 else if (mode != .sc_sfi_guard4g) 1 else 1 + @as(u32, @intFromBool(allocation.has_calls)) +
-        @intFromBool(allocation.frame_size >> 12 != 0) + @intFromBool(allocation.frame_size & 0xfff != 0);
+    const tail: u32 = if (!e.trapped)
+        0
+    else if (mode != .sc_sfi_guard4g)
+        1
+    else
+        1 + @as(u32, @intFromBool(allocation.has_calls)) +
+            @intFromBool(allocation.frame_size >> 12 != 0) + @intFromBool(allocation.frame_size & 0xfff != 0);
     return .{
         .f = f,
         .locs = allocation.locs,
@@ -175,7 +189,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMo
 }
 
 /// `e`: any struct with the five relocation lists.
-pub fn relocations(a: std.mem.Allocator, e: anytype) !check.Patches {
+pub fn relocations(a: Allocator, e: anytype) !check.Patches {
     return .{
         .call = try patches(a, e.calls, "callee"),
         .fn_ptr = try patches(a, e.functions, "target_fn"),
@@ -187,13 +201,18 @@ pub fn relocations(a: std.mem.Allocator, e: anytype) !check.Patches {
 }
 
 const Target = @FieldType(types.GlobalPatch, "target");
-fn addresses(a: std.mem.Allocator, list: []const types.GlobalPatch, comptime kind: std.meta.Tag(Target)) ![]const check.Patch {
+
+fn addresses(a: Allocator, list: []const types.GlobalPatch, comptime kind: std.meta.Tag(Target)) ![]const check.Patch {
     var out: std.ArrayListUnmanaged(check.Patch) = .empty;
-    for (list) |x| if (x.target == kind) try out.append(a, .{ .pos = x.word_idx, .rd = x.rd, .value = @field(x.target, @tagName(kind)) });
+    for (list) |x| {
+        if (x.target == kind) {
+            try out.append(a, .{ .pos = x.word_idx, .rd = x.rd, .value = @field(x.target, @tagName(kind)) });
+        }
+    }
     return out.items;
 }
 
-fn patches(a: std.mem.Allocator, list: anytype, comptime value: []const u8) ![]const check.Patch {
+fn patches(a: Allocator, list: anytype, comptime value: []const u8) ![]const check.Patch {
     const out = try a.alloc(check.Patch, list.len);
     for (out, list) |*p, x| p.* = .{
         .pos = x.word_idx,
@@ -207,13 +226,16 @@ fn gpr(n: u32) u8 {
     const r: u8 = @intCast(n & 31);
     return if (r == 31) ZERO else r;
 }
+
 fn base(n: u32) u8 {
     const r: u8 = @intCast(n & 31);
     return if (r == 31) SP else r;
 }
+
 fn vec(n: u32) u8 {
     return @intCast(FP + (n & 31));
 }
+
 fn signed(comptime bits: u6, v: u32) i64 {
     const U = @Int(.unsigned, bits);
     return @as(@Int(.signed, bits), @bitCast(@as(U, @truncate(v))));
@@ -233,9 +255,11 @@ fn logical(w: u32) ?u64 {
     if (ones == size) return null;
     const turn = r & (size - 1);
     var out: u64 = 0;
-    for (0..64) |i| if ((i % size + turn) % size < ones) {
-        out |= @as(u64, 1) << @intCast(i);
-    };
+    for (0..64) |i| {
+        if ((i % size + turn) % size < ones) {
+            out |= @as(u64, 1) << @intCast(i);
+        }
+    }
     return out;
 }
 
@@ -246,7 +270,9 @@ fn word(w: u32, pos: u32) ?Step {
     const x = w >> 31 == 1;
     const at: i64 = pos;
     // Hints and barriers.
-    if (w & 0xFFFFF01F == 0xD503201F or w & 0xFFFFF01F == 0xD503301F or w & 0xFFC00000 == 0xF9800000) return .{ .kind = .nop };
+    if (w & 0xFFFFF01F == 0xD503201F or w & 0xFFFFF01F == 0xD503301F or w & 0xFFC00000 == 0xF9800000) {
+        return .{ .kind = .nop };
+    }
     // A breakpoint, behind which the program may go on.
     if (w == 0xD43E0000) return .{ .kind = .nop };
     if (w & 0xFFE0001F == 0xD4200000) return .{ .kind = .trap };
@@ -270,7 +296,9 @@ fn word(w: u32, pos: u32) ?Step {
         };
     }
     if (w & 0x1F800000 == 0x12000000) {
-        if (x and w >> 29 & 3 == 1 and n & 31 == 31) return .{ .kind = .imm, .rd = base(d), .imm = logical(w) orelse return null };
+        if (x and w >> 29 & 3 == 1 and n & 31 == 31) {
+            return .{ .kind = .imm, .rd = base(d), .imm = logical(w) orelse return null };
+        }
         const flags = w >> 29 & 3 == 3;
         return .{ .kind = .op, .rd = if (flags) gpr(d) else base(d), .a = gpr(n), .flags_out = flags };
     }
@@ -285,7 +313,9 @@ fn word(w: u32, pos: u32) ?Step {
         return .{ .kind = .add, .rd = gpr(d), .a = base(n), .disp = disp };
     }
     // Minimum, maximum, and bit-field moves by an immediate.
-    if (w & 0x1FC00000 == 0x11C00000 or w & 0x1F800000 == 0x13000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
+    if (w & 0x1FC00000 == 0x11C00000 or w & 0x1F800000 == 0x13000000) {
+        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
+    }
     // Two halves of one word are a rotation of it.
     if (w & 0x1F800000 == 0x13800000 and gpr(n) == gpr(m)) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
     if (w & 0x1F800000 == 0x13800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith };
@@ -293,7 +323,14 @@ fn word(w: u32, pos: u32) ?Step {
     if (w & 0x1F000000 == 0x0A000000) {
         if (w & 0xFFE0FFE0 == 0xAA0003E0) return .{ .kind = .move, .rd = gpr(d), .a = gpr(m) };
         // Bit 21 inverts the second register.
-        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 10 & 63 != 0 or w >> 21 & 1 == 1) .arith else .none, .flags_out = w >> 29 & 3 == 3 };
+        return .{
+            .kind = .op,
+            .rd = gpr(d),
+            .a = gpr(n),
+            .b = gpr(m),
+            .order = if (w >> 10 & 63 != 0 or w >> 21 & 1 == 1) .arith else .none,
+            .flags_out = w >> 29 & 3 == 3,
+        };
     }
     if (w & 0x1F200000 == 0x0B000000) {
         const sub = w >> 30 & 1 == 1;
@@ -307,11 +344,25 @@ fn word(w: u32, pos: u32) ?Step {
             .flags_out = flags,
         };
     }
-    if (w & 0x1FE0FC00 == 0x1A000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 30 & 1 == 1) .arith else .none, .flags_in = true, .flags_out = w >> 29 & 1 == 1 };
+    if (w & 0x1FE0FC00 == 0x1A000000) {
+        return .{
+            .kind = .op,
+            .rd = gpr(d),
+            .a = gpr(n),
+            .b = gpr(m),
+            .order = if (w >> 30 & 1 == 1) .arith else .none,
+            .flags_in = true,
+            .flags_out = w >> 29 & 1 == 1,
+        };
+    }
     // Conditional compare of a register with five bits, then of two registers.
     if (w & 0x3FE00C10 == 0x3A400800) return .{ .kind = .op, .a = gpr(n), .flags_in = true, .flags_out = true };
-    if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
-    if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
+    if (w & 0x7FE00C10 == 0x7A400000) {
+        return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
+    }
+    if (w & 0x3FE00800 == 0x1A800000) {
+        return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
+    }
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
         2, 3, 8...11 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
         16...27 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m) },
@@ -320,7 +371,9 @@ fn word(w: u32, pos: u32) ?Step {
     if (w & 0x7FFF0000 == 0x5AC00000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n) };
     if (w & 0x7F000000 == 0x1B000000) {
         // Only the accumulator of a multiply-subtract is distinguished.
-        if (w >> 15 & 1 == 1) return .{ .kind = .op, .rd = gpr(d), .a = gpr(w >> 10), .b = gpr(m), .c = gpr(n), .order = .arith };
+        if (w >> 15 & 1 == 1) {
+            return .{ .kind = .op, .rd = gpr(d), .a = gpr(w >> 10), .b = gpr(m), .c = gpr(n), .order = .arith };
+        }
         return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .c = gpr(w >> 10) };
     }
 
@@ -336,7 +389,12 @@ fn memory(w: u32) ?Step {
     const halves = w & 0xFF800000 == 0x6D000000;
     if (w & 0x7F800000 == 0x29000000 or wide or halves) {
         const each: u8 = if (wide) 16 else if (halves or w >> 31 == 1) 8 else 4;
-        var s = Step{ .kind = if (load) .load else .store, .base = rn, .disp = each * signed(7, w >> 15), .width = each };
+        var s = Step{
+            .kind = if (load) .load else .store,
+            .base = rn,
+            .disp = each * signed(7, w >> 15),
+            .width = each,
+        };
         const t = if (wide or halves) [2]u8{ vec(w), vec(w >> 10) } else [2]u8{ gpr(w), gpr(w >> 10) };
         if (load) {
             s.rd, s.rd2 = t;
@@ -371,7 +429,9 @@ fn memory(w: u32) ?Step {
             return .{ .kind = .store, .a = vec(w), .base = rn, .disp = imm * 16, .width = 16 };
         }
         if (opc > 1 and !sign) return null;
-        if (reads) return .{ .kind = .load, .rd = gpr(w), .base = rn, .disp = imm * width, .width = width, .signed = sign };
+        if (reads) {
+            return .{ .kind = .load, .rd = gpr(w), .base = rn, .disp = imm * width, .width = width, .signed = sign };
+        }
         return .{ .kind = .store, .a = gpr(w), .base = rn, .disp = imm * width, .width = width };
     }
     if (vector or (opc > 1 and !sign)) return null;
@@ -384,7 +444,17 @@ fn memory(w: u32) ?Step {
         const option = w >> 13 & 7;
         if (option != 2 and option != 3) return null;
         const order: check.Order = if (w >> 12 & 1 == 1) .arith else .none;
-        if (reads) return .{ .kind = .load, .rd = gpr(w), .base = rn, .index = gpr(w >> 16), .width = width, .order = order, .signed = sign };
+        if (reads) {
+            return .{
+                .kind = .load,
+                .rd = gpr(w),
+                .base = rn,
+                .index = gpr(w >> 16),
+                .width = width,
+                .order = order,
+                .signed = sign,
+            };
+        }
         return .{ .kind = .store, .a = gpr(w), .base = rn, .index = gpr(w >> 16), .width = width, .order = order };
     }
     return null;
@@ -406,7 +476,9 @@ fn float(w: u32) ?Step {
     const d = vec(w);
     const n = vec(w >> 5);
     const m = vec(w >> 16);
-    if (w & 0xFFFFFC00 == 0x9EAF0000) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith, .joins = true };
+    if (w & 0xFFFFFC00 == 0x9EAF0000) {
+        return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith, .joins = true };
+    }
     if (w & 0xFFFFFC00 == 0x9EAE0000) return .{ .kind = .op, .rd = gpr(w), .a = n, .upper = true };
     if (w & 0xFF201FE0 == 0x1E201000) {
         const ftype = w >> 22 & 3;
@@ -421,7 +493,9 @@ fn float(w: u32) ?Step {
     };
     // Fused multiply-add and multiply-subtract, as for the integers above.
     if (w & 0xFF208000 == 0x1F000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10) };
-    if (w & 0xFF208000 == 0x1F008000) return .{ .kind = .op, .rd = d, .a = vec(w >> 10), .b = m, .c = n, .order = .arith };
+    if (w & 0xFF208000 == 0x1F008000) {
+        return .{ .kind = .op, .rd = d, .a = vec(w >> 10), .b = m, .c = n, .order = .arith };
+    }
     if (w & 0xFF20FC1F == 0x1E202000) return .{ .kind = .op, .a = n, .b = m, .order = .compare, .flags_out = true };
     // Scalar FMOV Sd, Sn / Dd, Dn preserves the bit pattern across FP registers.
     if (w & 0xFFBFFC00 == 0x1E204000) return .{ .kind = .move, .rd = d, .a = n };
@@ -446,7 +520,9 @@ fn lanes(w: u32) ?Step {
     const accumulate = Step{ .kind = .op, .rd = d, .a = n, .b = m, .c = d };
     if (w & 0xBFE0FC00 == 0x0E000C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5) };
     if (w & 0xFFFFFC00 == 0x4E080400) return one; // DUP Vd.2D, Vn.D[0]
-    if (w & 0xFFE0FC00 == 0x4FC09000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .order = .arith, .rhs_lane_zero = true };
+    if (w & 0xFFE0FC00 == 0x4FC09000) {
+        return .{ .kind = .op, .rd = d, .a = n, .b = m, .order = .arith, .rhs_lane_zero = true };
+    }
     if (w & 0xBFE0FC00 == 0x0E003C00) return .{ .kind = .op, .rd = gpr(w), .a = n };
     // INS Vd.D[1], Xn: the low word was there before, so the two inputs have an order.
     if (w & 0xFFFFFC00 == 0x4E181C00) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith };
@@ -474,10 +550,14 @@ fn lanes(w: u32) ?Step {
     // MOVI has no register to read.
     if (w & 0x9FF80C00 == 0x0F000400) return .{ .kind = .op, .rd = d };
     // SRA, SRI and SLI keep some of what was there.
-    if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2 or w >> 29 & 1 == 1 and (w >> 11 & 31 == 8 or w >> 11 & 31 == 10)) onto else one;
+    if (w & 0x9F800400 == 0x0F000400) {
+        return if (w >> 11 & 31 == 2 or w >> 29 & 1 == 1 and (w >> 11 & 31 == 8 or w >> 11 & 31 == 10)) onto else one;
+    }
     if (w & 0xBF208C00 == 0x0E000800 or w & 0xBFE0FC00 == 0x0E000000) return joined;
     // EOR3, BCAX and SM3SS1 have four registers.
-    if (w & 0xFF808000 == 0xCE000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10), .order = .arith };
+    if (w & 0xFF808000 == 0xCE000000) {
+        return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10), .order = .arith };
+    }
     // A scalar float instruction may write a general register, and so may one that copies a lane.
     if (w & 0x5E000000 == 0x1E000000 or w & 0x9FE08400 == 0x0E000400) return null;
     // Any other one reads at most what its three fields say. More than it reads is no fault here: `given` is exact.

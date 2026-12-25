@@ -4,22 +4,27 @@ const tables = @import("unwind_tables.zig");
 const macho = @import("macho_unwind.zig");
 const elf64 = @import("elf64.zig");
 const t = std.testing;
+const mem = std.mem;
 
 const Reader = struct {
     b: []const u8,
     at: usize,
+
     fn byte(r: *Reader) u8 {
         defer r.at += 1;
         return r.b[r.at];
     }
+
     fn word(r: *Reader) u32 {
         defer r.at += 4;
-        return std.mem.readInt(u32, r.b[r.at..][0..4], .little);
+        return mem.readInt(u32, r.b[r.at..][0..4], .little);
     }
+
     fn relative(r: *Reader) usize {
         const from: i64 = @intCast(r.at);
         return @intCast(from + @as(i32, @bitCast(r.word())));
     }
+
     fn uleb(r: *Reader) u64 {
         var out: u64 = 0;
         var shift: u6 = 0;
@@ -43,7 +48,7 @@ fn frame(image: []const u8, machine: tables.Machine, at: usize, start: usize, en
     _ = cie.word();
     try t.expectEqual(0, cie.word());
     try t.expectEqual(1, cie.byte());
-    const augmentation = std.mem.sliceTo(image[cie.at..], 0);
+    const augmentation = mem.sliceTo(image[cie.at..], 0);
     cie.at += augmentation.len + 1;
     try t.expectEqual(1, cie.uleb());
     try t.expectEqual(0x78, cie.byte());
@@ -85,6 +90,7 @@ fn frame(image: []const u8, machine: tables.Machine, at: usize, start: usize, en
 
 /// What the personality does at `ip`, an offset in the function: its search, which ends the program at a gap.
 const Answer = union(enum) { terminate, pass, cleanup: u64, catches: u64 };
+
 fn lookup(image: []const u8, lsda: usize, ip: u64) !Answer {
     var r: Reader = .{ .b = image, .at = lsda };
     try t.expectEqual(0xff, r.byte());
@@ -111,7 +117,7 @@ fn lookup(image: []const u8, lsda: usize, ip: u64) !Answer {
 fn indexed(info: []const u8, at: u32) ?u32 {
     const w = struct {
         fn f(b: []const u8, o: usize) u32 {
-            return std.mem.readInt(u32, b[o..][0..4], .little);
+            return mem.readInt(u32, b[o..][0..4], .little);
         }
     }.f;
     const index = w(info, 20);
@@ -120,7 +126,7 @@ fn indexed(info: []const u8, at: u32) ?u32 {
     while (page + 1 < n and w(info, index + (page + 1) * 12) <= at) page += 1;
     if (page + 1 == n) return null;
     const second = w(info, index + page * 12 + 4);
-    const count = std.mem.readInt(u16, info[second + 6 ..][0..2], .little);
+    const count = mem.readInt(u16, info[second + 6 ..][0..2], .little);
     var low: usize = 0;
     var high: usize = count;
     while (high - low > 1) {
@@ -184,7 +190,10 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
             try t.expectEqual(want.size, got.saved[29]);
             try t.expectEqual(want.size - 8, got.saved[30]);
             try t.expectEqual(if (want.size >= 32) @as(?u64, want.size - 16) else null, got.saved[19]);
-            try t.expectEqual(if (want.size >= 48) @as(?u64, want.size - 32) else null, got.saved[tables.arm_vectors + 9]);
+            try t.expectEqual(
+                if (want.size >= 48) @as(?u64, want.size - 32) else null,
+                got.saved[tables.arm_vectors + 9],
+            );
             try t.expectEqual(f.landings.len != 0, got.lsda != null);
             const lsda = got.lsda orelse continue;
             try t.expectEqual(functions[1].start, got.personality);
@@ -198,7 +207,10 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
                 }
                 const l = f.landings[next];
                 next += 1;
-                try t.expectEqual(if (l.catches) Answer{ .catches = l.pad * 4 } else Answer{ .cleanup = l.pad * 4 }, answer);
+                try t.expectEqual(
+                    if (l.catches) Answer{ .catches = l.pad * 4 } else Answer{ .cleanup = l.pad * 4 },
+                    answer,
+                );
             }
             try t.expectEqual(f.landings.len, next);
         }
@@ -206,16 +218,28 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     try t.expectEqual(null, indexed(info, code + at));
 
     // In a Linux program the unwinder starts at a program header.
-    const program = try elf64.emitLinkedElf(a, .aarch64, .{ .code = image[0..at], .rodata = image[at..], .unwind = made });
+    const program = try elf64.emitLinkedElf(a, .aarch64, .{
+        .code = image[0..at],
+        .rodata = image[at..],
+        .unwind = made,
+    });
     const elf = std.elf;
-    const top = std.mem.bytesToValue(elf.Elf64_Ehdr, program[0..64]);
-    const headers = std.mem.bytesAsSlice(elf.Elf64.Phdr, program[@intCast(top.e_phoff)..][0 .. @as(usize, top.e_phnum) * 56]);
+    const top = mem.bytesToValue(elf.Elf64_Ehdr, program[0..64]);
+    const headers = mem.bytesAsSlice(
+        elf.Elf64.Phdr,
+        program[@intCast(top.e_phoff)..][0 .. @as(usize, top.e_phnum) * 56],
+    );
     const base = headers[0].vaddr;
     const header: elf.Elf64.Phdr = for (headers) |h| {
         if (h.type == elf.PT.GNU_EH_FRAME) break h;
     } else return error.NoUnwindHeader;
-    try t.expect(headers[0].type == .LOAD and header.offset + header.filesz <= headers[0].filesz and header.vaddr == base + header.offset);
-    const start: usize = @intCast(for (std.mem.bytesAsSlice(elf.Elf64_Shdr, program[@intCast(top.e_shoff)..][0 .. @as(usize, top.e_shnum) * 64])) |h| {
+    try t.expect(headers[0].type == .LOAD and
+        header.offset + header.filesz <= headers[0].filesz and
+        header.vaddr == base + header.offset);
+    const start: usize = @intCast(for (mem.bytesAsSlice(
+        elf.Elf64_Shdr,
+        program[@intCast(top.e_shoff)..][0 .. @as(usize, top.e_shnum) * 64],
+    )) |h| {
         if (h.sh_flags & elf.SHF_EXECINSTR != 0 and h.sh_size == at) break h.sh_offset;
     } else return error.NoText);
     const origin: i64 = @intCast(header.offset);
@@ -223,13 +247,21 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     try t.expectEqual([4]u8{ 1, 0x1b, 0x03, 0x3b }, [4]u8{ h.byte(), h.byte(), h.byte(), h.byte() });
     try t.expectEqual(start + made.frames, h.relative());
     var left = h.word();
-    for (functions) |f| if (f.frame) |want| {
-        left -= 1;
-        try t.expectEqual(@as(i64, @intCast(start + f.start)), origin + @as(i32, @bitCast(h.word())));
-        const got = try frame(program, .arm, @intCast(origin + @as(i32, @bitCast(h.word()))), start + f.start, start + f.end);
-        try t.expectEqual(want.size, got.size);
-        if (got.personality) |p| try t.expectEqual(start + functions[1].start, p);
-    };
+    for (functions) |f| {
+        if (f.frame) |want| {
+            left -= 1;
+            try t.expectEqual(@as(i64, @intCast(start + f.start)), origin + @as(i32, @bitCast(h.word())));
+            const got = try frame(
+                program,
+                .arm,
+                @intCast(origin + @as(i32, @bitCast(h.word()))),
+                start + f.start,
+                start + f.end,
+            );
+            try t.expectEqual(want.size, got.size);
+            if (got.personality) |p| try t.expectEqual(start + functions[1].start, p);
+        }
+    }
     try t.expectEqual(0, left);
     try t.expectEqual(header.offset + header.filesz, h.at);
 
@@ -238,7 +270,15 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     for ([_]tables.Function{
         .{ .start = 0, .end = 16, .frame = &frame_, .landings = &.{.{ .returns = 1, .pad = 0, .catches = false }} },
         .{ .start = 0, .end = 16, .frame = &frame_, .landings = &.{.{ .returns = 5, .pad = 1, .catches = false }} },
-        .{ .start = 0, .end = 16, .frame = &frame_, .landings = &.{ .{ .returns = 2, .pad = 1, .catches = false }, .{ .returns = 2, .pad = 3, .catches = false } } },
+        .{
+            .start = 0,
+            .end = 16,
+            .frame = &frame_,
+            .landings = &.{
+                .{ .returns = 2, .pad = 1, .catches = false },
+                .{ .returns = 2, .pad = 3, .catches = false },
+            },
+        },
         .{ .start = 0, .end = 16, .frame = null, .landings = &.{.{ .returns = 1, .pad = 2, .catches = false }} },
     }) |bad| {
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -285,14 +325,18 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
         try t.expectEqual(16, found.size);
         try t.expectEqual(16, found.saved[6]);
         const call = for (0..code.len - 5) |i| {
-            if (code[i] == 0xe8 and std.mem.readInt(i32, code[i + 1 ..][0..4], .little) + @as(i64, @intCast(i + 5)) == found.personality.?) break i;
+            if (code[i] == 0xe8 and
+                mem.readInt(i32, code[i + 1 ..][0..4], .little) + @as(i64, @intCast(i + 5)) == found.personality.?)
+            {
+                break i;
+            }
         } else return error.NoCall;
         var kept: usize = 0;
         for ([_]struct { u8, x86.Reg }{ .{ 3, .rbx }, .{ 12, .r12 }, .{ 13, .r13 }, .{ 14, .r14 } }) |r| {
             const below = found.saved[r[0]] orelse continue;
             var store: std.ArrayListUnmanaged(u8) = .empty;
             try x86.enc.storeBase64(&store, a, r[1], .rbp, 16 - @as(i32, @intCast(below)));
-            const at = std.mem.indexOf(u8, code, store.items) orelse return error.NotKeptThere;
+            const at = mem.indexOf(u8, code, store.items) orelse return error.NotKeptThere;
             try t.expect(at < call);
             kept += 1;
         }

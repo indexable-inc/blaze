@@ -22,9 +22,11 @@ pub const Sink = struct {
         const selected = try s.a.alloc(bool, s.owners.len);
         for (s.owners, selected) |d, *yes| {
             yes.* = d != Def.none and !d.isMade() and d.owner() == s.o.c.options.id;
-            if (yes.*) if (name) |wanted| {
-                yes.* = std.mem.eql(u8, s.o.definitions[s.o.index(d)].id, wanted);
-            };
+            if (yes.*) {
+                if (name) |wanted| {
+                    yes.* = std.mem.eql(u8, s.o.definitions[s.o.index(d)].id, wanted);
+                }
+            }
         }
         return selected;
     }
@@ -65,7 +67,14 @@ fn digest(bytes: S) [16]u8 {
     return out;
 }
 
-pub fn join(a: A, before: []const fact.Row, more: []const Decision, r: fact.Request, machine: S, options: S) ![]const fact.Row {
+pub fn join(
+    a: A,
+    before: []const fact.Row,
+    more: []const Decision,
+    r: fact.Request,
+    machine: S,
+    options: S,
+) ![]const fact.Row {
     const cpu = digest(machine);
     const goal = digest(options);
     var rows: std.ArrayList(fact.Row) = try .initCapacity(a, before.len + more.len);

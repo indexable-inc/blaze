@@ -11,6 +11,10 @@ const Place = @import("../defs.zig").Place;
 const Tokens = tokens.Tokens;
 const Str = []const u8;
 const A = std.mem.Allocator;
+const builtin = @import("../builtin.zig");
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const Diagnostics = struct {
     events: std.ArrayList(Event) = .empty,
@@ -55,7 +59,7 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
             return out;
         },
         .log_syntax => {
-            const message = try @import("../builtin.zig").stringify(c.a, v, start, end);
+            const message = try builtin.stringify(c.a, v, start, end);
             try diag.events.append(c.a, .{ .place = p, .value = .{ .syntax = message } });
         },
         .trace_macros => {
@@ -73,7 +77,7 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
     }
 
     const tag = c.ast(p.buffer).tag(p.node);
-    const o = @import("../builtin.zig").generatedOrigin(v, start);
+    const o = builtin.generatedOrigin(v, start);
     return switch (tag) {
         .item_macro_call => .{
             .tags = &.{.eof},
@@ -98,7 +102,7 @@ fn surround(a: A, v: tt.View, start: u32, end: u32, prefix: []const Token, suffi
     const tags = try a.alloc(tokens.Tag, len);
     const text = try a.alloc(ids.Symbol, len);
     const origins = try a.alloc(Tokens.Origin, len);
-    var mark = @import("../builtin.zig").generatedOrigin(v, start);
+    var mark = builtin.generatedOrigin(v, start);
     mark.joint = false;
     @memset(origins, mark);
     for (prefix, 0..) |tok, i| {
@@ -131,7 +135,11 @@ fn generator(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     if (parsed.end != limit or parsed.tree.faults().len != 0 or parsed.node == .none or
         parsed.tree.tag(parsed.node) != .expr_closure) return error.ExpectedGeneratorClosure;
     const closure = parsed.tree.as(.expr_closure, parsed.node);
-    if (closure.flags.is_async or closure.flags.is_gen or closure.flags.is_static or closure.flags.is_const or closure.binder.len != 0)
+    if (closure.flags.is_async or
+        closure.flags.is_gen or
+        closure.flags.is_static or
+        closure.flags.is_const or
+        closure.binder.len != 0)
         return error.ExpectedPlainClosure;
     return surround(a, v, i, limit, &.{.{ .kw_gen, try v.symbols.intern("gen") }}, &.{});
 }
@@ -152,8 +160,8 @@ fn directConstant(a: A, v: tt.View, start: u32, end: u32) !Tokens {
 }
 
 test "rust.builtin generator closure and direct const retain operand spans" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
@@ -173,15 +181,19 @@ test "rust.builtin generator closure and direct const retain operand spans" {
     try t.expectError(error.ExpectedPlainClosure, generator(a, bad, 0, 3));
     const value = try tt.lex(a, syms, "N + 1,", .rust2024);
     const out = try directConstant(a, value, 0, 4);
-    try t.expectEqualSlices(tokens.Tag, &.{ .ident, .pound, .ident, .l_paren, .ident, .plus, .int_lit, .r_paren, .eof }, out.tags);
+    try t.expectEqualSlices(
+        tokens.Tag,
+        &.{ .ident, .pound, .ident, .l_paren, .ident, .plus, .int_lit, .r_paren, .eof },
+        out.tags,
+    );
     try t.expectEqual(value.origin(2), out.origin.at(6));
 }
 
 test "rust.builtin diagnostic events are ordered and scoped to the invoking crate" {
     const fixture = struct {
         fn read(_: A, file: Str) anyerror!Str {
-            if (std.mem.endsWith(u8, file, "helpers.rs")) return "#![macro_use] macro_rules! exported {()=>{5}}";
-            if (!std.mem.endsWith(u8, file, "lib.rs")) return error.FileNotFound;
+            if (mem.endsWith(u8, file, "helpers.rs")) return "#![macro_use] macro_rules! exported {()=>{5}}";
+            if (!mem.endsWith(u8, file, "lib.rs")) return error.FileNotFound;
             return
             \\#[rustc_builtin_macro(log_syntax)] macro_rules! emit { () => {} }
             \\#[rustc_builtin_macro(trace_macros)] macro_rules! trace_it { () => {} }
@@ -223,8 +235,8 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             ;
         }
     };
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
@@ -243,9 +255,9 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     for (c.sources()) |source| {
         const ts = source.tokens;
         if (ts.tags.len != 2 or ts.tags[0] != .int_lit) continue;
-        if (std.mem.eql(u8, c.text(ts.text.at(0)), "11")) hits[0] += 1;
-        if (std.mem.eql(u8, c.text(ts.text.at(0)), "22")) hits[1] += 1;
-        if (std.mem.eql(u8, c.text(ts.text.at(0)), "33")) hits[2] += 1;
+        if (mem.eql(u8, c.text(ts.text.at(0)), "11")) hits[0] += 1;
+        if (mem.eql(u8, c.text(ts.text.at(0)), "22")) hits[1] += 1;
+        if (mem.eql(u8, c.text(ts.text.at(0)), "33")) hits[2] += 1;
     }
     try t.expectEqual([3]usize{ 1, 1, 1 }, hits);
     const diag = c.builtins.diagnostics;
@@ -262,7 +274,7 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
 test "rust.builtin extern macro prelude is lexical and accepts selected exports" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "provider")) return
+            if (mem.eql(u8, file, "provider")) return
             \\#[macro_export] macro_rules! leaf { () => { 1 } }
             \\#[macro_export] macro_rules! extra { () => { 2 } }
             \\#[macro_export] macro_rules! both { () => { (crate::here!(), $crate::extra!()) } }
@@ -275,19 +287,34 @@ test "rust.builtin extern macro prelude is lexical and accepts selected exports"
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
     const build = @import("../crate.zig").build;
-    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
-    try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(6, c.sources().len);
-    try std.testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
-    try std.testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
+    const lib = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "provider",
+        .file = "provider",
+        .read = fixture.read,
+        .edition = .rust2021,
+    });
+    const c = try build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "client",
+        .file = "client",
+        .read = fixture.read,
+        .edition = .rust2021,
+        .libraries = &.{&lib},
+    });
+    try testing.expectEqual(0, c.faults().len);
+    try testing.expectEqual(6, c.sources().len);
+    try testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
+    try testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
 }
 
 test "rust.builtin 4497 crate limits count nested expansions independently of body syntax" {
@@ -297,7 +324,9 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
         }
     };
     const inputs: [160]u8 = @splat(',');
-    const long = "macro_rules! fold { () => {0}; ($x:tt $($xs:tt)*) => {1+fold!($($xs)*)} } fn f()->u32 { fold!(" ++ inputs ++ ") }";
+    const long = "macro_rules! fold { () => {0}; ($x:tt $($xs:tt)*) => {1+fold!($($xs)*)} } fn f()->u32 { fold!(" ++
+        inputs ++
+        ") }";
     const concat = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} ";
     const eager = concat ++ "macro_rules! word {()=>{\"x\"}} fn f(){let _=join!(join!(word!()));}";
     const wrapped = concat ++ "macro_rules! outer {()=>{join!(join!(\"x\"))}} fn f(){let _=outer!();}";
@@ -308,10 +337,12 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
     }) ++ ";}";
     // The place of `row!()` is that of `far!`, three hundred calls up.
     const steps: [300]u8 = @splat(',');
-    const far = "#[rustc_builtin_macro(line)] macro_rules! row {()=>{}} macro_rules! far { () => {row!()}; ($x:tt $($xs:tt)*) => {far!($($xs)*)} } fn f()->u32 { far!(" ++ steps ++ ") }";
+    const far =
+        "#[rustc_builtin_macro(line)] macro_rules! row {()=>{}} macro_rules! far { () => {row!()}; ($x:tt $($xs:tt)*) => {far!($($xs)*)} } fn f()->u32 { far!(" ++ steps ++ ") }";
     const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
     const many: [520]u8 = @splat(',');
-    const items = "macro_rules! gone { () => {}; ($x:tt $($xs:tt)*) => {gone!{$($xs)*}} } macro_rules! last {()=>{pub struct Last;}} macro_rules! eat { () => {last!{}}; ($x:tt $($xs:tt)*) => {eat!{$($xs)*}} } mod m { eat!{" ++ many ++ "} } use m::Last;";
+    const items =
+        "macro_rules! gone { () => {}; ($x:tt $($xs:tt)*) => {gone!{$($xs)*}} } macro_rules! last {()=>{pub struct Last;}} macro_rules! eat { () => {last!{}}; ($x:tt $($xs:tt)*) => {eat!{$($xs)*}} } mod m { eat!{" ++ many ++ "} } use m::Last;";
     for ([_]struct { Str, usize }{
         .{ "#![recursion_limit=\"1000\"]" ++ items, 0 },
         .{ "#![recursion_limit=\"1000\"]" ++ items ++ "trait T{} impl T for Last{ gone!{" ++ steps ++ "} }", 0 },
@@ -324,17 +355,28 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
         .{ "#![recursion_limit=\"2\"]" ++ wrapped, 1 },
         .{ "#![recursion_limit=\"400\"]" ++ far, 0 },
         .{ "#![recursion_limit=\"1\"]" ++ short, 0 },
-        .{ concat ++ "macro_rules! word {()=>{\"x\";}} macro_rules! all {()=>{join!(word!(), \"y\");}} #[export_name = all!()] pub fn f() {}", 0 },
+        .{
+            concat ++
+                "macro_rules! word {()=>{\"x\";}} macro_rules! all {()=>{join!(word!(), \"y\");}} #[export_name = all!()] pub fn f() {}",
+            0,
+        },
         .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
     }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         defer syms.deinit();
-        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
-        try std.testing.expectEqual(case[1], c.faults().len);
-        for (c.faults()) |f| try std.testing.expect(f.code == .recursion_limit);
+        const c = try @import("../crate.zig").build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = case[0],
+            .read = fixture.read,
+            .edition = .rust2021,
+        });
+        try testing.expectEqual(case[1], c.faults().len);
+        for (c.faults()) |f| try testing.expect(f.code == .recursion_limit);
     }
 }

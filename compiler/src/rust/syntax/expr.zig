@@ -11,6 +11,7 @@ const I = t.Index;
 pub fn expr(p: *P) E!I {
     return rhs(p, false, 0);
 }
+
 /// `before(e)` in an `ensures`. The words around it are those of the condition, so a call of the program's own
 /// `before` there needs its path.
 fn before(p: *P) E!I {
@@ -19,7 +20,9 @@ fn before(p: *P) E!I {
     p.entry = .inside;
     defer p.entry = .yes;
     _ = try p.expect(.l_paren);
-    if (p.tag() == .r_paren) return p.fail("`before(..)` takes the expression to read on entry, as in `before(list.len())`");
+    if (p.tag() == .r_paren) {
+        return p.fail("`before(..)` takes the expression to read on entry, as in `before(list.len())`");
+    }
     const value = try expr(p);
     if (p.tag() != .r_paren) return p.fail("`before(..)` takes one expression, as in `before(list.len())`");
     _ = p.bump();
@@ -29,12 +32,15 @@ fn before(p: *P) E!I {
 pub fn condition(p: *P) E!I {
     return rhs(p, true, 0);
 }
+
 pub fn stmtExpr(p: *P) E!I {
     return parse(p, false, 0, true);
 }
+
 pub fn rhs(p: *P, r: bool, m: u8) E!I {
     return parse(p, r, m, false);
 }
+
 fn modes(p: *P) bool {
     return edition.enabled(.modes, p.tokens.editionAt(p.pos));
 }
@@ -62,18 +68,30 @@ pub fn withBlock(p: *P, n: I) bool {
         // macro call with braces does not.
         .expr_paren => blk: {
             const value = p.tree.as(.expr_paren, n).value;
-            break :blk p.tokens.tags[@backingInt(p.tree.token(n))] == .open_none and p.tree.tag(value) != .expr_macro and withBlock(p, value);
+            break :blk p.tokens.tags[@backingInt(p.tree.token(n))] == .open_none and
+                p.tree.tag(value) != .expr_macro and
+                withBlock(p, value);
         },
         else => false,
     };
 }
+
 const Op = struct { prec: u8 = 0, op: ?t.Binary = null };
 const ops = blk: {
     var a: [256]Op = @splat(.{});
-    for ([_]Tag{ .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq }, [_]?t.Binary{ null, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr }) |tag, op|
+    for ([_]Tag{
+        .eq,       .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq,
+        .caret_eq, .shl_eq,  .shr_eq,
+    }, [_]?t.Binary{ null, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr }) |tag, op|
         a[@backingInt(tag)] = .{ .prec = 1, .op = op };
     for ([_]Tag{ .dot_dot, .dot_dot_eq }) |tag| a[@backingInt(tag)] = .{ .prec = 2 };
-    for ([_]Tag{ .pipe_pipe, .amp_amp, .eq_eq, .bang_eq, .lt, .lt_eq, .gt, .gt_eq, .pipe, .caret, .amp, .shl, .shr, .plus, .minus, .star, .slash, .percent }, [_]t.Binary{ .or_, .and_, .eq, .ne, .lt, .le, .gt, .ge, .bit_or, .bit_xor, .bit_and, .shl, .shr, .add, .sub, .mul, .div, .rem }, [_]u8{ 4, 5, 6, 6, 6, 6, 6, 6, 7, 8, 9, 10, 10, 11, 11, 12, 12, 12 }) |tag, op, prec|
+    for ([_]Tag{
+        .pipe_pipe, .amp_amp, .eq_eq, .bang_eq, .lt,   .lt_eq, .gt,   .gt_eq, .pipe,
+        .caret,     .amp,     .shl,   .shr,     .plus, .minus, .star, .slash, .percent,
+    }, [_]t.Binary{
+        .or_, .and_, .eq,  .ne,  .lt,  .le,  .gt,  .ge, .bit_or, .bit_xor, .bit_and,
+        .shl, .shr,  .add, .sub, .mul, .div, .rem,
+    }, [_]u8{ 4, 5, 6, 6, 6, 6, 6, 6, 7, 8, 9, 10, 10, 11, 11, 12, 12, 12 }) |tag, op, prec|
         a[@backingInt(tag)] = .{ .prec = prec, .op = op };
     a[@backingInt(Tag.kw_as)] = .{ .prec = 13 };
     break :blk a;
@@ -96,12 +114,21 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
     lhs = try wrap(p, at, outer, try postfix(p, start, lhs));
     var last: u8 = 0;
     while (true) {
-        if (p.tag() == .pipe and p.peek(1) == .gt and p.tokens.touchesNext(p.pos)) return p.fail("use a method call instead of `|>`");
+        if (p.tag() == .pipe and p.peek(1) == .gt and p.tokens.touchesNext(p.pos)) {
+            return p.fail("use a method call instead of `|>`");
+        }
         const is_pattern = p.tag() == .ident and p.word("is") and modes(p);
-        const o: Op = if (is_pattern) .{ .prec = comparison_prec } else if (atDefault(p)) .{ .prec = default_prec } else ops[@backingInt(p.tag())];
+        const o: Op = if (is_pattern)
+            .{ .prec = comparison_prec }
+        else if (atDefault(p))
+            .{ .prec = default_prec }
+        else
+            ops[@backingInt(p.tag())];
         if (o.prec == 0 or o.prec < m) return lhs;
         if (last == comparison_prec and o.prec == comparison_prec) {
-            if (is_pattern or p.tree.tag(lhs) == .expr_is) return p.fail("use parentheses around a comparison before comparing again");
+            if (is_pattern or p.tree.tag(lhs) == .expr_is) {
+                return p.fail("use parentheses around a comparison before comparing again");
+            }
             return p.fail("chained comparison");
         }
         last = o.prec;
@@ -116,34 +143,86 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
         switch (o.prec) {
             1 => {
                 const value = try rhs(p, r, 1);
-                lhs = if (o.op) |op| try p.add(at, .{ .expr_assign_op = .{ .op = op, .op_token = tok, .lhs = lhs, .rhs = value } }) else try p.add(at, .{ .expr_assign = .{ .lhs = lhs, .rhs = value } });
+                lhs = if (o.op) |op|
+                    try p.add(at, .{ .expr_assign_op = .{ .op = op, .op_token = tok, .lhs = lhs, .rhs = value } })
+                else
+                    try p.add(at, .{ .expr_assign = .{ .lhs = lhs, .rhs = value } });
             },
             range_prec => return range(p, at, lhs, tok, r),
             default_prec => {
                 _ = p.bump();
-                if (!starts(p, r) and p.tag() != .dot) return p.fail("expected an expression after `??`. To apply `?` twice, write `(x?)?`");
+                if (!starts(p, r) and p.tag() != .dot) {
+                    return p.fail("expected an expression after `??`. To apply `?` twice, write `(x?)?`");
+                }
                 lhs = try p.add(at, .{ .expr_default = .{ .value = lhs, .other = try rhs(p, r, default_prec) } });
             },
-            cast_prec => lhs = try p.add(at, .{ .expr_cast = .{ .value = lhs, .ty = try @import("types.zig").cast(p) } }),
-            else => lhs = try p.add(at, .{ .expr_binary = .{ .op = o.op.?, .op_token = tok, .lhs = lhs, .rhs = try rhs(p, r, o.prec + 1) } }),
+            cast_prec => lhs = try p.add(at, .{ .expr_cast = .{
+                .value = lhs,
+                .ty = try @import("types.zig").cast(p),
+            } }),
+            else => lhs = try p.add(at, .{ .expr_binary = .{
+                .op = o.op.?,
+                .op_token = tok,
+                .lhs = lhs,
+                .rhs = try rhs(p, r, o.prec + 1),
+            } }),
         }
     }
 }
+
 // `.` is absent: after `return` and `break` it is a postfix, except in the blaze edition.
 pub fn starts(p: *P, r: bool) bool {
     return switch (p.tag()) {
         .l_brace => !r,
-        .l_paren, .l_bracket, .open_none, .pound, .bang, .minus, .star, .amp, .amp_amp, .pipe, .pipe_pipe, .dot_dot, .dot_dot_eq, .lt, .shl, .colon_colon, .kw_self, .kw_Self, .kw_crate, .kw_super, .kw_if, .kw_let, .kw_match, .kw_for, .kw_loop, .kw_while, .kw_unsafe, .kw_async, .kw_try, .kw_const, .kw_static, .kw_move, .kw_gen, .kw_return, .kw_continue, .kw_break => true,
+        .l_paren,
+        .l_bracket,
+        .open_none,
+        .pound,
+        .bang,
+        .minus,
+        .star,
+        .amp,
+        .amp_amp,
+        .pipe,
+        .pipe_pipe,
+        .dot_dot,
+        .dot_dot_eq,
+        .lt,
+        .shl,
+        .colon_colon,
+        .kw_self,
+        .kw_Self,
+        .kw_crate,
+        .kw_super,
+        .kw_if,
+        .kw_let,
+        .kw_match,
+        .kw_for,
+        .kw_loop,
+        .kw_while,
+        .kw_unsafe,
+        .kw_async,
+        .kw_try,
+        .kw_const,
+        .kw_static,
+        .kw_move,
+        .kw_gen,
+        .kw_return,
+        .kw_continue,
+        .kw_break,
+        => true,
         .lifetime => p.peek(1) == .colon,
         else => p.ident() or p.literal(),
     };
 }
+
 fn range(p: *P, at: t.Token, start: I, tok: t.Token, r: bool) E!I {
     const closed = p.tokens.tags[@backingInt(tok)] == .dot_dot_eq;
     const end = if (starts(p, r)) try rhs(p, r, range_prec + 1) else I.none;
     if (closed and end == .none) return p.fail("missing inclusive range end");
     return p.add(at, .{ .expr_range = .{ .start = start, .end = end, .kind = if (closed) .closed else .half_open } });
 }
+
 pub fn literal(p: *P) E!I {
     const at = p.at();
     const negative = p.eat(.minus);
@@ -152,6 +231,7 @@ pub fn literal(p: *P) E!I {
     if (!negative) return value;
     return p.add(at, .{ .expr_unary = .{ .op = .neg, .value = value } });
 }
+
 fn prefix(p: *P, r: bool) E!I {
     const at = p.at();
     switch (p.tag()) {
@@ -161,7 +241,11 @@ fn prefix(p: *P, r: bool) E!I {
             if (raw) _ = p.bump();
             const mutable = p.eat(.kw_mut);
             if (raw and !mutable) _ = try p.expect(.kw_const);
-            return p.add(at, .{ .expr_borrow = .{ .raw = if (!raw) .not else if (mutable) .raw_mut else .raw_const, .mutability = if (mutable) .mut else .not, .value = try rhs(p, r, cast_prec + 1) } });
+            return p.add(at, .{ .expr_borrow = .{
+                .raw = if (!raw) .not else if (mutable) .raw_mut else .raw_const,
+                .mutability = if (mutable) .mut else .not,
+                .value = try rhs(p, r, cast_prec + 1),
+            } });
         },
         .minus, .bang, .star => {
             const op: t.Unary = if (p.tag() == .minus) .neg else if (p.tag() == .star) .deref else .not;
@@ -187,7 +271,26 @@ fn prefix(p: *P, r: bool) E!I {
             }
             return @import("stmts.zig").block(p, .plain, .none);
         },
-        .kw_if, .kw_let, .kw_match, .kw_while, .kw_for, .kw_loop, .lifetime, .kw_break, .kw_continue, .kw_return, .kw_move, .kw_static, .kw_async, .kw_gen, .kw_try, .kw_unsafe, .kw_const, .pipe, .pipe_pipe => return control.atom(p, r),
+        .kw_if,
+        .kw_let,
+        .kw_match,
+        .kw_while,
+        .kw_for,
+        .kw_loop,
+        .lifetime,
+        .kw_break,
+        .kw_continue,
+        .kw_return,
+        .kw_move,
+        .kw_static,
+        .kw_async,
+        .kw_gen,
+        .kw_try,
+        .kw_unsafe,
+        .kw_const,
+        .pipe,
+        .pipe_pipe,
+        => return control.atom(p, r),
         else => {},
     }
     if (p.literal()) return literal(p);
@@ -201,7 +304,9 @@ fn prefix(p: *P, r: bool) E!I {
     }
     if (p.entry != .no and p.word("before") and p.peek(1) == .l_paren) return before(p);
     if (p.word("inline") and p.peek(1) == .kw_for) return control.loop(p);
-    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p) or control.atFail(p)) return control.atom(p, r);
+    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p) or control.atFail(p)) {
+        return control.atom(p, r);
+    }
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
         _ = p.bump();
@@ -220,9 +325,12 @@ fn prefix(p: *P, r: bool) E!I {
         const open = p.at();
         return p.add(at, .{ .expr_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
-    if (p.tag() == .l_brace and (!r or (omitted and p.tree.as(.path, path).segments.len == 0))) return record(p, at, path);
+    if (p.tag() == .l_brace and (!r or (omitted and p.tree.as(.path, path).segments.len == 0))) {
+        return record(p, at, path);
+    }
     return p.add(at, .{ .expr_path = .{ .path = path } });
 }
+
 fn rowField(p: *P) E!bool {
     if (!p.identAt(1)) return false;
     const after = p.peek(2);
@@ -371,18 +479,25 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
                 const name = if (integer or where) p.bump() else try p.name();
                 const args = if (!integer and p.eat(.colon_colon)) try paths.angles(p) else I.none;
                 if (!integer and (args != .none or p.tag() == .l_paren)) {
-                    lhs = try p.add(at, .{ .expr_method = .{ .receiver = lhs, .name = name, .generics = args, .args = try arguments(p) } });
+                    lhs = try p.add(at, .{ .expr_method = .{
+                        .receiver = lhs,
+                        .name = name,
+                        .generics = args,
+                        .args = try arguments(p),
+                    } });
                 } else lhs = try p.add(at, .{ .expr_field = .{ .value = lhs, .name = name, .part = .whole } });
             },
             else => return lhs,
         }
     }
 }
+
 // The colon makes a label unambiguous even when the parameter needs a raw identifier.
 fn argumentLabel(p: *P) bool {
     if (p.peek(1) != .colon or !p.tokens.editionAt(p.pos).isBlaze()) return false;
     const tag = @backingInt(p.tag());
-    return tag <= @backingInt(Tag.kw_gen) and @as(@import("lexer.zig").TokenTag, @fromBackingInt(tag)).isAnyKeywordOrIdent();
+    return tag <= @backingInt(Tag.kw_gen) and
+        @as(@import("lexer.zig").TokenTag, @fromBackingInt(tag)).isAnyKeywordOrIdent();
 }
 
 fn arguments(p: *P) E!t.List {
@@ -413,10 +528,12 @@ fn arguments(p: *P) E!t.List {
     _ = try p.expect(.r_paren);
     return p.finish(mark);
 }
+
 fn wrap(p: *P, at: t.Token, list: t.List, n: I) E!I {
     if (list.len == 0) return n;
     return p.add(at, .{ .expr_attrs = .{ .attrs = list, .value = n } });
 }
+
 fn sequence(p: *P) E!I {
     const array = p.tag() == .l_bracket;
     const close: Tag = if (array) .r_bracket else .r_paren;
@@ -430,15 +547,21 @@ fn sequence(p: *P) E!I {
             _ = try p.expect(.r_bracket);
             return wrap(p, at, inner, try p.add(at, .{ .expr_repeat = .{ .value = first, .len = len } }));
         }
-        if (!array and p.eat(.r_paren)) return wrap(p, at, inner, try p.add(at, .{ .expr_paren = .{ .value = first } }));
+        if (!array and p.eat(.r_paren)) {
+            return wrap(p, at, inner, try p.add(at, .{ .expr_paren = .{ .value = first } }));
+        }
         try p.push(first);
         while (p.eat(.comma) and p.tag() != close) try p.push(try expr(p));
     }
     if (array) _ = try p.expect(.r_bracket) else _ = try p.expect(.r_paren);
     const list = try p.finish(mark);
-    const value = if (array) try p.add(at, .{ .expr_array = .{ .elems = list } }) else try p.add(at, .{ .expr_tuple = .{ .elems = list } });
+    const value = if (array)
+        try p.add(at, .{ .expr_array = .{ .elems = list } })
+    else
+        try p.add(at, .{ .expr_tuple = .{ .elems = list } });
     return wrap(p, at, inner, value);
 }
+
 fn shortField(p: *P) bool {
     return p.peek(2) == .comma or p.peek(2) == .r_paren;
 }
@@ -459,7 +582,12 @@ fn fieldValue(p: *P, shorthand: bool, argument: bool) E!I {
 }
 
 fn namedField(p: *P, name: t.Token, shorthand: bool, value: I) E!I {
-    return p.add(name, .{ .expr_struct_field = .{ .attrs = .{}, .name = name, .value = value, .shorthand = if (shorthand) .yes else .no } });
+    return p.add(name, .{ .expr_struct_field = .{
+        .attrs = .{},
+        .name = name,
+        .value = value,
+        .shorthand = if (shorthand) .yes else .no,
+    } });
 }
 
 fn record(p: *P, at: t.Token, path: I) E!I {
@@ -502,12 +630,27 @@ fn record(p: *P, at: t.Token, path: I) E!I {
             _ = try p.expect(.colon);
             break :blk try expr(p);
         };
-        try p.push(try p.add(start, .{ .expr_struct_field = .{ .attrs = outer, .name = name, .value = value, .shorthand = if (shorthand) .yes else .no } }));
+        try p.push(try p.add(start, .{ .expr_struct_field = .{
+            .attrs = outer,
+            .name = name,
+            .value = value,
+            .shorthand = if (shorthand) .yes else .no,
+        } }));
         if (!p.eat(.comma)) break;
     }
     if (migrate) try p.changeRecord(path != .none, ")");
     _ = try p.expect(close);
-    return wrap(p, at, inner, try p.add(at, .{ .expr_struct = .{ .path = path, .fields = try p.finish(mark), .base = base, .rest = if (rest) .yes else .no } }));
+    return wrap(
+        p,
+        at,
+        inner,
+        try p.add(at, .{ .expr_struct = .{
+            .path = path,
+            .fields = try p.finish(mark),
+            .base = base,
+            .rest = if (rest) .yes else .no,
+        } }),
+    );
 }
 
 test "rust.syntax operator grouping and block continuations" {
@@ -526,7 +669,12 @@ test "rust.syntax operator grouping and block continuations" {
         .{ .source = "a as T + b * c", .root = .expr_binary, .left = .expr_cast, .right = .expr_binary },
         .{ .source = "a + b .. c || d", .root = .expr_range, .left = .expr_binary, .right = .expr_binary },
         .{ .source = "&raw mut x.0.1 + y[0]", .root = .expr_binary, .left = .expr_borrow, .right = .expr_index },
-        .{ .source = "match x {}.m() + if a {} else {}?", .root = .expr_binary, .left = .expr_method, .right = .expr_try },
+        .{
+            .source = "match x {}.m() + if a {} else {}?",
+            .root = .expr_binary,
+            .left = .expr_method,
+            .right = .expr_try,
+        },
     }) |case| {
         const ts = try @import("source.zig").lex(a, syms, case.source, .rust2024);
         const parsed = try @import("parse.zig").parse(a, &ts, .whole_expr, 0);

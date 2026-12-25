@@ -1,5 +1,5 @@
-//! What our compiler answers a build script that tries a small source, beside what rustc says of the same source. A wrong
-//! answer selects the wrong flag without a message.
+//! What our compiler answers a build script that tries a small source, beside what rustc says of the same source. A
+//! wrong answer selects the wrong flag without a message.
 const std = @import("std");
 const rustc = @import("../rust/rustc.zig");
 const probes = @import("../rust/host/probes.zig");
@@ -9,10 +9,16 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const join = std.fs.path.join;
 const target = @import("mod.zig").here;
+const mem = std.mem;
 
 /// `unasked`: the pinned toolchain has no std for the target of the question.
 const Verdict = enum { same, gap, wrong, unasked };
-const Case = struct { name: S, q: probes.Question, ours: probes.Answer, theirs: anyerror!?rustc.Result = error.NotAsked };
+const Case = struct {
+    name: S,
+    q: probes.Question,
+    ours: probes.Answer,
+    theirs: anyerror!?rustc.Result = error.NotAsked,
+};
 
 /// Each block of probes.rs whose name has `word` in it.
 pub fn sources(a: A, io: Io, word: S, w: *Io.Writer) !u8 {
@@ -20,11 +26,11 @@ pub fn sources(a: A, io: Io, word: S, w: *Io.Writer) !u8 {
     const prober = try libraries.prober();
     const c = prober.compiler();
     var cases: std.ArrayList(Case) = .empty;
-    var blocks = std.mem.splitSequence(u8, @embedFile("../rust/host/probes.rs"), "//# ");
+    var blocks = mem.splitSequence(u8, @embedFile("../rust/host/probes.rs"), "//# ");
     _ = blocks.next();
     while (blocks.next()) |block| {
-        const name, const text = std.mem.cutScalar(u8, block, '\n') orelse return error.ProbeWithoutSource;
-        if (std.mem.find(u8, name, word) == null) continue;
+        const name, const text = mem.cutScalar(u8, block, '\n') orelse return error.ProbeWithoutSource;
+        if (mem.find(u8, name, word) == null) continue;
         const q: probes.Question = .{
             .host = target,
             .target = target,
@@ -44,15 +50,24 @@ pub fn stored(a: A, io: Io, dir: S, w: *Io.Writer) !u8 {
     var newest: std.StringArrayHashMapUnmanaged(Newest) = .empty;
     var it = folder.iterate();
     while (try it.next(io)) |entry| {
-        const question, _ = std.mem.cutScalar(u8, entry.name, '-') orelse continue;
+        const question, _ = mem.cutScalar(u8, entry.name, '-') orelse continue;
         const time = (try folder.statFile(io, entry.name, .{})).mtime.nanoseconds;
         const slot = try newest.getOrPut(a, question);
-        if (!slot.found_existing) slot.key_ptr.* = try a.dupe(u8, question) else if (slot.value_ptr.time >= time) continue;
+        if (!slot.found_existing) {
+            slot.key_ptr.* = try a.dupe(u8, question);
+        } else if (slot.value_ptr.time >= time) {
+            continue;
+        }
         slot.value_ptr.* = .{ .file = try a.dupe(u8, entry.name), .time = time };
     }
     const cases = try a.alloc(Case, newest.count());
     for (cases, newest.keys(), newest.values()) |*case, question, answer| {
-        const asked = try folder.readFileAlloc(io, try std.mem.concat(a, u8, &.{ question, ".json" }), a, .limited(32 << 20));
+        const asked = try folder.readFileAlloc(
+            io,
+            try mem.concat(a, u8, &.{ question, ".json" }),
+            a,
+            .limited(32 << 20),
+        );
         const given = try folder.readFileAlloc(io, answer.file, a, .limited(32 << 20));
         case.* = .{
             .name = question[0..@min(12, question.len)],
@@ -84,13 +99,21 @@ fn compare(io: Io, cases: []Case, w: *Io.Writer) !u8 {
             inline else => |text| text,
         };
         const first = if (theirs.term.success()) theirs.stdout else first: {
-            var lines = std.mem.splitScalar(u8, theirs.stderr, '\n');
-            while (lines.next()) |line| if (std.mem.startsWith(u8, line, "error")) break :first line;
+            var lines = mem.splitScalar(u8, theirs.stderr, '\n');
+            while (lines.next()) |line| if (mem.startsWith(u8, line, "error")) break :first line;
             break :first "refused";
         };
-        try w.print("\n  blaze: {s}\n  rustc: {s}\n", .{ if (ours.len == 0) "accepted" else ours[0..@min(200, ours.len)], if (first.len == 0) "accepted" else first[0..@min(200, first.len)] });
+        try w.print("\n  blaze: {s}\n  rustc: {s}\n", .{
+            if (ours.len == 0) "accepted" else ours[0..@min(200, ours.len)],
+            if (first.len == 0) "accepted" else first[0..@min(200, first.len)],
+        });
     }
-    try w.print("{d} same, {d} gap, {d} WRONG, {d} not asked (no std for their target here)\n", .{ count.get(.same), count.get(.gap), count.get(.wrong), count.get(.unasked) });
+    try w.print("{d} same, {d} gap, {d} WRONG, {d} not asked (no std for their target here)\n", .{
+        count.get(.same),
+        count.get(.gap),
+        count.get(.wrong),
+        count.get(.unasked),
+    });
     return @intFromBool(count.get(.wrong) != 0);
 }
 
@@ -98,7 +121,10 @@ fn judge(ours: probes.Answer, theirs: rustc.Result) Verdict {
     return switch (ours) {
         .gap => .gap,
         .rejected => if (theirs.term.success()) .wrong else .same,
-        .stdout => |text| if (theirs.term.success() and (text.len == 0 or std.mem.eql(u8, text, theirs.stdout))) .same else .wrong,
+        .stdout => |text| if (theirs.term.success() and (text.len == 0 or mem.eql(u8, text, theirs.stdout)))
+            .same
+        else
+            .wrong,
     };
 }
 
@@ -115,32 +141,33 @@ const Asking = struct {
 /// The question can be a stranger's, so rustc reads and writes one new folder.
 fn ask(a: A, io: Io, q: probes.Question) !?rustc.Result {
     const cwd = Io.Dir.cwd();
-    cwd.access(io, try join(a, &.{ try rustc.toolchain(a, io), "lib", "rustlib", q.target, "lib" }), .{}) catch |err| return if (err == error.FileNotFound) null else err;
+    cwd.access(io, try join(a, &.{ try rustc.toolchain(a, io), "lib", "rustlib", q.target, "lib" }), .{}) catch |err|
+        return if (err == error.FileNotFound) null else err;
     const top = try rustc.scratchDir(a, io);
     defer cwd.deleteTree(io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });
     for ([_]S{ "out/probe", "source" }) |dir| try cwd.createDirPath(io, try join(a, &.{ top, dir }));
     for (q.files) |f| {
-        const path = try placed(a, top, if (std.mem.eql(u8, f.name, "-")) input else f.name);
+        const path = try placed(a, top, if (mem.eql(u8, f.name, "-")) input else f.name);
         try cwd.createDirPath(io, std.fs.path.dirname(path).?);
         try cwd.writeFile(io, .{ .sub_path = path, .data = f.text });
     }
     var args: std.ArrayList(S) = .empty;
     const says = for (q.args) |arg| {
-        if (std.mem.startsWith(u8, arg, "--out-dir")) break true;
+        if (mem.startsWith(u8, arg, "--out-dir")) break true;
     } else false;
     if (!says) try args.appendSlice(a, &.{ "--out-dir", try join(a, &.{ top, "out" }) });
     for (q.args, 0..) |arg, i| {
         const file = for (q.files) |f| {
-            if (std.mem.eql(u8, f.name, arg)) break true;
+            if (mem.eql(u8, f.name, arg)) break true;
         } else false;
-        const at = if (std.mem.findScalarLast(u8, arg, '=')) |eq| eq + 1 else 0;
+        const at = if (mem.findScalarLast(u8, arg, '=')) |eq| eq + 1 else 0;
         const path = arg[at..];
-        try args.append(a, if (std.mem.eql(u8, arg, "-") and (i == 0 or !std.mem.eql(u8, q.args[i - 1], "-o")))
+        try args.append(a, if (mem.eql(u8, arg, "-") and (i == 0 or !mem.eql(u8, q.args[i - 1], "-o")))
             try placed(a, top, input)
-        else if (file and !std.mem.eql(u8, arg, "-"))
+        else if (file and !mem.eql(u8, arg, "-"))
             try placed(a, top, arg)
         else if (within(path, "/out") or within(path, "/source"))
-            try std.mem.concat(a, u8, &.{ arg[0..at], try placed(a, top, path) })
+            try mem.concat(a, u8, &.{ arg[0..at], try placed(a, top, path) })
         else
             arg);
     }
@@ -152,16 +179,16 @@ fn ask(a: A, io: Io, q: probes.Question) !?rustc.Result {
 const input = "/source/standard_input.rs";
 
 fn within(path: S, dir: S) bool {
-    return std.mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
+    return mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
 }
 
 /// Below `top`, for a name in the terms of a question.
 fn placed(a: A, top: S, name: S) !S {
-    var parts = std.mem.splitScalar(u8, name, '/');
-    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.ProbeOutsideItsFolder;
-    if (within(name, "/out") or within(name, "/source")) return std.mem.concat(a, u8, &.{ top, name });
+    var parts = mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| if (mem.eql(u8, part, "..")) return error.ProbeOutsideItsFolder;
+    if (within(name, "/out") or within(name, "/source")) return mem.concat(a, u8, &.{ top, name });
     if (std.fs.path.isAbsolute(name)) return error.ProbeOutsideItsFolder;
-    return std.mem.concat(a, u8, &.{ top, "/source/", name });
+    return mem.concat(a, u8, &.{ top, "/source/", name });
 }
 
 test "rust.ladder a probe's files stay in its folder, and a rejection is no match for an acceptance" {
@@ -171,7 +198,9 @@ test "rust.ladder a probe's files stay in its folder, and a rejection is no matc
     const a = arena.allocator();
     try t.expectEqualStrings("/t/out/a.rs", try placed(a, "/t", "/out/a.rs"));
     try t.expectEqualStrings("/t/source/src/a.rs", try placed(a, "/t", "src/a.rs"));
-    for ([_]S{ "../a.rs", "/out/../../a.rs", "/outside/a.rs", "/etc/hosts" }) |name| try t.expectError(error.ProbeOutsideItsFolder, placed(a, "/t", name));
+    for ([_]S{ "../a.rs", "/out/../../a.rs", "/outside/a.rs", "/etc/hosts" }) |name| {
+        try t.expectError(error.ProbeOutsideItsFolder, placed(a, "/t", name));
+    }
     const yes: rustc.Result = .{ .term = .{ .exited = 0 }, .stdout = @constCast("x\n"), .stderr = "" };
     const no: rustc.Result = .{ .term = .{ .exited = 1 }, .stdout = "", .stderr = "" };
     try t.expectEqual(Verdict.same, judge(.{ .stdout = "" }, yes));

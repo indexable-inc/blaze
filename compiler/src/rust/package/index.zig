@@ -78,7 +78,8 @@ const Dependency = struct {
             .optional = d.optional,
             .default_features = d.default_features,
             .target = d.target,
-            .kind = std.meta.stringToEnum(@FieldType(m.Dep, "kind"), d.kind orelse "normal") orelse return error.UnknownDependencyKind,
+            .kind = std.meta.stringToEnum(@FieldType(m.Dep, "kind"), d.kind orelse "normal") orelse
+                return error.UnknownDependencyKind,
         };
     }
 };
@@ -127,7 +128,13 @@ pub const Record = struct {
     pub fn package(self: Record, a: A) !m.Package {
         const entry = try std.json.parseFromSliceLeaky(Entry, a, self.line, .{ .ignore_unknown_fields = true });
         if (entry.v != 1 and entry.v != 2) return error.IndexSchemaVersion;
-        if (!mem.eql(u8, self.text, entry.vers) or self.yanked != entry.yanked or !same(self.pubtime, entry.pubtime) or !same(self.rust_version, entry.rust_version)) return error.IndexHeaderMismatch;
+        if (!mem.eql(u8, self.text, entry.vers) or
+            self.yanked != entry.yanked or
+            !same(self.pubtime, entry.pubtime) or
+            !same(self.rust_version, entry.rust_version))
+        {
+            return error.IndexHeaderMismatch;
+        }
         const deps = try a.alloc(m.Dep, entry.deps.len);
         for (entry.deps, deps) |d, *out| out.* = try d.decode();
         const first = entry.features.map;
@@ -135,7 +142,10 @@ pub const Record = struct {
         const features = try a.alloc(m.Feature, try std.math.add(usize, first.count(), second.count()));
         var n: usize = 0;
         for (first.keys(), first.values()) |name, values| {
-            features[n] = .{ .name = name, .values = if (second.get(name)) |more| try mem.concat(a, S, &.{ values, more }) else values };
+            features[n] = .{
+                .name = name,
+                .values = if (second.get(name)) |more| try mem.concat(a, S, &.{ values, more }) else values,
+            };
             n += 1;
         }
         for (second.keys(), second.values()) |name, values| {
@@ -156,13 +166,24 @@ pub const Record = struct {
 
 pub fn parse(a: A, src: S) ![]const Record {
     if (src.len == 0) return error.EmptyIndex;
-    const count = @import("../../accel/sme.zig").count(src, '\n') + @as(usize, @intFromBool(!mem.endsWith(u8, src, "\n")));
+    const count = @import("../../accel/sme.zig").count(src, '\n') + @as(
+        usize,
+        @intFromBool(!mem.endsWith(u8, src, "\n")),
+    );
     const records = try a.alloc(Record, count);
     var lines = mem.splitScalar(u8, src, '\n');
     for (records) |*r| {
         const line = mem.trimEnd(u8, lines.next() orelse return error.TruncatedIndex, "\r");
-        const h = compact(line) orelse try std.json.parseFromSliceLeaky(Header, a, line, .{ .ignore_unknown_fields = true });
-        r.* = .{ .version = try semver.Version.parse(h.vers), .text = h.vers, .yanked = h.yanked, .line = line, .pubtime = h.pubtime, .rust_version = h.rust_version };
+        const h = compact(line) orelse
+            try std.json.parseFromSliceLeaky(Header, a, line, .{ .ignore_unknown_fields = true });
+        r.* = .{
+            .version = try semver.Version.parse(h.vers),
+            .text = h.vers,
+            .yanked = h.yanked,
+            .line = line,
+            .pubtime = h.pubtime,
+            .rust_version = h.rust_version,
+        };
     }
     mem.sortUnstable(Record, records, {}, Record.higher);
     return records;
@@ -201,6 +222,10 @@ test "rust.package the index gives the checksum of an archive" {
         .{ "{\"cksum\":\"ab\"}", error.InvalidRegistryChecksum, false },
     }) |case| {
         const r: Record = .{ .version = undefined, .text = "", .yanked = false, .line = case[0] };
-        if (case[1]) |err| try t.expectError(err, r.checksum()) else try t.expectEqual(@as(?[32]u8, if (case[2]) @splat(0xaa) else null), try r.checksum());
+        if (case[1]) |err| {
+            try t.expectError(err, r.checksum());
+        } else {
+            try t.expectEqual(@as(?[32]u8, if (case[2]) @splat(0xaa) else null), try r.checksum());
+        }
     }
 }

@@ -7,7 +7,6 @@ const Member = discover.Member;
 const references = @import("references.zig");
 const file = @import("project_file.zig");
 const facts = @import("package_file.zig");
-const editions = @import("../edition.zig");
 const cfg = @import("cfg.zig");
 const units = @import("units.zig");
 const Vendor = @import("vendor.zig").Vendor;
@@ -16,11 +15,18 @@ const A = std.mem.Allocator;
 const S = m.S;
 const path = std.fs.path;
 const cwd = std.Io.Dir.cwd;
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
-fn exists(io: std.Io, name: S) !bool {
+
+fn exists(io: Io, name: S) !bool {
     cwd().access(io, name, .{}) catch |err| {
         if (err == error.FileNotFound) return false;
         return err;
@@ -67,7 +73,10 @@ const Location = struct {
 
 pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
     if (c.cargo) return null;
-    const abs = if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try cwd().realPathFileAlloc(c.io, dir, a);
+    const abs = if (path.isAbsolute(dir))
+        try path.resolveAlloc(a, &.{dir})
+    else
+        try cwd().realPathFileAlloc(c.io, dir, a);
     if (c.src_dir.len != 0 and @import("workspace.zig").within(c.src_dir, abs)) return null;
     var here: S = abs;
     while (true) {
@@ -80,7 +89,7 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
 
 /// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
 fn editionOf(older: ?m.Edition, source: S) m.Edition {
-    return older orelse if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
+    return older orelse if (mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
 }
 
 pub const Written = struct {
@@ -96,13 +105,15 @@ pub const Written = struct {
 pub fn packagesIn(a: A, c: *graph.Cache, dir: S) !?[]const Written {
     const l = try locate(a, c, dir) orelse return null;
     const project = try Project.open(a, c, l.root);
-    var out: std.ArrayList(Written) = .empty;
-    for (project.members) |member| if (@import("workspace.zig").within(l.dir, member.dir)) {
-        const older = for (project.file.older) |x| {
-            if (member.called(x.package)) break x.edition;
-        } else null;
-        try out.append(a, .{ .dir = member.dir, .older = older });
-    };
+    var out: ArrayList(Written) = .empty;
+    for (project.members) |member| {
+        if (@import("workspace.zig").within(l.dir, member.dir)) {
+            const older = for (project.file.older) |x| {
+                if (member.called(x.package)) break x.edition;
+            } else null;
+            try out.append(a, .{ .dir = member.dir, .older = older });
+        }
+    }
     return out.items;
 }
 
@@ -117,22 +128,26 @@ pub fn reserved(name: S) bool {
 /// First segments available to every member, including its own library.
 fn visiblePackages(a: A, project: Project, why: *S) !Visible {
     var out: Visible = .empty;
-    for (project.members) |member| if (member.lib != null) try out.put(a, try units.normalized(a, member.name), .{ .member = member });
+    for (project.members) |member| {
+        if (member.lib != null) try out.put(a, try units.normalized(a, member.name), .{ .member = member });
+    }
     for (project.file.uses) |use| {
         const key = try units.normalized(a, use.name);
         if (out.contains(key)) {
-            why.* = try std.fmt.allocPrint(a, "ambiguous package name {s}", .{key});
+            why.* = try fmt.allocPrint(a, "ambiguous package name {s}", .{key});
             return error.AmbiguousExtern;
         }
         try out.put(a, key, .{ .outside = use });
     }
-    for (project.members) |member| if (member.lib != null) {
-        // Rust's own crates and those from outside keep their names. The whole name still works.
-        const key = try units.normalized(a, member.short);
-        if (reserved(key)) continue;
-        const slot = try out.getOrPut(a, key);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
-    };
+    for (project.members) |member| {
+        if (member.lib != null) {
+            // Rust's own crates and those from outside keep their names. The whole name still works.
+            const key = try units.normalized(a, member.short);
+            if (reserved(key)) continue;
+            const slot = try out.getOrPut(a, key);
+            if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
+        }
+    }
     return out;
 }
 
@@ -162,35 +177,48 @@ pub const Provider = struct {
     c: *graph.Cache,
     project: Project,
     visible: Visible,
-    by_dir: std.StringHashMapUnmanaged(Member) = .empty,
-    older: std.StringHashMapUnmanaged(m.Edition) = .empty,
-    facts: std.StringHashMapUnmanaged(facts.Package) = .empty,
+    by_dir: StringHashMapUnmanaged(Member) = .empty,
+    older: StringHashMapUnmanaged(m.Edition) = .empty,
+    facts: StringHashMapUnmanaged(facts.Package) = .empty,
     /// By folder: the features that this build turns on. Every program of a project gets the same package.
-    on: std.StringHashMapUnmanaged(Names) = .empty,
+    on: StringHashMapUnmanaged(Names) = .empty,
     opts: m.Options = .own,
-    github_dirs: std.StringHashMapUnmanaged(S) = .empty,
+    github_dirs: StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
     /// The canonical directory of the project, whose members may name files in it.
     workspace: S,
 
     /// "PACKAGE -> PACKAGE" and the first place that names it.
-    named: std.StringHashMapUnmanaged(references.Place) = .empty,
+    named: StringHashMapUnmanaged(references.Place) = .empty,
 
     const Names = std.StringArrayHashMapUnmanaged(void);
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = try Project.open(a, c, root);
-        var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root), .workspace = try std.Io.Dir.cwd().realPathFileAlloc(c.io, root, a) };
+        var p: Provider = .{
+            .a = a,
+            .c = c,
+            .project = project,
+            .visible = try visiblePackages(a, project, &c.clash),
+            .vendor = try Vendor.init(a, c, root),
+            .workspace = try cwd().realPathFileAlloc(c.io, root, a),
+        };
         for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
         for (project.members) |member| {
             try p.by_dir.put(a, member.dir, member);
-            if (member.facts) if (try facts.read(a, c.io, member.dir, &c.clash)) |known| {
-                if (known.source != null) {
-                    c.clash = try std.fmt.allocPrint(a, "{s} has source and a package.bl that pins it elsewhere", .{member.dir});
-                    return error.PinnedSourcePackage;
+            if (member.facts) {
+                if (try facts.read(a, c.io, member.dir, &c.clash)) |known| {
+                    if (known.source != null) {
+                        c.clash = try fmt.allocPrint(
+                            a,
+                            "{s} has source and a package.bl that pins it elsewhere",
+                            .{member.dir},
+                        );
+                        return error.PinnedSourcePackage;
+                    }
+                    try p.facts.put(a, member.dir, known);
                 }
-                try p.facts.put(a, member.dir, known);
-            };
+            }
         }
         return p;
     }
@@ -201,12 +229,15 @@ pub const Provider = struct {
 
     fn turnOn(p: *Provider, member: Member, names: []const S) !void {
         const Wanted = struct { member: Member, name: S };
-        var work: std.ArrayList(Wanted) = .empty;
+        var work: ArrayList(Wanted) = .empty;
         for (names) |name| try work.append(p.a, .{ .member = member, .name = name });
         while (work.pop()) |want| {
-            if (std.mem.findScalar(u8, want.name, '/')) |slash| {
+            if (mem.findScalar(u8, want.name, '/')) |slash| {
                 const child = p.project.find(want.name[0..slash]) orelse {
-                    p.c.clash = try std.fmt.allocPrint(p.a, "{s} turns on {s}, which is of no package in this project", .{ want.member.name, want.name });
+                    p.c.clash = try fmt.allocPrint(p.a, "{s} turns on {s}, which is of no package in this project", .{
+                        want.member.name,
+                        want.name,
+                    });
                     return error.UnknownProjectPackage;
                 };
                 try work.append(p.a, .{ .member = child, .name = want.name[slash + 1 ..] });
@@ -215,7 +246,10 @@ pub const Provider = struct {
             const values = for (p.factsOf(want.member).features) |feature| {
                 if (eq(feature.name, want.name)) break feature.values;
             } else {
-                p.c.clash = try std.fmt.allocPrint(p.a, "{s} has no feature {s} in its package.bl", .{ want.member.name, want.name });
+                p.c.clash = try fmt.allocPrint(p.a, "{s} has no feature {s} in its package.bl", .{
+                    want.member.name,
+                    want.name,
+                });
                 return error.UnknownFeature;
             };
             const slot = try p.on.getOrPut(p.a, want.member.dir);
@@ -235,7 +269,7 @@ pub const Provider = struct {
         }
         for (p.project.file.packages) |override| {
             const member = p.project.find(override.name) orelse {
-                p.c.clash = try std.fmt.allocPrint(p.a, "no project package named {s}", .{override.name});
+                p.c.clash = try fmt.allocPrint(p.a, "no project package named {s}", .{override.name});
                 return error.UnknownProjectPackage;
             };
             try p.turnOn(member, override.features);
@@ -254,44 +288,85 @@ pub const Provider = struct {
         switch (candidate) {
             .member => |child| return .{ .name = name, .package = child.name, .renamed = true, .path = child.dir },
             .outside => |use| {
-                var dep: m.Dep = .{ .name = use.name, .package = use.name, .renamed = true, .features = use.features, .default_features = use.default_features };
-                if (std.mem.startsWith(u8, use.version, "github:")) {
+                var dep: m.Dep = .{
+                    .name = use.name,
+                    .package = use.name,
+                    .renamed = true,
+                    .features = use.features,
+                    .default_features = use.default_features,
+                };
+                if (mem.startsWith(u8, use.version, "github:")) {
                     const dir = try p.vendor.github(use.name, use.version);
                     try p.github_dirs.put(p.a, dir, use.version);
                     dep.path = dir;
-                } else if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| {
+                } else if (mem.cutPrefix(u8, use.version, "path:")) |dir| {
                     dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
-                } else dep.req = try std.mem.concat(p.a, u8, &.{ "=", use.version });
+                } else dep.req = try mem.concat(p.a, u8, &.{ "=", use.version });
                 return dep;
             },
         }
     }
 
     /// Adds what `files` name on one system or on both, unless `before` has it already.
-    fn depend(p: *Provider, member: Member, deps: *std.ArrayList(m.Dep), files: []const S, enabled: []const S, kind: @FieldType(m.Dep, "kind"), before: []const m.Dep) !bool {
+    fn depend(
+        p: *Provider,
+        member: Member,
+        deps: *ArrayList(m.Dep),
+        files: []const S,
+        enabled: []const S,
+        kind: @FieldType(m.Dep, "kind"),
+        before: []const m.Dep,
+    ) !bool {
         const a = p.a;
         const two = kind != .build and !eq(p.opts.host, p.opts.target);
         var results: [2]references.Result = @splat(.{});
         const triples = [2]S{ if (kind == .build) p.opts.host else p.opts.target, p.opts.host };
         const sides = [2]cfg.Side{ if (kind == .build) .host else .target, .host };
-        for (results[0..if (two) 2 else 1], triples[0..if (two) 2 else 1], sides[0..if (two) 2 else 1]) |*result, triple, side| {
-            const flags = try std.mem.concat(a, S, &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} });
-            result.* = try references.of(a, p.c.io, .{ .dirs = &.{try std.Io.Dir.cwd().realPathFileAlloc(p.c.io, member.dir, a)}, .workspace = p.workspace }, member.dir, files, flags);
+        for (results[0..if (two)
+            2
+        else
+            1], triples[0..if (two) 2 else 1], sides[0..if (two) 2 else 1]) |*result, triple, side|
+        {
+            const flags = try mem.concat(
+                a,
+                S,
+                &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} },
+            );
+            result.* = try references.of(
+                a,
+                p.c.io,
+                .{ .dirs = &.{try cwd().realPathFileAlloc(p.c.io, member.dir, a)}, .workspace = p.workspace },
+                member.dir,
+                files,
+                flags,
+            );
         }
-        for (results, triples, 0..) |result, triple, i| for (result.names.keys(), result.names.values()) |name, place| {
-            const other = two and results[1 - i].names.contains(name);
-            if (other and i == 1) continue;
-            const candidate = p.visible.get(name) orelse continue;
-            if (candidate == .member and eq(candidate.member.dir, member.dir)) continue;
-            var dep = try p.dependency(name, candidate);
-            if (candidate == .member) _ = try p.named.getOrPutValue(a, try std.fmt.allocPrint(a, "{s} -> {s}", .{ member.name, candidate.member.name }), place);
-            dep.kind = kind;
-            if (two and !other) dep.target = triple;
-            for (before) |x| {
-                if (eq(x.name, dep.name) and (x.target == null or (dep.target != null and eq(x.target.?, dep.target.?)))) break;
-            } else try deps.append(a, dep);
-        };
+        for (results, triples, 0..) |result, triple, i| {
+            for (result.names.keys(), result.names.values()) |name, place| {
+                const other = two and results[1 - i].names.contains(name);
+                if (other and i == 1) continue;
+                const candidate = p.visible.get(name) orelse continue;
+                if (candidate == .member and eq(candidate.member.dir, member.dir)) continue;
+                var dep = try p.dependency(name, candidate);
+                if (candidate == .member) {
+                    _ = try p.named.getOrPutValue(
+                        a,
+                        try fmt.allocPrint(a, "{s} -> {s}", .{ member.name, candidate.member.name }),
+                        place,
+                    );
+                }
+                dep.kind = kind;
+                if (two and !other) dep.target = triple;
+                for (before) |x| {
+                    if (eq(x.name, dep.name) and
+                        (x.target == null or (dep.target != null and eq(x.target.?, dep.target.?))))
+                    {
+                        break;
+                    }
+                } else try deps.append(a, dep);
+            }
+        }
         return results[0].proc_macro;
     }
 
@@ -308,18 +383,18 @@ pub const Provider = struct {
         if (targets.len == 0) return error.MissingLibraryTarget;
         const package_edition = p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
         try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
-        var features: std.ArrayList(m.Feature) = .empty;
-        var enabled: std.ArrayList(S) = .empty;
+        var features: ArrayList(m.Feature) = .empty;
+        var enabled: ArrayList(S) = .empty;
         if (p.on.get(member.dir)) |on| {
             try features.append(a, .{ .name = "default", .values = on.keys() });
             for (on.keys()) |name| {
                 if (!eq(name, "default")) try features.append(a, .{ .name = name, .values = &.{} });
-                try enabled.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{name}));
+                try enabled.append(a, try fmt.allocPrint(a, "feature=\"{s}\"", .{name}));
             }
         }
-        var code: std.ArrayList(S) = .empty;
-        var tested: std.ArrayList(S) = .empty;
-        var deps: std.ArrayList(m.Dep) = .empty;
+        var code: ArrayList(S) = .empty;
+        var tested: ArrayList(S) = .empty;
+        var deps: ArrayList(m.Dep) = .empty;
         for (targets) |*t| {
             t.edition = p.edition(member, t.path);
             if (t.kind == .build) {
@@ -332,10 +407,16 @@ pub const Provider = struct {
         if (tested.items.len == 0) return error.MissingLibraryTarget;
         const first = deps.items.len;
         const macros = try p.depend(member, &deps, code.items, enabled.items, .normal, &.{});
-        if (macros) for (targets) |*t| if (t.kind == .lib) {
-            t.kind = .proc_macro;
-        };
-        if (root and p.opts.testing) _ = try p.depend(member, &deps, tested.items, enabled.items, .dev, try a.dupe(m.Dep, deps.items[first..]));
+        if (macros) {
+            for (targets) |*t| {
+                if (t.kind == .lib) {
+                    t.kind = .proc_macro;
+                }
+            }
+        }
+        if (root and p.opts.testing) {
+            _ = try p.depend(member, &deps, tested.items, enabled.items, .dev, try a.dupe(m.Dep, deps.items[first..]));
+        }
         const known = p.factsOf(member);
         var out: m.Package = .{
             .dir = member.dir,
@@ -370,13 +451,13 @@ pub const Provider = struct {
 
     /// The cycle "a -> b -> a", then where each names the next.
     fn places(p: *Provider, cycle: S) !S {
-        var out: std.Io.Writer.Allocating = .init(p.a);
+        var out: Io.Writer.Allocating = .init(p.a);
         const w = &out.writer;
         w.writeAll(cycle) catch return error.OutOfMemory;
-        var names = std.mem.splitSequence(u8, cycle, " -> ");
+        var names = mem.splitSequence(u8, cycle, " -> ");
         var from = names.first();
         while (names.next()) |to| : (from = to) {
-            const at = p.named.get(try std.fmt.allocPrint(p.a, "{s} -> {s}", .{ from, to })) orelse continue;
+            const at = p.named.get(try fmt.allocPrint(p.a, "{s} -> {s}", .{ from, to })) orelse continue;
             w.print("\n{s} uses {s} at {f}", .{ from, to, at }) catch return error.OutOfMemory;
         }
         return out.written();
@@ -386,10 +467,13 @@ pub const Provider = struct {
         if (p.by_dir.get(dir)) |member| return p.package(member, false);
         return p.c.local(dir);
     }
+
     pub fn prepare(_: *Provider, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
+
     pub fn records(p: *Provider, name: S) ![]const Record {
         return p.vendor.records(name);
     }
+
     pub fn registry(p: *Provider, name: S, r: Record) !m.Package {
         return p.vendor.registry(name, r);
     }
@@ -398,26 +482,43 @@ pub const Provider = struct {
 pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![]const units.Unit {
     c.project_root = l.root;
     c.options = opts;
-    if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) c.note = "note: project.bl takes precedence over Cargo.toml at the project root";
+    if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) {
+        c.note = "note: project.bl takes precedence over Cargo.toml at the project root";
+    }
     var provider: Provider = try .init(a, c, l.root);
     for (provider.project.file.uses) |use| {
-        if (std.mem.startsWith(u8, use.version, "github:") or std.mem.startsWith(u8, use.version, "path:")) continue;
+        if (mem.startsWith(u8, use.version, "github:") or mem.startsWith(u8, use.version, "path:")) continue;
         _ = @import("semver.zig").Version.parse(use.version) catch {
             const newest = try provider.vendor.newest(use.name, use.version);
-            c.clash = try std.fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{ use.name, use.version, if (newest != null) ", try " else "", newest orelse "" });
+            c.clash = try fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{
+                use.name,                             use.version,
+                if (newest != null) ", try " else "", newest orelse "",
+            });
             return error.ExpectedExactVersion;
         };
     }
     if (eq(l.dir, l.root)) {
         const older = provider.project.file.older;
-        for (older) |x| if (provider.project.find(x.package) == null) {
-            c.clash = try std.fmt.allocPrint(a, "older names {s}, and no package has that name: take it out of project.bl", .{x.package});
-            return error.UnknownProjectPackage;
-        };
-        if (older.len != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages are not today's Blaze yet: `older` in project.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older.len, provider.project.members.len });
+        for (older) |x| {
+            if (provider.project.find(x.package) == null) {
+                c.clash = try fmt.allocPrint(
+                    a,
+                    "older names {s}, and no package has that name: take it out of project.bl",
+                    .{x.package},
+                );
+                return error.UnknownProjectPackage;
+            }
+        }
+        if (older.len != 0) {
+            c.note = try fmt.allocPrint(
+                a,
+                "{s}{s}note: {d} of {d} packages are not today's Blaze yet: `older` in project.bl.",
+                .{ c.note, if (c.note.len == 0) "" else "\n", older.len, provider.project.members.len },
+            );
+        }
     }
     const chosen = try l.selected(a, provider.project.members);
-    var external: std.ArrayList(m.Package) = .empty;
+    var external: ArrayList(m.Package) = .empty;
     const result = try resolve(&provider, l, chosen, opts, write, &external);
     // What the package there pins, its own project checks.
     if (generated(provider.project) != null) return result;
@@ -445,20 +546,43 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
 
 /// The first package that a project which the compiler wrote names where it lies.
 fn generated(p: Project) ?S {
-    for (p.file.uses) |use| if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
+    for (p.file.uses) |use| if (mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
     return null;
 }
 
-fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Options, write: bool, external: *std.ArrayList(m.Package)) ![]const units.Unit {
+fn resolve(
+    provider: *Provider,
+    l: Location,
+    chosen: []const Member,
+    opts: m.Options,
+    write: bool,
+    external: *ArrayList(m.Package),
+) ![]const units.Unit {
     const a = provider.a;
     const c = provider.c;
     try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
-    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root);
-    const nodes = graph.resolve(a, provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
-        if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
-            c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
+    const lock = if (write)
+        try graph.readLock(a, c.io, l.root)
+    else
+        try @import("project_lock.zig").preferences(
+            a,
+            c.io,
+            if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root,
+        );
+    const nodes = graph.resolve(a, provider, .{
+        .roots = roots,
+        .opts = opts,
+        .clash = &c.clash,
+        .lock = lock,
+    }) catch |err| {
+        if (!write and
+            (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
+            c.clash = try fmt.allocPrint(a, "{s}run blaze lock {s}", .{
+                if (c.clash.len == 0) "" else try mem.concat(a, u8, &.{ c.clash, "\n" }),
+                l.root,
+            });
         return err;
     };
     c.clash = "";
@@ -493,7 +617,7 @@ test "rust.package project reaches two of three members and prints a cycle" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = t.io;
@@ -504,7 +628,10 @@ test "rust.package project reaches two of three members and prints a cycle" {
         \\uses: (absent: "1.0.0"), packages: ("math-core": (features: ["wide"]))
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "unreadable as a Cargo manifest" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/package.bl", .data = "features: (wide: [\"deep\"], deep: [])" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "modules/math-core/package.bl",
+        .data = "features: (wide: [\"deep\"], deep: [])",
+    });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/main.bl", .data = "use math_core::add; fn main() { add(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "unused/lib.bl", .data = "use absent::broken;" });
@@ -524,30 +651,42 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
-    try t.expect(std.mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
-    try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
+    try t.expect(mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
+    try t.expect(mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
+    try t.expect(mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 
 test "rust.package project reads folders of Rust packages with names, features, tests, scripts and macros" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = t.io;
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_][2]S{
-        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"])), older: (\"2026.11\": [\"json\"])" },
-        .{ "packages/json/package.bl", "features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
-        .{ "packages/json/src/lib.bl", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
+        .{
+            "project.bl",
+            "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"])), older: (\"2026.11\": [\"json\"])",
+        },
+        .{
+            "packages/json/package.bl",
+            "features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]",
+        },
+        .{
+            "packages/json/src/lib.bl",
+            "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }",
+        },
         .{ "packages/core/package.bl", "features: (wide: [])" },
         .{ "packages/core/src/lib.bl", "pub fn y() { core::mem::drop(1); }" },
         .{ "packages/slow/src/lib.rs", "" },
         .{ "packages/bench/src/lib.bl", "use json::y; use derive::Row;" },
-        .{ "packages/derive/src/lib.rs", "#[proc_macro_derive(Row)] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
+        .{
+            "packages/derive/src/lib.rs",
+            "#[proc_macro_derive(Row)] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+        },
         .{ "packages/derive/build.rs", "fn main() { slow::run(); }" },
         .{ "packages/run/src/main.rs", "fn main() { run::go(); top_json::y(); }" },
         .{ "packages/run/src/lib.rs", "pub fn go() {}" },
@@ -557,10 +696,23 @@ test "rust.package project reads folders of Rust packages with names, features, 
         try tmp.dir.createDirPath(io, path.dirname(x[0]) orelse ".");
         try tmp.dir.writeFile(io, .{ .sub_path = x[0], .data = x[1] });
     }
-    const Want = struct { crate: S, kind: @FieldType(m.Target, "kind"), edition: m.Edition, features: []const S = &.{}, uses: []const S = &.{}, harness: bool = false };
+    const Want = struct {
+        crate: S,
+        kind: @FieldType(m.Target, "kind"),
+        edition: m.Edition,
+        features: []const S = &.{},
+        uses: []const S = &.{},
+        harness: bool = false,
+    };
     const check = struct {
         fn check(units_: []const units.Unit, want: []const Want) !void {
-            errdefer for (units_) |u| std.debug.print("{s} {s} harness={} {any}\n", .{ u.crate_name, @tagName(u.target.kind), u.harness, u.edition });
+            errdefer for (units_) |u|
+                std.debug.print("{s} {s} harness={} {any}\n", .{
+                    u.crate_name,
+                    @tagName(u.target.kind),
+                    u.harness,
+                    u.edition,
+                });
             try t.expectEqual(want.len, units_.len);
             for (want) |w| {
                 const u = for (units_) |u| {
@@ -602,9 +754,22 @@ test "rust.package project reads folders of Rust packages with names, features, 
         .{ .crate = "build_script_build", .kind = .build, .edition = .rust2024, .uses = &.{"slow"} },
         .{ .crate = "top_derive", .kind = .proc_macro, .edition = .rust2024 },
         .{ .crate = "top_core", .kind = .lib, .edition = .blaze2027, .features = &.{"wide"} },
-        .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{ "fast", "for-tests" }, .uses = &.{"top_core"} },
+        .{
+            .crate = "top_json",
+            .kind = .lib,
+            .edition = .blaze,
+            .features = &.{ "fast", "for-tests" },
+            .uses = &.{"top_core"},
+        },
         .{ .crate = "top_bench", .kind = .lib, .edition = .blaze2027, .uses = &.{ "json", "derive" } },
-        .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{ "top_core", "bench" }, .harness = true },
+        .{
+            .crate = "top_json",
+            .kind = .lib,
+            .edition = .blaze,
+            .features = &.{"fast"},
+            .uses = &.{ "top_core", "bench" },
+            .harness = true,
+        },
     });
     opts.testing = false;
     opts.features = &.{"absent"};
@@ -616,14 +781,17 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = t.io;
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     try tmp.dir.createDirPath(io, "vendor/rusty/src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/rusty/Cargo.toml", .data = "[package]\nname='rusty'\nversion='1.2.3'\nedition='2021'\n[features]\ndefault=['slow']\nslow=[]\nfast=[]\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vendor/rusty/Cargo.toml",
+        .data = "[package]\nname='rusty'\nversion='1.2.3'\nedition='2021'\n[features]\ndefault=['slow']\nslow=[]\nfast=[]\n",
+    });
     const lib = "vendor/rusty/src/lib.rs";
     try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "pub fn run() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "fn main() { rusty::run(); }" });
@@ -631,7 +799,7 @@ test "rust.package project locks a vendored Cargo crate only on request" {
         \\uses: (rusty: "^1")
     });
     try t.expectError(error.ExpectedExactVersion, graph.plan(a, &cache, root, .own));
-    try t.expect(std.mem.find(u8, cache.clash, "1.2.3") != null);
+    try t.expect(mem.find(u8, cache.clash, "1.2.3") != null);
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
         \\uses: (rusty: (version: "1.2.3", features: ["fast"], default_features: false))
     });
@@ -642,7 +810,10 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     try t.expectEqual(m.Edition.rust2021, result[0].edition);
     try t.expectEqual(1, result[0].features.len);
     try t.expectEqualStrings("fast", result[0].features[0]);
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "#[cfg(test)] mod tests { use rusty::run; } fn main() {}" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.bl",
+        .data = "#[cfg(test)] mod tests { use rusty::run; } fn main() {}",
+    });
     try updateLock(a, &cache, root);
     try t.expectEqual(1, (try graph.plan(a, &cache, root, .own)).len);
     var tests: m.Options = .own;
@@ -657,22 +828,31 @@ test "rust.package project locks a vendored Cargo crate only on request" {
 
 test "rust.package only a project's own packages may name its files, and none that was fetched" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = t.io;
     const commit: S = &@as([40]u8, @splat('a'));
-    for ([_][2]S{ .{ "vendor/rusty-1.2.3", "1.2.3" }, .{ try std.mem.concat(a, u8, &.{ "vendor/rusty-", commit }), try std.mem.concat(a, u8, &.{ "github:owner/rusty@", commit }) } }) |from| {
+    for ([_][2]S{
+        .{ "vendor/rusty-1.2.3", "1.2.3" },
+        .{
+            try mem.concat(a, u8, &.{ "vendor/rusty-", commit }),
+            try mem.concat(a, u8, &.{ "github:owner/rusty@", commit }),
+        },
+    }) |from| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(io, ".", a);
         var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
         try tmp.dir.createDirPath(io, try path.join(a, &.{ from[0], "src" }));
         for ([_][2]S{
-            .{ try path.join(a, &.{ from[0], "Cargo.toml" }), "[package]\nname='rusty'\nversion='1.2.3'\nedition='2021'\n" },
+            .{
+                try path.join(a, &.{ from[0], "Cargo.toml" }),
+                "[package]\nname='rusty'\nversion='1.2.3'\nedition='2021'\n",
+            },
             .{ try path.join(a, &.{ from[0], "src/lib.rs" }), "pub fn run() {}" },
             .{ "main.bl", "fn main() { rusty::run(); }" },
-            .{ "project.bl", try std.mem.concat(a, u8, &.{ "uses: (rusty: \"", from[1], "\")" }) },
+            .{ "project.bl", try mem.concat(a, u8, &.{ "uses: (rusty: \"", from[1], "\")" }) },
         }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
         errdefer std.debug.print("{s}: {s}\n", .{ from[1], cache.clash });
         try updateLock(a, &cache, root);

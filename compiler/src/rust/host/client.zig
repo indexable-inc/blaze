@@ -34,14 +34,17 @@ fn reserve(buf: Buffer, n: usize) callconv(.c) Buffer {
     }
     return next;
 }
+
 fn drop(buf: Buffer) callconv(.c) void {
     std.c.free(buf.data);
 }
-fn buffer(bytes: []const u8) Buffer {
+
+fn buffer(bytes: S) Buffer {
     const data: [*]u8 = @ptrCast(std.c.malloc(bytes.len) orelse fail(error.OutOfMemory));
     @memcpy(data[0..bytes.len], bytes);
     return .{ .data = data, .len = bytes.len, .capacity = bytes.len, .reserve = reserve, .drop = drop };
 }
+
 fn dispatch(state: *State, request: Buffer) callconv(.c) Buffer {
     defer request.drop(request);
     const bytes = request.data[0..request.len];
@@ -61,7 +64,11 @@ pub fn expand(server: *Server, client: Client, scratch: []u8, globals: [3]b.Span
     var w = b.Writer{ .rest = scratch };
     for (globals) |span| try w.handle(span);
     for (inputs) |id| try w.handle(id);
-    const result = client.run(.{ .input = buffer(scratch[0 .. scratch.len - w.rest.len]), .dispatch = .{ .call = dispatch, .env = &state }, .force_show_panics = true });
+    const result = client.run(.{
+        .input = buffer(scratch[0 .. scratch.len - w.rest.len]),
+        .dispatch = .{ .call = dispatch, .env = &state },
+        .force_show_panics = true,
+    });
     defer result.drop(result);
     var r = b.Reader{ .rest = result.data[0..result.len] };
     if (state.failed) |err| return .{ .failed = err };

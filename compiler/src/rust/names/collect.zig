@@ -14,6 +14,9 @@ const Place = defs.Place;
 const Symbol = ids.Symbol;
 const List = std.ArrayList;
 const Vis = defs.Visibility;
+const imports = @import("imports.zig");
+const recursion = @import("../recursion.zig");
+const mem = std.mem;
 const Context = struct {
     parent: Def,
     scope: Def,
@@ -32,7 +35,7 @@ const Pending = struct {
     ctx: Context,
     place: Place,
     segments: []const Symbol,
-    start: @import("imports.zig").Start,
+    start: imports.Start,
     /// What the path means, if that is known. The call waits for another reason: a builtin reads what
     /// another call is still to declare, as `global_asm!(m!())` does, or the walk is `deep`.
     target: ?Def = null,
@@ -93,22 +96,24 @@ fn settle(w: *Walk) anyerror!void {
         try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     }
     for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
-    try @import("builtin/attributes.zig").finish(c);
+    try builtin_attrs.finish(c);
     try proc.judge(c);
-    for (w.pending.items) |opt| if (opt) |call| {
-        if (call.target) |d| {
-            const saved = c.current.parent;
-            defer c.current.parent = saved;
-            try c.reopen(call.snapshot);
-            _ = try checked(c, d, call.place, bang(c, call.place).args, call.ctx.scope);
-            continue;
+    for (w.pending.items) |opt| {
+        if (opt) |call| {
+            if (call.target) |d| {
+                const saved = c.current.parent;
+                defer c.current.parent = saved;
+                try c.reopen(call.snapshot);
+                _ = try checked(c, d, call.place, bang(c, call.place).args, call.ctx.scope);
+                continue;
+            }
+            // The body walk knows more, and reports what it cannot find.
+            if (w.statement(call.ctx)) continue;
+            const x = bang(c, call.place);
+            try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
+            try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
         }
-        // The body walk knows more, and reports what it cannot find.
-        if (w.statement(call.ctx)) continue;
-        const x = bang(c, call.place);
-        try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
-        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
-    };
+    }
 }
 
 /// Wait for ordinary imports and expansions. Decide the whole batch before
@@ -134,12 +139,14 @@ fn discover(w: *Walk, discovered: *List(Pending)) !bool {
         // An already resolved builtin can still be waiting for an argument.
         // Give it one final pass with the settled module names.
         var again = false;
-        for (w.pending.items) |*slot| if (slot.*) |*call| {
-            if (call.target != null and !call.eager_discovery) {
-                call.eager_discovery = true;
-                again = true;
+        for (w.pending.items) |*slot| {
+            if (slot.*) |*call| {
+                if (call.target != null and !call.eager_discovery) {
+                    call.eager_discovery = true;
+                    again = true;
+                }
             }
-        };
+        }
         return again;
     }
     if (w.boundary == Def.none) c.invalidateFound();
@@ -153,9 +160,11 @@ fn solve(w: *Walk) anyerror!void {
         try w.reexport();
         try c.table.solve();
         if (w.prelude) |at| {
-            if (c.table.imported(at)) |r| if (r.res == .def) {
-                c.table.prelude = r.res.def;
-            };
+            if (c.table.imported(at)) |r| {
+                if (r.res == .def) {
+                    c.table.prelude = r.res.def;
+                }
+            }
         }
         var progress = false;
         const n = w.pending.items.len;
@@ -185,7 +194,9 @@ fn solve(w: *Walk) anyerror!void {
         if (progress) continue;
         // Bound chains of mutually guarded declarations like recursive macro calls.
         if (guard_rounds == 128) {
-            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "item that waits for a name");
+            for (w.guarded.items) |slot| {
+                if (slot) |g| try c.fault(g.place, .recursion_limit, "item that waits for a name");
+            }
             w.guarded.clearRetainingCapacity();
             break;
         }
@@ -204,6 +215,7 @@ fn solve(w: *Walk) anyerror!void {
         if (!progress) break;
     }
 }
+
 pub const localSite = lexical.localSite;
 
 pub fn declaration(tag: tree.Tag) bool {
@@ -230,9 +242,11 @@ fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u
         .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
-            if (included == null) if (c.texts.get(source)) |x| {
-                included = x.file;
-            };
+            if (included == null) {
+                if (c.texts.get(source)) |x| {
+                    included = x.file;
+                }
+            }
             source = call.buffer;
         },
     };
@@ -247,12 +261,15 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
     const from = written(c, buf);
-    if (from.depth > @import("../recursion.zig").ofCrate(c)) {
+    if (from.depth > recursion.ofCrate(c)) {
         try c.fault(at, .recursion_limit, "block item expansion");
         return owner;
     }
     const outer = c.scope(owner);
-    const d = try c.add(.{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } }, .{});
+    const d = try c.add(
+        .{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } },
+        .{},
+    );
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
@@ -267,7 +284,14 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
 /// Adds a function to a module, or to an impl in one, of a crate that is done, for `splice.zig`.
 pub fn late(c: *Crate, parent: Def, at: Place) !void {
     var w: Walk = .{ .c = c };
-    try w.item(.{ .parent = parent, .scope = if (c.row(parent).kind == .impl) c.row(parent).parent else parent, .dir = Dir.root(c.options.file) }, at);
+    try w.item(
+        .{
+            .parent = parent,
+            .scope = if (c.row(parent).kind == .impl) c.row(parent).parent else parent,
+            .dir = Dir.root(c.options.file),
+        },
+        at,
+    );
     if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return error.NotSpliced;
 }
 
@@ -302,39 +326,52 @@ const Walk = struct {
             if (w.c.options.again and w.c.owners.get(p) == null) try w.c.stops.put(w.c.a, p, before);
         }
     }
+
     fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
         const t = w.c.ast(b);
-        const attributes = @import("builtin/attributes.zig");
+        const attributes = builtin_attrs;
         for (t.list(l)) |n| switch (t.tag(n)) {
             .item_use => try attributes.noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree }),
-            .item_extern_crate => if (ctx.scope == w.c.table.root) try attributes.noteCrate(w.c, w.c.symbol(.{ .buffer = b, .node = n }, t.as(.item_extern_crate, n).name)),
+            .item_extern_crate => if (ctx.scope == w.c.table.root)
+                try attributes.noteCrate(
+                    w.c,
+                    w.c.symbol(.{ .buffer = b, .node = n }, t.as(.item_extern_crate, n).name),
+                ),
             else => {},
         };
     }
+
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         try w.noteImports(ctx, b, l);
         for (0..l.len) |i| {
             const n = w.c.ast(b).list(l)[i];
             const tag = w.c.ast(b).tag(n);
-            if (declaration(tag) or tag == .stmt_macro or tag == .item_macro_call) try w.item(ctx, .{ .buffer = b, .node = n });
+            if (declaration(tag) or tag == .stmt_macro or tag == .item_macro_call) {
+                try w.item(ctx, .{ .buffer = b, .node = n });
+            }
         }
     }
+
     /// Calls right in the block of a body expand to statements.
     fn statement(w: *const Walk, ctx: Context) bool {
         return w.boundary != Def.none and ctx.parent == w.boundary;
     }
+
     /// Who sees every field sees the function that takes them. An import passes over it for others.
     fn constructorVisibility(w: *Walk, ctor: Def) Vis {
         const c = w.c;
         const all = c.rows.slice();
         const parent = all.items(.parent)[ctor.index];
         var vis = all.items(.vis)[ctor.index];
-        for (all.items(.kind)[ctor.index + 1 ..], all.items(.parent)[ctor.index + 1 ..], all.items(.vis)[ctor.index + 1 ..]) |kind, of, own| {
+        for (all.items(.kind)[ctor.index +
+            1 ..], all.items(.parent)[ctor.index + 1 ..], all.items(.vis)[ctor.index + 1 ..]) |kind, of, own|
+        {
             if (kind == .field and of == parent and c.table.wider(vis, own)) vis = own;
         }
         all.items(.vis)[ctor.index] = vis;
         return vis;
     }
+
     fn visibility(w: *Walk, ctx: Context, p: Place, n: tree.Index) !Vis {
         const c = w.c;
         // An item in a block is private to the module around the block.
@@ -345,7 +382,8 @@ const Walk = struct {
             .public => return .public,
             .crate => return .{ .restricted = c.table.root },
             .self => return .{ .restricted = module },
-            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
+            .super => if (module != c.table.root)
+                return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
                 const r = try c.resolvePath(ctx.parent, at, c.useStart(at), .types, null, false);
@@ -362,16 +400,19 @@ const Walk = struct {
                     return around;
                 }
                 var outer = module;
-                while (outer != r.res.def) : (outer = c.column(outer, .parent)) if (outer == c.table.root) {
-                    try c.fault(at, .unrelated_module, name);
-                    return around;
-                };
+                while (outer != r.res.def) : (outer = c.column(outer, .parent)) {
+                    if (outer == c.table.root) {
+                        try c.fault(at, .unrelated_module, name);
+                        return around;
+                    }
+                }
                 return .{ .restricted = outer };
             },
         }
         try c.fault(p, .private, "invalid visibility");
         return .{ .restricted = module };
     }
+
     /// Nothing is left that could define a missing name, so the items that wait for one go on
     /// without it. True when there were some.
     fn release(w: *Walk) !bool {
@@ -389,9 +430,11 @@ const Walk = struct {
         }
         return any;
     }
+
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
         return w.itemIn(ctx, p, false);
     }
+
     fn itemIn(w: *Walk, ctx: Context, p: Place, last: bool) anyerror!void {
         const c = w.c;
         if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
@@ -416,7 +459,10 @@ const Walk = struct {
         var verdict: Verdict = .now;
         const runner = node == .item_fn and node.item_fn.flags.runner;
         const enabled = !runner or builtin_attrs.testing(c);
-        var m = (if (enabled) try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) else null) orelse switch (verdict) {
+        var m = (if (enabled)
+            try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last)
+        else
+            null) orelse switch (verdict) {
             .now => {
                 if (c.options.again) try c.left.append(c.a, p);
                 return c.inactive.put(c.work, p, {});
@@ -431,11 +477,24 @@ const Walk = struct {
                 try c.inactive.put(c.work, p, {});
                 const x = found orelse return;
                 if (x.derives) |places| {
-                    try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
+                    try w.replaced.append(c.work, .{
+                        .snapshot = c.current,
+                        .scope = ctx.scope,
+                        .place = p,
+                        .places = places,
+                        .by = x.call.at,
+                    });
                 }
                 if (x.call.args == null) {
                     const input = x.call.input;
-                    const tokens = lexical.rules(c, x.call.macro, input.view, input.first, input.last, x.call.at) catch |err| return rejected(c, x.call.macro, x.call.at, err);
+                    const tokens = lexical.rules(
+                        c,
+                        x.call.macro,
+                        input.view,
+                        input.first,
+                        input.last,
+                        x.call.at,
+                    ) catch |err| return rejected(c, x.call.macro, x.call.at, err);
                     return w.output(ctx, x.call.at, tokens);
                 }
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
@@ -443,16 +502,18 @@ const Walk = struct {
                 return;
             },
         };
-        for (m.places) |at| if (c.proc(at)) |tokens| {
-            try w.output(ctx, at, tokens);
-            if (c.provided.get(at).?.derive_helpers != null) continue;
-            const tr = c.ast(at.buffer);
-            if (tr.tag(at.node) == .attr) {
-                const attr = tr.as(.attr, at.node);
-                const s = c.view(at.buffer).word(@backingInt(tr.token(attr.path)));
-                if (!std.mem.eql(u8, s, "derive") and !std.mem.eql(u8, s, "derive_const")) return;
+        for (m.places) |at| {
+            if (c.proc(at)) |tokens| {
+                try w.output(ctx, at, tokens);
+                if (c.provided.get(at).?.derive_helpers != null) continue;
+                const tr = c.ast(at.buffer);
+                if (tr.tag(at.node) == .attr) {
+                    const attr = tr.as(.attr, at.node);
+                    const s = c.view(at.buffer).word(@backingInt(tr.token(attr.path)));
+                    if (!mem.eql(u8, s, "derive") and !mem.eql(u8, s, "derive_const")) return;
+                }
             }
-        };
+        }
         const parent = c.row(ctx.parent);
         if (runner) try builtin_attrs.registerTest(c, p, .@"test");
         const assoc = parent.kind == .impl or parent.kind == .trait;
@@ -500,14 +561,27 @@ const Walk = struct {
                 if (w.statement(ctx) and c.path(.{ .buffer = p.buffer, .node = x.path }) != null) return;
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
-                const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.work.alloc(Symbol, path.segments.len));
-                var call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .start = c.start(.{ .buffer = p.buffer, .node = x.path }) };
+                const seg = c.segments(
+                    .{ .buffer = p.buffer, .node = x.path },
+                    try c.work.alloc(Symbol, path.segments.len),
+                );
+                var call: Pending = .{
+                    .snapshot = c.current,
+                    .ctx = ctx,
+                    .place = p,
+                    .segments = seg,
+                    .start = c.start(.{ .buffer = p.buffer, .node = x.path }),
+                };
                 if (seg.len == 1 and call.start == .scope and !isOpaque(c, p, x.path)) {
                     call.target = w.lookup(seg[0]) orelse
                         (if (w.around) |body| body.localMacro(p, x.path) else null) orelse
                         // A late block starts after the module's textual scope closed.
                         if (w.boundary != Def.none) c.textual(w.boundary, seg[0]) else null;
-                    if (ctx.depth >= deep) call.ctx.depth = 0 else if (call.target) |d| if (try w.expand(call, d)) return;
+                    if (ctx.depth >= deep) {
+                        call.ctx.depth = 0;
+                    } else if (call.target) |d| {
+                        if (try w.expand(call, d)) return;
+                    }
                 }
                 c.current.end += 1;
                 return w.pending.append(c.work, call);
@@ -523,21 +597,31 @@ const Walk = struct {
             if (x.inline_ == .inline_) {
                 // Other threads read what the modules in it lie in. An edited body names no file, and has no `files`.
                 const names = if (c.splice == null) c.files.texts.allocator() else c.work;
-                const child = ctx.dir.child(c.a, names, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
+                const child = ctx.dir.child(c.a, names, c.text(name), m.path, true, c.options.read) catch |err|
+                    return c.fault(p, .missing_file, @errorName(err));
                 sub.dir = child.dir;
                 module_items = x.items;
             } else {
                 // The file is no part of what was edited.
                 if (c.splice != null) return error.NotSpliced;
-                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return if (reach.why(err)) |why| c.fault(p, .refused_file, why) else c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err|
+                    return if (reach.why(err)) |why|
+                        c.fault(p, .refused_file, why)
+                    else
+                        c.fault(
+                            p,
+                            if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file,
+                            @errorName(err),
+                        );
                 sub.dir = loaded.child.dir;
-                const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
+                const file = try c.source(loaded.parsed catch |err|
+                    return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.work, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
                 m.no_implicit_prelude = m.no_implicit_prelude or inner.no_implicit_prelude;
                 if (inner.stability != .inherited) m.stability = inner.stability;
-                if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
+                if (inner.places.len != 0) m.places = try mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
                 module_root = file;
                 module_buf = file.buffer;
                 module_items = root.items;
@@ -554,26 +638,43 @@ const Walk = struct {
         switch (kind) {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
-                if (kind != .module) c.table.associated(d) else c.table.modules.getPtr(d).?.bare = m.no_implicit_prelude;
+                if (kind != .module) {
+                    c.table.associated(d);
+                } else {
+                    c.table.modules.getPtr(d).?.bare = m.no_implicit_prelude;
+                }
                 try w.define(scope, .types, bound, d, vis, p);
             },
-            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try w.define(scope, .types, bound, d, vis, p),
+            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try w.define(
+                scope,
+                .types,
+                bound,
+                d,
+                vis,
+                p,
+            ),
             .fn_, .static, .const_ => {
                 try w.define(scope, .values, bound, d, vis, p);
                 // Other crates import and call it by this name. What a call becomes is not known here.
-                if (kind == .fn_) if (m.procedural) |as| {
-                    if (try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false))
-                        c.macros.refused_proc = true;
-                    try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
-                    try w.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis, p);
-                };
+                if (kind == .fn_) {
+                    if (m.procedural) |as| {
+                        if (try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false))
+                            c.macros.refused_proc = true;
+                        try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
+                        try w.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis, p);
+                    }
+                }
             },
-            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try w.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis, p),
+            .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait)
+                try w.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis, p),
             .param_lifetime, .param_const, .param_type => {
                 if (kind == .param_lifetime and reserved(c.text(name))) try c.fault(p, .lifetime_name, c.text(name));
                 // The lifetimes of the item around are `late.Walk.unshadowed`'s.
                 if (kind != .param_lifetime) switch (parent.kind) {
-                    .assoc_fn, .assoc_type, .assoc_const => if (c.params.get(.{ .owner = parent.parent, .name = name })) |around| {
+                    .assoc_fn, .assoc_type, .assoc_const => if (c.params.get(.{
+                        .owner = parent.parent,
+                        .name = name,
+                    })) |around| {
                         if (oneName(c, around, p)) try c.fault(p, .duplicate, c.text(name));
                     },
                     else => {},
@@ -586,7 +687,8 @@ const Walk = struct {
                 // Keep the binding for recovery, including when it shadows a prelude macro.
                 _ = try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false);
                 if (m.builtin == null) {
-                    const attr = node == .item_macro_rules and lexical.hasAttribute(c.view(p.buffer), node.item_macro_rules.body);
+                    const attr = node == .item_macro_rules and
+                        lexical.hasAttribute(c.view(p.buffer), node.item_macro_rules.body);
                     if (attr) try lexical.requireAttribute(c, p);
                     try c.table.sorts.put(c.table.a, d, if (attr) .both else .call);
                 }
@@ -624,19 +726,27 @@ const Walk = struct {
                     };
                     try c.table.macro_imports.put(c.work, sym, r.def);
                 }
-                if (m.macro_use) for (c.table.names(target)) |key| {
-                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.macro_imports.put(c.work, key.name, r.def);
-                };
+                if (m.macro_use) {
+                    for (c.table.names(target)) |key| {
+                        if (key.ns == .macros) {
+                            if (c.lookup(target, .macros, key.name)) |r| {
+                                try c.table.macro_imports.put(c.work, key.name, r.def);
+                            }
+                        }
+                    }
+                }
             },
             .item_mod => {
                 sub.scope = d;
                 const mark = w.changes.items.len;
                 try w.list(sub, module_buf, module_items);
                 if (c.options.again) try c.ends.put(c.a, d, c.current);
-                if (!m.macro_use) while (w.changes.items.len > mark) {
-                    const change = w.changes.pop().?;
-                    try c.mark(w.boundary, change.name, change.previous);
-                };
+                if (!m.macro_use) {
+                    while (w.changes.items.len > mark) {
+                        const change = w.changes.pop().?;
+                        try c.mark(w.boundary, change.name, change.previous);
+                    }
+                }
             },
             .item_impl => |x| {
                 try w.list(sub, p.buffer, x.items);
@@ -664,6 +774,7 @@ const Walk = struct {
             else => {},
         }
     }
+
     /// Gives the item at `p` its name, unless another one of the scope has it.
     fn define(w: *Walk, scope: Def, ns: defs.Namespace, name: Symbol, def: Def, vis: Vis, p: Place) !void {
         const c = w.c;
@@ -679,7 +790,18 @@ const Walk = struct {
         // Of another crate where an `extern crate` gave the name.
         if (first.owner() == c.options.id) c.issues.items[c.issues.items.len - 1].first = first;
     }
-    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, begin: @import("imports.zig").Start, depth: u32, owner: Def) anyerror!void {
+
+    fn useTree(
+        w: *Walk,
+        scope: Def,
+        p: Place,
+        vis: Vis,
+        above: Def,
+        prefix: []const Symbol,
+        begin: imports.Start,
+        depth: u32,
+        owner: Def,
+    ) anyerror!void {
         const c = w.c;
         if (depth >= 128) return c.fault(p, .recursion_limit, "nested import");
         const t = c.ast(p.buffer);
@@ -699,22 +821,45 @@ const Walk = struct {
             if (prefix.len == 0 and start == .scope) start = c.useStart(.{ .buffer = p.buffer, .node = u.prefix });
         }
         if (u.kind == .nested) {
-            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, start, depth + 1, owner);
+            for (t.list(u.children)) |n| {
+                try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, start, depth + 1, owner);
+            }
         } else {
-            var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .start = start, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
+            var request: imports.Use = .{
+                .scope = scope,
+                .root = root,
+                .path = path,
+                .start = start,
+                .glob = u.kind == .glob,
+                .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u),
+                .vis = vis,
+                .place = p,
+                .token = t.token(p.node),
+            };
             if (start == .scope and !request.glob and path.len == 1) {
                 const textual = w.lookup(path[0]);
                 if (textual) |d| request.textual = exported(c, d);
-                try w.reexports.append(c.work, .{ .snapshot = c.current, .scope = scope, .name = path[0], .use = @intCast(c.table.uses.items.len), .textual = textual });
+                try w.reexports.append(c.work, .{
+                    .snapshot = c.current,
+                    .scope = scope,
+                    .name = path[0],
+                    .use = @intCast(c.table.uses.items.len),
+                    .textual = textual,
+                });
             }
             request.declaration = owner;
             if (c.options.rust_version != null) request.route = try c.work.alloc(Def, path.len);
             try c.table.add(request);
         }
     }
-    fn exported(c: *const Crate, d: Def) @import("imports.zig").Binding {
-        return .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
+
+    fn exported(c: *const Crate, d: Def) imports.Binding {
+        return .{
+            .def = d,
+            .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root },
+        };
     }
+
     /// Gives the imports the macros that calls made since the last look.
     fn reexport(w: *Walk) !void {
         const c = w.c;
@@ -727,6 +872,7 @@ const Walk = struct {
             try c.table.emitted(r.use, exported(c, d));
         }
     }
+
     /// What an import without `as` binds, where that is not its last word.
     fn imported(w: *Walk, scope: Def, p: Place, u: @FieldType(tree.Node, "use_tree")) !?Symbol {
         if (u.kind == .glob or u.prefix == .none) return null;
@@ -737,18 +883,21 @@ const Walk = struct {
         const marked = try w.c.hygienic(scope, p, last);
         return if (marked == w.c.symbol(p, last)) null else marked;
     }
+
     pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
     }
+
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
         const tag = c.ast(p.buffer).tag(p.node);
         const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
-        if (ctx.macro_depth >= @import("../recursion.zig").ofCrate(c)) {
+        if (ctx.macro_depth >= recursion.ofCrate(c)) {
             // The body walk counts the same calls and reports the limit.
             return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
         }
-        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
+            return c.fault(p, .syntax, @errorName(err));
         if (statement_call)
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.column(ctx.parent, .kind);
@@ -762,6 +911,7 @@ const Walk = struct {
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
         try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
     }
+
     /// For the items that a call makes. The modules of an included file are beside it.
     fn made(c: *const Crate, ctx: Context, buffer: ids.Buffer) Context {
         var sub = ctx;
@@ -770,12 +920,14 @@ const Walk = struct {
         if (c.texts.get(buffer)) |file| sub.dir = Dir.root(file.file);
         return sub;
     }
+
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
         const c = w.c;
         if (c.ast(out.buffer).tag(out.node) != .block) return;
-        if (ctx.macro_depth >= @import("../recursion.zig").ofCrate(c)) return;
+        if (ctx.macro_depth >= recursion.ofCrate(c)) return;
         try w.statements(made(c, ctx, out.buffer), out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
     }
+
     /// False if the input names a macro that is not known yet.
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!bool {
         const c = w.c;
@@ -784,7 +936,11 @@ const Walk = struct {
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
         if (try c.macroPathRefused(p, x.path, d, false)) return true;
         if (c.unkeyed.expander != null and proc.of(c, d, .function)) {
-            try w.calls.append(c.work, .{ .snapshot = call.snapshot, .ctx = call.ctx, .call = try proc.function(c, d, p, x.args) });
+            try w.calls.append(c.work, .{
+                .snapshot = call.snapshot,
+                .ctx = call.ctx,
+                .call = try proc.function(c, d, p, x.args),
+            });
             return true;
         }
         const tokens = blk: {
@@ -810,18 +966,35 @@ const Walk = struct {
     }
 
     /// The call holds all it needs of `d`.
-    pub fn queueDerive(w: *Walk, d: Def, at: Place, macro: Def, site: @import("../syntax/tokens.zig").Tokens.Origin) !void {
+    pub fn queueDerive(
+        w: *Walk,
+        d: Def,
+        at: Place,
+        macro: Def,
+        site: @import("../syntax/tokens.zig").Tokens.Origin,
+    ) !void {
         const c = w.c;
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;
-            return c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(macro, .name)), @errorName(err) }));
+            return c.fault(
+                at,
+                if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap,
+                try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(macro, .name)), @errorName(err) }),
+            );
         };
         const scope = c.scope(d);
         const from = written(c, at.buffer);
         try w.calls.append(c.work, .{
             .snapshot = c.sites.items[d.index],
             .ctx = .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth },
-            .call = .{ .macro = macro, .kind = .derive, .at = at, .site = site, .context = try proc.mark(c, macro), .input = input },
+            .call = .{
+                .macro = macro,
+                .kind = .derive,
+                .at = at,
+                .site = site,
+                .context = try proc.mark(c, macro),
+                .input = input,
+            },
         });
     }
 
@@ -843,6 +1016,7 @@ const Walk = struct {
         }
     }
 };
+
 fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
     if (c.unkeyed.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
@@ -850,6 +1024,7 @@ fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import(
         return null;
     };
 }
+
 fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
     if (err == error.OutOfMemory) return err;
     if (err == error.BuiltinReported) return;
@@ -862,6 +1037,7 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
         else => .gap,
     }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
 }
+
 const invoke = lexical.invoke;
 pub const declarative = lexical.declarative;
 const lexical = @import("builtin/scope.zig");
@@ -875,10 +1051,11 @@ pub const markedPath = lexical.markedPath;
 
 /// No parameter has this name.
 pub fn reserved(lifetime: []const u8) bool {
-    return std.mem.eql(u8, lifetime, "'static") or std.mem.eql(u8, lifetime, "'_");
+    return mem.eql(u8, lifetime, "'static") or mem.eql(u8, lifetime, "'_");
 }
 
-/// Whether the generic parameter at `p` has the name of `other` to its writer too: an opaque macro's own names are apart.
+/// Whether the generic parameter at `p` has the name of `other` to its writer too: an opaque macro's own names are
+/// apart.
 fn oneName(c: *Crate, other: Def, p: Place) bool {
     var marks: [2]?Def = undefined;
     for (&marks, [_]Place{ c.row(other).place, p }) |*mark, at| {
@@ -893,7 +1070,15 @@ fn oneName(c: *Crate, other: Def, p: Place) bool {
     return marks[0] == marks[1];
 }
 
-pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
+pub fn expandBody(
+    c: *Crate,
+    owner: Def,
+    local: ?Def,
+    p: Place,
+    n: tree.Index,
+    args: tree.Range,
+    kind: @import("../syntax/entry.zig").Entry,
+) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
     const q = t.as(.path, n);
@@ -901,7 +1086,10 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
     var small: [16]Symbol = undefined;
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
-        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n)) local orelse c.textual(owner, seg[0]) else null;
+        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n))
+            local orelse c.textual(owner, seg[0])
+        else
+            null;
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, c.start(path))) |r| {
                 if (r.unresolved == 0) target = r.res.def;
@@ -920,6 +1108,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
-    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
+        return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
 }

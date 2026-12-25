@@ -11,6 +11,7 @@ pub const Table = struct {
     len: usize,
     offsets: []const u32,
     functions: []const @import("../ir/ssa/mod.zig").Function,
+
     fn lookup(t: Table, pc: usize) ?usize {
         const off = pc -% t.base;
         if (off >= t.len) return null;
@@ -30,10 +31,12 @@ pub const Guard = if (!enabled) struct {
     pub fn install(_: *const Table) Guard {
         return .{};
     }
+
     pub fn deinit(_: *Guard) void {}
 } else struct {
     old: [signals.len]p.Sigaction = undefined,
     previous: ?*const Table,
+
     pub fn install(t: *const Table) Guard {
         var g: Guard = .{ .previous = active.swap(t, .acq_rel) };
         for (signals, &g.old) |sig, *old| p.sigaction(sig, &.{
@@ -43,6 +46,7 @@ pub const Guard = if (!enabled) struct {
         }, old);
         return g;
     }
+
     pub fn deinit(g: *Guard) void {
         for (signals, &g.old) |sig, *old| p.sigaction(sig, old, null);
         active.store(g.previous, .release);
@@ -61,6 +65,7 @@ fn write(bytes: []const u8) void {
         rest = rest[@intCast(n)..];
     }
 }
+
 fn number(value: usize, comptime base: usize) void {
     var buf: [20]u8 = undefined;
     var i: usize = buf.len;
@@ -73,6 +78,7 @@ fn number(value: usize, comptime base: usize) void {
     }
     write(buf[i..]);
 }
+
 fn frame(t: Table, index: usize, pc: usize) void {
     write("  #");
     number(index, 10);
@@ -86,10 +92,12 @@ fn frame(t: Table, index: usize, pc: usize) void {
     } else write(" <unknown>");
     write("\n");
 }
+
 fn site(ret: usize) usize {
     const addr = if (arm and builtin.os.tag.isDarwin()) ret & 0x0000ffffffffffff else ret;
     return addr -| (if (arm) @as(usize, 4) else 1);
 }
+
 fn walk(t: Table, pc: usize, sp: usize, start: usize, lr: usize) void {
     frame(t, 0, pc);
     var index: usize = 1;
@@ -102,7 +110,14 @@ fn walk(t: Table, pc: usize, sp: usize, start: usize, lr: usize) void {
     }
     var fp = start;
     var depth: usize = 0;
-    while (depth < 24 and index < 24 and fp != 0 and fp & 7 == 0 and fp >= sp and fp - sp < 32 * 1024 * 1024 and fp <= std.math.maxInt(usize) - 16) : (depth += 1) {
+    while (depth < 24 and
+        index < 24 and
+        fp != 0 and
+        fp & 7 == 0 and
+        fp >= sp and
+        fp - sp < 32 * 1024 * 1024 and
+        fp <= std.math.maxInt(usize) - 16) : (depth += 1)
+    {
         const record: *const volatile [2]usize = @ptrFromInt(fp);
         const addr = site(record[1]);
         if (addr == 0) break;
@@ -117,6 +132,7 @@ fn walk(t: Table, pc: usize, sp: usize, start: usize, lr: usize) void {
         fp = next;
     }
 }
+
 fn handle(sig: p.SIG, _: *const p.siginfo_t, raw: ?*anyopaque) callconv(.c) void {
     if (std.debug.cpu_context.fromPosixSignalContext(raw)) |ctx| {
         const pc = if (arm) ctx.pc else ctx.gprs.get(.rip);
@@ -132,7 +148,11 @@ fn handle(sig: p.SIG, _: *const p.siginfo_t, raw: ?*anyopaque) callconv(.c) void
         number(pc, 16);
         write("\n");
         if (active.load(.acquire)) |t| {
-            if (arm) walk(t.*, pc, ctx.sp, ctx.x[29], ctx.x[30]) else walk(t.*, pc, ctx.gprs.get(.rsp), ctx.gprs.get(.rbp), 0);
+            if (arm) {
+                walk(t.*, pc, ctx.sp, ctx.x[29], ctx.x[30]);
+            } else {
+                walk(t.*, pc, ctx.gprs.get(.rsp), ctx.gprs.get(.rbp), 0);
+            }
         }
     }
     // RESETHAND selected SIG_DFL. Queue delivery even for advancing traps.

@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const t = std.testing;
+const math = std.math;
 
 fn mix(key: u64) u64 {
     var z = key +% 0x9e3779b97f4a7c15;
@@ -14,9 +15,11 @@ fn mix(key: u64) u64 {
 fn read(comptime T: type, b: []const u8) T {
     return std.mem.readInt(T, b[0..@sizeOf(T)], .little);
 }
+
 fn write(b: []u8, v: anytype) void {
     std.mem.writeInt(@TypeOf(v), b[0..@sizeOf(@TypeOf(v))], v, .little);
 }
+
 fn reduce(x: u64, n: usize) usize {
     return @intCast((@as(u128, x) * n) >> 64);
 }
@@ -26,12 +29,14 @@ const Header = packed struct(u64) {
     seed: u8,
     width: u8,
     count: u32,
+
     fn parse(bytes: []const u8, tag: u16) !Header {
         if (bytes.len < 8) return error.InvalidIndex;
         const h: Header = @bitCast(read(u64, bytes));
         if (h.tag != tag or h.count == 0) return error.InvalidIndex;
         return h;
     }
+
     fn put(h: Header, b: []u8) void {
         write(b, @as(u64, @bitCast(h)));
     }
@@ -49,20 +54,24 @@ pub fn RibbonFilter(comptime F: type) type {
         fn equation(hash: u64) Row {
             return .{ .mask = mix(hash) | 1, .rhs = @truncate(hash) };
         }
+
         fn size(starts: usize) usize {
             return 8 + (starts + 63) * @sizeOf(F);
         }
+
         fn cell(i: usize) usize {
             return 8 + i * @sizeOf(F);
         }
+
         fn dot(bytes: []const u8, i: usize, bits: u64) F {
             var mask = bits;
             var sum: F = 0;
             while (mask != 0) : (mask &= mask - 1) sum ^= read(F, bytes[cell(i + @ctz(mask))..]);
             return sum;
         }
+
         pub fn build(a: Allocator, keys: []const u64) ![]u8 {
-            if (keys.len == 0 or keys.len > std.math.maxInt(u32) / 2) return error.InvalidCount;
+            if (keys.len == 0 or keys.len > math.maxInt(u32) / 2) return error.InvalidCount;
             const starts = keys.len + keys.len / 10;
             const rows = try a.alloc(Row, starts + 63);
             defer a.free(rows);
@@ -93,16 +102,23 @@ pub fn RibbonFilter(comptime F: type) type {
                     const row = rows[i];
                     write(bytes[cell(i)..], row.rhs ^ dot(bytes, i, row.mask & ~@as(u64, 1)));
                 }
-                (Header{ .tag = 0x0152, .seed = @intCast(seed), .width = @bitSizeOf(F), .count = @intCast(starts) }).put(bytes);
+                (Header{
+                    .tag = 0x0152,
+                    .seed = @intCast(seed),
+                    .width = @bitSizeOf(F),
+                    .count = @intCast(starts),
+                }).put(bytes);
                 return bytes;
             }
             return error.Singular;
         }
+
         pub fn load(bytes: []const u8) !Self {
             const h = try Header.parse(bytes, 0x0152);
             if (h.width != @bitSizeOf(F) or bytes.len != size(h.count)) return error.InvalidIndex;
             return .{ .bytes = bytes, .seed = h.seed, .starts = h.count };
         }
+
         pub fn contains(self: Self, key: u64) bool {
             const hash = mix(key ^ self.seed);
             const row = equation(hash);
@@ -115,34 +131,43 @@ pub const PtrHash = struct {
     bytes: []const u8,
     n: usize,
     seed: u8,
-    const empty = std.math.maxInt(usize);
+    const empty = math.maxInt(usize);
+
     fn buckets(n: usize) usize {
         return (n * 4 + 12) / 13;
     }
+
     fn slots(n: usize) usize {
         return n + n / 32;
     }
+
     fn width(n: usize) usize {
         return if (n <= 65536) 2 else 4;
     }
+
     fn size(n: usize) usize {
         return 8 + buckets(n) + (slots(n) - n) * width(n);
     }
+
     fn bucket(hash: u64, n: usize) usize {
         const x = hash >> 32;
         const cube = (((x * x) >> 32) * x) >> 32;
         return ((x + cube) * buckets(n)) >> 33;
     }
+
     fn slot(hash: u64, pilot: u8, n: usize) usize {
         return reduce(mix(hash ^ mix(pilot)), slots(n));
     }
+
     fn offset(n: usize, i: usize) usize {
         return 8 + buckets(n) + (i - n) * width(n);
     }
+
     fn remap(bytes: []const u8, n: usize, i: usize) usize {
         const b = bytes[offset(n, i)..];
         return if (width(n) == 2) read(u16, b) else read(u32, b);
     }
+
     pub fn load(bytes: []const u8) !PtrHash {
         const h = try Header.parse(bytes, 0x0150);
         const n: usize = h.count;
@@ -150,6 +175,7 @@ pub const PtrHash = struct {
         for (n..slots(n)) |i| if (remap(bytes, n, i) >= n) return error.InvalidIndex;
         return .{ .bytes = bytes, .n = n, .seed = h.seed };
     }
+
     pub fn lookup(self: PtrHash, key: u64) usize {
         const hash = mix(key ^ self.seed);
         const i = slot(hash, self.bytes[8 + bucket(hash, self.n)], self.n);
@@ -165,9 +191,10 @@ pub const PtrHash = struct {
         len: usize = 0,
         next: usize = empty,
     };
+
     pub fn build(a: Allocator, keys: []const u64) ![]u8 {
         const n = keys.len;
-        if (n == 0 or n > std.math.maxInt(u32)) return error.InvalidCount;
+        if (n == 0 or n > math.maxInt(u32)) return error.InvalidCount;
         const table = try a.alloc(Bucket, buckets(n));
         defer a.free(table);
         const links = try a.alloc(usize, n);
@@ -233,7 +260,9 @@ pub const PtrHash = struct {
                         const p = best orelse continue :retry;
                         if (victim != empty) {
                             k = table[victim].head;
-                            while (k != empty) : (k = links[k]) owner[slot(mix(keys[k] ^ seed), bytes[8 + victim], n)] = empty;
+                            while (k != empty) : (k = links[k]) {
+                                owner[slot(mix(keys[k] ^ seed), bytes[8 + victim], n)] = empty;
+                            }
                         }
                         bytes[8 + id] = p;
                         for (hashes[0..table[id].len]) |hash| owner[slot(hash, p, n)] = id;
@@ -250,7 +279,12 @@ pub const PtrHash = struct {
                 if (width(n) == 2) write(b, @as(u16, @intCast(hole))) else write(b, @as(u32, @intCast(hole)));
                 hole += 1;
             }
-            (Header{ .tag = 0x0150, .seed = @intCast(seed), .width = @intCast(width(n)), .count = @intCast(n) }).put(bytes);
+            (Header{
+                .tag = 0x0150,
+                .seed = @intCast(seed),
+                .width = @intCast(width(n)),
+                .count = @intCast(n),
+            }).put(bytes);
             return bytes;
         }
         return error.PlacementFailed;
@@ -266,20 +300,27 @@ pub const RePgm = struct {
     const Slope = struct {
         dy: u32 = 0,
         dx: u64 = 1,
+
         fn less(a: Slope, b: Slope) bool {
             return @as(u128, a.dy) * b.dx < @as(u128, b.dy) * a.dx;
         }
     };
     const stride = 24;
+
     pub fn build(a: Allocator, keys: []const u64, epsilon: u8) ![]u8 {
-        if (keys.len == 0 or keys.len > std.math.maxInt(u32) - 255) return error.InvalidCount;
+        if (keys.len == 0 or keys.len > math.maxInt(u32) - 255) return error.InvalidCount;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
-        (Header{ .tag = 0x0147, .seed = 0, .width = epsilon, .count = @intCast(keys.len) }).put(try out.addManyAsSlice(a, 8));
+        (Header{
+            .tag = 0x0147,
+            .seed = 0,
+            .width = epsilon,
+            .count = @intCast(keys.len),
+        }).put(try out.addManyAsSlice(a, 8));
         var start: usize = 0;
         while (start < keys.len) {
             var low: Slope = .{};
-            var high: Slope = .{ .dy = std.math.maxInt(u32) };
+            var high: Slope = .{ .dy = math.maxInt(u32) };
             var i = start + 1;
             while (i < keys.len) : (i += 1) {
                 if (keys[i] <= keys[i - 1]) return error.Unsorted;
@@ -300,6 +341,7 @@ pub const RePgm = struct {
         }
         return out.toOwnedSlice(a);
     }
+
     pub fn load(bytes: []const u8) !RePgm {
         const h = try Header.parse(bytes, 0x0147);
         if (h.seed != 0 or bytes.len == 8 or (bytes.len - 8) % stride != 0) return error.InvalidIndex;
@@ -309,15 +351,19 @@ pub const RePgm = struct {
             const b = bytes[8 + i * stride ..];
             const x = read(u64, b);
             const y = read(u32, b[20..]);
-            if (read(u64, b[8..]) == 0 or y >= h.count or (if (i == 0) y != 0 else x <= last or y <= rank)) return error.InvalidIndex;
+            if (read(u64, b[8..]) == 0 or y >= h.count or (if (i == 0) y != 0 else x <= last or y <= rank)) {
+                return error.InvalidIndex;
+            }
             last = x;
             rank = y;
         }
         return .{ .bytes = bytes, .n = h.count, .epsilon = h.width };
     }
+
     pub fn segments(self: RePgm) usize {
         return (self.bytes.len - 8) / stride;
     }
+
     pub fn lookup(self: RePgm, keys: []const u64, key: u64) ?usize {
         if (keys.len != self.n or key < read(u64, self.bytes[8..])) return null;
         var lo: usize = 0;
@@ -341,14 +387,17 @@ pub const RePgm = struct {
 };
 
 const count = 10_000;
+
 fn now() i96 {
     return std.Io.Clock.Timestamp.now(t.io, .boot).raw.nanoseconds;
 }
+
 fn report(name: []const u8, start: i96, len: usize) void {
     const ns: f64 = @floatFromInt(now() - start);
     const bits: f64 = @floatFromInt(len * 8);
     std.debug.print("[compact_index] {s} {d:.4} bits/key {d:.2} ns/query\n", .{ name, bits / count, ns / count });
 }
+
 test "compact_index Ribbon fingerprints" {
     var keys: [count]u64 = undefined;
     for (&keys, 0..) |*key, i| key.* = mix(i);
@@ -370,6 +419,7 @@ test "compact_index Ribbon fingerprints" {
         try t.expect(fp < (if (F == u8) 1000 else 10));
     }
 }
+
 test "compact_index PtrHash exact permutation" {
     var keys: [count]u64 = undefined;
     for (&keys, 0..) |*key, i| key.* = mix(i);
@@ -388,6 +438,7 @@ test "compact_index PtrHash exact permutation" {
         seen[pos] = true;
     }
 }
+
 test "compact_index RePgm nonuniform ranks and gaps" {
     var keys: [count]u64 = undefined;
     for (&keys, 0..) |*key, i| key.* = mix(i);
@@ -407,7 +458,7 @@ test "compact_index RePgm nonuniform ranks and gaps" {
 }
 
 test "compact_index deterministic unaligned images and boundary keys" {
-    const keys = [_]u64{ 0, 1, 2, 3, 400, 401, 402, std.math.maxInt(u64) };
+    const keys = [_]u64{ 0, 1, 2, 3, 400, 401, 402, math.maxInt(u64) };
     inline for (.{ RibbonFilter(u8), PtrHash, RePgm }) |Index| {
         const args = if (Index == RePgm) .{ t.allocator, &keys, @as(u8, 0) } else .{ t.allocator, &keys };
         const a = try @call(.auto, Index.build, args);

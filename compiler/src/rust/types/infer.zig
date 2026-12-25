@@ -5,7 +5,10 @@ const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const ids = @import("../ids.zig");
 const Term = ty.Term;
+const query = @import("query.zig");
+const ArrayList = std.ArrayList;
 pub const Error = ty.Error || error{ TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
+
 pub fn mismatch(err: anyerror) bool {
     return switch (err) {
         error.TypeMismatch, error.OccursCheck, error.UniverseLeak => true,
@@ -19,9 +22,28 @@ const Set = learned.Set;
 const Ref = @import("reads.zig").Ref;
 const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
 const Undo = struct { id: u32, old: Row };
-pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize, answers: usize, version: Version };
+pub const Snapshot = struct {
+    level: usize,
+    vars: usize,
+    changes: usize,
+    universe: u32,
+    owed: usize,
+    answers: usize,
+    version: Version,
+};
 /// `at`: the revision of the closures for which it holds. `origin`, here and below: see `reads.origin`.
-const LocalForm = struct { origin: Ref, goal: Term, status: Status, reads: Set, regional: bool, inner: bool, view: View, search: u32 = 0, version: u64 = 0, at: u64 = 0 };
+const LocalForm = struct {
+    origin: Ref,
+    goal: Term,
+    status: Status,
+    reads: Set,
+    regional: bool,
+    inner: bool,
+    view: View,
+    search: u32 = 0,
+    version: u64 = 0,
+    at: u64 = 0,
+};
 const Form = struct { origin: Ref, status: Status, view: View, search: u32 };
 /// What an answer depends on beside the goal, the variables and the closures. Null where the environment has variables.
 /// The solver that asks says it: one with another environment can search this table while another search runs.
@@ -31,17 +53,27 @@ const Version = struct { id: u64 = 0, linked: bool = false };
 /// What the solver found for a goal of the search that runs now. `goal` is the goal with what the
 /// answer bound. It holds while its bindings do, so it is undone with them.
 const Status = enum { yes, no, ambiguous };
-pub const Answer = struct { origin: Ref, key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: Set, bindings: usize = 0, search: u32 = 0 };
+pub const Answer = struct {
+    origin: Ref,
+    key: Term,
+    goal: Term,
+    failed: ?Term,
+    status: Status,
+    regional: bool,
+    reads: Set,
+    bindings: usize = 0,
+    search: u32 = 0,
+};
 /// `goal` without variables, and in `debts` what its proof owes.
 const Proof = struct { origin: Ref, goal: Term, regional: bool, from: usize, len: usize, search: u32 };
 
 pub const Table = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
-    obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
+    obligations: ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
-    owed: std.ArrayList(Owed) = .empty,
-    answers: std.ArrayList(Answer) = .empty,
+    owed: ArrayList(Owed) = .empty,
+    answers: ArrayList(Answer) = .empty,
     /// The place in `answers`, which is another goal's once an answer was undone.
     answered: IdMap(Term, u32) = .empty,
     /// The goals whose answer bound nothing, by their form with variables numbered in order. No
@@ -57,7 +89,7 @@ pub const Table = struct {
     /// The proofs that owe something. They say nothing of a variable, so a trial that is undone leaves
     /// them too. An impl is tried and then applied: without these, each type around another doubles the work.
     proofs: IdMap(Term, Proof) = .empty,
-    debts: std.ArrayList(Owed) = .empty,
+    debts: ArrayList(Owed) = .empty,
     searches: u32 = 0,
     /// The first variable of the search that runs now.
     base: u32 = 0,
@@ -72,9 +104,9 @@ pub const Table = struct {
     learned: learned.Learned = .{},
     /// Position in `journal`.
     caught: usize = 0,
-    closures: IdMap(@import("../ids.zig").Def, @import("query.zig").Callable) = .empty,
+    closures: IdMap(ids.Def, query.Callable) = .empty,
     /// The coroutines of this body.
-    coroutines: IdMap(@import("../ids.zig").Def, @import("query.zig").Coroutine) = .empty,
+    coroutines: IdMap(ids.Def, query.Coroutine) = .empty,
     loops: @import("members.zig").Loops = .{},
     /// The terms compared here lost their regions, as in a body. A declared
     /// `'static` then compares as erased, and whoever relies on it owes it.
@@ -86,11 +118,11 @@ pub const Table = struct {
     intercrate: bool = false,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
-    log: std.ArrayList(Undo) = .empty,
+    log: ArrayList(Undo) = .empty,
     level: usize = 0,
     /// Every variable whose row changed for good, oldest first. A reader keeps
     /// its own position, so nested bodies that share the table miss nothing.
-    journal: std.ArrayList(u32) = .empty,
+    journal: ArrayList(u32) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types, home: ?ids.Crate) Table {
         return .{ .a = a, .ts = ts, .home = home };
@@ -125,7 +157,15 @@ pub const Table = struct {
 
     pub fn snapshot(self: *Table) Snapshot {
         self.level += 1;
-        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len, .answers = self.answers.items.len, .version = self.version };
+        return .{
+            .level = self.level,
+            .vars = self.rows.len,
+            .changes = self.log.items.len,
+            .universe = self.universe,
+            .owed = self.owed.items.len,
+            .answers = self.answers.items.len,
+            .version = self.version,
+        };
     }
 
     pub fn rollback(self: *Table, s: Snapshot) void {
@@ -158,14 +198,17 @@ pub const Table = struct {
         self.proofs.clearRetainingCapacity();
         self.debts.clearRetainingCapacity();
     }
-    pub fn setClosure(self: *Table, d: @import("../ids.zig").Def, own: @import("query.zig").Callable) !void {
+
+    pub fn setClosure(self: *Table, d: ids.Def, own: query.Callable) !void {
         try self.closures.put(self.a, d, own);
         try self.watch(try self.learned.only(self.a, d), &.{ own.signature.sig, own.signature.bound, own.captures });
     }
-    pub fn setCoroutine(self: *Table, d: @import("../ids.zig").Def, own: @import("query.zig").Coroutine) !void {
+
+    pub fn setCoroutine(self: *Table, d: ids.Def, own: query.Coroutine) !void {
         try self.coroutines.put(self.a, d, own);
         try self.watch(try self.learned.only(self.a, d), &.{ own.resume_ty, own.yield_ty, own.output });
     }
+
     /// The closures of `set` changed, and next do when a variable of `terms` does.
     fn watch(self: *Table, set: Set, terms: []const Term) !void {
         // Else it would wait for the variables of a trial.
@@ -175,10 +218,12 @@ pub const Table = struct {
         defer walk.seen.deinit(self.a);
         for (terms) |t| _ = try walk.visit(try self.resolve(t));
     }
+
     const Watch = struct {
         table: *Table,
         set: Set,
         seen: IdMap(Term, void) = .empty,
+
         pub fn visit(w: *Watch, t: Term) anyerror!Term {
             const self = w.table;
             if (!t.isLocal() or (try w.seen.getOrPut(self.a, t)).found_existing) return t;
@@ -190,6 +235,7 @@ pub const Table = struct {
             return fold.mapChildren(self.ts, t, w);
         }
     };
+
     /// How many variables decide `t`.
     pub fn unknowns(self: *Table, t: Term) !usize {
         var walk: Unknowns = .{ .table = self };
@@ -197,10 +243,12 @@ pub const Table = struct {
         _ = try walk.visit(try self.resolve(t));
         return walk.count;
     }
+
     const Unknowns = struct {
         table: *Table,
         count: usize = 0,
         seen: IdMap(Term, void) = .empty,
+
         pub fn visit(w: *Unknowns, t: Term) anyerror!Term {
             if (!t.isLocal() or (try w.seen.getOrPut(w.table.a, t)).found_existing) return t;
             if (w.table.root(t) == null) return fold.mapChildren(w.table.ts, t, w);
@@ -208,6 +256,7 @@ pub const Table = struct {
             return t;
         }
     };
+
     /// Reads what the closures learned.
     fn catchUp(self: *Table) !void {
         if (self.log.items.len != 0) return;
@@ -221,22 +270,28 @@ pub const Table = struct {
             try self.watch(entry.value, &.{self.rows.items(.value)[at]});
         }
     }
+
     /// Takes the variables from `born` on out of what the journal says since `from`.
     pub fn forget(self: *Table, from: usize, born: usize) !void {
         try self.catchUp();
         var kept = from;
-        for (self.journal.items[from..]) |id| if (id < born) {
-            self.journal.items[kept] = id;
-            kept += 1;
-        };
+        for (self.journal.items[from..]) |id| {
+            if (id < born) {
+                self.journal.items[kept] = id;
+                kept += 1;
+            }
+        }
         self.journal.shrinkRetainingCapacity(kept);
         self.caught = kept;
     }
-    /// A variable from before the search changed. `linked` if its value names a newer one, whose changes then count too.
+
+    /// A variable from before the search changed. `linked` if its value names a newer one, whose changes then count
+    /// too.
     fn moved(self: *Table, linked: bool) void {
         self.versions += 1;
         self.version = .{ .id = self.versions, .linked = self.version.linked or linked };
     }
+
     /// An open goal's answer can change with any binding, and so stands only where none was added.
     pub fn answer(self: *const Table, key: Term) ?Answer {
         const at = self.answered.get(key) orelse return null;
@@ -245,37 +300,52 @@ pub const Table = struct {
         if (found.key != key or found.search != self.searches) return null;
         return if (found.status == .yes or found.bindings == self.log.items.len) found else null;
     }
+
     pub fn form(self: *const Table, key: Term, view: View) ?Form {
         const found = self.forms.get(key) orelse return null;
-        return if (found.search == self.searches or view.env != null and std.meta.eql(view, found.view)) found else null;
+        return if (found.search == self.searches or view.env != null and std.meta.eql(view, found.view))
+            found
+        else
+            null;
     }
+
     pub fn rememberForm(self: *Table, key: Term, status: Status, view: View, origin: Ref) !void {
         try self.forms.put(self.a, key, .{ .origin = origin, .status = status, .view = view, .search = self.searches });
     }
+
     pub fn localForm(self: *Table, key: Term, view: View) ?LocalForm {
-        if (self.local_forms.get(key)) |found| if (found.search == self.searches and found.version == self.version.id) return found;
+        if (self.local_forms.get(key)) |found| {
+            if (found.search == self.searches and found.version == self.version.id) return found;
+        }
         const found = self.lasting.get(key) orelse return null;
         if (!std.meta.eql(view, found.view)) return null;
         if (found.reads != .none and self.version.id != self.committed) return null;
         return if (self.learned.since(found.reads, found.at)) null else found;
     }
+
     pub fn rememberLocalForm(self: *Table, key: Term, found: LocalForm) !void {
         var kept = found;
         kept.search = self.searches;
         kept.version = self.version.id;
         kept.at = self.learned.revision;
-        const lasts = found.view.env != null and self.rooted and found.reads != .unknown and (found.reads == .none or self.version.id == self.committed);
+        const lasts = found.view.env != null and
+            self.rooted and
+            found.reads != .unknown and
+            (found.reads == .none or self.version.id == self.committed);
         try (if (lasts) &self.lasting else &self.local_forms).put(self.a, key, kept);
     }
+
     pub fn proof(self: *const Table, key: Term) ?Proof {
         const found = self.proofs.get(key) orelse return null;
         return if (found.search == self.searches) found else null;
     }
+
     /// Owes again what `found` does.
     pub fn oweAgain(self: *Table, found: Proof) !void {
         try self.owed.ensureUnusedCapacity(self.a, found.len);
         self.owed.appendSliceAssumeCapacity(self.debts.items[found.from..][0..found.len]);
     }
+
     /// Keeps a proof that owes what is in `owed` from `from` on, each once. False if a variable is left in it.
     pub fn rememberProof(self: *Table, key: Term, goal: Term, regional: bool, from: usize, origin: Ref) !bool {
         if (key.isLocal() or goal.isLocal()) return false;
@@ -290,9 +360,17 @@ pub const Table = struct {
         }
         const start = self.debts.items.len;
         try self.debts.appendSlice(self.a, distinct.keys());
-        try self.proofs.put(self.a, key, .{ .origin = origin, .goal = goal, .regional = regional, .from = start, .len = distinct.count(), .search = self.searches });
+        try self.proofs.put(self.a, key, .{
+            .origin = origin,
+            .goal = goal,
+            .regional = regional,
+            .from = start,
+            .len = distinct.count(),
+            .search = self.searches,
+        });
         return true;
     }
+
     pub fn remember(self: *Table, found: Answer) !void {
         var kept = found;
         kept.bindings = self.log.items.len;
@@ -331,7 +409,11 @@ pub const Table = struct {
 
     fn write(self: *Table, id: u32, row: Row) Error!void {
         try self.journal.ensureUnusedCapacity(self.a, self.log.items.len + 1);
-        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) }) else self.journal.appendAssumeCapacity(id);
+        if (self.level != 0) {
+            try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) });
+        } else {
+            self.journal.appendAssumeCapacity(id);
+        }
         self.rows.set(id, row);
     }
 
@@ -440,7 +522,19 @@ fn sortOf(k: ty.Kind) ?ty.Sort {
     return switch (k) {
         .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .re_infer => .region,
         .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer => .const_,
-        .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => null,
+        .list,
+        .sig,
+        .is_trait,
+        .is_projection,
+        .outlives_region,
+        .outlives_ty,
+        .const_has_type,
+        .each_field,
+        .const_holds,
+        .exists_trait,
+        .exists_projection,
+        .exists_auto,
+        => null,
         else => .ty,
     };
 }
@@ -508,6 +602,7 @@ const Walk = struct {
     pub inline fn skips(self: *const Walk, t: Term) bool {
         return !t.isLocal() and self.needle == null;
     }
+
     pub fn visit(self: *Walk, t: Term) Error!Term {
         const tab = self.table;
         if (!t.isLocal() and (self.needle == null or !tab.ts.flags(t).has_placeholder)) return t;

@@ -25,11 +25,16 @@ pub const Counts = struct {
     }
 
     pub fn add(self: *Counts, other: Counts) void {
-        inline for (.{ "known", "typed", "lowered", "nodes", "ns", "instructions", "success_ns" }) |key| @field(self, key) += @field(other, key);
+        inline for (.{ "known", "typed", "lowered", "nodes", "ns", "instructions", "success_ns" }) |key| {
+            @field(self, key) += @field(other, key);
+        }
     }
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
-        try w.print("flow: {d} known bodies, {d} typed, {d} lowered and validated, {d} nodes, {d:.3} M nodes/s per core on successes\n", .{ self.known, self.typed, self.lowered, self.nodes, ladder.rate(self.nodes, self.success_ns) });
+        try w.print(
+            "flow: {d} known bodies, {d} typed, {d} lowered and validated, {d} nodes, {d:.3} M nodes/s per core on successes\n",
+            .{ self.known, self.typed, self.lowered, self.nodes, ladder.rate(self.nodes, self.success_ns) },
+        );
         try w.print("wall {d:.1} ms on {d} threads\n", .{ @as(f64, @floatFromInt(wall)) / 1e6, threads });
     }
 };

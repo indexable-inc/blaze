@@ -8,6 +8,8 @@ const cfg = @import("../cfg.zig");
 const lexer = @import("../../syntax/lexer.zig");
 const Tag = @import("../../syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 pub const Kind = enum { inline_, global, naked };
 pub const Range = struct { start: u32, end: u32, constant: bool = false };
 
@@ -53,7 +55,13 @@ pub const Input = struct {
                 .label => .{ .label = try cb.expr(op.value.?) },
             };
         }
-        return .{ .kind = self.kind, .template = self.template, .operands = out, .clobber_abis = self.clobber_abis, .options = self.options };
+        return .{
+            .kind = self.kind,
+            .template = self.template,
+            .operands = out,
+            .clobber_abis = self.clobber_abis,
+            .options = self.options,
+        };
     }
 };
 
@@ -65,9 +73,9 @@ const Parser = struct {
     i: u32,
     end: u32,
     kind: Kind,
-    ops: std.ArrayList(Written) = .empty,
-    ranges: std.ArrayList(Range) = .empty,
-    abis: std.ArrayList(ids.Symbol) = .empty,
+    ops: ArrayList(Written) = .empty,
+    ranges: ArrayList(Range) = .empty,
+    abis: ArrayList(ids.Symbol) = .empty,
     named: IdMap(ids.Symbol, u32) = .empty,
     options: Options = .{},
     positional: u32 = 0,
@@ -88,7 +96,7 @@ const Parser = struct {
     }
 
     fn word(p: *Parser, s: []const u8) bool {
-        return p.i < p.end and std.mem.eql(u8, p.v.word(p.i), s);
+        return p.i < p.end and mem.eql(u8, p.v.word(p.i), s);
     }
 
     /// Whether the argument at `i` stays. Passes its `cfg` attributes, and the whole argument when one is false.
@@ -202,8 +210,10 @@ const Parser = struct {
         const name = p.v.word(p.i);
         inline for (comptime std.meta.fieldNames(Options)) |f| {
             if (@FieldType(Options, f) != bool) continue;
-            if (std.mem.eql(u8, name, f)) {
-                if (p.kind != .inline_ and !p.word("att_syntax") and !p.word("raw")) return error.InvalidStaticAsmOption;
+            if (mem.eql(u8, name, f)) {
+                if (p.kind != .inline_ and !p.word("att_syntax") and !p.word("raw")) {
+                    return error.InvalidStaticAsmOption;
+                }
                 if (@field(p.options, f)) return error.DuplicateAsmOption;
                 @field(p.options, f) = true;
                 p.i += 1;
@@ -238,8 +248,8 @@ const Parser = struct {
     }
 
     fn template(p: *Parser, src: []const u8) ![]const Part {
-        var parts: std.ArrayList(Part) = .empty;
-        var text: std.ArrayList(u8) = .empty;
+        var parts: ArrayList(Part) = .empty;
+        var text: ArrayList(u8) = .empty;
         var next: u32 = 0;
         var i: usize = 0;
         while (i < src.len) {
@@ -259,13 +269,15 @@ const Parser = struct {
                 try parts.append(p.a, .{ .text = try p.v.symbols.intern(text.items) });
                 text.clearRetainingCapacity();
             }
-            const close = std.mem.findScalarPos(u8, src, i, '}') orelse return error.UnclosedAsmPlaceholder;
-            const field = std.mem.trimEnd(u8, src[i..close], " \t\n\r");
-            const colon = std.mem.findScalar(u8, field, ':') orelse field.len;
+            const close = mem.findScalarPos(u8, src, i, '}') orelse return error.UnclosedAsmPlaceholder;
+            const field = mem.trimEnd(u8, src[i..close], " \t\n\r");
+            const colon = mem.findScalar(u8, field, ':') orelse field.len;
             const name = field[0..colon];
             var modifier: ?u8 = null;
             if (colon != field.len) {
-                if (field.len - colon != 2 or !std.ascii.isAlphabetic(field[colon + 1])) return error.InvalidAsmModifier;
+                if (field.len - colon != 2 or !std.ascii.isAlphabetic(field[colon + 1])) {
+                    return error.InvalidAsmModifier;
+                }
                 modifier = field[colon + 1];
             }
             const index: u32 = if (name.len == 0) blk: {
@@ -295,7 +307,7 @@ pub fn parse(a: A, v: tt.View, start: u32, end: u32, kind: Kind) !Input {
 pub fn parseIn(ctx: ?Context, a: A, v: tt.View, start: u32, end: u32, kind: Kind) !Input {
     if (start >= end or end >= v.tokens.tags.len) return error.ExpectedAsmString;
     var p: Parser = .{ .context = ctx, .a = a, .v = v, .i = start, .end = end, .kind = kind };
-    var src: std.ArrayList(u8) = .empty;
+    var src: ArrayList(u8) = .empty;
     var started = false;
     var grouped = false;
     while (p.i < end) {
@@ -310,7 +322,13 @@ pub fn parseIn(ctx: ?Context, a: A, v: tt.View, start: u32, end: u32, kind: Kind
             try p.group(p.word("clobber_abi"));
         } else if (grouped) {
             return error.OperandAfterAsmOptions;
-        } else if (p.ops.items.len == 0 and (p.tag() == .str_lit or p.tag() == .raw_str_lit or p.tag() == .open_none or p.tag() == .colon_colon or (p.i + 1 < end and (v.tokens.tags[p.i + 1] == .bang or v.tokens.tags[p.i + 1] == .colon_colon)))) {
+        } else if (p.ops.items.len == 0 and
+            (p.tag() == .str_lit or
+                p.tag() == .raw_str_lit or
+                p.tag() == .open_none or
+                p.tag() == .colon_colon or
+                (p.i + 1 < end and (v.tokens.tags[p.i + 1] == .bang or v.tokens.tags[p.i + 1] == .colon_colon))))
+        {
             try src.append(a, '\n');
             try src.appendSlice(a, try p.templatePart());
         } else try p.operand();
@@ -344,9 +362,11 @@ test "rust.builtin asm ordered operands, static restrictions and template errors
         fn expr(_: @This(), r: Range) !ids.Expr {
             return @fromBackingInt(r.start);
         }
+
         fn constant(_: @This(), r: Range) !ids.Def {
             return .fromRaw(r.start);
         }
+
         fn symbol(_: @This(), _: Range) !*const void {
             return error.UnexpectedSymbol;
         }
@@ -376,7 +396,18 @@ test "rust.builtin asm ordered operands, static restrictions and template errors
 
 pub const Reg = struct { name: ids.Symbol, explicit: bool };
 pub const Part = union(enum) { text: ids.Symbol, operand: struct { index: u32, modifier: ?u8 } };
-pub const Options = packed struct(u16) { pure: bool = false, nomem: bool = false, readonly: bool = false, preserves_flags: bool = false, noreturn: bool = false, nostack: bool = false, att_syntax: bool = false, raw: bool = false, may_unwind: bool = false, _: u7 = 0 };
+pub const Options = packed struct(u16) {
+    pure: bool = false,
+    nomem: bool = false,
+    readonly: bool = false,
+    preserves_flags: bool = false,
+    noreturn: bool = false,
+    nostack: bool = false,
+    att_syntax: bool = false,
+    raw: bool = false,
+    may_unwind: bool = false,
+    _: u7 = 0,
+};
 
 /// `Path`: how the caller resolves the path of a `sym` operand.
 pub fn Asm(comptime Path: type) type {

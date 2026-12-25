@@ -14,7 +14,9 @@ pub fn one(item: anytype) []const u8 {
 }
 
 fn check(comptime T: type) void {
-    if (!dense(T)) @compileError(@typeName(T) ++ " has padding, unused bits or an address: its memory differs between runs");
+    if (!dense(T)) {
+        @compileError(@typeName(T) ++ " has padding, unused bits or an address: its memory differs between runs");
+    }
 }
 
 pub fn dense(comptime T: type) bool {

@@ -55,7 +55,8 @@ pub fn asks(queue: *Queue, key: T) bool {
 /// Demands what `asks` held back and `b` still calls.
 pub fn demand(queue: *Queue, b: *const g.Body, depth: u32) !void {
     for (b.blocks) |block| switch (block.terminator) {
-        inline .call, .tail_call => |c| if (c.callee == .constant and asks(queue, c.callee.constant.ty)) try instance.names(queue, &c.callee.constant, depth),
+        inline .call, .tail_call => |c| if (c.callee == .constant and asks(queue, c.callee.constant.ty))
+            try instance.names(queue, &c.callee.constant, depth),
         .drop => |d| {
             const t = try g.placeType(queue.ts, b.locals, b.projections, d.place);
             if (queue.ts.tag(t) != .coroutine) continue;
@@ -71,11 +72,13 @@ pub fn demand(queue: *Queue, b: *const g.Body, depth: u32) !void {
 /// Whether `run` could do anything for `b`, which has all its types.
 pub fn any(queue: *Queue, b: *const g.Body) bool {
     if (b.session.len != 0) return false;
-    for (b.blocks) |block| if (called(queue, block.terminator)) |f| {
-        if (queue.q.langOf(f.def) != .next) continue;
-        const t = queue.ts.items(f.args)[0].term();
-        if (queue.ts.tag(t) == .coroutine or queue.q.lang(.walk) != null and queue.ts.tag(t) == .adt) return true;
-    };
+    for (b.blocks) |block| {
+        if (called(queue, block.terminator)) |f| {
+            if (queue.q.langOf(f.def) != .next) continue;
+            const t = queue.ts.items(f.args)[0].term();
+            if (queue.ts.tag(t) == .coroutine or queue.q.lang(.walk) != null and queue.ts.tag(t) == .adt) return true;
+        }
+    }
     return false;
 }
 
@@ -204,11 +207,14 @@ const Walks = struct {
                 },
                 .ref => |x| {
                     if (x.kind == .shared or x.kind == .fake) return .no;
-                    if (x.place.path.len == 0) return .{ .lent = .{ .walk = x.place.local, .by = by.items, .first = made } };
+                    if (x.place.path.len == 0) {
+                        return .{ .lent = .{ .walk = x.place.local, .by = by.items, .first = made } };
+                    }
                     const first = w.h.projections.items[x.place.path.start];
                     if (first == .field) {
                         const t = try g.placeType(w.ts, w.h.locals.items, w.h.projections.items, x.place);
-                        const takes = w.ts.tag(t) == .coroutine or w.ts.tag(t) == .adt and try w.implements(w.queue.q.lang(.walk) orelse return .no, t);
+                        const takes = w.ts.tag(t) == .coroutine or
+                            w.ts.tag(t) == .adt and try w.implements(w.queue.q.lang(.walk) orelse return .no, t);
                         return if (takes) .{ .part = x.place.local } else .no;
                     }
                     if (x.place.path.len != 1 or first != .deref) return .no;
@@ -225,6 +231,7 @@ const Walks = struct {
         const Count = struct {
             l: g.Local,
             n: u32 = 0,
+
             pub fn at(s: *@This(), p: g.Place, how: graft.How) !void {
                 if (p.local == s.l and how != .live and how != .dead) s.n += 1;
             }
@@ -258,6 +265,7 @@ const Walks = struct {
     const Touch = struct {
         set: *const Set,
         hit: bool = false,
+
         pub fn at(s: *@This(), p: g.Place, _: graft.How) !void {
             if (s.set.isSet(@backingInt(p.local))) s.hit = true;
         }
@@ -271,14 +279,18 @@ const Walks = struct {
 
     /// `x` where the statement is `place = move x`, all of both.
     fn moved(st: g.Statement) ?struct { to: g.Local, from: g.Local } {
-        if (st != .assign or st.assign.place.path.len != 0 or st.assign.value != .use or st.assign.value.use != .move) return null;
+        if (st != .assign or st.assign.place.path.len != 0 or st.assign.value != .use or st.assign.value.use != .move) {
+            return null;
+        }
         const from = st.assign.value.use.move;
         return if (from.path.len == 0) .{ .to = st.assign.place.local, .from = from.local } else null;
     }
 
     /// `x` where the statement is `place = move x.field`, with all of the place.
     fn taken(w: *Walks, st: g.Statement) ?g.Local {
-        if (st != .assign or st.assign.place.path.len != 0 or st.assign.value != .use or st.assign.value.use != .move) return null;
+        if (st != .assign or st.assign.place.path.len != 0 or st.assign.value != .use or st.assign.value.use != .move) {
+            return null;
+        }
         const from = st.assign.value.use.move;
         return if (from.path.len != 0 and w.h.projections.items[from.path.start] == .field) from.local else null;
     }
@@ -307,7 +319,12 @@ const Walks = struct {
                                 }
                                 continue;
                             }
-                            if (x.place.path.len == 0 and x.value == .aggregate and x.value.aggregate.kind == .coroutine) continue;
+                            if (x.place.path.len == 0 and
+                                x.value == .aggregate and
+                                x.value.aggregate.kind == .coroutine)
+                            {
+                                continue;
+                            }
                             if (w.taken(st)) |from| return .{ .part = from };
                             if (lent.first.block == i and lent.first.statement == n) continue;
                             return .no;
@@ -355,14 +372,16 @@ const Walks = struct {
     }
 
     fn apartIn(w: *Walks, b: *const g.Body, members: Set) !bool {
-        for (b.blocks, 0..) |block, i| for (statements(b, block), 0..) |st, n| {
-            if (st != .assign or st.assign.place.path.len != 0) continue;
-            const l = st.assign.place.local;
-            if (!members.isSet(@backingInt(l))) continue;
-            var others = try members.clone(w.a);
-            others.unset(@backingInt(l));
-            if (!try w.alone(b, l, &others, .{ .block = @intCast(i), .statement = @intCast(n + 1) })) return false;
-        };
+        for (b.blocks, 0..) |block, i| {
+            for (statements(b, block), 0..) |st, n| {
+                if (st != .assign or st.assign.place.path.len != 0) continue;
+                const l = st.assign.place.local;
+                if (!members.isSet(@backingInt(l))) continue;
+                var others = try members.clone(w.a);
+                others.unset(@backingInt(l));
+                if (!try w.alone(b, l, &others, .{ .block = @intCast(i), .statement = @intCast(n + 1) })) return false;
+            }
+        }
         return true;
     }
 
@@ -375,6 +394,7 @@ const Walks = struct {
             a: A,
             seen: Set,
             list: List(u32) = .empty,
+
             fn each(s: *@This(), to: g.Block) A.Error!void {
                 if (s.seen.isSet(@backingInt(to))) return;
                 s.seen.set(@backingInt(to));
@@ -430,6 +450,7 @@ const Walks = struct {
         b: *const g.Body,
         set: *const Set,
         ok: bool = true,
+
         pub fn at(s: *@This(), p: g.Place, _: graft.How) !void {
             if (!s.set.isSet(@backingInt(p.local))) return;
             const steps = s.b.projection(p);
@@ -465,12 +486,19 @@ const Walks = struct {
                         }
                         continue;
                     }
-                    if (st == .assign and st.assign.place.path.len == 0 and set.isSet(@backingInt(st.assign.place.local))) {
+                    if (st == .assign and
+                        st.assign.place.path.len == 0 and
+                        set.isSet(@backingInt(st.assign.place.local)))
+                    {
                         // The type that holds this one is finite, so this ends.
                         if (w.taken(st)) |from| return if (set.isSet(@backingInt(from))) false else w.split(from);
                         if (st.assign.value != .aggregate) return false;
                         const made = st.assign.value.aggregate;
-                        if (made.kind != .tuple and (made.kind != .adt or made.kind.adt.active_field != null) or made.fields.len != fields.len) return false;
+                        if (made.kind != .tuple and (made.kind != .adt or made.kind.adt.active_field != null) or
+                            made.fields.len != fields.len)
+                        {
+                            return false;
+                        }
                         var touch: Touch = .{ .set = &set };
                         try graft.reads(&b, st.assign.value, &touch);
                         if (touch.hit) return false;
@@ -488,7 +516,9 @@ const Walks = struct {
                     },
                     .call => |x| {
                         const takes = for (h.operands.items[x.args.start..][0..x.args.len]) |op| {
-                            if (op == .move and op.move.path.len == 0 and set.isSet(@backingInt(op.move.local))) break true;
+                            if (op == .move and op.move.path.len == 0 and set.isSet(@backingInt(op.move.local))) {
+                                break true;
+                            }
                         } else false;
                         if (takes or x.dest.path.len == 0 and set.isSet(@backingInt(x.dest.local))) {
                             maker = @intCast(i);
@@ -518,14 +548,19 @@ const Walks = struct {
         const Part = struct {
             h: *const Host,
             first: []const ?u32,
+
             fn of(m: @This(), x: g.Local) ?u32 {
                 const i = @backingInt(x);
                 return if (i < m.first.len) m.first[i] else null;
             }
+
             pub fn at(m: @This(), p: g.Place) !g.Place {
                 const start = m.of(p.local) orelse return p;
                 const field = m.h.projections.items[p.path.start].field.index;
-                return .{ .local = @fromBackingInt(start + field), .path = .{ .start = p.path.start + 1, .len = p.path.len - 1 } };
+                return .{
+                    .local = @fromBackingInt(start + field),
+                    .path = .{ .start = p.path.start + 1, .len = p.path.len - 1 },
+                };
             }
         };
         const part: Part = .{ .h = h, .first = first };
@@ -541,7 +576,10 @@ const Walks = struct {
                     if (part.of(x)) |start| {
                         for (0..fields.len) |k| {
                             const one: g.Local = @fromBackingInt(start + @as(u32, @intCast(k)));
-                            try all.append(w.a, if (st == .storage_live) .{ .storage_live = one } else .{ .storage_dead = one });
+                            try all.append(
+                                w.a,
+                                if (st == .storage_live) .{ .storage_live = one } else .{ .storage_dead = one },
+                            );
                         }
                         continue;
                     }
@@ -550,18 +588,26 @@ const Walks = struct {
                         const from = part.of(x.from).?;
                         for (0..fields.len) |k| {
                             const j: u32 = @intCast(k);
-                            try all.append(w.a, .{ .assign = .{ .place = .of(@fromBackingInt(to + j)), .value = .{ .use = .{ .move = .of(@fromBackingInt(from + j)) } } } });
+                            try all.append(w.a, .{ .assign = .{
+                                .place = .of(@fromBackingInt(to + j)),
+                                .value = .{ .use = .{ .move = .of(@fromBackingInt(from + j)) } },
+                            } });
                         }
                         continue;
                     }
-                } else if (st == .assign and st.assign.place.path.len == 0) if (part.of(st.assign.place.local)) |to| {
-                    const from = st.assign.value.aggregate.fields.start;
-                    for (0..fields.len) |k| {
-                        const j: u32 = @intCast(k);
-                        try all.append(w.a, .{ .assign = .{ .place = .of(@fromBackingInt(to + j)), .value = .{ .use = h.operands.items[from + j] } } });
+                } else if (st == .assign and st.assign.place.path.len == 0) {
+                    if (part.of(st.assign.place.local)) |to| {
+                        const from = st.assign.value.aggregate.fields.start;
+                        for (0..fields.len) |k| {
+                            const j: u32 = @intCast(k);
+                            try all.append(w.a, .{ .assign = .{
+                                .place = .of(@fromBackingInt(to + j)),
+                                .value = .{ .use = h.operands.items[from + j] },
+                            } });
+                        }
+                        continue;
                     }
-                    continue;
-                };
+                }
                 const made = try graft.mapStatement(&m, st);
                 try all.append(w.a, made);
             }
@@ -602,17 +648,34 @@ const Walks = struct {
         if (try q.dispatch.rule(q, c.callee) != null) return false;
         const target = try q.dispatch.resolve(q, key);
         const guest = try w.open(target) orelse return false;
-        if (guest.blocks.len > limits.maker or guest.asms.len != 0 or guest.spread or guest.session.len != 0) return false;
+        if (guest.blocks.len > limits.maker or guest.asms.len != 0 or guest.spread or guest.session.len != 0) {
+            return false;
+        }
         if (guest.args != c.args.len) return false;
         for (guest.blocks) |x| if (x.terminator == .tail_call) return false;
         const ret = try w.h.local(guest.locals[0].ty, at.origin);
-        const back = if (c.target) |to| try w.h.add(.{ .origin = at.origin, .crate = at.crate, .cleanup = at.cleanup, .statements = try w.h.say(&.{.{ .assign = .{ .place = c.dest, .value = .{ .use = .{ .move = .of(ret) } } } }}), .terminator = .{ .goto = to } }) else null;
+        const back = if (c.target) |to|
+            try w.h.add(.{
+                .origin = at.origin,
+                .crate = at.crate,
+                .cleanup = at.cleanup,
+                .statements = try w.h.say(&.{.{ .assign = .{
+                    .place = c.dest,
+                    .value = .{ .use = .{ .move = .of(ret) } },
+                } }}),
+                .terminator = .{ .goto = to },
+            })
+        else
+            null;
         const put = try w.h.put(&guest, .{ .ret = ret, .done = back, .unwind = c.unwind, .cleanup = at.cleanup }, w);
         var all: List(g.Statement) = .empty;
         try all.appendSlice(w.a, w.h.list(at.statements));
         for (0..c.args.len) |i| {
             const to: g.Local = @fromBackingInt(@backingInt(put.args) + @as(u32, @intCast(i)));
-            try all.append(w.a, .{ .assign = .{ .place = .of(to), .value = .{ .use = w.h.operands.items[c.args.start + i] } } });
+            try all.append(w.a, .{ .assign = .{
+                .place = .of(to),
+                .value = .{ .use = w.h.operands.items[c.args.start + i] },
+            } });
         }
         const said = try w.h.say(all.items);
         w.h.blocks.items[block].statements = said;
@@ -668,7 +731,10 @@ const Walks = struct {
         for (shape.fields[2..], kept) |field, *to| to.* = try h.local(try q.concrete(field, T.no_args), origin);
         const state = try h.local(shape.fields[0], origin);
         const frame: graft.Frame = .{ .state = state, .captured = parts, .kept = kept };
-        const start: g.Operand = .{ .constant = .{ .ty = shape.fields[0], .value = .{ .term = try g.integerTerm(w.ts, shape.fields[0], 0) } } };
+        const start: g.Operand = .{ .constant = .{
+            .ty = shape.fields[0],
+            .value = .{ .term = try g.integerTerm(w.ts, shape.fields[0], 0) },
+        } };
 
         var all: List(g.Statement) = .empty;
         const n = h.blocks.items.len;
@@ -691,7 +757,12 @@ const Walks = struct {
                         const fields = x.value.aggregate.fields;
                         if (fields.len != parts.len) return error.InvalidRecord;
                         try all.append(w.a, .{ .assign = .{ .place = .of(state), .value = .{ .use = start } } });
-                        for (parts, fields.start..) |part, k| try all.append(w.a, .{ .assign = .{ .place = .of(part), .value = .{ .use = h.operands.items[k] } } });
+                        for (parts, fields.start..) |part, k| {
+                            try all.append(w.a, .{ .assign = .{
+                                .place = .of(part),
+                                .value = .{ .use = h.operands.items[k] },
+                            } });
+                        }
                         continue;
                     },
                     else => {},
@@ -704,7 +775,20 @@ const Walks = struct {
             }
             if (block.terminator != .drop or !members.isSet(@backingInt(block.terminator.drop.place.local))) continue;
             const x = block.terminator.drop;
-            const entry = if (ender) |*e| (try h.put(e, .{ .ret = try h.local(.unit, block.origin), .done = x.target, .unwind = x.unwind, .cleanup = block.cleanup, .frame = frame }, w)).entry else x.target;
+            const entry = if (ender) |*e|
+                (try h.put(
+                    e,
+                    .{
+                        .ret = try h.local(.unit, block.origin),
+                        .done = x.target,
+                        .unwind = x.unwind,
+                        .cleanup = block.cleanup,
+                        .frame = frame,
+                    },
+                    w,
+                )).entry
+            else
+                x.target;
             h.blocks.items[i].terminator = .{ .goto = entry };
         }
 
@@ -713,14 +797,35 @@ const Walks = struct {
         var done = c.target;
         if (c.dest.path.len != 0) {
             answer = try h.local(guest.locals[0].ty, block.origin);
-            if (c.target) |to| done = try h.add(.{ .origin = block.origin, .crate = block.crate, .cleanup = block.cleanup, .statements = try h.say(&.{.{ .assign = .{ .place = c.dest, .value = .{ .use = .{ .move = .of(answer) } } } }}), .terminator = .{ .goto = to } });
+            if (c.target) |to| {
+                done = try h.add(.{
+                    .origin = block.origin,
+                    .crate = block.crate,
+                    .cleanup = block.cleanup,
+                    .statements = try h.say(&.{.{ .assign = .{
+                        .place = c.dest,
+                        .value = .{ .use = .{ .move = .of(answer) } },
+                    } }}),
+                    .terminator = .{ .goto = to },
+                });
+            }
         }
-        const put = try h.put(&guest, .{ .ret = answer, .done = done, .unwind = c.unwind, .cleanup = block.cleanup, .frame = frame }, w);
+        const put = try h.put(
+            &guest,
+            .{ .ret = answer, .done = done, .unwind = c.unwind, .cleanup = block.cleanup, .frame = frame },
+            w,
+        );
         h.blocks.items[at].terminator = .{ .goto = put.entry };
         var it = members.iterator(.{});
         while (it.next()) |l| h.locals.items[l].ty = .unit;
         for (lent.by) |l| h.locals.items[@backingInt(l)].ty = .unit;
-        try w.turns.append(w.a, .{ .state = state, .entry = put.entry, .after = done, .yields = shape.states - fixed, .fixed = fixed });
+        try w.turns.append(w.a, .{
+            .state = state,
+            .entry = put.entry,
+            .after = done,
+            .yields = shape.states - fixed,
+            .fixed = fixed,
+        });
         try w.answers.append(w.a, answer);
         w.changed = true;
         return true;
@@ -735,11 +840,26 @@ const Walks = struct {
         if (lent.walk == .ret or !try w.implements(trait, t)) return false;
         if (@backingInt(lent.walk) <= h.b.args) return w.settle(lent.walk);
         const list = try w.ts.list(&.{.of(.ty, t)});
-        const run_ = try w.open(try q.dispatch.resolve(q, try w.ts.make(.{ .fn_def = .{ .def = method, .args = list } }))) orelse return false;
+        const run_ = try w.open(try q.dispatch.resolve(
+            q,
+            try w.ts.make(.{ .fn_def = .{ .def = method, .args = list } }),
+        )) orelse return false;
         // What a function that yields does itself: it makes the walk of its one argument.
-        if (run_.args != 1 or run_.blocks.len != 1 or run_.blocks[0].terminator != .return_ or run_.blocks[0].statements.len != 1) return false;
+        if (run_.args != 1 or
+            run_.blocks.len != 1 or
+            run_.blocks[0].terminator != .return_ or
+            run_.blocks[0].statements.len != 1)
+        {
+            return false;
+        }
         const only_ = run_.statements[run_.blocks[0].statements.start];
-        if (only_ != .assign or only_.assign.value != .aggregate or only_.assign.value.aggregate.kind != .coroutine or only_.assign.value.aggregate.fields.len != 1) return false;
+        if (only_ != .assign or
+            only_.assign.value != .aggregate or
+            only_.assign.value.aggregate.kind != .coroutine or
+            only_.assign.value.aggregate.fields.len != 1)
+        {
+            return false;
+        }
         // It must capture the iterator and not a part of it.
         const given = run_.operands[only_.assign.value.aggregate.fields.start];
         if (given != .move or given.move.path.len != 0 or @backingInt(given.move.local) != 1) return false;
@@ -747,7 +867,10 @@ const Walks = struct {
         if (w.ts.tag(made) != .coroutine) return false;
         const self = try w.ts.list(&.{.of(.ty, made)});
         const c = h.blocks.items[at].terminator.call;
-        const callee = try w.ts.make(.{ .fn_def = .{ .def = w.ts.get(c.callee.constant.ty).fn_def.def, .args = self } });
+        const callee = try w.ts.make(.{ .fn_def = .{
+            .def = w.ts.get(c.callee.constant.ty).fn_def.def,
+            .args = self,
+        } });
         const guest = try w.open(try q.dispatch.resolve(q, callee)) orelse return false;
         if (guest.locals[0].ty != try g.placeType(w.ts, h.locals.items, h.projections.items, c.dest)) return false;
         // The loop has a drop only where the iterator owes one. If it owes none, neither may its walk.
@@ -755,7 +878,13 @@ const Walks = struct {
             .trivial => {},
             .item => |key| {
                 const ender = try w.open(try q.dispatch.resolve(q, key)) orelse return false;
-                for (ender.blocks) |x| if (x.terminator == .drop and try w.owes(try g.placeType(w.ts, ender.locals, ender.projections, x.terminator.drop.place))) return false;
+                for (ender.blocks) |x| {
+                    if (x.terminator == .drop and
+                        try w.owes(try g.placeType(w.ts, ender.locals, ender.projections, x.terminator.drop.place)))
+                    {
+                        return false;
+                    }
+                }
             },
         };
         var set: Set = try .initEmpty(w.a, h.locals.items.len);
@@ -775,7 +904,11 @@ const Walks = struct {
                 .drop => |x| if (x.place.path.len != 0 or x.shell or x.with != null) return false,
                 .call => |x| {
                     if (x.dest.local != lent.walk or x.dest.path.len != 0) return false;
-                    for (h.operands.items[x.args.start..][0..x.args.len]) |op| if (op != .constant and (if (op == .copy) op.copy else op.move).local == lent.walk) return false;
+                    for (h.operands.items[x.args.start..][0..x.args.len]) |op| {
+                        if (op != .constant and (if (op == .copy) op.copy else op.move).local == lent.walk) {
+                            return false;
+                        }
+                    }
                 },
                 else => return false,
             }
@@ -786,7 +919,10 @@ const Walks = struct {
         const after = try h.local(try q.concrete(made, T.no_args), origin);
         const fields: g.Range = .{ .start = try graft.index(h.operands.items.len), .len = 1 };
         try h.operands.append(w.a, .{ .move = .of(before) });
-        const begin: g.Statement = .{ .assign = .{ .place = .of(after), .value = .{ .aggregate = .{ .kind = only_.assign.value.aggregate.kind, .fields = fields } } } };
+        const begin: g.Statement = .{ .assign = .{
+            .place = .of(after),
+            .value = .{ .aggregate = .{ .kind = only_.assign.value.aggregate.kind, .fields = fields } },
+        } };
         var all: List(g.Statement) = .empty;
         const n = h.blocks.items.len;
         for (0..n) |i| {
@@ -813,7 +949,13 @@ const Walks = struct {
                 .call => |x| if (x.dest.local == lent.walk) {
                     h.blocks.items[i].terminator.call.dest = .of(before);
                     if (x.target) |to| {
-                        const via = try h.add(.{ .origin = block.origin, .crate = block.crate, .cleanup = block.cleanup, .statements = try h.say(&.{begin}), .terminator = .{ .goto = to } });
+                        const via = try h.add(.{
+                            .origin = block.origin,
+                            .crate = block.crate,
+                            .cleanup = block.cleanup,
+                            .statements = try h.say(&.{begin}),
+                            .terminator = .{ .goto = to },
+                        });
                         h.blocks.items[i].terminator.call.target = via;
                     }
                 },
@@ -834,6 +976,7 @@ const Walks = struct {
         if (h.b.spread) return false;
         const Back = struct {
             found: bool = false,
+
             fn each(s: *@This(), to: g.Block) A.Error!void {
                 if (to == .entry) s.found = true;
             }
@@ -848,6 +991,7 @@ const Walks = struct {
         const Home = struct {
             from: g.Local,
             to: g.Local,
+
             pub fn at(m: @This(), p: g.Place) !g.Place {
                 return .{ .local = if (p.local == m.from) m.to else p.local, .path = p.path };
             }
@@ -859,7 +1003,9 @@ const Walks = struct {
         for (0..h.blocks.items.len) |i| {
             const block = h.blocks.items[i];
             all.clearRetainingCapacity();
-            if (i == 0) try all.append(w.a, .{ .assign = .{ .place = .of(home), .value = .{ .use = .{ .move = .of(l) } } } });
+            if (i == 0) {
+                try all.append(w.a, .{ .assign = .{ .place = .of(home), .value = .{ .use = .{ .move = .of(l) } } } });
+            }
             for (h.list(block.statements)) |st| {
                 const made = try graft.mapStatement(&m, st);
                 try all.append(w.a, made);

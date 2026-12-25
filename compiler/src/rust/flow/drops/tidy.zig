@@ -72,14 +72,18 @@ fn run(a: A, b: g.Body, blocks: []g.BlockInfo) !g.Body {
     try s.reach();
     try s.compact();
     var used: usize = 0;
-    for (s.reads, 1..) |n, i| if (n != 0) {
-        used = i;
-    };
+    for (s.reads, 1..) |n, i| {
+        if (n != 0) {
+            used = i;
+        }
+    }
     // A teardown call writes a unit that nothing reads.
-    for (s.blocks) |block| if (block.terminator == .call) {
-        const l = @backingInt(block.terminator.call.dest.local);
-        if (l >= own) used = @max(used, l - own + 1);
-    };
+    for (s.blocks) |block| {
+        if (block.terminator == .call) {
+            const l = @backingInt(block.terminator.call.dest.local);
+            if (l >= own) used = @max(used, l - own + 1);
+        }
+    }
     s.b.locals = b.locals[0 .. own + used];
     return s.b;
 }
@@ -105,6 +109,7 @@ const Graph = struct {
         const Visit = struct {
             s: *Graph,
             n: *u32,
+
             fn each(v: @This(), to: *g.Block) void {
                 const at = @backingInt(to.*);
                 if (v.s.live[at]) return;
@@ -128,7 +133,8 @@ const Graph = struct {
             return;
         }
         switch (@typeInfo(V)) {
-            .@"struct" => |info| if (info.layout == .auto) inline for (comptime std.meta.fieldNames(V)) |name| s.read(@field(v, name)),
+            .@"struct" => |info| if (info.layout == .auto)
+                inline for (comptime std.meta.fieldNames(V)) |name| s.read(@field(v, name)),
             .@"union" => switch (v) {
                 inline else => |x| s.read(x),
             },
@@ -241,11 +247,13 @@ const Graph = struct {
         var targets: usize = 0;
         // Blocks can share statements, so there can be more than the body has.
         var most: usize = 0;
-        for (s.blocks, s.live) |*block, keep| if (keep) {
-            most += block.statements.len;
-            try s.edges(&block.terminator, entries, enter);
-            if (block.terminator == .switch_int) targets += block.terminator.switch_int.targets.len;
-        };
+        for (s.blocks, s.live) |*block, keep| {
+            if (keep) {
+                most += block.statements.len;
+                try s.edges(&block.terminator, entries, enter);
+                if (block.terminator == .switch_int) targets += block.terminator.switch_int.targets.len;
+            }
+        }
         const joined = try s.a.alloc(bool, s.blocks.len);
         @memset(joined, false);
         for (s.blocks, s.live) |block, keep| {
@@ -255,10 +263,12 @@ const Graph = struct {
         }
         // From here on, the new number of each block that is kept.
         var n: u32 = 0;
-        for (entries, s.live, joined) |*id, keep, inside| if (keep and !inside) {
-            id.* = n;
-            n += 1;
-        };
+        for (entries, s.live, joined) |*id, keep, inside| {
+            if (keep and !inside) {
+                id.* = n;
+                n += 1;
+            }
+        }
         const blocks = try s.a.alloc(g.BlockInfo, n);
         var statements: std.ArrayList(g.Statement) = .empty;
         const located = s.b.statement_origins.len != 0;

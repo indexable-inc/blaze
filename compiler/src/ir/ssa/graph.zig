@@ -257,11 +257,13 @@ pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
                 .aux = @intCast(b_idx),
             });
         }
-        if (unset) for (blk.phis.items) |phi_id| {
-            if (old_ops[phi_id] != .phi or !holdsZero(old_tys[phi_id])) continue;
-            remap[phi_id] = @intCast(out.insts.len);
-            out.insts.appendAssumeCapacity(ssa.Inst.makeConst(old_tys[phi_id], 0));
-        };
+        if (unset) {
+            for (blk.phis.items) |phi_id| {
+                if (old_ops[phi_id] != .phi or !holdsZero(old_tys[phi_id])) continue;
+                remap[phi_id] = @intCast(out.insts.len);
+                out.insts.appendAssumeCapacity(ssa.Inst.makeConst(old_tys[phi_id], 0));
+            }
+        }
 
         for (blk.body.items) |old_id| {
             const op = old_ops[old_id];

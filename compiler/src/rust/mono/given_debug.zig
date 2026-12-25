@@ -15,13 +15,19 @@ fn name(t: T, text: ids.Symbol) g.Operand {
 
 fn borrow(b: anytype, ts: ty.Types, local: g.Local) !g.Local {
     const ref = try b.local(try shared(ts, b.locals.items[@backingInt(local)].ty));
-    try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .of(local) } } } });
+    try b.statements.append(b.a, .{ .assign = .{
+        .place = .of(ref),
+        .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .of(local) } },
+    } });
     return ref;
 }
 
 fn unsize(b: anytype, ref: g.Local, dest: T) !g.Operand {
     const out = try b.local(dest);
-    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .cast = .{ .value = .{ .copy = .of(ref) }, .ty = dest, .kind = .unsize } } } });
+    try b.statements.append(b.a, .{ .assign = .{
+        .place = .of(out),
+        .value = .{ .cast = .{ .value = .{ .copy = .of(ref) }, .ty = dest, .kind = .unsize } },
+    } });
     return .{ .copy = .of(out) };
 }
 
@@ -63,7 +69,9 @@ const Helper = struct {
         const fields = ts.get(ref.ref.ty);
         if (fields != .slice) return error.MissingFormatHelpers;
         const elem = ts.get(fields.slice.elem);
-        if (elem != .ref or elem.ref.mutability != .not or ts.tag(elem.ref.ty) != .dynamic) return error.MissingFormatHelpers;
+        if (elem != .ref or elem.ref.mutability != .not or ts.tag(elem.ref.ty) != .dynamic) {
+            return error.MissingFormatHelpers;
+        }
         return .{
             .item = try ts.make(.{ .fn_def = .{ .def = def, .args = list } }),
             .names = names,
@@ -96,7 +104,16 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
         if (first) |base| b.targets.items[base + v].block = @fromBackingInt(@intCast(b.blocks.items.len));
         const record = variant.shape == .record;
         const slot = &cache[@intFromBool(record)];
-        if (slot.* == null) slot.* = try Helper.init(queue, if (record) helpers.record else helpers.tuple, record, formatter, result, str);
+        if (slot.* == null) {
+            slot.* = try Helper.init(
+                queue,
+                if (record) helpers.record else helpers.tuple,
+                record,
+                formatter,
+                result,
+                str,
+            );
+        }
         const h = slot.*.?;
         const names = if (h.names) |dest| blk: {
             const start: u32 = @intCast(b.operands.items.len);

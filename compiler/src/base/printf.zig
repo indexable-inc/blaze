@@ -4,13 +4,18 @@ const tool = @import("tool.zig");
 const S = tool.S;
 const A = tool.A;
 const Error = tool.Error;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const Arg = struct { text: S, number: f64, is_number: bool = false };
 
 const Mode = union(enum) { awk, shell: *bool };
 
 pub fn escapes(a: A, text: S, mode: Mode) Error!S {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         if (text[i] != '\\' or i + 1 == text.len) {
@@ -52,14 +57,14 @@ pub fn escapes(a: A, text: S, mode: Mode) Error!S {
 }
 
 test "base escapes preserve awk patterns and shell output termination" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var ended = false;
     const text = "\\0101\\n\\/\\'\\\n\\b\\cend\\";
-    try std.testing.expectEqualStrings("\x081\n/\\'\\b\\cend\\", try escapes(a, text, .awk));
-    try std.testing.expectEqualStrings("A\n\\/'\\\n\x08", try escapes(a, text, .{ .shell = &ended }));
-    try std.testing.expect(ended);
+    try testing.expectEqualStrings("\x081\n/\\'\\b\\cend\\", try escapes(a, text, .awk));
+    try testing.expectEqualStrings("A\n\\/'\\\n\x08", try escapes(a, text, .{ .shell = &ended }));
+    try testing.expect(ended);
 }
 
 /// One number as `%.6g` and the like.
@@ -68,7 +73,7 @@ pub fn number(a: A, how: S, n: f64) Error!S {
 }
 
 pub fn format(a: A, how: S, args: []const Arg) Error!S {
-    var out: std.ArrayList(u8) = .empty;
+    var out: ArrayList(u8) = .empty;
     var used: usize = 0;
     var i: usize = 0;
     while (i < how.len) {
@@ -88,7 +93,7 @@ pub fn format(a: A, how: S, args: []const Arg) Error!S {
 }
 
 /// Writes what the directive at the start of `how` gives, and returns its length.
-pub fn one(a: A, out: *std.ArrayList(u8), how: S, args: []const Arg, used: *usize) Error!usize {
+pub fn one(a: A, out: *ArrayList(u8), how: S, args: []const Arg, used: *usize) Error!usize {
     var i: usize = 1;
     var left = false;
     var zero = false;
@@ -121,17 +126,22 @@ pub fn one(a: A, out: *std.ArrayList(u8), how: S, args: []const Arg, used: *usiz
         } else while (i < how.len and std.ascii.isDigit(how[i])) : (i += 1) n = @min(n * 10 + how[i] - '0', 4096);
         if (part == 0) width = n else digits = n;
     }
-    while (i < how.len and std.mem.findScalar(u8, "hlLqjzt", how[i]) != null) i += 1;
+    while (i < how.len and mem.findScalar(u8, "hlLqjzt", how[i]) != null) i += 1;
     if (i >= how.len) return error.Unsupported;
     const c = how[i];
-    var text: std.ArrayList(u8) = .empty;
+    var text: ArrayList(u8) = .empty;
     var sign: S = "";
     var numeric = true;
     switch (c) {
         's', 'c' => {
             numeric = false;
             const arg = next(args, used);
-            const s = if (c == 's') arg.text else if (arg.is_number) try a.dupe(u8, &.{@truncate(@as(u64, @bitCast(whole(arg.number))))}) else arg.text[0..@min(1, arg.text.len)];
+            const s = if (c == 's')
+                arg.text
+            else if (arg.is_number)
+                try a.dupe(u8, &.{@truncate(@as(u64, @bitCast(whole(arg.number))))})
+            else
+                arg.text[0..@min(1, arg.text.len)];
             try text.appendSlice(a, s[0..@min(s.len, digits orelse s.len)]);
         },
         'd', 'i', 'u', 'x', 'X', 'o' => {
@@ -140,10 +150,10 @@ pub fn one(a: A, out: *std.ArrayList(u8), how: S, args: []const Arg, used: *usiz
             sign = if (signed and v < 0) "-" else if (signed) plus else "";
             const m: u64 = if (signed) @abs(v) else @bitCast(v);
             const body = switch (c) {
-                'x' => try std.fmt.allocPrint(a, "{x}", .{m}),
-                'X' => try std.fmt.allocPrint(a, "{X}", .{m}),
-                'o' => try std.fmt.allocPrint(a, "{o}", .{m}),
-                else => try std.fmt.allocPrint(a, "{d}", .{m}),
+                'x' => try fmt.allocPrint(a, "{x}", .{m}),
+                'X' => try fmt.allocPrint(a, "{X}", .{m}),
+                'o' => try fmt.allocPrint(a, "{o}", .{m}),
+                else => try fmt.allocPrint(a, "{d}", .{m}),
             };
             if (alt and m != 0) sign = switch (c) {
                 'x' => "0x",
@@ -159,7 +169,7 @@ pub fn one(a: A, out: *std.ArrayList(u8), how: S, args: []const Arg, used: *usiz
         },
         'f', 'F', 'e', 'E', 'g', 'G' => {
             const v = next(args, used).number;
-            sign = if (std.math.signbit(v)) "-" else plus;
+            sign = if (math.signbit(v)) "-" else plus;
             try real(a, &text, @abs(v), c, digits orelse 6, alt);
         },
         else => return error.Unsupported,
@@ -181,29 +191,32 @@ fn next(args: []const Arg, used: *usize) Arg {
 
 fn whole(n: f64) i64 {
     if (n != n) return 0;
-    return if (n >= 0x1p63) std.math.maxInt(i64) else if (n <= -0x1p63) std.math.minInt(i64) else @trunc(n);
+    return if (n >= 0x1p63) math.maxInt(i64) else if (n <= -0x1p63) math.minInt(i64) else @trunc(n);
 }
 
-fn real(a: A, out: *std.ArrayList(u8), v: f64, c: u8, digits: usize, alt: bool) Error!void {
-    if (!std.math.isFinite(v)) return out.appendSlice(a, if (v != v) "nan" else "inf");
+fn real(a: A, out: *ArrayList(u8), v: f64, c: u8, digits: usize, alt: bool) Error!void {
+    if (!math.isFinite(v)) return out.appendSlice(a, if (v != v) "nan" else "inf");
     switch (std.ascii.toLower(c)) {
-        'f' => try out.appendSlice(a, try std.fmt.allocPrint(a, "{d:.[1]}", .{ v, digits })),
+        'f' => try out.appendSlice(a, try fmt.allocPrint(a, "{d:.[1]}", .{ v, digits })),
         'e' => {
-            const text = try std.fmt.allocPrint(a, "{e:.[1]}", .{ v, digits });
-            const at = std.mem.findScalar(u8, text, 'e').?;
-            const power = std.fmt.parseInt(i32, text[at + 1 ..], 10) catch 0;
+            const text = try fmt.allocPrint(a, "{e:.[1]}", .{ v, digits });
+            const at = mem.findScalar(u8, text, 'e').?;
+            const power = fmt.parseInt(i32, text[at + 1 ..], 10) catch 0;
             try out.appendSlice(a, text[0..at]);
-            try out.appendSlice(a, try std.fmt.allocPrint(a, "{c}{c}{d:0>2}", .{ c, @as(u8, if (power < 0) '-' else '+'), @abs(power) }));
+            try out.appendSlice(
+                a,
+                try fmt.allocPrint(a, "{c}{c}{d:0>2}", .{ c, @as(u8, if (power < 0) '-' else '+'), @abs(power) }),
+            );
         },
         else => {
             const precise = @max(digits, 1);
-            const text = try std.fmt.allocPrint(a, "{e:.[1]}", .{ v, precise - 1 });
-            const power = std.fmt.parseInt(i32, text[std.mem.findScalar(u8, text, 'e').? + 1 ..], 10) catch 0;
+            const text = try fmt.allocPrint(a, "{e:.[1]}", .{ v, precise - 1 });
+            const power = fmt.parseInt(i32, text[mem.findScalar(u8, text, 'e').? + 1 ..], 10) catch 0;
             const start = out.items.len;
             if (power < -4 or power >= precise) {
                 try real(a, out, v, c - 2, precise - 1, false);
                 if (!alt) {
-                    const at = std.mem.findScalarPos(u8, out.items, start, c - 2).?;
+                    const at = mem.findScalarPos(u8, out.items, start, c - 2).?;
                     const tail = try a.dupe(u8, out.items[at..]);
                     out.shrinkRetainingCapacity(at);
                     trimZeros(out, start);
@@ -217,8 +230,8 @@ fn real(a: A, out: *std.ArrayList(u8), v: f64, c: u8, digits: usize, alt: bool) 
     }
 }
 
-fn trimZeros(out: *std.ArrayList(u8), start: usize) void {
-    if (std.mem.findScalarPos(u8, out.items, start, '.') == null) return;
+fn trimZeros(out: *ArrayList(u8), start: usize) void {
+    if (mem.findScalarPos(u8, out.items, start, '.') == null) return;
     while (out.items[out.items.len - 1] == '0') out.items.len -= 1;
     if (out.items[out.items.len - 1] == '.') out.items.len -= 1;
 }

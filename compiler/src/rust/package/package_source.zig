@@ -2,6 +2,7 @@
 //! strings: ask this type, never compare prefixes.
 const std = @import("std");
 const S = []const u8;
+const mem = std.mem;
 
 pub const Source = union(enum) {
     /// `url` as written, without `registry+` or `sparse+`.
@@ -12,20 +13,27 @@ pub const Source = union(enum) {
     /// Null for a package without a source: it lives in the workspace.
     pub fn parse(raw: ?S) error{InvalidPackageSource}!?Source {
         const text = raw orelse return null;
-        const plus = std.mem.findScalar(u8, text, '+') orelse return error.InvalidPackageSource;
+        const plus = mem.findScalar(u8, text, '+') orelse return error.InvalidPackageSource;
         const url = text[plus + 1 ..];
-        switch (std.meta.stringToEnum(enum { registry, sparse, git }, text[0..plus]) orelse return error.InvalidPackageSource) {
-            .registry => return .{ .registry = .{ .url = url, .crates_io = std.mem.eql(u8, url, "https://github.com/rust-lang/crates.io-index") } },
-            .sparse => return .{ .registry = .{ .url = url, .crates_io = std.mem.eql(u8, url, "https://index.crates.io/") } },
+        switch (std.meta.stringToEnum(enum { registry, sparse, git }, text[0..plus]) orelse
+            return error.InvalidPackageSource) {
+            .registry => return .{ .registry = .{
+                .url = url,
+                .crates_io = mem.eql(u8, url, "https://github.com/rust-lang/crates.io-index"),
+            } },
+            .sparse => return .{ .registry = .{
+                .url = url,
+                .crates_io = mem.eql(u8, url, "https://index.crates.io/"),
+            } },
             .git => {
-                const hash = std.mem.findScalarLast(u8, url, '#') orelse return error.InvalidPackageSource;
+                const hash = mem.findScalarLast(u8, url, '#') orelse return error.InvalidPackageSource;
                 const commit = url[hash + 1 ..];
                 if (commit.len != 40 and commit.len != 64) return error.InvalidPackageSource;
                 for (commit) |c| if (!std.ascii.isHex(c)) return error.InvalidPackageSource;
                 // The query is Cargo's (`?tag=`, `?rev=`), not the server's.
-                const end = std.mem.findScalar(u8, url[0..hash], '?') orelse hash;
+                const end = mem.findScalar(u8, url[0..hash], '?') orelse hash;
                 // A scheme also keeps the URL from reading as a git option.
-                const scheme = std.mem.find(u8, url[0..end], "://") orelse return error.InvalidPackageSource;
+                const scheme = mem.find(u8, url[0..end], "://") orelse return error.InvalidPackageSource;
                 if (scheme == 0 or !std.ascii.isAlphabetic(url[0])) return error.InvalidPackageSource;
                 return .{ .git = .{ .url = url[0..end], .commit = commit } };
             },
@@ -42,7 +50,7 @@ pub const Source = union(enum) {
         const text = raw orelse return false;
         if (ref.len < 2 or ref[0] != '(' or ref[ref.len - 1] != ')') return false;
         const want = ref[1 .. ref.len - 1];
-        return std.mem.startsWith(u8, text, want) and (text.len == want.len or text[want.len] == '#');
+        return mem.startsWith(u8, text, want) and (text.len == want.len or text[want.len] == '#');
     }
 };
 
@@ -55,7 +63,11 @@ test "manifest: package sources" {
     const git = (try Source.parse("git+https://example.org/a?tag=1#" ++ commit)).?.git;
     try t.expectEqualStrings("https://example.org/a", git.url);
     try t.expectEqualStrings(commit, git.commit);
-    for ([_]S{ "", "https://x", "svn+https://x", "git+https://x", "git+https://x#main", "git+--upload-pack=x#" ++ commit, "git+-x://y#" ++ commit }) |bad|
+    for ([_]S{
+        "",                      "https://x",          "svn+https://x",
+        "git+https://x",         "git+https://x#main", "git+--upload-pack=x#" ++ commit,
+        "git+-x://y#" ++ commit,
+    }) |bad|
         try t.expectError(error.InvalidPackageSource, Source.parse(bad));
     try t.expect(Source.named("git+https://x?tag=1#" ++ commit, "(git+https://x?tag=1)"));
     try t.expect(!Source.named("git+https://x?tag=10#" ++ commit, "(git+https://x?tag=1)"));

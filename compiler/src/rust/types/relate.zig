@@ -7,6 +7,7 @@ const fold = @import("fold.zig");
 const infer = @import("infer.zig");
 const Table = infer.Table;
 const Term = ty.Term;
+const ArrayList = std.ArrayList;
 pub const Error = infer.Error || fold.Error || error{ RelationOverflow, EscapingAliasBinder };
 
 pub fn eq(table: *Table, a: Term, b: Term) Error!bool {
@@ -62,7 +63,9 @@ fn relate(table: *Table, left: Term, right: Term, depth: u32) Error!bool {
     if (tag == .fn_ptr and ty.tagOf(y[0]) == .fn_ptr and table.erased) {
         const p = ts.get(a).fn_ptr;
         const q = ts.get(b).fn_ptr;
-        if (p.regions != 0 and q.regions != 0) return relate(table, try fold.erase(ts, p.sig), try fold.erase(ts, q.sig), depth + 1);
+        if (p.regions != 0 and q.regions != 0) {
+            return relate(table, try fold.erase(ts, p.sig), try fold.erase(ts, q.sig), depth + 1);
+        }
     }
     if (!ty.alike(x, y)) return false;
     var places: ty.Places = .of(x);
@@ -87,16 +90,22 @@ pub const Escaping = union(enum) {
 
 /// Break a potential occurs cycle through aliases. The replacement must
 /// later equal the normalized alias, even if the variable is already bound.
-pub fn generalize(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping) Error!Term {
+pub fn generalize(table: *Table, t: Term, obligations: *ArrayList(Deferred), escaping: Escaping) Error!Term {
     return replaceAliases(table, t, obligations, escaping, false);
 }
 
 /// As `generalize`, but an opaque type stays, since it is no other type: only its arguments change.
-pub fn generalizeValues(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping) Error!Term {
+pub fn generalizeValues(table: *Table, t: Term, obligations: *ArrayList(Deferred), escaping: Escaping) Error!Term {
     return replaceAliases(table, t, obligations, escaping, true);
 }
 
-fn replaceAliases(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping, keep_opaque: bool) Error!Term {
+fn replaceAliases(
+    table: *Table,
+    t: Term,
+    obligations: *ArrayList(Deferred),
+    escaping: Escaping,
+    keep_opaque: bool,
+) Error!Term {
     const snap = table.snapshot();
     const len = obligations.items.len;
     errdefer {
@@ -114,7 +123,7 @@ const Generalizer = struct {
     /// A term that names an outer binder means something else at another depth.
     const Key = packed struct(u64) { term: Term, binders: u32 };
     table: *Table,
-    out: *std.ArrayList(Deferred),
+    out: *ArrayList(Deferred),
     escaping: Escaping,
     keep_opaque: bool,
     small: [8]struct { Key, Term } = undefined,
@@ -136,7 +145,9 @@ const Generalizer = struct {
         const kind = ts.get(t);
         const result = switch (kind) {
             .alias, .ct_unevaluated => blk: {
-                if (self.keep_opaque and kind == .alias and kind.alias.kind == .opaque_) break :blk try fold.mapChildren(ts, t, self);
+                if (self.keep_opaque and kind == .alias and kind.alias.kind == .opaque_) {
+                    break :blk try fold.mapChildren(ts, t, self);
+                }
                 const alias = if (flags.outer == 0) t else switch (self.escaping) {
                     .refuse => return error.EscapingAliasBinder,
                     .keep => break :blk t,
@@ -196,7 +207,7 @@ test "rust.types relations rollback, regions and alias obligations" {
     try testing.expect(try eq(&table, r, s));
     try testing.expectEqual(Term.re_static, table.shallow(region));
 
-    var pending: std.ArrayList(Deferred) = .empty;
+    var pending: ArrayList(Deferred) = .empty;
     defer pending.deinit(a);
     const alias = try ts.make(.{ .alias = .{ .kind = .projection, .def = .fromRaw(3), .args = left } });
     const twice = try ts.list(&.{ .of(.ty, alias), .of(.ty, alias) });
@@ -209,11 +220,18 @@ test "rust.types relations rollback, regions and alias obligations" {
     const outer = try ts.make(.{ .re_bound = .{ .depth = 1, .index = 0 } });
     const lent = try ts.make(.{ .ref = .{ .region = near, .ty = .bool, .mutability = .not } });
     const passed = try ts.make(.{ .ref = .{ .region = outer, .ty = .bool, .mutability = .not } });
-    const escaping = try ts.make(.{ .alias = .{ .kind = .projection, .def = .fromRaw(3), .args = try ts.list(&.{ .of(.region, near), .of(.region, outer) }) } });
+    const escaping = try ts.make(.{ .alias = .{
+        .kind = .projection,
+        .def = .fromRaw(3),
+        .args = try ts.list(&.{ .of(.region, near), .of(.region, outer) }),
+    } });
     const pointer = struct {
         fn of(types: ty.Types, x: Term, y: Term) !Term {
             const tys = try types.list(&.{ .of(.ty, x), .of(.ty, y) });
-            return types.make(.{ .fn_ptr = .{ .sig = try types.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }), .regions = 1 } });
+            return types.make(.{ .fn_ptr = .{
+                .sig = try types.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }),
+                .regions = 1,
+            } });
         }
     }.of;
     const whole = try pointer(ts, lent, escaping);

@@ -11,6 +11,8 @@ const ty = @import("../types/ty.zig");
 const Ty = ty.Ty;
 const Def = ids.Def;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const math = std.math;
 
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
@@ -53,11 +55,18 @@ pub fn collect(solver: anytype, build: anytype, held: anytype, bindings: []const
                 ways[n] = .{ .callee = undefined, .context = binding, .by = null, .deref = false };
                 n += 1;
             }
-            if (target != .ref or target.ref.mutability == .mut) for ([_]ty.Mutability{ .not, .mut }) |m| {
-                const context = try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = m, .ty = place } });
-                ways[n] = .{ .callee = undefined, .context = context, .by = if (m == .mut) .mutable else .shared, .deref = target == .ref };
-                n += 1;
-            };
+            if (target != .ref or target.ref.mutability == .mut) {
+                for ([_]ty.Mutability{ .not, .mut }) |m| {
+                    const context = try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = m, .ty = place } });
+                    ways[n] = .{
+                        .callee = undefined,
+                        .context = context,
+                        .by = if (m == .mut) .mutable else .shared,
+                        .deref = target == .ref,
+                    };
+                    n += 1;
+                }
+            }
             var found: ?Way = null;
             var several = false;
             if (ending) |item| {
@@ -67,19 +76,25 @@ pub fn collect(solver: anytype, build: anytype, held: anytype, bindings: []const
                     if (found != null) several = true;
                     found = way.*;
                 }
-            } else for (q.teardowns()) |tr| for (ways[0..n]) |*way| {
-                const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
-                const chosen = try solver.selectImpl(tr, args) orelse continue;
-                const header = (try q.impl(chosen.def)).trait.?;
-                // An erased context matches `&'static C`, which no binding is known to hold.
-                const wanted = ts.get(ts.items(header.args)[1].term());
-                if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                if (entry.value_ptr.* == .copy) return error.GapTeardownCopy;
-                way.callee = try ts.make(.{ .fn_def = .{ .def = try end(q, ts, tr), .args = args } });
-                if (found != null) several = true;
-                found = way.*;
-            };
-            if (found == null) _ = out.remove(.{ .value = value, .binding = binding }) else slot.value_ptr.* = if (several) null else found;
+            } else for (q.teardowns()) |tr| {
+                for (ways[0..n]) |*way| {
+                    const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
+                    const chosen = try solver.selectImpl(tr, args) orelse continue;
+                    const header = (try q.impl(chosen.def)).trait.?;
+                    // An erased context matches `&'static C`, which no binding is known to hold.
+                    const wanted = ts.get(ts.items(header.args)[1].term());
+                    if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
+                    if (entry.value_ptr.* == .copy) return error.GapTeardownCopy;
+                    way.callee = try ts.make(.{ .fn_def = .{ .def = try end(q, ts, tr), .args = args } });
+                    if (found != null) several = true;
+                    found = way.*;
+                }
+            }
+            if (found == null) {
+                _ = out.remove(.{ .value = value, .binding = binding });
+            } else {
+                slot.value_ptr.* = if (several) null else found;
+            }
         }
     }
     return out;
@@ -108,24 +123,33 @@ pub fn parts(s: anytype, l: g.Local) ![]Part {
     if (linear.ends.count() == 0) return &.{};
     const t = s.locals.items[@backingInt(l)].ty;
     if (!linear.holds(t)) return &.{};
-    var out: std.ArrayList(Part) = .empty;
+    var out: ArrayList(Part) = .empty;
     try split(s, l, .of(l), t, &out, 0);
     for (out.items) |p| if (p.with != null) return out.items;
     return &.{};
 }
 
-fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part), depth: u32) !void {
+fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *ArrayList(Part), depth: u32) !void {
     if (depth >= 64) return error.GapAggregateDropDepth;
     if (s.facts.linear.holds(t)) {
         if (try find(s, l, t)) |with| return out.append(s.a, .{ .place = place, .with = with });
-        if (!s.facts.linear.unit(t)) if (s.facts.parts(s.ts, t)) |fields| {
-            for (s.ts.items(fields), 0..) |f, i| {
-                const ft = f.term();
-                if (s.facts.behavior.get(ft) != .drop and !s.facts.linear.holds(ft)) continue;
-                try split(s, l, try s.project(place, .{ .field = .{ .index = @intCast(i), .ty = ft } }), ft, out, depth + 1);
+        if (!s.facts.linear.unit(t)) {
+            if (s.facts.parts(s.ts, t)) |fields| {
+                for (s.ts.items(fields), 0..) |f, i| {
+                    const ft = f.term();
+                    if (s.facts.behavior.get(ft) != .drop and !s.facts.linear.holds(ft)) continue;
+                    try split(
+                        s,
+                        l,
+                        try s.project(place, .{ .field = .{ .index = @intCast(i), .ty = ft } }),
+                        ft,
+                        out,
+                        depth + 1,
+                    );
+                }
+                return;
             }
-            return;
-        };
+        }
     }
     if (s.facts.behavior.get(t) == .drop) try out.append(s.a, .{ .place = place });
 }
@@ -149,17 +173,23 @@ fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
     const len = s.end_calls.items.len - start;
     if (len == 0 and !s.facts.linear.ends.contains(value)) return null;
     if (len == 1) return .{ .call = s.end_calls.pop().? };
-    if (s.end_calls.items.len > std.math.maxInt(u32)) return error.GapBodySize;
+    if (s.end_calls.items.len > math.maxInt(u32)) return error.GapBodySize;
     return .{ .choices = .{ .start = @intCast(start), .len = @intCast(len) } };
 }
 
 fn candidate(s: anytype, value: Ty, c: g.Local, start: usize) !bool {
     const info = s.locals.items[@backingInt(c)];
     if (info.name == .empty) return false;
-    const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse return true;
+    const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse
+        return true;
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
     const place: g.Place = .of(c);
-    const call: g.EndCall = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context };
+    const call: g.EndCall = .{
+        .callee = way.callee,
+        .context = if (way.deref) try s.project(place, .deref) else place,
+        .by = way.by,
+        .ty = way.context,
+    };
     for (s.end_calls.items[start..]) |*outer| {
         const other = outer.context.local;
         if (s.locals.items[@backingInt(other)].name != info.name and original(s, other) != original(s, c)) continue;
@@ -265,7 +295,7 @@ const ProviderFlow = struct {
     plan: *const Plan,
     row: *Rows,
     paths: *Paths,
-    faults: *std.ArrayList(Fault),
+    faults: *ArrayList(Fault),
     /// Locals that the body moves from anywhere. Where such a provider is now, its old name does not tell.
     moved: []bool,
     /// How many of the last arguments the `using` clause declares.
@@ -301,7 +331,7 @@ const ProviderFlow = struct {
         const maker = if (src) |id| s.row.get(base + id).maker else fallback;
         s.row.at(base + dest).maker = maker;
         var child = s.plan.nodes[dest].first;
-        while (child != std.math.maxInt(u32)) {
+        while (child != math.maxInt(u32)) {
             const n = s.plan.nodes[child];
             s.tree(child, if (src) |id| s.plan.child(id, n.step) else null, maker);
             child = n.next;
@@ -334,7 +364,13 @@ const ProviderFlow = struct {
                 const from = s.operand(op);
                 if (op == .move or info.given or info.name == .empty or s.plan.ts.tag(info.ty) == .ref) {
                     const root = from.identity.first.root;
-                    if (root != .ret and (info.name == .empty or s.b.locals[@backingInt(root)].name != .empty or s.plan.ts.tag(info.ty) == .ref)) f.identity = from.identity;
+                    if (root != .ret and
+                        (info.name == .empty or
+                            s.b.locals[@backingInt(root)].name != .empty or
+                            s.plan.ts.tag(info.ty) == .ref))
+                    {
+                        f.identity = from.identity;
+                    }
                 }
                 f.maker = from.maker;
                 s.store(dest, f, s.node(op));
@@ -357,16 +393,31 @@ const ProviderFlow = struct {
                 if (at == .node) {
                     const n = s.plan.nodes[at.node];
                     const variant = if (agg.kind == .adt) agg.kind.adt.variant else 0;
-                    const parent = if (s.plan.types.nodes.items[n.type].is_enum) s.plan.child(at.node, .{ .variant = true, .index = variant }) else at.node;
-                    if (parent) |id| for (fields, 0..) |op, i| {
-                        const field = s.plan.child(id, .{ .variant = false, .index = @intCast(i) }) orelse continue;
-                        s.tree(field, s.node(op), s.operand(op).maker);
-                    };
+                    const parent = if (s.plan.types.nodes.items[n.type].is_enum)
+                        s.plan.child(at.node, .{ .variant = true, .index = variant })
+                    else
+                        at.node;
+                    if (parent) |id| {
+                        for (fields, 0..) |op, i| {
+                            const field = s.plan.child(id, .{ .variant = false, .index = @intCast(i) }) orelse continue;
+                            s.tree(field, s.node(op), s.operand(op).maker);
+                        }
+                    }
                 }
                 for (fields) |op| s.take(op);
                 return;
             },
-            .raw_ref, .thread_local, .binary, .checked, .unchecked, .unary, .discriminant, .size_of, .align_of, .runtime_check => {},
+            .raw_ref,
+            .thread_local,
+            .binary,
+            .checked,
+            .unchecked,
+            .unary,
+            .discriminant,
+            .size_of,
+            .align_of,
+            .runtime_check,
+            => {},
         }
         s.store(dest, f, null);
     }
@@ -447,7 +498,7 @@ const ProviderFlow = struct {
         s.row.at(s.home[id]).maker.add(from);
         s.row.at(s.b.locals.len + id).maker.add(from);
         var child = s.plan.nodes[id].first;
-        while (child != std.math.maxInt(u32)) : (child = s.plan.nodes[child].next) s.tie(child, from);
+        while (child != math.maxInt(u32)) : (child = s.plan.nodes[child].next) s.tie(child, from);
     }
 
     /// The maker of a value and what it meets now, if they are proved to be two providers.
@@ -480,7 +531,7 @@ const ProviderFlow = struct {
     /// What a call would take for a `using` parameter: of the innermost `with` that has a candidate, or of the
     /// `using` clause. Null when there is none, or when one scope has two.
     fn current(s: ProviderFlow, calls: []const g.EndCall) ?g.EndCall {
-        const clause = std.math.maxInt(u32);
+        const clause = math.maxInt(u32);
         var best: ?g.EndCall = null;
         var scope: u32 = 0;
         var several = false;
@@ -503,24 +554,32 @@ const ProviderFlow = struct {
 
     fn choose(s: ProviderFlow, a: A, block: *g.BlockInfo, calls: []const g.EndCall) !void {
         const drop = &block.terminator.drop;
-        // No binding here could end it. Where it is lost by a panic alone, it leaks like any value that must be used up.
+        // No binding here could end it. Where it is lost by a panic alone, it leaks like any value that must be used
+        // up.
         if (calls.len == 0 and block.cleanup) {
             drop.with = null;
             return;
         }
         const maker = s.read(drop.place).maker;
         // One binding leaves nothing to choose. It is refused only if it is proved to be another provider.
-        const other = calls.len == 1 and s.clash(maker, .{ .from = s.read(calls[0].context).identity, .count = 1, .alone = s.borrowsAlone(calls[0].ty) }) != null;
+        const other = calls.len == 1 and
+            s.clash(maker, .{
+                .from = s.read(calls[0].context).identity,
+                .count = 1,
+                .alone = s.borrowsAlone(calls[0].ty),
+            }) != null;
         if (calls.len == 1 and !other) {
             drop.with = .{ .call = calls[0] };
             return;
         }
         // No call that it went through had a provider for it, as for an empty list. That one owns no storage, so any
         // provider is right, and the end takes what a call would take where the value was bound.
-        if (maker.first == Identity.none and maker.unseen == .no) if (s.current(calls)) |c| {
-            drop.with = .{ .call = c };
-            return;
-        };
+        if (maker.first == Identity.none and maker.unseen == .no) {
+            if (s.current(calls)) |c| {
+                drop.with = .{ .call = c };
+                return;
+            }
+        }
         var found: ?g.EndCall = null;
         var sources = maker;
         for (calls) |c| {
@@ -543,10 +602,14 @@ const ProviderFlow = struct {
             }
         }
         const several = calls.len > 1;
-        var fault = s.issue(if (several) .linear_context else if (other) .provider_gone else .linear_drop, block.*, sources);
+        var fault = s.issue(
+            if (several) .linear_context else if (other) .provider_gone else .linear_drop,
+            block.*,
+            sources,
+        );
         if (several and (maker.first == Identity.none or maker.unseen == .yes or found == null)) {
             var listed: IdMap(Identity, void) = .empty;
-            var providers: std.ArrayList(@import("fault.zig").Provider) = .empty;
+            var providers: ArrayList(@import("fault.zig").Provider) = .empty;
             for (calls) |c| {
                 const id = s.read(c.context).identity;
                 for ([_]Identity{ id.first, id.second }) |origin| {
@@ -557,7 +620,7 @@ const ProviderFlow = struct {
             }
             fault.providers = providers.items;
         }
-        const index = std.math.cast(u32, s.faults.items.len) orelse return error.GapBodySize;
+        const index = math.cast(u32, s.faults.items.len) orelse return error.GapBodySize;
         try s.faults.append(a, fault);
         drop.with = .{ .rejected = index };
     }
@@ -591,14 +654,14 @@ fn sourceOf(ts: ty.Types, inputs: []const ty.Arg, value: Ty) ?usize {
 
 fn homes(a: A, plan: *const Plan) ![]const u32 {
     const out = try a.alloc(u32, plan.nodes.len);
-    var stack: std.ArrayList(u32) = .empty;
+    var stack: ArrayList(u32) = .empty;
     for (plan.roots, 0..) |root, l| {
-        if (root == std.math.maxInt(u32)) continue;
+        if (root == math.maxInt(u32)) continue;
         try stack.append(a, root);
         while (stack.pop()) |id| {
             out[id] = @intCast(l);
             var child = plan.nodes[id].first;
-            while (child != std.math.maxInt(u32)) : (child = plan.nodes[child].next) try stack.append(a, child);
+            while (child != math.maxInt(u32)) : (child = plan.nodes[child].next) try stack.append(a, child);
         }
     }
     return out;
@@ -649,7 +712,11 @@ fn callResult(s: ProviderFlow, q: anytype, block: g.BlockInfo, result: *Fact, ch
     const t = try g.placeType(ts, s.b.locals, s.b.projections, call.dest);
     result.identity.first.root = call.dest.local;
     if (check and args.len == 2 and try isEnd(q, d)) {
-        const given: Given = .{ .from = s.operand(args[1]).identity, .count = 1, .alone = s.borrowsAlone(try g.operandType(ts, s.b.locals, s.b.projections, args[1])) };
+        const given: Given = .{
+            .from = s.operand(args[1]).identity,
+            .count = 1,
+            .alone = s.borrowsAlone(try g.operandType(ts, s.b.locals, s.b.projections, args[1])),
+        };
         if (s.clash(s.operand(args[0]).maker, given)) |both| return s.issue(.wrong_provider, block, both);
     }
     if (s.plan.facts.holds(t)) {
@@ -664,7 +731,9 @@ fn callResult(s: ProviderFlow, q: anytype, block: g.BlockInfo, result: *Fact, ch
         if (given.count > 1) {
             // A lifetime in the signature says which one it is. Without it each of them may be the maker.
             if (try brand(ts, q, d)) |i| {
-                if (i < args.len and s.fits(t, try g.operandType(ts, s.b.locals, s.b.projections, args[i]), 0)) given.from = s.operand(args[i]).identity;
+                if (i < args.len and s.fits(t, try g.operandType(ts, s.b.locals, s.b.projections, args[i]), 0)) {
+                    given.from = s.operand(args[i]).identity;
+                }
             }
         }
         result.maker.add(given.from);
@@ -675,10 +744,14 @@ fn callResult(s: ProviderFlow, q: anytype, block: g.BlockInfo, result: *Fact, ch
         const place = placeOf(op) orelse continue;
         if (place.path.len != 0 or s.plan.borrows.len == 0) continue;
         const to = s.plan.borrows[@backingInt(place.local)];
-        if (to.node == std.math.maxInt(u32) or !to.mut) continue;
+        if (to.node == math.maxInt(u32) or !to.mut) continue;
         const given = try s.handed(args, s.plan.types.nodes.items[s.plan.nodes[to.node].type].t);
         if (given.count == 0) continue;
-        if (check) if (s.clash(s.row.get(s.b.locals.len + to.node).maker, given)) |both| return s.issue(.wrong_provider, block, both);
+        if (check) {
+            if (s.clash(s.row.get(s.b.locals.len + to.node).maker, given)) |both| {
+                return s.issue(.wrong_provider, block, both);
+            }
+        }
         s.tie(to.node, given.from);
     }
     return null;
@@ -698,11 +771,20 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
     var row = try Rows.init(a, rpo.blocks.len, width);
     defer row.deinit();
     for (1..b.args + 1) |i| row.at(i).identity.first.root = @fromBackingInt(@as(u32, @intCast(i)));
-    var faults: std.ArrayList(Fault) = .empty;
+    var faults: ArrayList(Fault) = .empty;
     var paths: Paths = .{ .a = a };
     const moved = try a.alloc(bool, b.locals.len);
     @memset(moved, false);
-    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row, .paths = &paths, .faults = &faults, .moved = moved, .using = try clauseOf(q, b), .home = try homes(a, plan) };
+    const s: ProviderFlow = .{
+        .b = b,
+        .plan = plan,
+        .row = &row,
+        .paths = &paths,
+        .faults = &faults,
+        .moved = moved,
+        .using = try clauseOf(q, b),
+        .home = try homes(a, plan),
+    };
     for (b.locals[1..][0..b.args], 1..) |info, i| {
         const k = ts.get(info.ty);
         if (!plan.facts.holds(if (k == .ref) k.ref.ty else info.ty)) continue;
@@ -745,17 +827,21 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
                 for (b.operands[term.call.args.start..][0..term.call.args.len]) |op| s.take(op);
             }
             if (check) {
-                if (term == .drop) if (term.drop.with) |with| switch (with) {
-                    .choices => |r| try s.choose(a, block, b.end_calls[r.start..][0..r.len]),
-                    .call => |c| try s.choose(a, block, &.{c}),
-                    .ambiguous, .rejected => {},
-                };
+                if (term == .drop) {
+                    if (term.drop.with) |with| switch (with) {
+                        .choices => |r| try s.choose(a, block, b.end_calls[r.start..][0..r.len]),
+                        .call => |c| try s.choose(a, block, &.{c}),
+                        .ambiguous, .rejected => {},
+                    };
+                }
                 if (term == .return_ and row.get(0).maker.first != Identity.none) {
                     const sources = row.get(0).maker;
                     if (sources.sole() == null or !s.alone(sources.first)) continue;
                     if (!s.exclusive(output, b.locals[@backingInt(sources.first.root)].ty, 0)) continue;
                     if (@backingInt(sources.first.root) > b.args) return s.issue(.provider_gone, block.*, sources);
-                    if (s.apart(sources.first, promised)) return s.issue(.wrong_provider, block.*, .{ .first = sources.first, .second = promised });
+                    if (s.apart(sources.first, promised)) {
+                        return s.issue(.wrong_provider, block.*, .{ .first = sources.first, .second = promised });
+                    }
                 }
                 continue;
             }
@@ -811,7 +897,17 @@ pub fn settle(a: A, b: *const g.Body, plan: @import("linear.zig").Plan) !g.Body 
 pub fn unwindOf(t: g.Terminator) ?g.Block {
     return switch (t) {
         inline .drop, .call, .assert, .false_unwind => |v| if (v.unwind == .cleanup) v.unwind.cleanup else null,
-        .goto, .switch_int, .tail_call, .yield, .false_edge, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled => null,
+        .goto,
+        .switch_int,
+        .tail_call,
+        .yield,
+        .false_edge,
+        .return_,
+        .unwind_resume,
+        .unwind_terminate,
+        .unreachable_,
+        .canceled,
+        => null,
     };
 }
 
@@ -821,7 +917,7 @@ pub fn unwindOf(t: g.Terminator) ?g.Block {
 pub const Ends = struct {
     a: A,
     of: *const g.Body,
-    blocks: std.ArrayList(g.BlockInfo),
+    blocks: ArrayList(g.BlockInfo),
     /// The contextual ends in cleanup.
     drops: []const g.Block,
     /// What the drops meet on the way of the unwind at hand.
@@ -836,10 +932,12 @@ pub const Ends = struct {
 
     /// Null for a body without such an end.
     pub fn init(a: A, b: *const g.Body) !?Ends {
-        var drops: std.ArrayList(g.Block) = .empty;
-        for (b.blocks, 0..) |block, i| if (block.cleanup and block.terminator == .drop and block.terminator.drop.with != null) {
-            try drops.append(a, @fromBackingInt(@as(u32, @intCast(i))));
-        };
+        var drops: ArrayList(g.Block) = .empty;
+        for (b.blocks, 0..) |block, i| {
+            if (block.cleanup and block.terminator == .drop and block.terminator.drop.with != null) {
+                try drops.append(a, @fromBackingInt(@as(u32, @intCast(i))));
+            }
+        }
         const n = drops.items.len;
         if (n == 0) return null;
         var out: Ends = .{
@@ -848,14 +946,20 @@ pub const Ends = struct {
             .blocks = .empty,
             .drops = drops.items,
             .key = try a.alloc(State, n),
-            .below = try .initEmpty(a, try std.math.mul(usize, b.blocks.len, n)),
+            .below = try .initEmpty(a, try math.mul(usize, b.blocks.len, n)),
             .used = try .initEmpty(a, b.blocks.len),
         };
         try out.blocks.appendSlice(a, b.blocks);
-        const above = try a.alloc(std.ArrayList(g.Block), b.blocks.len);
+        const above = try a.alloc(ArrayList(g.Block), b.blocks.len);
         @memset(above, .empty);
-        for (b.blocks, 0..) |block, i| if (block.cleanup) if (try next(block.terminator)) |to| try above[@backingInt(to)].append(a, @fromBackingInt(@as(u32, @intCast(i))));
-        var work: std.ArrayList(g.Block) = .empty;
+        for (b.blocks, 0..) |block, i| {
+            if (block.cleanup) {
+                if (try next(block.terminator)) |to| {
+                    try above[@backingInt(to)].append(a, @fromBackingInt(@as(u32, @intCast(i))));
+                }
+            }
+        }
+        var work: ArrayList(g.Block) = .empty;
         for (drops.items, 0..) |d, bit| {
             try work.append(a, d);
             while (work.pop()) |x| {
@@ -874,7 +978,16 @@ pub const Ends = struct {
             .goto => |to| to,
             .drop => |v| v.target,
             .unwind_resume, .unwind_terminate, .unreachable_ => null,
-            .switch_int, .call, .tail_call, .assert, .yield, .false_edge, .false_unwind, .return_, .canceled => error.InvalidCleanup,
+            .switch_int,
+            .call,
+            .tail_call,
+            .assert,
+            .yield,
+            .false_edge,
+            .false_unwind,
+            .return_,
+            .canceled,
+            => error.InvalidCleanup,
         };
     }
 
@@ -897,7 +1010,7 @@ pub const Ends = struct {
             const slot = try s.copies.getOrPut(s.a, name);
             if (!slot.found_existing) {
                 slot.value_ptr.* = if (s.used.isSet(@backingInt(at))) copy: {
-                    const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyBlocks;
+                    const id = math.cast(u32, s.blocks.items.len) orelse return error.TooManyBlocks;
                     try s.blocks.append(s.a, s.of.blocks[@backingInt(at)]);
                     break :copy @fromBackingInt(id);
                 } else at;
@@ -910,6 +1023,7 @@ pub const Ends = struct {
             at = (try next(s.of.blocks[@backingInt(at)].terminator)) orelse return;
         }
     }
+
     fn point(s: *Ends, x: g.Block, unwinds: bool, to: g.Block) void {
         switch (s.blocks.items[@backingInt(x)].terminator) {
             inline .drop, .call, .assert, .false_unwind => |*v, tag| if (unwinds) {
@@ -918,7 +1032,16 @@ pub const Ends = struct {
                 v.target = to;
             } else unreachable,
             .goto => |*v| v.* = to,
-            .switch_int, .tail_call, .yield, .false_edge, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled => unreachable,
+            .switch_int,
+            .tail_call,
+            .yield,
+            .false_edge,
+            .return_,
+            .unwind_resume,
+            .unwind_terminate,
+            .unreachable_,
+            .canceled,
+            => unreachable,
         }
     }
 
@@ -933,7 +1056,10 @@ test "rust.flow calls that agree about contextual ends share a cleanup" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const origin: @FieldType(g.BlockInfo, "origin") = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const origin: @FieldType(g.BlockInfo, "origin") = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = .none },
+        .token = @fromBackingInt(0),
+    };
     const at = struct {
         fn at(i: u32) g.Block {
             return @fromBackingInt(i);
@@ -941,12 +1067,28 @@ test "rust.flow calls that agree about contextual ends share a cleanup" {
     }.at;
     const place: g.Place = .of(@fromBackingInt(1));
     var blocks: [7]g.BlockInfo = @splat(.{ .origin = origin, .statements = .{}, .terminator = .return_ });
-    for (blocks[0..3], 1..) |*b, i| b.terminator = .{ .false_unwind = .{ .real = at(@intCast(i)), .unwind = .{ .cleanup = at(4) } } };
+    for (blocks[0..3], 1..) |*b, i| {
+        b.terminator = .{ .false_unwind = .{ .real = at(@intCast(i)), .unwind = .{ .cleanup = at(4) } } };
+    }
     for (blocks[4..]) |*b| b.cleanup = true;
     blocks[4].terminator = .{ .drop = .{ .place = place, .target = at(5), .unwind = .terminate, .with = .ambiguous } };
     blocks[5].terminator = .{ .drop = .{ .place = place, .target = at(6), .unwind = .terminate } };
     blocks[6].terminator = .unwind_resume;
-    const body: g.Body = .{ .phase = .built, .owner = .none, .args = 1, .locals = &.{}, .blocks = &blocks, .statements = &.{}, .statement_origins = &.{}, .targets = &.{}, .operands = &.{}, .projections = &.{}, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+    const body: g.Body = .{
+        .phase = .built,
+        .owner = .none,
+        .args = 1,
+        .locals = &.{},
+        .blocks = &blocks,
+        .statements = &.{},
+        .statement_origins = &.{},
+        .targets = &.{},
+        .operands = &.{},
+        .projections = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
     var ends = (try Ends.init(arena.allocator(), &body)).?;
     for ([_]Ends.State{ .owed, .free, .owed }, 0..) |state, i| {
         ends.key[0] = state;

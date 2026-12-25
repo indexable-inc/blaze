@@ -1,6 +1,6 @@
-//! Bodies for callable items that no source text defines: a tuple constructor used as a function,
-//! the `Fn` methods of closures, functions and function pointers, and the end of what a box owns. Each is a flow graph, so the
-//! evaluator, both targets and the drop glue read it like any other.
+//! Bodies for callable items that no source text defines: a tuple constructor used as a function, the `Fn` methods of
+//! closures, functions and function pointers, and the end of what a box owns. Each is a flow graph, so the evaluator,
+//! both targets and the drop glue read it like any other.
 const std = @import("std");
 const query = @import("../types/query.zig");
 const g = @import("../flow/graph.zig");
@@ -10,6 +10,7 @@ const adapters = @import("dispatch.zig");
 const layouts = @import("../layout/query.zig");
 const Stored = @import("../flow/stored.zig").Stored;
 const T = ty.Ty;
+const ArrayList = std.ArrayList;
 
 /// A body that has no item of its own, and its type.
 pub const Made = struct { body: *const Stored, signature: ty.FnShape };
@@ -18,10 +19,16 @@ pub const Made = struct { body: *const Stored, signature: ty.FnShape };
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
     // Only its own job opens it, but in a constant every call does, and a record lane leaves nothing.
-    const passing = if (queue.program == null and queue.asks == null) if (queue.q.db.passing) |p| if (p.last()) p.until.readers.memory.of(.instance) else null else null else null;
+    const passing = if (queue.program == null and queue.asks == null)
+        if (queue.q.db.passing) |p| if (p.last()) p.until.readers.memory.of(.instance) else null else null
+    else
+        null;
     stored.* = try .of(queue.a, passing orelse queue.a, queue.scratch, body, &.{});
     stored.passed = passing != null;
-    try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &stored.head, T.no_args, flags) });
+    try queue.made.put(queue.a, key, .{
+        .body = stored,
+        .signature = try signature(queue, &stored.head, T.no_args, flags),
+    });
     queue.origins.made.made(queue.q.reads, key);
 }
 
@@ -61,13 +68,15 @@ fn machine(queue: anytype, t: T, entry: @FieldType(g.Frame, "entry")) anyerror!*
     while (queue.q.kind(owner) == .closure) owner = queue.q.parent(owner) orelse return error.GapClosureOwner;
     const args = try query.front(queue.q, ts, owner, c.args);
     const family = try queue.graph(try .complete(queue, owner, args));
-    for (family.children) |*child| if (child.head.owner == c.def) {
-        const shape = child.head.frame orelse continue;
-        if (shape.entry != entry) continue;
-        const own = try receiverOf(ts, &child.head);
-        if (try queue.normalized(own.args, args) != c.args) continue;
-        return child;
-    };
+    for (family.children) |*child| {
+        if (child.head.owner == c.def) {
+            const shape = child.head.frame orelse continue;
+            if (shape.entry != entry) continue;
+            const own = try receiverOf(ts, &child.head);
+            if (try queue.normalized(own.args, args) != c.args) continue;
+            return child;
+        }
+    }
     return error.GapCoroutineBody;
 }
 
@@ -80,7 +89,8 @@ fn coroutine(queue: anytype, f: anytype) !?T {
     if (ts.tag(entry) != .fn_def) return null;
     const params = ts.items(ts.get(entry).fn_def.args);
     if (params.len == 0 or params[0].sort != .ty or ts.tag(params[0].term()) != .coroutine) return null;
-    return if (ts.get(params[0].term()).coroutine.def == f.def and args.len == ts.items(ts.get(params[0].term()).coroutine.args).len + 1) entry else null;
+    return if (ts.get(params[0].term()).coroutine.def == f.def and
+        args.len == ts.items(ts.get(params[0].term()).coroutine.args).len + 1) entry else null;
 }
 
 /// The coroutine that a function of one takes: `&mut C`, pinned or not.
@@ -119,7 +129,10 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
     switch (q.kind(f.def)) {
         .closure => {
             if (try extra(queue, f)) |pointer| {
-                const c = try ts.make(.{ .closure = .{ .def = f.def, .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]) } });
+                const c = try ts.make(.{ .closure = .{
+                    .def = f.def,
+                    .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]),
+                } });
                 if (try pointed(queue, c, pointer) != key) return error.InvalidClosurePointer;
                 return true;
             }
@@ -128,21 +141,31 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const args = try query.front(q, ts, owner, f.args);
             const family = try queue.graph(try .complete(queue, owner, args));
             // The copies of an `inline for` share their closures, and only the arguments tell them apart.
-            for (family.children) |*child| if (child.head.owner == f.def) {
-                // The machine of the future that an async closure returns has the closure's name.
-                if (child.head.frame != null) continue;
-                if (child.head.args == 0 or child.head.locals.len <= child.head.args) return error.InvalidClosureBody;
-                const receiver = ts.get(child.head.locals[1].ty);
-                const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
-                const own = switch (closure) {
-                    inline .closure, .coroutine_closure => |c| if (c.def == f.def) c.args else return error.InvalidClosureReceiver,
-                    else => return error.InvalidClosureReceiver,
-                };
-                if (try queue.concrete(own, args) != f.args) continue;
-                try queue.made.put(queue.a, key, .{ .body = child, .signature = try signature(queue, &child.head, args, .{}) });
-                queue.origins.made.made(queue.q.reads, key);
-                return true;
-            };
+            for (family.children) |*child| {
+                if (child.head.owner == f.def) {
+                    // The machine of the future that an async closure returns has the closure's name.
+                    if (child.head.frame != null) continue;
+                    if (child.head.args == 0 or child.head.locals.len <= child.head.args) {
+                        return error.InvalidClosureBody;
+                    }
+                    const receiver = ts.get(child.head.locals[1].ty);
+                    const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
+                    const own = switch (closure) {
+                        inline .closure, .coroutine_closure => |c| if (c.def == f.def)
+                            c.args
+                        else
+                            return error.InvalidClosureReceiver,
+                        else => return error.InvalidClosureReceiver,
+                    };
+                    if (try queue.concrete(own, args) != f.args) continue;
+                    try queue.made.put(queue.a, key, .{
+                        .body = child,
+                        .signature = try signature(queue, &child.head, args, .{}),
+                    });
+                    queue.origins.made.made(queue.q.reads, key);
+                    return true;
+                }
+            }
             return error.GapClosureOwner;
         },
         .fn_ => {
@@ -151,13 +174,27 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             var b = try start(queue, key);
             _ = try b.local(.unit);
             const value = args[0].term();
-            const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
-            try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = b.unwind } });
+            const self = try b.local(try ts.make(.{ .ref = .{
+                .ty = value,
+                .mutability = .mut,
+                .region = .re_erased,
+            } }));
+            try b.end(.{ .drop = .{
+                .place = try b.project(self, .deref),
+                .target = @fromBackingInt(1),
+                .unwind = b.unwind,
+            } });
             try b.end(.return_);
             var table = typing.infer.Table.codegen(queue.scratch, ts);
             defer table.deinit();
             var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
-            const body = try @import("glue.zig").expand(queue.scratch, ts, &solver, &try b.body(queue, key, 1), if (args.len == 2) .shell else .whole);
+            const body = try @import("glue.zig").expand(
+                queue.scratch,
+                ts,
+                &solver,
+                &try b.body(queue, key, 1),
+                if (args.len == 2) .shell else .whole,
+            );
             try made(queue, key, body, .{});
             return true;
         },
@@ -167,30 +204,37 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
         },
         .assoc_fn => {
             if (try extra(queue, f)) |source| {
-                const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]) } });
-                if ((if (source == item) try indirect(queue, item) else try byValue(queue, item, source)) != key) return error.InvalidVtableReceiver;
+                const item = try ts.make(.{ .fn_def = .{
+                    .def = f.def,
+                    .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]),
+                } });
+                if ((if (source == item) try indirect(queue, item) else try byValue(queue, item, source)) != key) {
+                    return error.InvalidVtableReceiver;
+                }
                 return true;
             }
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
             if (q.kind(owner) == .trait and f.args != T.no_args and q.node(f.def).item_fn.body == .none) {
                 const target = ts.get(ts.items(f.args)[0].term());
-                if (target == .adt) if (q.recipe(owner, target.adt.def)) |op| {
-                    var table = typing.infer.Table.codegen(queue.scratch, ts);
-                    defer table.deinit();
-                    var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
-                    const instance = try typing.select.resolveInstance(&solver, f.def, f.args);
-                    if (instance.def != f.def) return false;
-                    var b = try start(queue, key);
-                    b.copy_fields = (try q.adt(target.adt.def)).repr.pack != null;
-                    switch (op) {
-                        .marker => return error.NoImplementingItem,
-                        .duplicate => try @import("given_clone.zig").emit(&b, queue, key),
-                        .compare => try @import("given_equal.zig").emit(&b, queue, key),
-                        .hash_fields => try @import("given_hash.zig").emit(&b, queue, key),
-                        .format => try @import("given_debug.zig").emit(&b, queue, key),
+                if (target == .adt) {
+                    if (q.recipe(owner, target.adt.def)) |op| {
+                        var table = typing.infer.Table.codegen(queue.scratch, ts);
+                        defer table.deinit();
+                        var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+                        const instance = try typing.select.resolveInstance(&solver, f.def, f.args);
+                        if (instance.def != f.def) return false;
+                        var b = try start(queue, key);
+                        b.copy_fields = (try q.adt(target.adt.def)).repr.pack != null;
+                        switch (op) {
+                            .marker => return error.NoImplementingItem,
+                            .duplicate => try @import("given_clone.zig").emit(&b, queue, key),
+                            .compare => try @import("given_equal.zig").emit(&b, queue, key),
+                            .hash_fields => try @import("given_hash.zig").emit(&b, queue, key),
+                            .format => try @import("given_debug.zig").emit(&b, queue, key),
+                        }
+                        return true;
                     }
-                    return true;
-                };
+                }
             }
             const lang = q.langOf(owner) orelse return false;
             if (lang == .clone) return clone(queue, key);
@@ -225,12 +269,12 @@ const Builder = struct {
     copy_fields: bool = false,
     a: std.mem.Allocator,
     origin: @FieldType(g.BlockInfo, "origin"),
-    locals: std.ArrayList(g.LocalInfo) = .empty,
-    projections: std.ArrayList(g.Projection) = .empty,
-    operands: std.ArrayList(g.Operand) = .empty,
-    statements: std.ArrayList(g.Statement) = .empty,
-    targets: std.ArrayList(g.Target) = .empty,
-    blocks: std.ArrayList(g.BlockInfo) = .empty,
+    locals: ArrayList(g.LocalInfo) = .empty,
+    projections: ArrayList(g.Projection) = .empty,
+    operands: ArrayList(g.Operand) = .empty,
+    statements: ArrayList(g.Statement) = .empty,
+    targets: ArrayList(g.Target) = .empty,
+    blocks: ArrayList(g.BlockInfo) = .empty,
     /// How a call that owes nothing on the way out unwinds. `unreachable_` where a panic aborts.
     unwind: g.Unwind,
 
@@ -250,14 +294,20 @@ const Builder = struct {
         try b.projections.append(b.a, .deref);
         if (variant) |v| try b.projections.append(b.a, .{ .downcast = v });
         try b.projections.append(b.a, .{ .field = .{ .index = index, .ty = field } });
-        var place: g.Place = .{ .local = self, .path = .{ .start = @intCast(at), .len = @intCast(b.projections.items.len - at) } };
+        var place: g.Place = .{
+            .local = self,
+            .path = .{ .start = @intCast(at), .len = @intCast(b.projections.items.len - at) },
+        };
         // A packed field can be read by value but a reference needs alignment.
         if (b.copy_fields) {
             const aligned = g.Place.of(try b.local(field));
             try b.statements.append(b.a, .{ .assign = .{ .place = aligned, .value = .{ .use = .{ .copy = place } } } });
             place = aligned;
         }
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = place } } } });
+        try b.statements.append(b.a, .{ .assign = .{
+            .place = .of(ref),
+            .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = place } },
+        } });
         return ref;
     }
 
@@ -273,21 +323,40 @@ const Builder = struct {
         const place = try b.project(self, .deref);
         try b.statements.append(b.a, .{ .assign = .{ .place = value, .value = .{ .discriminant = place } } });
         for (0..adt.variants.len) |v| try b.targets.append(b.a, .{ .value = v, .block = undefined });
-        try b.end(.{ .switch_int = .{ .value = .{ .copy = value }, .ty = tag, .targets = .{ .start = @intCast(base), .len = @intCast(adt.variants.len) }, .otherwise = null, .names = .variants } });
+        try b.end(.{ .switch_int = .{
+            .value = .{ .copy = value },
+            .ty = tag,
+            .targets = .{ .start = @intCast(base), .len = @intCast(adt.variants.len) },
+            .otherwise = null,
+            .names = .variants,
+        } });
         return base;
     }
 
     fn receiver(b: *Builder, ts: ty.Types, t: T, place: g.Place, kind: ty.ClosureKind) !g.Operand {
         const mutable = kind == .fn_mut;
-        const l = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = place } } } });
+        const l = try b.local(try ts.make(.{ .ref = .{
+            .ty = t,
+            .mutability = if (mutable) .mut else .not,
+            .region = .re_erased,
+        } }));
+        try b.statements.append(b.a, .{ .assign = .{
+            .place = .of(l),
+            .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = place } },
+        } });
         return .{ .move = .of(l) };
     }
 
     fn forward(b: *Builder, target: T, out: g.Local) !void {
         const diverges = b.locals.items[@backingInt(out)].ty == T.never;
         const args: g.Range = .{ .len = @intCast(b.operands.items.len) };
-        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = args, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
+        try b.end(.{ .call = .{
+            .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } },
+            .args = args,
+            .dest = .of(out),
+            .target = if (diverges) null else @fromBackingInt(1),
+            .unwind = b.unwind,
+        } });
         if (!diverges) try b.end(.return_);
     }
 
@@ -297,7 +366,11 @@ const Builder = struct {
             const last = b.blocks.items[b.blocks.items.len - 1].statements;
             break :blk last.start + last.len;
         };
-        try b.blocks.append(b.a, .{ .origin = b.origin, .terminator = terminator, .statements = .{ .start = from, .len = @intCast(b.statements.items.len - from) } });
+        try b.blocks.append(b.a, .{
+            .origin = b.origin,
+            .terminator = terminator,
+            .statements = .{ .start = from, .len = @intCast(b.statements.items.len - from) },
+        });
     }
 
     /// Ends a program point that only a panic reaches: drops `l`, then goes on with the panic at `next`.
@@ -340,7 +413,9 @@ const Builder = struct {
 
 fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !ty.FnShape {
     const parts = try queue.scratch.alloc(ty.Arg, b.args + 1);
-    for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, args));
+    for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| {
+        part.* = .of(.ty, try queue.represent(info.ty, args));
+    }
     parts[b.args] = .of(.ty, try queue.represent(b.locals[0].ty, args));
     return .of(queue.ts, .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty });
 }
@@ -409,9 +484,15 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const out = try b.local(types[n].term());
     for (types[0..n]) |t| _ = try b.local(t.term());
     const self = try b.local(closure);
-    try b.statements.append(b.a, .{ .assign = .{ .place = .of(self), .value = .{ .aggregate = .{ .kind = .{ .closure = .{ .def = c.def, .args = c.args } }, .fields = .{} } } } });
+    try b.statements.append(b.a, .{ .assign = .{
+        .place = .of(self),
+        .value = .{ .aggregate = .{ .kind = .{ .closure = .{ .def = c.def, .args = c.args } }, .fields = .{} } },
+    } });
     const kind = (try queue.q.callable(c.def)).kind;
-    try b.operands.append(b.a, if (kind == .fn_once) .{ .move = .of(self) } else try b.receiver(ts, closure, .of(self), kind));
+    try b.operands.append(
+        b.a,
+        if (kind == .fn_once) .{ .move = .of(self) } else try b.receiver(ts, closure, .of(self), kind),
+    );
     for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
     const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
     try b.forward(target, out);
@@ -421,7 +502,11 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
 
 /// A `#[track_caller]` function called from here reports where the library declares the method, as in rustc.
 fn start(queue: anytype, key: T) !Builder {
-    return .{ .a = queue.scratch, .unwind = if (queue.panic == .unwind) .resume_ else .unreachable_, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
+    return .{
+        .a = queue.scratch,
+        .unwind = if (queue.panic == .unwind) .resume_ else .unreachable_,
+        .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin,
+    };
 }
 
 fn constructor(queue: anytype, key: T) !void {
@@ -460,7 +545,10 @@ fn address(queue: anytype, key: T) !bool {
     var b = try start(queue, key);
     const out = try b.local(to);
     const value = try b.local(from);
-    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .cast = .{ .kind = .transmute, .ty = to, .value = .{ .move = .of(value) } } } } });
+    try b.statements.append(b.a, .{ .assign = .{
+        .place = .of(out),
+        .value = .{ .cast = .{ .kind = .transmute, .ty = to, .value = .{ .move = .of(value) } } },
+    } });
     try b.end(.return_);
     try b.finish(queue, key, 1);
     return true;
@@ -500,7 +588,12 @@ fn clone(queue: anytype, key: T) !bool {
     if ((try solver.prove(try solver.traitGoal(copy, f.args))).status == .yes) {
         const value = try b.project(self, .deref);
         // `()` and functions have no bytes to copy.
-        if (t != T.unit) try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .use = .{ .copy = value } } } });
+        if (t != T.unit) {
+            try b.statements.append(b.a, .{ .assign = .{
+                .place = .of(out),
+                .value = .{ .use = .{ .copy = value } },
+            } });
+        }
         try b.end(.return_);
         try b.finish(queue, key, 1);
         return true;
@@ -519,7 +612,10 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
         .tuple => |x| ts.items(x.elems),
         else => if (tuple == T.unit) &.{} else return error.InvalidCallArguments,
     };
-    const written = ts.items(ts.get(try queue.concrete((try q.signature(ts.get(key).fn_def.def)).sig, ts.get(key).fn_def.args)).sig.tys);
+    const written = ts.items(ts.get(try queue.concrete(
+        (try q.signature(ts.get(key).fn_def.def)).sig,
+        ts.get(key).fn_def.args,
+    )).sig.tys);
     if (written.len != 3) return error.InvalidCallArguments;
     var b = try start(queue, key);
     const out = try b.local(written[2].term());
@@ -534,29 +630,63 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
             const target = try ts.make(.{ .fn_def = .{ .def = closure.def, .args = closure.args } });
             const info = try q.callable(closure.def);
             const kind = info.kind;
-            if (wanted == .fn_once) if (info.moved) |def| {
-                // The closure ends with this call, so the future holds what the closure held.
-                const future = written[2].term();
-                if (ts.tag(future) != .coroutine or ts.get(future).coroutine.def != def) return error.InvalidCallArguments;
-                for (fields, 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{ .index = @intCast(i), .ty = t.term() } }) });
-                for (try queue.layout.captures(callable), 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(self, .{ .field = .{ .index = @intCast(i), .ty = t } }) });
-                const c = ts.get(future).coroutine;
-                try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .start = 0, .len = @intCast(b.operands.items.len) } } } } });
-                try b.end(.return_);
-                return b.finish(queue, key, 2);
-            };
-            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else try b.receiver(ts, callable, value, kind);
+            if (wanted == .fn_once) {
+                if (info.moved) |def| {
+                    // The closure ends with this call, so the future holds what the closure held.
+                    const future = written[2].term();
+                    if (ts.tag(future) != .coroutine or ts.get(future).coroutine.def != def) {
+                        return error.InvalidCallArguments;
+                    }
+                    for (fields, 0..) |t, i| {
+                        try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{
+                            .index = @intCast(i),
+                            .ty = t.term(),
+                        } }) });
+                    }
+                    for (try queue.layout.captures(callable), 0..) |t, i| {
+                        try b.operands.append(b.a, .{ .move = try b.project(self, .{ .field = .{
+                            .index = @intCast(i),
+                            .ty = t,
+                        } }) });
+                    }
+                    const c = ts.get(future).coroutine;
+                    try b.statements.append(b.a, .{ .assign = .{
+                        .place = .of(out),
+                        .value = .{ .aggregate = .{
+                            .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } },
+                            .fields = .{ .start = 0, .len = @intCast(b.operands.items.len) },
+                        } },
+                    } });
+                    try b.end(.return_);
+                    return b.finish(queue, key, 2);
+                }
+            }
+            const receiver: g.Operand = if (kind == wanted)
+                .{ .move = .of(self) }
+            else
+                try b.receiver(ts, callable, value, kind);
             owned = wanted == .fn_once and kind != .fn_once;
             try b.operands.append(b.a, receiver);
             break :blk .{ .constant = .{ .ty = target, .value = .zero_sized } };
         },
         else => return error.InvalidCallArguments,
     };
-    for (fields, 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{ .index = @intCast(i), .ty = t.term() } }) });
+    for (fields, 0..) |t, i| {
+        try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{
+            .index = @intCast(i),
+            .ty = t.term(),
+        } }) });
+    }
     const diverges = written[2].term() == T.never;
     const landing: u32 = if (diverges) 1 else 3;
     const lands = owned and b.unwind == .resume_;
-    try b.end(.{ .call = .{ .callee = callee, .args = .{ .start = 0, .len = @intCast(b.operands.items.len) }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = if (lands) .{ .cleanup = @fromBackingInt(landing) } else b.unwind } });
+    try b.end(.{ .call = .{
+        .callee = callee,
+        .args = .{ .start = 0, .len = @intCast(b.operands.items.len) },
+        .dest = .of(out),
+        .target = if (diverges) null else @fromBackingInt(1),
+        .unwind = if (lands) .{ .cleanup = @fromBackingInt(landing) } else b.unwind,
+    } });
     if (!diverges) {
         // `call_once` owns the closure, and a body that only borrows it leaves it whole.
         if (owned) try b.end(.{ .drop = .{ .place = .of(self), .target = @fromBackingInt(2), .unwind = b.unwind } });

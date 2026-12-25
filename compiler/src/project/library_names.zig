@@ -18,6 +18,8 @@ const sources = @import("sources");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const crypto = std.crypto;
+const fs = std.fs;
 
 pub const Root = struct {
     symbols: *names.Symbols,
@@ -27,11 +29,13 @@ pub const Root = struct {
 };
 /// What a value of the library can hold: every error that its makers name, and those of the standard library's numbers
 /// and memory.
-pub const usual_errors = A.Error || std.fmt.ParseIntError || error{ Overflow, Underflow, DivisionByZero, NegativeDenominator, UnexpectedRemainder };
+pub const usual_errors = A.Error ||
+    std.fmt.ParseIntError ||
+    error{ Overflow, Underflow, DivisionByZero, NegativeDenominator, UnexpectedRemainder };
 pub const Image = heap_image.Image(Root, sources.names_errors || usual_errors, 0);
 
 /// What the library in `dir` is built from. Its missing script outputs are reported, not refused.
-pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !front.Plan {
+pub fn plan(a: A, io: Io, dir: S, o: graph.Options) !front.Plan {
     const previous = files.enter(.{ .io = io, .roots = &.{dir} });
     defer _ = files.enter(previous);
     try present(io, dir);
@@ -41,7 +45,8 @@ pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !front.Plan {
 }
 
 fn present(io: Io, dir: S) !void {
-    Io.Dir.cwd().access(io, dir, .{}) catch |err| return if (err == error.FileNotFound) error.MissingLibrarySource else err;
+    Io.Dir.cwd().access(io, dir, .{}) catch |err|
+        return if (err == error.FileNotFound) error.MissingLibrarySource else err;
 }
 
 /// The crates in memory.
@@ -106,7 +111,7 @@ pub const Place = struct {
     pub fn of(a: A, io: Io, home: S, dir: S, given: graph.Options, scripts: S) !Place {
         const o = given.library();
         try present(io, dir);
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h = crypto.hash.Blake3.init(.{});
         h.update("library names 2");
         // Not the program: another one with the same sources writes the same image.
         h.update(&sources.names);
@@ -133,12 +138,13 @@ pub const Place = struct {
         return .{ .io = io, .home = home, .key = key, .owner = try image_room.builder(a, io) };
     }
 
-    fn text(h: *std.crypto.hash.Blake3, s: S) void {
+    fn text(h: *crypto.hash.Blake3, s: S) void {
         h.update(dense.one(&@as(u64, s.len)));
         h.update(s);
     }
 
     pub const Name = struct { bytes: [80]u8 = undefined };
+
     pub fn name(p: Place, buf: *Name) S {
         return std.fmt.bufPrint(&buf.bytes, "{x}.{t}", .{ p.key, p.kind }) catch unreachable;
     }
@@ -160,9 +166,18 @@ pub const Place = struct {
         return image;
     }
 
-    /// Writes `root` here and returns the size. `below` are the images that it points into, and `strange` gets the error
-    /// that a value holds and no source names.
-    pub fn save(p: Place, comptime T: type, above: anytype, strange: *?anyerror, below: []const []const u8, backing: A, root: *const Root_(T), expected: usize) !usize {
+    /// Writes `root` here and returns the size. `below` are the images that it points into, and `strange` gets the
+    /// error that a value holds and no source names.
+    pub fn save(
+        p: Place,
+        comptime T: type,
+        above: anytype,
+        strange: *?anyerror,
+        below: []const []const u8,
+        backing: A,
+        root: *const Root_(T),
+        expected: usize,
+    ) !usize {
         // `map` refuses there too, so that nothing below is part of that compiler.
         if (builtin.os.tag == .windows) return error.GapImageMapping;
         const dir = try p.open();
@@ -179,7 +194,16 @@ pub const Place = struct {
 
     /// Writes names that were just read, and maps them. The memory that they were read into can go then. `a` serves all
     /// that they learn from now on.
-    pub fn swap(p: Place, comptime T: type, strange: *?anyerror, below: []const []const u8, a: A, backing: A, root: *const Root_(T), expected: usize) !T {
+    pub fn swap(
+        p: Place,
+        comptime T: type,
+        strange: *?anyerror,
+        below: []const []const u8,
+        a: A,
+        backing: A,
+        root: *const Root_(T),
+        expected: usize,
+    ) !T {
         _ = try p.save(T, {}, strange, below, backing, root, expected);
         return try p.map(T, a) orelse error.FileNotFound;
     }
@@ -188,12 +212,12 @@ pub const Place = struct {
 /// A library that lies below a directory with the digest of its files as its name was unpacked there, and nothing edits
 /// it. Then the directory stands for its files: looking at all of them costs a third of a check. Null for any other.
 fn unpacked(io: Io, dir: S) !?u128 {
-    const digest = std.fs.path.basename(std.fs.path.dirname(dir) orelse return null);
+    const digest = fs.path.basename(fs.path.dirname(dir) orelse return null);
     if (digest.len != 64) return null;
     for (digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return null;
     const stat = try Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false });
     if (stat.kind == .sym_link) return error.LibraryHasLink;
-    var h = std.crypto.hash.Blake3.init(.{});
+    var h = crypto.hash.Blake3.init(.{});
     h.update("unpacked");
     // Another one that is unpacked in its place.
     for ([_]i128{ stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
@@ -214,9 +238,11 @@ fn tree(a: A, io: Io, dir: S) !u128 {
         if (entry.kind == .directory) continue;
         const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
         if (stat.kind == .sym_link) return error.LibraryHasLink;
-        var h = std.crypto.hash.Blake3.init(.{});
+        var h = crypto.hash.Blake3.init(.{});
         h.update(entry.path);
-        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
+        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| {
+            h.update(dense.one(&n));
+        }
         var out: [16]u8 = undefined;
         h.final(&out);
         sum +%= @bitCast(out);
@@ -234,11 +260,14 @@ test "rust.mono the key of the library's names holds every input" {
     const a = arena.allocator();
     for ([_]S{ "one", "two" }) |dir| {
         try tmp.dir.createDirPath(t.io, dir);
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "lib.rs" }), .data = "fn old() {}" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ dir, "lib.rs" }), .data = "fn old() {}" });
     }
     const one = try tmp.dir.realPathFileAlloc(t.io, "one", a);
-    try t.expectError(error.MissingLibrarySource, plan(a, t.io, try std.fs.path.join(a, &.{ one, "absent" }), .own));
-    try t.expectError(error.MissingLibrarySource, Place.of(a, t.io, "/", try std.fs.path.join(a, &.{ one, "absent" }), .own, ""));
+    try t.expectError(error.MissingLibrarySource, plan(a, t.io, try fs.path.join(a, &.{ one, "absent" }), .own));
+    try t.expectError(
+        error.MissingLibrarySource,
+        Place.of(a, t.io, "/", try fs.path.join(a, &.{ one, "absent" }), .own, ""),
+    );
     var seen: std.array_hash_map.Auto(heap_image.Key, void) = .empty;
     const key = struct {
         fn key(mem: A, dir: S, o: graph.Options, scripts: S) !heap_image.Key {
@@ -259,7 +288,11 @@ test "rust.mono the key of the library's names holds every input" {
             else => &.{"other"},
         };
         // The package's test targets and features do not change the standard library.
-        if (comptime std.mem.endsWith(u8, field, "features") or std.mem.eql(u8, field, "testing")) try t.expectEqual(seen.keys()[0], try key(a, one, o, "")) else try seen.putNoClobber(a, try key(a, one, o, ""), {});
+        if (comptime std.mem.endsWith(u8, field, "features") or std.mem.eql(u8, field, "testing")) {
+            try t.expectEqual(seen.keys()[0], try key(a, one, o, ""));
+        } else {
+            try seen.putNoClobber(a, try key(a, one, o, ""), {});
+        }
     }
     // A name of the same length, in a file that gets its old time back.
     const time = (try tmp.dir.statFile(t.io, "one/lib.rs", .{})).mtime;
@@ -271,7 +304,7 @@ test "rust.mono the key of the library's names holds every input" {
     // An unpacked one is another when its digest is, or when it is unpacked again.
     for ("aba") |c| {
         const digest: [64]u8 = @splat(c);
-        const dir = try std.fs.path.join(a, &.{ &digest, "library" });
+        const dir = try fs.path.join(a, &.{ &digest, "library" });
         try tmp.dir.deleteTree(t.io, &digest);
         try tmp.dir.createDirPath(t.io, dir);
         const path = try tmp.dir.realPathFileAlloc(t.io, dir, a);

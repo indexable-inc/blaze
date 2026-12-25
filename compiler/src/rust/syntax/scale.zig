@@ -1,22 +1,26 @@
 //! Numeric token spelling is preserved for macros. Only value readers apply a scale.
 const std = @import("std");
 const S = []const u8;
+const ascii = std.ascii;
+const mem = std.mem;
 /// Compared with before each product: Zig 0.17.1's own x86-64 code generator misses some overflows of `@mulWithOverflow`
 /// on a `u128`, and with it those of `std.math.mul`.
 const most: u128 = std.math.maxInt(u128);
 
 pub fn numericEnd(src: S) usize {
     var i: usize = 0;
-    if (src.len > 2 and src[0] == '0' and std.mem.findScalar(u8, "xob", src[1]) != null) {
+    if (src.len > 2 and src[0] == '0' and mem.findScalar(u8, "xob", src[1]) != null) {
         i = 2;
-        while (i < src.len and (src[i] == '_' or std.ascii.isDigit(src[i]) or (src[1] == 'x' and std.ascii.isHex(src[i])))) i += 1;
+        while (i < src.len and (src[i] == '_' or ascii.isDigit(src[i]) or (src[1] == 'x' and ascii.isHex(src[i])))) {
+            i += 1;
+        }
         return i;
     }
-    while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_' or src[i] == '.')) i += 1;
+    while (i < src.len and (ascii.isDigit(src[i]) or src[i] == '_' or src[i] == '.')) i += 1;
     if (i < src.len and (src[i] == 'e' or src[i] == 'E')) {
         i += 1;
         if (i < src.len and (src[i] == '+' or src[i] == '-')) i += 1;
-        while (i < src.len and (std.ascii.isDigit(src[i]) or src[i] == '_')) i += 1;
+        while (i < src.len and (ascii.isDigit(src[i]) or src[i] == '_')) i += 1;
     }
     return i;
 }
@@ -27,8 +31,8 @@ pub fn parse(raw: S) error{InvalidLiteral}!?u128 {
     const suffix = raw[end..];
     if (suffix.len == 0) return null;
     if (suffix[0] == 'u' or suffix[0] == 'i' or suffix[0] == 'f') {
-        if (std.mem.eql(u8, suffix[1..], "size") or
-            (suffix.len > 1 and std.mem.findNone(u8, suffix[1..], "0123456789") == null)) return null;
+        if (mem.eql(u8, suffix[1..], "size") or
+            (suffix.len > 1 and mem.findNone(u8, suffix[1..], "0123456789") == null)) return null;
         return error.InvalidLiteral;
     }
     const unit = suffix[0 .. suffix.len - @as(usize, @intFromBool(suffix[suffix.len - 1] == 'B'))];
@@ -44,12 +48,12 @@ pub fn parse(raw: S) error{InvalidLiteral}!?u128 {
         else => return error.InvalidLiteral,
     };
     const digits = raw[0..end];
-    if (end == 0 or !std.ascii.isDigit(digits[0])) return error.InvalidLiteral;
-    const dot = std.mem.findScalar(u8, digits, '.') orelse end;
+    if (end == 0 or !ascii.isDigit(digits[0])) return error.InvalidLiteral;
+    const dot = mem.findScalar(u8, digits, '.') orelse end;
     var whole: u128 = 0;
     for (digits[0..dot]) |ch| {
         if (ch == '_') continue;
-        if (!std.ascii.isDigit(ch)) return error.InvalidLiteral;
+        if (!ascii.isDigit(ch)) return error.InvalidLiteral;
         const digit = ch - '0';
         if (whole > (most - digit) / 10) return error.InvalidLiteral;
         whole = whole * 10 + digit;
@@ -58,13 +62,13 @@ pub fn parse(raw: S) error{InvalidLiteral}!?u128 {
     // The carry stays below factor even for a fraction longer than 128 bits.
     var carry: u64 = 0;
     if (dot < end) {
-        if (dot + 1 == end or !std.ascii.isDigit(digits[dot + 1])) return error.InvalidLiteral;
+        if (dot + 1 == end or !ascii.isDigit(digits[dot + 1])) return error.InvalidLiteral;
         var i = end;
         while (i > dot + 1) {
             i -= 1;
             const ch = digits[i];
             if (ch == '_') continue;
-            if (!std.ascii.isDigit(ch)) return error.InvalidLiteral;
+            if (!ascii.isDigit(ch)) return error.InvalidLiteral;
             const product = (ch - '0') * factor + carry;
             if (product % 10 != 0) return error.InvalidLiteral;
             carry = product / 10;
@@ -86,8 +90,12 @@ test "rust.syntax scaled literals keep their suffix in one token" {
     const src = "10k 1.5k 1_000k 4KiB";
     var result = try lexer.lex(t.allocator, src);
     defer result.deinit(t.allocator);
-    try t.expectEqualSlices(lexer.TokenTag, &.{ .int_lit, .float_lit, .int_lit, .int_lit, .eof }, result.tokens.items(.tag));
-    var words = std.mem.splitScalar(u8, src, ' ');
+    try t.expectEqualSlices(
+        lexer.TokenTag,
+        &.{ .int_lit, .float_lit, .int_lit, .int_lit, .eof },
+        result.tokens.items(.tag),
+    );
+    var words = mem.splitScalar(u8, src, ' ');
     var i: usize = 0;
     while (words.next()) |word| : (i += 1) try t.expectEqualStrings(word, result.slice(src, i));
 }
@@ -118,6 +126,27 @@ test "rust.syntax scaled decimal literals are exact untyped integers" {
         .{ "0.0000000000009094947017729282379150390625Ti", 1 },
         .{ "340282366920938463463374607431768211.455k", std.math.maxInt(u128) },
     }) |case| try t.expectEqual(@as(?u128, case[1]), try parse(case[0]));
-    for ([_]S{ "0.1Ki", "0.0001k", "0x10k", "0b10M", "0o10G", "1e3k", "1.0E-1Ki", "1K", "1ki", "1B", "1kb", "1MiBB", "1ku8", "1.5f32k", "1.k", "340282366920938463463374607431768211.456k", "340282366920938463463374607431768212k", "340282366920938463463374607431768211456k" }) |raw| try t.expectError(error.InvalidLiteral, parse(raw));
+    for ([_]S{
+        "0.1Ki",
+        "0.0001k",
+        "0x10k",
+        "0b10M",
+        "0o10G",
+        "1e3k",
+        "1.0E-1Ki",
+        "1K",
+        "1ki",
+        "1B",
+        "1kb",
+        "1MiBB",
+        "1ku8",
+        "1.5f32k",
+        "1.k",
+        "340282366920938463463374607431768211.456k",
+        "340282366920938463463374607431768212k",
+        "340282366920938463463374607431768211456k",
+    }) |raw| {
+        try t.expectError(error.InvalidLiteral, parse(raw));
+    }
     for ([_]S{ "1", "5u3", "10i64", "3usize", "1.5f32", "1e3", "0xB" }) |raw| try t.expect(try parse(raw) == null);
 }

@@ -14,6 +14,7 @@ pub const Fakes = struct {
         try f.insert(s, p);
         try f.pointers(s, p);
     }
+
     pub fn pointers(f: *Fakes, s: anytype, p: g.Place) !void {
         var i = p.path.len;
         while (i > 0) {
@@ -22,6 +23,7 @@ pub const Fakes = struct {
             try f.insert(s, .{ .local = p.local, .path = .{ .start = p.path.start, .len = i } });
         }
     }
+
     fn insert(f: *Fakes, s: anytype, p: g.Place) !void {
         const steps = s.projections.items[p.path.start..][0..p.path.len];
         // Nobody can change what is behind a shared reference, and a raw pointer has no loans.
@@ -36,21 +38,30 @@ pub const Fakes = struct {
         }
         next: for (f.places.items) |q| {
             if (q.local != p.local or q.path.len != p.path.len) continue;
-            for (s.projections.items[q.path.start..][0..q.path.len], steps) |x, y| if (!std.meta.eql(x, y)) continue :next;
+            for (s.projections.items[q.path.start..][0..q.path.len], steps) |x, y| {
+                if (!std.meta.eql(x, y)) continue :next;
+            }
             return;
         }
         try f.places.append(s.a, p);
     }
+
     pub fn take(f: *Fakes, s: anytype, o: hir.Origin) !void {
         f.loans.clearRetainingCapacity();
         for (f.places.items) |p| {
             const t = try g.placeType(s.ts, s.locals.items, s.projections.items, p);
             // It is gone before codegen, so it needs no storage.
-            const l = try s.local(try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } }), true, .empty, o);
+            const l = try s.local(
+                try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } }),
+                true,
+                .empty,
+                o,
+            );
             try s.assign(.of(l), .{ .ref = .{ .region = .erased, .kind = .fake, .place = p } }, o);
             try f.loans.append(s.a, l);
         }
     }
+
     pub fn release(f: *const Fakes, s: anytype, cause: enum { index, match_guard }, o: hir.Origin) !void {
         for (f.loans.items) |l| try s.emit(.{ .fake_read = .{ .cause = switch (cause) {
             .index => .index,
@@ -71,7 +82,9 @@ pub fn indexed(s: anytype, root: g.Place, index: hir.Expr, o: hir.Origin) !Fakes
     var i: u32 = 0;
     while (i < root.path.len) : (i += 1) {
         const step = s.projections.items[root.path.start + i];
-        if (step == .index and s.ts.tag(t) == .slice) try out.pointers(s, .{ .local = root.local, .path = .{ .start = root.path.start, .len = i } });
+        if (step == .index and s.ts.tag(t) == .slice) {
+            try out.pointers(s, .{ .local = root.local, .path = .{ .start = root.path.start, .len = i } });
+        }
         t = try g.stepType(s.ts, t, step);
     }
     try out.take(s, o);

@@ -69,6 +69,7 @@ pub const Op = union(enum) {
 /// The lane numbers that a shuffle's last argument holds.
 pub const Indices = struct {
     bytes: []const u8,
+
     pub fn of(pool: *const constants.Pool, value: g.Operand, len: u32, limit: u32) !Indices {
         if (value != .constant) return error.GapShuffleIndices;
         const found = try constants.find(pool, value.constant) orelse return error.GapShuffleIndices;
@@ -79,6 +80,7 @@ pub const Indices = struct {
         for (0..len) |i| if (all.at(i) >= limit) return error.ShuffleOutOfBounds;
         return all;
     }
+
     pub fn at(x: Indices, i: usize) u32 {
         return std.mem.readInt(u32, x.bytes[4 * i ..][0..4], .little);
     }

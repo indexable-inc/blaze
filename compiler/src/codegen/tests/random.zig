@@ -9,6 +9,7 @@ const x86_64 = @import("../x86_64.zig");
 const regalloc = @import("../regalloc.zig");
 const splits = @import("../splits.zig");
 const fixture = @import("fixture.zig");
+const testing = std.testing;
 
 /// Runs what `m` is compiled to on each input that ends with a result. A trap would end the test.
 fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
@@ -31,10 +32,16 @@ fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
         var object: [random.array_bytes]u8 align(16) = undefined;
         for (&array, 0..) |*byte, k| byte.* = @truncate(k *% 37 +% input[0]);
         for (&object, 0..) |*byte, k| byte.* = @truncate(k *% 53 +% input[1]);
-        const entry = try image.getFn(*const fn (*anyopaque, u64, u64, u64, *anyopaque, *anyopaque) callconv(.c) u64, random.main);
-        try std.testing.expectEqual(want.end.returned, entry(&array, input[0], input[1], input[2], &object, &object[random.borrowed_bytes]));
-        try std.testing.expectEqualSlices(u8, &want.array, &array);
-        try std.testing.expectEqualSlices(u8, &want.object, &object);
+        const entry = try image.getFn(
+            *const fn (*anyopaque, u64, u64, u64, *anyopaque, *anyopaque) callconv(.c) u64,
+            random.main,
+        );
+        try testing.expectEqual(
+            want.end.returned,
+            entry(&array, input[0], input[1], input[2], &object, &object[random.borrowed_bytes]),
+        );
+        try testing.expectEqualSlices(u8, &want.array, &array);
+        try testing.expectEqualSlices(u8, &want.object, &object);
     }
     return compared;
 }
@@ -57,7 +64,7 @@ fn asWritten(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
 
 test "machine code does what random programs do" {
     try fixture.requireArmJit();
-    try random.each(std.testing.allocator, 400, asWritten);
+    try random.each(testing.allocator, 400, asWritten);
 }
 
 fn optimized(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
@@ -67,22 +74,22 @@ fn optimized(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
 
 test "a signed overflow result can reuse an eliminated temporary's register" {
     try fixture.requireArmJit();
-    try random.replay(std.testing.allocator, 241220269500010, asWritten);
-    try random.replay(std.testing.allocator, 241220269500341, optimized);
+    try random.replay(testing.allocator, 241220269500010, asWritten);
+    try random.replay(testing.allocator, 241220269500341, optimized);
 }
 
 test "a signed overflow result can reuse the arithmetic result's register" {
     try fixture.requireArmJit();
-    try random.replay(std.testing.allocator, 241220269500413, asWritten);
-    try random.replay(std.testing.allocator, 241220269500398, optimized);
+    try random.replay(testing.allocator, 241220269500413, asWritten);
+    try random.replay(testing.allocator, 241220269500398, optimized);
 }
 
 test "a spilled signed overflow result reaches its later reader" {
     try fixture.requireArmJit();
-    try random.replay(std.testing.allocator, 241220269508854, asWritten);
+    try random.replay(testing.allocator, 241220269508854, asWritten);
 }
 
 test "machine code of an optimized module does what random programs do" {
     try fixture.requireArmJit();
-    try random.each(std.testing.allocator, 400, optimized);
+    try random.each(testing.allocator, 400, optimized);
 }

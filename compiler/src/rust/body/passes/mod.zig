@@ -11,6 +11,9 @@ pub const patterns = @import("patterns.zig");
 const hazard = @import("../../syntax/hazard.zig");
 const A = std.mem.Allocator;
 const Fault = typed.Fault;
+const data = @import("../../items/data.zig");
+const ArrayList = std.ArrayList;
+const meta = std.meta;
 
 fn adjusted(ts: *const typed.Typed, e: hir.Expr) ty.Ty {
     const i = @backingInt(e);
@@ -20,8 +23,13 @@ fn adjusted(ts: *const typed.Typed, e: hir.Expr) ty.Ty {
 
 fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usize) !?query.Signature {
     switch (node) {
-        .call => |c| if (t.resolution[i] == .item and q.kind(t.resolution[i].item.def) == .assoc_fn) return try q.signature(t.resolution[i].item.def) else switch (ts.get(adjusted(t, c.callee))) {
-            .ref => |r| if (ts.tag(r.ty) == .closure or ts.tag(r.ty) == .coroutine_closure) return null else return error.CallSafety,
+        .call => |c| if (t.resolution[i] == .item and q.kind(t.resolution[i].item.def) == .assoc_fn)
+            return try q.signature(t.resolution[i].item.def)
+        else switch (ts.get(adjusted(t, c.callee))) {
+            .ref => |r| if (ts.tag(r.ty) == .closure or ts.tag(r.ty) == .coroutine_closure)
+                return null
+            else
+                return error.CallSafety,
             .fn_def => |f| {
                 if (q.kind(f.def) == .constructor) return null;
                 return try q.signature(f.def);
@@ -36,7 +44,38 @@ fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i:
             if (node == .method) return error.MethodSafety;
             return null;
         },
-        .path, .local, .assign, .assign_pat, .borrow, .cast, .field, .if_, .let_, .match, .loop, .const_block, .break_, .continue_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+        .path,
+        .local,
+        .assign,
+        .assign_pat,
+        .borrow,
+        .cast,
+        .field,
+        .if_,
+        .let_,
+        .match,
+        .loop,
+        .const_block,
+        .break_,
+        .continue_,
+        .become_,
+        .pin_mut,
+        .task_context,
+        .suspend_,
+        .yield_,
+        .closure,
+        .tuple,
+        .struct_,
+        .offset_of,
+        .format,
+        .asm_,
+        .use_temp,
+        .inline_for,
+        .member,
+        .downcast,
+        .zero_sized,
+        .err,
+        => return null,
     }
 }
 
@@ -60,13 +99,15 @@ fn duty(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usiz
 /// A call written before the 2024 edition may name such a function without `unsafe`. rustc warns there.
 fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, node: hir.Node, i: usize) !bool {
     if (node != .call) return false;
-    const callee = if (t.resolution[i] == .item) t.resolution[i].item.def else switch (ts.get(adjusted(t, node.call.callee))) {
+    const callee = if (t.resolution[i] == .item)
+        t.resolution[i].item.def
+    else switch (ts.get(adjusted(t, node.call.callee))) {
         .fn_def => |f| f.def,
         else => return false,
     };
     const written = @import("../written.zig");
     if (comptime !written.known(@TypeOf(q))) return false;
-    if (!@import("../../items/data.zig").hasAttribute(q, callee, .rustc_deprecated_safe_2024)) return false;
+    if (!data.hasAttribute(q, callee, .rustc_deprecated_safe_2024)) return false;
     return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
         .rust2015, .rust2018, .rust2021 => true,
         .rust2024, .blaze, .blaze2027 => false,
@@ -78,16 +119,16 @@ pub const Visit = struct {
     grant: hazard.Set,
     use: enum { read, raw_address, write } = .read,
 
-    fn push(v: Visit, a: A, stack: *std.ArrayList(Visit), e: hir.Expr) !void {
+    fn push(v: Visit, a: A, stack: *ArrayList(Visit), e: hir.Expr) !void {
         try stack.append(a, .{ .e = e, .grant = v.grant });
     }
 
-    fn optional(v: Visit, a: A, stack: *std.ArrayList(Visit), e: hir.Opt(hir.Expr)) !void {
+    fn optional(v: Visit, a: A, stack: *ArrayList(Visit), e: hir.Opt(hir.Expr)) !void {
         if (e.unwrap()) |expr| try v.push(a, stack, expr);
     }
 
     /// `skip` passes over a block that grants everything.
-    pub fn children(v: Visit, a: A, b: *const hir.Body, stack: *std.ArrayList(Visit), skip: bool) !void {
+    pub fn children(v: Visit, a: A, b: *const hir.Body, stack: *ArrayList(Visit), skip: bool) !void {
         switch (b.exprs[@backingInt(v.e)]) {
             .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {
@@ -105,7 +146,11 @@ pub const Visit = struct {
             },
             .task_context, .suspend_ => {},
             .pin_mut => |e| try v.push(a, stack, e),
-            .borrow => |x| try stack.append(a, .{ .e = x.value, .grant = v.grant, .use = if (x.raw) .raw_address else .read }),
+            .borrow => |x| try stack.append(a, .{
+                .e = x.value,
+                .grant = v.grant,
+                .use = if (x.raw) .raw_address else .read,
+            }),
             .assign => |x| {
                 try stack.append(a, .{ .e = x.lhs, .grant = v.grant, .use = .write });
                 try v.push(a, stack, x.rhs);
@@ -170,22 +215,37 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var any = false;
     for (b.exprs, 0..) |n, i| {
         hazards[i] = if (try signature(ts, q, t, n, i)) |sig|
-            (if (ts.field(sig.sig, .sig, .flags).is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
+            (if (ts.field(sig.sig, .sig, .flags).is_unsafe and !try onceSafe(ts, q, b, t, n, i))
+                duty(ts, q, t, n, i)
+            else
+                .{})
         else switch (n) {
             .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
                 .adt => |x| blk: {
                     const adt = try q.adt(x.def);
-                    if (adt.flags.unsafe_fields and t.resolution[i] == .field and isUnsafe(q, adt.variants[0].fields[t.resolution[i].field])) break :blk .{ .contract = true };
+                    if (adt.flags.unsafe_fields and
+                        t.resolution[i] == .field and
+                        isUnsafe(q, adt.variants[0].fields[t.resolution[i].field]))
+                    {
+                        break :blk .{ .contract = true };
+                    }
                     break :blk .{ .union_field = adt.kind == .union_ };
                 },
                 else => .{},
             },
             .struct_ => switch (t.resolution[i]) {
                 .item => |x| blk: {
-                    const owner = if (q.kind(x.def) == .variant) q.parent(x.def) orelse return error.VariantParent else x.def;
+                    const owner = if (q.kind(x.def) == .variant)
+                        q.parent(x.def) orelse return error.VariantParent
+                    else
+                        x.def;
                     const adt = try q.adt(owner);
-                    if (adt.flags.unsafe_fields) for (adt.variants) |v| if (v.def == x.def) for (v.fields) |f| if (isUnsafe(q, f)) break :blk .{ .contract = true };
+                    if (adt.flags.unsafe_fields) {
+                        for (adt.variants) |v| {
+                            if (v.def == x.def) for (v.fields) |f| if (isUnsafe(q, f)) break :blk .{ .contract = true };
+                        }
+                    }
                     break :blk .{};
                 },
                 else => .{},
@@ -195,7 +255,11 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 if (r == .item and q.kind(r.item.def) == .static) {
                     if (comptime !@hasDecl(@TypeOf(q.*), "node")) return error.StaticSafety;
                     const x = q.node(r.item.def).item_static;
-                    break :blk .{ .sync = x.flags.is_mut, .contract = x.flags.is_unsafe, .ffi = x.value == .none and !x.flags.is_safe };
+                    break :blk .{
+                        .sync = x.flags.is_mut,
+                        .contract = x.flags.is_unsafe,
+                        .ffi = x.value == .none and !x.flags.is_safe,
+                    };
                 }
                 break :blk .{};
             },
@@ -209,17 +273,21 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     defer a.free(reads.owned);
     if (!any and !reads.any) return null;
     for (b.params) |p| if (try reads.refused(p, grant)) |fault| return fault;
-    var stack: std.ArrayList(Visit) = .empty;
+    var stack: ArrayList(Visit) = .empty;
     defer stack.deinit(a);
     try stack.append(a, .{ .e = b.value, .grant = grant });
     for (b.contracts) |clause| if (clause.native) try stack.append(a, .{ .e = clause.condition, .grant = .{} });
     for (b.befores) |entry| try stack.append(a, .{ .e = entry.value, .grant = .{} });
     // Assembly label blocks start a safe context even inside unsafe blocks.
-    for (b.exprs) |n| if (n == .asm_) {
-        for (n.asm_.operands) |operand| if (operand == .label) {
-            try stack.append(a, .{ .e = operand.label, .grant = .{} });
-        };
-    };
+    for (b.exprs) |n| {
+        if (n == .asm_) {
+            for (n.asm_.operands) |operand| {
+                if (operand == .label) {
+                    try stack.append(a, .{ .e = operand.label, .grant = .{} });
+                }
+            }
+        }
+    }
     while (stack.pop()) |v| {
         const i = @backingInt(v.e);
         const n = b.exprs[i];
@@ -230,7 +298,9 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
         if (reads.any) if (try reads.within(v)) |fault| return fault;
         try v.children(a, b, &stack, true);
         // `u.a.b = x` only writes, unless a reference in `u.a` has to be read to get there.
-        if (v.use == .write and n == .field and t.adjust_at[@backingInt(n.field.value)] == t.adjust_at[@backingInt(n.field.value) + 1])
+        if (v.use == .write and
+            n == .field and
+            t.adjust_at[@backingInt(n.field.value)] == t.adjust_at[@backingInt(n.field.value) + 1])
             stack.items[stack.items.len - 1].use = .write;
     }
     return null;
@@ -264,17 +334,23 @@ fn Reads(comptime Q: type) type {
             if (k != .adt) return;
             const adt = try r.q.adt(k.adt.def);
             if (adt.kind == .union_) r.any = true;
-            if (comptime !@hasDecl(std.meta.Child(@TypeOf(r.q)), "name")) return;
+            if (comptime !@hasDecl(meta.Child(@TypeOf(r.q)), "name")) return;
             if (!adt.flags.unsafe_fields) return;
             const v = adt.variants[if (r.t.pat_resolution[i] == .variant) r.t.pat_resolution[i].variant else 0];
-            for (v.fields) |field| if (isUnsafe(r.q, field)) for (r.b.list(x.fields)) |f| if (f.name == r.q.name(field)) {
-                if (r.owned.len == 0) {
-                    r.owned = try a.alloc(bool, r.b.pats.len);
-                    @memset(r.owned, false);
+            for (v.fields) |field| {
+                if (isUnsafe(r.q, field)) {
+                    for (r.b.list(x.fields)) |f| {
+                        if (f.name == r.q.name(field)) {
+                            if (r.owned.len == 0) {
+                                r.owned = try a.alloc(bool, r.b.pats.len);
+                                @memset(r.owned, false);
+                            }
+                            r.owned[@backingInt(f.pat)] = true;
+                            r.any = true;
+                        }
+                    }
                 }
-                r.owned[@backingInt(f.pat)] = true;
-                r.any = true;
-            };
+            }
         }
 
         /// The patterns that stand in `v` itself, in the scope that its parts have.
@@ -282,7 +358,9 @@ fn Reads(comptime Q: type) type {
             switch (r.b.exprs[@backingInt(v.e)]) {
                 .block => |x| {
                     const grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant;
-                    for (r.b.list(x.stmts)) |s| if (s == .let) if (try r.refused(s.let.pat, grant)) |fault| return fault;
+                    for (r.b.list(x.stmts)) |s| {
+                        if (s == .let) if (try r.refused(s.let.pat, grant)) |fault| return fault;
+                    }
                 },
                 .match => |x| for (r.b.list(x.arms)) |arm| if (try r.refused(arm.pat, v.grant)) |fault| return fault,
                 .let_ => |x| return r.refused(x.pat, v.grant),
@@ -318,7 +396,12 @@ fn Reads(comptime Q: type) type {
                     return null;
                 },
                 .value, .range, .path => return if (inside) p else null,
-                .bind => |x| return if (inside) p else if (x.sub.unwrap()) |s| r.read(s, grant, false, depth + 1) else null,
+                .bind => |x| return if (inside)
+                    p
+                else if (x.sub.unwrap()) |s|
+                    r.read(s, grant, false, depth + 1)
+                else
+                    null,
                 .ref => |x| return if (inside) p else r.read(x.pat, grant, false, depth + 1),
                 .deref, .box => |x| return if (inside) p else r.read(x, grant, false, depth + 1),
                 .tuple, .slice => |x| x,
@@ -337,7 +420,10 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
     var root = q.parent(d) orelse return .{};
     while (q.kind(root) == .closure or q.kind(root) == .module) root = q.parent(root) orelse return .{};
     const outer: hazard.Set = switch (q.kind(root)) {
-        .fn_, .assoc_fn => if (ts.field((try q.signature(root)).sig, .sig, .flags).is_unsafe and !namesHazard(q, root)) .all else .{},
+        .fn_, .assoc_fn => if (ts.field((try q.signature(root)).sig, .sig, .flags).is_unsafe and !namesHazard(q, root))
+            .all
+        else
+            .{},
         .const_, .assoc_const, .static => .{},
         .anon_const => try inherited(a, ts, q, root),
         else => return .{},
@@ -345,12 +431,13 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
 
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.bodySource(root), root, q.db.symbols) catch |err| return switch (err) {
-        // The const is in the signature of a function that has no body.
-        error.MissingBody => .{},
-        else => err,
-    };
-    var stack: std.ArrayList(Visit) = .empty;
+    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.bodySource(root), root, q.db.symbols) catch |err|
+        return switch (err) {
+            // The const is in the signature of a function that has no body.
+            error.MissingBody => .{},
+            else => err,
+        };
+    var stack: ArrayList(Visit) = .empty;
     try stack.append(arena.allocator(), .{ .e = b.value, .grant = outer });
     while (stack.pop()) |v| {
         const n = b.exprs[@backingInt(v.e)];
@@ -370,16 +457,18 @@ pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]bool {
     const parts = try a.alloc(bool, b.exprs.len);
     errdefer a.free(parts);
     @memset(parts, const_body);
-    var stack: std.ArrayList(Visit) = .empty;
+    var stack: ArrayList(Visit) = .empty;
     defer stack.deinit(a);
-    for (b.exprs) |n| if (n == .closure and n.closure.is_const != const_body) {
-        try stack.append(a, .{ .e = n.closure.body, .grant = .{} });
-        while (stack.pop()) |v| {
-            const i = @backingInt(v.e);
-            parts[i] = n.closure.is_const;
-            if (b.exprs[i] != .closure) try v.children(a, b, &stack, false);
+    for (b.exprs) |n| {
+        if (n == .closure and n.closure.is_const != const_body) {
+            try stack.append(a, .{ .e = n.closure.body, .grant = .{} });
+            while (stack.pop()) |v| {
+                const i = @backingInt(v.e);
+                parts[i] = n.closure.is_const;
+                if (b.exprs[i] != .closure) try v.children(a, b, &stack, false);
+            }
         }
-    };
+    }
     return parts;
 }
 
@@ -391,9 +480,11 @@ fn dropUnreached(a: A, b: *const hir.Body, t: *const typed.Typed, parts: []bool)
     @memset(known, null);
     var walk: Unreached = .{ .a = a, .b = b, .t = t, .known = known, .parts = parts };
     defer walk.dropped.deinit(a);
-    for (b.exprs, 0..) |n, i| if (n == .block or n == .call or n == .method) {
-        _ = try walk.ends(@fromBackingInt(@as(u32, @intCast(i))));
-    };
+    for (b.exprs, 0..) |n, i| {
+        if (n == .block or n == .call or n == .method) {
+            _ = try walk.ends(@fromBackingInt(@as(u32, @intCast(i))));
+        }
+    }
     while (walk.dropped.pop()) |v| {
         const i = @backingInt(v.e);
         parts[i] = false;
@@ -408,10 +499,10 @@ const Unreached = struct {
     t: *const typed.Typed,
     known: []?bool,
     parts: []bool,
-    dropped: std.ArrayList(Visit) = .empty,
+    dropped: ArrayList(Visit) = .empty,
 
     /// Whether nothing runs after this expression. Asked once for each, with the operands before it.
-    fn ends(w: *Unreached, e: hir.Expr) std.mem.Allocator.Error!bool {
+    fn ends(w: *Unreached, e: hir.Expr) A.Error!bool {
         const i = @backingInt(e);
         if (w.known[i]) |answer| return answer;
         const never = w.t.expr_ty[i] == ty.Term.never;
@@ -504,7 +595,12 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (resolution != .item) return false;
     const item = resolution.item;
     const solve = @import("../../types/solve/root.zig");
-    var solver = solve.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("../check/calls.zig").environment(c));
+    var solver = solve.Solver(@TypeOf(c.q)).init(
+        c.q,
+        &c.table,
+        c.cache,
+        try @import("../check/calls.zig").environment(c),
+    );
     return decided(try solve.constItem(&solver, item.def, item.args, condition(c), ty.Term.err));
 }
 
@@ -512,7 +608,12 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
 fn constDeref(c: anytype, base: ty.Ty, mut: ty.Mutability) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     const tr = (if (mut == .mut) c.q.lang(.deref_mut) else c.q.lang(.deref)) orelse return error.MissingOperatorTrait;
-    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("../check/calls.zig").environment(c));
+    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(
+        c.q,
+        &c.table,
+        c.cache,
+        try @import("../check/calls.zig").environment(c),
+    );
     return decided(try solver.prove(try c.ts.make(.{ .is_trait = .{
         .regions = 0,
         .trait = tr,
@@ -540,7 +641,7 @@ fn decided(answer: @import("../../types/solve/root.zig").Result) !bool {
 fn constantLists(c: anytype, t: *const typed.Typed) anyerror!?Fault {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "literal")) return null;
     const b = c.b;
-    var stack: std.ArrayList(Visit) = .empty;
+    var stack: ArrayList(Visit) = .empty;
     defer stack.deinit(c.a);
     for (b.exprs, 0..) |node, i| {
         const res = t.resolution[i];
@@ -553,13 +654,56 @@ fn constantLists(c: anytype, t: *const typed.Typed) anyerror!?Fault {
             const n = b.exprs[j];
             const r = t.resolution[j];
             const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[j] };
-            if (r == .const_param or (r == .item and c.ts.flags(r.item.args).has_param) or c.ts.flags(t.expr_ty[j]).has_param) open = true;
+            if (r == .const_param or
+                (r == .item and c.ts.flags(r.item.args).has_param) or
+                c.ts.flags(t.expr_ty[j]).has_param)
+            {
+                open = true;
+            }
             switch (n) {
-                .lit, .array, .tuple, .repeat, .const_block, .struct_, .unary, .binary, .field, .cast, .index, .offset_of, .zero_sized => {},
+                .lit,
+                .array,
+                .tuple,
+                .repeat,
+                .const_block,
+                .struct_,
+                .unary,
+                .binary,
+                .field,
+                .cast,
+                .index,
+                .offset_of,
+                .zero_sized,
+                => {},
                 .path => if (r == .local or (r == .item and c.q.kind(r.item.def) == .static)) return fault,
                 .block => |x| if (x.stmts.len != 0 or x.labelled or x.with) return fault,
                 .method, .call => if (@import("../check/given.zig").of(t.given, v.e).len != 0) return fault,
-                .local, .assign, .assign_op, .assign_pat, .borrow, .if_, .let_, .match, .loop, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .yield_, .suspend_, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .closure, .err => return fault,
+                .local,
+                .assign,
+                .assign_op,
+                .assign_pat,
+                .borrow,
+                .if_,
+                .let_,
+                .match,
+                .loop,
+                .break_,
+                .continue_,
+                .return_,
+                .become_,
+                .pin_mut,
+                .task_context,
+                .yield_,
+                .suspend_,
+                .format,
+                .asm_,
+                .use_temp,
+                .inline_for,
+                .member,
+                .downcast,
+                .closure,
+                .err,
+                => return fault,
             }
             if (n == .call and c.ts.tag(adjusted(t, n.call.callee)) != .fn_def) return fault;
             if (try signature(c.ts, c.q, t, n, j)) |sig| {
@@ -595,7 +739,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .closure => {},
             .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
                 const r = t.resolution[i];
-                if (r == .item and q.kind(r.item.def) == .static and @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local))
+                if (r == .item and q.kind(r.item.def) == .static and data.hasAttribute(q, r.item.def, .thread_local))
                     return .{ .code = .thread_local_in_constant, .origin = b.expr_origins[i] };
             },
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
@@ -614,19 +758,21 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             base = adj.target;
         }
     }
-    if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "lang")) for (b.pats, 0..) |n, i| {
-        if (n != .value and n != .path) continue;
-        if (!patterns.textual(ts, t.pat_ty[i])) {
-            if (ts.tag(t.pat_ty[i]) == .prim) continue;
-            const e = patterns.compared(b, t, i) orelse continue;
-            const v = try patterns.Constants.value(ts, b, t, q, e) orelse continue;
-            if (!try patterns.spells(ts, v, 0)) continue;
+    if (comptime @hasDecl(meta.Child(@TypeOf(q)), "lang")) {
+        for (b.pats, 0..) |n, i| {
+            if (n != .value and n != .path) continue;
+            if (!patterns.textual(ts, t.pat_ty[i])) {
+                if (ts.tag(t.pat_ty[i]) == .prim) continue;
+                const e = patterns.compared(b, t, i) orelse continue;
+                const v = try patterns.Constants.value(ts, b, t, q, e) orelse continue;
+                if (!try patterns.spells(ts, v, 0)) continue;
+            }
+            if (try constCall(c, .{ .item = try @import("../check/operator.zig").textual(ts, q) })) break;
+            // The pattern may stand in a part that no constant reaches.
+            if (std.mem.indexOfScalar(bool, parts, false) != null) return error.GapClosureTextPattern;
+            return .{ .code = .not_const, .origin = b.pat_origins[i] };
         }
-        if (try constCall(c, .{ .item = try @import("../check/operator.zig").textual(ts, q) })) break;
-        // The pattern may stand in a part that no constant reaches.
-        if (std.mem.indexOfScalar(bool, parts, false) != null) return error.GapClosureTextPattern;
-        return .{ .code = .not_const, .origin = b.pat_origins[i] };
-    };
+    }
     return null;
 }
 
@@ -670,10 +816,12 @@ fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
                 }
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
-                    if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
+                    if (comptime @hasDecl(meta.Child(@TypeOf(q)), "name")) {
+                        if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
+                    }
                     if (!try @import("../visibility.zig").visible(q, field, b.owner)) {
                         var fault: typed.Fault = .{ .origin = b.expr_origins[i], .code = .private_member };
-                        if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) {
+                        if (comptime @hasDecl(meta.Child(@TypeOf(q)), "name")) {
                             fault.name = q.name(field);
                             fault.member = true;
                             fault.record_owner = q.name(r.item.def);
@@ -691,16 +839,59 @@ fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
                         return sealed.access(c, owner, .none, .err, .write, b.expr_origins[i]);
                 }
                 if (p.rest.len == 0) continue;
-                // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which found it.
-                if (comptime @hasDecl(@TypeOf(q.*), "impl")) if (q.kind(r.item.def) == .assoc_const) {
-                    const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
-                    if (q.kind(owner) == .impl and (try q.impl(owner)).trait != null) continue;
-                };
+                // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which
+                // found it.
+                if (comptime @hasDecl(@TypeOf(q.*), "impl")) {
+                    if (q.kind(r.item.def) == .assoc_const) {
+                        const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
+                        if (q.kind(owner) == .impl and (try q.impl(owner)).trait != null) continue;
+                    }
+                }
                 break :blk r.item.def;
             } else continue,
-            .lit, .local, .unary, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .index, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => continue,
+            .lit,
+            .local,
+            .unary,
+            .binary,
+            .assign,
+            .assign_op,
+            .assign_pat,
+            .borrow,
+            .cast,
+            .call,
+            .index,
+            .if_,
+            .let_,
+            .match,
+            .loop,
+            .block,
+            .const_block,
+            .break_,
+            .continue_,
+            .return_,
+            .become_,
+            .pin_mut,
+            .task_context,
+            .suspend_,
+            .yield_,
+            .closure,
+            .tuple,
+            .array,
+            .repeat,
+            .offset_of,
+            .format,
+            .asm_,
+            .use_temp,
+            .inline_for,
+            .member,
+            .downcast,
+            .zero_sized,
+            .err,
+            => continue,
         };
-        if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
+        if (!try @import("../visibility.zig").visible(q, def, b.owner)) {
+            return .{ .origin = b.expr_origins[i], .code = .private_item };
+        }
     }
     return null;
 }
@@ -728,9 +919,15 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
         if (b.edition.isBlaze()) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
-    const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
+    const const_body = if (sig != null)
+        try @import("../../types/solve/builtin.zig").constBody(q, b.owner)
+    else
+        owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.
-    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, .rustc_do_not_const_check) else false;
+    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs"))
+        data.hasAttribute(q, b.owner, .rustc_do_not_const_check)
+    else
+        false;
     if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
     if (try privacy(c, t)) |fault| return fault;
     return constantLists(c, t);
@@ -793,7 +990,10 @@ test "rust.body call safety, constness and visibility use different facts" {
         .regions = 0,
         .constness = .not,
     };
-    const origin: hir.Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const origin: hir.Origin = .{
+        .place = .{ .buffer = @fromBackingInt(0), .node = .none },
+        .token = @fromBackingInt(0),
+    };
     const path: hir.Path = .{ .base = .{ .res = .{ .def = callee } }, .args = &.{}, .rest = &.{@fromBackingInt(1)} };
     var nodes = [_]hir.Node{
         .{ .path = &path },
@@ -836,7 +1036,13 @@ test "rust.body call safety, constness and visibility use different facts" {
     nodes[2].block.is_unsafe = true;
     try t.expect(try run(t.allocator, ts, &q, &b, &output) == null);
     const block = nodes[2];
-    const label: hir.Asm = .{ .kind = .inline_, .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
+    const label: hir.Asm = .{
+        .kind = .inline_,
+        .template = &.{},
+        .operands = &.{.{ .label = @fromBackingInt(1) }},
+        .clobber_abis = &.{},
+        .options = .{},
+    };
     nodes[2] = .{ .asm_ = &label };
     try t.expectEqual(typed.Code.needs_unsafe, (try safety(t.allocator, ts, &q, &b, &output, .all)).?.code);
     nodes[2] = block;

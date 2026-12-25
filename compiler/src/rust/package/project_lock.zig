@@ -7,6 +7,8 @@ pub const publication = @import("../../store/publication.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = m.S;
+const fmt = std.fmt;
+const fs = std.fs;
 
 const File = struct {
     path: S,
@@ -31,7 +33,7 @@ fn tree(a: A, io: Io, path: S) ![32]u8 {
         // A link could read bytes outside the locked tree.
         if (entry.kind != .file) return error.UnlistedPackageFile;
         const name = try mem.dupe(u8, entry.path);
-        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
+        if (fs.path.sep != '/') std.mem.replaceScalar(u8, name, fs.path.sep, '/');
         try files.append(mem, .{ .path = name, .digest = try hash.of(io, dir, entry.path) });
     }
     std.mem.sort(File, files.items, {}, File.less);
@@ -52,7 +54,7 @@ const limit = 32 << 20;
 /// Keep a new index entry from moving a transitive dependency during a build.
 /// The complete rows, including the digests, are checked after resolution.
 pub fn preferences(a: A, io: Io, root: S) !@import("lock.zig").Lock {
-    const path = try std.fs.path.join(a, &.{ root, "blaze.lock" });
+    const path = try fs.path.join(a, &.{ root, "blaze.lock" });
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit)) catch |err| {
         if (err == error.FileNotFound) return @import("mod.zig").readLock(a, io, root);
         return err;
@@ -81,7 +83,11 @@ fn rows(a: A, io: Io, external: []const m.Package) ![]const S {
         // A crate can appear for both the host and the target.
         const result = try seen.getOrPut(a, pkg.dir);
         if (!result.found_existing) result.value_ptr.* = try tree(a, io, pkg.dir);
-        const line = try std.fmt.allocPrint(a, "{s} {s} {s}\n", .{ pkg.name, pkg.version, std.fmt.bytesToHex(result.value_ptr.*, .lower) });
+        const line = try fmt.allocPrint(a, "{s} {s} {s}\n", .{
+            pkg.name,
+            pkg.version,
+            fmt.bytesToHex(result.value_ptr.*, .lower),
+        });
         if ((try lines.getOrPut(a, line)).found_existing) continue;
         if (line.len > limit - size) return error.ProjectLockTooLarge;
         size += line.len;
@@ -122,17 +128,17 @@ fn matches(saved: S, wanted: []const S, subset: bool) bool {
 
 pub fn sync(a: A, io: Io, root: S, external: []const m.Package, write: bool, subset: bool, why: *S) !void {
     const want = try rows(a, io, external);
-    const path = try std.fs.path.join(a, &.{ root, "blaze.lock" });
+    const path = try fs.path.join(a, &.{ root, "blaze.lock" });
     const cwd = Io.Dir.cwd();
     if (write) return publication.write(io, cwd, path, want, .{ .sync = .file });
     const saved = cwd.readFileAlloc(io, path, a, .limited(limit)) catch |err| {
         if (err != error.FileNotFound) return err;
         if (want.len == 0) return;
-        why.* = try std.fmt.allocPrint(a, "missing blaze.lock, run blaze lock {s}", .{root});
+        why.* = try fmt.allocPrint(a, "missing blaze.lock, run blaze lock {s}", .{root});
         return error.MissingProjectLock;
     };
     if (!matches(saved, want, subset)) {
-        why.* = try std.fmt.allocPrint(a, "stale blaze.lock, run blaze lock {s}", .{root});
+        why.* = try fmt.allocPrint(a, "stale blaze.lock, run blaze lock {s}", .{root});
         return error.StaleProjectLock;
     }
 }

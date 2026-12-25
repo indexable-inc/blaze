@@ -2,19 +2,36 @@
 //! images once and keep slot slabs for inspection only.
 const std = @import("std");
 const builtin = @import("builtin");
+const os_fast = @import("../fast/os_fast.zig");
+const c = std.c;
+const heap = std.heap;
 const darwin = builtin.os.tag.isDarwin();
 pub const live = darwin and builtin.cpu.arch == .aarch64;
-pub const Pages = []align(std.heap.page_size_min) u8;
+pub const Pages = []align(heap.page_size_min) u8;
 
 pub fn map(size: usize, comptime use: enum { image, slots }) !Pages {
-    const page = std.heap.pageSize();
+    const page = heap.pageSize();
     if (size > std.math.maxInt(usize) - (page - 1)) return error.OutOfMemory;
     const len = if (use == .image) std.mem.alignForward(usize, size, page) else size;
     if (live or (darwin and use == .slots))
-        return @import("../fast/os_fast.zig").mmap(null, len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        return os_fast.mmap(
+            null,
+            len,
+            .{ .READ = true, .WRITE = true, .EXEC = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
+            -1,
+            0,
+        );
     if (use == .slots and builtin.os.tag != .windows)
-        return @import("../fast/os_fast.zig").mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    const ptr = std.heap.PageAllocator.map(len, .fromByteUnits(page)) orelse return error.OutOfMemory;
+        return os_fast.mmap(
+            null,
+            len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+    const ptr = heap.PageAllocator.map(len, .fromByteUnits(page)) orelse return error.OutOfMemory;
     return @alignCast(ptr[0..len]);
 }
 
@@ -24,14 +41,14 @@ pub fn seal(image: Pages, populated: usize) !void {
     if (builtin.cpu.arch == .aarch64) flush(image[0..populated]);
 }
 
-const pthread_jit_write_protect_np = @import("../fast/os_fast.zig").pthread_jit_write_protect_np;
-const sys_icache_invalidate = @import("../fast/os_fast.zig").sys_icache_invalidate;
+const pthread_jit_write_protect_np = os_fast.pthread_jit_write_protect_np;
+const sys_icache_invalidate = os_fast.sys_icache_invalidate;
 
 /// The only fork whose child may run generated code. The permission to run
 /// JIT pages belongs to a thread, and on Apple Silicon a forked child now and
 /// then starts without it: its first call then dies of SIGBUS.
-pub fn fork() callconv(.c) std.c.pid_t {
-    const pid = std.c.fork();
+pub fn fork() callconv(.c) c.pid_t {
+    const pid = c.fork();
     if (pid == 0 and live) pthread_jit_write_protect_np(1);
     return pid;
 }
@@ -40,8 +57,8 @@ test "codegen generated code runs in every forked child" {
     if (!live) return error.SkipZigTest;
     // The failure needs a new mapping, and is most frequent with many written pages.
     for (0..400) |_| {
-        const image = try map(64 * std.heap.pageSize(), .image);
-        defer std.heap.PageAllocator.unmap(image);
+        const image = try map(64 * heap.pageSize(), .image);
+        defer heap.PageAllocator.unmap(image);
         beginWrite();
         @memset(std.mem.bytesAsSlice(u32, image), 0xd65f03c0); // ret
         @as(*u32, @ptrCast(image)).* = 0x52800540; // mov w0, 42
@@ -49,9 +66,9 @@ test "codegen generated code runs in every forked child" {
         const answer: *const fn () callconv(.c) c_int = @ptrCast(image.ptr);
         const pid = fork();
         if (pid < 0) return error.ForkFailed;
-        if (pid == 0) std.c._exit(answer());
+        if (pid == 0) c._exit(answer());
         var status: c_int = 0;
-        while (std.c.waitpid(pid, &status, 0) < 0) if (std.c.errno(-1) != .INTR) return error.WaitFailed;
+        while (c.waitpid(pid, &status, 0) < 0) if (c.errno(-1) != .INTR) return error.WaitFailed;
         try std.testing.expectEqual(42 << 8, status);
     }
 }

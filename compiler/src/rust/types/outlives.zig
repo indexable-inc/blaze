@@ -10,6 +10,7 @@ const query = @import("query.zig");
 const Def = @import("../ids.zig").Def;
 const Expr = @import("../ids.zig").Expr;
 const Term = ty.Term;
+const ArrayList = std.ArrayList;
 
 /// What a body has to show about lifetimes that it erased.
 pub const Need = union(enum) {
@@ -26,7 +27,14 @@ pub const Need = union(enum) {
 
 /// Null `at`: found inside a proof. `open`: nothing is owed if inference
 /// gives `goal` no lifetime.
-pub const Owed = struct { at: ?Expr = null, def: Def, need: Need, args: ty.List, subject: Term = .err, open: bool = false };
+pub const Owed = struct {
+    at: ?Expr = null,
+    def: Def,
+    need: Need,
+    args: ty.List,
+    subject: Term = .err,
+    open: bool = false,
+};
 
 pub fn is(ts: ty.Types, pred: Term) bool {
     return switch (ts.tag(pred)) {
@@ -54,7 +62,17 @@ pub fn key(ts: ty.Types, goal: Term) !Term {
 /// Same answer for every lifetime.
 pub fn indifferent(lang: anytype) bool {
     return switch (lang orelse return false) {
-        .sized, .meta_sized, .pointee_sized, .freeze, .destruct, .tuple_trait, .fn_ptr_trait, .discriminant_kind, .pointee_trait, .transmute_trait => true,
+        .sized,
+        .meta_sized,
+        .pointee_sized,
+        .freeze,
+        .destruct,
+        .tuple_trait,
+        .fn_ptr_trait,
+        .discriminant_kind,
+        .pointee_trait,
+        .transmute_trait,
+        => true,
         else => false,
     };
 }
@@ -66,10 +84,14 @@ pub const Repeats = struct {
     args: []const ty.Arg = &.{},
     seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
     sensitive: bool = false,
+
     pub fn visit(w: *Repeats, t: Term) ty.Error!Term {
         switch (w.ts.tag(t)) {
             .re_static => w.sensitive = true,
-            .re_param, .param => |tag| if (tag == .param and w.args.len != 0 and !mentions(w.ts, w.args[w.ts.field(t, .param, .index)].term())) {
+            .re_param, .param => |tag| if (tag == .param and
+                w.args.len != 0 and
+                !mentions(w.ts, w.args[w.ts.field(t, .param, .index)].term()))
+            {
                 return t;
             } else if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) {
                 w.sensitive = true;
@@ -80,7 +102,8 @@ pub const Repeats = struct {
     }
 };
 
-/// Whether an impl whose header has these arguments takes any lifetimes. What its conditions ignore, they say themselves.
+/// Whether an impl whose header has these arguments takes any lifetimes. What its conditions ignore, they say
+/// themselves.
 pub fn takesAny(ts: ty.Types, args: ty.List) ty.Error!bool {
     var walk: Repeats = .{ .ts = ts };
     defer walk.seen.deinit(ts.allocator());
@@ -112,7 +135,11 @@ pub fn judge(ts: ty.Types, q: anytype, env: Term, closures: anytype, subject: Te
 pub fn eraseBound(ts: ty.Types, bound: Term) !Term {
     const k = ts.get(bound);
     if (k != .outlives_ty or k.outlives_ty.region != Term.re_static) return fold.eraseFree(ts, bound);
-    return ts.make(.{ .outlives_ty = .{ .regions = k.outlives_ty.regions, .ty = try fold.eraseFree(ts, k.outlives_ty.ty), .region = .re_static } });
+    return ts.make(.{ .outlives_ty = .{
+        .regions = k.outlives_ty.regions,
+        .ty = try fold.eraseFree(ts, k.outlives_ty.ty),
+        .region = .re_static,
+    } });
 }
 
 /// Whether a type can hold a loan. A projection cannot when its arguments do not.
@@ -151,6 +178,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
             }
             return t;
         }
+
         fn children(w: *@This(), t: Term) anyerror!Term {
             if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
             if (w.depth == ty.nesting_limit) return error.FoldOverflow;
@@ -158,6 +186,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
             defer w.depth -= 1;
             return fold.mapChildren(w.ts, t, w);
         }
+
         fn static(w: *@This(), t: Term) !bool {
             for (w.ts.items(w.env)) |fact| switch (w.ts.get(fact.term())) {
                 .outlives_ty => |p| if (p.regions == 0 and p.region == Term.re_static and p.ty == t) return true,
@@ -166,7 +195,9 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
             if (w.ts.tag(t) != .alias) return false;
             const alias = w.ts.get(t).alias;
             for (try w.q.itemBounds(alias.def)) |p| switch (w.ts.get(p)) {
-                .outlives_ty => |o| if (o.regions == 0 and o.region == Term.re_static and try fold.subst(w.ts, o.ty, alias.args) == t) return true,
+                .outlives_ty => |o| if (o.regions == 0 and
+                    o.region == Term.re_static and
+                    try fold.subst(w.ts, o.ty, alias.args) == t) return true,
                 else => {},
             };
             return false;
@@ -222,11 +253,20 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
                     for (try w.q.predicates(x.def)) |p| {
                         if (is(w.ts, p) and try fold.subst(w.ts, p, x.args) == w.pred) w.found = true;
                     }
-                    if (comptime fields and infers(Q)) if (!w.found) for (try w.q.inferredOutlives(x.def)) |p| {
-                        const wanted = try read(w.ts, w.pred);
-                        const said = try instance(w.ts, p, x.args);
-                        if (!wanted.binder and said.bound == wanted.bound and try component(w.ts, said.subject, wanted.subject, 0)) w.found = true;
-                    };
+                    if (comptime fields and infers(Q)) {
+                        if (!w.found) {
+                            for (try w.q.inferredOutlives(x.def)) |p| {
+                                const wanted = try read(w.ts, w.pred);
+                                const said = try instance(w.ts, p, x.args);
+                                if (!wanted.binder and
+                                    said.bound == wanted.bound and
+                                    try component(w.ts, said.subject, wanted.subject, 0))
+                                {
+                                    w.found = true;
+                                }
+                            }
+                        }
+                    }
                 },
                 // Binders shift regions, and a projection's arguments need not be well-formed uses.
                 .alias => {
@@ -243,6 +283,7 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
 
 pub const Bound = struct { subject: Term, bound: Term };
 const Bounds = std.array_hash_map.Auto(Bound, void);
+
 /// What the result type of fn `def` needs to be well formed and its inputs do
 /// not say, in the terms of its signature. Lifetimes that the signature binds stay bound.
 pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]const Bound {
@@ -254,7 +295,7 @@ pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]cons
     defer walk.seen.deinit(ts.allocator());
     defer walk.found.deinit(ts.allocator());
     _ = try walk.visit(output);
-    var kept: std.ArrayList(Bound) = .empty;
+    var kept: ArrayList(Bound) = .empty;
     for (walk.found.keys()) |b| {
         const subject = try fold.shift(ts, b.subject, 1);
         const bound = try fold.shift(ts, b.bound, 1);
@@ -269,23 +310,34 @@ pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias"), of:
     if (alias.kind != .projection) return &.{};
     const tr = q.parent(alias.def) orelse return error.MissingProjectionParent;
     const args = try query.front(q, ts, tr, alias.args);
-    var list: std.ArrayList(Bound) = .empty;
-    for ([_]Def{ tr, alias.def }, [_]ty.List{ args, alias.args }, 0..) |d, with, i| if (i == 0 or of == .item) for (try q.predicates(d)) |p| if (is(ts, p)) {
-        const said = try instance(ts, p, with);
-        if (!said.binder) try list.append(ts.allocator(), .{ .subject = said.subject, .bound = said.bound });
-    };
+    var list: ArrayList(Bound) = .empty;
+    for ([_]Def{ tr, alias.def }, [_]ty.List{ args, alias.args }, 0..) |d, with, i| {
+        if (i == 0 or of == .item) {
+            for (try q.predicates(d)) |p| {
+                if (is(ts, p)) {
+                    const said = try instance(ts, p, with);
+                    if (!said.binder) {
+                        try list.append(ts.allocator(), .{ .subject = said.subject, .bound = said.bound });
+                    }
+                }
+            }
+        }
+    }
     return list.items;
 }
 
-/// What the regions and parameters of `terms` satisfy if each of them is well formed and `env` holds: `S<'a>: 'b` says `'a: 'b`.
+/// What the regions and parameters of `terms` satisfy if each of them is well formed and `env` holds: `S<'a>: 'b` says `'a:
+/// 'b`.
 pub fn granted(ts: ty.Types, q: anytype, env: Term, terms: []const Term) ![]const Bound {
     var walk: Formed(@TypeOf(q), true) = .{ .ts = ts, .q = q };
     defer walk.seen.deinit(ts.allocator());
     for (terms) |t| _ = try walk.visit(t);
-    for (ts.items(env)) |p| if (ts.tag(p.term()) == .outlives_ty) {
-        const said = try read(ts, p.term());
-        if (!said.binder) try walk.need(said.subject, said.bound);
-    };
+    for (ts.items(env)) |p| {
+        if (ts.tag(p.term()) == .outlives_ty) {
+            const said = try read(ts, p.term());
+            if (!said.binder) try walk.need(said.subject, said.bound);
+        }
+    }
     return walk.found.keys();
 }
 
@@ -311,24 +363,34 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
             switch (w.ts.get(t)) {
                 .ref => |r| try w.need(r.ty, r.region),
                 .adt => |x| {
-                    for (try w.q.predicates(x.def)) |p| if (is(w.ts, p)) {
-                        const i = try instance(w.ts, p, x.args);
-                        if (!i.binder) try w.need(i.subject, i.bound);
-                    };
-                    if (comptime fields and infers(Q)) for (try w.q.inferredOutlives(x.def)) |p| {
-                        const i = try instance(w.ts, p, x.args);
-                        try w.need(i.subject, i.bound);
-                    };
+                    for (try w.q.predicates(x.def)) |p| {
+                        if (is(w.ts, p)) {
+                            const i = try instance(w.ts, p, x.args);
+                            if (!i.binder) try w.need(i.subject, i.bound);
+                        }
+                    }
+                    if (comptime fields and infers(Q)) {
+                        for (try w.q.inferredOutlives(x.def)) |p| {
+                            const i = try instance(w.ts, p, x.args);
+                            try w.need(i.subject, i.bound);
+                        }
+                    }
                 },
                 .alias => |x| {
                     for (try behind(w.ts, w.q, x, .item)) |b| try w.need(b.subject, b.bound);
                     return t;
                 },
                 .dynamic => |x| {
-                    if (comptime supers(Q)) for (w.ts.items(x.preds)) |p| switch (w.ts.get(p.term())) {
-                        .exists_trait => |e| try w.object(e.trait, try @import("solve/root.zig").concat(w.ts, &.{.of(.ty, .err)}, w.ts.items(e.args)), x.region),
-                        else => {},
-                    };
+                    if (comptime supers(Q)) {
+                        for (w.ts.items(x.preds)) |p| switch (w.ts.get(p.term())) {
+                            .exists_trait => |e| try w.object(
+                                e.trait,
+                                try @import("solve/root.zig").concat(w.ts, &.{.of(.ty, .err)}, w.ts.items(e.args)),
+                                x.region,
+                            ),
+                            else => {},
+                        };
+                    }
                     return t;
                 },
                 .fn_ptr => return t,
@@ -336,6 +398,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
             }
             return fold.mapChildren(w.ts, t, w);
         }
+
         /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
         fn object(w: *@This(), tr: Def, args: ty.List, r: Term) anyerror!void {
             if (w.depth == ty.nesting_limit) return error.FoldOverflow;
@@ -344,7 +407,8 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
             for (try w.q.superPredicates(tr)) |p| {
                 const said = try fold.subst(w.ts, p, args);
                 switch (w.ts.get(said)) {
-                    .is_trait => |x| if (x.regions == 0 and w.ts.items(x.args)[0].term() == Term.err) try w.object(x.trait, x.args, r),
+                    .is_trait => |x| if (x.regions == 0 and w.ts.items(x.args)[0].term() == Term.err)
+                        try w.object(x.trait, x.args, r),
                     .outlives_ty => |x| if (x.regions == 0 and x.ty == Term.err) {
                         // The object's own binder is around `said`.
                         const bound = (try read(w.ts, said)).bound;
@@ -354,6 +418,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                 }
             }
         }
+
         fn need(w: *@This(), t: Term, r: Term) !void {
             return divide(w.ts, t, r, &w.found);
         }
@@ -370,9 +435,11 @@ fn divide(ts: ty.Types, t: Term, r: Term, found: *Bounds) !void {
         within: bool = false,
         /// A binder is around something that the parts so far do not say.
         hidden: bool = false,
+
         fn put(p: *@This(), x: Term) !void {
             try p.found.put(p.ts.allocator(), .{ .subject = x, .bound = p.r }, {});
         }
+
         pub fn visit(p: *@This(), x: Term) anyerror!Term {
             if (!holds(p.ts, x) or x == Term.re_static or x == p.r) return x;
             switch (p.ts.tag(x)) {
@@ -414,8 +481,8 @@ fn inferable(q: anytype, d: Def) !bool {
     return false;
 }
 
-/// The bounds between the parameters of type `d` that its fields need. `'static` is no such bound: it has to be written.
-/// Types that hold each other are settled together, so the depth of a syntax tree's types does not matter.
+/// The bounds between the parameters of type `d` that its fields need. `'static` is no such bound: it has to be
+/// written. Types that hold each other are settled together, so the depth of a syntax tree's types does not matter.
 pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
     if (!try inferable(q, d)) return &.{};
     const ts = q.types;
@@ -429,7 +496,7 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
         a: std.mem.Allocator,
         owner: Def,
         nodes: std.array_hash_map.Auto(Def, Bounds) = .empty,
-        uses: std.ArrayList(Use) = .empty,
+        uses: ArrayList(Use) = .empty,
         at: u32 = 0,
         seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
 
@@ -437,15 +504,18 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
             // A lifetime that a fn pointer or an object binds is no parameter of the type.
             if (w.ts.tag(bound) == .re_param) try divide(w.ts, subject, bound, &w.nodes.values()[w.at]);
         }
+
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (!holds(w.ts, t) or (try w.seen.getOrPut(w.a, t)).found_existing) return t;
             switch (w.ts.get(t)) {
                 .ref => |r| try w.need(r.ty, r.region),
                 .adt => |x| {
-                    for (try w.q.predicates(x.def)) |p| if (is(w.ts, p)) {
-                        const i = try instance(w.ts, p, x.args);
-                        if (!i.binder) try w.need(i.subject, i.bound);
-                    };
+                    for (try w.q.predicates(x.def)) |p| {
+                        if (is(w.ts, p)) {
+                            const i = try instance(w.ts, p, x.args);
+                            if (!i.binder) try w.need(i.subject, i.bound);
+                        }
+                    }
                     if (x.def.crate != w.owner.crate) {
                         for (try w.q.inferredOutlives(x.def)) |p| {
                             const i = try instance(w.ts, p, x.args);
@@ -468,9 +538,11 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
     try w.nodes.put(a, d, .empty);
     while (w.at < w.nodes.count()) : (w.at += 1) {
         w.seen.clearRetainingCapacity();
-        for ((try q.adt(w.nodes.keys()[w.at])).variants) |variant| for (variant.fields) |f| {
-            _ = try w.visit(try q.typeOf(f));
-        };
+        for ((try q.adt(w.nodes.keys()[w.at])).variants) |variant| {
+            for (variant.fields) |f| {
+                _ = try w.visit(try q.typeOf(f));
+            }
+        }
     }
     var changed = true;
     while (changed) {
@@ -489,8 +561,10 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
             changed = changed or to.count() != before;
         }
     }
-    var out: std.ArrayList(ty.Pred) = .empty;
-    for (w.nodes.values()[0].keys()) |b| if (ts.flags(b.subject).outer == 0) try out.append(q.a, try predicate(ts, b.subject, b.bound));
+    var out: ArrayList(ty.Pred) = .empty;
+    for (w.nodes.values()[0].keys()) |b| {
+        if (ts.flags(b.subject).outer == 0) try out.append(q.a, try predicate(ts, b.subject, b.bound));
+    }
     return out.toOwnedSlice(q.a);
 }
 
@@ -519,7 +593,8 @@ pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
             if (x.region == part) return true;
             for (ts.items(x.preds)) |p| switch (ts.get(p.term())) {
                 .exists_trait => |v| if (try any(ts, v.args, part, depth)) return true,
-                .exists_projection => |v| if (try any(ts, v.args, part, depth) or v.term.sort != .const_ and try component(ts, v.term.term(), part, depth + 1)) return true,
+                .exists_projection => |v| if (try any(ts, v.args, part, depth) or
+                    v.term.sort != .const_ and try component(ts, v.term.term(), part, depth + 1)) return true,
                 else => {},
             };
             return false;
@@ -528,6 +603,7 @@ pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
         else => return false,
     }
 }
+
 fn any(ts: ty.Types, args: Term, part: Term, depth: u32) error{FoldOverflow}!bool {
     for (ts.items(args)) |arg| if (arg.sort != .const_ and try component(ts, arg.term(), part, depth + 1)) return true;
     return false;
@@ -537,7 +613,7 @@ fn any(ts: ty.Types, args: Term, part: Term, depth: u32) error{FoldOverflow}!boo
 /// see the region itself, and the whole type being `'static` is enough.
 pub const Permanent = struct {
     ts: ty.Types,
-    found: std.ArrayList(Term) = .empty,
+    found: ArrayList(Term) = .empty,
     here: bool = false,
     depth: u32 = 0,
 
@@ -562,7 +638,9 @@ pub const Permanent = struct {
 pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !Said {
     return read(ts, try fold.subst(ts, pred, args));
 }
+
 pub const Said = struct { subject: Term, bound: Term, binder: bool };
+
 /// As `instance`, for a predicate in the terms at hand.
 pub fn read(ts: ty.Types, pred: Term) !Said {
     const subject, const bound, const regions = switch (ts.get(pred)) {
@@ -574,10 +652,16 @@ pub fn read(ts: ty.Types, pred: Term) !Said {
         // `for<'a> T: P<'a> + 'static` says it once for all of them, and what outlives each `'a` outlives `'static`.
         if (ts.flags(subject).outer == 0) {
             if (ts.flags(bound).outer == 0) return .{ .subject = subject, .bound = bound, .binder = false };
-            if (ts.tag(bound) == .re_bound and ts.field(bound, .re_bound, .depth) == 0) return .{ .subject = subject, .bound = .re_static, .binder = false };
+            if (ts.tag(bound) == .re_bound and ts.field(bound, .re_bound, .depth) == 0) {
+                return .{ .subject = subject, .bound = .re_static, .binder = false };
+            }
         }
         return .{ .subject = subject, .bound = bound, .binder = true };
     }
     // A binder that binds nothing still shifts what is bound outside of it.
-    return .{ .subject = try fold.open(ts, subject, .no_args), .bound = try fold.open(ts, bound, .no_args), .binder = false };
+    return .{
+        .subject = try fold.open(ts, subject, .no_args),
+        .bound = try fold.open(ts, bound, .no_args),
+        .binder = false,
+    };
 }

@@ -21,6 +21,13 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const join = std.fs.path.join;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const fs = std.fs;
+const hash = std.hash;
+const heap = std.heap;
+const mem = std.mem;
+const process = std.process;
 
 pub const Options = struct { corpus: S, ranks: score.Ranks, only: ?S, jobs: u32, output: ?S, since: ?S };
 
@@ -30,18 +37,24 @@ const Outcomes = std.StringArrayHashMapUnmanaged(Outcome);
 
 pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     const files = @import("../project/files.zig");
-    var ranked: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(a, io, o.corpus, if (o.only == null) o.ranks.last else 5000, &ranked)) return error.IncompleteCorpus;
+    var ranked: ArrayList(names.Package) = .empty;
+    if (!try names.ranked(a, io, o.corpus, if (o.only == null) o.ranks.last else 5000, &ranked)) {
+        return error.IncompleteCorpus;
+    }
     if (o.only == null and ranked.items.len != o.ranks.last) return error.IncompleteCorpus;
-    var all: std.ArrayList(S) = .empty;
+    var all: ArrayList(S) = .empty;
     for (ranked.items, 1..) |p, rank| {
-        const name = std.fs.path.basename(p.root);
+        const name = fs.path.basename(p.root);
         if (if (o.only) |only| !named(only, name) else rank < o.ranks.first) continue;
         try all.append(a, name);
     }
     if (all.items.len == 0) return error.UnknownCrate;
-    const home = std.fs.path.dirname(o.corpus) orelse return error.MissingHome;
-    const file = o.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}.tests.ledger", .{ home, if (o.only) |only| only else try o.ranks.name(a) });
+    const home = fs.path.dirname(o.corpus) orelse return error.MissingHome;
+    const file = o.output orelse
+        try fmt.allocPrint(a, "{s}/ladder-{s}.tests.ledger", .{
+            home,
+            if (o.only) |only| only else try o.ranks.name(a),
+        });
     const since: ?ledger.Table = if (o.since) |from| try ledger.load(a, io, from) else null;
     var skip: std.StringHashMapUnmanaged(u64) = .empty;
     if (since) |*s| skip = try score.choose(a, s, all.items, .initOne(.tests));
@@ -49,7 +62,7 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     const lease = try work.acquirePool(io, o.jobs);
     defer lease.release();
     const start = now();
-    var lib = try library.Library.load(a, std.heap.smp_allocator, io, .own, lease.pool);
+    var lib = try library.Library.load(a, heap.smp_allocator, io, .own, lease.pool);
     defer commands.keep(&lib, w);
     const judge: Judge = .{
         .io = io,
@@ -62,7 +75,7 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     var table: ledger.Table = .initFill(.empty);
     const roots = table.getPtr(.corpus);
     // A crate that ends this process leaves what was known before it. `--since` goes on from there.
-    const part = try std.fmt.allocPrint(a, "{s}.part", .{file});
+    const part = try fmt.allocPrint(a, "{s}.part", .{file});
     for (all.items) |name| {
         const dir = try join(a, &.{ o.corpus, "src", name });
         if (skip.contains(name)) {
@@ -92,8 +105,11 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     if (since) |*s| try score.carry(&table, s, all.items, w);
     try summary(a, &table, w);
     try w.print("{d:.1}s\n", .{packages.seconds(now() - start)});
-    const previous: ?ledger.Table = since orelse if (try files.hasFile(io, file)) try ledger.load(a, io, file) else null;
-    if (try files.hasFile(io, file)) try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}.before", .{file}), io);
+    const previous: ?ledger.Table = since orelse
+        if (try files.hasFile(io, file)) try ledger.load(a, io, file) else null;
+    if (try files.hasFile(io, file)) {
+        try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try fmt.allocPrint(a, "{s}.before", .{file}), io);
+    }
     try ledger.save(a, io, file, &table, ledger.own_builds, "");
     Io.Dir.cwd().deleteFile(io, part) catch |err| if (err != error.FileNotFound) return err;
     if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table, o.only != null);
@@ -104,9 +120,15 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
 
 /// Whether `only`, crate names between commas, has the crate of `NAME-VERSION`.
 fn named(only: S, name: S) bool {
-    var list = std.mem.splitScalar(u8, only, ',');
+    var list = mem.splitScalar(u8, only, ',');
     while (list.next()) |n| {
-        if (name.len > n.len + 1 and std.mem.startsWith(u8, name, n) and name[n.len] == '-' and std.ascii.isDigit(name[n.len + 1])) return true;
+        if (name.len > n.len + 1 and
+            mem.startsWith(u8, name, n) and
+            name[n.len] == '-' and
+            std.ascii.isDigit(name[n.len + 1]))
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -123,9 +145,10 @@ fn summary(a: A, table: *const ledger.Table, w: *Io.Writer) !void {
         n: usize = 0,
         crates: usize = 0,
         last: S = "",
+
         fn before(_: void, x: @This(), y: @This()) bool {
             if (x.mark != y.mark) return x.mark == .wrong or (y.mark != .wrong and x.mark == .gap);
-            return if (x.crates != y.crates) x.crates > y.crates else std.mem.lessThan(u8, x.reason, y.reason);
+            return if (x.crates != y.crates) x.crates > y.crates else mem.lessThan(u8, x.reason, y.reason);
         }
     };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
@@ -139,16 +162,19 @@ fn summary(a: A, table: *const ledger.Table, w: *Io.Writer) !void {
         clean += @intFromBool(cell.total != 0 and root.answered(.tests));
         empty += @intFromBool(cell.total == 0 and root.answered(.tests));
         for (root.rows.bad.items) |row| {
-            const slot = try causes.getOrPut(a, try std.fmt.allocPrint(a, "{t} {s}", .{ row.mark, row.reason }));
+            const slot = try causes.getOrPut(a, try fmt.allocPrint(a, "{t} {s}", .{ row.mark, row.reason }));
             if (!slot.found_existing) slot.value_ptr.* = .{ .reason = row.reason, .mark = row.mark };
             const c = slot.value_ptr;
             c.n += 1;
-            c.crates += @intFromBool(!std.mem.eql(u8, c.last, name));
+            c.crates += @intFromBool(!mem.eql(u8, c.last, name));
             c.last = name;
         }
     }
-    std.mem.sortUnstable(Cause, causes.values(), {}, Cause.before);
-    try w.print("{d} of the {d} tests that rustc's programs pass, pass in ours. All pass in {d} of {d} crates; {d} crates have no test that counts\n", .{ done, total, clean, judged, empty });
+    mem.sortUnstable(Cause, causes.values(), {}, Cause.before);
+    try w.print(
+        "{d} of the {d} tests that rustc's programs pass, pass in ours. All pass in {d} of {d} crates; {d} crates have no test that counts\n",
+        .{ done, total, clean, judged, empty },
+    );
     for (causes.values()) |c| try w.print("  {d} in {d} crates: {t} {s}\n", .{ c.n, c.crates, c.mark, c.reason });
 }
 
@@ -157,7 +183,15 @@ const Why = struct { reason: S, file: S = "", line: u32 = 0, detail: S = "" };
 /// Of the whole crate.
 fn fault(a: A, root: *ledger.Root, mark: ledger.Mark, c: Why) !void {
     // Rows with one key are one.
-    try root.rows.bad.append(a, .{ .key = std.hash.Wyhash.hash(0, c.reason), .rung = .tests, .mark = mark, .reason = try a.dupe(u8, c.reason), .file = try a.dupe(u8, c.file), .line = c.line, .detail = try a.dupe(u8, c.detail) });
+    try root.rows.bad.append(a, .{
+        .key = hash.Wyhash.hash(0, c.reason),
+        .rung = .tests,
+        .mark = mark,
+        .reason = try a.dupe(u8, c.reason),
+        .file = try a.dupe(u8, c.file),
+        .line = c.line,
+        .detail = try a.dupe(u8, c.detail),
+    });
 }
 
 const Judge = struct {
@@ -171,7 +205,7 @@ const Judge = struct {
     fn crate(j: *const Judge, keep: A, name: S, root: *ledger.Root) !void {
         const io = j.io;
         const cwd = Io.Dir.cwd();
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena = heap.ArenaAllocator.init(heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const top = try rustc.scratchDir(a, io);
@@ -179,11 +213,21 @@ const Judge = struct {
         const app = try join(a, &.{ top, "app" });
         try fresh(a, io, root.dir, app);
         var cache = try project.registry(a, io, graph.corpus_date);
-        const missing = graph.missingSources(a, &cache, app, .{ .host = graph.machine, .target = graph.machine, .testing = true }) catch |err| {
+        const missing = graph.missingSources(a, &cache, app, .{
+            .host = graph.machine,
+            .target = graph.machine,
+            .testing = true,
+        }) catch |err| {
             if (err != error.MissingIndex) return err;
-            return fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no index of {s}", .{cache.last_missing orelse return err}) });
+            return fault(keep, root, .blocked, .{ .reason = try fmt.allocPrint(
+                a,
+                "no index of {s}",
+                .{cache.last_missing orelse return err},
+            ) });
         };
-        for (missing) |source| try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no source of {s}", .{source}) });
+        for (missing) |source| {
+            try fault(keep, root, .blocked, .{ .reason = try fmt.allocPrint(a, "no source of {s}", .{source}) });
+        }
         if (missing.len != 0) return;
 
         var out: Io.Writer.Allocating = .init(a);
@@ -192,95 +236,149 @@ const Judge = struct {
             commands.keep(j.lib, &out.writer);
             j.lib.leave();
         }
-        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true, .until = graph.corpus_date, .each = true }, j.pool, &out.writer);
+        const made = try commands.make(
+            a,
+            io,
+            try commands.userHome(),
+            j.lib,
+            .{ .dir = app, .tests = true, .stored_macros = true, .until = graph.corpus_date, .each = true },
+            j.pool,
+            &out.writer,
+        );
         // rustc builds all units, so it reads the outputs of all.
-        if (made.plan) |plan| for (plan.units, 0..) |u, i| if (plan.missingOutput(i)) {
-            try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no output of the build script of {s}", .{u.package.name}) });
-        };
+        if (made.plan) |plan| {
+            for (plan.units, 0..) |u, i| {
+                if (plan.missingOutput(i)) {
+                    try fault(keep, root, .blocked, .{ .reason = try fmt.allocPrint(
+                        a,
+                        "no output of the build script of {s}",
+                        .{u.package.name},
+                    ) });
+                }
+            }
+        }
         if (root.rows.bad.items.len != 0) return;
-        if (made.status != 0) try whyNot(a, keep, try std.mem.replaceOwned(u8, a, out.written(), app, name), root);
+        if (made.status != 0) try whyNot(a, keep, try mem.replaceOwned(u8, a, out.written(), app, name), root);
         const plan = made.plan orelse return;
         const units = plan.units;
         // Each side starts in a new copy, so ours move out of the first.
         const own = try join(a, &.{ top, "ours" });
         try cwd.createDirPath(io, own);
-        for (made.programs) |p| try cwd.rename(p, cwd, try join(a, &.{ own, std.fs.path.basename(p) }), io);
+        for (made.programs) |p| try cwd.rename(p, cwd, try join(a, &.{ own, fs.path.basename(p) }), io);
         const theirs = try packages.link(a, plan, top, app, try @import("../rust/names/cfg.zig").appleSilicon.panic());
         const files = try a.alloc(S, units.len);
-        for (units, files) |u, *digest| digest.* = try a.dupe(u8, &try snapshot(a, io, if (std.mem.eql(u8, u.package.dir, app)) root.dir else u.package.dir, .package, null));
+        for (units, files) |u, *digest| {
+            digest.* = try a.dupe(
+                u8,
+                &try snapshot(a, io, if (mem.eql(u8, u.package.dir, app)) root.dir else u.package.dir, .package, null),
+            );
+        }
         const ids = try a.alloc(rustc.Digest, units.len);
         const answers = try a.alloc(?rustc.Result, units.len);
         @memset(answers, null);
-        var unknown: std.ArrayList(usize) = .empty;
-        for (units, 0..) |u, i| if (u.harness) {
-            const needed = try packages.reach(a, units, &.{i});
-            var said: std.ArrayList(S) = .empty;
-            var argvs: std.ArrayList([]const S) = .empty;
-            try said.append(a, "own-tests-v2");
-            for (needed, theirs.commands, files) |yes, argv, digest| if (yes) {
-                try said.append(a, digest);
-                if (argv.len != 0) try argvs.append(a, argv);
-            };
-            ids[i] = try rustc.digest(a, top, argvs.items, said.items);
-            answers[i] = try j.oracles.load(a, io, ids[i]);
-            if (answers[i] == null) try unknown.append(a, i);
-        };
-        const refused: []const ?S = if (unknown.items.len == 0) &.{} else try j.ask(a, plan, theirs.commands, try packages.reach(a, units, unknown.items), top);
-        var inputs = std.hash.Wyhash.init(0);
+        var unknown: ArrayList(usize) = .empty;
+        for (units, 0..) |u, i| {
+            if (u.harness) {
+                const needed = try packages.reach(a, units, &.{i});
+                var said: ArrayList(S) = .empty;
+                var argvs: ArrayList([]const S) = .empty;
+                try said.append(a, "own-tests-v2");
+                for (needed, theirs.commands, files) |yes, argv, digest| {
+                    if (yes) {
+                        try said.append(a, digest);
+                        if (argv.len != 0) try argvs.append(a, argv);
+                    }
+                }
+                ids[i] = try rustc.digest(a, top, argvs.items, said.items);
+                answers[i] = try j.oracles.load(a, io, ids[i]);
+                if (answers[i] == null) try unknown.append(a, i);
+            }
+        }
+        const refused: []const ?S = if (unknown.items.len == 0)
+            &.{}
+        else
+            try j.ask(a, plan, theirs.commands, try packages.reach(a, units, unknown.items), top);
+        var inputs = hash.Wyhash.init(0);
         var unbuilt: u64 = 0;
         var aside: u64 = 0;
-        var refusals: std.ArrayList(S) = .empty;
-        var absent: std.ArrayList(S) = .empty;
-        for (units, 0..) |u, i| if (u.harness) {
-            inputs.update(&ids[i]);
-            var env: std.process.Environ.Map = .init(a);
-            for (u.env) |v| try env.put(v.name, v.value);
-            const kept = answers[i] orelse blk: {
-                const answer: rustc.Result = if (refused[i]) |text| .{ .term = .{ .exited = 1 }, .stdout = "", .stderr = try a.dupe(u8, text) } else answer: {
-                    try fresh(a, io, root.dir, app);
-                    break :answer try written(a, try outcomes(a, io, app, theirs.programs[i], &env));
+        var refusals: ArrayList(S) = .empty;
+        var absent: ArrayList(S) = .empty;
+        for (units, 0..) |u, i| {
+            if (u.harness) {
+                inputs.update(&ids[i]);
+                var env: process.Environ.Map = .init(a);
+                for (u.env) |v| try env.put(v.name, v.value);
+                const kept = answers[i] orelse blk: {
+                    const answer: rustc.Result = if (refused[i]) |text|
+                        .{ .term = .{ .exited = 1 }, .stdout = "", .stderr = try a.dupe(u8, text) }
+                    else answer: {
+                        try fresh(a, io, root.dir, app);
+                        break :answer try written(a, try outcomes(a, io, app, theirs.programs[i], &env));
+                    };
+                    try j.oracles.keep(a, io, ids[i], answer);
+                    break :blk answer;
                 };
-                try j.oracles.keep(a, io, ids[i], answer);
-                break :blk answer;
-            };
-            if (!kept.term.success()) {
-                const end = std.mem.indexOf(u8, kept.stderr, "error") orelse 0;
-                try refusals.append(a, u.target.path);
-                try fault(keep, root, .blocked, .{ .reason = "rustc does not build these tests", .detail = try oneLine(a, kept.stderr[end..]) });
-                continue;
+                if (!kept.term.success()) {
+                    const end = mem.indexOf(u8, kept.stderr, "error") orelse 0;
+                    try refusals.append(a, u.target.path);
+                    try fault(keep, root, .blocked, .{
+                        .reason = "rustc does not build these tests",
+                        .detail = try oneLine(a, kept.stderr[end..]),
+                    });
+                    continue;
+                }
+                const expected = try read(a, kept.stdout);
+                const program = try join(a, &.{ own, try commands.testsOf(a, u.target) });
+                const ours: ?Outcomes = if (cwd.access(io, program, .{})) |_| ours: {
+                    try fresh(a, io, root.dir, app);
+                    break :ours try outcomes(a, io, app, program, &env);
+                } else |err| if (err == error.FileNotFound) null else return err;
+                const before = unbuilt;
+                try compare(keep, root, try fmt.allocPrint(a, "{s}{s}", .{ switch (u.target.kind) {
+                    .bin => "bin ",
+                    .@"test" => "test ",
+                    .lib, .proc_macro, .build => "",
+                }, u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
+                if (unbuilt != before) try absent.append(a, u.target.path);
             }
-            const expected = try read(a, kept.stdout);
-            const program = try join(a, &.{ own, try commands.testsOf(a, u.target) });
-            const ours: ?Outcomes = if (cwd.access(io, program, .{})) |_| ours: {
-                try fresh(a, io, root.dir, app);
-                break :ours try outcomes(a, io, app, program, &env);
-            } else |err| if (err == error.FileNotFound) null else return err;
-            const before = unbuilt;
-            try compare(keep, root, try std.fmt.allocPrint(a, "{s}{s}", .{ switch (u.target.kind) {
-                .bin => "bin ",
-                .@"test" => "test ",
-                .lib, .proc_macro, .build => "",
-            }, u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
-            if (unbuilt != before) try absent.append(a, u.target.path);
-        };
-        for (try commands.ownHarnesses(a, units, app)) |target| try j.w.print("{s}: {s} has its own test harness, and is not run\n", .{ name, target });
-        if (aside != 0) try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{ name, aside });
+        }
+        for (try commands.ownHarnesses(a, units, app)) |target| {
+            try j.w.print("{s}: {s} has its own test harness, and is not run\n", .{ name, target });
+        }
+        if (aside != 0) {
+            try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{
+                name,
+                aside,
+            });
+        }
         root.inputs = inputs.final() | 1;
         for (refusals.items) |path| without(root, path, unbuilt == 0);
         if (unbuilt == 0) return;
-        const text = try std.fmt.allocPrint(keep, "{d} tests are not built", .{unbuilt});
+        const text = try fmt.allocPrint(keep, "{d} tests are not built", .{unbuilt});
         var caused = false;
-        for (root.rows.bad.items) |*row| if (row.path.len == 0 and row.mark != .blocked) {
-            row.detail = text;
-            caused = true;
-        };
+        for (root.rows.bad.items) |*row| {
+            if (row.path.len == 0 and row.mark != .blocked) {
+                row.detail = text;
+                caused = true;
+            }
+        }
         if (caused) return;
         try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = text });
-        try j.w.print("{s}: no tests from {s}. All that the build said:\n{s}\n", .{ name, try std.mem.join(a, ", ", absent.items), out.written() });
+        try j.w.print("{s}: no tests from {s}. All that the build said:\n{s}\n", .{
+            name,          try mem.join(a, ", ", absent.items),
+            out.written(),
+        });
     }
 
     /// Builds what is `needed` with rustc. By unit: what rustc says against it or what it is built from.
-    fn ask(j: *const Judge, a: A, plan: @import("../rust/session.zig").Plan, argvs: []const []const S, needed: []const bool, top: S) ![]const ?S {
+    fn ask(
+        j: *const Judge,
+        a: A,
+        plan: @import("../rust/session.zig").Plan,
+        argvs: []const []const S,
+        needed: []const bool,
+        top: S,
+    ) ![]const ?S {
         const io = j.io;
         try Io.Dir.cwd().createDirPath(io, try join(a, &.{ top, "rustc" }));
         var build: Build = .{
@@ -338,7 +436,7 @@ const Build = struct {
             };
             b.state[i] = .runs;
             b.lock.unlock(b.io);
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            var arena = heap.ArenaAllocator.init(heap.smp_allocator);
             defer arena.deinit();
             const said = b.oracle.refusal(arena.allocator(), b.io, b.argvs[i]);
             b.lock.lockUncancelable(b.io);
@@ -358,19 +456,21 @@ const Build = struct {
     fn next(b: *Build) union(enum) { unit: usize, later, none } {
         var open = false;
         // A unit is after what it is built from, so one pass passes a refusal on.
-        for (b.state, b.units, 0..) |*state, u, i| if (state.* == .waits) {
-            const ready = for (u.dependencies) |dep| {
-                if (b.state[dep.unit] != .done) break false;
-            } else true;
-            open = true;
-            if (!ready) continue;
-            const refused = for (u.dependencies) |dep| {
-                if (b.said[dep.unit]) |text| break text;
-            } else null;
-            if (refused == null) return .{ .unit = i };
-            b.said[i] = refused;
-            state.* = .done;
-        };
+        for (b.state, b.units, 0..) |*state, u, i| {
+            if (state.* == .waits) {
+                const ready = for (u.dependencies) |dep| {
+                    if (b.state[dep.unit] != .done) break false;
+                } else true;
+                open = true;
+                if (!ready) continue;
+                const refused = for (u.dependencies) |dep| {
+                    if (b.said[dep.unit]) |text| break text;
+                } else null;
+                if (refused == null) return .{ .unit = i };
+                b.said[i] = refused;
+                state.* = .done;
+            }
+        }
         return if (open and for (b.state) |state| {
             if (state != .done) break true;
         } else false) .later else .none;
@@ -381,7 +481,7 @@ const Build = struct {
 fn fresh(a: A, io: Io, from: S, to: S) !void {
     const cwd = Io.Dir.cwd();
     try cwd.deleteTree(io, to);
-    const copied = try std.process.run(a, io, .{ .argv = &.{ "/bin/cp", "-cR", from, to } });
+    const copied = try process.run(a, io, .{ .argv = &.{ "/bin/cp", "-cR", from, to } });
     if (!copied.term.success()) return error.PackageNotCopied;
     cwd.deleteFile(io, try join(a, &.{ to, "Cargo.lock" })) catch |err| if (err != error.FileNotFound) return err;
 }
@@ -389,55 +489,78 @@ fn fresh(a: A, io: Io, from: S, to: S) !void {
 /// Why nothing was built, from what `blaze test` prints: an error of ours, or something not supported by name.
 fn whyNot(a: A, keep: A, text: S, root: *ledger.Root) !void {
     const before = root.rows.bad.items.len;
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = mem.splitScalar(u8, text, '\n');
     var listed = false;
     while (lines.next()) |line| {
-        const reason: S, const mark: ledger.Mark = if (std.mem.startsWith(u8, line, "error: could not compile"))
+        const reason: S, const mark: ledger.Mark = if (mem.startsWith(u8, line, "error: could not compile"))
             continue
-        else if (std.mem.startsWith(u8, line, "error"))
+        else if (mem.startsWith(u8, line, "error"))
             .{ line, .wrong }
-        else if (std.mem.startsWith(u8, line, "not checked: "))
+        else if (mem.startsWith(u8, line, "not checked: "))
             .{ line["not checked: ".len..], .gap }
-        else if (std.mem.startsWith(u8, line, "not built: ")) blk: {
-            listed = std.mem.indexOf(u8, line, "` cannot be built yet. ") != null;
+        else if (mem.startsWith(u8, line, "not built: ")) blk: {
+            listed = mem.indexOf(u8, line, "` cannot be built yet. ") != null;
             if (listed) continue;
             const rest = line["not built: ".len..];
-            break :blk .{ rest[if (std.mem.indexOf(u8, rest, ": ")) |i| i + 2 else 0..], .gap };
+            break :blk .{ rest[if (mem.indexOf(u8, rest, ": ")) |i| i + 2 else 0..], .gap };
         } else if (listed and line.len != 0 and std.ascii.isDigit(line[0]))
-            .{ line[(std.mem.indexOfScalar(u8, line, ' ') orelse continue) + 1 ..], .gap }
+            .{ line[(mem.indexOfScalar(u8, line, ' ') orelse continue) + 1 ..], .gap }
         else
             continue;
         var c: Why = .{ .reason = reason };
         // The place is on the next line, after an arrow or two spaces.
         var next = lines;
-        const at = std.mem.trimStart(u8, next.next() orelse "", " ");
-        const mention = if (std.mem.startsWith(u8, at, "--> ")) at[4..] else if (listed) at[if (std.mem.indexOf(u8, at, "  ")) |i| i + 2 else at.len..] else "";
-        var parts = std.mem.splitScalar(u8, mention, ':');
+        const at = mem.trimStart(u8, next.next() orelse "", " ");
+        const mention = if (mem.startsWith(u8, at, "--> "))
+            at[4..]
+        else if (listed)
+            at[if (mem.indexOf(u8, at, "  ")) |i| i + 2 else at.len..]
+        else
+            "";
+        var parts = mem.splitScalar(u8, mention, ':');
         const file = parts.first();
         if (parts.next()) |number| {
             c.file = file;
-            c.line = std.fmt.parseInt(u32, number, 10) catch 0;
+            c.line = fmt.parseInt(u32, number, 10) catch 0;
         }
         try fault(keep, root, mark, c);
     }
-    if (root.rows.bad.items.len == before) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = try oneLine(a, text) });
+    if (root.rows.bad.items.len == before) {
+        try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = try oneLine(a, text) });
+    }
 }
 
 /// Forgets what we say against the file of a target that rustc refuses too: one that names a crate which only the
 /// author's checkout has, say. `whole`: rustc builds nothing that we do not, so what we say against a module beside
 /// the file is about the refused target as well.
 fn without(root: *ledger.Root, path: S, whole: bool) void {
-    const dir = if (std.mem.startsWith(u8, path, "tests/")) path else path[0..if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else path.len];
+    const dir = if (mem.startsWith(u8, path, "tests/"))
+        path
+    else
+        path[0..if (mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else path.len];
     var kept: usize = 0;
     for (root.rows.bad.items) |row| {
-        if (row.path.len == 0 and row.mark != .blocked and (std.mem.eql(u8, row.file, path) or (whole and std.mem.startsWith(u8, row.file, dir)))) continue;
+        if (row.path.len == 0 and
+            row.mark != .blocked and
+            (mem.eql(u8, row.file, path) or (whole and mem.startsWith(u8, row.file, dir))))
+        {
+            continue;
+        }
         root.rows.bad.items[kept] = row;
         kept += 1;
     }
     root.rows.bad.shrinkRetainingCapacity(kept);
 }
 
-fn compare(keep: A, root: *ledger.Root, crate: S, expected: *const Outcomes, ours: ?*const Outcomes, unbuilt: *u64, aside: *u64) !void {
+fn compare(
+    keep: A,
+    root: *ledger.Root,
+    crate: S,
+    expected: *const Outcomes,
+    ours: ?*const Outcomes,
+    unbuilt: *u64,
+    aside: *u64,
+) !void {
     const cell = root.cells.getPtr(.tests);
     for (expected.keys(), expected.values()) |name, theirs| {
         const counts = theirs.state == .ok;
@@ -447,7 +570,7 @@ fn compare(keep: A, root: *ledger.Root, crate: S, expected: *const Outcomes, our
             continue;
         };
         const own: Outcome = all.get(name) orelse .{ .state = .unasked, .detail = "our program does not have it" };
-        const key = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, crate), name);
+        const key = hash.Wyhash.hash(hash.Wyhash.hash(0, crate), name);
         if (own.state == theirs.state) {
             if (!counts) continue;
             cell.done += 1;
@@ -463,14 +586,21 @@ fn compare(keep: A, root: *ledger.Root, crate: S, expected: *const Outcomes, our
             .key = key,
             .rung = .tests,
             .mark = .wrong,
-            .path = try std.fmt.allocPrint(keep, "{s}::{s}", .{ crate, name }),
-            .reason = try std.fmt.allocPrint(keep, "{s}, but {s} with rustc", .{ verb(own.state), verb(theirs.state) }),
+            .path = try fmt.allocPrint(keep, "{s}::{s}", .{ crate, name }),
+            .reason = try fmt.allocPrint(keep, "{s}, but {s} with rustc", .{ verb(own.state), verb(theirs.state) }),
             .detail = try keep.dupe(u8, if (own.detail.len != 0) own.detail else theirs.detail),
         });
     }
-    if (ours) |all| for (all.keys()) |name| if (!expected.contains(name)) {
-        try fault(keep, root, .wrong, .{ .reason = "a test that rustc's program does not have", .detail = name });
-    };
+    if (ours) |all| {
+        for (all.keys()) |name| {
+            if (!expected.contains(name)) {
+                try fault(keep, root, .wrong, .{
+                    .reason = "a test that rustc's program does not have",
+                    .detail = name,
+                });
+            }
+        }
+    }
 }
 
 fn verb(s: State) S {
@@ -486,7 +616,7 @@ fn verb(s: State) S {
 }
 
 /// Runs every test. One that ends the process, by a crash or by a limit, is found, and those after it still run.
-fn outcomes(a: A, io: Io, app: S, program: S, env: *std.process.Environ.Map) !Outcomes {
+fn outcomes(a: A, io: Io, app: S, program: S, env: *process.Environ.Map) !Outcomes {
     // Our choice: a crate with more crashes than this has one cause.
     const most = 60;
     var out: Outcomes = .empty;
@@ -498,19 +628,31 @@ fn outcomes(a: A, io: Io, app: S, program: S, env: *std.process.Environ.Map) !Ou
         try out.put(a, "--list", .{ .state = .crashed, .detail = try ending(a, listed) });
         return out;
     }
-    var rest: std.ArrayList(S) = .empty;
-    var lines = std.mem.splitScalar(u8, listed.stdout, '\n');
-    while (lines.next()) |line| for ([_]S{ ": test", ": benchmark" }) |end| {
-        if (std.mem.endsWith(u8, line, end)) try rest.append(a, line[0 .. line.len - end.len]);
-    };
+    var rest: ArrayList(S) = .empty;
+    var lines = mem.splitScalar(u8, listed.stdout, '\n');
+    while (lines.next()) |line| {
+        for ([_]S{ ": test", ": benchmark" }) |end| {
+            if (mem.endsWith(u8, line, end)) try rest.append(a, line[0 .. line.len - end.len]);
+        }
+    }
     var runs: usize = 0;
     while (rest.items.len != 0) : (runs += 1) {
         if (runs == most) {
-            for (rest.items) |name| try out.put(a, name, .{ .state = .unasked, .detail = "too many before it ended the process" });
+            for (rest.items) |name| {
+                try out.put(a, name, .{ .state = .unasked, .detail = "too many before it ended the process" });
+            }
             break;
         }
         const args = [_]S{ "-Zunstable-options", "--format=json", "--test-threads=1", "--exact" };
-        const said = try confined.capture(a, io, app, program, if (runs == 0) args[0..3] else try std.mem.concat(a, S, &.{ &args, rest.items }), true, env);
+        const said = try confined.capture(
+            a,
+            io,
+            app,
+            program,
+            if (runs == 0) args[0..3] else try mem.concat(a, S, &.{ &args, rest.items }),
+            true,
+            env,
+        );
         const before = out.count();
         const open = try events(a, said.stdout, &out);
         const state: State = switch (said.end) {
@@ -523,7 +665,7 @@ fn outcomes(a: A, io: Io, app: S, program: S, env: *std.process.Environ.Map) !Ou
         };
         const why: Outcome = .{ .state = state, .detail = try ending(a, said) };
         if (state != .unasked) if (open) |name| try out.put(a, name, why);
-        var left: std.ArrayList(S) = .empty;
+        var left: ArrayList(S) = .empty;
         for (rest.items) |name| if (!out.contains(name)) try left.append(a, name);
         // Without progress the same would happen again.
         if (left.items.len == rest.items.len) {
@@ -537,8 +679,8 @@ fn outcomes(a: A, io: Io, app: S, program: S, env: *std.process.Environ.Map) !Ou
 
 fn ending(a: A, said: confined.Said) !S {
     return switch (said.end) {
-        .term => |term| std.fmt.allocPrint(a, "{f}: {s}", .{ term, try oneLine(a, said.stderr) }),
-        .limit => |limit| std.fmt.allocPrint(a, "ended as too {t}", .{limit}),
+        .term => |term| fmt.allocPrint(a, "{f}: {s}", .{ term, try oneLine(a, said.stderr) }),
+        .limit => |limit| fmt.allocPrint(a, "ended as too {t}", .{limit}),
     };
 }
 
@@ -546,55 +688,68 @@ fn ending(a: A, said: confined.Said) !S {
 fn events(a: A, text: S, out: *Outcomes) !?S {
     const Event = struct { type: S, event: S = "", name: S = "", stdout: S = "", message: S = "" };
     var open: ?S = null;
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    var lines = mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         // A test can write to the stream itself, and leave its line open.
-        const at = std.mem.lastIndexOf(u8, line, "{ \"type\": \"test\"") orelse continue;
-        const e = std.json.parseFromSliceLeaky(Event, a, line[at..], .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const at = mem.lastIndexOf(u8, line, "{ \"type\": \"test\"") orelse continue;
+        const e = std.json.parseFromSliceLeaky(Event, a, line[at..], .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Cut off by the end of the process.
             else => continue,
         };
-        if (std.mem.eql(u8, e.event, "started")) {
+        if (mem.eql(u8, e.event, "started")) {
             open = e.name;
             continue;
         }
         const state = std.meta.stringToEnum(State, e.event) orelse continue;
-        if (open) |name| if (std.mem.eql(u8, name, e.name)) {
-            open = null;
-        };
-        try out.put(a, e.name, .{ .state = state, .detail = if (state == .failed) try oneLine(a, if (e.message.len != 0) e.message else fromPanic(e.stdout)) else "" });
+        if (open) |name| {
+            if (mem.eql(u8, name, e.name)) {
+                open = null;
+            }
+        }
+        try out.put(a, e.name, .{
+            .state = state,
+            .detail = if (state == .failed)
+                try oneLine(a, if (e.message.len != 0) e.message else fromPanic(e.stdout))
+            else
+                "",
+        });
     }
     return open;
 }
 
 /// What a test wrote before it panicked says less than the panic.
 fn fromPanic(text: S) S {
-    const at = std.mem.lastIndexOf(u8, text, " panicked at ") orelse return text;
-    return text[if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |n| n + 1 else 0..];
+    const at = mem.lastIndexOf(u8, text, " panicked at ") orelse return text;
+    return text[if (mem.lastIndexOfScalar(u8, text[0..at], '\n')) |n| n + 1 else 0..];
 }
 
 fn oneLine(a: A, text: S) !S {
-    const line = try a.dupe(u8, std.mem.trim(u8, text, " \r\n\t"));
-    for (line) |*c| if (c.* < 32 or c.* == 127) {
-        c.* = ' ';
-    };
+    const line = try a.dupe(u8, mem.trim(u8, text, " \r\n\t"));
+    for (line) |*c| {
+        if (c.* < 32 or c.* == 127) {
+            c.* = ' ';
+        }
+    }
     var end = @min(line.len, 300);
     while (end != line.len and end != 0 and line[end] & 0xc0 == 0x80) end -= 1;
     return line[0..end];
 }
 
 /// A line for each test: its state, its name and the detail.
-fn written(a: A, all: Outcomes) !std.process.RunResult {
-    var text: std.ArrayList(u8) = .empty;
+fn written(a: A, all: Outcomes) !process.RunResult {
+    var text: ArrayList(u8) = .empty;
     for (all.keys(), all.values()) |name, o| try text.print(a, "{t}\t{s}\t{s}\n", .{ o.state, name, o.detail });
     return .{ .term = .{ .exited = 0 }, .stdout = text.items, .stderr = "" };
 }
+
 fn read(a: A, text: S) !Outcomes {
     var out: Outcomes = .empty;
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    var lines = mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        var parts = std.mem.splitScalar(u8, line, '\t');
+        var parts = mem.splitScalar(u8, line, '\t');
         const state = std.meta.stringToEnum(State, parts.first()) orelse return error.CorruptOracle;
         const name = parts.next() orelse return error.CorruptOracle;
         try out.put(a, name, .{ .state = state, .detail = parts.rest() });
@@ -604,7 +759,7 @@ fn read(a: A, text: S) !Outcomes {
 
 test "ladder.tests a test that never ended is the culprit, and what is kept reads back" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var out: Outcomes = .empty;
@@ -644,7 +799,7 @@ test "ladder.tests a test that never ended is the culprit, and what is kept read
 
 test "ladder.tests every named cause of a failed build is a row" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var root: ledger.Root = .{ .dir = "/x" };
@@ -662,7 +817,12 @@ test "ladder.tests every named cause of a failed build is a row" {
         \\not built: `x`: `y` links z, which is not on this machine
         \\
     , &root);
-    const want = [_]struct { S, S, u32, ledger.Mark }{ .{ "error[E0308]: this has type `u8`", "src/lib.rs", 7, .wrong }, .{ "GapX", "src/a.rs", 3, .gap }, .{ "GapAsm", "library/core/src/lib.rs", 9, .gap }, .{ "`y` links z, which is not on this machine", "", 0, .gap } };
+    const want = [_]struct { S, S, u32, ledger.Mark }{
+        .{ "error[E0308]: this has type `u8`", "src/lib.rs", 7, .wrong },
+        .{ "GapX", "src/a.rs", 3, .gap },
+        .{ "GapAsm", "library/core/src/lib.rs", 9, .gap },
+        .{ "`y` links z, which is not on this machine", "", 0, .gap },
+    };
     try t.expectEqual(want.len, root.rows.bad.items.len);
     for (want, root.rows.bad.items) |x, row| {
         try t.expectEqualStrings(x[0], row.reason);
@@ -676,5 +836,7 @@ test "ladder.tests every named cause of a failed build is a row" {
     try fault(a, &root, .wrong, .{ .reason = "x", .file = "src/b.rs" });
     without(&root, "src/lib.rs", true);
     try t.expectEqual(want.len - 2, root.rows.bad.items.len);
-    try t.expect(named("a,strsim", "strsim-0.11.1") and !named("str", "strsim-0.11.1") and !named("windows", "windows-sys-0.1.0"));
+    try t.expect(named("a,strsim", "strsim-0.11.1") and
+        !named("str", "strsim-0.11.1") and
+        !named("windows", "windows-sys-0.1.0"));
 }

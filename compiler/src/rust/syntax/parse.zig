@@ -10,20 +10,26 @@ const items = @import("items.zig");
 const stmts = @import("stmts.zig");
 const expr = @import("expr.zig");
 const A = std.mem.Allocator;
+const patterns = @import("patterns.zig");
+const heap = std.heap;
+const math = std.math;
 pub const Error = A.Error || error{Syntax};
 
 pub fn parse(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32) A.Error!en.Parsed {
     return run(a, tokens, entry, start, false, null, null);
 }
+
 pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
     return run(a, tokens, .file, 0, true, null, null);
 }
+
 /// Read a file that may still declare data as Blaze did before 2027. For a tool that must take every version of a file.
 pub fn parseOlder(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
     var changes: RecordChanges = .{ .typed = false };
     defer changes.edits.deinit(a);
     return run(a, tokens, .file, 0, true, &changes, null);
 }
+
 pub const RecordChanges = struct {
     typed: bool,
     edits: std.ArrayList(struct { token: u32, original: []const u8, text: []const u8 }) = .empty,
@@ -40,8 +46,23 @@ pub fn bounded(a: A, tokens: *const toks.Tokens, fuel: *u32) A.Error!en.Parsed {
     return run(a, tokens, .file, 0, false, null, fuel);
 }
 
-fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool, changes: ?*RecordChanges, fuel: ?*u32) A.Error!en.Parsed {
-    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full, .changes = changes, .fuel = if (@import("builtin").is_test) fuel else {} };
+fn run(
+    a: A,
+    tokens: *const toks.Tokens,
+    entry: en.Entry,
+    start: u32,
+    full: bool,
+    changes: ?*RecordChanges,
+    fuel: ?*u32,
+) A.Error!en.Parsed {
+    var p: Parser = .{
+        .a = a,
+        .tokens = tokens,
+        .pos = start,
+        .full = full,
+        .changes = changes,
+        .fuel = if (@import("builtin").is_test) fuel else {},
+    };
     defer p.scratch.deinit(a);
     errdefer p.tree.deinit(a);
     if (full) {
@@ -93,7 +114,13 @@ pub const Parser = struct {
     }
 
     fn read(p: *Parser, entry: en.Entry) Error!t.Index {
-        if (p.pos >= p.tokens.tags.len or p.tokens.tags.len > std.math.maxInt(u32) or p.tokens.tags[p.tokens.tags.len - 1] != .eof or p.tokens.tags.len != p.tokens.text.len()) return p.fail("invalid token range");
+        if (p.pos >= p.tokens.tags.len or
+            p.tokens.tags.len > math.maxInt(u32) or
+            p.tokens.tags[p.tokens.tags.len - 1] != .eof or
+            p.tokens.tags.len != p.tokens.text.len())
+        {
+            return p.fail("invalid token range");
+        }
         p.current = p.classify(p.pos);
         const n = switch (entry) {
             .file, .items, .trait_items, .impl_items, .foreign_items => blk: {
@@ -121,19 +148,23 @@ pub const Parser = struct {
                 break :blk value;
             },
             .expr, .expr_2021 => {
-                if (entry == .expr_2021 and (p.word("_") or p.tag() == .kw_const)) return p.fail("expected 2021 expression");
+                if (entry == .expr_2021 and (p.word("_") or p.tag() == .kw_const)) {
+                    return p.fail("expected 2021 expression");
+                }
                 return expr.expr(p);
             },
             .arm_expr => {
                 const value = try expr.stmtExpr(p);
-                if (p.tag() != .comma and p.tag() != .eof and p.tag() != .r_brace and !expr.withBlock(p, value)) return p.fail("expected a comma after an arm");
+                if (p.tag() != .comma and p.tag() != .eof and p.tag() != .r_brace and !expr.withBlock(p, value)) {
+                    return p.fail("expected a comma after an arm");
+                }
                 return value;
             },
             .ty => return @import("types.zig").ty(p),
             .whole_ty => try @import("types.zig").ty(p),
-            .pat => return @import("patterns.zig").pat(p),
-            .pat_no_top_alt => return @import("patterns.zig").single(p),
-            .whole_pat => try @import("patterns.zig").pat(p),
+            .pat => return patterns.pat(p),
+            .pat_no_top_alt => return patterns.single(p),
+            .whole_pat => try patterns.pat(p),
             .path => return @import("paths.zig").path(p, .ty),
             .meta => return attrs.meta(p),
             .vis => return attrs.vis(p),
@@ -142,36 +173,47 @@ pub const Parser = struct {
         if (p.tag() != .eof) return p.fail("unexpected trailing token");
         return n;
     }
+
     pub fn enter(p: *Parser) Error!void {
         if (p.depth >= nesting.limit) return p.fail("syntax nesting limit");
         p.depth += 1;
     }
+
     pub fn leave(p: *Parser) void {
         p.depth -= 1;
     }
+
     pub fn rustWaiting(p: *Parser, comptime message: []const u8) Error!void {
         if (p.tokens.editionAt(p.pos) == .blaze2027) return p.fail(message);
     }
+
     pub fn fail(p: *Parser, comptime msg: []const u8) Error {
         p.message = msg;
         return error.Syntax;
     }
+
     pub fn at(p: *const Parser) t.Token {
         return @fromBackingInt(p.pos);
     }
+
     pub fn opt(_: *const Parser, tok: t.Token) t.OptToken {
         return @fromBackingInt(@backingInt(tok));
     }
+
     inline fn charge(p: *const Parser) void {
-        if (@import("builtin").is_test) if (p.fuel) |remaining| {
-            if (remaining.* == 0) @panic("syntax token inspection budget exhausted");
-            remaining.* -= 1;
-        };
+        if (@import("builtin").is_test) {
+            if (p.fuel) |remaining| {
+                if (remaining.* == 0) @panic("syntax token inspection budget exhausted");
+                remaining.* -= 1;
+            }
+        }
     }
+
     pub fn tag(p: *const Parser) Tag {
         p.charge();
         return p.current;
     }
+
     pub fn peek(p: *const Parser, offset: u32) Tag {
         p.charge();
         if (offset == 0) return p.current;
@@ -179,6 +221,7 @@ pub const Parser = struct {
         if (i >= p.tokens.tags.len) return .eof;
         return p.classify(i);
     }
+
     fn classify(p: *const Parser, i: u32) Tag {
         const k = p.tokens.tags[i];
         return switch (k) {
@@ -187,6 +230,7 @@ pub const Parser = struct {
             else => k,
         };
     }
+
     pub fn bump(p: *Parser) t.Token {
         p.charge();
         const tok = p.at();
@@ -196,6 +240,7 @@ pub const Parser = struct {
         }
         return tok;
     }
+
     pub inline fn eat(p: *Parser, k: Tag) bool {
         const got = p.tag();
         if (got == k) {
@@ -235,6 +280,7 @@ pub const Parser = struct {
         };
         return true;
     }
+
     pub fn expect(p: *Parser, k: Tag) Error!t.Token {
         const tok = p.at();
         if (!p.eat(k)) return switch (k) {
@@ -242,13 +288,18 @@ pub const Parser = struct {
         };
         return tok;
     }
+
     pub fn word(p: *const Parser, comptime s: []const u8) bool {
         return p.wordAt(0, s);
     }
+
     pub fn wordAt(p: *const Parser, offset: u32, comptime s: []const u8) bool {
         const i = p.pos +| offset;
-        return i < p.tokens.tags.len and p.tokens.tags[i] != .raw_ident and p.tokens.text.at(i) == comptime symbols.known(s);
+        return i < p.tokens.tags.len and
+            p.tokens.tags[i] != .raw_ident and
+            p.tokens.text.at(i) == comptime symbols.known(s);
     }
+
     pub fn changeRecord(p: *Parser, typed: bool, text: []const u8) Error!void {
         const changes = p.changes orelse return;
         if (typed and !changes.typed) return;
@@ -260,7 +311,14 @@ pub const Parser = struct {
                 return;
             }
         }
-        const original: []const u8 = if (text.len == 0) ".." else if (text[0] == ':') "" else if (text[0] == '(') "{" else "}";
+        const original: []const u8 = if (text.len == 0)
+            ".."
+        else if (text[0] == ':')
+            ""
+        else if (text[0] == '(')
+            "{"
+        else
+            "}";
         try p.replaceToken(original, text);
     }
 
@@ -272,40 +330,54 @@ pub const Parser = struct {
     pub fn namedElement(p: *const Parser, offset: u1) bool {
         return p.peek(@as(u32, offset) + 1) == .colon and p.identAt(offset) and p.tokens.editionAt(p.pos).isBlaze();
     }
+
     pub fn ident(p: *const Parser) bool {
         return p.identAt(0);
     }
+
     pub fn identAt(p: *const Parser, offset: u32) bool {
         const k = p.peek(offset);
         return k != .kw_try and k != .kw_gen and toks.isIdentLike(k);
     }
+
     pub fn name(p: *Parser) Error!t.Token {
         if (!p.ident()) return p.fail("expected identifier");
         return p.bump();
     }
+
     pub fn literal(p: *const Parser) bool {
         return isLiteral(p.tag());
     }
+
     pub fn isLiteral(k: Tag) bool {
-        return k == .kw_true or k == .kw_false or (@backingInt(k) >= @backingInt(Tag.int_lit) and @backingInt(k) <= @backingInt(Tag.raw_c_str_lit));
+        return k == .kw_true or
+            k == .kw_false or
+            (@backingInt(k) >= @backingInt(Tag.int_lit) and @backingInt(k) <= @backingInt(Tag.raw_c_str_lit));
     }
+
     pub fn add(p: *Parser, start: t.Token, node: t.Node) Error!t.Index {
         const g = try p.tree.more(p.a);
-        if (g.rows.len >= std.math.maxInt(u32) or g.payloads.items.len > std.math.maxInt(u32) - 32) return p.fail("syntax tree too large");
+        if (g.rows.len >= math.maxInt(u32) or g.payloads.items.len > math.maxInt(u32) - 32) {
+            return p.fail("syntax tree too large");
+        }
         return p.tree.add(p.a, start, node);
     }
+
     pub fn mark(p: *const Parser) usize {
         return p.scratch.items.len;
     }
+
     pub fn push(p: *Parser, n: t.Index) Error!void {
         try p.scratch.append(p.a, n);
     }
+
     pub fn finish(p: *Parser, m: usize) Error!t.List {
         defer p.scratch.shrinkRetainingCapacity(m);
         if (m == p.mark()) return .{};
-        if (p.tree.lists.items.len + p.mark() - m > std.math.maxInt(u32)) return p.fail("syntax list too large");
+        if (p.tree.lists.items.len + p.mark() - m > math.maxInt(u32)) return p.fail("syntax list too large");
         return p.tree.addList(p.a, p.scratch.items[m..]);
     }
+
     pub fn group(p: *Parser) Error!t.Range {
         var stack: [4096]Tag = undefined;
         var len: usize = 0;
@@ -338,7 +410,7 @@ test {
 }
 
 test "rust.syntax lazy ranges reparse independently and enforce statement boundaries" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const s = try a.create(symbols.Symbols);
@@ -369,7 +441,7 @@ test "rust.syntax lazy ranges reparse independently and enforce statement bounda
 }
 
 test "rust.syntax editions and unstable item and expression forms" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const s = try a.create(symbols.Symbols);
@@ -381,10 +453,16 @@ test "rust.syntax editions and unstable item and expression forms" {
         .{ .rust2024, "unsafe auto trait T {} impl !T for Q {} trait A = T + Z; extern \"C\" { type X; }" },
         .{ .rust2024, "const trait A {} impl const A for T {} struct S { a: T = f() }" },
         .{ .rust2024, "type X = unsafe<'a> &'a T; type R = i32 is 0..; macro m($x:expr) { $x }" },
-        .{ .rust2024, "fn f(){ super let x = const {1}; let f = const move |x| x; let _ = gen { yield x; }; do yeet x; }" },
+        .{
+            .rust2024,
+            "fn f(){ super let x = const {1}; let f = const move |x| x; let _ = gen { yield x; }; do yeet x; }",
+        },
         .{ .rust2021, "fn f(){ 'a: inline for g in all() { x.[g] = y.z.[{ g }].0; } inline for _ in b {} }" },
         .{ .rust2024, "fn f(){ if let A(x) | B(x) = y && let C(z) = x { g(z) } 'a: loop { break 'a; } }" },
-        .{ .rust2024, "fn f(x: A) -> B using mut log: &L, n: N; fn g<T>() where T: X using a: A {} fn f(){ let y = with log = L(1), mut n = 2 { f(x) }; with(y); with[1]; }" },
+        .{
+            .rust2024,
+            "fn f(x: A) -> B using mut log: &L, n: N; fn g<T>() where T: X using a: A {} fn f(){ let y = with log = L(1), mut n = 2 { f(x) }; with(y); with[1]; }",
+        },
         .{ .blaze, "fn eat() using log:Log{} fn f()->i32{with log=l,{read(0)}} fn g(using:u8)->u8{ using+with}" },
         .{ .rust2024, "fn f(){ let x: X<Y<T>>=z; let _ = &&x; let _ = |x||y| x+y; let _ = builtin # a(x); }" },
     };
@@ -401,7 +479,7 @@ test "rust.syntax editions and unstable item and expression forms" {
 }
 
 test "rust.syntax a trait, an impl and an extern block refuse items of other kinds at the item" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const s = try a.create(symbols.Symbols);
@@ -409,7 +487,10 @@ test "rust.syntax a trait, an impl and an extern block refuse items of other kin
     defer s.deinit();
     // The bar is where the fault is.
     for ([_]struct { []const u8, en.Entry }{
-        .{ "impl T { fn f(); const C: u8; type A; m!(); m! {} pub(crate) fn g() {} } trait T { fn f(); const C: u8; type A; m!(); }", .file },
+        .{
+            "impl T { fn f(); const C: u8; type A; m!(); m! {} pub(crate) fn g() {} } trait T { fn f(); const C: u8; type A; m!(); }",
+            .file,
+        },
         .{ "extern { fn f(); static S: u8; type A; m!(); } mod m { struct S; }", .file },
         // Its own `Self` was the parent of `S`, and the borrow checker never came to an end.
         .{ "impl<T> S<T> { fn f() {} #[a] |pub struct S<T>(T); }", .file },
@@ -443,7 +524,7 @@ fn parseUnderPressure(a: A, input: *const toks.Tokens, expected_faults: usize) !
 
 test "rust.syntax allocation failure during parsing and error recovery" {
     const testing = std.testing;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const s = try a.create(symbols.Symbols);

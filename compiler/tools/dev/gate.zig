@@ -20,7 +20,11 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try mains.wait(d);
     const logs = try d.scratch();
     const both = [_]r.Step{
-        .{ .argv = try d.self(&.{ "zig", "build", "gate", "--summary", "all" }), .cwd = d.compiler, .log = try d.path(&.{ logs, "gate" }) },
+        .{
+            .argv = try d.self(&.{ "zig", "build", "gate", "--summary", "all" }),
+            .cwd = d.compiler,
+            .log = try d.path(&.{ logs, "gate" }),
+        },
         .{ .argv = try d.self(&.{ "fast", "test", "gate" }), .log = try d.path(&.{ logs, "x86-64" }) },
     };
     const steps = both[0..if (rosetta) 2 else 1];
@@ -54,7 +58,11 @@ fn failures(d: *Dev, log: S) !void {
     var count: usize = 0;
     while (lines.next()) |line| {
         if (count == 40) return;
-        const told = r.starts(line, "FAIL") or r.starts(line, "dev") or r.has(line, "error:") or r.has(line, " passed, ") or r.has(line, "no test has");
+        const told = r.starts(line, "FAIL") or
+            r.starts(line, "dev") or
+            r.has(line, "error:") or
+            r.has(line, " passed, ") or
+            r.has(line, "no test has");
         if (!told) continue;
         try d.note("{s}\n", .{line});
         count += 1;

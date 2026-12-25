@@ -6,8 +6,12 @@ const S = []const u8;
 
 const closure = rust.mono.closure_fixture;
 const virtual = rust.mono.virtual_fixture;
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
 // Keep the language items in a Rust dependency. In particular Fn and Drop have Rust receivers.
-const base = closure[0..std.mem.indexOf(u8, closure, "#[unsafe(no_mangle)]").?] ++
+const base = closure[0..mem.indexOf(u8, closure, "#[unsafe(no_mangle)]").?] ++
     \\impl Duplicable for bool {}
     \\impl Duplicable for u8 {}
     \\impl Duplicable for usize {}
@@ -29,7 +33,7 @@ const entry =
     \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { f() }
 ;
 const imports = "#![no_main] use dep::*;\n";
-const coercions = virtual[std.mem.indexOf(u8, virtual, "#[lang = \"unsize\"]").?..std.mem.indexOf(u8, virtual, "trait Get").?];
+const coercions = virtual[mem.indexOf(u8, virtual, "#[lang = \"unsize\"]").?..mem.indexOf(u8, virtual, "trait Get").?];
 const cart =
     \\struct Item(i32);
     \\struct Cart { item: Item }
@@ -55,9 +59,14 @@ const Pair = struct {
 
 /// `src` may declare data as the older editions do.
 fn inEdition(library: S, src: S, edition: rust.ids.Edition, expected: i32) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    return programs.expectAcross(library, try @import("../syntax/spelled.zig").spelled(arena.allocator(), edition, src), .{ .rust2024, edition }, expected);
+    return programs.expectAcross(
+        library,
+        try @import("../syntax/spelled.zig").spelled(arena.allocator(), edition, src),
+        .{ .rust2024, edition },
+        expected,
+    );
 }
 
 fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
@@ -165,7 +174,8 @@ test "rust.ownership cart and a parser whose result survives the next call" {
     });
     runPair(&rows, .{
         .expected = 1,
-        .blaze = "struct Parser { text: &str, used: bool } impl Parser { fn word(mut self) -> &str from self.text" ++ parseBody,
+        .blaze = "struct Parser { text: &str, used: bool } impl Parser { fn word(mut self) -> &str from self.text" ++
+            parseBody,
         .ordinary = "struct Parser<'a> { text: &'a str, used: bool } impl<'a> Parser<'a> { fn word(&mut self) -> &'a str" ++ parseBody,
     });
     try rows.end();
@@ -212,8 +222,12 @@ test "rust.ownership match mut changes the next node in a linked list" {
         \\#[lang="manually_drop"] pub struct Storage<T>(pub T);
         ,
         .expected = 37,
-        .blaze = list ++ "match mut head.next { Some(node) => node.value = 37, None => return 0 } match head.next" ++ read,
-        .ordinary = list ++ "match &mut head.next { Some(node) => node.value = 37, None => return 0 } match &head.next" ++ read,
+        .blaze = list ++
+            "match mut head.next { Some(node) => node.value = 37, None => return 0 } match head.next" ++
+            read,
+        .ordinary = list ++
+            "match &mut head.next { Some(node) => node.value = 37, None => return 0 } match &head.next" ++
+            read,
     });
     try rows.end();
 }
@@ -327,15 +341,30 @@ test "rust.ownership stored closure, trait object and callback" {
         \\}
     ;
     runPair(&rows, .{ .expected = 37, .blaze = stored, .ordinary = stored });
-    // A call through an object is `given`, which `blaze-2026.11` asks to be written. Who made the object answers for the rest, here nothing.
+    // A call through an object is `given`, which `blaze-2026.11` asks to be written. Who made the object answers for
+    // the rest, here nothing.
     inline for (.{
         .{ rust.ids.Edition.blaze2027, "self", "dyn Shape", "x", "" },
         .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {given}" },
         .{ rust.ids.Edition.rust2024, "&self", "&dyn Shape", "&x", "" },
     }) |x| rows.check(inEdition(base ++ coercions, imports ++
-        "trait Shape { fn size(" ++ x[1] ++ ") -> i32; } struct Square(i32); impl Shape for Square { fn size(" ++ x[1] ++ ") -> i32 { self.0 } } " ++
-        "fn area(x: " ++ x[2] ++ ") -> i32" ++ x[4] ++ " { x.size() } fn f()->i32" ++ x[4] ++ " { let x = Square(37); area(" ++ x[3] ++ ") } " ++
-        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32" ++ x[4] ++ " { f() }", x[0], 37));
+        "trait Shape { fn size(" ++
+        x[1] ++
+        ") -> i32; } struct Square(i32); impl Shape for Square { fn size(" ++
+        x[1] ++
+        ") -> i32 { self.0 } } " ++
+        "fn area(x: " ++
+        x[2] ++
+        ") -> i32" ++
+        x[4] ++
+        " { x.size() } fn f()->i32" ++
+        x[4] ++
+        " { let x = Square(37); area(" ++
+        x[3] ++
+        ") } " ++
+        "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32" ++
+        x[4] ++
+        " { f() }", x[0], 37));
     const row = "struct Row(i32); ";
     runPair(&rows, .{
         .expected = 37,
@@ -503,27 +532,34 @@ test "rust.ownership f-string passes an expression to format" {
 
 test "rust.ownership a row is a promise, and without one the effects are inferred" {
     const src = struct {
-        fn of(comptime written: []const u8) []const u8 {
-            return "extern \"C\" fn g()->i32 { 37 } fn call(p: extern \"C\" fn()->i32) -> i32" ++ written ++ " { p() } fn f()->i32 { call(g) }";
+        fn of(comptime written: S) S {
+            return "extern \"C\" fn g()->i32 { 37 } fn call(p: extern \"C\" fn()->i32) -> i32" ++
+                written ++
+                " { p() } fn f()->i32 { call(g) }";
         }
     };
     const Edition = rust.ids.Edition;
-    for ([_]struct { Edition, []const u8, bool }{
+    for ([_]struct { Edition, S, bool }{
         .{ .blaze2027, src.of(""), true },
         // A call through a pointer is `given`, which a row has to list.
         .{ .blaze2027, src.of(" / {given}"), true },
         .{ .blaze2027, src.of(" / {panic}"), false },
         .{ .blaze2027, src.of(" / {}"), false },
-        // `blaze-2026.11` asks only for a panic to be written. This call is `given`, and the maker's function does not panic.
+        // `blaze-2026.11` asks only for a panic to be written. This call is `given`, and the maker's function does not
+        // panic.
         .{ .blaze, src.of(""), true },
         .{ .blaze, src.of(" / {panic}"), false },
         .{ .rust2024, src.of(""), true },
     }) |case| {
-        errdefer std.debug.print("{t} {s}\n", .{ case[0], case[1] });
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ imports, case[1], "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { f() }" });
-        defer std.testing.allocator.free(source);
+        errdefer debug.print("{t} {s}\n", .{ case[0], case[1] });
+        const source = try mem.concat(
+            testing.allocator,
+            u8,
+            &.{ imports, case[1], "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { f() }" },
+        );
+        defer testing.allocator.free(source);
         const got = programs.expectAcross(base, source, .{ .rust2024, case[0] }, 37);
-        if (case[2]) try got else try std.testing.expectError(error.EffectViolation, got);
+        if (case[2]) try got else try testing.expectError(error.EffectViolation, got);
     }
 }
 
@@ -540,7 +576,12 @@ test "rust.ownership callers use their own edition in either direction" {
     const start = imports ++ "fn f()->i32{let mut x=X(2);let y=X(37);";
     const ordinary = start ++ "put(&mut x,y);read(&x)}" ++ entry;
     var rows: programs.Rows = .{};
-    rows.check(programs.expectAcross(old, start ++ "put(mut x,move y);read(x)}" ++ entry, .{ .rust2024, .blaze2027 }, 37));
+    rows.check(programs.expectAcross(
+        old,
+        start ++ "put(mut x,move y);read(x)}" ++ entry,
+        .{ .rust2024, .blaze2027 },
+        37,
+    ));
     rows.check(programs.expectAcross(new, ordinary, .{ .blaze2027, .rust2024 }, 37));
     rows.check(programs.expectAcross(old, ordinary, .{ .rust2024, .blaze }, 37));
     try rows.end();
@@ -549,7 +590,7 @@ test "rust.ownership callers use their own edition in either direction" {
 const Refusal = struct { u16, S, S };
 
 fn refused(case: Refusal) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try rust.session.Session.init(a, &.{});
@@ -561,29 +602,30 @@ fn refused(case: Refusal) !void {
         \\type X(i32)
         \\
     ;
-    errdefer std.debug.print("expected {d} on {s} in {s}\n", .{ case[0], case[1], case[2] });
-    const c = try rust.compile.add(&session, try std.mem.concat(a, u8, &.{ prefix, case[2] }), &product, .blaze2027, &.{});
+    errdefer debug.print("expected {d} on {s} in {s}\n", .{ case[0], case[1], case[2] });
+    const c = try rust.compile.add(&session, try mem.concat(a, u8, &.{ prefix, case[2] }), &product, .blaze2027, &.{});
     var db = try session.queries(1);
-    const report = try rust.check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
-    errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
-    var words = std.mem.splitScalar(u8, case[1], ' ');
+    const report = try rust.check.program(a, testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    errdefer for (report.faults) |fault| debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+    var words = mem.splitScalar(u8, case[1], ' ');
     for (report.faults) |fault| {
         if (fault.cause == .cut) continue;
-        try std.testing.expect(fault.codes.len != 0);
-        try std.testing.expectEqual(case[0], fault.codes[0]);
+        try testing.expect(fault.codes.len != 0);
+        try testing.expectEqual(case[0], fault.codes[0]);
         const at = fault.at orelse return error.MissingLocation;
         const tokens = at.crate.view(at.place.buffer).tokens;
         var i: usize = at.token orelse return error.MissingToken;
         // The diagnostic can start on the borrow or on the place itself.
         if (tokens.tags[i] == .amp or tokens.tags[i] == .kw_mut or tokens.tags[i] == .kw_move) i += 1;
-        try std.testing.expectEqualStrings(words.next() orelse return error.OneFaultMore, at.crate.text(tokens.text.at(i)));
+        try testing.expectEqualStrings(words.next() orelse return error.OneFaultMore, at.crate.text(tokens.text.at(i)));
     }
-    try std.testing.expectEqual(null, words.next());
+    try testing.expectEqual(null, words.next());
 }
 
 test "rust.ownership each unmarked argument of a body is told" {
     var rows: programs.Rows = .{};
-    const two = "fn reset(mut x: X, mut y: X) { x = X(1); } fn keep(move x: X, move y: X) -> i32 { x.0 } fn f(){ let mut x = X(1); let mut y = X(2); ";
+    const two =
+        "fn reset(mut x: X, mut y: X) { x = X(1); } fn keep(move x: X, move y: X) -> i32 { x.0 } fn f(){ let mut x = X(1); let mut y = X(2); ";
     for ([_]Refusal{
         .{ @backingInt(rust.typed.Code.unmarked_change), "x y", two ++ "reset(x, y); }" },
         .{ @backingInt(rust.typed.Code.unmarked_keep), "x y", two ++ "keep(x, y); }" },
@@ -611,7 +653,11 @@ test "rust.ownership each refusal identifies the offending place" {
         .{ rust.check.lifetime, "return", "fn wrong(a: X, b: X) -> &X from a { return &b; }" },
         .{ 594, "x", "fn reset(x: X) { x = X(37); }" },
         .{ 499, "x", "fn both(mut a:X, mut b:X) {} " ++ x ++ "both(mut x, mut x); }" },
-        .{ 597, "text", "type Parser(text: &X) fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },
+        .{
+            597,
+            "text",
+            "type Parser(text: &X) fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }",
+        },
     }) |case| rows.check(refused(case));
     try rows.end();
 }
@@ -691,10 +737,17 @@ test "rust.ownership callback errors name the bad result and the consumed callba
         \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A> {}
     ;
     try refused(.{ 382, "g", traits ++ "fn twice(move g:fn()->i32)->i32 { g() | g() }" });
-    try refused(.{ 382, "g", traits ++ "fn once(move g:fn()->i32)->i32 { g() } fn again(move g:fn()->i32)->i32 { once(move g) | g() }" });
+    try refused(.{
+        382,
+        "g",
+        traits ++ "fn once(move g:fn()->i32)->i32 { g() } fn again(move g:fn()->i32)->i32 { once(move g) | g() }",
+    });
     try refused(.{ 308, "wrong", traits ++ "fn run(g:fn(i32)->i32) {} fn f(){ let wrong = false; run(|x| wrong); }" });
     const dyn = programs.items ++ traits ++ "trait Run { fn run(self, g:fn(i32)->i32); } fn f(x:&dyn Run) {}";
-    try std.testing.expectEqualStrings("E0038 callback", (try @import("solve.zig").itemsIn(.blaze2027, dyn)) orelse return error.Accepted);
+    try testing.expectEqualStrings(
+        "E0038 callback",
+        (try @import("solve.zig").itemsIn(.blaze2027, dyn)) orelse return error.Accepted,
+    );
 }
 
 test "rust.ownership a callback row checks the closure even without a row on the caller" {
@@ -703,24 +756,39 @@ test "rust.ownership a callback row checks the closure even without a row on the
         "fn run(g:fn()->i32 / {})->i32 { 37 } ",
     }) |run| {
         const source = imports ++ run;
-        try programs.expectAcross(base, source ++ "fn f()->i32 { let x = 37; run(||x) }" ++ entry, .{ .rust2024, .blaze2027 }, 37);
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        try programs.expectAcross(
+            base,
+            source ++ "fn f()->i32 { let x = 37; run(||x) }" ++ entry,
+            .{ .rust2024, .blaze2027 },
+            37,
+        );
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var session = try rust.session.Session.init(a, &.{});
         var product: rust.mono.Product = .{};
         const dep = try rust.compile.add(&session, base, &product, .rust2024, &.{});
         // What a pointer does can change from one call to the next, so nobody may keep its answer.
-        const held = source ++ "type Held(g:extern \"C\" fn()->i32) extern \"C\" fn seven()->i32 { 37 } fn f()->i32 { let h = Held(g: seven); run(||(h.g)()) }" ++ entry;
-        try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, held, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
-        try std.testing.expectEqualStrings("Forbidden effect given in callback to run", product.fault.?);
-        const bad = source ++ "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++ entry;
-        try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, bad, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
+        const held = source ++
+            "type Held(g:extern \"C\" fn()->i32) extern \"C\" fn seven()->i32 { 37 } fn f()->i32 { let h = Held(g: seven); run(||(h.g)()) }" ++
+            entry;
+        try testing.expectError(
+            error.EffectViolation,
+            rust.compile.onTop(a, &session, held, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}),
+        );
+        try testing.expectEqualStrings("Forbidden effect given in callback to run", product.fault.?);
+        const bad = source ++
+            "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++
+            entry;
+        try testing.expectError(
+            error.EffectViolation,
+            rust.compile.onTop(a, &session, bad, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}),
+        );
     }
 }
 
 test "rust.ownership a specialized callback has no indirect call after optimization" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try rust.session.Session.init(a, &.{});
@@ -734,7 +802,7 @@ test "rust.ownership a specialized callback has no indirect call after optimizat
     try rust.compile.onTop(a, &session, source, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
     _ = try @import("../../ir/opt.zig").optimizeModule(a, &product.module);
     for (product.module.functions.items) |func| {
-        for (func.insts.items(.op)) |op| try std.testing.expect(op != .call_indirect);
+        for (func.insts.items(.op)) |op| try testing.expect(op != .call_indirect);
     }
 }
 
@@ -752,7 +820,12 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
     const start = imports ++ "fn f()->i32 { let mut n=0; ";
     const end = " n }" ++ entry;
     var rows: programs.Rows = .{};
-    rows.check(programs.expectAcross(library, start ++ "match move D(&raw mut n,1) {D(_,x) if n==x=>{n=digit(n,2);},_=>{}}" ++ end, .{ .rust2024, .blaze2027 }, 12));
+    rows.check(programs.expectAcross(
+        library,
+        start ++ "match move D(&raw mut n,1) {D(_,x) if n==x=>{n=digit(n,2);},_=>{}}" ++ end,
+        .{ .rust2024, .blaze2027 },
+        12,
+    ));
     // The guard records 1 and the arm records 2. In the nested case the inner guard records 2.
     inline for (.{
         .{ "match D(&raw mut n,1).1 {1=>{n=digit(n,2);},_=>{}}", 21, 21, 12 },
@@ -766,16 +839,27 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
         .{ "let 0=D(&raw mut n,1).1 else {return digit(n,2);};", 12, 12, 12 },
         .{ "match D(&raw mut n,1).1 {1=>{if let 2=D(&raw mut n,2).1 {n=digit(n,3);}},_=>{}}", 321, 321, 123 },
     }) |row| {
-        inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }, .{ row[1], row[2], row[3] }) |edition, want| {
+        inline for (.{
+            rust.ids.Edition.rust2021,
+            rust.ids.Edition.rust2024,
+            rust.ids.Edition.blaze2027,
+        }, .{ row[1], row[2], row[3] }) |edition, want| {
             rows.check(programs.expectAcross(library, start ++ row[0] ++ end, .{ .rust2024, edition }, want));
         }
     }
     const call = start ++ "dep::choose!(D(&raw mut n,1).1,{n=digit(n,2);});" ++ end;
-    inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024 }) |edition| rows.check(programs.expectAcross(library, call, .{ .rust2024, edition }, 21));
-    try std.testing.expectError(error.NameFault, programs.expectAcross(library, call, .{ .rust2024, .blaze2027 }, 21));
+    inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024 }) |edition| {
+        rows.check(programs.expectAcross(library, call, .{ .rust2024, edition }, 21));
+    }
+    try testing.expectError(error.NameFault, programs.expectAcross(library, call, .{ .rust2024, .blaze2027 }, 21));
     inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }) |edition| {
         const mode = comptime if (edition == .blaze2027) "move " else "";
-        rows.check(programs.expectAcross(library, start ++ "for x in " ++ mode ++ "one(&D(&raw mut n,1)) {n=digit(n,sum(x,1));}" ++ end, .{ .rust2024, edition }, if (edition == .blaze2027) 12 else 21));
+        rows.check(programs.expectAcross(
+            library,
+            start ++ "for x in " ++ mode ++ "one(&D(&raw mut n,1)) {n=digit(n,sum(x,1));}" ++ end,
+            .{ .rust2024, edition },
+            if (edition == .blaze2027) 12 else 21,
+        ));
     }
     try rows.end();
 }
@@ -912,14 +996,14 @@ fn tryTypes(comptime mode: S) S {
 
 test "rust.ownership only omitted exits with known Try and unit output succeed" {
     const check = @import("solve.zig").checkIn;
-    const t = std.testing;
+    const t = testing;
     const defs = comptime tryTypes("move ");
     inline for (.{
         "fn f()->Exit<i32,()>{}",
         "fn f()->Exit<A|B,()>{return;}",
         "fn f()->Exit<i32,()>{let x=1;}",
     }) |src| {
-        errdefer std.debug.print("{s}\n", .{src});
+        errdefer debug.print("{s}\n", .{src});
         try t.expectEqual(null, try check(.blaze2027, src ++ defs));
     }
     inline for (.{
@@ -934,7 +1018,7 @@ test "rust.ownership only omitted exits with known Try and unit output succeed" 
         "fn f<E>()->Exit<E,()>{}",
         "fn f(){let g:fn()->Exit<i32,()> = ||{};}",
     }) |src| {
-        errdefer std.debug.print("{s}\n", .{src});
+        errdefer debug.print("{s}\n", .{src});
         try t.expectEqual(.mismatched_types, try check(.blaze2027, src ++ defs));
     }
     inline for (.{
@@ -1101,10 +1185,20 @@ test "rust.ownership End runs once on each exit and the first error wins" {
         .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); b.end()?; record(p,3); Ok(())", 262 },
         .{ "let a=Guard(p,1,false); a.end()?; record(p,2); Ok(())", 12 },
         .{ "let a=Guard(p,1,false); loop {let b=Guard(p,2,false); break;} record(p,3); Ok(())", 231 },
-        .{ "let mut go=true; loop {let a=Guard(p,1,false); if go {go=false;continue;} record(p,2);break;} Ok(())", 121 },
+        .{
+            "let mut go=true; loop {let a=Guard(p,1,false); if go {go=false;continue;} record(p,2);break;} Ok(())",
+            121,
+        },
         .{ "let mut a=Guard(p,1,false); a=Guard(p,2,false); record(p,3); Ok(())", 132 },
         .{ "let mut a=Guard(p,1,true); a=Guard(p,2,false); record(p,3); Ok(())", 171 },
-    }) |case| rows.check(programs.expectAcross(ending, start ++ case[0] ++ finish ++ read, .{ .rust2024, .blaze2027 }, case[1]));
+    }) |case| {
+        rows.check(programs.expectAcross(
+            ending,
+            start ++ case[0] ++ finish ++ read,
+            .{ .rust2024, .blaze2027 },
+            case[1],
+        ));
+    }
     rows.check(programs.expectAcross(ending, start ++
         "let a=Guard(p,1,false); if take {let b=a; b.end()?;} record(p,2); Ok(())" ++ finish ++
         "let _x=work(p,false);" ++ read, .{ .rust2024, .blaze2027 }, 2112));
@@ -1198,15 +1292,15 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         \\fn yes()->bool{true}
         \\
     ;
-    try std.testing.expectEqual(.fallible_static, try check(.blaze2027, "static H:(Handle,)=(Handle(),);" ++ defs));
-    try std.testing.expectEqual(null, try check(.blaze2027, "static H:[Handle;0]=[];" ++ defs));
+    try testing.expectEqual(.fallible_static, try check(.blaze2027, "static H:(Handle,)=(Handle(),);" ++ defs));
+    try testing.expectEqual(null, try check(.blaze2027, "static H:[Handle;0]=[];" ++ defs));
     inline for (.{
         "fn f(){ let h=Handle(); }",
         "fn f(move x:Envelope<(Handle,)>){ } type Envelope<T>{Empty | Full(T)}",
         "fn f(move x:Pair)->Result<(),Read|Write>{ Result::Ok(()) } type Pair([Handle;2])",
         "fn f(move x:(Handle,Handle))->Handle{x.0}",
         "fn f()->Result<(),Read|Write>{ let h=Handle(); Result::Ok(()) }",
-    }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
+    }) |body| try testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
     inline for (.{
         "fn f()->Result<(),Read|Close>{ let h=Handle(); Result::Ok(()) }",
         "fn f(){ let h=Handle(); match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
@@ -1218,11 +1312,11 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         "fn f(move x:(Handle,)){match move x.0.end(){Result::Err(_)=>{},Result::Ok(())=>{}}}",
         "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle())); } type Bundle(Handle) fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
         "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle(); if yes(){return Result::Err(Read());} Result::Ok(()) }",
-    }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
+    }) |body| try testing.expectEqual(null, try check(.blaze2027, body ++ defs));
 }
 
 test "rust.ownership infallible End has the Drop graph including unwind edges" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var session = try rust.session.Session.init(a, &.{});
@@ -1253,30 +1347,40 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     for (&graphs, c.children(c.table.root)[0..2]) |*graph, d| {
         const h = try rust.body.lower(a, c, d, c.symbols);
         const typed = try rust.body.check(a, ts, &q, &h);
-        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, typed.expr_ty[@backingInt(h.value)], .blaze2027, true);
-        try std.testing.expect(result == .body);
+        const result = try rust.flow.runWithItems(
+            a,
+            ts,
+            &q,
+            &cache,
+            &h,
+            &typed,
+            typed.expr_ty[@backingInt(h.value)],
+            .blaze2027,
+            true,
+        );
+        try testing.expect(result == .body);
         graph.* = result.body;
     }
-    try std.testing.expectEqual(graphs[0].blocks.len, graphs[1].blocks.len);
+    try testing.expectEqual(graphs[0].blocks.len, graphs[1].blocks.len);
     var calls: usize = 0;
     for (graphs[0].blocks, graphs[1].blocks) |left, right| {
-        try std.testing.expectEqual(left.cleanup, right.cleanup);
+        try testing.expectEqual(left.cleanup, right.cleanup);
         const other = right.terminator;
         if (left.terminator == .drop) {
             calls += 1;
             const drop = left.terminator.drop;
-            try std.testing.expect(other == .call);
+            try testing.expect(other == .call);
             const callee = ts.get(other.call.callee.constant.ty).fn_def.def;
-            try std.testing.expect(callee == (if (left.cleanup) q.lang(.abandon) else q.lang(.end_fn)));
-            try std.testing.expectEqual(drop.target, other.call.target orelse return error.MissingSuccessor);
-            try std.testing.expectEqualDeep(drop.unwind, other.call.unwind);
-        } else try std.testing.expectEqualDeep(left.terminator, other);
+            try testing.expect(callee == (if (left.cleanup) q.lang(.abandon) else q.lang(.end_fn)));
+            try testing.expectEqual(drop.target, other.call.target orelse return error.MissingSuccessor);
+            try testing.expectEqualDeep(drop.unwind, other.call.unwind);
+        } else try testing.expectEqualDeep(left.terminator, other);
     }
-    try std.testing.expect(calls >= 2);
+    try testing.expect(calls >= 2);
 }
 
 test "rust.ownership infallible End and Drop emit identical optimized arm64 instructions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // A release with no payload has the same inputs under both receiver ABIs.
@@ -1287,14 +1391,16 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
     ++ entry;
     const identical = try cleanupWords(a, release, "unsafe(ffi){release();}");
     // Where the callee ends up in the image is no difference between the two.
-    for (identical) |words| for (words) |*word| {
-        if (word.* & 0xfc00_0000 == 0x9400_0000) word.* = 0x9400_0000; // BL
-    };
-    try std.testing.expectEqualSlices(u32, identical[0], identical[1]);
+    for (identical) |words| {
+        for (words) |*word| {
+            if (word.* & 0xfc00_0000 == 0x9400_0000) word.* = 0x9400_0000; // BL
+        }
+    }
+    try testing.expectEqualSlices(u32, identical[0], identical[1]);
 }
 
 test "rust.ownership a moved End payload costs no extra arm64 instructions or calls" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const main = imports ++
         \\type Write(*mut i32,i32)
@@ -1306,28 +1412,45 @@ test "rust.ownership a moved End payload costs no extra arm64 instructions or ca
     ;
     // Drop takes an address, whereas End can use the fields in registers.
     const words = try cleanupWords(arena.allocator(), main, "record(self.0,self.1);");
-    try std.testing.expect(words[1].len <= words[0].len);
+    try testing.expect(words[1].len <= words[0].len);
     for (words[1]) |word| {
-        try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000); // BL
-        try std.testing.expect(word & 0xffff_fc1f != 0xd63f_0000); // BLR
+        try testing.expect(word & 0xfc00_0000 != 0x9400_0000); // BL
+        try testing.expect(word & 0xffff_fc1f != 0xd63f_0000); // BLR
     }
 }
 
-fn cleanupWords(a: std.mem.Allocator, main: S, comptime action: S) ![2][]u32 {
+fn cleanupWords(a: mem.Allocator, main: S, comptime action: S) ![2][]u32 {
     var words: [2][]u32 = undefined;
     for ([_]S{
         "impl Drop for Write { fn drop(mut self){" ++ action ++ "} }",
-        "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{" ++ action ++ " Ok(())} fn abandon(move self){" ++ action ++ "} }",
+        "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{" ++
+            action ++
+            " Ok(())} fn abandon(move self){" ++
+            action ++
+            "} }",
     }, &words) |implementation, *instructions| {
         var session = try rust.session.Session.init(a, &.{});
         var out: rust.mono.Product = .{};
         const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
-        try rust.compile.onTop(a, &session, try std.mem.concat(a, u8, &.{ main, implementation }), null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
-        const image = (try @import("../../codegen/native.zig").emit(a, .aarch64_macos, &out.module, .speed)).aarch64_macos;
+        try rust.compile.onTop(
+            a,
+            &session,
+            try mem.concat(a, u8, &.{ main, implementation }),
+            null,
+            &out,
+            .blaze2027,
+            &.{.{ .name = "dep", .crate = dep }},
+        );
+        const image = (try @import("../../codegen/native.zig").emit(
+            a,
+            .aarch64_macos,
+            &out.module,
+            .speed,
+        )).aarch64_macos;
         const offsets = image.fn_byte_offsets.items;
         const stop = if (out.entry + 1 < offsets.len) offsets[out.entry + 1] / 4 else image.code_words;
         instructions.* = try a.dupe(u32, image.words.items[offsets[out.entry] / 4 .. stop]);
-        try std.testing.expect(instructions.len != 0);
+        try testing.expect(instructions.len != 0);
     }
     return words;
 }
@@ -1345,20 +1468,28 @@ test "rust.ownership a wait in a field's End counts against its owner's effect r
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32
     ;
     for ([_]S{ "/ {block}", "/ {}" }, 0..) |row, i| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var session = try rust.session.Session.init(a, &.{});
         var out: rust.mono.Product = .{ .audit_rows = true };
         const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
-        const program = try std.mem.concat(a, u8, &.{ source, row, " {let owner=Owner(Ticket()); 0}" });
-        const result = rust.compile.onTop(a, &session, program, null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+        const program = try mem.concat(a, u8, &.{ source, row, " {let owner=Owner(Ticket()); 0}" });
+        const result = rust.compile.onTop(
+            a,
+            &session,
+            program,
+            null,
+            &out,
+            .blaze2027,
+            &.{.{ .name = "dep", .crate = dep }},
+        );
         if (i == 0) {
             try result;
-            try std.testing.expectEqual(@import("../effect.zig").bit(.block), out.effects[out.entry]);
+            try testing.expectEqual(@import("../effect.zig").bit(.block), out.effects[out.entry]);
         } else {
-            try std.testing.expectError(error.EffectViolation, result);
-            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, "Forbidden effect block"));
+            try testing.expectError(error.EffectViolation, result);
+            try testing.expect(mem.startsWith(u8, out.fault.?, "Forbidden effect block"));
         }
     }
 }

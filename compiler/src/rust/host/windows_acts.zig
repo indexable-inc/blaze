@@ -1,6 +1,6 @@
-//! What a program may do on Windows and what it may not, each tried for real in `windows_box.zig`. Every forbidden act is
-//! first done without confinement, where it must work: otherwise its refusal would show nothing.
-//! The program is this test binary, which its runner tells to run the one test `guest`.
+//! What a program may do on Windows and what it may not, each tried for real in `windows_box.zig`. Every forbidden act
+//! is first done without confinement, where it must work: otherwise its refusal would show nothing. The program is this
+//! test binary, which its runner tells to run the one test `guest`.
 const std = @import("std");
 const builtin = @import("builtin");
 const W = std.os.windows;
@@ -9,6 +9,10 @@ const Win = os_fast.Win;
 const Io = std.Io;
 const S = []const u8;
 const windows_box = @import("windows_box.zig");
+const debug = std.debug;
+const fmt = std.fmt;
+const mem = std.mem;
+const unicode = std.unicode;
 
 const Z = [:0]const u16;
 /// What the acts need, made by the test and told in the environment.
@@ -50,17 +54,21 @@ const Act = struct { S, Want, *const fn (*const Place) u32 };
 fn last() u32 {
     return @max(1, @backingInt(W.GetLastError()));
 }
+
 fn yes(r: W.BOOL) u32 {
     return if (r == .FALSE) last() else 0;
 }
+
 fn opened(name: Z, access: u32, how: u32, flags: u32) ?W.HANDLE {
     const h = Win.CreateFileW(name, access, 7, null, how, flags, null) orelse return null;
     return if (h == W.INVALID_HANDLE_VALUE) null else h;
 }
+
 fn does(name: Z, access: u32, how: u32) u32 {
     W.CloseHandle(opened(name, access, how, 0x02000000) orelse return last());
     return 0;
 }
+
 fn reads(name: Z) u32 {
     const h = opened(name, generic_read, open_existing, 0) orelse return last();
     defer W.CloseHandle(h);
@@ -68,35 +76,54 @@ fn reads(name: Z) u32 {
     var n: u32 = 0;
     return yes(Win.ReadFile(h, &byte, 1, &n, null));
 }
+
 fn writes(name: Z) u32 {
     const h = opened(name, generic_write, create_always, 0) orelse return last();
     defer W.CloseHandle(h);
     var n: u32 = 0;
     return yes(Win.WriteFile(h, "x", 1, &n, null));
 }
+
 fn first(all: []const u32) u32 {
     for (all) |r| if (r != 0) return r;
     return 0;
 }
+
 /// It never runs, and for `ms` it waits for who may end it: then the start did not work.
 fn starts(program: Z, line: Z, ms: u32) u32 {
-    var start = std.mem.zeroes(W.STARTUPINFOW);
+    var start = mem.zeroes(W.STARTUPINFOW);
     start.cb = @sizeOf(W.STARTUPINFOW);
     var words: [2048]u16 = undefined;
     @memcpy(words[0 .. line.len + 1], line[0 .. line.len + 1]);
     var out: W.PROCESS.INFORMATION = undefined;
-    if (Win.CreateProcessW(program, words[0..line.len :0], null, null, .FALSE, 0x4 | 0x08000000, null, null, &start, &out) == .FALSE) return last();
+    if (Win.CreateProcessW(
+        program,
+        words[0..line.len :0],
+        null,
+        null,
+        .FALSE,
+        0x4 | 0x08000000,
+        null,
+        null,
+        &start,
+        &out,
+    ) == .FALSE) {
+        return last();
+    }
     const over = Win.WaitForSingleObject(out.hProcess, ms) == 0;
     _ = Win.TerminateProcess(out.hProcess, 0);
     W.CloseHandle(out.hProcess);
     W.CloseHandle(out.hThread);
     return @intFromBool(over);
 }
+
 fn opensProcess(p: *const Place, access: u32) u32 {
     W.CloseHandle(Win.OpenProcess(access, .FALSE, p.stranger) orelse return last());
     return 0;
 }
+
 const Address = extern struct { family: u16 = 2, port: u16, ip: [4]u8, rest: [8]u8 = @splat(0) };
+
 fn socket(kind: i32, port: u16, ip: [4]u8, comptime use: enum { connect, bind, send }) u32 {
     var room: [512]u8 align(8) = undefined;
     const started = Win.WSAStartup(0x202, &room);
@@ -104,7 +131,7 @@ fn socket(kind: i32, port: u16, ip: [4]u8, comptime use: enum { connect, bind, s
     const s = Win.open_socket(2, kind, 0);
     if (s == std.math.maxInt(usize)) return @intCast(Win.WSAGetLastError());
     defer _ = Win.closesocket(s);
-    const to: Address = .{ .port = std.mem.nativeToBig(u16, port), .ip = ip };
+    const to: Address = .{ .port = mem.nativeToBig(u16, port), .ip = ip };
     const r = switch (use) {
         .connect => Win.connect(s, &to, @sizeOf(Address)),
         .bind => Win.bind(s, &to, @sizeOf(Address)),
@@ -112,14 +139,23 @@ fn socket(kind: i32, port: u16, ip: [4]u8, comptime use: enum { connect, bind, s
     };
     return if (r < 0) @intCast(Win.WSAGetLastError()) else 0;
 }
+
 fn w(comptime text: S) Z {
-    return comptime std.unicode.utf8ToUtf16LeStringLiteral(text);
+    return comptime unicode.utf8ToUtf16LeStringLiteral(text);
 }
 
 const acts = [_]Act{
     .{ "read, write, move, list and remove in the package", .works, struct {
         fn f(p: *const Place) u32 {
-            return first(&.{ writes(p.made), reads(p.made), yes(Win.MoveFileExW(p.made, p.moved, 1)), yes(Win.DeleteFileW(p.moved)), yes(Win.CreateDirectoryW(p.folder, null)), yes(Win.RemoveDirectoryW(p.folder)), does(p.own, generic_read, open_existing) });
+            return first(&.{
+                writes(p.made),
+                reads(p.made),
+                yes(Win.MoveFileExW(p.made, p.moved, 1)),
+                yes(Win.DeleteFileW(p.moved)),
+                yes(Win.CreateDirectoryW(p.folder, null)),
+                yes(Win.RemoveDirectoryW(p.folder)),
+                does(p.own, generic_read, open_existing),
+            });
         }
     }.f },
     .{ "leave a file in the package", .works, struct {
@@ -200,11 +236,22 @@ const acts = [_]Act{
         }
     }.f },
     .{
-        "write the user's settings", .refused,
+        "write the user's settings",
+        .refused,
         struct {
             fn f(_: *const Place) u32 {
                 var key: *anyopaque = undefined;
-                const r = Win.RegCreateKeyExW(current_user, w("Software\\blaze-acts"), 0, null, 1, 0x20006, null, &key, null); // volatile
+                const r = Win.RegCreateKeyExW(
+                    current_user,
+                    w("Software\\blaze-acts"),
+                    0,
+                    null,
+                    1,
+                    0x20006,
+                    null,
+                    &key,
+                    null,
+                ); // volatile
                 if (r != 0) return r;
                 _ = Win.RegCloseKey(key);
                 return Win.RegDeleteKeyW(current_user, w("Software\\blaze-acts"));
@@ -275,6 +322,7 @@ const acts = [_]Act{
 };
 
 const told = "BLAZE_ACTS";
+
 // Each result is one word of four bytes in standard output.
 test "rust.host guest of the box" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
@@ -283,11 +331,16 @@ test "rust.host guest of the box" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var p: Place = undefined;
-    var words = std.mem.splitScalar(u8, text, '|');
-    inline for (@typeInfo(Place).@"struct".field_names, @typeInfo(Place).@"struct".field_types) |name, T| @field(p, name) = if (T == Z) try std.unicode.wtf8ToWtf16LeAllocZ(arena.allocator(), words.next().?) else try std.fmt.parseInt(T, words.next().?, 10);
+    var words = mem.splitScalar(u8, text, '|');
+    inline for (@typeInfo(Place).@"struct".field_names, @typeInfo(Place).@"struct".field_types) |name, T| {
+        @field(p, name) = if (T == Z)
+            try unicode.wtf8ToWtf16LeAllocZ(arena.allocator(), words.next().?)
+        else
+            try fmt.parseInt(T, words.next().?, 10);
+    }
     var out: [acts.len]u32 = undefined;
     for (&out, acts) |*to, act| to.* = act[2](&p);
-    try Io.File.stdout().writeStreamingAll(t.io, std.mem.sliceAsBytes(&out));
+    try Io.File.stdout().writeStreamingAll(t.io, mem.sliceAsBytes(&out));
 }
 
 test "rust.host each forbidden act works on Windows, but not in the box" {
@@ -300,14 +353,17 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]S{ "own", "own/below", "given", "temp" }) |d| try tmp.dir.createDirPath(io, d);
-    for ([_]S{ "own/old", "own/below/old", "given/read", "secret" }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "s" });
+    for ([_]S{ "own/old", "own/below/old", "given/read", "secret" }) |f| {
+        try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "s" });
+    }
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const program = try std.process.executablePathAlloc(io, a);
     const pid = Win.GetCurrentProcessId();
 
-    const pipe = try std.fmt.allocPrint(a, "\\\\.\\pipe\\blaze-acts-{d}", .{pid});
-    const event = try std.fmt.allocPrint(a, "Local\\blaze-acts-{d}", .{pid});
-    const made = Win.CreateEventW(null, .FALSE, .FALSE, try std.unicode.wtf8ToWtf16LeAllocZ(a, event)) orelse return error.Event;
+    const pipe = try fmt.allocPrint(a, "\\\\.\\pipe\\blaze-acts-{d}", .{pid});
+    const event = try fmt.allocPrint(a, "Local\\blaze-acts-{d}", .{pid});
+    const made = Win.CreateEventW(null, .FALSE, .FALSE, try unicode.wtf8ToWtf16LeAllocZ(a, event)) orelse
+        return error.Event;
     defer W.CloseHandle(made);
     var room: [512]u8 align(8) = undefined;
     try t.expectEqual(0, Win.WSAStartup(0x202, &room));
@@ -320,7 +376,7 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
     try t.expectEqual(0, Win.getsockname(listener, &here, &len));
 
     const under = struct {
-        fn f(all: std.mem.Allocator, dir: S, name: S) !S {
+        fn f(all: mem.Allocator, dir: S, name: S) !S {
             return std.fs.path.join(all, &.{ dir, name });
         }
     }.f;
@@ -328,11 +384,22 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
     const given = try under(a, root, "given");
     const temp = try under(a, root, "temp");
     var env = try os_fast.environment(a);
-    try env.put(told, try std.mem.join(a, "|", &.{
-        own,                          try under(a, own, "made"),                try under(a, own, "moved"),                                               try under(a, own, "folder"),
-        try under(a, own, "link"),    program,                                  try under(a, given, "read"),                                              try under(a, given, "beside"),
-        try under(a, root, "secret"), try under(a, root, "outside"),            try under(a, temp, "x"),                                                  pipe,
-        event,                        try std.fmt.allocPrint(a, "{d}", .{pid}), try std.fmt.allocPrint(a, "{d}", .{std.mem.bigToNative(u16, here.port)}),
+    try env.put(told, try mem.join(a, "|", &.{
+        own,
+        try under(a, own, "made"),
+        try under(a, own, "moved"),
+        try under(a, own, "folder"),
+        try under(a, own, "link"),
+        program,
+        try under(a, given, "read"),
+        try under(a, given, "beside"),
+        try under(a, root, "secret"),
+        try under(a, root, "outside"),
+        try under(a, temp, "x"),
+        pipe,
+        event,
+        try fmt.allocPrint(a, "{d}", .{pid}),
+        try fmt.allocPrint(a, "{d}", .{mem.bigToNative(u16, here.port)}),
     }));
     const args = [_]S{"--one=rust.host guest of the box"};
     const before = try rights(a, own);
@@ -346,7 +413,7 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
         .{ .program = program, .args = &args, .env = &env, .starts = &.{} },
     }) |confined| {
         // One client connects to it and it is gone.
-        const server = Win.CreateNamedPipeW(try std.unicode.wtf8ToWtf16LeAllocZ(a, pipe), 3, 0, 1, 64, 64, 0, null);
+        const server = Win.CreateNamedPipeW(try unicode.wtf8ToWtf16LeAllocZ(a, pipe), 3, 0, 1, 64, 64, 0, null);
         if (server == null or server.? == W.INVALID_HANDLE_VALUE) return error.Pipe;
         defer W.CloseHandle(server.?);
         const say = try tmp.dir.createFile(io, "said", .{ .read = true });
@@ -360,18 +427,26 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
             break :code try windows_box.run(a, io, box);
         } else code: {
             defer say.close(io);
-            var child = try std.process.spawn(io, .{ .argv = &.{ program, args[0] }, .cwd = .{ .path = own }, .environ_map = &env, .stdout = .{ .file = say } });
+            var child = try std.process.spawn(io, .{
+                .argv = &.{ program, args[0] },
+                .cwd = .{ .path = own },
+                .environ_map = &env,
+                .stdout = .{ .file = say },
+            });
             break :code (try child.wait(io)).exited;
         };
         const said = try tmp.dir.readFileAlloc(io, "said", a, .limited(1 << 16));
-        const name = if (confined) |b| if (b.net) "with the network" else if (b.starts != null) "with starts" else "confined" else "free";
+        const name = if (confined) |b|
+            if (b.net) "with the network" else if (b.starts != null) "with starts" else "confined"
+        else
+            "free";
         if (said.len != 4 * acts.len) {
-            std.debug.print("{s}: the program ended with 0x{x} and said {d} bytes\n", .{ name, code, said.len });
+            debug.print("{s}: the program ended with 0x{x} and said {d} bytes\n", .{ name, code, said.len });
             wrong += 1;
             continue;
         }
         for (acts, 0..) |act, i| {
-            const result = std.mem.readInt(u32, said[4 * i ..][0..4], .little);
+            const result = mem.readInt(u32, said[4 * i ..][0..4], .little);
             const may = confined == null or switch (act[1]) {
                 .works => true,
                 .refused => false,
@@ -381,26 +456,38 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
             };
             if ((result == 0) == may) continue;
             wrong += 1;
-            std.debug.print("{s}: {s}: {d}, but it must {s}\n", .{ name, act[0], result, if (may) "work" else "fail" });
+            debug.print("{s}: {s}: {d}, but it must {s}\n", .{ name, act[0], result, if (may) "work" else "fail" });
         }
         // A program that is none of those it may start ends the run with an error; starting nothing else is no error.
         const strange = confined != null and confined.?.starts != null;
         if ((code != 0) != strange) {
             wrong += 1;
-            std.debug.print("{s}: the status is 0x{x}\n", .{ name, code });
+            debug.print("{s}: the status is 0x{x}\n", .{ name, code });
         }
         // Nothing keeps the name of a container that is gone, not even what the program made.
-        for ([_]S{ own, try under(a, own, "made"), try under(a, own, "below\\old"), given, try under(a, given, "read"), temp }) |path| {
-            if (std.mem.find(u8, try rights(a, path), "\x01\x08\x00\x00\x00\x00\x00\x0f\x02\x00\x00\x00") == null) continue;
+        for ([_]S{
+            own,   try under(a, own, "made"),   try under(a, own, "below\\old"),
+            given, try under(a, given, "read"), temp,
+        }) |path| {
+            if (mem.find(u8, try rights(a, path), "\x01\x08\x00\x00\x00\x00\x00\x0f\x02\x00\x00\x00") == null) continue;
             wrong += 1;
-            std.debug.print("{s}: {s} keeps the name of the container\n", .{ name, path });
+            debug.print("{s}: {s} keeps the name of the container\n", .{ name, path });
         }
     }
     // The same program says nothing when it is to be quiet.
     {
         const say = try tmp.dir.createFile(io, "said", .{});
         defer say.close(io);
-        _ = try windows_box.run(a, io, .{ .program = program, .args = &args, .env = &env, .cwd = own, .read = &.{given}, .write = &.{ own, temp }, .streams = .{ say.handle, say.handle, say.handle }, .quiet = true });
+        _ = try windows_box.run(a, io, .{
+            .program = program,
+            .args = &args,
+            .env = &env,
+            .cwd = own,
+            .read = &.{given},
+            .write = &.{ own, temp },
+            .streams = .{ say.handle, say.handle, say.handle },
+            .quiet = true,
+        });
     }
     try t.expectEqual(0, (try tmp.dir.readFileAlloc(io, "said", a, .limited(1 << 16))).len);
     try t.expectEqualSlices(u8, before, try rights(a, own));
@@ -409,13 +496,14 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
 }
 
 /// The list of a file's rights.
-fn rights(a: std.mem.Allocator, path: S) ![]const u8 {
-    const h = opened(try std.unicode.wtf8ToWtf16LeAllocZ(a, path), 0x00020000, open_existing, 0x02000000) orelse return error.OpenRights;
+fn rights(a: mem.Allocator, path: S) !S {
+    const h = opened(try unicode.wtf8ToWtf16LeAllocZ(a, path), 0x00020000, open_existing, 0x02000000) orelse
+        return error.OpenRights;
     defer W.CloseHandle(h);
     const b = try a.alignedAlloc(u8, .@"8", 1 << 16);
     var needed: u32 = 0;
     if (Win.GetKernelObjectSecurity(h, 4, b.ptr, @intCast(b.len), &needed) == .FALSE) return error.ReadRights;
-    return b[std.mem.readInt(u32, b[16..20], .little)..needed];
+    return b[mem.readInt(u32, b[16..20], .little)..needed];
 }
 
 const generic_read = 0x80000000;

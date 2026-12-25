@@ -31,7 +31,11 @@ pub const Place = struct {
                     if (!through and ssa.Borrow.decode(x) != null) return p;
                     p.from = x.lhs;
                 },
-                .add => if (constant(f, x.rhs)) |n| p.move(x.lhs, n) else if (constant(f, x.lhs)) |n| p.move(x.rhs, n) else {
+                .add => if (constant(f, x.rhs)) |n|
+                    p.move(x.lhs, n)
+                else if (constant(f, x.lhs)) |n|
+                    p.move(x.rhs, n)
+                else {
                     p.from = pointer(f, x.lhs, x.rhs) orelse return p;
                     p.known = false;
                 },
@@ -56,7 +60,10 @@ pub const Place = struct {
         const ops = f.insts.items(.op);
         const sizes = [2]bool{ ops[a] == .mul or ops[a] == .shl, ops[b] == .mul or ops[b] == .shl };
         if (sizes[0] != sizes[1]) return if (sizes[0]) b else a;
-        const known = [2]bool{ ops[a] == .stack_alloc or f.borrow(a) != null, ops[b] == .stack_alloc or f.borrow(b) != null };
+        const known = [2]bool{
+            ops[a] == .stack_alloc or f.borrow(a) != null,
+            ops[b] == .stack_alloc or f.borrow(b) != null,
+        };
         if (known[0] != known[1]) return if (known[0]) a else b;
         return null;
     }
@@ -91,7 +98,10 @@ pub const Access = struct {
         origin.known = origin.known and near.known;
         const at = near.at +% offset;
         const base: Base = switch (f.insts.items(.op)[near.from]) {
-            .stack_alloc => if (!near.known or @as(u128, at) + width <= f.insts.items(.lhs)[near.from]) .slot else .unknown,
+            .stack_alloc => if (!near.known or @as(u128, at) + width <= f.insts.items(.lhs)[near.from])
+                .slot
+            else
+                .unknown,
             // At an unknown distance this may be an integer that was added to the pointer, unless its type says no.
             .param => if (near.known or isPointer(f, near.from)) .parameter else .unknown,
             .copy => if (f.borrow(near.from) != null) .scoped else .unknown,
@@ -114,7 +124,12 @@ pub const Access = struct {
         if (!does.writes_only_arg0) return null;
         const ptr = f.callArgsOf(i)[0];
         const some = does.written_end != 0;
-        var access = Access.init(f, ptr, if (some) does.written_first else 0, if (some) does.written_end - does.written_first else 0);
+        var access = Access.init(
+            f,
+            ptr,
+            if (some) does.written_first else 0,
+            if (some) does.written_end - does.written_first else 0,
+        );
         if (some) return access;
         access.ptr = NONE;
         access.origin.known = false;
@@ -157,7 +172,10 @@ pub const Access = struct {
     /// Bytes of a constant of the program. They are always there, and no write may reach them.
     pub fn literal(self: Access, f: *const ssa.Function) bool {
         const x = f.insts.get(self.origin.from);
-        return x.op == .str_ptr and self.origin.known and self.origin.at <= x.rhs and self.width <= x.rhs - self.origin.at;
+        return x.op == .str_ptr and
+            self.origin.known and
+            self.origin.at <= x.rhs and
+            self.width <= x.rhs - self.origin.at;
     }
 };
 
@@ -297,9 +315,11 @@ fn incoming(m: *Memory, key: Key, lane: usize) Id {
 }
 
 pub fn retain(m: *Memory, writers: [16]Id) void {
-    for (writers) |id| if (id != NONE and id != UNWRITTEN) {
-        m.live.set(id);
-    };
+    for (writers) |id| {
+        if (id != NONE and id != UNWRITTEN) {
+            m.live.set(id);
+        }
+    }
 }
 
 pub fn discard(m: *Memory) bool {
@@ -343,7 +363,10 @@ pub const LoopWrites = struct {
                     if (target < callees.len and (callees[target].readonly or callees[target].noreturn_)) continue;
                 } else if (!op.isStore()) return null;
                 const store = f.insts.get(i);
-                const addr = if (op == .call) Access.ofCall(f, i, callees) orelse return null else Access.init(f, store.lhs, store.aux, op.accessWidth());
+                const addr = if (op == .call)
+                    Access.ofCall(f, i, callees) orelse return null
+                else
+                    Access.init(f, store.lhs, store.aux, op.accessWidth());
                 if (addr.base == .unknown) return null;
                 for (writes.defs[0..writes.len]) |*old| {
                     if (old.covers(addr)) break;

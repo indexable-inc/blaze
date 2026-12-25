@@ -9,8 +9,15 @@ const validate = ssa.validateFunc;
 const Builder = ssa.SsaBuilder;
 const Id = ssa.ValueId;
 const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const testing = std.testing;
 
-pub fn pair(a: Allocator, producer: *const ssa.Function, consumer: *const ssa.Function, name: []const u8) !ssa.Function {
+pub fn pair(
+    a: Allocator,
+    producer: *const ssa.Function,
+    consumer: *const ssa.Function,
+    name: []const u8,
+) !ssa.Function {
     for ([_]*const ssa.Function{ producer, consumer }) |f| {
         try gpu.verifyGpuSafe(f);
         try validate(a, f, null);
@@ -43,7 +50,9 @@ pub fn element(f: *const ssa.Function, id: Id) !u8 {
     if (gep.op != .gep or gep.aux != 4 or gep.ty != .ptr) return error.NotElementwise;
     const base = f.insts.get(gep.lhs);
     const index = f.insts.get(gep.rhs);
-    if (base.op != .param or base.aux >= f.param_count - 1 or index.op != .param or index.aux != f.param_count - 1) return error.NotElementwise;
+    if (base.op != .param or base.aux >= f.param_count - 1 or index.op != .param or index.aux != f.param_count - 1) {
+        return error.NotElementwise;
+    }
     return @intCast(base.aux);
 }
 
@@ -101,7 +110,12 @@ fn inlineMap(a: Allocator, b: *Builder, f: *const ssa.Function, tid: Id, start: 
 }
 
 fn example(producer: bool) !ssa.Function {
-    var b = try Builder.init(std.testing.allocator, if (producer) "produce" else "consume", &.{ .ptr, .ptr, .ptr, .u32 }, .void);
+    var b = try Builder.init(
+        testing.allocator,
+        if (producer) "produce" else "consume",
+        &.{ .ptr, .ptr, .ptr, .u32 },
+        .void,
+    );
     defer b.deinit();
     const entry = try b.createBlock();
     b.switchToBlock(entry);
@@ -117,29 +131,29 @@ fn example(producer: bool) !ssa.Function {
 }
 
 pub fn checkTargets() !void {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var p = try example(true);
     defer p.deinit(a);
     var c = try example(false);
     defer c.deinit(a);
     var f = try pair(a, &p, &c, "merged");
     defer f.deinit(a);
-    try std.testing.expectEqual(5, f.param_count);
-    try std.testing.expectEqual(3, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load32));
-    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .store32));
+    try testing.expectEqual(5, f.param_count);
+    try testing.expectEqual(3, mem.countScalar(ssa.Op, f.insts.items(.op), .load32));
+    try testing.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .store32));
     inline for (comptime std.meta.tags(gpu.GpuTarget)) |target| {
         const bytes = try gpu.emitKernel(a, &f, target);
         defer a.free(bytes);
         if (target == .spirv) try gpu.validateSpirv(bytes);
     }
-    const load = std.mem.findScalar(ssa.Op, c.insts.items(.op), .load32) orelse return error.MissingLoad;
+    const load = mem.findScalar(ssa.Op, c.insts.items(.op), .load32) orelse return error.MissingLoad;
     c.insts.items(.rhs)[load] = 4;
-    try std.testing.expectError(error.NotElementwise, pair(a, &p, &c, "shifted"));
+    try testing.expectError(error.NotElementwise, pair(a, &p, &c, "shifted"));
 }
 
 pub fn benchmark() !void {
     if (!gpu.msl.supported) return error.SkipZigTest;
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var p = try example(true);
     defer p.deinit(a);
     var c = try example(false);
@@ -149,7 +163,7 @@ pub fn benchmark() !void {
     const n = 1 << 20;
     const Pool = @import("ring_pool.zig").Pool;
     const sizes: [6]usize = @splat(n * 4);
-    var pool = try Pool.init(a, std.testing.io, &sizes);
+    var pool = try Pool.init(a, testing.io, &sizes);
     defer pool.deinit();
     const ps = try gpu.emitKernel(a, &p, .metal_msl);
     defer a.free(ps);
@@ -183,13 +197,16 @@ pub fn benchmark() !void {
             fused_times[i - 1] = one;
         }
     }
-    std.mem.sort(f64, &split_times, {}, std.sort.asc(f64));
-    std.mem.sort(f64, &fused_times, {}, std.sort.asc(f64));
+    mem.sort(f64, &split_times, {}, std.sort.asc(f64));
+    mem.sort(f64, &fused_times, {}, std.sort.asc(f64));
     const split = split_times[repeats / 2];
     const fused = fused_times[repeats / 2];
     for (pool.words(0), pool.words(1), pool.words(2), pool.words(4), pool.words(5)) |x, y, z, u, v| {
-        try std.testing.expectEqual(((x *% 3 +% y) ^ 0x5a) +% z, u);
-        try std.testing.expectEqual(u, v);
+        try testing.expectEqual(((x *% 3 +% y) ^ 0x5a) +% z, u);
+        try testing.expectEqual(u, v);
     }
-    std.debug.print("Metal fusion {d} elements, median split {d:.2} us {d:.2} GB/s, fused {d:.2} us {d:.2} GB/s, {d:.2}x speedup\n", .{ n, split, n * 24 / (split * 1000), fused, n * 16 / (fused * 1000), split / fused });
+    std.debug.print(
+        "Metal fusion {d} elements, median split {d:.2} us {d:.2} GB/s, fused {d:.2} us {d:.2} GB/s, {d:.2}x speedup\n",
+        .{ n, split, n * 24 / (split * 1000), fused, n * 16 / (fused * 1000), split / fused },
+    );
 }

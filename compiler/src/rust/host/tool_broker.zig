@@ -22,6 +22,14 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 const join = std.fs.path.join;
+const ArrayList = std.ArrayList;
+const debug = std.debug;
+const fmt = std.fmt;
+const fs = std.fs;
+const heap = std.heap;
+const mem = std.mem;
+const posix = std.posix;
+const process = std.process;
 
 /// The pinned toolchain. `digest` covers the program, its library and the shim.
 pub const Tools = struct {
@@ -49,7 +57,15 @@ pub const Tools = struct {
 /// The name in a request of `base/refuse.zig`, which only macOS compiles.
 pub const unsupported = "+unsupported";
 
-pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env, probes: ?probes.Records };
+pub const Options = struct {
+    worker: S,
+    tools: Tools,
+    source: S,
+    out: S,
+    reads: []const S,
+    env: []const Env,
+    probes: ?probes.Records,
+};
 
 pub const Broker = struct {
     io: Io,
@@ -70,23 +86,23 @@ pub const Broker = struct {
     /// Every command of the C toolchain and what it said, for `<out>.log` of a run that fails.
     log: Io.Writer.Allocating,
     /// What the script asked `rustc`, each once. Read it after `finish`.
-    asked: std.ArrayList(probes.Asked) = .empty,
+    asked: ArrayList(probes.Asked) = .empty,
     /// Says which compiles read the Apple SDK. Made for the first one.
     finder: ?apple_sdk.Finder = null,
     /// The system libraries that it wanted and that are not here, each once. Read it after `finish`.
-    missing: std.ArrayList(S) = .empty,
+    missing: ArrayList(S) = .empty,
     /// Whether `pkg-config` answered with a library of this machine, and the `-I` directories of its answers: the C
     /// compiler may then read them and the system's headers. The script itself never reads them.
     headers: bool = false,
-    includes: std.ArrayList(S) = .empty,
+    includes: ArrayList(S) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
-    kept: std.heap.ArenaAllocator,
-    arena: std.heap.ArenaAllocator,
+    kept: heap.ArenaAllocator,
+    arena: heap.ArenaAllocator,
 
     const suffix = ".json";
 
     pub fn init(a: A, io: Io, o: Options) !Broker {
-        const dir = try std.mem.concat(a, u8, &.{ o.out, ".tools" });
+        const dir = try mem.concat(a, u8, &.{ o.out, ".tools" });
         // One that is left belongs to a run that was stopped.
         try Dir.cwd().deleteTree(io, dir);
         for ([_]S{ "ask", "answer", "cache" }) |name| try Dir.cwd().createDirPath(io, try join(a, &.{ dir, name }));
@@ -98,14 +114,14 @@ pub const Broker = struct {
             .target = try variable(o.env, "TARGET"),
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
-            .kept = .init(std.heap.smp_allocator),
-            .log = .init(std.heap.smp_allocator),
-            .arena = .init(std.heap.smp_allocator),
+            .kept = .init(heap.smp_allocator),
+            .log = .init(heap.smp_allocator),
+            .arena = .init(heap.smp_allocator),
         };
     }
 
     fn variable(env: []const Env, name: S) !S {
-        for (env) |v| if (std.mem.eql(u8, v.name, name)) return v.value;
+        for (env) |v| if (mem.eql(u8, v.name, name)) return v.value;
         return error.MissingTarget;
     }
 
@@ -113,7 +129,7 @@ pub const Broker = struct {
         b.finish();
         b.ask.close(b.io);
         b.answer.close(b.io);
-        Dir.cwd().deleteTree(b.io, b.dir) catch |err| std.debug.print("{s}: {t}\n", .{ b.dir, err });
+        Dir.cwd().deleteTree(b.io, b.dir) catch |err| debug.print("{s}: {t}\n", .{ b.dir, err });
         b.arena.deinit();
         b.kept.deinit();
         b.log.deinit();
@@ -122,7 +138,10 @@ pub const Broker = struct {
     /// `text`: what the script said. A configure script asks a hundred things, and a refusal has room for the last.
     pub fn keepLog(b: *Broker, a: A, text: []const S) !void {
         for (text) |part| try b.log.writer.writeAll(part);
-        try Dir.cwd().writeFile(b.io, .{ .sub_path = try std.mem.concat(a, u8, &.{ b.o.out, ".log" }), .data = b.log.written() });
+        try Dir.cwd().writeFile(b.io, .{
+            .sub_path = try mem.concat(a, u8, &.{ b.o.out, ".log" }),
+            .data = b.log.written(),
+        });
     }
 
     pub fn start(b: *Broker) !void {
@@ -160,7 +179,7 @@ pub const Broker = struct {
         const a = b.arena.allocator();
         var it = b.ask.iterate();
         while (try it.next(b.io)) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
+            if (!mem.endsWith(u8, entry.name, suffix)) continue;
             const file = try a.dupe(u8, entry.name);
             const name = file[0 .. file.len - suffix.len];
             var why: S = file;
@@ -189,18 +208,24 @@ pub const Broker = struct {
             if (try f.readPositionalAll(b.io, bytes, 0) != bytes.len) return error.InvalidToolRequest;
             break :blk bytes;
         };
-        const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch return error.InvalidToolRequest;
-        if (std.mem.eql(u8, request.program, unsupported)) {
+        const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch
+            return error.InvalidToolRequest;
+        if (mem.eql(u8, request.program, unsupported)) {
             why.* = if (request.args.len == 1) request.args[0] else return error.InvalidToolRequest;
             return error.UnsupportedBaseProgram;
         }
         why.* = request.cwd;
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
-        if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
-        if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
-        const call: native_tool.Call = .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) };
+        if (mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
+        if (mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
+        const call: native_tool.Call = .{
+            .host = b.host,
+            .source = b.o.source,
+            .out = b.o.out,
+            .nowhere = try join(a, &.{ b.dir, "cache", "null" }),
+        };
         if (native_tool.unknown(call, request.program, request.args)) |no| {
-            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
+            try b.write(a, name, ".err", try fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
         }
         if (try native_tool.told(a, request.args)) |words| {
@@ -212,35 +237,51 @@ pub const Broker = struct {
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
         // links of cxx-build. Each time the number doubles, one look more costs little.
         b.commands += 1;
-        if (std.math.isPowerOfTwo(b.commands)) if (try cache.escape(a, b.io, b.o.out, try std.mem.concat(a, S, &.{ &.{b.o.source}, b.o.reads }))) |link| {
-            why.* = link;
-            return error.UnsupportedHostFile;
-        };
+        if (std.math.isPowerOfTwo(b.commands)) {
+            if (try cache.escape(a, b.io, b.o.out, try mem.concat(a, S, &.{ &.{b.o.source}, b.o.reads }))) |link| {
+                why.* = link;
+                return error.UnsupportedHostFile;
+            }
+        }
         const sdk = try b.apple(a, request.cwd, command, why);
         const ran = if (sdk) |one|
-            try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
-        else if (b.headers and (std.mem.eql(u8, command[0], "cc") or std.mem.eql(u8, command[0], "c++"))) ran: {
+            try b.run(a, request.cwd, try mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
+        else if (b.headers and (mem.eql(u8, command[0], "cc") or mem.eql(u8, command[0], "c++"))) ran: {
             // After a library of this machine, a compiler reads its headers, and those of the system after Zig's, as
             // with the SDK. `ar` would take `-idirafter` for its letters.
             const system = try libraries.present(a, b.io, &libraries.include);
-            var words: std.ArrayList(S) = .empty;
+            var words: ArrayList(S) = .empty;
             try words.appendSlice(a, command);
             for (system) |dir| try words.appendSlice(a, &.{ "-idirafter", dir });
-            break :ran try b.run(a, request.cwd, words.items, try std.mem.concat(a, S, &.{ system, b.includes.items }));
+            break :ran try b.run(a, request.cwd, words.items, try mem.concat(a, S, &.{ system, b.includes.items }));
         } else try b.run(a, request.cwd, command, &.{});
         try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
-            why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
+            why.* = try fmt.allocPrint(a, "{s}: {s}", .{
+                request.program,
+                try host.Limits.tool.met(a, ran.term) orelse ran.stderr,
+            });
             if (err != error.HostGuestFailed) return err;
-            // The words of our own confinement and of a machine that ran out, never of the source.
-            // Linux refuses a file with the error that a file's own mode also gives, so there a script that takes the right to
-            // read from its own source is refused by name too, and does not see the compiler's error.
-            const refusals: []const S = if (@import("builtin").os.tag == .linux) &.{ "Operation not permitted", "PermissionDenied", "Permission denied", "AccessDenied" } else &.{ "Operation not permitted", "PermissionDenied" };
-            for (refusals) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
-            for ([_]S{ "File too large", "Too many open files", "ProcessFdQuotaExceeded", "Resource temporarily unavailable", "SystemResources", "No space left", "NoSpaceLeft", "OutOfMemory" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
-            // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the script.
+            // The words of our own confinement and of a machine that ran out, never of the source. Linux refuses a file
+            // with the error that a file's own mode also gives, so there a script that takes the right to read from its
+            // own source is refused by name too, and does not see the compiler's error.
+            const refusals: []const S = if (@import("builtin").os.tag == .linux)
+                &.{ "Operation not permitted", "PermissionDenied", "Permission denied", "AccessDenied" }
+            else
+                &.{ "Operation not permitted", "PermissionDenied" };
+            for (refusals) |words| if (mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
+            for ([_]S{
+                "File too large",         "Too many open files",
+                "ProcessFdQuotaExceeded", "Resource temporarily unavailable",
+                "SystemResources",        "No space left",
+                "NoSpaceLeft",            "OutOfMemory",
+            }) |words| {
+                if (mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
+            }
+            // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the
+            // script.
             const asks = for (request.args) |arg| {
-                if (std.mem.eql(u8, arg, "-?")) break true;
+                if (mem.eql(u8, arg, "-?")) break true;
             } else false;
             if (!asks) b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
         };
@@ -252,9 +293,19 @@ pub const Broker = struct {
     /// The SDK, if `command` compiles for macOS and names a header that only the SDK has. The script's record then
     /// holds which one it was. The script itself never reads it.
     fn apple(b: *Broker, a: A, cwd: S, command: []const S, why: *S) !?apple_sdk.Sdk {
-        if (command.len < 4 or !std.mem.eql(u8, command[1], "-target") or std.mem.find(u8, command[2], "-macos") == null) return null;
+        if (command.len < 4 or !mem.eql(u8, command[1], "-target") or mem.find(u8, command[2], "-macos") == null) {
+            return null;
+        }
         const keep = b.kept.allocator();
-        if (b.finder == null) b.finder = .{ .a = keep, .io = b.io, .zig = try join(keep, &.{ b.o.tools.zig, "lib" }), .fixed = try std.mem.concat(keep, S, &.{ &.{b.o.source}, b.o.reads }), .out = b.o.out };
+        if (b.finder == null) {
+            b.finder = .{
+                .a = keep,
+                .io = b.io,
+                .zig = try join(keep, &.{ b.o.tools.zig, "lib" }),
+                .fixed = try mem.concat(keep, S, &.{ &.{b.o.source}, b.o.reads }),
+                .out = b.o.out,
+            };
+        }
         const finder = &b.finder.?;
         const header = try finder.need(a, cwd, command[3..]) orelse return null;
         const asked = apple_sdk.asked(finder.sdk);
@@ -269,15 +320,15 @@ pub const Broker = struct {
     }
 
     fn probed(b: *Broker, a: A, name: S, r: native_tool.Request, why: *S) !S {
-        why.* = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(r.args, .{})});
+        why.* = try fmt.allocPrint(a, "{f}", .{std.json.fmt(r.args, .{})});
         const records = b.o.probes orelse return error.UnansweredCompilerProbe;
         const q: probes.Question = try .placed(a, b.host, b.target, r.args, r.files, b.o.source, b.o.out);
         var asked: probes.Asked = undefined;
         const kind: S, const text: S, const status: S = switch (try records.answer(a, q, &asked)) {
             .stdout => |text| .{ ".out", text, "0" },
-            .rejected => |text| .{ ".err", try std.mem.concat(a, u8, &.{ "error: ", text, "\n" }), "1" },
+            .rejected => |text| .{ ".err", try mem.concat(a, u8, &.{ "error: ", text, "\n" }), "1" },
             .gap => |text| {
-                why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ text, why.* });
+                why.* = try fmt.allocPrint(a, "{s}: {s}", .{ text, why.* });
                 return error.UnansweredCompilerProbe;
             },
         };
@@ -290,10 +341,10 @@ pub const Broker = struct {
 
     fn library(b: *Broker, a: A, name: S, args: []const S) !S {
         const keep = b.kept.allocator();
-        var have: std.ArrayList(libraries.Library) = .empty;
+        var have: ArrayList(libraries.Library) = .empty;
         try have.appendSlice(a, b.o.tools.libraries);
         // What the tool set lacks, this machine may have: each name that the script asked for is in its record.
-        if (b.o.tools.machine) if (try libraries.answer(a, have.items, args) == .missing) {
+        if (b.o.tools.machine and try libraries.answer(a, have.items, args) == .missing) {
             for (try libraries.asks(a, args)) |want| {
                 const found = try libraries.machine(keep, b.io, &libraries.places, want);
                 const asked = libraries.asked(want, found);
@@ -308,7 +359,8 @@ pub const Broker = struct {
                 b.headers = true;
                 try b.includes.appendSlice(keep, try libraries.headers(keep, b.io, lib));
             }
-        };
+        }
+
         const text = switch (try libraries.answer(a, have.items, args)) {
             .stdout => |text| {
                 try b.write(a, name, ".out", text);
@@ -316,18 +368,18 @@ pub const Broker = struct {
             },
             .missing => |what| blk: {
                 for (b.missing.items) |old| {
-                    if (std.mem.eql(u8, old, what)) break;
+                    if (mem.eql(u8, old, what)) break;
                 } else try b.missing.append(b.kept.allocator(), try b.kept.allocator().dupe(u8, what));
-                break :blk try std.fmt.allocPrint(a, "Package {s} was not found in the pkg-config search path.\n", .{what});
+                break :blk try fmt.allocPrint(a, "Package {s} was not found in the pkg-config search path.\n", .{what});
             },
-            .unknown => |what| try std.fmt.allocPrint(a, "pkg-config: {s}\n", .{what}),
+            .unknown => |what| try fmt.allocPrint(a, "pkg-config: {s}\n", .{what}),
         };
         try b.write(a, name, ".err", text);
         return "1";
     }
 
     /// `more`: what only this command reads.
-    pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !std.process.RunResult {
+    pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !process.RunResult {
         if (@import("builtin").os.tag == .linux) {
             // One broker services commands serially. Keep the intermediate out of the script's output.
             const temporary = try join(a, &.{ b.dir, "cache", "assembly.s" });
@@ -342,47 +394,64 @@ pub const Broker = struct {
     }
 
     /// Both jobs share the command's output budget and report diagnostics in order.
-    fn job(b: *Broker, a: A, cwd: S, command: []const S, more: []const S, prior: ?std.process.RunResult) !std.process.RunResult {
+    fn job(
+        b: *Broker,
+        a: A,
+        cwd: S,
+        command: []const S,
+        more: []const S,
+        prior: ?process.RunResult,
+    ) !process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
-        var args: std.ArrayList(S) = .empty;
-        try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
+        var args: ArrayList(S) = .empty;
+        try args.appendSlice(
+            a,
+            &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib },
+        );
         try args.appendSlice(a, b.o.reads);
         try args.appendSlice(a, more);
-        for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {
-            try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
+        for ([_]S{
+            "ZIG_GLOBAL_CACHE_DIR",
+            "ZIG_LOCAL_CACHE_DIR",
+            "TMPDIR",
+            "ZIG_LIB_DIR",
+        }, [_]S{ store, store, store, lib }) |name, value| {
+            try args.append(a, try mem.concat(a, u8, &.{ name, "=", value }));
         }
         // The worker puts the program's own name in its place.
         try args.append(a, "--");
         try args.appendSlice(a, command);
-        var clean = std.process.Environ.Map.init(a);
-        var result = try std.process.run(a, b.io, .{
+        var clean = process.Environ.Map.init(a);
+        var result = try process.run(a, b.io, .{
             .argv = args.items,
             .environ_map = &clean,
             .stdout_limit = .limited((64 << 20) - if (prior) |p| p.stdout.len else 0),
             .stderr_limit = .limited((8 << 20) - if (prior) |p| p.stderr.len else 0),
         });
         if (prior) |p| {
-            if (p.stdout.len != 0) result.stdout = try std.mem.concat(a, u8, &.{ p.stdout, result.stdout });
-            if (p.stderr.len != 0) result.stderr = try std.mem.concat(a, u8, &.{ p.stderr, result.stderr });
+            if (p.stdout.len != 0) result.stdout = try mem.concat(a, u8, &.{ p.stdout, result.stdout });
+            if (p.stderr.len != 0) result.stderr = try mem.concat(a, u8, &.{ p.stderr, result.stderr });
         }
         return result;
     }
 
     fn granted(b: *Broker, a: A, path: S) !bool {
-        if (path.len < 2 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null) return false;
-        if (!std.mem.eql(u8, path, Dir.cwd().realPathFileAlloc(b.io, path, a) catch return false)) return false;
-        const roots = try std.mem.concat(a, S, &.{ &.{ b.o.source, b.o.out }, b.o.reads });
-        for (roots) |root| if (std.mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/')) return true;
+        if (path.len < 2 or path[0] != '/' or mem.findScalar(u8, path, 0) != null) return false;
+        if (!mem.eql(u8, path, Dir.cwd().realPathFileAlloc(b.io, path, a) catch return false)) return false;
+        const roots = try mem.concat(a, S, &.{ &.{ b.o.source, b.o.out }, b.o.reads });
+        for (roots) |root| {
+            if (mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/')) return true;
+        }
         return false;
     }
 
     /// The shim reads a file once it is whole.
     fn write(b: *Broker, a: A, name: S, kind: S, text: S) !void {
-        const part = try std.mem.concat(a, u8, &.{ name, kind, ".part" });
+        const part = try mem.concat(a, u8, &.{ name, kind, ".part" });
         try b.answer.writeFile(b.io, .{ .sub_path = part, .data = text, .flags = .{ .exclusive = true } });
-        try b.answer.rename(part, b.answer, try std.mem.concat(a, u8, &.{ name, kind }), b.io);
+        try b.answer.rename(part, b.answer, try mem.concat(a, u8, &.{ name, kind }), b.io);
     }
 };
 
@@ -390,7 +459,7 @@ const testing = std.testing;
 
 /// `tool` is the toolchain's directory: the pinned one, or the hostile fixture as `zig`.
 const Fixture = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: heap.ArenaAllocator,
     root: S,
     runner: host.Runner,
     count: usize = 0,
@@ -400,17 +469,30 @@ const Fixture = struct {
     fn init(f: *Fixture, tool: S) !void {
         if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
         const root = testing.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
-        f.* = .{ .arena = .init(testing.allocator), .root = root, .runner = undefined, .secret = undefined, .zig = undefined };
+        f.* = .{
+            .arena = .init(testing.allocator),
+            .root = root,
+            .runner = undefined,
+            .secret = undefined,
+            .zig = undefined,
+        };
         const a = f.arena.allocator();
         f.secret = try join(a, &.{ root, "secret" });
-        const zig = if (tool.len != 0) try join(a, &.{ root, tool }) else std.fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
+        const zig = if (tool.len != 0)
+            try join(a, &.{ root, tool })
+        else
+            fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
         f.zig = try join(a, &.{ zig, "zig" });
-        f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .script = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
+        f.runner = .{
+            .io = testing.io,
+            .worker = try join(a, &.{ root, "worker" }),
+            .program = .{ .script = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } },
+        };
     }
 
     fn out(f: *Fixture, name: S) !S {
         f.count += 1;
-        const path = try std.fmt.allocPrint(f.arena.allocator(), "{s}/tool-{s}-{d}", .{ f.root, name, f.count });
+        const path = try fmt.allocPrint(f.arena.allocator(), "{s}/tool-{s}-{d}", .{ f.root, name, f.count });
         try Dir.cwd().createDir(testing.io, path, .default_dir);
         return path;
     }
@@ -421,7 +503,11 @@ const Fixture = struct {
     fn child(f: *Fixture, case: S) !Ran {
         const a = f.arena.allocator();
         const dir = try f.out(case);
-        for ([_]struct { S, std.posix.mode_t }{ .{ "plain", 0o755 }, .{ "setuid", 0o4755 }, .{ "setgid", 0o2755 } }) |file| {
+        for ([_]struct { S, posix.mode_t }{
+            .{ "plain", 0o755 },
+            .{ "setuid", 0o4755 },
+            .{ "setgid", 0o2755 },
+        }) |file| {
             const path = try join(a, &.{ dir, file[0] });
             try Dir.cwd().copyFile(try join(a, &.{ f.root, "tool_fixture" }), Dir.cwd(), path, testing.io, .{});
             try testing.expectEqual(0, std.c.chmod(try a.dupeSentinel(u8, path, 0), file[1]));
@@ -429,7 +515,7 @@ const Fixture = struct {
             // The system drops the bit without an error where the group of the directory is not one of the user's.
             try testing.expectEqual(file[1], info.permissions.toMode() & 0o7777);
         }
-        return f.in(dir, try std.mem.concat(a, u8, &.{ "child-", case }));
+        return f.in(dir, try mem.concat(a, u8, &.{ "child-", case }));
     }
 
     fn script(f: *Fixture, case: S) !Ran {
@@ -438,9 +524,26 @@ const Fixture = struct {
 
     fn in(f: *Fixture, dir: S, case: S) !Ran {
         const a = f.arena.allocator();
-        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = try join(a, &.{ f.root, "shims" }) }, .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = f.zig } };
-        const result = try f.runner.run(a, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, &env);
-        try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ dir, ".tools" }), .{}));
+        const env = [_]Env{
+            .{ .name = "CASE", .value = case },
+            .{ .name = "HOST", .value = "aarch64-apple-darwin" },
+            .{ .name = "TARGET", .value = "aarch64-apple-darwin" },
+            .{ .name = "PATH", .value = try join(a, &.{ f.root, "shims" }) },
+            .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) },
+            .{ .name = "SECRET", .value = f.secret },
+            .{ .name = "ZIG", .value = f.zig },
+        };
+        const result = try f.runner.run(
+            a,
+            try join(a, &.{ f.root, "tool_fixture" }),
+            try join(a, &.{ f.root, "csrc" }),
+            dir,
+            &env,
+        );
+        try testing.expectError(
+            error.FileNotFound,
+            Dir.cwd().access(testing.io, try mem.concat(a, u8, &.{ dir, ".tools" }), .{}),
+        );
         return .{ dir, result };
     }
 };
@@ -453,23 +556,28 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
     var made: [2][2]S = undefined;
     for (&made) |*files| {
         const dir, const result = f.script("build") catch |err| {
-            std.debug.print("{s}\n", .{f.runner.diagnostic});
+            debug.print("{s}\n", .{f.runner.diagnostic});
             return err;
         };
         try testing.expectEqualStrings("cc=1\ncc=0\nar=0\n", result.stdout);
-        for (files, [_]S{ "t.o", "libt.a" }) |*file, name| file.* = try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, name }), a, .limited(1 << 20));
-        try testing.expect(files[0].len > 0 and std.mem.find(u8, files[0], f.root) == null);
+        for (files, [_]S{ "t.o", "libt.a" }) |*file, name| {
+            file.* = try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, name }), a, .limited(1 << 20));
+        }
+        try testing.expect(files[0].len > 0 and mem.find(u8, files[0], f.root) == null);
     }
     for ([_]S{ "flags", "null", "version" }) |case| try testing.expectStringEndsWith((f.script(case) catch |err| {
-        std.debug.print("{s}: {s}\n", .{ case, f.runner.diagnostic });
+        debug.print("{s}: {s}\n", .{ case, f.runner.diagnostic });
         return err;
     })[1].stdout, "cc=0\n");
     for (made[0], made[1]) |one, two| try testing.expectEqualStrings(one, two);
     const dir, _ = f.script("cross") catch |err| {
-        std.debug.print("cross: {s}\n", .{f.runner.diagnostic});
+        debug.print("cross: {s}\n", .{f.runner.diagnostic});
         return err;
     };
-    try testing.expectStringStartsWith(try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "t.o" }), a, .limited(1 << 20)), "\x7fELF");
+    try testing.expectStringStartsWith(
+        try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "t.o" }), a, .limited(1 << 20)),
+        "\x7fELF",
+    );
     const with, const wrote = try f.script("temporary");
     try testing.expectEqualStrings("write 0\n", wrote.stdout);
     var left = try Dir.cwd().openDir(testing.io, with, .{ .iterate = true });
@@ -487,14 +595,14 @@ test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" 
     _ = try f.script("flags");
     try testing.expect(!apple_sdk.among(f.runner.asked));
     _, const compiled = f.script("sdk") catch |err| {
-        std.debug.print("{s}\n", .{f.runner.diagnostic});
+        debug.print("{s}\n", .{f.runner.diagnostic});
         return err;
     };
     try testing.expectEqualStrings("cc=0\n", compiled.stdout);
     try testing.expectEqualDeep(&[_]probes.Asked{apple_sdk.asked(sdk)}, f.runner.asked);
     const settings = try join(a, &.{ sdk.dir, "SDKSettings.json" });
 
-    const beside = try join(a, &.{ std.fs.path.dirname(std.fs.path.dirname(sdk.dir).?).?, "usr/bin/clang" });
+    const beside = try join(a, &.{ fs.path.dirname(fs.path.dirname(sdk.dir).?).?, "usr/bin/clang" });
     try Dir.cwd().access(testing.io, beside, .{});
     f.secret = settings;
     try testing.expectEqualStrings("read 1\n", (try f.script("read"))[1].stdout);
@@ -502,11 +610,25 @@ test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" 
     try h.init("hostile");
     defer h.arena.deinit();
     const src = try join(a, &.{ f.root, "csrc" });
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.script.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    var b = try Broker.init(a, testing.io, .{
+        .worker = f.runner.worker,
+        .tools = h.runner.program.?.script.?,
+        .source = src,
+        .out = try f.out("sdk"),
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = "aarch64-apple-darwin" },
+            .{ .name = "TARGET", .value = "aarch64-apple-darwin" },
+        },
+    });
     defer b.deinit();
-    for ([_]struct { S, S, S }{ .{ "read", settings, "0" }, .{ "read", beside, "1" }, .{ "exec", beside, "1" }, .{ "write", settings, "1" } }) |case| {
+    for ([_]struct { S, S, S }{
+        .{ "read", settings, "0" },  .{ "read", beside, "1" }, .{ "exec", beside, "1" },
+        .{ "write", settings, "1" },
+    }) |case| {
         const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{sdk.dir});
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
+        try testing.expectEqualStrings(try fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
 }
 
@@ -519,16 +641,28 @@ test "rust.host a supervisor that is stopped stops its script" {
     const a = f.arena.allocator();
     const io = testing.io;
     const dir = try f.out("wait");
-    var clean = std.process.Environ.Map.init(a);
-    var worker = try std.process.spawn(io, .{ .argv = &.{ f.runner.worker, try host.Limits.program.text(a), try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, "+exec", "CASE=wait", try std.mem.concat(a, u8, &.{ "OUT_DIR=", dir }) }, .environ_map = &clean });
+    var clean = process.Environ.Map.init(a);
+    var worker = try process.spawn(io, .{
+        .argv = &.{
+            f.runner.worker,
+            try host.Limits.program.text(a),
+            try join(a, &.{ f.root, "tool_fixture" }),
+            try join(a, &.{ f.root, "csrc" }),
+            dir,
+            "+exec",
+            "CASE=wait",
+            try mem.concat(a, u8, &.{ "OUT_DIR=", dir }),
+        },
+        .environ_map = &clean,
+    });
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
-        if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.posix.pid_t, text[0 .. text.len - 1], 10);
+        if (mem.endsWith(u8, text, "\n")) break try fmt.parseInt(posix.pid_t, text[0 .. text.len - 1], 10);
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.ScriptDidNotStart;
-    try std.posix.kill(worker.id.?, .TERM);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 71 }, try worker.wait(io));
-    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    try posix.kill(worker.id.?, .TERM);
+    try testing.expectEqual(process.Child.Term{ .exited = 71 }, try worker.wait(io));
+    try testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
 
 test "rust.host a refused command or a limit fails the script by name" {
@@ -541,13 +675,17 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
         .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -S" },
-        .{ "secret", error.ToolOutsideGrants, if (@import("builtin").os.tag == .linux) "Permission denied" else "Operation not permitted" },
+        .{
+            "secret",
+            error.ToolOutsideGrants,
+            if (@import("builtin").os.tag == .linux) "Permission denied" else "Operation not permitted",
+        },
         .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
         try testing.expectError(case[1], f.script(case[0]));
-        errdefer std.debug.print("{s}: {s}\n", .{ case[0], f.runner.diagnostic });
-        try testing.expect(std.mem.find(u8, f.runner.diagnostic, case[2]) != null);
-        try testing.expect(std.mem.find(u8, f.runner.diagnostic, "SECRET") == null);
+        errdefer debug.print("{s}: {s}\n", .{ case[0], f.runner.diagnostic });
+        try testing.expect(mem.find(u8, f.runner.diagnostic, case[2]) != null);
+        try testing.expect(mem.find(u8, f.runner.diagnostic, "SECRET") == null);
     }
 }
 
@@ -556,13 +694,26 @@ test "rust.host a script runs a configure script that starts what it compiled, a
     try f.init("");
     defer f.arena.deinit();
     const dir, const result = f.script("base") catch |err| {
-        std.debug.print("{s}\n", .{f.runner.diagnostic});
+        debug.print("{s}\n", .{f.runner.diagnostic});
         return err;
     };
-    try testing.expectEqualStrings("unknown 1\ncompiler works\nsize 8\n8\ne.o: e.c\nno input\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
+    try testing.expectEqualStrings(
+        "unknown 1\ncompiler works\nsize 8\n8\ne.o: e.c\nno input\nmade f\nsh=0\nran a b\nspawn 0\nran c\n",
+        result.stdout,
+    );
     const a = f.arena.allocator();
-    try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try join(a, &.{ dir, "..", try std.mem.concat(a, u8, &.{ std.fs.path.basename(dir), ".log" }) }), .{}));
-    try testing.expectEqualStrings("#define SIZE 8\n", try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "config.h" }), a, .limited(64)));
+    try testing.expectError(
+        error.FileNotFound,
+        Dir.cwd().access(
+            testing.io,
+            try join(a, &.{ dir, "..", try mem.concat(a, u8, &.{ fs.path.basename(dir), ".log" }) }),
+            .{},
+        ),
+    );
+    try testing.expectEqualStrings(
+        "#define SIZE 8\n",
+        try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "config.h" }), a, .limited(64)),
+    );
 }
 
 test "rust.host a script starts programs below its OUT_DIR, which have its confinement and its limits" {
@@ -581,14 +732,14 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
         .{ "exec", "exec 1" },
     }) |case| {
         const result = try f.child(case[0]);
-        errdefer std.debug.print("child {s}: {s}\n", .{ case[0], result[1].stdout });
-        try testing.expectEqualStrings(case[1], std.mem.trimEnd(u8, result[1].stdout, "\n"));
+        errdefer debug.print("child {s}: {s}\n", .{ case[0], result[1].stdout });
+        try testing.expectEqualStrings(case[1], mem.trimEnd(u8, result[1].stdout, "\n"));
     }
 
     const dir, _ = try f.child("leave");
     const text = try Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32));
-    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
-    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    const pid = try fmt.parseInt(posix.pid_t, mem.trimEnd(u8, text, "\n"), 10);
+    try testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(@intCast(0))));
 
     try testing.expectError(error.HostProcessesExceeded, f.child("swarm"));
     // Four processes, each below the limit that they exceed together.
@@ -621,9 +772,15 @@ test "rust.host only a script with tools reads the random devices" {
     const refused = " 1\nwrite 1\nboth 1\n";
     const read = " 0\nwrite 1\nboth 1\n";
     const others = "/dev/zero" ++ refused ++ "/dev/ptmx" ++ refused;
-    try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ read ++ "/dev/random" ++ read ++ others, (try f.script("devices"))[1].stdout);
+    try testing.expectEqualStrings(
+        "getentropy 0\n/dev/urandom" ++ read ++ "/dev/random" ++ read ++ others,
+        (try f.script("devices"))[1].stdout,
+    );
     f.runner.program.?.script = null;
-    try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ refused ++ "/dev/random" ++ refused ++ others, (try f.script("devices"))[1].stdout);
+    try testing.expectEqualStrings(
+        "getentropy 0\n/dev/urandom" ++ refused ++ "/dev/random" ++ refused ++ others,
+        (try f.script("devices"))[1].stdout,
+    );
 }
 
 test "rust.host neither a script nor its tool reaches past its grants" {
@@ -634,13 +791,24 @@ test "rust.host neither a script nor its tool reaches past its grants" {
     const eperm = "1";
     for ([_]S{ "connect", "exec", "zig", "read", "write", "fifo", "link", "answer" }) |case| {
         _, const result = try f.script(case);
-        const said = std.mem.trimEnd(u8, result.stdout, "\n");
-        errdefer std.debug.print("script {s}: {s}\n", .{ case, said });
-        try testing.expect(std.mem.endsWith(u8, said, " " ++ eperm));
+        const said = mem.trimEnd(u8, result.stdout, "\n");
+        errdefer debug.print("script {s}: {s}\n", .{ case, said });
+        try testing.expect(mem.endsWith(u8, said, " " ++ eperm));
     }
     const src = try join(a, &.{ f.root, "csrc" });
     const dir = try f.out("direct");
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.script.?, .source = src, .out = dir, .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    var b = try Broker.init(a, testing.io, .{
+        .worker = f.runner.worker,
+        .tools = f.runner.program.?.script.?,
+        .source = src,
+        .out = dir,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = "aarch64-apple-darwin" },
+            .{ .name = "TARGET", .value = "aarch64-apple-darwin" },
+        },
+    });
     defer b.deinit();
     const inside = try join(a, &.{ dir, "x" });
     for ([_]struct { S, S, S }{
@@ -654,8 +822,11 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         .{ "read", inside, "0" },
     }) |case| {
         const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{});
-        errdefer std.debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
+        errdefer debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
+        try testing.expectEqualStrings(try fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
-    try testing.expectError(error.HostProcessesExceeded, host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term));
+    try testing.expectError(
+        error.HostProcessesExceeded,
+        host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term),
+    );
 }

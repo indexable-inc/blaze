@@ -19,9 +19,11 @@ fn resource(s: anytype, t: T, depth: usize) anyerror!?bool {
     if (k == .infer or k == .alias) return null;
     if (k == .adt) return (try s.q.adt(k.adt.def)).flags.unsafe_cell;
     if (k == .array) return resource(s, k.array.elem, depth + 1);
-    if (k == .tuple) for (s.ts.items(k.tuple.elems)) |arg| {
-        if (try resource(s, arg.term(), depth + 1) orelse return null) return true;
-    };
+    if (k == .tuple) {
+        for (s.ts.items(k.tuple.elems)) |arg| {
+            if (try resource(s, arg.term(), depth + 1) orelse return null) return true;
+        }
+    }
     return false;
 }
 
@@ -59,8 +61,14 @@ fn accepts(s: anytype, tr: Def, op: Given) !bool {
         }
         const other = ts.get(all[1].term());
         if (other != .ref) return false;
-        if (op == .compare and (other.ref.mutability != .not or !parameter(ts, other.ref.ty, 1) or output != T.bool)) return false;
-        if (op == .hash_fields and (other.ref.mutability != .mut or !parameter(ts, other.ref.ty, 1) or output != T.unit)) return false;
+        if (op == .compare and (other.ref.mutability != .not or !parameter(ts, other.ref.ty, 1) or output != T.bool)) {
+            return false;
+        }
+        if (op == .hash_fields and
+            (other.ref.mutability != .mut or !parameter(ts, other.ref.ty, 1) or output != T.unit))
+        {
+            return false;
+        }
         if (op == .format and other.ref.mutability != .mut) return false;
     }
     return found or op == .marker;
@@ -71,7 +79,11 @@ pub fn prove(s: anytype, goal: T, tr: Def, args: T, a: @FieldType(ty.Kind, "adt"
     const items = ts.items(args);
     const fail = solve.no(goal);
     if (items.len != @as(usize, if (op == .compare) 2 else 1)) return fail;
-    if (op == .compare and (items[1].sort != .ty or !try @import("../relate.zig").eq(s.table, items[0].term(), items[1].term()))) return fail;
+    if (op == .compare and
+        (items[1].sort != .ty or !try @import("../relate.zig").eq(s.table, items[0].term(), items[1].term())))
+    {
+        return fail;
+    }
     const adt = try s.q.adt(a.def);
     if (adt.sealed or adt.kind == .union_ or adt.flags.unsafe_fields) return fail;
     if (!try accepts(s, tr, op)) return fail;
@@ -98,29 +110,31 @@ pub fn prove(s: anytype, goal: T, tr: Def, args: T, a: @FieldType(ty.Kind, "adt"
     frame.fields = true;
     defer frame.fields = false;
     var result = solve.yes;
-    for (adt.variants) |v| for (v.fields) |id| {
-        var field = try s.asCompared(try fold.subst(ts, try s.q.typeOf(id), a.args));
-        if (ts.flags(field).has_alias) {
-            const r = try s.normalize(&field);
-            if (r.status != .yes) return r;
+    for (adt.variants) |v| {
+        for (v.fields) |id| {
+            var field = try s.asCompared(try fold.subst(ts, try s.q.typeOf(id), a.args));
+            if (ts.flags(field).has_alias) {
+                const r = try s.normalize(&field);
+                if (r.status != .yes) return r;
+            }
+            const need = try parts(s, tr, field, op);
+            const rejected: solve.Result = .{ .status = .no, .failed = need, .field = id };
+            if (op == .duplicate and (try resource(s, field, 0) orelse return solve.ambiguous)) return rejected;
+            if (adt.repr.pack != null and op != .marker) {
+                const copy = s.q.lang(.copy) orelse return fail;
+                const load = try s.traitGoal(copy, try ts.list(&.{.of(.ty, field)}));
+                const proof = try s.prove(load);
+                if (proof.status == .no) return .{ .status = .no, .field = id, .failed = load };
+                if (proof.status != .yes) return proof;
+            }
+            const r = try s.prove(need);
+            switch (r.status) {
+                .yes => {},
+                .no => return if (r.field != null) r else rejected,
+                .ambiguous => result = r,
+                .overflow => return r,
+            }
         }
-        const need = try parts(s, tr, field, op);
-        const rejected: solve.Result = .{ .status = .no, .failed = need, .field = id };
-        if (op == .duplicate and (try resource(s, field, 0) orelse return solve.ambiguous)) return rejected;
-        if (adt.repr.pack != null and op != .marker) {
-            const copy = s.q.lang(.copy) orelse return fail;
-            const load = try s.traitGoal(copy, try ts.list(&.{.of(.ty, field)}));
-            const proof = try s.prove(load);
-            if (proof.status == .no) return .{ .status = .no, .field = id, .failed = load };
-            if (proof.status != .yes) return proof;
-        }
-        const r = try s.prove(need);
-        switch (r.status) {
-            .yes => {},
-            .no => return if (r.field != null) r else rejected,
-            .ambiguous => result = r,
-            .overflow => return r,
-        }
-    };
+    }
     return result;
 }

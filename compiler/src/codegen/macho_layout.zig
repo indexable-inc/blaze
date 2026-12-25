@@ -1,6 +1,17 @@
 //! Shared arm64 Mach-O wire layout. Callers choose text alignment and UUID input.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
+const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
+const macho = std.macho;
+const math = std.math;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const process = std.process;
+const testing = std.testing;
+
+const text_segment = "__TEXT";
+const data_segment = "__DATA";
 // Mach-O 64-bit ARM64 constants
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -75,27 +86,27 @@ pub const Writer = struct {
     }
 
     pub inline fn u16Le(self: *Writer, v: u16) void {
-        std.mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
+        mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
         self.pos += 2;
     }
 
     pub inline fn u32Le(self: *Writer, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
+        mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
         self.pos += 4;
     }
 
     pub inline fn u64Le(self: *Writer, v: u64) void {
-        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
+        mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
         self.pos += 8;
     }
 
     pub inline fn u32Be(self: *Writer, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
+        mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
         self.pos += 4;
     }
 
     pub inline fn u64Be(self: *Writer, v: u64) void {
-        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
+        mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
         self.pos += 8;
     }
 
@@ -105,13 +116,13 @@ pub const Writer = struct {
     }
 
     pub inline fn fixedName(self: *Writer, name: []const u8) void {
-        std.debug.assert(name.len <= 16);
+        assert(name.len <= 16);
         @memcpy(self.buf[self.pos .. self.pos + name.len], name);
         self.pos += 16;
     }
 
     pub inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
-        std.debug.assert(s.len + 1 <= total_len);
+        assert(s.len + 1 <= total_len);
         @memcpy(self.buf[self.pos .. self.pos + s.len], s);
         self.pos += total_len;
     }
@@ -122,7 +133,7 @@ pub inline fn alignUp32(v: u32, a: u32) u32 {
 }
 
 pub inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
-    const padded = std.math.add(u64, v, a - 1) catch return null;
+    const padded = math.add(u64, v, a - 1) catch return null;
     return padded & ~(a - 1);
 }
 
@@ -134,10 +145,18 @@ pub inline fn alignUp64(v: u64, a: u64) u64 {
 const seg_cmd_size: u32 = 72;
 const sect_size: u32 = 80;
 const dylinker_cmd_size: u32 = alignUp32(12 + @as(u32, @intCast(DYLD_PATH.len + 1)), 8);
+
 fn dylibSize(path: []const u8) u32 {
     return alignUp32(24 + @as(u32, @intCast(path.len + 1)), 8);
 }
-fn loadDylib(w: *Writer, command: enum(u32) { load = LC_LOAD_DYLIB, id = LC_ID_DYLIB }, path: []const u8, version: u32, compatibility: u32) void {
+
+fn loadDylib(
+    w: *Writer,
+    command: enum(u32) { load = LC_LOAD_DYLIB, id = LC_ID_DYLIB },
+    path: []const u8,
+    version: u32,
+    compatibility: u32,
+) void {
     const size = dylibSize(path);
     w.u32Le(@backingInt(command));
     w.u32Le(size);
@@ -147,6 +166,7 @@ fn loadDylib(w: *Writer, command: enum(u32) { load = LC_LOAD_DYLIB, id = LC_ID_D
     w.u32Le(compatibility);
     w.paddedCString(path, size - 24);
 }
+
 const symtab_cmd_size: u32 = 24;
 const dysymtab_cmd_size: u32 = 80;
 const uuid_cmd_size: u32 = 24;
@@ -166,6 +186,7 @@ pub const ThreadSections = struct {
     zeros: u64,
 
     pub const descriptor_size = 24;
+
     pub fn count(self: ThreadSections) u32 {
         return 1 + @as(u32, @intFromBool(self.template != 0)) + @intFromBool(self.zeros != 0);
     }
@@ -185,44 +206,57 @@ pub const Segment = struct {
 
     /// Those of a program: its own, between what the loader fills and __DATA, which ends in zeros. `getsectiondata`
     /// finds a section by its segment.
-    fn all(a: std.mem.Allocator, sections: []const ssa.Section, links: u64, globals: u64, template: u64) Imports.Error![]const Segment {
-        var out: std.ArrayList(Segment) = .empty;
+    fn all(
+        a: Allocator,
+        sections: []const ssa.Section,
+        links: u64,
+        globals: u64,
+        template: u64,
+    ) Imports.Error![]const Segment {
+        var out: ArrayList(Segment) = .empty;
         errdefer out.deinit(a);
         var end: u64 = 0;
         var own = true;
         for (sections) |s| {
             if (s.len == 0) continue;
-            if (std.mem.eql(u8, s.segment, "__TEXT") == s.global) return error.UnsupportedSegment;
+            if (mem.eql(u8, s.segment, text_segment) == s.global) return error.UnsupportedSegment;
             if (!s.global) continue;
             if (s.at < end or @as(u64, s.at) + s.len > globals - template) return error.ImageTooLarge;
             defer end = @as(u64, s.at) + s.len;
-            if (std.mem.eql(u8, s.segment, "__DATA")) {
+            if (mem.eql(u8, s.segment, data_segment)) {
                 own = false;
                 continue;
             }
-            if (out.items.len != 0 and own and std.mem.eql(u8, out.items[out.items.len - 1].name, s.segment)) {
+            if (out.items.len != 0 and own and mem.eql(u8, out.items[out.items.len - 1].name, s.segment)) {
                 out.items[out.items.len - 1].end = links + alignUp64(@as(u64, s.at) + s.len, PAGE_SIZE);
                 continue;
             }
             if (!own or s.at % PAGE_SIZE != 0) return error.UnsupportedSegment;
             // Pages between two segments are the first one's.
             if (out.items.len != 0) out.items[out.items.len - 1].end = links + s.at;
-            for (out.items) |x| if (std.mem.eql(u8, x.name, s.segment)) return error.UnsupportedSegment;
-            try out.append(a, .{ .name = s.segment, .start = links + s.at, .end = links + alignUp64(@as(u64, s.at) + s.len, PAGE_SIZE) });
+            for (out.items) |x| if (mem.eql(u8, x.name, s.segment)) return error.UnsupportedSegment;
+            try out.append(a, .{
+                .name = s.segment,
+                .start = links + s.at,
+                .end = links + alignUp64(@as(u64, s.at) + s.len, PAGE_SIZE),
+            });
         }
         const start = if (out.items.len == 0) 0 else out.items[out.items.len - 1].end;
         // The program fills its last own segment to the end of a page.
         if (start > links + globals - template) return error.UnsupportedSegment;
         // Globals of the compiler's own can stand before all sections.
-        if (out.items.len != 0 and out.items[0].start != 0) try out.insert(a, 0, .{ .name = "__DATA_CONST", .start = 0, .end = out.items[0].start });
-        try out.append(a, .{ .name = "__DATA", .start = start, .end = links + alignUp64(globals, PAGE_SIZE) });
+        if (out.items.len != 0 and out.items[0].start != 0) {
+            try out.insert(a, 0, .{ .name = "__DATA_CONST", .start = 0, .end = out.items[0].start });
+        }
+        try out.append(a, .{ .name = data_segment, .start = start, .end = links + alignUp64(globals, PAGE_SIZE) });
         return out.toOwnedSlice(a);
     }
 };
+
 /// How many sections the program names in a segment. An empty one gets no header.
 fn named(sections: []const ssa.Section, segment: []const u8) u32 {
     var n: u32 = 0;
-    for (sections) |s| n += @intFromBool(s.len != 0 and std.mem.eql(u8, s.segment, segment));
+    for (sections) |s| n += @intFromBool(s.len != 0 and mem.eql(u8, s.segment, segment));
     return n;
 }
 
@@ -241,13 +275,36 @@ pub const Imports = struct {
 
     /// A library has no page of zeros, no start and no loader of its own, but a name and a table of what it exports.
     pub const Kind = union(enum) { program, library: []const u8 };
-    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
+    pub const Error = error{
+        InvalidSymbol,
+        ImageTooLarge,
+        TooManyLibraries,
+        UnsupportedSegment,
+        UnsupportedLibrary,
+        OutOfMemory,
+    };
 
     /// `globals` is their size with the `threads` template at their end.
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section, libraries: []const []const u8, kind: Kind) Error!Imports {
+    pub fn init(
+        a: Allocator,
+        symbols: []const []const u8,
+        fixups: bool,
+        globals: u64,
+        threads: ?ThreadSections,
+        unwinds: bool,
+        sections: []const ssa.Section,
+        libraries: []const []const u8,
+        kind: Kind,
+    ) Error!Imports {
         var self: Imports = .{ .ordinals = &.{}, .paths = .empty, .segments = &.{}, .commands = 0, .pool_size = 1 };
         errdefer self.deinit(a);
-        self.segments = try Segment.all(a, sections, Image.linksSize(symbols.len, threads), globals, if (threads) |t| t.template else 0);
+        self.segments = try Segment.all(
+            a,
+            sections,
+            Image.linksSize(symbols.len, threads),
+            globals,
+            if (threads) |t| t.template else 0,
+        );
         self.ordinals = try a.alloc(u8, symbols.len);
         for (libraries) |path| _ = try self.load(a, path);
         for (symbols, self.ordinals) |symbol, *ordinal| {
@@ -264,7 +321,10 @@ pub const Imports = struct {
             if (!import.found()) return error.UnsupportedLibrary;
             ordinal.* = try self.load(a, path);
         }
-        var headers: u64 = @as(u64, if (unwinds) 3 else 1) + 1 + @intFromBool(fixups) + @intFromBool(globals != 0) + if (threads) |t| t.count() else 0;
+        var headers: u64 = @as(
+            u64,
+            if (unwinds) 3 else 1,
+        ) + 1 + @intFromBool(fixups) + @intFromBool(globals != 0) + if (threads) |t| t.count() else 0;
         for (sections) |s| headers += @intFromBool(s.len != 0);
         var commands: u64 = uuid_cmd_size +
             seg_cmd_size * (2 + self.segments.len) + // and __TEXT and __LINKEDIT
@@ -283,15 +343,15 @@ pub const Imports = struct {
             self.pool_size += path.len + 1;
             commands += dylibSize(path);
         }
-        self.commands = std.math.cast(u32, commands) orelse return error.ImageTooLarge;
+        self.commands = math.cast(u32, commands) orelse return error.ImageTooLarge;
         return self;
     }
 
     /// BIND_SPECIAL_DYLIB_FLAT_LOOKUP
     const any: u8 = @bitCast(@as(i8, -2));
 
-    fn load(self: *Imports, a: std.mem.Allocator, path: []const u8) Error!u8 {
-        if (std.mem.eql(u8, path, LIBSYSTEM_PATH)) return 1;
+    fn load(self: *Imports, a: Allocator, path: []const u8) Error!u8 {
+        if (mem.eql(u8, path, LIBSYSTEM_PATH)) return 1;
         // The kernel refuses a longer one.
         if (path.len >= std.fs.max_path_bytes) return error.UnsupportedLibrary;
         const slot = try self.paths.getOrPut(a, path);
@@ -305,7 +365,7 @@ pub const Imports = struct {
         return alignUp64(mach_hdr_size + @as(u64, self.commands), CS_PAGE_SIZE);
     }
 
-    pub fn deinit(self: *Imports, a: std.mem.Allocator) void {
+    pub fn deinit(self: *Imports, a: Allocator) void {
         a.free(self.segments);
         a.free(self.ordinals);
         self.paths.deinit(a);
@@ -321,7 +381,7 @@ pub const Signature = struct {
     blob_len: usize,
 
     pub fn init(offset: u32, identifier: []const u8) error{ImageTooLarge}!Signature {
-        if (identifier.len > std.math.maxInt(u32)) return error.ImageTooLarge;
+        if (identifier.len > math.maxInt(u32)) return error.ImageTooLarge;
         const code_limit: usize = offset;
         const n_code_slots: usize = (code_limit + CS_PAGE_SIZE - 1) / CS_PAGE_SIZE;
         const id_len = identifier.len;
@@ -330,8 +390,15 @@ pub const Signature = struct {
         const superblob_len: usize = CS_SUPERBLOB_HDR + cd_len;
 
         const size = alignUp64(superblob_len, CS_ALIGN);
-        if (size > std.math.maxInt(u32)) return error.ImageTooLarge;
-        return .{ .identifier = identifier, .offset = offset, .size = @intCast(size), .slots = n_code_slots, .hash_offset = hash_offset_in_cd, .blob_len = superblob_len };
+        if (size > math.maxInt(u32)) return error.ImageTooLarge;
+        return .{
+            .identifier = identifier,
+            .offset = offset,
+            .size = @intCast(size),
+            .slots = n_code_slots,
+            .hash_offset = hash_offset_in_cd,
+            .blob_len = superblob_len,
+        };
     }
 
     pub fn write(self: Signature, w: *Writer, text_seg_size: u64, program: bool) void {
@@ -380,7 +447,8 @@ pub const Signature = struct {
     }
 };
 
-/// The names of the functions, which follow the fixups: 16 bytes for each, then the text. The loader does not read them.
+/// The names of the functions, which follow the fixups: 16 bytes for each, then the text. The loader does not read
+/// them.
 pub const Names = struct {
     at: u64,
     count: u32,
@@ -393,61 +461,76 @@ pub const Names = struct {
         // An offset of zero means that there is no name.
         var text: u64 = 1;
         var count: u32 = 0;
-        for (names, 0..) |name, i| if (hasCode(starts, i, code_len)) {
-            text += name.len + 2;
-            count = std.math.add(u32, count, 1) catch return error.ImageTooLarge;
-        };
+        for (names, 0..) |name, i| {
+            if (hasCode(starts, i, code_len)) {
+                text += name.len + 2;
+                count = math.add(u32, count, 1) catch return error.ImageTooLarge;
+            }
+        }
         if (count == 0) return .{ .at = at, .count = 0, .text = 0 };
-        return .{ .at = at, .count = count, .text = std.math.cast(u32, text) orelse return error.ImageTooLarge };
+        return .{ .at = at, .count = count, .text = math.cast(u32, text) orelse return error.ImageTooLarge };
     }
+
     /// A function that nothing calls keeps its number, but not its code.
     fn hasCode(starts: []const u32, i: usize, code_len: u64) bool {
         return (if (i + 1 < starts.len) starts[i + 1] else code_len) > starts[i];
     }
+
     fn textAt(self: Names) u64 {
         return self.at + @as(u64, self.count) * row;
     }
+
     pub fn end(self: Names) u64 {
         return self.textAt() + self.text;
     }
-    pub fn write(self: Names, image: []u8, names: []const []const u8, starts: []const u32, code: u64, code_len: u64) void {
+
+    pub fn write(
+        self: Names,
+        image: []u8,
+        names: []const []const u8,
+        starts: []const u32,
+        code: u64,
+        code_len: u64,
+    ) void {
         if (self.count == 0) return;
         var w: Writer = .{ .buf = image, .pos = @intCast(self.at) };
         var text: Writer = .{ .buf = image[@intCast(self.textAt())..][0..self.text], .pos = 1 };
-        for (names, starts, 0..) |name, start, i| if (hasCode(starts, i, code_len)) {
-            w.u32Le(@intCast(text.pos));
-            w.u8Byte(0x0e); // N_SECT: local, in the section
-            w.u8Byte(1); // __text
-            w.u16Le(0);
-            w.u64Le(PAGEZERO_SIZE + code + start);
-            text.u8Byte('_');
-            text.bytes(name);
-            text.u8Byte(0);
-        };
+        for (names, starts, 0..) |name, start, i| {
+            if (hasCode(starts, i, code_len)) {
+                w.u32Le(@intCast(text.pos));
+                w.u8Byte(0x0e); // N_SECT: local, in the section
+                w.u8Byte(1); // __text
+                w.u16Le(0);
+                w.u64Le(PAGEZERO_SIZE + code + start);
+                text.u8Byte('_');
+                text.bytes(name);
+                text.u8Byte(0);
+            }
+        }
     }
 };
 
-/// What a program that opens a library finds by name, as the loader reads it: one node for the root and one for each name.
-/// The loader tries the edges of a node in turn, so names may share a start.
+/// What a program that opens a library finds by name, as the loader reads it: one node for the root and one for each
+/// name. The loader tries the edges of a node in turn, so names may share a start.
 pub const Exports = struct {
     /// Offsets from the header.
     pub const Entry = struct { name: []const u8, at: u64 };
 
-    fn number(out: *std.ArrayList(u8), a: std.mem.Allocator, value: u64) !void {
+    fn number(out: *ArrayList(u8), a: Allocator, value: u64) !void {
         var v = value;
         while (v >= 0x80) : (v >>= 7) try out.append(a, @as(u8, @truncate(v)) | 0x80);
         try out.append(a, @truncate(v));
     }
 
-    pub fn trie(a: std.mem.Allocator, entries: []const Entry) error{ OutOfMemory, ImageTooLarge, InvalidSymbol }![]u8 {
-        if (entries.len > std.math.maxInt(u8)) return error.ImageTooLarge;
-        var nodes: std.ArrayList(u8) = .empty;
+    pub fn trie(a: Allocator, entries: []const Entry) error{ OutOfMemory, ImageTooLarge, InvalidSymbol }![]u8 {
+        if (entries.len > math.maxInt(u8)) return error.ImageTooLarge;
+        var nodes: ArrayList(u8) = .empty;
         defer nodes.deinit(a);
         const starts = try a.alloc(usize, entries.len);
         defer a.free(starts);
         for (entries, starts) |e, *start| {
             start.* = nodes.items.len;
-            var info: std.ArrayList(u8) = .empty;
+            var info: ArrayList(u8) = .empty;
             defer info.deinit(a);
             try info.append(a, 0); // a regular symbol
             try number(&info, a, e.at);
@@ -458,20 +541,25 @@ pub const Exports = struct {
         // Five bytes hold each offset, so that the size of the root is known before the offsets are.
         var root: usize = 2;
         for (entries) |e| {
-            if (e.name.len == 0 or std.mem.findScalar(u8, e.name, 0) != null) return error.InvalidSymbol;
+            if (e.name.len == 0 or mem.findScalar(u8, e.name, 0) != null) return error.InvalidSymbol;
             root += e.name.len + 2 + 5;
         }
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         errdefer out.deinit(a);
         try out.appendSlice(a, &.{ 0, @intCast(entries.len) });
         for (entries, starts) |e, start| {
             try out.append(a, '_');
             try out.appendSlice(a, e.name);
             try out.append(a, 0);
-            const at = std.math.cast(u35, root + start) orelse return error.ImageTooLarge;
-            for (0..5) |i| try out.append(a, @as(u8, @as(u7, @truncate(at >> @intCast(7 * i)))) | @as(u8, if (i == 4) 0 else 0x80));
+            const at = math.cast(u35, root + start) orelse return error.ImageTooLarge;
+            for (0..5) |i| {
+                try out.append(
+                    a,
+                    @as(u8, @as(u7, @truncate(at >> @intCast(7 * i)))) | @as(u8, if (i == 4) 0 else 0x80),
+                );
+            }
         }
-        std.debug.assert(out.items.len == root);
+        assert(out.items.len == root);
         try out.appendSlice(a, nodes.items);
         return out.toOwnedSlice(a);
     }
@@ -499,6 +587,7 @@ pub const Image = struct {
     pub fn globalsAddress(self: Image) u64 {
         return PAGEZERO_SIZE + self.text_size + linksSize(self.symbols, self.threads);
     }
+
     /// The pages of addresses that the loader fills, before the globals.
     pub fn linksSize(symbols: usize, threads: ?ThreadSections) u64 {
         const descriptors: u64 = if (threads) |t| t.descriptors else 0;
@@ -526,7 +615,10 @@ pub const Image = struct {
         const sizeofcmds = self.imports.commands;
         const segments = self.imports.segments;
         const fixups_cmd_size: u32 = if (has_got) 16 else 0;
-        const ncmds: u32 = @intCast(@as(usize, if (has_got) 12 else 11) + segments.len + libraries.len - @intFromBool(self.library != null));
+        const ncmds: u32 = @intCast(@as(
+            usize,
+            if (has_got) 12 else 11,
+        ) + segments.len + libraries.len - @intFromBool(self.library != null));
         // 1. mach_header_64 (32 bytes)
         w.u32Le(MH_MAGIC_64);
         w.u32Le(CPU_TYPE_ARM64);
@@ -534,7 +626,11 @@ pub const Image = struct {
         w.u32Le(if (self.library != null) MH_DYLIB else MH_EXECUTE);
         w.u32Le(ncmds);
         w.u32Le(sizeofcmds);
-        w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | (if (self.library != null) MH_NO_REEXPORTED_DYLIBS else MH_PIE) | if (self.threads != null) MH_HAS_TLV_DESCRIPTORS else 0);
+        w.u32Le(MH_NOUNDEFS |
+            MH_DYLDLINK |
+            MH_TWOLEVEL |
+            (if (self.library != null) MH_NO_REEXPORTED_DYLIBS else MH_PIE) |
+            if (self.threads != null) MH_HAS_TLV_DESCRIPTORS else 0);
         w.u32Le(0); // reserved
 
         // On the header's page, which the digest that fills it leaves out.
@@ -560,9 +656,9 @@ pub const Image = struct {
 
         // 3. LC_SEGMENT_64 __TEXT (+ section __text)
         w.u32Le(LC_SEGMENT_64);
-        const text_sections = @as(u32, if (self.unwind != null) 3 else 1) + named(self.sections, "__TEXT");
+        const text_sections = @as(u32, if (self.unwind != null) 3 else 1) + named(self.sections, text_segment);
         w.u32Le(seg_cmd_size + sect_size * text_sections);
-        w.fixedName("__TEXT");
+        w.fixedName(text_segment);
         w.u64Le(PAGEZERO_SIZE); // vmaddr
         w.u64Le(text_seg_size); // vmsize
         w.u64Le(0); // fileoff
@@ -574,7 +670,7 @@ pub const Image = struct {
 
         // section_64 __text
         w.fixedName("__text");
-        w.fixedName("__TEXT");
+        w.fixedName(text_segment);
         w.u64Le(PAGEZERO_SIZE + code_off); // addr
         w.u64Le(code_len); // size
         w.u32Le(@intCast(code_off)); // offset
@@ -599,27 +695,46 @@ pub const Image = struct {
                 for (0..3) |_| out.u32Le(0);
             }
         }.write;
-        for (self.sections) |s| if (!s.global and s.len != 0) named_section(w, s, PAGEZERO_SIZE + code_off + code_len, code_off + code_len);
+        for (self.sections) |s| {
+            if (!s.global and s.len != 0) named_section(w, s, PAGEZERO_SIZE + code_off + code_len, code_off + code_len);
+        }
 
-        if (self.unwind) |u| for ([_][]const u8{ "__unwind_info", "__eh_frame" }, [_]u64{ u.index, u.frames }, [_]u64{ u.index_size, u.frames_size }) |name, offset, size| {
-            w.fixedName(name);
-            w.fixedName("__TEXT");
-            w.u64Le(PAGEZERO_SIZE + offset);
-            w.u64Le(size);
-            w.u32Le(@intCast(offset));
-            w.u32Le(2);
-            for (0..6) |_| w.u32Le(0);
-        };
+        if (self.unwind) |u| {
+            for ([_][]const u8{
+                "__unwind_info",
+                "__eh_frame",
+            }, [_]u64{ u.index, u.frames }, [_]u64{ u.index_size, u.frames_size }) |name, offset, size| {
+                w.fixedName(name);
+                w.fixedName(text_segment);
+                w.u64Le(PAGEZERO_SIZE + offset);
+                w.u64Le(size);
+                w.u32Le(@intCast(offset));
+                w.u32Le(2);
+                for (0..6) |_| w.u32Le(0);
+            }
+        }
 
         // 3b. The writable segments
         const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
-        const globals_end = std.math.add(u64, self.globalsAddress(), self.globals_len) catch return error.ImageTooLarge;
+        const globals_end = math.add(u64, self.globalsAddress(), self.globals_len) catch return error.ImageTooLarge;
         // The zeros of the thread-locals take addresses, but nothing reads there.
-        const thread_end = std.math.add(u64, globals_end, if (self.threads) |t| t.zeros else 0) catch return error.ImageTooLarge;
-        const bss_vmaddr = @max(data_vmaddr + data_file_size, alignUp64Checked(thread_end, PAGE_SIZE) orelse return error.ImageTooLarge);
+        const thread_end = math.add(u64, globals_end, if (self.threads) |t| t.zeros else 0) catch
+            return error.ImageTooLarge;
+        const bss_vmaddr = @max(
+            data_vmaddr + data_file_size,
+            alignUp64Checked(thread_end, PAGE_SIZE) orelse return error.ImageTooLarge,
+        );
         const template: u64 = if (self.threads) |t| t.template else 0;
         const thread_section = struct {
-            fn write(out: *Writer, segment: []const u8, name: []const u8, addr: u64, size: u64, offset: u64, kind: u32) void {
+            fn write(
+                out: *Writer,
+                segment: []const u8,
+                name: []const u8,
+                addr: u64,
+                size: u64,
+                offset: u64,
+                kind: u32,
+            ) void {
                 out.fixedName(name);
                 out.fixedName(segment);
                 out.u64Le(addr);
@@ -640,12 +755,18 @@ pub const Image = struct {
             const loaded: ?ThreadSections = if (links) self.threads else null;
             const link_sections = @as(u32, @intFromBool(links and has_got)) + @intFromBool(loaded != null);
             const own = named(self.sections, segment.name);
-            const count = link_sections + own + if (last) 1 + @as(u32, @intFromBool(initialized)) + (if (self.threads) |t| t.count() - 1 else 0) else 0;
+            const count = link_sections + own + if (last)
+                1 + @as(u32, @intFromBool(initialized)) + (if (self.threads) |t| t.count() - 1 else 0)
+            else
+                0;
             w.u32Le(LC_SEGMENT_64);
             w.u32Le(seg_cmd_size + count * sect_size);
             w.fixedName(segment.name);
             w.u64Le(data_vmaddr + segment.start);
-            w.u64Le(if (last) std.math.add(u64, bss_vmaddr - data_vmaddr - segment.start, bss_size) catch return error.ImageTooLarge else segment.end - segment.start);
+            w.u64Le(if (last)
+                math.add(u64, bss_vmaddr - data_vmaddr - segment.start, bss_size) catch return error.ImageTooLarge
+            else
+                segment.end - segment.start);
             w.u64Le(if (segment.end != segment.start) text_seg_size + segment.start else 0);
             w.u64Le(segment.end - segment.start);
             w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
@@ -665,15 +786,29 @@ pub const Image = struct {
                 w.u32Le(S_NON_LAZY_SYMBOL_POINTERS);
                 for (0..3) |_| w.u32Le(0); // reserved
             }
-            if (loaded) |t| thread_section(w, segment.name, "__thread_vars", data_vmaddr + self.symbols * 8, @as(u64, t.loaded) * ThreadSections.descriptor_size, text_seg_size + self.symbols * 8, S_THREAD_LOCAL_VARIABLES);
-            if (own != 0) for (self.sections) |s| if (s.len != 0 and std.mem.eql(u8, s.segment, segment.name)) {
-                named_section(w, s, self.globalsAddress(), text_seg_size + got_file_size);
-                if (last) skip = @as(u64, s.at) + s.len;
-            };
+            if (loaded) |t| {
+                thread_section(
+                    w,
+                    segment.name,
+                    "__thread_vars",
+                    data_vmaddr + self.symbols * 8,
+                    @as(u64, t.loaded) * ThreadSections.descriptor_size,
+                    text_seg_size + self.symbols * 8,
+                    S_THREAD_LOCAL_VARIABLES,
+                );
+            }
+            if (own != 0) {
+                for (self.sections) |s| {
+                    if (s.len != 0 and mem.eql(u8, s.segment, segment.name)) {
+                        named_section(w, s, self.globalsAddress(), text_seg_size + got_file_size);
+                        if (last) skip = @as(u64, s.at) + s.len;
+                    }
+                }
+            }
         }
         if (initialized) {
             w.fixedName("__data");
-            w.fixedName("__DATA");
+            w.fixedName(data_segment);
             w.u64Le(self.globalsAddress() + skip);
             w.u64Le(self.globals_len - template - skip);
             w.u32Le(@intCast(text_seg_size + got_file_size + skip));
@@ -681,13 +816,25 @@ pub const Image = struct {
             for (0..6) |_| w.u32Le(0);
         }
         if (self.threads) |t| {
-            if (template != 0) thread_section(w, "__DATA", "__thread_data", globals_end - template, template, text_seg_size + got_file_size + self.globals_len - template, S_THREAD_LOCAL_REGULAR);
-            if (t.zeros != 0) thread_section(w, "__DATA", "__thread_bss", globals_end, t.zeros, 0, S_THREAD_LOCAL_ZEROFILL);
+            if (template != 0) {
+                thread_section(
+                    w,
+                    data_segment,
+                    "__thread_data",
+                    globals_end - template,
+                    template,
+                    text_seg_size + got_file_size + self.globals_len - template,
+                    S_THREAD_LOCAL_REGULAR,
+                );
+            }
+            if (t.zeros != 0) {
+                thread_section(w, data_segment, "__thread_bss", globals_end, t.zeros, 0, S_THREAD_LOCAL_ZEROFILL);
+            }
         }
 
         // section_64 __bss
         w.fixedName("__bss");
-        w.fixedName("__DATA");
+        w.fixedName(data_segment);
         w.u64Le(bss_vmaddr); // addr
         w.u64Le(bss_size); // size
         w.u32Le(0); // offset
@@ -703,7 +850,7 @@ pub const Image = struct {
         w.u32Le(LC_SEGMENT_64);
         w.u32Le(seg_cmd_size);
         w.fixedName("__LINKEDIT");
-        w.u64Le(std.math.add(u64, bss_vmaddr, bss_size) catch return error.ImageTooLarge); // vmaddr
+        w.u64Le(math.add(u64, bss_vmaddr, bss_size) catch return error.ImageTooLarge); // vmaddr
         w.u64Le(linkedit_vmsize); // vmsize
         w.u64Le(fixups_off); // fileoff
         w.u64Le(linkedit_size); // filesize
@@ -774,11 +921,12 @@ pub const Image = struct {
         w.u32Le(sig_off);
         w.u32Le(sig_size);
 
-        std.debug.assert(w.pos == mach_hdr_size + sizeofcmds);
+        assert(w.pos == mach_hdr_size + sizeofcmds);
 
         return uuid_pos;
     }
 };
+
 pub fn writeUuid(out: *[16]u8, identifier: []const u8, content: []const u8) void {
     var uuid_hasher = std.crypto.hash.sha2.Sha256.init(.{});
     uuid_hasher.update(identifier);
@@ -793,21 +941,24 @@ pub fn writeUuid(out: *[16]u8, identifier: []const u8, content: []const u8) void
 
 test "rust.code Mach-O imports name the library that holds each symbol" {
     const emit = @import("macho.zig").emitExecutable;
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
-    const m = std.macho;
+    const m = macho;
     var code: @import("aarch64.zig").CompiledModule = .{};
     defer code.deinit(a);
     try code.words.append(a, 0xd65f03c0);
     code.code_words = 1;
     try code.fn_byte_offsets.append(a, 0);
     const paths = [_][]const u8{ LIBSYSTEM_PATH, "@rpath/first.dylib", "@loader_path/second.dylib" };
-    const symbols = [_][]const u8{ "shared", paths[1] ++ "!shared", paths[2] ++ "!\x01_shared", paths[1] ++ "!shared", LIBSYSTEM_PATH ++ "!shared" };
+    const symbols = [_][]const u8{
+        "shared",              paths[1] ++ "!shared",       paths[2] ++ "!\x01_shared",
+        paths[1] ++ "!shared", LIBSYSTEM_PATH ++ "!shared",
+    };
     const ordinals = [_]u8{ 1, 2, 3, 2, 1 };
     for (symbols) |symbol| try code.extern_syms.append(a, try a.dupe(u8, symbol));
     const image = try emit(a, &code, 0, "imports");
     defer a.free(image);
-    const header = std.mem.bytesToValue(m.mach_header_64, image[0..32]);
+    const header = mem.bytesToValue(m.mach_header_64, image[0..32]);
     var cmds = try m.LoadCommandIterator.init(&header, image[32..]);
     var count: usize = 0;
     var fixups: ?[]const u8 = null;
@@ -824,12 +975,12 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     };
     try t.expectEqual(paths.len, count);
     const table = fixups orelse return error.MissingFixups;
-    const imports = table[std.mem.readInt(u32, table[8..12], .little)..];
-    const names = table[std.mem.readInt(u32, table[12..16], .little)..];
+    const imports = table[mem.readInt(u32, table[8..12], .little)..];
+    const names = table[mem.readInt(u32, table[12..16], .little)..];
     for (ordinals, 0..) |ordinal, i| {
-        const value = std.mem.readInt(u32, imports[i * 4 ..][0..4], .little);
+        const value = mem.readInt(u32, imports[i * 4 ..][0..4], .little);
         try t.expectEqual(ordinal, value & 0x1ff);
-        try t.expectEqualStrings("_shared", std.mem.sliceTo(names[value >> 9 ..], 0));
+        try t.expectEqualStrings("_shared", mem.sliceTo(names[value >> 9 ..], 0));
     }
     // A name can have the mark that ends a library.
     const odd = try ssa.Import.parse("!stop! now?");
@@ -837,17 +988,31 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     try t.expectEqualStrings("stop! now", odd.name);
     // A static that can change among the code, and segments of the program that do not have their pages to themselves.
     const Row = struct { []const u8, u32 };
-    for ([_][]const Row{ &.{.{ "__TEXT", 0 }}, &.{.{ ".own", 8 }}, &.{ .{ "__DATA", 0 }, .{ ".own", PAGE_SIZE } }, &.{ .{ ".own", 0 }, .{ ".two", 16 } }, &.{ .{ ".own", 0 }, .{ ".two", PAGE_SIZE }, .{ ".own", 2 * PAGE_SIZE } }, &.{.{ ".own", 3 * PAGE_SIZE }} }) |rows| {
+    for ([_][]const Row{
+        &.{.{ "__TEXT", 0 }},
+        &.{.{ ".own", 8 }},
+        &.{ .{ "__DATA", 0 }, .{ ".own", PAGE_SIZE } },
+        &.{ .{ ".own", 0 }, .{ ".two", 16 } },
+        &.{ .{ ".own", 0 }, .{ ".two", PAGE_SIZE }, .{ ".own", 2 * PAGE_SIZE } },
+        &.{.{ ".own", 3 * PAGE_SIZE }},
+    }) |rows| {
         var list: [3]ssa.Section = undefined;
-        for (rows, list[0..rows.len]) |row, *s| s.* = .{ .segment = row[0], .name = "end", .global = true, .at = row[1], .len = 8, .alignment = 8 };
-        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, false, list[0..rows.len], &.{}, .program));
+        for (rows, list[0..rows.len]) |row, *s| {
+            s.* = .{ .segment = row[0], .name = "end", .global = true, .at = row[1], .len = 8, .alignment = 8 };
+        }
+        try t.expectError(
+            error.UnsupportedSegment,
+            Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, false, list[0..rows.len], &.{}, .program),
+        );
     }
-    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, false, &.{}, &.{}, .program));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| {
+        try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, false, &.{}, &.{}, .program));
+    }
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {
     if (!@import("builtin").os.tag.isDarwin() or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
@@ -858,12 +1023,20 @@ test "rust.code a library import runs in the JIT and in an executable" {
     try b.sealBlock(0);
     // Data holds two more addresses, zero for a weak symbol that no library has, and an address before a symbol.
     const at = try m.addGlobal(a, &@as([32]u8, @splat(0)), 8);
-    for ([_][]const u8{ "/usr/lib/libz.1.dylib!compressBound", "/usr/lib/libz.1.dylib!compressBound?", "blaze_no_such_symbol?", "/usr/lib/libz.1.dylib!compressBound" }, [_]i32{ 0, 0, 0, -300 }, 0..) |name, distance, i| {
-        try m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = .{ .sym = try m.internExternSym(a, name), .distance = distance } } });
+    for ([_][]const u8{
+        "/usr/lib/libz.1.dylib!compressBound", "/usr/lib/libz.1.dylib!compressBound?",
+        "blaze_no_such_symbol?",               "/usr/lib/libz.1.dylib!compressBound",
+    }, [_]i32{ 0, 0, 0, -300 }, 0..) |name, distance, i| {
+        try m.addDataPointer(a, .{
+            .at = at + @as(u32, @intCast(i)) * 8,
+            .target = .{ .external = .{ .sym = try m.internExternSym(a, name), .distance = distance } },
+        });
     }
     const slots = try b.globalAddr(at);
     var sum = try b.callIndirect(try b.externAddr(symbol), .u64, &.{try b.constU64(0)});
-    for (0..2) |i| sum = try b.add(sum, try b.callIndirect(try b.load64(slots, @intCast(i * 8)), .u64, &.{try b.constU64(0)}));
+    for (0..2) |i| {
+        sum = try b.add(sum, try b.callIndirect(try b.load64(slots, @intCast(i * 8)), .u64, &.{try b.constU64(0)}));
+    }
     sum = try b.add(sum, try b.sub(try b.load64(slots, 0), try b.load64(slots, 24)));
     try b.ret(try b.add(sum, try b.load64(slots, 16)));
     const id = try m.addFunction(a, try b.finish());
@@ -880,20 +1053,42 @@ test "rust.code a library import runs in the JIT and in an executable" {
     const path = try std.fs.path.join(a, &.{ dir, "bound" });
     defer a.free(path);
     try (@import("executable.zig").Image{ .aarch64_macos = code }).write(a, t.io, path, id, "bound");
-    const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
+    const result = try process.run(a, t.io, .{ .argv = &.{path} });
     defer a.free(result.stdout);
     defer a.free(result.stderr);
-    try t.expectEqual(std.process.Child.Term{ .exited = 339 % 256 }, result.term);
+    try t.expectEqual(process.Child.Term{ .exited = 339 % 256 }, result.term);
 }
 
 test "rust.code executables name the sections and functions of the program" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var m: ssa.Module = .{};
     defer m.deinit(a);
-    const list = try m.reserveSection(a, .{ .segment = "__DATA", .name = "__list", .kind = .literal_pointers, .global = true, .at = 0, .len = 8, .alignment = 8 });
-    const words = try m.reserveSection(a, .{ .segment = "__TEXT", .name = "__words", .global = false, .at = 0, .len = 5, .alignment = 16 });
-    _ = try m.reserveSection(a, .{ .segment = "__DATA", .name = "__none", .global = true, .at = 0, .len = 0, .alignment = 16 });
+    const list = try m.reserveSection(a, .{
+        .segment = "__DATA",
+        .name = "__list",
+        .kind = .literal_pointers,
+        .global = true,
+        .at = 0,
+        .len = 8,
+        .alignment = 8,
+    });
+    const words = try m.reserveSection(a, .{
+        .segment = "__TEXT",
+        .name = "__words",
+        .global = false,
+        .at = 0,
+        .len = 5,
+        .alignment = 16,
+    });
+    _ = try m.reserveSection(a, .{
+        .segment = "__DATA",
+        .name = "__none",
+        .global = true,
+        .at = 0,
+        .len = 0,
+        .alignment = 16,
+    });
     @memcpy(m.globals.items[list..][0..8], "in order");
     @memcpy(m.rodata.items[words..][0..5], "words");
     _ = try m.addGlobal(a, "behind", 1);
@@ -909,25 +1104,35 @@ test "rust.code executables name the sections and functions of the program" {
     code.names = &.{"start_of_all"};
     const image = try @import("macho.zig").emitExecutable(a, &code, id, "named");
     defer a.free(image);
-    const header = std.mem.bytesToValue(std.macho.mach_header_64, image[0..32]);
-    var commands = try std.macho.LoadCommandIterator.init(&header, image[32..]);
+    const header = mem.bytesToValue(macho.mach_header_64, image[0..32]);
+    var commands = try macho.LoadCommandIterator.init(&header, image[32..]);
     var found: usize = 0;
     var text: u64 = 0;
     while (try commands.next()) |command| {
-        if (command.cast(std.macho.symtab_command)) |table| if (command.hdr.cmd == .SYMTAB) {
-            try t.expectEqual(1, table.nsyms);
-            const row = std.mem.bytesToValue(std.macho.nlist_64, image[table.symoff..][0..16]);
-            try t.expectEqual(text, row.n_value);
-            try t.expectEqualStrings("_start_of_all", std.mem.sliceTo(image[table.stroff + row.n_strx ..], 0));
-        };
+        if (command.cast(macho.symtab_command)) |table| {
+            if (command.hdr.cmd == .SYMTAB) {
+                try t.expectEqual(1, table.nsyms);
+                const row = mem.bytesToValue(macho.nlist_64, image[table.symoff..][0..16]);
+                try t.expectEqual(text, row.n_value);
+                try t.expectEqualStrings("_start_of_all", mem.sliceTo(image[table.stroff + row.n_strx ..], 0));
+            }
+        }
         if (command.hdr.cmd != .SEGMENT_64) continue;
-        for (command.getSections()) |s| if (std.mem.eql(u8, s.sectName(), "__text")) {
-            text = s.addr;
-        };
+        for (command.getSections()) |s| {
+            if (mem.eql(u8, s.sectName(), "__text")) {
+                text = s.addr;
+            }
+        }
         for (command.getSections()) |s| {
             const bytes = if (s.offset == 0) "" else image[s.offset..][0..@intCast(s.size)];
-            const wanted: struct { []const u8, []const u8, u32 } = if (std.mem.eql(u8, s.sectName(), "__list")) .{ "__DATA", "in order", 5 } else if (std.mem.eql(u8, s.sectName(), "__words")) .{ "__TEXT", "words", 0 } else if (std.mem.eql(u8, s.sectName(), "__data")) .{ "__DATA", "behind", 0 } else {
-                try t.expect(!std.mem.eql(u8, s.sectName(), "__none"));
+            const wanted: struct { []const u8, []const u8, u32 } = if (mem.eql(u8, s.sectName(), "__list"))
+                .{ "__DATA", "in order", 5 }
+            else if (mem.eql(u8, s.sectName(), "__words"))
+                .{ "__TEXT", "words", 0 }
+            else if (mem.eql(u8, s.sectName(), "__data"))
+                .{ "__DATA", "behind", 0 }
+            else {
+                try t.expect(!mem.eql(u8, s.sectName(), "__none"));
                 continue;
             };
             found += 1;
@@ -940,34 +1145,50 @@ test "rust.code executables name the sections and functions of the program" {
 
     // Linux has no segments, and its sections with a name can be written to.
     code.sections[1].deinit(a);
-    @constCast(code.sections)[1] = try (ssa.Section{ .name = "", .global = true, .at = 0, .len = 0, .alignment = 1 }).owned(a);
+    @constCast(code.sections)[1] = try (ssa.Section{
+        .name = "",
+        .global = true,
+        .at = 0,
+        .len = 0,
+        .alignment = 1,
+    }).owned(a);
     const linux = try @import("elf64.zig").emitExecutable(a, .{ .aarch64 = &code }, id);
     defer a.free(linux);
     const elf = std.elf;
-    const top = std.mem.bytesToValue(elf.Elf64_Ehdr, linux[0..64]);
-    const rows = std.mem.bytesAsSlice(elf.Elf64_Shdr, linux[@intCast(top.e_shoff)..][0 .. @as(usize, top.e_shnum) * 64]);
+    const top = mem.bytesToValue(elf.Elf64_Ehdr, linux[0..64]);
+    const rows = mem.bytesAsSlice(elf.Elf64_Shdr, linux[@intCast(top.e_shoff)..][0 .. @as(usize, top.e_shnum) * 64]);
     const names = linux[@intCast(rows[top.e_shstrndx].sh_offset)..];
     found = 0;
     for (rows) |s| {
-        const name = std.mem.sliceTo(names[s.sh_name..], 0);
-        const wanted = if (std.mem.eql(u8, name, "__list")) "in order" else if (std.mem.eql(u8, name, ".data")) "behind" else continue;
+        const name = mem.sliceTo(names[s.sh_name..], 0);
+        const wanted = if (mem.eql(u8, name, "__list"))
+            "in order"
+        else if (mem.eql(u8, name, ".data"))
+            "behind"
+        else
+            continue;
         found += 1;
         try t.expectStringEndsWith(linux[@intCast(s.sh_offset)..][0..@intCast(s.sh_size)], wanted);
         try t.expectEqual(0, s.sh_addr % s.sh_addralign);
     }
     try t.expectEqual(2, found);
-    for (rows) |s| if (s.sh_type == elf.SHT_SYMTAB) {
-        const row = std.mem.bytesToValue(elf.Elf64_Sym, linux[@intCast(s.sh_offset + 24)..][0..24]);
-        const code_row = rows[row.st_shndx];
-        try t.expectEqualStrings("start_of_all", std.mem.sliceTo(linux[@intCast(rows[s.sh_link].sh_offset + row.st_name)..], 0));
-        try t.expectEqual([2]u64{ code_row.sh_addr, code_row.sh_size }, .{ row.st_value, row.st_size });
-        found += 1;
-    };
+    for (rows) |s| {
+        if (s.sh_type == elf.SHT_SYMTAB) {
+            const row = mem.bytesToValue(elf.Elf64_Sym, linux[@intCast(s.sh_offset + 24)..][0..24]);
+            const code_row = rows[row.st_shndx];
+            try t.expectEqualStrings(
+                "start_of_all",
+                mem.sliceTo(linux[@intCast(rows[s.sh_link].sh_offset + row.st_name)..], 0),
+            );
+            try t.expectEqual([2]u64{ code_row.sh_addr, code_row.sh_size }, .{ row.st_value, row.st_size });
+            found += 1;
+        }
+    }
     try t.expectEqual(3, found);
 }
 
 test "rust.code an executable has the program's own segments and more headers than a page holds" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     const S = *const fn () callconv(.c) u64;
     for ([_]bool{ false, true }) |imports| {
@@ -978,13 +1199,29 @@ test "rust.code an executable has the program's own segments and more headers th
         var at: [count]u32 = undefined;
         for (&at, 0..) |*x, i| {
             if (i % (count / 2) == 0) try m.startSegment(a);
-            x.* = try m.reserveSection(a, .{ .segment = if (i < count / 2) ".one" else ".two", .name = try std.fmt.bufPrint(&name, "n.{d}", .{i}), .global = true, .at = 0, .len = 8, .alignment = 8 });
+            x.* = try m.reserveSection(a, .{
+                .segment = if (i < count / 2) ".one" else ".two",
+                .name = try std.fmt.bufPrint(&name, "n.{d}", .{i}),
+                .global = true,
+                .at = 0,
+                .len = 8,
+                .alignment = 8,
+            });
         }
         try m.startSegment(a);
-        const named_at = try m.reserveSection(a, .{ .segment = "__DATA", .name = "__list", .global = true, .at = 0, .len = 8, .alignment = 8 });
+        const named_at = try m.reserveSection(a, .{
+            .segment = "__DATA",
+            .name = "__list",
+            .global = true,
+            .at = 0,
+            .len = 8,
+            .alignment = 8,
+        });
         // Each word holds the next one's address, and the last one a number.
-        for (at, 0..) |x, i| try m.addDataPointer(a, .{ .at = x, .target = .{ .global = if (i + 1 < count) at[i + 1] else named_at } });
-        std.mem.writeInt(u64, m.globals.items[named_at..][0..8], 42, .little);
+        for (at, 0..) |x, i| {
+            try m.addDataPointer(a, .{ .at = x, .target = .{ .global = if (i + 1 < count) at[i + 1] else named_at } });
+        }
+        mem.writeInt(u64, m.globals.items[named_at..][0..8], 42, .little);
         var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
@@ -998,14 +1235,14 @@ test "rust.code an executable has the program's own segments and more headers th
         defer code.deinit(a);
         const image = try @import("macho.zig").emitExecutable(a, &code, id, "segments");
         defer a.free(image);
-        const header = std.mem.bytesToValue(std.macho.mach_header_64, image[0..32]);
+        const header = mem.bytesToValue(macho.mach_header_64, image[0..32]);
         try t.expect(header.sizeofcmds > 4 * CS_PAGE_SIZE);
-        var commands = try std.macho.LoadCommandIterator.init(&header, image[32..]);
+        var commands = try macho.LoadCommandIterator.init(&header, image[32..]);
         const wanted = [_][]const u8{ "__PAGEZERO", "__TEXT", "__DATA_CONST", ".one", ".two", "__DATA", "__LINKEDIT" };
         var found: usize = 0;
         while (try commands.next()) |command| {
             if (command.hdr.cmd != .SEGMENT_64) continue;
-            try t.expectEqualStrings(wanted[found], command.cast(std.macho.segment_command_64).?.segName());
+            try t.expectEqualStrings(wanted[found], command.cast(macho.segment_command_64).?.segName());
             for (command.getSections()) |s| try t.expectEqualStrings(wanted[found], s.segName());
             found += 1;
         }
@@ -1022,12 +1259,15 @@ test "rust.code an executable has the program's own segments and more headers th
         const path = try std.fs.path.join(a, &.{ dir, "segments" });
         defer a.free(path);
         try (@import("executable.zig").Image{ .aarch64_macos = code }).write(a, t.io, path, id, "segments");
-        for ([_][]const []const u8{ &.{path}, &.{ "/usr/bin/codesign", "--verify", "--strict", path } }, [_]u8{ 42, 0 }) |argv, status| {
-            const result = try std.process.run(a, t.io, .{ .argv = argv });
+        for ([_][]const []const u8{
+            &.{path},
+            &.{ "/usr/bin/codesign", "--verify", "--strict", path },
+        }, [_]u8{ 42, 0 }) |argv, status| {
+            const result = try process.run(a, t.io, .{ .argv = argv });
             defer a.free(result.stdout);
             defer a.free(result.stderr);
             errdefer std.debug.print("{s}", .{result.stderr});
-            try t.expectEqual(std.process.Child.Term{ .exited = status }, result.term);
+            try t.expectEqual(process.Child.Term{ .exited = status }, result.term);
         }
     }
 }
@@ -1038,17 +1278,17 @@ test "rust.code Mach-O writer preserves field padding and the last aligned offse
     w.fixedName("__TEXT");
     w.paddedCString("dyld", alignUp32(5, 8));
     w.u16Le(0x1234);
-    try std.testing.expectEqual(buf.len, w.pos);
+    try testing.expectEqual(buf.len, w.pos);
     var expected: [26]u8 = @splat(0);
     @memcpy(expected[0..6], "__TEXT");
     @memcpy(expected[16..20], "dyld");
     @memcpy(expected[24..26], "\x34\x12");
-    try std.testing.expectEqualSlices(u8, &expected, &buf);
+    try testing.expectEqualSlices(u8, &expected, &buf);
 
-    const last32 = std.math.maxInt(u32) - 7;
-    const last64 = std.math.maxInt(u64) - 7;
-    try std.testing.expectEqual(last32, alignUp32(last32, 8));
-    try std.testing.expectEqual(last64, alignUp64(last64, 8));
-    try std.testing.expectEqual(@as(?u64, last64), alignUp64Checked(last64, 8));
-    try std.testing.expectEqual(null, alignUp64Checked(last64 + 1, 8));
+    const last32 = math.maxInt(u32) - 7;
+    const last64 = math.maxInt(u64) - 7;
+    try testing.expectEqual(last32, alignUp32(last32, 8));
+    try testing.expectEqual(last64, alignUp64(last64, 8));
+    try testing.expectEqual(@as(?u64, last64), alignUp64Checked(last64, 8));
+    try testing.expectEqual(null, alignUp64Checked(last64 + 1, 8));
 }

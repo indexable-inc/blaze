@@ -7,6 +7,7 @@ const images = @import("../../codegen/jit_image.zig");
 const jit = @import("../../codegen/jit.zig");
 const sfi = @import("../../codegen/sfi/in_daemon_sfi.zig");
 const sandbox_init = @import("../../fast/os_fast.zig").sandbox_init;
+const c = std.c;
 
 pub const Request = union(enum) {
     repl: images.Image,
@@ -41,7 +42,7 @@ pub fn encode(a: Allocator, request: Request) !Bytes {
 pub fn execute(a: Allocator, bytes: Bytes) !Result {
     if (comptime !sfi.supported) return error.UnsupportedPlatform;
     if (bytes.len < 1) return error.Corrupt;
-    _ = std.c.alarm(5);
+    _ = c.alarm(5);
     return switch (bytes[0]) {
         0 => repl(a, try images.decode(a, bytes[1..])),
         1 => envGuest(a, bytes[1..]),
@@ -79,13 +80,13 @@ const Capture = struct {
     failed: bool = false,
 
     fn drain(self: *Capture) void {
-        defer _ = std.c.close(self.fd);
+        defer _ = c.close(self.fd);
         var buf: [8192]u8 = undefined;
         while (true) {
-            const n = std.c.read(self.fd, &buf, buf.len);
+            const n = c.read(self.fd, &buf, buf.len);
             if (n == 0) return;
             if (n < 0) {
-                if (std.c.errno(n) == .INTR) continue;
+                if (c.errno(n) == .INTR) continue;
                 self.failed = true;
                 return;
             }
@@ -104,24 +105,24 @@ fn repl(a: Allocator, image: images.Image) !Result {
     const loaded = jit.JitArena.loadNamed(a, &image.compiled, null) catch return error.JitLoadFailed;
     const output = try a.alloc(u8, repl_limit);
     var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.OutputCaptureFailed;
+    if (c.pipe(&fds) != 0) return error.OutputCaptureFailed;
     // The CLI itself can start with stdin or stdout already closed.
     if (fds[0] < 2) {
-        const reader = std.c.fcntl(fds[0], std.c.F.DUPFD, @as(c_int, 4));
+        const reader = c.fcntl(fds[0], c.F.DUPFD, @as(c_int, 4));
         if (reader < 0) return error.OutputCaptureFailed;
-        _ = std.c.close(fds[0]);
+        _ = c.close(fds[0]);
         fds[0] = reader;
     }
     if (fds[1] != 1) {
-        if (std.c.dup2(fds[1], 1) < 0) return error.OutputCaptureFailed;
-        _ = std.c.close(fds[1]);
+        if (c.dup2(fds[1], 1) < 0) return error.OutputCaptureFailed;
+        _ = c.close(fds[1]);
     }
-    _ = std.c.close(0);
+    _ = c.close(0);
     var capture = Capture{ .fd = fds[0], .buffer = output };
     const thread = std.Thread.spawn(.{}, Capture.drain, .{&capture}) catch return error.OutputCaptureFailed;
     const value = blk: {
         defer thread.join();
-        defer _ = std.c.close(1);
+        defer _ = c.close(1);
         try restrict();
         break :blk loaded.call0(image.main) catch return error.JitExecutionFailed;
     };

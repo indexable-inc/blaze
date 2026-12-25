@@ -1,5 +1,5 @@
-//! What the form says of a loop is what its turns do. Random programs run in the interpreter, and each claim is compared with
-//! every turn. A claim that is wrong by one must be found.
+//! What the form says of a loop is what its turns do. Random programs run in the interpreter, and each claim is
+//! compared with every turn. A claim that is wrong by one must be found.
 const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const loop_form = @import("../loop_form.zig");
@@ -9,6 +9,7 @@ const Value = ssa.Interp.Value;
 const A = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const testing = std.testing;
 
 // By hand: what no run can show, that a claim is as strong as it should be
 
@@ -26,9 +27,11 @@ const Turn = struct {
     fn word(t: Turn, base: Id, more: u32) !Id {
         return t.b.load64(try t.b.gep(base, t.i, 8), more);
     }
+
     fn put(t: Turn, base: Id, more: u32, v: Id) !void {
         try t.b.store64(try t.b.gep(base, t.i, 8), v, more);
     }
+
     /// Goes on only where `cond` holds.
     fn insist(t: Turn, cond: Id) !void {
         const on = try t.b.createBlock();
@@ -66,7 +69,7 @@ fn formOf(a: A, turn: *const fn (Turn) anyerror!Id) !Form {
     f.* = try b.finish();
     const r = (try loop_form.Reader.init(a, f, &.{})).?;
     const heads = try r.heads();
-    try std.testing.expectEqual(1, heads.len);
+    try testing.expectEqual(1, heads.len);
     return r.form(heads[0]);
 }
 
@@ -76,54 +79,65 @@ const bodies = struct {
         try t.insist(try t.b.cmp(.cmp_ule, t.s, s));
         return s;
     }
+
     fn least(t: Turn) !Id {
         const v = try t.word(t.p, 0);
         return t.b.select(.u64, try t.b.cmp(.cmp_ult, v, t.s), v, t.s);
     }
+
     fn sometimes(t: Turn) !Id {
         const v = try t.word(t.p, 0);
         return t.b.select(.u64, try t.b.cmp(.cmp_ult, v, t.x), try t.b.add(t.s, v), t.s);
     }
+
     fn chain(t: Turn) !Id {
         return t.b.mul(try t.b.add(t.s, try t.word(t.p, 0)), t.x);
     }
+
     fn last(t: Turn) !Id {
         return t.word(t.p, 0);
     }
+
     fn other(t: Turn) !Id {
         try t.put(t.p, 0, try t.word(t.q, 0));
         return t.s;
     }
+
     fn up(t: Turn) !Id {
         try t.put(t.p, 8, try t.word(t.p, 0));
         return t.s;
     }
+
     fn down(t: Turn) !Id {
         try t.put(t.p, 0, try t.word(t.p, 8));
         return t.s;
     }
+
     fn found(t: Turn) !Id {
         try t.insist(try t.b.cmp(.cmp_ne, try t.word(t.p, 0), t.x));
         return t.s;
     }
+
     fn table(t: Turn) !Id {
         const k = try t.word(t.p, 0);
         try t.insist(try t.b.cmp(.cmp_ult, k, t.x));
         return t.b.add(t.s, try t.b.load64(try t.b.gep(t.q, k, 8), 0));
     }
+
     fn follows(t: Turn) !Id {
         return t.b.load64(t.s, 0);
     }
+
     fn atomic(t: Turn) !Id {
         return t.b.atomicLoad(.u64, t.p);
     }
 };
 
 test "the form names what a turn hands on, where it goes and what it asks" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const eq = std.testing.expectEqual;
+    const eq = testing.expectEqual;
     for ([_]struct { *const fn (Turn) anyerror!Id, loop_form.Carried.Kind }{
         .{ bodies.checkedSum, .add }, .{ bodies.least, .least }, .{ bodies.sometimes, .add },
         .{ bodies.chain, .chain },    .{ bodies.last, .last },   .{ bodies.follows, .chain },
@@ -146,21 +160,23 @@ test "the form names what a turn hands on, where it goes and what it asks" {
         } else return error.NoPair;
         try eq(case[1], p.how);
         try eq(case[2], p.turns);
-        try std.testing.expect(!p.within);
+        try testing.expect(!p.within);
     }
     const asks = loop_form.Exit.Asks;
     for ([_]struct { *const fn (Turn) anyerror!Id, asks }{
-        .{ bodies.checkedSum, .{ .overflow = true } }, .{ bodies.found, .{ .data = true } }, .{ bodies.table, .{ .data = true } },
+        .{ bodies.checkedSum, .{ .overflow = true } },
+        .{ bodies.found, .{ .data = true } },
+        .{ bodies.table, .{ .data = true } },
     }) |case| {
         const form = try formOf(a, case[0]);
         try eq(2, form.exits.len);
-        try std.testing.expect(form.exits[0].panics and !form.exits[1].panics);
+        try testing.expect(form.exits[0].panics and !form.exits[1].panics);
         try eq(case[1], form.exits[0].asks);
-        try std.testing.expect(form.exits[1].asks.onlyCount());
+        try testing.expect(form.exits[1].asks.onlyCount());
     }
     const looked = try formOf(a, bodies.table);
     try eq(loop_form.Access.How.scattered, looked.accesses[1].how);
-    try std.testing.expect(looked.accesses[1].below != null and looked.accesses[1].object != NONE);
+    try testing.expect(looked.accesses[1].below != null and looked.accesses[1].object != NONE);
     try eq(loop_form.Why.effect, (try formOf(a, bodies.atomic)).refused.?.why);
 }
 
@@ -205,19 +221,31 @@ const Follow = struct {
         };
     }
 
-    fn came(watch: *ssa.Interp.Watch, f: *const ssa.Function, values: []const Value, block: ssa.BlockId, from: ssa.BlockId) void {
+    fn came(
+        watch: *ssa.Interp.Watch,
+        f: *const ssa.Function,
+        values: []const Value,
+        block: ssa.BlockId,
+        from: ssa.BlockId,
+    ) void {
         const w: *Follow = @alignCast(@fieldParentPtr("watch", watch));
         for (w.loopsOf(f)) |*l| {
             if (block == l.form.head) {
                 if (from != NONE and l.form.has(from)) {
                     l.turn += 1;
-                    for (l.form.exits) |e| if (e.always and !l.seen.contains(e.from)) w.fault("a question that each turn asks");
-                    for (l.form.accesses) |x| if (x.always and !l.seen.contains(x.block)) w.fault("an access in each turn");
+                    for (l.form.exits) |e| {
+                        if (e.always and !l.seen.contains(e.from)) w.fault("a question that each turn asks");
+                    }
+                    for (l.form.accesses) |x| {
+                        if (x.always and !l.seen.contains(x.block)) w.fault("an access in each turn");
+                    }
                 } else {
                     l.turn = 0;
                     l.touched.clearRetainingCapacity();
                     l.first.clearRetainingCapacity();
-                    for (l.form.counters) |c| if (number(values[c.phi])) |x| l.first.put(w.a, c.phi, x) catch @panic("memory");
+                    for (l.form.counters) |c| {
+                        if (number(values[c.phi])) |x| l.first.put(w.a, c.phi, x) catch @panic("memory");
+                    }
                 }
                 l.seen.clearRetainingCapacity();
                 for (l.form.counters) |c| w.compare(l, values, c.phi);
@@ -242,7 +270,10 @@ const Follow = struct {
             const counts = for (l.form.counters) |c| {
                 if (c.phi == p.value) break true;
             } else false;
-            all +%= p.times *% if (counts) l.first.get(p.value) orelse return null else number(values[p.value]) orelse return null;
+            all +%= p.times *% if (counts)
+                l.first.get(p.value) orelse return null
+            else
+                number(values[p.value]) orelse return null;
         }
         return all;
     }
@@ -296,9 +327,11 @@ fn plant(form: *Form, lie: Lie) void {
         },
         .part => {
             var it = form.sums.valueIterator();
-            while (it.next()) |s| if (s.len != 0) {
-                s.parts[0].times +%= 1;
-            };
+            while (it.next()) |s| {
+                if (s.len != 0) {
+                    s.parts[0].times +%= 1;
+                }
+            }
         },
     }
 }
@@ -354,10 +387,10 @@ fn follow(comptime optimized: bool, comptime lie: Lie) type {
 }
 
 test "random programs do in each turn what the form says" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     inline for (.{ follow(false, .none), follow(true, .none) }) |T| {
         try random.each(a, 400, T.one);
-        try std.testing.expect(T.read > 40 and T.sums > 10_000 and T.pairs > 100);
+        try testing.expect(T.read > 40 and T.sums > 10_000 and T.pairs > 100);
     }
 }
 
@@ -383,9 +416,9 @@ const Witnesses = struct {
 
 test "a form that is wrong by one is found out" {
     inline for (Witnesses.lies) |lie| follow(false, lie).found = 0;
-    try random.until(std.testing.allocator, 400, Witnesses.one, Witnesses.complete);
+    try random.until(testing.allocator, 400, Witnesses.one, Witnesses.complete);
     inline for (Witnesses.lies) |lie| {
         errdefer std.debug.print("{t} was not found\n", .{lie});
-        try std.testing.expect(follow(false, lie).found != 0);
+        try testing.expect(follow(false, lie).found != 0);
     }
 }

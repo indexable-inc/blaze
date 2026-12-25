@@ -6,13 +6,31 @@ const opt = @import("ir/opt.zig");
 const oracle = @import("ladder/generated.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
-const Form = enum { narrow, signed, wrap, saturate, overflow, float, layout, drop, closure, generic, loop, vector, capability };
+const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
+const testing = std.testing;
+const Form = enum {
+    narrow,
+    signed,
+    wrap,
+    saturate,
+    overflow,
+    float,
+    layout,
+    drop,
+    closure,
+    generic,
+    loop,
+    vector,
+    capability,
+};
 const forms = std.enums.values(Form);
 const Step = struct {
     form: Form,
     operand: u32,
 
-    fn emit(step: Step, a: A, out: *std.ArrayList(u8), x: u32) !u32 {
+    fn emit(step: Step, a: A, out: *ArrayList(u8), x: u32) !u32 {
         const k = step.operand;
         try out.print(a, "let x={{let k={d}u32;", .{k});
         const expression: S = switch (step.form) {
@@ -51,7 +69,7 @@ const Step = struct {
     }
 };
 
-const header = mono.closure_fixture[0..std.mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+const header = mono.closure_fixture[0..mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\impl Duplicable for u32 {} impl Duplicable for bool {}
     \\#[lang="drop"] trait Drop{fn drop(&mut self);}
     \\#[lang="drop_glue"] fn glue<T>(_:&mut T){}
@@ -100,7 +118,10 @@ const Program = struct {
             const value = random.next();
             for (ends, forms) |end, form| {
                 if (ticket >= end) continue;
-                step.* = .{ .form = form, .operand = if (value & 1 == 0) edges[(value >> 1) % edges.len] else @truncate(value >> 1) };
+                step.* = .{
+                    .form = form,
+                    .operand = if (value & 1 == 0) edges[(value >> 1) % edges.len] else @truncate(value >> 1),
+                };
                 break;
             } else unreachable;
         }
@@ -113,10 +134,12 @@ const Program = struct {
     }
 
     fn render(p: *const Program, a: A, rustc: bool) !oracle.Case {
-        var out: std.ArrayList(u8) = .empty;
+        var out: ArrayList(u8) = .empty;
         try out.appendSlice(a, if (rustc) portable else header);
         if (p.has(.vector)) try out.appendSlice(a, vector);
-        if (p.has(.capability)) try out.appendSlice(a, "struct Mask(u32);fn apply(x:u32)->u32 using mask:&Mask{x^mask.0}");
+        if (p.has(.capability)) {
+            try out.appendSlice(a, "struct Mask(u32);fn apply(x:u32)->u32 using mask:&Mask{x^mask.0}");
+        }
         if (p.has(.generic)) try out.appendSlice(a, "fn id<T>(x:T)->T{x}");
         if (p.has(.layout)) try out.appendSlice(a, "enum E<T>{A(T),B(u32)}");
         if (p.has(.drop)) {
@@ -144,7 +167,10 @@ const Finding = struct {
     mismatch: Mismatch = .{},
 
     fn same(lhs: Finding, rhs: Finding) bool {
-        return lhs.stage == rhs.stage and lhs.cause == rhs.cause and std.mem.eql(u8, lhs.mismatch.pass, rhs.mismatch.pass) and std.mem.eql(u8, &lhs.fault, &rhs.fault);
+        return lhs.stage == rhs.stage and
+            lhs.cause == rhs.cause and
+            mem.eql(u8, lhs.mismatch.pass, rhs.mismatch.pass) and
+            mem.eql(u8, &lhs.fault, &rhs.fault);
     }
 };
 
@@ -158,12 +184,15 @@ fn execute(a: A, module: *const Module, row: oracle.Case, finding: *Finding) !vo
 }
 
 fn compare(p: *const Program, finding: *Finding) !void {
-    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var memory = heap.ArenaAllocator.init(heap.page_allocator);
     defer memory.deinit();
     const row = try p.render(memory.allocator(), false);
     const a = memory.allocator();
     const edition: @import("rust/ids.zig").Edition = if (p.has(.capability)) .blaze else .rust2024;
-    var product: mono.Product = .{ .roots = &.{.{ .name = "checksum", .signature = .{ .uniform = .{ .scalar = .u32, .arity = 1 } } }} };
+    var product: mono.Product = .{ .roots = &.{.{
+        .name = "checksum",
+        .signature = .{ .uniform = .{ .scalar = .u32, .arity = 1 } },
+    }} };
     @import("rust/compile.zig").singleEdition(a, row.source, null, &product, edition) catch |err| {
         if (product.fault) |fault| {
             const len = @min(fault.len, finding.fault.len);
@@ -181,9 +210,9 @@ fn compare(p: *const Program, finding: *Finding) !void {
             .size => .size,
             .speed => .speed,
         };
-        var phase = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var phase = heap.ArenaAllocator.init(heap.page_allocator);
         defer phase.deinit();
-        const view = try native.optimized(phase.allocator(), std.heap.page_allocator, &product.module, goal);
+        const view = try native.optimized(phase.allocator(), heap.page_allocator, &product.module, goal);
         try execute(phase.allocator(), &view, row, finding);
     }
     for (std.enums.values(opt.OptLevel)) |level| {
@@ -191,7 +220,7 @@ fn compare(p: *const Program, finding: *Finding) !void {
             .dev => .dev,
             .release => .release,
         };
-        var phase = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var phase = heap.ArenaAllocator.init(heap.page_allocator);
         defer phase.deinit();
         const scratch = phase.allocator();
         var view = product.module;
@@ -229,14 +258,20 @@ fn report(original: Program, first: Finding) !void {
         p = candidate;
         finding = next;
     }
-    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var memory = heap.ArenaAllocator.init(heap.page_allocator);
     defer memory.deinit();
     const row = try p.render(memory.allocator(), false);
-    if (finding.mismatch.pass.len != 0) std.debug.print("after {s} SSA returned {d}\n", .{ finding.mismatch.pass, finding.mismatch.actual });
-    std.debug.print("seed {d} stage {t} cause {t} {s} input {d} expected {d} last native {d}\n{s}\n", .{ p.seed, finding.stage, finding.cause, std.mem.sliceTo(&finding.fault, 0), p.input, row.expected, finding.actual, row.source });
+    if (finding.mismatch.pass.len != 0) {
+        std.debug.print("after {s} SSA returned {d}\n", .{ finding.mismatch.pass, finding.mismatch.actual });
+    }
+    std.debug.print("seed {d} stage {t} cause {t} {s} input {d} expected {d} last native {d}\n{s}\n", .{
+        p.seed,                         finding.stage, finding.cause,
+        mem.sliceTo(&finding.fault, 0), p.input,       row.expected,
+        finding.actual,                 row.source,
+    });
 }
 
-fn one(_: void, smith: *std.testing.Smith) !void {
+fn one(_: void, smith: *testing.Smith) !void {
     const p = Program.draw(smith.value(u64));
     if (inspect(&p)) |finding| {
         try report(p, finding);
@@ -245,7 +280,7 @@ fn one(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "swarm typed checksums" {
-    try std.testing.fuzz({}, one, .{
+    try testing.fuzz({}, one, .{
         .corpus = &.{
             "abcdefgh",
             "\xff\xff\xff\xff\xff\xff\xff\xff",
@@ -258,18 +293,18 @@ test "swarm typed checksums" {
 }
 
 test "generated program campaign" {
-    const t = std.testing;
+    const t = testing;
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const replay = t.environ.getPosix("BLAZE_SWARM_SEED");
     const run = t.environ.getPosix("GITHUB_RUN_ID");
     const reference = t.environ.getPosix("BLAZE_ORACLE") != null and @import("builtin").os.tag == .macos;
     if (replay == null and run == null and !reference) return error.SkipZigTest;
     var random = std.Random.SplitMix64.init(try std.fmt.parseInt(u64, run orelse "0", 10));
-    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var memory = heap.ArenaAllocator.init(heap.page_allocator);
     defer memory.deinit();
     const a = memory.allocator();
-    var rows: std.ArrayList(oracle.Case) = .empty;
-    var groups: std.ArrayList(Finding) = .empty;
+    var rows: ArrayList(oracle.Case) = .empty;
+    var groups: ArrayList(Finding) = .empty;
     var refused: usize = 0;
     const count: usize = if (replay != null) 1 else 256;
     for (0..count) |_| {
@@ -285,14 +320,23 @@ test "generated program campaign" {
             try report(p, finding);
         }
     }
-    if (groups.items.len > 0) std.debug.print("{d} causes, {d}/{d} valid programs refused\n", .{ groups.items.len, refused, count });
+    if (groups.items.len > 0) {
+        std.debug.print("{d} causes, {d}/{d} valid programs refused\n", .{ groups.items.len, refused, count });
+    }
     if (rows.items.len != 0) try oracle.compare(a, t.io, rows.items);
     try t.expectEqual(0, groups.items.len);
 }
 
 /// Check a u32 -> u32 entry at index zero. A path can become interpretable
 /// after inlining or promotion even if lowering used memory or opaque calls.
-pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: opt.OptLevel, input: u32, expected: u32, mismatch: *Mismatch) !opt.OptStats {
+pub fn comparePasses(
+    a: A,
+    module: *ssa.Module,
+    level: opt.OptLevel,
+    input: u32,
+    expected: u32,
+    mismatch: *Mismatch,
+) !opt.OptStats {
     const check: Comparison = .{ .module = module, .input = input, .expected = expected, .mismatch = mismatch };
     try Comparison.after(&check, "lowering");
     const traces = try a.alloc(@import("ir/explain.zig").Trace, module.functions.items.len + native.extra_symbols);
@@ -303,7 +347,11 @@ pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: opt.OptLe
     std.debug.assert(module.traces == null);
     module.traces = traces;
     defer module.traces = null;
-    const stats = try opt.optimizeModuleWithOptions(a, module, .{ .level = level, .jobs = 1, .vectors = @import("codegen/executable.zig").host_vectors });
+    const stats = try opt.optimizeModuleWithOptions(a, module, .{
+        .level = level,
+        .jobs = 1,
+        .vectors = @import("codegen/executable.zig").host_vectors,
+    });
     // Replay entry snapshots against the final callees, including new specializations.
     const entry = &module.functions.items[0];
     const final = entry.*;
@@ -320,7 +368,7 @@ pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: opt.OptLe
     return stats;
 }
 
-pub const Mismatch = struct { pass: []const u8 = "", actual: u32 = 0 };
+pub const Mismatch = struct { pass: S = "", actual: u32 = 0 };
 
 const Comparison = struct {
     module: *const ssa.Module,
@@ -329,7 +377,7 @@ const Comparison = struct {
     mismatch: *Mismatch,
 
     /// What the interpreter cannot follow says nothing.
-    fn after(self: *const Comparison, name: []const u8) error{PassMismatch}!void {
+    fn after(self: *const Comparison, name: S) error{PassMismatch}!void {
         const result = self.run(4096) catch |err| if (err == error.Trap) null else return;
         const checksum: ?u32 = if (result) |word| @truncate(word) else null;
         if (checksum == self.expected) return;
@@ -338,7 +386,7 @@ const Comparison = struct {
     }
 
     fn run(self: *const Comparison, fuel: u32) ssa.Interp.Error!u64 {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = heap.ArenaAllocator.init(heap.page_allocator);
         defer arena.deinit();
         var machine = ssa.Interp.init(arena.allocator(), self.module, .{ .fuel = fuel });
         return (try machine.call(0, &.{.{ .word = self.input }})).bits();
@@ -346,7 +394,7 @@ const Comparison = struct {
 };
 
 test "compare passes follows a call before inlining and observes the same sum after" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: ssa.Module = .{};
     defer module.deinit(a);
     for (0..2) |id| {
@@ -361,10 +409,10 @@ test "compare passes follows a call before inlining and observes the same sum af
     }
     var mismatch: Mismatch = .{};
     const check: Comparison = .{ .module = &module, .input = 35, .expected = 42, .mismatch = &mismatch };
-    try std.testing.expectError(error.Unknown, check.run(1));
-    try std.testing.expectEqual(42, try check.run(128));
-    try std.testing.expectError(error.PassMismatch, comparePasses(a, &module, .release, check.input, 43, &mismatch));
-    try std.testing.expectEqualStrings("lowering", mismatch.pass);
+    try testing.expectError(error.Unknown, check.run(1));
+    try testing.expectEqual(42, try check.run(128));
+    try testing.expectError(error.PassMismatch, comparePasses(a, &module, .release, check.input, 43, &mismatch));
+    try testing.expectEqualStrings("lowering", mismatch.pass);
     _ = try comparePasses(a, &module, .release, check.input, check.expected, &mismatch);
-    try std.testing.expectEqual(42, try check.run(128));
+    try testing.expectEqual(42, try check.run(128));
 }

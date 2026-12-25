@@ -11,6 +11,7 @@ const commands = @import("../project/commands.zig");
 const Target = @import("../codegen/executable.zig").Target;
 const Crate = @import("../rust/names/crate.zig").Crate;
 const Worker = @import("../rust/session.zig").Database.Worker;
+const mem = std.mem;
 const Rows = std.ArrayList(tree.Entry);
 const Object = struct { name: S, path: S, sha256: Id };
 
@@ -30,7 +31,9 @@ const Stage = struct {
         if (!root and (try s.seen.getOrPut(s.a, id)).found_existing) return id;
         const name = try s.a.print("{s}{s}", .{ if (root) "root-" else "", cas.formatHex(id) });
         const path = try std.fs.path.join(s.a, &.{ s.dir, name });
-        try @import("../store/publication.zig").write(s.io, Io.Dir.cwd(), path, &.{ prefix, bytes }, .{ .kind = .private });
+        try @import("../store/publication.zig").write(s.io, Io.Dir.cwd(), path, &.{ prefix, bytes }, .{
+            .kind = .private,
+        });
         var sha = std.crypto.hash.sha2.Sha256.init(.{});
         sha.update(prefix);
         sha.update(bytes);
@@ -43,14 +46,14 @@ const Stage = struct {
     }
 
     fn less(_: void, x: tree.Entry, y: tree.Entry) bool {
-        return std.mem.lessThan(u8, x.name, y.name);
+        return mem.lessThan(u8, x.name, y.name);
     }
 
     fn folder(s: *Stage, rows: Rows, root: bool) !Id {
-        std.mem.sort(tree.Entry, rows.items, {}, less);
+        mem.sort(tree.Entry, rows.items, {}, less);
         var n: usize = 0;
         for (rows.items) |row| {
-            if (n != 0 and std.mem.eql(u8, rows.items[n - 1].name, row.name)) {
+            if (n != 0 and mem.eql(u8, rows.items[n - 1].name, row.name)) {
                 if (!cas.idEql(rows.items[n - 1].child, row.child)) return error.ConflictingStoreRows;
                 continue;
             }
@@ -99,7 +102,12 @@ const Build = struct {
                 if (p.node == .none) continue;
                 const view = c.view(p.buffer);
                 const starts = view.tokens.starts orelse continue;
-                const x = @import("../rust/names/extent.zig").of(a, c.ast(p.buffer), view, p.node) catch |err| switch (err) {
+                const x = @import("../rust/names/extent.zig").of(
+                    a,
+                    c.ast(p.buffer),
+                    view,
+                    p.node,
+                ) catch |err| switch (err) {
                     error.NotAnItem => continue,
                     error.ItemDoesNotParse, error.OutOfMemory => return err,
                 };
@@ -147,12 +155,18 @@ pub const usage = "blaze release [--stage DIR] [TARGET ...]";
 
 pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 {
     const a = init.arena.allocator();
-    const stage_only = args.len >= 2 and std.mem.eql(u8, args[0], "--stage");
+    const stage_only = args.len >= 2 and mem.eql(u8, args[0], "--stage");
     const targets = if (stage_only) args[2..] else args;
     var selected: std.EnumSet(Target) = .empty;
     if (targets.len == 0) selected.insert(Target.host orelse return error.UnknownTarget);
-    for (targets) |word| selected.insert(Target.parse(word) orelse return @import("../fast/command.zig").diagnose("usage: " ++ usage, .{}));
-    const dir = if (stage_only) args[1] else init.environ_map.get("BLAZE_RELEASE_DIR") orelse return error.MissingReleaseDirectory;
+    for (targets) |word| {
+        selected.insert(Target.parse(word) orelse
+            return @import("../fast/command.zig").diagnose("usage: " ++ usage, .{}));
+    }
+    const dir = if (stage_only)
+        args[1]
+    else
+        init.environ_map.get("BLAZE_RELEASE_DIR") orelse return error.MissingReleaseDirectory;
     try Io.Dir.cwd().createDir(init.io, dir, .default_dir);
     var s: Stage = .{ .a = a, .io = init.io, .dir = dir };
     var roots: Rows = .empty;
@@ -163,7 +177,13 @@ pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Wr
         if (read != 0) return read;
         if (b.has_program) {
             var inventory: commands.Inventory = .{ .a = a, .stream = .{ .context = &b, .emit = Build.emit } };
-            const status = try commands.buildWith(init.io, .{ .target = target, .inventory = &inventory }, err, null, &b);
+            const status = try commands.buildWith(
+                init.io,
+                .{ .target = target, .inventory = &inventory },
+                err,
+                null,
+                &b,
+            );
             if (status != 0) return status;
             if (b.failed) return error.NativeExportFailed;
         } else {
@@ -204,7 +224,7 @@ test "repeated content is staged once and loss before the root cannot publish a 
         published: bool = false,
 
         fn put(p: *@This(), name: S, _: S, digest: Id) !void {
-            if (std.mem.startsWith(u8, name, "root-")) {
+            if (mem.startsWith(u8, name, "root-")) {
                 if (p.have == null) return error.MissingChild;
                 p.published = true;
             } else if (p.have) |old| {

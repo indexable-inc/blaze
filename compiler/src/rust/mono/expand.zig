@@ -13,6 +13,8 @@ const members = @import("../types/members.zig");
 const T = ty.Term;
 const E = hir.Expr;
 const List = std.ArrayList;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 
 /// Nodes one body may have after unrolling.
 const limit = 1 << 22;
@@ -26,7 +28,7 @@ pub const Body = struct {
 };
 
 /// Owner arguments followed by the loops' own parameters, unchanged.
-pub fn arguments(a: std.mem.Allocator, ts: ty.Types, args: T, base: u32, loops: u32) !T {
+pub fn arguments(a: Allocator, ts: ty.Types, args: T, base: u32, loops: u32) !T {
     const own = ts.items(args);
     if (own.len != base) return error.MemberArguments;
     const all = try a.alloc(ty.Arg, base + 2 * loops);
@@ -40,7 +42,7 @@ pub fn arguments(a: std.mem.Allocator, ts: ty.Types, args: T, base: u32, loops: 
 }
 
 /// Makes at most `most` copies, so that a caller can find the one with a fault.
-pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *const typed.Typed, base: u32, most: u32) !Body {
+pub fn unroll(queue: anytype, a: Allocator, h: *const hir.Body, t: *const typed.Typed, base: u32, most: u32) !Body {
     var u: Unroller = undefined;
     u.a = a;
     u.ts = queue.ts;
@@ -63,10 +65,17 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const payload = u.payloads.get(loop.domain);
         const borrowed = u.ts.tag(source) == .ref;
         const active = payload == null and borrowed and !loop.from_value;
-        const domain = if (payload) |p| p.domain else if (borrowed) try loop.borrowedDomain(u.ts, queue.q, u.ts.field(source, .ref, .ty)) else source;
+        const domain = if (payload) |p|
+            p.domain
+        else if (borrowed)
+            try loop.borrowedDomain(u.ts, queue.q, u.ts.field(source, .ref, .ty))
+        else
+            source;
         const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         if (queue.q.lang(.blaze_variants) == u.ts.field(domain, .adt, .def)) {
-            if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) return error.MemberContainer;
+            if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) {
+                return error.MemberContainer;
+            }
         } else if (try members.reflectable(u.ts, queue.q, all.container, h.owner) != true) return error.PrivateMember;
         if (hir.reflection(u.exprs.items[di]) != null) {
             // The domain is a query. No value of Fields or Variants is constructed.
@@ -141,7 +150,7 @@ fn number(value: u64) hir.Lit {
     return .{ .int = .{ .value = value, .suffix = .usize } };
 }
 
-fn metadata(a: std.mem.Allocator, queue: anytype, all: members.Members, step: *const Step, slot: hir.Metadata) !hir.Lit {
+fn metadata(a: Allocator, queue: anytype, all: members.Members, step: *const Step, slot: hir.Metadata) !hir.Lit {
     const q = queue.q;
     const index = step.field;
     switch (slot) {
@@ -223,18 +232,28 @@ const Step = struct {
     fn moved(id: u32, first: u32, last: u32, at: u32) u32 {
         return if (id >= first and id <= last) id - first + at else id;
     }
+
     fn shift(s: *const Step, e: E) E {
         const i = @backingInt(e);
-        return if (i < s.loop.last.expr) @fromBackingInt(moved(i, s.loop.first.expr, s.loop.last.expr, s.at.expr)) else e;
+        return if (i < s.loop.last.expr)
+            @fromBackingInt(moved(i, s.loop.first.expr, s.loop.last.expr, s.at.expr))
+        else
+            e;
     }
+
     fn shiftPat(s: *const Step, p: hir.Pat) hir.Pat {
         const i = @backingInt(p);
         return if (i < s.loop.last.pat) @fromBackingInt(moved(i, s.loop.first.pat, s.loop.last.pat, s.at.pat)) else p;
     }
+
     fn shiftLocal(s: *const Step, l: hir.Local) hir.Local {
         const i = @backingInt(l);
-        return if (i < s.loop.last.local) @fromBackingInt(moved(i, s.loop.first.local, s.loop.last.local, s.at.local)) else l;
+        return if (i < s.loop.last.local)
+            @fromBackingInt(moved(i, s.loop.first.local, s.loop.last.local, s.at.local))
+        else
+            l;
     }
+
     /// An end can equal the end of this loop.
     fn shiftMark(s: *const Step, m: hir.Unroll.Mark) hir.Unroll.Mark {
         return .{
@@ -246,7 +265,7 @@ const Step = struct {
 };
 
 const Unroller = struct {
-    a: std.mem.Allocator,
+    a: Allocator,
     ts: ty.Types,
     payloads: std.AutoHashMapUnmanaged(E, Payload),
     member_goals: List(typed.MemberGoal),
@@ -281,6 +300,7 @@ const Unroller = struct {
         try @field(u, column).appendSlice(u.a, items);
         return .{ .start = @intCast(start), .len = @intCast(items.len) };
     }
+
     fn node(u: *Unroller, origin: hir.Origin, n: hir.Node, t: T) !E {
         const id = u.exprs.items.len;
         if (id >= limit) return error.GapUnrolledSize;
@@ -293,12 +313,20 @@ const Unroller = struct {
     }
 
     /// Moves the rows about a loop's body out of a column that names its places.
-    fn take(u: *Unroller, comptime column: []const u8, loop: *const hir.Unroll) ![]const @typeInfo(@FieldType(@FieldType(Unroller, column), "items")).pointer.child {
+    fn take(
+        u: *Unroller,
+        comptime column: []const u8,
+        loop: *const hir.Unroll,
+    ) ![]const @typeInfo(@FieldType(@FieldType(Unroller, column), "items")).pointer.child {
         const list = &@field(u, column);
         var out: @TypeOf(list.*) = .empty;
         var kept: usize = 0;
         for (list.items) |row| {
-            const inside = if (comptime std.mem.eql(u8, column, "outlives") or std.mem.eql(u8, column, "member_goals")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
+            const inside = if (comptime mem.eql(u8, column, "outlives") or mem.eql(u8, column, "member_goals"))
+                loop.holds(row.at)
+            else if (comptime mem.eql(u8, column, "given"))
+                loop.holds(row.call)
+            else switch (row.on) {
                 inline .pat, .constructor => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
                 inline .expr, .args, .owner, .signature => |e| loop.holds(e),
             };
@@ -313,7 +341,15 @@ const Unroller = struct {
         return out.items;
     }
 
-    fn pattern(u: *Unroller, origin: hir.Origin, n: hir.PatNode, t: T, mode: typed.BindingMode, resolution: typed.Resolution, derefs: []const T) !hir.Pat {
+    fn pattern(
+        u: *Unroller,
+        origin: hir.Origin,
+        n: hir.PatNode,
+        t: T,
+        mode: typed.BindingMode,
+        resolution: typed.Resolution,
+        derefs: []const T,
+    ) !hir.Pat {
         const id = u.pats.items.len;
         if (id >= limit) return error.GapUnrolledSize;
         try u.pats.append(u.a, n);
@@ -327,7 +363,14 @@ const Unroller = struct {
 
     // Positional patterns use declaration order even for named fields. Matching
     // the reference once keeps every borrow under the discriminant test.
-    fn variantPattern(u: *Unroller, queue: anytype, origin: hir.Origin, source: T, all: members.Members, s: *Step) !hir.Pat {
+    fn variantPattern(
+        u: *Unroller,
+        queue: anytype,
+        origin: hir.Origin,
+        source: T,
+        all: members.Members,
+        s: *Step,
+    ) !hir.Pat {
         const v = all.kind.variants[s.field];
         const domain = try members.domainOf(u.ts, queue.q, s.to.value, false);
         const fields = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberVariant;
@@ -338,14 +381,31 @@ const Unroller = struct {
             const t = try queue.concrete(member.value, T.no_args);
             local.* = @fromBackingInt(@as(u32, @intCast(u.locals.items.len)));
             try u.locals.append(u.a, .{ .name = .empty, .origin = origin, .kind = .binding });
-            try u.local_ty.append(u.a, try u.ts.make(.{ .ref = .{ .ty = t, .region = .re_erased, .mutability = .not } }));
-            const pat = try u.pattern(origin, .{ .bind = .{ .local = local.*, .mode = .{}, .sub = .none } }, t, .{ .ref = .not }, .{ .local = local.* }, &.{});
+            try u.local_ty.append(
+                u.a,
+                try u.ts.make(.{ .ref = .{ .ty = t, .region = .re_erased, .mutability = .not } }),
+            );
+            const pat = try u.pattern(
+                origin,
+                .{ .bind = .{ .local = local.*, .mode = .{}, .sub = .none } },
+                t,
+                .{ .ref = .not },
+                .{ .local = local.* },
+                &.{},
+            );
             try u.extra.append(u.a, @backingInt(pat));
         }
         s.payload = .{ .domain = domain, .locals = locals };
         const path = try u.a.create(hir.Path);
         path.* = .{ .base = .{ .res = .{ .def = v.def } }, .args = &.{}, .rest = &.{} };
-        return u.pattern(origin, .{ .tuple_struct = .{ .path = path, .elems = .{ .start = @intCast(start), .len = @intCast(locals.len) } } }, all.container, .move, .{ .variant = s.field }, try u.a.dupe(T, &.{source}));
+        return u.pattern(
+            origin,
+            .{ .tuple_struct = .{ .path = path, .elems = .{ .start = @intCast(start), .len = @intCast(locals.len) } } },
+            all.container,
+            .move,
+            .{ .variant = s.field },
+            try u.a.dupe(T, &.{source}),
+        );
     }
 
     /// Returns the block of one iteration.
@@ -360,7 +420,11 @@ const Unroller = struct {
             u.resolution.items[@backingInt(e)] = .{ .local = l };
             break :blk e;
         } else try u.node(origin, .zero_sized, s.to.key);
-        s.at = .{ .expr = @intCast(u.exprs.items.len), .pat = @intCast(u.pats.items.len), .local = @intCast(u.locals.items.len) };
+        s.at = .{
+            .expr = @intCast(u.exprs.items.len),
+            .pat = @intCast(u.pats.items.len),
+            .local = @intCast(u.locals.items.len),
+        };
         for (first.local..last.local) |i| {
             try u.locals.append(u.a, u.locals.items[i]);
             try u.local_ty.append(u.a, try u.assign(&s, u.local_ty.items[i]));
@@ -384,8 +448,11 @@ const Unroller = struct {
             const moved: hir.Node = if (selected)
                 .{ .field = .{ .value = s.shift(n.member.value), .name = .empty } }
             else if (n == .field and resolution == .builtin and u.metadataBase(&s, n.field.value)) blk: {
-                const slot = std.meta.stringToEnum(hir.Metadata, queue.q.text(n.field.name)) orelse return error.MemberMetadata;
-                if (slot == .payload) break :blk .{ .borrow = .{ .raw = false, .mutability = .not, .value = s.shift(n.field.value) } };
+                const slot = std.meta.stringToEnum(hir.Metadata, queue.q.text(n.field.name)) orelse
+                    return error.MemberMetadata;
+                if (slot == .payload) {
+                    break :blk .{ .borrow = .{ .raw = false, .mutability = .not, .value = s.shift(n.field.value) } };
+                }
                 if (slot != .value) break :blk .{ .lit = try metadata(u.a, queue, all, &s, slot) };
                 const v = all.kind.variants[s.field];
                 if (v.shape != .unit) return error.MemberConstructor;
@@ -395,7 +462,10 @@ const Unroller = struct {
                 resolution = .{ .item = .{ .def = ctor, .args = u.ts.field(all.container, .adt, .args) } };
                 break :blk .{ .path = path };
             } else switch (n) {
-                .continue_ => |to| if (to == s.label) .{ .break_ = .{ .label = s.block, .value = .none } } else try u.move(&s, n),
+                .continue_ => |to| if (to == s.label)
+                    .{ .break_ = .{ .label = s.block, .value = .none } }
+                else
+                    try u.move(&s, n),
                 else => try u.move(&s, n),
             };
             const id = try u.node(u.expr_origins.items[i], moved, try u.assign(&s, u.expr_ty.items[i]));
@@ -406,13 +476,19 @@ const Unroller = struct {
             }
             u.adjust_at.items[@backingInt(id) + 1] = @intCast(u.adjusts.items.len);
         }
-        if (s.variant) |v| for (first.expr..last.expr) |i| {
-            if (!u.selects(&s, i)) continue;
-            const id = @backingInt(s.shift(@fromBackingInt(@intCast(i))));
-            const inner = u.exprs.items[id].field.value;
-            const payload = try u.node(u.expr_origins.items[i], .{ .downcast = .{ .value = inner, .variant = v.index } }, v.base);
-            u.exprs.items[id].field.value = payload;
-        };
+        if (s.variant) |v| {
+            for (first.expr..last.expr) |i| {
+                if (!u.selects(&s, i)) continue;
+                const id = @backingInt(s.shift(@fromBackingInt(@intCast(i))));
+                const inner = u.exprs.items[id].field.value;
+                const payload = try u.node(
+                    u.expr_origins.items[i],
+                    .{ .downcast = .{ .value = inner, .variant = v.index } },
+                    v.base,
+                );
+                u.exprs.items[id].field.value = payload;
+            }
+        }
         for (s.member_goals) |row| try u.member_goals.append(u.a, try u.move(&s, row));
         for (s.annotations) |row| try u.annotations.append(u.a, try u.move(&s, row));
         for (s.outlives) |row| try u.outlives.append(u.a, try u.move(&s, row));
@@ -421,7 +497,12 @@ const Unroller = struct {
             .{ .let = .{ .pat = s.shiftPat(s.loop.pat), .ty = .none, .init = .of(value), .else_ = .none } },
             .{ .expr = .{ .value = s.shift(s.loop.body), .semi = true } },
         });
-        u.exprs.items[@backingInt(s.block)] = .{ .block = .{ .stmts = stmts, .tail = .none, .is_unsafe = false, .labelled = true } };
+        u.exprs.items[@backingInt(s.block)] = .{ .block = .{
+            .stmts = stmts,
+            .tail = .none,
+            .is_unsafe = false,
+            .labelled = true,
+        } };
         return s.block;
     }
 
@@ -459,7 +540,15 @@ const Unroller = struct {
                 } else if (!v.from_value and u.ts.tag(d) == .ref and u.ts.field(d, .ref, .ty) == s.own.key) {
                     try u.payloads.put(u.a, s.shift(v.domain), s.payload orelse return error.MemberVariant);
                 }
-                out.* = .{ .from_value = v.from_value, .index = v.index, .pat = s.shiftPat(v.pat), .domain = s.shift(v.domain), .body = s.shift(v.body), .first = s.shiftMark(v.first), .last = s.shiftMark(v.last) };
+                out.* = .{
+                    .from_value = v.from_value,
+                    .index = v.index,
+                    .pat = s.shiftPat(v.pat),
+                    .domain = s.shift(v.domain),
+                    .body = s.shift(v.body),
+                    .first = s.shiftMark(v.first),
+                    .last = s.shiftMark(v.last),
+                };
                 return out;
             },
             *const hir.Format => {
@@ -470,7 +559,7 @@ const Unroller = struct {
                 return out;
             },
             // What a path means is in `resolution`.
-            *const hir.Path, ?*const hir.Path.Args, hir.TyNode, hir.Opt(hir.TyNode), @import("../ids.zig").Def => return v,
+            *const hir.Path, ?*const hir.Path.Args, hir.TyNode, hir.Opt(hir.TyNode), ids.Def => return v,
             hir.Range(E), hir.Range(hir.Pat) => {
                 const start = u.extra.items.len;
                 for (0..v.len) |i| {
@@ -488,9 +577,10 @@ const Unroller = struct {
         }
         var out = v;
         switch (@typeInfo(V)) {
-            .@"struct" => |info| if (info.layout != .@"packed" and !@hasDecl(V, "Item")) inline for (comptime std.meta.fieldNames(V)) |name| {
-                @field(out, name) = try u.move(s, @field(v, name));
-            },
+            .@"struct" => |info| if (info.layout != .@"packed" and !@hasDecl(V, "Item"))
+                inline for (comptime std.meta.fieldNames(V)) |name| {
+                    @field(out, name) = try u.move(s, @field(v, name));
+                },
             .@"union" => switch (v) {
                 inline else => |payload, tag| {
                     if (V == hir.Node and tag == .const_block) return error.GapMemberConst;
@@ -502,6 +592,7 @@ const Unroller = struct {
         }
         return out;
     }
+
     fn rows(u: *Unroller, s: *const Step, v: anytype, comptime column: []const u8) !@TypeOf(v) {
         const start = @field(u, column).items.len;
         for (0..v.len) |i| try @field(u, column).append(u.a, try u.move(s, @field(u, column).items[v.start + i]));
@@ -515,7 +606,9 @@ const Unroller = struct {
         @memset(u.exprs.items[first.expr..last.expr], .err);
         @memset(u.expr_ty.items[first.expr..last.expr], T.unit);
         @memset(u.resolution.items[first.expr..last.expr], .builtin);
-        for (u.adjusts.items[u.adjust_at.items[first.expr]..u.adjust_at.items[last.expr]]) |*adj| adj.* = .{ .kind = .never_to_any, .target = T.unit };
+        for (u.adjusts.items[u.adjust_at.items[first.expr]..u.adjust_at.items[last.expr]]) |*adj| {
+            adj.* = .{ .kind = .never_to_any, .target = T.unit };
+        }
         @memset(u.pats.items[first.pat..last.pat], .err);
         @memset(u.pat_ty.items[first.pat..last.pat], T.unit);
         @memset(u.pat_resolution.items[first.pat..last.pat], .builtin);
@@ -525,9 +618,14 @@ const Unroller = struct {
 };
 
 comptime {
-    // A new column must be copied too, or named here as one that is not. The conditions of a contract and the bounds of its parameters are outside every
-    // loop, and unrolling only adds rows.
-    const skipped = .{ "owner", "input_bounds", "output_limit", "ty_nodes", "params", "value", "contracts", "befores", "unrolled", "edition", "foreign", "capabilities", "passes", "args", "closures", "opaque_defs", "faults", "fields", "label_indices" };
+    // A new column must be copied too, or named here as one that is not. The conditions of a contract and the bounds of
+    // its parameters are outside every loop, and unrolling only adds rows.
+    const skipped = .{
+        "owner",         "input_bounds", "output_limit", "ty_nodes",    "params",  "value",
+        "contracts",     "befores",      "unrolled",     "edition",     "foreign", "capabilities",
+        "passes",        "args",         "closures",     "opaque_defs", "faults",  "fields",
+        "label_indices",
+    };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};
@@ -535,9 +633,11 @@ comptime {
         for (skipped) |n| names = names ++ .{n};
         break :blk names;
     };
-    for (.{ hir.Body, typed.Typed }) |V| for (std.meta.fieldNames(V)) |name| {
-        for (known) |k| {
-            if (std.mem.eql(u8, k, name)) break;
-        } else @compileError("unrolling drops the column " ++ name);
-    };
+    for (.{ hir.Body, typed.Typed }) |V| {
+        for (std.meta.fieldNames(V)) |name| {
+            for (known) |k| {
+                if (mem.eql(u8, k, name)) break;
+            } else @compileError("unrolling drops the column " ++ name);
+        }
+    }
 }

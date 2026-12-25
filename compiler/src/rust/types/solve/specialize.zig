@@ -20,11 +20,13 @@ pub const Pair = struct {
     /// Whether this comparison is already in progress. Then the two have no order.
     pub fn asked(p: *const Pair) bool {
         var up = p.above;
-        while (up) |x| : (up = x.above) if (x.child == p.child and x.parent == p.parent) {
-            var between = p.above.?;
-            while (between != x) : (between = between.above.?) between.cut = true;
-            return true;
-        };
+        while (up) |x| : (up = x.above) {
+            if (x.child == p.child and x.parent == p.parent) {
+                var between = p.above.?;
+                while (between != x) : (between = between.above.?) between.cut = true;
+                return true;
+            }
+        }
         return false;
     }
 };
@@ -101,7 +103,15 @@ fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, par
     for (aliases.items) |o| {
         const k = ts.get(o.alias);
         if (k != .alias or k.alias.kind != .projection) return .unknown;
-        try goals.append(a, try ts.make(.{ .is_projection = .{ .regions = 0, .def = k.alias.def, .args = k.alias.args, .term = .of(.ty, o.target) } }));
+        try goals.append(
+            a,
+            try ts.make(.{ .is_projection = .{
+                .regions = 0,
+                .def = k.alias.def,
+                .args = k.alias.args,
+                .term = .of(.ty, o.target),
+            } }),
+        );
     }
     var duties: std.ArrayList(ty.Term) = .empty;
     defer duties.deinit(a);
@@ -126,6 +136,8 @@ fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, par
         open = open[0..left];
     }
     if (ts.flags(try table.resolve(vars)).has_infer) return .unknown;
-    for (duties.items) |duty| if (std.mem.indexOfScalar(ty.Term, facts, try table.resolve(duty)) == null) return .unknown;
+    for (duties.items) |duty| {
+        if (std.mem.indexOfScalar(ty.Term, facts, try table.resolve(duty)) == null) return .unknown;
+    }
     return .yes;
 }

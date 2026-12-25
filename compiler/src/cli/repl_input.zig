@@ -4,6 +4,10 @@ const lexer = @import("../rust/syntax/lexer.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
+const posix = std.posix;
 const limit = 1 << 20;
 
 pub const Input = struct {
@@ -26,26 +30,26 @@ pub const Input = struct {
         const history = if (self.history) |*h| h else return readCell(a, r, null);
         if (@import("builtin").os.tag == .windows) return error.GapWindowsReplTerminal;
         const fd = Io.File.stdin().handle;
-        const old = try std.posix.tcgetattr(fd);
+        const old = try posix.tcgetattr(fd);
         var mode = old;
         mode.lflag.ICANON = false;
         mode.lflag.ECHO = false;
         mode.lflag.ISIG = false;
         mode.iflag.IXON = false;
-        mode.cc[@backingInt(std.posix.V.MIN)] = 1;
-        mode.cc[@backingInt(std.posix.V.TIME)] = 0;
+        mode.cc[@backingInt(posix.V.MIN)] = 1;
+        mode.cc[@backingInt(posix.V.TIME)] = 0;
         var buf: [4096]u8 = undefined;
         var out = Io.File.stderr().writerStreaming(self.io, &buf);
-        try std.posix.tcsetattr(fd, .NOW, mode);
+        try posix.tcsetattr(fd, .NOW, mode);
         const result = readCell(a, r, .{ .history = history, .w = &out.interface, .io = self.io });
-        try std.posix.tcsetattr(fd, .NOW, old);
+        try posix.tcsetattr(fd, .NOW, old);
         return result;
     }
 };
 
 const History = struct {
     a: A,
-    lines: std.ArrayList(S) = .empty,
+    lines: ArrayList(S) = .empty,
 };
 
 const Terminal = struct {
@@ -53,24 +57,28 @@ const Terminal = struct {
     io: Io,
     w: *Io.Writer,
 
-    fn complete(t: Terminal, a: A, line: *std.ArrayList(u8), room: usize) !void {
+    fn complete(t: Terminal, a: A, line: *ArrayList(u8), room: usize) !void {
         const prefix = line.items;
-        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var scratch = heap.ArenaAllocator.init(heap.page_allocator);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        var matches: std.ArrayList(S) = .empty;
-        if (std.mem.find(u8, prefix, "::") == null) {
+        var matches: ArrayList(S) = .empty;
+        if (mem.find(u8, prefix, "::") == null) {
             for (try @import("command_index.zig").members(temp, t.io)) |member| {
                 const name = try @import("../rust/package/units.zig").normalized(temp, member.short);
-                if (std.mem.startsWith(u8, name, prefix)) try matches.append(temp, name);
+                if (mem.startsWith(u8, name, prefix)) try matches.append(temp, name);
             }
         } else {
             var rows: @import("../project/rows.zig").Rows = .{ .a = temp };
             var log: Io.Writer.Allocating = .init(temp);
-            if (try @import("call.zig").collect(temp, t.io, &log.writer, &rows, prefix) != 0) return error.ProjectCommandFailed;
-            for (rows.items.items) |row| if (std.mem.startsWith(u8, row.crate, prefix)) {
-                try matches.append(temp, row.crate);
-            };
+            if (try @import("call.zig").collect(temp, t.io, &log.writer, &rows, prefix) != 0) {
+                return error.ProjectCommandFailed;
+            }
+            for (rows.items.items) |row| {
+                if (mem.startsWith(u8, row.crate, prefix)) {
+                    try matches.append(temp, row.crate);
+                }
+            }
         }
         if (matches.items.len == 1) {
             const name = matches.items[0];
@@ -116,8 +124,8 @@ fn following(bytes: S, i: usize) usize {
 }
 
 fn readCell(a: A, r: *Io.Reader, term: ?Terminal) !?S {
-    var cell: std.ArrayList(u8) = .empty;
-    var line: std.ArrayList(u8) = .empty;
+    var cell: ArrayList(u8) = .empty;
+    var line: ArrayList(u8) = .empty;
     while (true) {
         line.clearRetainingCapacity();
         const prompt = if (cell.items.len == 0) "blaze> " else "  ...> ";
@@ -148,7 +156,11 @@ fn readCell(a: A, r: *Io.Reader, term: ?Terminal) !?S {
                     try t.finish();
                     return null;
                 },
-                9 => if (cursor == line.items.len and cursor != 0 and cell.items.len == 0 and std.mem.findAny(u8, line.items, " \t(") == null) {
+                9 => if (cursor == line.items.len and
+                    cursor != 0 and
+                    cell.items.len == 0 and
+                    mem.findAny(u8, line.items, " \t(") == null)
+                {
                     t.complete(a, &line, limit) catch |e| try t.w.print("\nCompletion failed ({t})\n", .{e});
                     cursor = line.items.len;
                     continue;
@@ -201,7 +213,7 @@ fn readCell(a: A, r: *Io.Reader, term: ?Terminal) !?S {
             try t.finish();
             if (line.items.len != 0) try t.history.lines.append(t.history.a, try t.history.a.dupe(u8, line.items));
         }
-        const can_finish = cell.items.len == 0 or std.mem.findAny(u8, line.items, ")]}") != null;
+        const can_finish = cell.items.len == 0 or mem.findAny(u8, line.items, ")]}") != null;
         try cell.appendSlice(a, line.items);
         if (can_finish and !try incomplete(a, cell.items)) return cell.items;
         if (cell.items.len == limit) return error.ReplCellTooLong;
@@ -213,7 +225,7 @@ fn readCell(a: A, r: *Io.Reader, term: ?Terminal) !?S {
 fn incomplete(a: A, bytes: S) !bool {
     var result = try lexer.lex(a, bytes);
     defer result.deinit(a);
-    var stack: std.ArrayList(lexer.TokenTag) = .empty;
+    var stack: ArrayList(lexer.TokenTag) = .empty;
     defer stack.deinit(a);
     for (result.tokens.items(.tag)) |tag| {
         if (tag == .l_paren) try stack.append(a, .r_paren);
@@ -228,7 +240,7 @@ fn incomplete(a: A, bytes: S) !bool {
 
 test "repl plain input groups Rust delimiters and submits a final partial line" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var r = Io.Reader.fixed("{ // }\n r#\"(\"#\n}\n(]\n42");
@@ -240,7 +252,7 @@ test "repl plain input groups Rust delimiters and submits a final partial line" 
 
 test "repl editor recalls a line, edits UTF-8 and restores a draft" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var history = History{ .a = a };

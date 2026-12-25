@@ -12,6 +12,8 @@ const Dependencies = @import("dependencies.zig").Dependencies;
 const A = std.mem.Allocator;
 const S = []const u8;
 pub const plan = library_names.plan;
+const body = @import("../rust/body/mod.zig");
+const Io = std.Io;
 
 pub const Library = struct {
     front: session.Session,
@@ -29,8 +31,8 @@ pub const Library = struct {
     refused: ?anyerror = null,
     /// Why the image of the names was not written.
     unsaved: ?anyerror = null,
-    /// The row and the bodies made of the last image that this process wrote. The next one goes on from there: with a row
-    /// of its own, what was saved above the last would lie on an image that nobody has.
+    /// The row and the bodies made of the last image that this process wrote. The next one goes on from there: with a
+    /// row of its own, what was saved above the last would lie on an image that nobody has.
     written: struct { row: []const u64 = &.{}, bodies: u32 = 0 } = .{},
     /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
@@ -52,17 +54,26 @@ pub const Library = struct {
     names_instructions: u64 = 0,
 
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
-    pub fn open(a: A, backing: A, io: std.Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
+    pub fn open(a: A, backing: A, io: Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
         return of(try library_names.read(a, backing, io, dir, o, home, pool), o.target);
     }
 
-    pub fn openLive(a: A, backing: A, io: std.Io, dir: S, o: graph.Options) !Library {
+    pub fn openLive(a: A, backing: A, io: Io, dir: S, o: graph.Options) !Library {
         const units = try library_names.plan(a, io, dir, o);
-        return of(try library_names.fromReader(a, backing, units, .{ .io = io, .roots = &.{dir}, .transform = @import("live_effects.zig").source }, null), o.target);
+        return of(
+            try library_names.fromReader(
+                a,
+                backing,
+                units,
+                .{ .io = io, .roots = &.{dir}, .transform = @import("live_effects.zig").source },
+                null,
+            ),
+            o.target,
+        );
     }
 
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
-    pub fn build(a: A, backing: A, io: std.Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
+    pub fn build(a: A, backing: A, io: Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
         // The last unit is what the others are for.
         return of(try library_names.build(a, backing, io, given, roots, pool), given.units[given.units.len - 1].triple);
     }
@@ -70,7 +81,13 @@ pub const Library = struct {
     fn of(r: library_names.Read, triple: S) Library {
         return .{
             .triple = triple,
-            .front = .{ .a = r.front.a, .symbols = r.front.symbols, .libraries = r.front.libraries, .crates = r.front.crates, .lane = r.front.lane },
+            .front = .{
+                .a = r.front.a,
+                .symbols = r.front.symbols,
+                .libraries = r.front.libraries,
+                .crates = r.front.crates,
+                .lane = r.front.lane,
+            },
             .plan = r.plan,
             .uses = r.uses,
             .graph_ns = r.graph_ns,
@@ -90,28 +107,38 @@ pub const Library = struct {
             error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,
             else => return err,
         };
-        @import("../rust/body/mod.zig").stored.release(&q);
+        body.stored.release(&q);
         return q;
     }
 
     /// The library with all that earlier builds of this machine found out about it.
-    pub fn load(a: A, backing: A, io: std.Io, o: graph.Options, pool: ?*WorkPool) !Library {
+    pub fn load(a: A, backing: A, io: Io, o: graph.Options, pool: ?*WorkPool) !Library {
         const Maker = struct {
             a: A,
             backing: A,
-            io: std.Io,
+            io: Io,
             dir: S,
             home: S,
             o: graph.Options,
             pool: ?*WorkPool,
+
             pub fn read(m: @This(), memory: A) !library_names.Read {
                 return library_names.read(memory, m.backing, m.io, m.dir, m.o, m.home, m.pool);
             }
+
             pub fn current(m: @This(), uses: Uses) !bool {
                 return uses.current(m.a, m.io, m.home);
             }
         };
-        const maker: Maker = .{ .a = a, .backing = backing, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o.library(), .pool = pool };
+        const maker: Maker = .{
+            .a = a,
+            .backing = backing,
+            .io = io,
+            .dir = try session.pinned(a),
+            .home = try files.corpus(a),
+            .o = o.library(),
+            .pool = pool,
+        };
         const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {
@@ -120,7 +147,14 @@ pub const Library = struct {
             return l;
         }
         const home = @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
-        const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
+        const place: library_names.Place = try .of(
+            a,
+            io,
+            home,
+            maker.dir,
+            o,
+            try @import("replay.zig").identity(a, io, maker.home),
+        );
         var l = try on(a, backing, place, maker, lanes);
         l.triple = o.target;
         return l;
@@ -133,10 +167,12 @@ pub const Library = struct {
             refused = err;
             break :none null;
         };
-        if (names) |x| if (!try maker.current(x.root.uses)) {
-            x.close();
-            names = null;
-        };
+        if (names) |x| {
+            if (!try maker.current(x.root.uses)) {
+                x.close();
+                names = null;
+            }
+        }
         const lower = names orelse {
             // Until the image is mapped, which has the same.
             const memory = try backing.create(Arena);
@@ -170,10 +206,28 @@ pub const Library = struct {
         return answers(a, backing, place, lower, lanes);
     }
 
-    fn saved(l: *Library, a: A, backing: A, place: library_names.Place, made: *const library_names.Read) !library_names.Image {
+    fn saved(
+        l: *Library,
+        a: A,
+        backing: A,
+        place: library_names.Place,
+        made: *const library_names.Read,
+    ) !library_names.Image {
         l.front.lane.release();
-        const root: library_names.Root = .{ .symbols = made.front.symbols, .uses = made.uses, .crates = made.front.crates.items };
-        return place.swap(library_names.Image, &l.strange, &.{}, a, backing, &root, if (@import("builtin").is_test) 0 else 192 << 20);
+        const root: library_names.Root = .{
+            .symbols = made.front.symbols,
+            .uses = made.uses,
+            .crates = made.front.crates.items,
+        };
+        return place.swap(
+            library_names.Image,
+            &l.strange,
+            &.{},
+            a,
+            backing,
+            &root,
+            if (@import("builtin").is_test) 0 else 192 << 20,
+        );
     }
 
     /// What is known about the crates in `lower`, or nothing yet.
@@ -182,7 +236,19 @@ pub const Library = struct {
         const place = library_image.placeOf(names_place, lower);
         var crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
         try crates.appendSlice(a, lower.root.crates);
-        var l: Library = .{ .front = .{ .a = a, .symbols = lower.root.symbols, .libraries = &.{}, .crates = crates, .lane = .init(backing) }, .plan = null, .names = lower, .place = place, .uses = lower.root.uses };
+        var l: Library = .{
+            .front = .{
+                .a = a,
+                .symbols = lower.root.symbols,
+                .libraries = &.{},
+                .crates = crates,
+                .lane = .init(backing),
+            },
+            .plan = null,
+            .names = lower,
+            .place = place,
+            .uses = lower.root.uses,
+        };
         l.image = library_image.load(place, lower, a, backing) catch |err| none: {
             l.refused = err;
             break :none null;
@@ -194,12 +260,13 @@ pub const Library = struct {
         return l;
     }
 
-    /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them again.
+    /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them
+    /// again.
     const usual: usize = if (@import("builtin").is_test) 0 else 128 << 20;
 
     /// What `keep` will add to the row of images. Names that were read above the library can lie on that image before
     /// there is one: their symbols are in it when it is written, and until then no image has the number.
-    pub fn upcoming(l: *Library, io: std.Io) u64 {
+    pub fn upcoming(l: *Library, io: Io) u64 {
         if (l.number == null) {
             var number: u64 = undefined;
             io.random(std.mem.asBytes(&number));
@@ -219,7 +286,14 @@ pub const Library = struct {
         const row = try l.front.a.alloc(u64, old.len + 1);
         @memcpy(row[0..old.len], old);
         row[old.len] = l.upcoming(place.io);
-        const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row }, if (l.image) |x| x.memory.len else usual);
+        const size = try library_image.save(
+            place,
+            l.names.?,
+            &l.strange,
+            backing,
+            .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row },
+            if (l.image) |x| x.memory.len else usual,
+        );
         l.written = .{ .row = row, .bodies = bodies };
         // Names from now on can have symbols that this image lacks.
         l.number = null;
@@ -230,7 +304,7 @@ pub const Library = struct {
     /// Lets go of the dependencies of the last program. They can be in the memory of its build, which ends first.
     pub fn leave(l: *Library) void {
         if (l.dependencies) |*d| {
-            @import("../rust/body/mod.zig").stored.dismiss(d.db);
+            body.stored.dismiss(d.db);
             d.bodies.close();
             d.close();
         }
@@ -239,7 +313,7 @@ pub const Library = struct {
 
     /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
     pub fn close(l: *Library) void {
-        const dismiss = @import("../rust/body/mod.zig").stored.dismiss;
+        const dismiss = body.stored.dismiss;
         l.leave();
         if (l.db) |db| dismiss(db);
         l.front.lane.deinit();

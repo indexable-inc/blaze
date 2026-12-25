@@ -10,8 +10,26 @@ const Tag = tokens.Tag;
 const View = tt.View;
 const Symbol = ids.Symbol;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 pub const Parser = *const fn (A, *const tokens.Tokens, entry.Entry, u32) A.Error!entry.Parsed;
-pub const Fragment = enum { ident, tt, lifetime, expr, expr_2021, ty, pat, pat_param, stmt, block, path, meta, vis, literal, item };
+pub const Fragment = enum {
+    ident,
+    tt,
+    lifetime,
+    expr,
+    expr_2021,
+    ty,
+    pat,
+    pat_param,
+    stmt,
+    block,
+    path,
+    meta,
+    vis,
+    literal,
+    item,
+};
 const Capture = struct { start: u32, end: u32, kind: Fragment, tail: ?Tag = null };
 pub const Value = union(enum) { fragment: Capture, count: u32 };
 
@@ -78,10 +96,10 @@ const Compile = struct {
     keep: A,
     a: A,
     pat: View,
-    code: std.ArrayList(Op) = .empty,
-    slots: std.ArrayList(Slot) = .empty,
+    code: ArrayList(Op) = .empty,
+    slots: ArrayList(Slot) = .empty,
     /// The parent of each repetition. Zero is the whole arm.
-    parents: std.ArrayList(u32) = .empty,
+    parents: ArrayList(u32) = .empty,
     groups: [max_depth]u32 = undefined,
 
     fn pc(self: *Compile) u32 {
@@ -93,7 +111,20 @@ const Compile = struct {
         try self.code.append(self.a, op);
     }
 
-    fn sequence(self: *Compile, first: u32, last: u32, level: usize) error{ OutOfMemory, MatcherTooLarge, InvalidMatcher, EmptyRepetition, DuplicateBinding, UnknownFragment, MatcherTooDeep }!bool {
+    fn sequence(
+        self: *Compile,
+        first: u32,
+        last: u32,
+        level: usize,
+    ) error{
+        OutOfMemory,
+        MatcherTooLarge,
+        InvalidMatcher,
+        EmptyRepetition,
+        DuplicateBinding,
+        UnknownFragment,
+        MatcherTooDeep,
+    }!bool {
         const tags = self.pat.tokens.tags;
         var nullable = true;
         var i = first;
@@ -122,7 +153,10 @@ const Compile = struct {
                 const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
                 for (self.slots.items) |s| if (s.name == name) return error.DuplicateBinding;
                 const slot: u32 = @intCast(self.slots.items.len);
-                try self.slots.append(self.a, .{ .name = name, .path = try self.keep.dupe(u32, self.groups[0..level]) });
+                try self.slots.append(self.a, .{
+                    .name = name,
+                    .path = try self.keep.dupe(u32, self.groups[0..level]),
+                });
                 try self.emit(.{ .capture = .{ .slot = slot, .kind = kind, .at = i } });
                 i += 3;
                 if (kind != .vis) nullable = false;
@@ -156,7 +190,10 @@ const Compile = struct {
                     try self.emit(.{ .literal = close + 1 });
                     try self.emit(.{ .branch = .{ .left = enter, .right = enter } });
                 }
-                self.code.items[repeat] = .{ .branch = .{ .left = if (sep) repeat + 1 else enter, .right = self.pc() } };
+                self.code.items[repeat] = .{ .branch = .{
+                    .left = if (sep) repeat + 1 else enter,
+                    .right = self.pc(),
+                } };
             }
             if (kleene != .plus) self.code.items[skip] = .{ .branch = .{ .left = enter, .right = self.pc() } };
             i = op + 1;
@@ -167,9 +204,9 @@ const Compile = struct {
 
 const Event = struct { pc: u32, prev: u32, start: u32, end: u32, tail: ?Tag = null };
 const State = struct { pc: u32, history: u32 };
-const States = std.ArrayList(State);
+const States = ArrayList(State);
 
-fn record(a: A, events: *std.ArrayList(Event), state: State, start: u32, end: u32) !State {
+fn record(a: A, events: *ArrayList(Event), state: State, start: u32, end: u32) !State {
     if (events.items.len >= std.math.maxInt(u32)) return error.MatcherTooLarge;
     try events.append(a, .{ .pc = state.pc, .prev = state.history, .start = start, .end = end });
     return .{ .pc = state.pc + 1, .history = @intCast(events.items.len) };
@@ -215,13 +252,29 @@ const Follow = enum(u3) {
                 }
                 return switch (self) {
                     .expr => tag == .semi or tag == .fat_arrow,
-                    .pat, .pat_param => tag == .fat_arrow or tag == .eq or tag == .kw_if or tag == .kw_in or (self == .pat_param and tag == .pipe),
+                    .pat, .pat_param => tag == .fat_arrow or
+                        tag == .eq or
+                        tag == .kw_if or
+                        tag == .kw_in or
+                        (self == .pat_param and tag == .pipe),
                     .ty => switch (tag) {
-                        .fat_arrow, .eq, .pipe, .semi, .colon, .gt, .shr, .l_bracket, .l_brace, .kw_as, .kw_where => true,
+                        .fat_arrow,
+                        .eq,
+                        .pipe,
+                        .semi,
+                        .colon,
+                        .gt,
+                        .shr,
+                        .l_bracket,
+                        .l_brace,
+                        .kw_as,
+                        .kw_where,
+                        => true,
                         else => false,
                     },
                     // Any word but `priv` may follow, `struct` too.
-                    .vis => (tt.ident(tag) or canStart(.ty, tag, view, at, view.tokens.editionAt(at))) and !(tag == .ident and std.mem.eql(u8, view.word(at), "priv")),
+                    .vis => (tt.ident(tag) or canStart(.ty, tag, view, at, view.tokens.editionAt(at))) and
+                        !(tag == .ident and mem.eql(u8, view.word(at), "priv")),
                 };
             },
             .capture => |c| return switch (self) {
@@ -236,7 +289,7 @@ const Follow = enum(u3) {
 };
 
 fn checkFollowers(a: A, code: []const Op, view: View) !void {
-    var work: std.ArrayList(u32) = .empty;
+    var work: ArrayList(u32) = .empty;
     defer work.deinit(a);
     const seen = try a.alloc(u8, code.len);
     defer a.free(seen);
@@ -245,7 +298,10 @@ fn checkFollowers(a: A, code: []const Op, view: View) !void {
         if (op != .capture) continue;
         const follow: Follow = switch (op.capture.kind) {
             .expr, .expr_2021, .stmt => .expr,
-            .pat => if (@backingInt(view.tokens.editionAt(op.capture.at)) < @backingInt(ids.Edition.rust2021)) .pat_param else .pat,
+            .pat => if (@backingInt(view.tokens.editionAt(op.capture.at)) < @backingInt(ids.Edition.rust2021))
+                .pat_param
+            else
+                .pat,
             .pat_param => .pat_param,
             .ty, .path => .ty,
             .vis => .vis,
@@ -262,7 +318,8 @@ fn checkFollowers(a: A, code: []const Op, view: View) !void {
                     if (b.left > pc) try work.append(a, b.left);
                     if (b.left != b.right and b.right > pc) try work.append(a, b.right);
                 },
-                .accept, .literal, .dollar_crate, .capture => if (!follow.allows(code[pc], view)) return error.InvalidFragmentFollower,
+                .accept, .literal, .dollar_crate, .capture => if (!follow.allows(code[pc], view))
+                    return error.InvalidFragmentFollower,
             }
         }
     }
@@ -288,7 +345,7 @@ pub const Matcher = struct {
         if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
         const pattern = self.definition;
         const code = self.instructions;
-        var events: std.ArrayList(Event) = .empty;
+        var events: ArrayList(Event) = .empty;
         var ready: States = .empty;
         var next: States = .empty;
         try ready.append(a, .{ .pc = 0, .history = 0 });
@@ -313,13 +370,20 @@ pub const Matcher = struct {
                         if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
                     },
                     .literal => |tok| {
-                        if (at < last and pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and (rest != null or pattern.tokens.text.at(tok) == input.tokens.text.at(at)) and
-                            (pattern.tokens.tags[tok] != .kw_crate or pattern.origin(tok).dollar == input.origin(at).dollar))
+                        if (at < last and
+                            pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and
+                            (rest != null or pattern.tokens.text.at(tok) == input.tokens.text.at(at)) and
+                            (pattern.tokens.tags[tok] != .kw_crate or
+                                pattern.origin(tok).dollar == input.origin(at).dollar))
                         {
                             try next.append(a, .{ .pc = pc + 1, .history = state.history });
                         }
                     },
-                    .dollar_crate => if (at < last and rest == null and input.tokens.tags[at] == .kw_crate and input.origin(at).dollar) {
+                    .dollar_crate => if (at < last and
+                        rest == null and
+                        input.tokens.tags[at] == .kw_crate and
+                        input.origin(at).dollar)
+                    {
                         try next.append(a, .{ .pc = pc + 1, .history = state.history });
                     },
                     .capture => |cap| {
@@ -344,7 +408,8 @@ pub const Matcher = struct {
                 const cap = code[state.pc].capture;
                 if (rest != null) return error.SplitFragmentStart;
                 whole.remainder = null;
-                const finish = try consume(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, last, parse) orelse return null;
+                const finish = try consume(whole, a, cap.kind, pattern.tokens.editionAt(cap.at), at, last, parse) orelse
+                    return null;
                 try next.append(a, try record(a, &events, state, at, finish));
                 rest = whole.remainder;
                 if (rest) |suffix| {
@@ -364,7 +429,7 @@ pub const Matcher = struct {
                 rest = null;
             }
             ready.clearRetainingCapacity();
-            std.mem.swap(States, &ready, &next);
+            mem.swap(States, &ready, &next);
         }
         return null;
     }
@@ -422,7 +487,12 @@ pub const Matcher = struct {
                     parent = stack[n];
                 },
                 .capture => |c| if (c.slot != none) {
-                    values[starts[c.slot] + parent] = .{ .start = e.start, .end = e.end, .kind = c.kind, .tail = e.tail };
+                    values[starts[c.slot] + parent] = .{
+                        .start = e.start,
+                        .end = e.end,
+                        .kind = c.kind,
+                        .tail = e.tail,
+                    };
                 },
                 .literal, .dollar_crate, .branch, .accept => unreachable,
             }
@@ -438,7 +508,9 @@ pub const Matcher = struct {
 };
 
 fn isLiteral(t: Tag) bool {
-    return (@backingInt(t) >= @backingInt(Tag.int_lit) and @backingInt(t) <= @backingInt(Tag.raw_c_str_lit)) or t == .kw_true or t == .kw_false;
+    return (@backingInt(t) >= @backingInt(Tag.int_lit) and @backingInt(t) <= @backingInt(Tag.raw_c_str_lit)) or
+        t == .kw_true or
+        t == .kw_false;
 }
 
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
@@ -458,7 +530,7 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
     };
     return switch (kind) {
         .tt => true,
-        .ident => ident and !std.mem.eql(u8, input.word(at), "_"),
+        .ident => ident and !mem.eql(u8, input.word(at), "_"),
         .lifetime => t == .lifetime,
         .block => t == .l_brace,
         .path, .meta => path,
@@ -466,14 +538,23 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
         .ty => ty,
         .literal => t == .minus or isLiteral(t),
         .item, .stmt => true,
-        .pat, .pat_param => path or ty or t == .minus or isLiteral(t) or t == .dot_dot or t == .dot_dot_eq or (kind == .pat and @backingInt(edition) >= @backingInt(ids.Edition.rust2021) and t == .pipe),
+        .pat, .pat_param => path or
+            ty or
+            t == .minus or
+            isLiteral(t) or
+            t == .dot_dot or
+            t == .dot_dot_eq or
+            (kind == .pat and @backingInt(edition) >= @backingInt(ids.Edition.rust2021) and t == .pipe),
         .expr, .expr_2021 => blk: {
             if ((kind == .expr_2021 or @backingInt(edition) < @backingInt(ids.Edition.rust2024)) and
-                (t == .kw_const or (t == .ident and std.mem.eql(u8, input.word(at), "_")))) break :blk false;
-            break :blk (path and beginsExpr(t, edition)) or (ty and !path and t != .question) or isLiteral(t) or switch (t) {
-                .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
-                else => false,
-            };
+                (t == .kw_const or (t == .ident and mem.eql(u8, input.word(at), "_")))) break :blk false;
+            break :blk (path and beginsExpr(t, edition)) or
+                (ty and !path and t != .question) or
+                isLiteral(t) or
+                switch (t) {
+                    .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
+                    else => false,
+                };
         },
     };
 }
@@ -482,7 +563,18 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
 /// that fails to parse.
 fn beginsType(t: Tag, edition: ids.Edition) bool {
     return switch (t) {
-        .colon_colon, .kw_self, .kw_Self, .kw_super, .kw_crate, .kw_for, .kw_impl, .kw_fn, .kw_unsafe, .kw_extern, .kw_dyn => true,
+        .colon_colon,
+        .kw_self,
+        .kw_Self,
+        .kw_super,
+        .kw_crate,
+        .kw_for,
+        .kw_impl,
+        .kw_fn,
+        .kw_unsafe,
+        .kw_extern,
+        .kw_dyn,
+        => true,
         .kw_async, .kw_await => edition == .rust2015,
         else => tokens.isIdentLike(t),
     };
@@ -491,7 +583,22 @@ fn beginsType(t: Tag, edition: ids.Edition) bool {
 fn beginsExpr(t: Tag, edition: ids.Edition) bool {
     return switch (t) {
         .colon_colon, .kw_self, .kw_Self, .kw_super, .kw_crate => true,
-        .kw_async, .kw_break, .kw_const, .kw_continue, .kw_false, .kw_for, .kw_if, .kw_loop, .kw_match, .kw_move, .kw_return, .kw_static, .kw_true, .kw_unsafe, .kw_while => true,
+        .kw_async,
+        .kw_break,
+        .kw_const,
+        .kw_continue,
+        .kw_false,
+        .kw_for,
+        .kw_if,
+        .kw_loop,
+        .kw_match,
+        .kw_move,
+        .kw_return,
+        .kw_static,
+        .kw_true,
+        .kw_unsafe,
+        .kw_while,
+        => true,
         .kw_await, .kw_dyn => edition == .rust2015,
         else => tokens.isIdentLike(t),
     };
@@ -538,7 +645,7 @@ pub const Input = struct {
         const i = @backingInt(file);
         if (i >= writer.sources().len) return false;
         const from = writer.sources()[i].from;
-        return from == .file and std.mem.endsWith(u8, from.file, ".bl");
+        return from == .file and mem.endsWith(u8, from.file, ".bl");
     }
 };
 
@@ -574,7 +681,9 @@ const Projection = struct {
         while (i < last) {
             if (wrapper(v, i)) {
                 forward[i - first] = n;
-                if (v.tokens.tags[i] == .close_none and v.mate(i) >= first and forward[v.mate(i) - first] < n) back[n] = i + 1;
+                if (v.tokens.tags[i] == .close_none and v.mate(i) >= first and forward[v.mate(i) - first] < n) {
+                    back[n] = i + 1;
+                }
                 i += 1;
                 continue;
             }
@@ -594,7 +703,18 @@ const Projection = struct {
         tags[n] = .eof;
         text[n] = .empty;
         origins[n] = v.origin(last);
-        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .symbols = v.symbols, .tags = tags[0 .. n + 1], .text = .{ .all = text[0 .. n + 1] }, .origin = .{ .loose = origins[0 .. n + 1] }, .edition = v.tokens.edition } };
+        return .{
+            .first = first,
+            .forward = forward,
+            .back = back[0 .. n + 1],
+            .tokens_ = .{
+                .symbols = v.symbols,
+                .tags = tags[0 .. n + 1],
+                .text = .{ .all = text[0 .. n + 1] },
+                .origin = .{ .loose = origins[0 .. n + 1] },
+                .edition = v.tokens.edition,
+            },
+        };
     }
 };
 
@@ -649,7 +769,12 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;
     if (parsed.tree.faults().len != 0 or parsed.end <= start) return error.InvalidFragment;
-    const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
+    const end = if (projection.back.len == 0)
+        parsed.end
+    else if (parsed.end < projection.back.len)
+        projection.back[parsed.end]
+    else
+        return error.InvalidFragment;
     if (end > last) {
         if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) return last;
         return error.InvalidFragment;
@@ -673,14 +798,35 @@ test "rust.names a matcher holds crate and the arrow <- as tokens" {
         const pattern = try tt.lex(a, symbols, row[0], .rust2021);
         for (row[1..], 0..) |src, i| {
             const input = try tt.lex(a, symbols, src, .rust2021);
-            const caps = try run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null);
+            const caps = try run(
+                a,
+                pattern,
+                0,
+                @intCast(pattern.tokens.tags.len - 1),
+                input,
+                0,
+                @intCast(input.tokens.tags.len - 1),
+                null,
+            );
             try t.expectEqual(i == 0, caps != null);
         }
     }
     // Only a `$crate` that another macro wrote matches one, as in rustc.
     const pattern = try tt.lex(a, symbols, "$crate", .rust2021);
     const input = try tt.lex(a, symbols, "crate", .rust2021);
-    try t.expectEqual(null, try run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null));
+    try t.expectEqual(
+        null,
+        try run(
+            a,
+            pattern,
+            0,
+            @intCast(pattern.tokens.tags.len - 1),
+            input,
+            0,
+            @intCast(input.tokens.tags.len - 1),
+            null,
+        ),
+    );
 }
 
 test "rust.names NFA empty nested captures, separator forks and local ambiguity" {
@@ -706,7 +852,10 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     }
     for ([_][]const u8{ "$($e:expr)* @", "$p:pat |", "$x:ty $(,)? @" }) |src| {
         const invalid = try tt.lex(a, symbols, src, .rust2021);
-        try t.expectError(error.InvalidFragmentFollower, compile(a, a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
+        try t.expectError(
+            error.InvalidFragmentFollower,
+            compile(a, a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)),
+        );
     }
     // `_` is a name like another: `$_:tt` takes the `$` that a macro in the body needs.
     const dollar = try tt.lex(a, symbols, "$_:tt", .rust2021);
@@ -755,7 +904,16 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         errdefer std.debug.print("{s} on {s}\n", .{ case[0], case[1] });
         const rule = try tt.lex(a, symbols, case[0], .rust2021);
         const input = try tt.lex(a, symbols, case[1], .rust2021);
-        const caps = try run(a, rule, 0, @intCast(rule.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), parse);
+        const caps = try run(
+            a,
+            rule,
+            0,
+            @intCast(rule.tokens.tags.len - 1),
+            input,
+            0,
+            @intCast(input.tokens.tags.len - 1),
+            parse,
+        );
         try t.expectEqual(case[2], caps != null);
     }
 }

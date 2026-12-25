@@ -13,6 +13,7 @@ const values = @import("values.zig");
 const Lives = lives.Lives;
 const Mask = lives.Mask;
 const A = std.mem.Allocator;
+const testing = std.testing;
 
 /// More elements than this cost more than the copies that they save.
 const most = 1 << 20;
@@ -60,11 +61,13 @@ const Conflicts = struct {
     fn row(c: *const Conflicts, n: lives.Name) []Mask {
         return c.l.row(c.rows, n.i);
     }
+
     fn add(c: *Conflicts, x: lives.Name, y: lives.Name) void {
         if (x.i == y.i) return;
         c.row(x)[y.word()] |= y.bit();
         c.row(y)[x.word()] |= x.bit();
     }
+
     fn root(c: *const Conflicts, n: lives.Name) lives.Name {
         return .{ .i = c.roots[n.i] };
     }
@@ -76,7 +79,9 @@ const Conflicts = struct {
         for (n.writes.items) |x| {
             for (state.facts, state.needed, 0..) |facts, needed, k| {
                 var others = facts.occupied(needed);
-                while (others != 0) : (others &= others - 1) c.add(x, .{ .i = @intCast(k * lives.width + @ctz(others)) });
+                while (others != 0) : (others &= others - 1) {
+                    c.add(x, .{ .i = @intCast(k * lives.width + @ctz(others)) });
+                }
             }
             for (n.writes.items) |y| c.add(x, y);
             if (same == null) for (n.reads.items) |y| c.add(x, y);
@@ -86,10 +91,12 @@ const Conflicts = struct {
     fn collect(c: *Conflicts) !void {
         const b = c.l.b;
         // All of them are there at the entry, before any node writes.
-        for (0..b.args + 1) |i| for (0..i) |j| {
-            const x = c.l.name(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
-            c.add(x, c.l.name(@fromBackingInt(@as(u32, @intCast(j)))) orelse continue);
-        };
+        for (0..b.args + 1) |i| {
+            for (0..i) |j| {
+                const x = c.l.name(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
+                c.add(x, c.l.name(@fromBackingInt(@as(u32, @intCast(j)))) orelse continue);
+            }
+        }
         var state = try lives.Reverse.init(c.l, c.a);
         for (b.blocks, 0..) |block, i| {
             try state.start(i);
@@ -115,9 +122,11 @@ const Conflicts = struct {
             var others = mask;
             while (others != 0) : (others &= others - 1) c.add(to, .{ .i = @intCast(k * lives.width + @ctz(others)) });
         }
-        for (c.roots) |*r| if (r.* == from.i) {
-            r.* = to.i;
-        };
+        for (c.roots) |*r| {
+            if (r.* == from.i) {
+                r.* = to.i;
+            }
+        }
         return true;
     }
 };
@@ -129,6 +138,7 @@ fn shown(l: *const Lives, out: []Mask) !void {
         l: *const Lives,
         out: []Mask,
         call: bool = false,
+
         pub fn at(s: @This(), p: g.Place, how: flow.How) !void {
             const n = s.l.name(p.local) orelse return;
             if (!s.l.leaves(p) and (s.call or how == .borrow or how == .raw)) s.out[n.word()] |= n.bit();
@@ -172,11 +182,13 @@ pub fn plan(a: A, ts: ty.Types, known: ?*const @import("records.zig").Table, l: 
     @memset(c.rows, 0);
     for (c.roots, 0..) |*r, i| r.* = @intCast(i);
     try c.collect();
-    for (l.b.statements) |st| if (whole(l, st)) |pair| {
-        const x, const y = pair;
-        const from = try values.layoutOf(ts, known, l.b.locals[l.locals[x.i]].ty);
-        if (std.meta.eql(from, try values.layoutOf(ts, known, l.b.locals[l.locals[y.i]].ty))) _ = c.join(x, y);
-    };
+    for (l.b.statements) |st| {
+        if (whole(l, st)) |pair| {
+            const x, const y = pair;
+            const from = try values.layoutOf(ts, known, l.b.locals[l.locals[x.i]].ty);
+            if (std.meta.eql(from, try values.layoutOf(ts, known, l.b.locals[l.locals[y.i]].ty))) _ = c.join(x, y);
+        }
+    }
     try reuse(&c);
     const out = try a.alloc(u32, l.b.locals.len);
     for (out, 0..) |*r, i| r.* = if (l.names[i] == lives.none) @intCast(i) else l.locals[c.roots[l.names[i]]];
@@ -185,7 +197,7 @@ pub fn plan(a: A, ts: ty.Types, known: ?*const @import("records.zig").Table, l: 
 
 test "rust.code reuse an aggregate home only after its last access and storage death" {
     const native = @import("native_test.zig");
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -209,11 +221,17 @@ test "rust.code reuse an aggregate home only after its last access and storage d
     b.operands = &.{ one, one, two, two };
     var stmts = [_]g.Statement{
         .{ .storage_live = x },
-        .{ .assign = .{ .place = .of(x), .value = .{ .aggregate = .{ .kind = .{ .array = elem }, .fields = .{ .len = 2 } } } } },
+        .{ .assign = .{
+            .place = .of(x),
+            .value = .{ .aggregate = .{ .kind = .{ .array = elem }, .fields = .{ .len = 2 } } },
+        } },
         b.statements[0],
         .{ .storage_dead = x },
         .{ .storage_live = y },
-        .{ .assign = .{ .place = .of(y), .value = .{ .aggregate = .{ .kind = .{ .array = elem }, .fields = .{ .start = 2, .len = 2 } } } } },
+        .{ .assign = .{
+            .place = .of(y),
+            .value = .{ .aggregate = .{ .kind = .{ .array = elem }, .fields = .{ .start = 2, .len = 2 } } },
+        } },
         b.statements[1],
         .{ .storage_dead = y },
     };
@@ -229,9 +247,11 @@ test "rust.code reuse an aggregate home only after its last access and storage d
         var f = try lower.lower(t.allocator, ts, &b);
         defer f.deinit(t.allocator);
         var count: usize = 0;
-        for (f.insts.items(.op)) |op| if (op == .stack_alloc) {
-            count += 1;
-        };
+        for (f.insts.items(.op)) |op| {
+            if (op == .stack_alloc) {
+                count += 1;
+            }
+        }
         try t.expectEqual(expected, count);
         try native.runSome(ts, &b, false, 16);
         // Initialize y before reading x. Coalescing now would return y + y.
@@ -242,7 +262,7 @@ test "rust.code reuse an aggregate home only after its last access and storage d
 
 test "rust.code frame two locals share a place unless one is written while the other matters" {
     const native = @import("native_test.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -255,24 +275,40 @@ test "rust.code frame two locals share a place unless one is written while the o
         fn live(l: u32) g.Statement {
             return .{ .storage_live = @fromBackingInt(l) };
         }
+
         fn dead(l: u32) g.Statement {
             return .{ .storage_dead = @fromBackingInt(l) };
         }
+
         fn write(l: u32) g.Statement {
-            return .{ .assign = .{ .place = at(l), .value = .{ .repeat = .{ .value = .{ .copy = at(1) }, .len = undefined } } } };
+            return .{ .assign = .{
+                .place = at(l),
+                .value = .{ .repeat = .{ .value = .{ .copy = at(1) }, .len = undefined } },
+            } };
         }
+
         fn read(l: u32) g.Statement {
             return .{ .assign = .{ .place = at(2), .value = .{ .discriminant = at(l) } } };
         }
+
         fn copy(to: u32, from: u32) g.Statement {
             return .{ .assign = .{ .place = at(to), .value = .{ .use = .{ .copy = at(from) } } } };
         }
+
         fn move(to: u32, from: u32) g.Statement {
             return .{ .assign = .{ .place = at(to), .value = .{ .use = .{ .move = at(from) } } } };
         }
+
         fn lend(l: u32, raw: bool) g.Statement {
-            return .{ .assign = .{ .place = at(2), .value = if (raw) .{ .raw_ref = .{ .mutability = .mut, .place = at(l) } } else .{ .ref = .{ .kind = .shared, .region = undefined, .place = at(l) } } } };
+            return .{ .assign = .{
+                .place = at(2),
+                .value = if (raw)
+                    .{ .raw_ref = .{ .mutability = .mut, .place = at(l) } }
+                else
+                    .{ .ref = .{ .kind = .shared, .region = undefined, .place = at(l) } },
+            } };
         }
+
         fn at(l: u32) g.Place {
             return .of(@fromBackingInt(l));
         }
@@ -280,7 +316,11 @@ test "rust.code frame two locals share a place unless one is written while the o
     const Row = struct { bool, []const g.Statement, []const g.Statement };
     // Locals 3 and 4 are arrays. The second block follows the first and itself.
     for ([_]Row{
-        .{ true, &.{ Do.live(3), Do.write(3), Do.read(3), Do.dead(3) }, &.{ Do.live(4), Do.write(4), Do.read(4), Do.dead(4) } },
+        .{
+            true,
+            &.{ Do.live(3), Do.write(3), Do.read(3), Do.dead(3) },
+            &.{ Do.live(4), Do.write(4), Do.read(4), Do.dead(4) },
+        },
         // Without marks, what counts is the last read.
         .{ true, &.{ Do.write(3), Do.read(3) }, &.{ Do.write(4), Do.read(4) } },
         .{ false, &.{ Do.write(3), Do.write(4), Do.read(3) }, &.{Do.read(4)} },
@@ -313,10 +353,10 @@ test "rust.code frame two locals share a place unless one is written while the o
         for (targets) |*x| x.block = @fromBackingInt(1);
         blocks[0].statements = .{ .start = 0, .len = @intCast(row[1].len) };
         blocks[1].statements = .{ .start = @intCast(row[1].len), .len = @intCast(row[2].len) };
-        var l = (try lives.of(std.testing.allocator, ts, null, &b)).?;
+        var l = (try lives.of(testing.allocator, ts, null, &b)).?;
         defer l.deinit();
-        const roots = (try plan(std.testing.allocator, ts, null, &l)).?;
-        defer std.testing.allocator.free(roots);
-        try std.testing.expectEqual(row[0], roots[4] == 3);
+        const roots = (try plan(testing.allocator, ts, null, &l)).?;
+        defer testing.allocator.free(roots);
+        try testing.expectEqual(row[0], roots[4] == 3);
     }
 }

@@ -15,6 +15,9 @@ const asmr = @import("../../codegen/assembler.zig");
 const maker = @import("../../codegen/inline_asm.zig");
 const Rewrite = @import("intrinsics.zig").Rewrite;
 const T = ty.Ty;
+const fmt = std.fmt;
+const math = std.math;
+const Allocator = std.mem.Allocator;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 
 /// The blocks without symbols, by their code and signature.
@@ -39,7 +42,12 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
 
     var labels = false;
     for (x.operands) |op| labels = labels or op == .label;
-    var text: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
+    var text: Block = .{
+        .a = a,
+        .o = .{ .a = a, .underscore = underscored(target) },
+        .template = undefined,
+        .operands = undefined,
+    };
     try text.read(queue, x, args, in, out);
     const abis = try a.alloc([]const u8, x.clobber_abis.len);
     for (x.clobber_abis, abis) |s, *to| to.* = queue.q.text(s);
@@ -50,10 +58,23 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .abis = abis,
         .noreturn_ = x.options.noreturn,
         .att = x.options.att_syntax,
-        .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
+        .exit = if (labels)
+            (try slot(
+                queue,
+                out.?,
+                @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1),
+            )).offset
+        else
+            null,
     }) catch |err| return refuse(queue, &text.o, err);
     const refs = try text.refs(queue, text.o.refs.items, depth);
-    const machine: ssa.Machine = .{ .code = text.o.bytes.items, .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err), .refs = refs, .frame = made.frame, .text = made.text };
+    const machine: ssa.Machine = .{
+        .code = text.o.bytes.items,
+        .alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err),
+        .refs = refs,
+        .frame = made.frame,
+        .text = made.text,
+    };
     try invoke(queue, r, block, machine, inputs, in, out, depth);
 }
 
@@ -67,7 +88,16 @@ pub fn tuple(queue: anytype, r: *Rewrite, inputs: []const g.Operand) !?T {
 
 /// The call that ends `block` becomes one of a function with this code. `in` is the `tuple` of the inputs,
 /// and `out` the type of the result, or null if there is none.
-pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Machine, inputs: []const g.Operand, in: ?T, out: ?T, depth: u32) !void {
+pub fn invoke(
+    queue: anytype,
+    r: *Rewrite,
+    block: *g.BlockInfo,
+    machine: ssa.Machine,
+    inputs: []const g.Operand,
+    in: ?T,
+    out: ?T,
+    depth: u32,
+) !void {
     const ts = queue.ts;
     const a = r.a;
     const c = block.terminator.call;
@@ -76,7 +106,10 @@ pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Mac
     var given: [2]g.Operand = undefined;
     var n: usize = 0;
     if (in) |t| {
-        const range: g.Range = .{ .start = std.math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands, .len = @intCast(inputs.len) };
+        const range: g.Range = .{
+            .start = math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands,
+            .len = @intCast(inputs.len),
+        };
         try r.operands.appendSlice(a, inputs);
         const p = try r.temporary(block, t, .{ .aggregate = .{ .kind = .tuple, .fields = range } });
         try pointer(r, block, p, t, &params, &given, &n);
@@ -86,7 +119,7 @@ pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Mac
     params[n] = .of(.ty, output);
     const sig: ty.FnShape = .{ .term = try ts.list(params[0 .. n + 1]) };
     const key = try function(queue, machine, sig, depth);
-    const at = std.math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands;
+    const at = math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands;
     try r.operands.appendSlice(a, given[0..n]);
     const call_ = &block.terminator.call;
     call_.callee = .{ .constant = .{ .ty = key, .value = .zero_sized } };
@@ -101,7 +134,7 @@ pub fn underscored(target: ssa.convention.Target) bool {
 
 /// What the text of a block names, found in the instance.
 pub const Block = struct {
-    a: std.mem.Allocator,
+    a: Allocator,
     o: asmr.Output,
     symbols: std.ArrayList(Symbol) = .empty,
     template: []maker.Piece,
@@ -155,10 +188,12 @@ pub const Block = struct {
         const target = queue.out.target.?;
         const result = try queue.a.alloc(ssa.Machine.Ref, list.len);
         for (list, result) |ref, *to| {
-            const s: Symbol = if (ref.symbol < b.symbols.items.len) try symbol(queue, b.symbols.items[ref.symbol].item, depth) else outside: {
+            const s: Symbol = if (ref.symbol < b.symbols.items.len)
+                try symbol(queue, b.symbols.items[ref.symbol].item, depth)
+            else outside: {
                 const name = b.o.outside.items[ref.symbol - b.o.symbols];
                 break :outside try provided(queue, name, depth) orelse {
-                    queue.out.fault = try std.fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
+                    queue.out.fault = try fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
                     return error.GapExternalAssemblySymbol;
                 };
             };
@@ -168,9 +203,17 @@ pub const Block = struct {
                 .kind = switch (s) {
                     .item => unreachable,
                     .function => |id| if (ref.kind == .call) .{ .call = id } else .{ .function = id },
-                    .data => |home| if (ref.kind == .call) return error.GapAssemblySymbol else if (home.global) .{ .global = home.offset } else .{ .rodata = home.offset },
+                    .data => |home| if (ref.kind == .call)
+                        return error.GapAssemblySymbol
+                    else if (home.global)
+                        .{ .global = home.offset }
+                    else
+                        .{ .rodata = home.offset },
                     // Only an address of another image's function has a place in its table.
-                    .external => |id| if (ref.kind == .call or target == .sysv or target == .win64) return error.GapExternalAssemblySymbol else .{ .external = id },
+                    .external => |id| if (ref.kind == .call or target == .sysv or target == .win64)
+                        return error.GapExternalAssemblySymbol
+                    else
+                        .{ .external = id },
                 },
             };
         }
@@ -181,7 +224,11 @@ pub const Block = struct {
 /// The text says which instruction or operand the assembler does not know.
 pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{ @errorName(err), if (o.fault.len == 0) "" else ": ", o.fault });
+    queue.out.fault = try fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{
+        @errorName(err),
+        if (o.fault.len == 0) "" else ": ",
+        o.fault,
+    });
     return error.GapAssembly;
 }
 
@@ -200,13 +247,22 @@ pub fn naked(queue: anytype, body: *const g.Head, args: ty.List, depth: u32) !*s
     return m;
 }
 
-fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
+fn plain(queue: anytype, a: Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
     const target = queue.out.target orelse return error.GapAssemblyTarget;
     if (x.options.att_syntax and target != .sysv and target != .win64) return error.GapAttSyntax;
-    var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
+    var b: Block = .{
+        .a = a,
+        .o = .{ .a = a, .underscore = underscored(target) },
+        .template = undefined,
+        .operands = undefined,
+    };
     if (global) b.o.global = .empty;
     try b.read(queue, x, args, null, null);
-    maker.assembleText(&b.o, target, .{ .template = b.template, .operands = b.operands, .att = x.options.att_syntax }) catch |err| return refuse(queue, &b.o, err);
+    maker.assembleText(&b.o, target, .{
+        .template = b.template,
+        .operands = b.operands,
+        .att = x.options.att_syntax,
+    }) catch |err| return refuse(queue, &b.o, err);
     return b;
 }
 
@@ -236,21 +292,27 @@ pub const Globals = struct {
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
-        for (b.o.weak.items) |name| if (!Sections.bounds(queue.q.db.crates.inReuseKey()[d.crate], name)) {
-            queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
-            return error.GapAssembly;
-        };
+        for (b.o.weak.items) |name| {
+            if (!Sections.bounds(queue.q.db.crates.inReuseKey()[d.crate], name)) {
+                queue.out.fault = try fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
+                return error.GapAssembly;
+            }
+        }
         const n: u32 = @intCast(self.blocks.items.len);
         try self.blocks.append(queue.a, .{ .def = d, .block = b });
-        for (b.o.parts.items, 0..) |part, i| for (part.names.items) |name| {
-            const slot_ = try self.names.getOrPut(queue.a, name);
-            if (slot_.found_existing or try queue.dispatch.routine(queue, name) != null) return duplicate(queue, name);
-            slot_.value_ptr.* = .{ .block = n, .part = @intCast(i) };
-        };
+        for (b.o.parts.items, 0..) |part, i| {
+            for (part.names.items) |name| {
+                const slot_ = try self.names.getOrPut(queue.a, name);
+                if (slot_.found_existing or try queue.dispatch.routine(queue, name) != null) {
+                    return duplicate(queue, name);
+                }
+                slot_.value_ptr.* = .{ .block = n, .part = @intCast(i) };
+            }
+        }
     }
 
     fn duplicate(queue: anytype, name: []const u8) anyerror {
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
+        queue.out.fault = try fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
         return error.DuplicateAssemblySymbol;
     }
 
@@ -267,9 +329,11 @@ pub const Globals = struct {
         // Its functions can name each other.
         try self.made.put(queue.a, home, id);
         var list: std.ArrayList(asmr.Ref) = .empty;
-        for (b.o.refs.items) |ref| if (ref.at >= part.start and ref.at < part.end) {
-            try list.append(queue.a, .{ .at = ref.at - part.start, .symbol = ref.symbol, .kind = ref.kind });
-        };
+        for (b.o.refs.items) |ref| {
+            if (ref.at >= part.start and ref.at < part.end) {
+                try list.append(queue.a, .{ .at = ref.at - part.start, .symbol = ref.symbol, .kind = ref.kind });
+            }
+        }
         m.refs = try b.refs(queue, list.items, depth + 1);
         return id;
     }
@@ -285,20 +349,20 @@ fn pointer(r: *Rewrite, block: *g.BlockInfo, p: g.Place, t: T, params: []ty.Arg,
 pub fn slot(queue: anytype, all: T, index: u32) !maker.Slot {
     const rec = try code.records_api.lookup(&queue.records, all);
     return .{
-        .offset = std.math.cast(u32, rec.info.offsets[index]) orelse return error.GapAssembly,
-        .size = std.math.cast(u8, (try queue.layout.get(rec.fields[index])).size) orelse return error.GapAssembly,
+        .offset = math.cast(u32, rec.info.offsets[index]) orelse return error.GapAssembly,
+        .size = math.cast(u8, (try queue.layout.get(rec.fields[index])).size) orelse return error.GapAssembly,
     };
 }
 
-fn digits(a: std.mem.Allocator, ts: ty.Types, t: T, bits: u128) ![]const u8 {
+fn digits(a: Allocator, ts: ty.Types, t: T, bits: u128) ![]const u8 {
     if (ts.tag(t) != .prim) return error.GapAssemblyConstant;
     return switch (ts.get(t).prim) {
-        .i8 => std.fmt.allocPrint(a, "{d}", .{@as(i8, @bitCast(@as(u8, @truncate(bits))))}),
-        .i16 => std.fmt.allocPrint(a, "{d}", .{@as(i16, @bitCast(@as(u16, @truncate(bits))))}),
-        .i32 => std.fmt.allocPrint(a, "{d}", .{@as(i32, @bitCast(@as(u32, @truncate(bits))))}),
-        .i64, .isize => std.fmt.allocPrint(a, "{d}", .{@as(i64, @bitCast(@as(u64, @truncate(bits))))}),
-        .i128 => std.fmt.allocPrint(a, "{d}", .{@as(i128, @bitCast(bits))}),
-        .u8, .u16, .u32, .u64, .u128, .usize => std.fmt.allocPrint(a, "{d}", .{bits}),
+        .i8 => fmt.allocPrint(a, "{d}", .{@as(i8, @bitCast(@as(u8, @truncate(bits))))}),
+        .i16 => fmt.allocPrint(a, "{d}", .{@as(i16, @bitCast(@as(u16, @truncate(bits))))}),
+        .i32 => fmt.allocPrint(a, "{d}", .{@as(i32, @bitCast(@as(u32, @truncate(bits))))}),
+        .i64, .isize => fmt.allocPrint(a, "{d}", .{@as(i64, @bitCast(@as(u64, @truncate(bits))))}),
+        .i128 => fmt.allocPrint(a, "{d}", .{@as(i128, @bitCast(bits))}),
+        .u8, .u16, .u32, .u64, .u128, .usize => fmt.allocPrint(a, "{d}", .{bits}),
         else => error.GapAssemblyConstant,
     };
 }
@@ -336,7 +400,16 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.touches), dense.one(&machine.text), &.{@intFromBool(machine.one != null)}, machine.code });
+        name = try std.mem.concat(
+            queue.a,
+            u8,
+            &.{
+                dense.one(&sig),            dense.one(&machine.alignment),
+                dense.one(&machine.vendor), dense.one(&machine.touches),
+                dense.one(&machine.text),   &.{@intFromBool(machine.one != null)},
+                machine.code,
+            },
+        );
         if (queue.assembled.get(name.?)) |known| {
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;
@@ -357,7 +430,7 @@ pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u
 
 /// A new job for code that no item stands for.
 pub fn registerMade(queue: anytype, made: @import("mod.zig").Job.Made, sig: ty.FnShape, depth: u32) !T {
-    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+    const n = math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     // Item 0 is the bounds check. The number of a job is unique too.
     const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
@@ -367,7 +440,7 @@ pub fn registerMade(queue: anytype, made: @import("mod.zig").Job.Made, sig: ty.F
 }
 
 /// A function that does the one instruction on values, which every caller takes into its own body.
-fn operation(a: std.mem.Allocator, x: ssa.Machine.One) !ssa.Function {
+fn operation(a: Allocator, x: ssa.Machine.One) !ssa.Function {
     const Home = @import("../code/places.zig").Home;
     var b = try ssa.SsaBuilder.init(a, "", &.{ .ptr, .ptr }, .void);
     defer b.deinit();
@@ -378,7 +451,12 @@ fn operation(a: std.mem.Allocator, x: ssa.Machine.One) !ssa.Function {
     for (x.in[0..x.count], all[0..x.count]) |part, *v| {
         const home: Home = .{ .base = from, .offset = part.offset, .size = part.size };
         // An operand of less than a register is in its low end. The instruction does not look at the rest.
-        v.* = if (part.size == 16) try b.load128(.u8x16, from, part.offset) else if (x.words) try home.load(&b) else try b.v128(.vsplat64, try home.load(&b), ssa.NONE);
+        v.* = if (part.size == 16)
+            try b.load128(.u8x16, from, part.offset)
+        else if (x.words)
+            try home.load(&b)
+        else
+            try b.v128(.vsplat64, try home.load(&b), ssa.NONE);
     }
     const v = try @import("vendor.zig").instruction(&b, x, all[0..x.count]);
     if (x.out.size == 16) try b.store128(to, v, x.out.offset) else {
@@ -392,7 +470,7 @@ fn operation(a: std.mem.Allocator, x: ssa.Machine.One) !ssa.Function {
 }
 
 /// `sig` is null where only the text knows it.
-pub fn lower(a: std.mem.Allocator, ts: ty.Types, m: *const ssa.Machine, sig: ?ty.FnShape) !ssa.Function {
+pub fn lower(a: Allocator, ts: ty.Types, m: *const ssa.Machine, sig: ?ty.FnShape) !ssa.Function {
     const count = if (sig) |s| s.items(ts).len - 1 else 0;
     if (m.one) |x| return operation(a, x);
     var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .ptr, .ptr })[0..count], .void);

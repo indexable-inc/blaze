@@ -4,26 +4,33 @@ const t = std.testing;
 const io = t.io;
 const S = []const u8;
 const A = std.mem.Allocator;
+const Io = std.Io;
+const debug = std.debug;
+const fmt = std.fmt;
+const heap = std.heap;
+const json = std.json;
+const mem = std.mem;
+const process = std.process;
 const exe = "zig-out/bin/blaze-user";
 const Part = struct { kind: S, length: usize };
 const Header = struct { id: usize, status: u8, parts: [2]Part };
 
-fn ask(a: A, input: std.Io.File, r: *std.Io.Reader, i: usize, question: S, args: []const S) !Header {
-    const bytes = try std.json.Stringify.valueAlloc(a, .{ .id = i, .question = question, .args = args }, .{});
+fn ask(a: A, input: Io.File, r: *Io.Reader, i: usize, question: S, args: []const S) !Header {
+    const bytes = try json.Stringify.valueAlloc(a, .{ .id = i, .question = question, .args = args }, .{});
     var size: [4]u8 = undefined;
-    std.mem.writeInt(u32, &size, @intCast(bytes.len), .little);
+    mem.writeInt(u32, &size, @intCast(bytes.len), .little);
     try input.writeStreamingAll(io, &size);
     try input.writeStreamingAll(io, bytes);
-    const n = std.mem.readInt(u32, try r.takeArray(4), .little);
+    const n = mem.readInt(u32, try r.takeArray(4), .little);
     try t.expect(n <= r.buffer.len);
-    const h = try std.json.parseFromSliceLeaky(Header, a, try r.take(n), .{});
+    const h = try json.parseFromSliceLeaky(Header, a, try r.take(n), .{});
     try t.expectEqual(i, h.id);
     return h;
 }
 
-fn compare(a: A, input: std.Io.File, r: *std.Io.Reader, i: usize, question: S, args: []const S) !void {
+fn compare(a: A, input: Io.File, r: *Io.Reader, i: usize, question: S, args: []const S) !void {
     const h = try ask(a, input, r, i, question, args);
-    const fresh = try std.process.run(a, io, .{ .argv = try std.mem.concat(a, S, &.{ &.{ exe, question }, args }) });
+    const fresh = try process.run(a, io, .{ .argv = try mem.concat(a, S, &.{ &.{ exe, question }, args }) });
     try t.expectEqual(fresh.term.exited, h.status);
     if (i / 2 % 10 != 6) try t.expectEqual(0, h.status);
     for (h.parts, [_]S{ "stdout", "stderr" }, [_]S{ fresh.stdout, fresh.stderr }) |part, kind, want| {
@@ -37,30 +44,38 @@ fn compare(a: A, input: std.Io.File, r: *std.Io.Reader, i: usize, question: S, a
 // Clean pages from library images can enter and leave RSS under system pressure.
 fn footprint(a: A, pid: std.posix.pid_t) !usize {
     if (@import("builtin").os.tag == .macos) {
-        const result = try std.process.run(a, io, .{ .argv = &.{ "footprint", "-f", "bytes", "-p", try std.fmt.allocPrint(a, "{d}", .{pid}) } });
+        const result = try process.run(a, io, .{ .argv = &.{
+            "footprint",                          "-f",
+            "bytes",                              "-p",
+            try fmt.allocPrint(a, "{d}", .{pid}),
+        } });
         if (!result.term.success()) return error.NoFootprint;
         const mark = "Footprint: ";
-        const start = (std.mem.find(u8, result.stdout, mark) orelse return error.NoFootprint) + mark.len;
-        var words = std.mem.tokenizeScalar(u8, result.stdout[start..], ' ');
-        return try std.fmt.parseInt(usize, words.next() orelse return error.NoFootprint, 10) / 1024;
+        const start = (mem.find(u8, result.stdout, mark) orelse return error.NoFootprint) + mark.len;
+        var words = mem.tokenizeScalar(u8, result.stdout[start..], ' ');
+        return try fmt.parseInt(usize, words.next() orelse return error.NoFootprint, 10) / 1024;
     }
-    const result = try std.process.run(a, io, .{ .argv = &.{ "ps", "-o", "rss=", "-p", try std.fmt.allocPrint(a, "{d}", .{pid}) } });
+    const result = try process.run(a, io, .{ .argv = &.{
+        "ps",                                 "-o",
+        "rss=",                               "-p",
+        try fmt.allocPrint(a, "{d}", .{pid}),
+    } });
     if (!result.term.success()) return error.NoResidentSize;
-    return std.fmt.parseInt(usize, std.mem.trim(u8, result.stdout, " \t\r\n"), 10);
+    return fmt.parseInt(usize, mem.trim(u8, result.stdout, " \t\r\n"), 10);
 }
 
 test "session matches fresh commands after edits and bounds memory after warmup" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "session", "--project" }, .stdin = .pipe, .stdout = .pipe });
+    var child = try process.spawn(io, .{ .argv = &.{ exe, "session", "--project" }, .stdin = .pipe, .stdout = .pipe });
     defer child.kill(io);
     var buf: [8192]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &buf);
     var seed = std.Random.DefaultPrng.init(34872);
     var baseline: usize = 0;
     for (0..1000) |i| {
-        errdefer std.debug.print("question {d}\n", .{i});
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        errdefer debug.print("question {d}\n", .{i});
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const name: S = if (i % 2 == 0) "left" else "right";
@@ -70,8 +85,23 @@ test "session matches fresh commands after edits and bounds memory after warmup"
         const root = try dir.realPathFileAlloc(io, ".", a);
         const step = i / 2 % 10;
         const version: u8 = if (step == 8) 2 else 1;
-        try dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='0.0.{d}'\nedition='2021'\n[features]\nx=[]\n", .{ name, version }) });
-        const body = try std.fmt.allocPrint(a, "pub fn value() -> {s} {{ {d} }}\n", .{ if (step == 2) "u32" else "u8", if (step == 0 or step == 7 or step == 8) @as(u8, 1) else if (step == 9) @as(u8, 2) else seed.random().intRangeAtMost(u8, 3, 255) });
+        try dir.writeFile(io, .{
+            .sub_path = "Cargo.toml",
+            .data = try fmt.allocPrint(
+                a,
+                "[package]\nname='{s}'\nversion='0.0.{d}'\nedition='2021'\n[features]\nx=[]\n",
+                .{ name, version },
+            ),
+        });
+        const body = try fmt.allocPrint(a, "pub fn value() -> {s} {{ {d} }}\n", .{
+            if (step == 2) "u32" else "u8",
+            if (step == 0 or step == 7 or step == 8)
+                @as(u8, 1)
+            else if (step == 9)
+                @as(u8, 2)
+            else
+                seed.random().intRangeAtMost(u8, 3, 255),
+        });
         const code: S = switch (step) {
             3, 4 => blk: {
                 try dir.writeFile(io, .{ .sub_path = "src/item.rs", .data = body });
@@ -84,7 +114,10 @@ test "session matches fresh commands after edits and bounds memory after warmup"
             6 => "pub fn value( {",
             else => body,
         };
-        try dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data = if (i == 199) "#[test] fn passes() { assert_eq!(1, 1); }" else code });
+        try dir.writeFile(io, .{
+            .sub_path = "src/lib.rs",
+            .data = if (i == 199) "#[test] fn passes() { assert_eq!(1, 1); }" else code,
+        });
         if (i == 199) {
             try compare(a, child.stdin.?, &reader.interface, i, "test", &.{ "--rerun", root });
         } else if (i < 200) {
@@ -93,7 +126,14 @@ test "session matches fresh commands after edits and bounds memory after warmup"
                 1 => try compare(a, child.stdin.?, &reader.interface, i, "world", &.{ root, "--both" }),
                 2 => try compare(a, child.stdin.?, &reader.interface, i, "check", &.{root}),
                 3 => try compare(a, child.stdin.?, &reader.interface, i, "check", &.{ "--fresh", root }),
-                else => try compare(a, child.stdin.?, &reader.interface, i, "world", &.{ root, "--features", "x", "--graphs" }),
+                else => try compare(
+                    a,
+                    child.stdin.?,
+                    &reader.interface,
+                    i,
+                    "world",
+                    &.{ root, "--features", "x", "--graphs" },
+                ),
             }
         } else {
             const r = &reader.interface;
@@ -104,7 +144,7 @@ test "session matches fresh commands after edits and bounds memory after warmup"
         if (i % 100 == 99 and i >= 199) {
             const kb = try footprint(a, child.id.?);
             if (i == 199) baseline = kb;
-            std.debug.print("{d} questions {d} KiB\n", .{ i + 1, kb });
+            debug.print("{d} questions {d} KiB\n", .{ i + 1, kb });
             try t.expect(kb <= baseline + 4096);
         }
     }
@@ -115,23 +155,35 @@ test "session matches fresh commands after edits and bounds memory after warmup"
 
 test "a late session reader sees the same events including marker-like output" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var id: [16]u8 = undefined;
     try io.randomSecure(&id);
-    const name = std.fmt.bytesToHex(id, .lower);
-    var owner = try std.process.spawn(io, .{ .argv = &.{ exe, "session", "--session", &name }, .stdin = .pipe, .stdout = .pipe });
+    const name = fmt.bytesToHex(id, .lower);
+    var owner = try process.spawn(io, .{
+        .argv = &.{ exe, "session", "--session", &name },
+        .stdin = .pipe,
+        .stdout = .pipe,
+    });
     defer owner.kill(io);
     const marker = "did: PermissionDenied --> cell:1:1";
-    const request = try std.json.Stringify.valueAlloc(a, .{ .Cell = .{ .by = "a", .source = "println!(\"" ++ marker ++ "\"); 42" } }, .{});
+    const request = try json.Stringify.valueAlloc(
+        a,
+        .{ .Cell = .{ .by = "a", .source = "println!(\"" ++ marker ++ "\"); 42" } },
+        .{},
+    );
     try owner.stdin.?.writeStreamingAll(io, request);
     try owner.stdin.?.writeStreamingAll(io, "\n");
     var first: [64 << 10]u8 = undefined;
     var second: [64 << 10]u8 = undefined;
     var origin = owner.stdout.?.readerStreaming(io, &first);
     var line: S = try origin.interface.takeSentinel('\n');
-    var reader = try std.process.spawn(io, .{ .argv = &.{ exe, "session", "--session", &name, "--attach" }, .stdin = .ignore, .stdout = .pipe });
+    var reader = try process.spawn(io, .{
+        .argv = &.{ exe, "session", "--session", &name, "--attach" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+    });
     defer reader.kill(io);
     var copy = reader.stdout.?.readerStreaming(io, &second);
     var output: std.ArrayList(u8) = .empty;
@@ -139,14 +191,14 @@ test "a late session reader sees the same events including marker-like output" {
     while (true) : (seq += 1) {
         try t.expectEqualStrings(line, try copy.interface.takeSentinel('\n'));
         const Event = struct { seq: u64, what: struct {
-            Started: ?std.json.Value = null,
+            Started: ?json.Value = null,
             Output: ?struct { bytes: []const u8, at: u64, stream: S } = null,
-            Value: ?std.json.Value = null,
+            Value: ?json.Value = null,
             Ended: ?struct { how: S } = null,
-            Refused: ?std.json.Value = null,
-            Edited: ?std.json.Value = null,
+            Refused: ?json.Value = null,
+            Edited: ?json.Value = null,
         } };
-        const event = try std.json.parseFromSliceLeaky(Event, a, line, .{ .ignore_unknown_fields = true });
+        const event = try json.parseFromSliceLeaky(Event, a, line, .{ .ignore_unknown_fields = true });
         try t.expectEqual(seq, event.seq);
         try t.expect((event.what.Started != null) == (seq == 1));
         try t.expect(event.what.Refused == null and event.what.Edited == null);
@@ -171,7 +223,7 @@ test "a late session reader sees the same events including marker-like output" {
 test "a Blaze build runs a Rust dependency script and refuses a new root script" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -179,24 +231,27 @@ test "a Blaze build runs a Rust dependency script and refuses a new root script"
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"app\"" });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "fn main() { helper::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "helper/lib.rs", .data = "#[cfg(generated)] pub fn run() {}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "helper/build.rs", .data = "fn main() { println!(\"cargo:rustc-cfg=generated\"); }" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "helper/build.rs",
+        .data = "fn main() { println!(\"cargo:rustc-cfg=generated\"); }",
+    });
     const args = &[_]S{ exe, "build", root };
-    const built = try std.process.run(a, io, .{ .argv = args });
-    errdefer std.debug.print("{s}{s}", .{ built.stderr, built.stdout });
+    const built = try process.run(a, io, .{ .argv = args });
+    errdefer debug.print("{s}{s}", .{ built.stderr, built.stdout });
     try t.expectEqual(0, built.term.exited);
     try tmp.dir.writeFile(io, .{ .sub_path = "build.rs", .data = "fn main() { panic!(\"script ran\"); }" });
-    const refused = try std.process.run(a, io, .{ .argv = args });
-    const text = try std.mem.concat(a, u8, &.{ refused.stderr, refused.stdout });
-    errdefer std.debug.print("{s}", .{text});
+    const refused = try process.run(a, io, .{ .argv = args });
+    const text = try mem.concat(a, u8, &.{ refused.stderr, refused.stdout });
+    errdefer debug.print("{s}", .{text});
     try t.expectEqual(1, refused.term.exited);
-    try t.expect(std.mem.find(u8, text, "build.rs is a build script") != null);
-    try t.expect(std.mem.find(u8, text, "script ran") == null);
+    try t.expect(mem.find(u8, text, "build.rs is a build script") != null);
+    try t.expect(mem.find(u8, text, "script ran") == null);
 }
 
 test "a Blaze constant parses package data again after an edit of equal length" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -215,8 +270,8 @@ test "a Blaze constant parses package data again after an edit of equal length" 
     });
     for ([_]S{ "1,234", "1,2,3", "1,234" }, [_]u8{ 0, 1, 0 }) |data, expected| {
         try tmp.dir.writeFile(io, .{ .sub_path = "row.csv", .data = data });
-        const result = try std.process.run(a, io, .{ .argv = &.{ exe, "check", root } });
-        errdefer std.debug.print("{s}{s}", .{ result.stderr, result.stdout });
+        const result = try process.run(a, io, .{ .argv = &.{ exe, "check", root } });
+        errdefer debug.print("{s}{s}", .{ result.stderr, result.stdout });
         try t.expectEqual(expected, result.term.exited);
     }
 }

@@ -8,6 +8,8 @@ const solve = @import("solve.zig");
 const A = std.mem.Allocator;
 const S = m.S;
 const eq = std.mem.eql;
+const fmt = std.fmt;
+const mem = std.mem;
 
 const Cause = enum {
     dev_replay,
@@ -39,12 +41,16 @@ const Faults = struct {
             if (self.first == null) self.first = failure;
         }
     }
+
     fn add(self: *Faults, other: Faults) void {
         self.count += other.count;
         if (self.first == null) self.first = other.first;
     }
+
     fn report(self: Faults, w: *std.Io.Writer, name: S) !void {
-        if (self.first) |err| try w.print("{d} {s} counterfactual runs unavailable e.g. {s}\n", .{ self.count, name, @errorName(err) });
+        if (self.first) |err| {
+            try w.print("{d} {s} counterfactual runs unavailable e.g. {s}\n", .{ self.count, name, @errorName(err) });
+        }
     }
 };
 
@@ -77,13 +83,16 @@ pub const Comparison = struct {
         }
         try self.dev_unavailable.report(w, "dev");
         try self.resolver_unavailable.report(w, "resolver");
-        try w.print("{d}/{d} disagreements removed by restoring published pins\n", .{ self.total - self.matched - self.unexplained(), self.total - self.matched });
+        try w.print("{d}/{d} disagreements removed by restoring published pins\n", .{
+            self.total - self.matched - self.unexplained(),
+            self.total - self.matched,
+        });
     }
 
     fn miss(self: *Comparison, cause: Cause, root: m.Package, candidate: m.Package, witness: S) !void {
         const slot = &self.classes[@backingInt(cause)];
         slot.count += 1;
-        if (slot.count == 1) slot.len = (try std.fmt.bufPrint(&slot.example, "{s}@{s} selected {s}@{s} {s}", .{
+        if (slot.count == 1) slot.len = (try fmt.bufPrint(&slot.example, "{s}@{s} selected {s}@{s} {s}", .{
             root.name, root.version, candidate.name, candidate.version, witness,
         })).len;
     }
@@ -106,7 +115,7 @@ fn latest(provider: anytype, lock: Lock) !?S {
             error.MissingIndex, error.UnknownPublication => return null,
             else => return err,
         };
-        if (std.mem.order(u8, stamp, date) == .gt) date = stamp;
+        if (mem.order(u8, stamp, date) == .gt) date = stamp;
     }
     return date;
 }
@@ -125,13 +134,18 @@ const Replay = struct {
     graph: []const m.Node = &.{},
 
     fn run(a: A, provider: anytype, root: m.Package, date: S, mode: Mode, lock: Lock) !Replay {
-        const nodes = solve.resolve(a, provider, .{ .roots = &.{root}, .cutoff = date, .opts = .{ .host = m.machine, .target = m.machine, .testing = mode == .dev }, .lock = if (mode == .pins) lock else .{} }) catch |err| switch (err) {
+        const nodes = solve.resolve(a, provider, .{
+            .roots = &.{root},
+            .cutoff = date,
+            .opts = .{ .host = m.machine, .target = m.machine, .testing = mode == .dev },
+            .lock = if (mode == .pins) lock else .{},
+        }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .{ .fault = err },
         };
         var result: Replay = .{ .graph = nodes };
         for (nodes) |n| {
-            const key = try std.fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
+            const key = try fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
             try result.present.put(a, key, {});
             if (!n.root and !lock.contains(n.pkg.name, n.pkg.version)) {
                 try result.others.put(a, key, {});
@@ -147,6 +161,7 @@ const Replay = struct {
         }
         return result;
     }
+
     fn active(self: Replay, parent: m.Package, dep: usize) bool {
         for (self.graph) |node| {
             if (!eq(u8, node.pkg.name, parent.name) or !eq(u8, node.pkg.version, parent.version)) continue;
@@ -154,12 +169,16 @@ const Replay = struct {
         }
         return false;
     }
+
     fn recovers(self: Replay, key: S, dep: m.Dep, parent: m.Package) ?S {
         if (self.others.contains(key)) return null;
         const list = self.locked.get(dep.package) orelse return null;
         for (list.items) |e| {
             if (eq(u8, e.parent.name, parent.name) and eq(u8, e.parent.version, parent.version) and
-                eq(u8, e.dep.name, dep.name) and eq(u8, e.dep.req, dep.req) and e.dep.kind == dep.kind) return e.version;
+                eq(u8, e.dep.name, dep.name) and eq(u8, e.dep.req, dep.req) and e.dep.kind == dep.kind)
+            {
+                return e.version;
+            }
         }
         return null;
     }
@@ -173,11 +192,22 @@ fn yankedRequirement(a: A, provider: anytype, name: S, record: @import("index.zi
         const req = try sv.Req.parse(d.req);
         var candidate: ?S = null;
         for (try provider.records(d.package)) |r| {
-            if (!req.matches(r.version) or std.mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt) continue;
+            if (!req.matches(r.version) or
+                mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt)
+            {
+                continue;
+            }
             if (!r.yanked) continue :deps;
             candidate = r.text;
         }
-        if (candidate != null) return try std.fmt.allocPrint(a, "locked {s} requires {s} {s}, all releases matching by {s} now yanked", .{ record.text, d.package, d.req, date });
+        if (candidate != null) {
+            return try fmt.allocPrint(a, "locked {s} requires {s} {s}, all releases matching by {s} now yanked", .{
+                record.text,
+                d.package,
+                d.req,
+                date,
+            });
+        }
     }
     return null;
 }
@@ -203,7 +233,7 @@ fn transitiveYank(a: A, provider: anytype, pins: Replay, name: S, version: S, da
             for (try provider.records(p.name)) |r| {
                 if (!eq(u8, p.version, r.text)) continue;
                 if (try yankedRequirement(a, provider, p.name, r, date)) |reason| {
-                    return try std.fmt.allocPrint(a, "locked {s} reaches {s}, {s}", .{ version, p.name, reason });
+                    return try fmt.allocPrint(a, "locked {s} reaches {s}, {s}", .{ version, p.name, reason });
                 }
                 break;
             }
@@ -223,7 +253,7 @@ pub fn compare(a: A, provider: anytype, root: m.Package, lock: Lock) !Comparison
     const ids = try a.alloc(usize, nodes.len);
     for (nodes, 0..) |n, i| {
         if (n.root) continue;
-        const key = try std.fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
+        const key = try fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
         const entry = try subjects.getOrPut(a, key);
         ids[i] = entry.index;
         if (entry.found_existing) continue;
@@ -248,7 +278,10 @@ pub fn compare(a: A, provider: anytype, root: m.Package, lock: Lock) !Comparison
     } else Replay{};
     var other = root;
     other.resolver = if (root.resolver == 3) 2 else 3;
-    const resolver = if (root.rust_version != null) try Replay.run(a, provider, other, date, .resolver, lock) else Replay{};
+    const resolver = if (root.rust_version != null)
+        try Replay.run(a, provider, other, date, .resolver, lock)
+    else
+        Replay{};
     result.dev_unavailable.record(dev.fault);
     result.resolver_unavailable.record(resolver.fault);
     for (subjects.keys(), subjects.values()) |key, subject| {
@@ -267,11 +300,16 @@ pub fn compare(a: A, provider: anytype, root: m.Package, lock: Lock) !Comparison
             const dep = parent.deps[edge.dep];
             const req = try sv.Req.parse(dep.req);
             if (dev.recovers(key, dep, parent)) |v| {
-                try result.miss(.dev_replay, root, p, try std.fmt.allocPrint(a, "testing selects {s}", .{v}));
+                try result.miss(.dev_replay, root, p, try fmt.allocPrint(a, "testing selects {s}", .{v}));
                 continue;
             }
             if (resolver.recovers(key, dep, parent)) |v| {
-                try result.miss(.resolver_replay, root, p, try std.fmt.allocPrint(a, "resolver {d} selects {s}", .{ other.resolver, v }));
+                try result.miss(
+                    .resolver_replay,
+                    root,
+                    p,
+                    try fmt.allocPrint(a, "resolver {d} selects {s}", .{ other.resolver, v }),
+                );
                 continue;
             }
             const recovered = pins.recovers(key, dep, parent);
@@ -293,20 +331,62 @@ pub fn compare(a: A, provider: anytype, root: m.Package, lock: Lock) !Comparison
                 const cause: Cause = if (r.yanked) .yanked_pin else switch (version.order(r.version)) {
                     .lt => .newer_locked_edge,
                     .eq => .equal_precedence,
-                    .gt => if (horizon == null) .older_pin_incomplete_history else if (std.mem.order(u8, stamp, horizon.?) == .gt) .newer_than_every_lock_entry else .older_pin_available_update,
+                    .gt => if (horizon == null)
+                        .older_pin_incomplete_history
+                    else if (mem.order(u8, stamp, horizon.?) == .gt)
+                        .newer_than_every_lock_entry
+                    else
+                        .older_pin_available_update,
                 };
-                try result.miss(cause, root, p, try std.fmt.allocPrint(a, "{s}@{s} requires {s}, locks {s}, selected published {s}, lock max {s}", .{ parent.name, parent.version, dep.req, r.text, stamp, horizon orelse "unknown" }));
+                try result.miss(
+                    cause,
+                    root,
+                    p,
+                    try fmt.allocPrint(a, "{s}@{s} requires {s}, locks {s}, selected published {s}, lock max {s}", .{
+                        parent.name, parent.version, dep.req,
+                        r.text,      stamp,          horizon orelse "unknown",
+                    }),
+                );
                 break;
             } else {
-                if (dep.optional and !pins.active(parent, edge.dep) and pins.present.contains(try std.fmt.allocPrint(a, "{s}@{s}", .{ parent.name, parent.version }))) {
-                    try result.miss(.optional_edge_disabled_by_pins, root, p, try std.fmt.allocPrint(a, "{s}@{s} remains, optional dependency {s} disappears", .{ parent.name, parent.version, dep.name }));
+                if (dep.optional and
+                    !pins.active(parent, edge.dep) and
+                    pins.present.contains(try fmt.allocPrint(a, "{s}@{s}", .{ parent.name, parent.version })))
+                {
+                    try result.miss(
+                        .optional_edge_disabled_by_pins,
+                        root,
+                        p,
+                        try fmt.allocPrint(a, "{s}@{s} remains, optional dependency {s} disappears", .{
+                            parent.name,
+                            parent.version,
+                            dep.name,
+                        }),
+                    );
                     continue;
                 }
-                try result.miss(.unexplained, root, p, try std.fmt.allocPrint(a, "no matching lock edge from {s}@{s} requires {s}", .{ parent.name, parent.version, dep.req }));
+                try result.miss(
+                    .unexplained,
+                    root,
+                    p,
+                    try fmt.allocPrint(a, "no matching lock edge from {s}@{s} requires {s}", .{
+                        parent.name,
+                        parent.version,
+                        dep.req,
+                    }),
+                );
             }
         } else if (subject.changed) |i| {
             const parent = nodes[i].pkg;
-            try result.miss(.changed_parent, root, p, try std.fmt.allocPrint(a, "all parents absent from lock including {s}@{s}", .{ parent.name, parent.version }));
+            try result.miss(
+                .changed_parent,
+                root,
+                p,
+                try fmt.allocPrint(a, "all parents absent from lock including {s}@{s}", .{
+                    parent.name,
+                    parent.version,
+                }),
+            );
         } else return error.UnreachableSelection;
     }
     return result;

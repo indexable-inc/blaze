@@ -1,5 +1,11 @@
 const std = @import("std");
 const general = @import("general.zig").general;
+const os_fast = @import("os_fast.zig");
+const Io = std.Io;
+const Thread = std.Thread;
+const c = std.c;
+const math = std.math;
+const testing = std.testing;
 const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
@@ -18,17 +24,17 @@ pub const runDynamicDag = chase.runDynamicDag;
 pub const WorkerCtx = struct { worker_id: usize };
 
 // QoS is a scheduling preference. The kernel retains core placement.
-fn workerQos(id: usize, fast_count: usize) std.c.qos_class_t {
+fn workerQos(id: usize, fast_count: usize) c.qos_class_t {
     return if (id < fast_count) .USER_INTERACTIVE else .USER_INITIATED;
 }
 
 const CallerQos = struct {
-    class: if (chase.apple_arm) std.c.qos_class_t else void,
+    class: if (chase.apple_arm) c.qos_class_t else void,
     priority: c_int,
 
     fn read() ?CallerQos {
         var old: CallerQos = undefined;
-        if (std.c.pthread_get_qos_class_np(std.c.pthread_self(), &old.class, &old.priority) != 0) return null;
+        if (c.pthread_get_qos_class_np(c.pthread_self(), &old.class, &old.priority) != 0) return null;
         return old;
     }
 
@@ -37,24 +43,24 @@ const CallerQos = struct {
         const old = read() orelse return null;
         // UNSPECIFIED is not a valid setter argument, so leave opted-out callers alone.
         if (old.class == .UNSPECIFIED or old.class == .USER_INTERACTIVE) return null;
-        if (std.c.pthread_set_qos_class_self_np(workerQos(0, fast_count), 0) != 0) return null;
+        if (c.pthread_set_qos_class_self_np(workerQos(0, fast_count), 0) != 0) return null;
         return old;
     }
 
     fn restore(old: CallerQos) void {
-        if (chase.apple_arm) _ = std.c.pthread_set_qos_class_self_np(old.class, old.priority);
+        if (chase.apple_arm) _ = c.pthread_set_qos_class_self_np(old.class, old.priority);
     }
 };
 
 /// Single synchronous dispatcher. Callbacks must not reenter this pool.
 pub const WorkPool = struct {
     allocator: A,
-    io: std.Io,
+    io: Io,
     /// The caller is one of them.
     workers: usize,
     wait_policy: chase.WaitPolicy,
     fast_count: usize,
-    threads: [63]std.Thread = undefined,
+    threads: [63]Thread = undefined,
     epoch: Atomic(u32) align(64) = .init(0),
     sleeping_workers: Atomic(u32) align(64) = .init(0),
     completion: sync.Completion align(64) = .{},
@@ -66,38 +72,51 @@ pub const WorkPool = struct {
         count: usize,
     };
 
-    pub fn init(allocator: A, io: std.Io, num_threads: usize) !*WorkPool {
-        const requested = if (num_threads == 0) std.Thread.getCpuCount() catch 4 else num_threads;
-        const n = std.math.clamp(requested, 1, 64);
+    pub fn init(allocator: A, io: Io, num_threads: usize) !*WorkPool {
+        const requested = if (num_threads == 0) Thread.getCpuCount() catch 4 else num_threads;
+        const n = math.clamp(requested, 1, 64);
         const self = try allocator.create(WorkPool);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .io = io, .workers = n, .wait_policy = .detect(), .fast_count = @min(n, chase.WaitPolicy.hostValue("hw.perflevel0.physicalcpu")) };
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .workers = n,
+            .wait_policy = .detect(),
+            .fast_count = @min(n, chase.WaitPolicy.hostValue("hw.perflevel0.physicalcpu")),
+        };
         var spawned: usize = 0;
         errdefer self.stop(spawned);
         while (spawned < n - 1) : (spawned += 1) {
-            self.threads[spawned] = try std.Thread.spawn(.{ .stack_size = stack_bytes }, worker, .{ self, spawned + 1 });
+            self.threads[spawned] = try Thread.spawn(.{ .stack_size = stack_bytes }, worker, .{ self, spawned + 1 });
         }
         return self;
     }
+
     fn stop(self: *WorkPool, n: usize) void {
         self.job = null;
         self.publish();
         for (self.threads[0..n]) |thread| thread.join();
     }
+
     pub fn deinit(self: *WorkPool) void {
         self.stop(self.workers - 1);
         self.allocator.destroy(self);
     }
+
     pub fn threadCount(self: *const WorkPool) usize {
         return self.workers;
     }
+
     fn publish(self: *WorkPool) void {
         // Strengthen release/acquire to SC so neither side can miss both announcements.
         _ = self.epoch.fetchAdd(1, .seq_cst);
-        if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+        if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, math.maxInt(u32));
     }
+
     fn worker(self: *WorkPool, id: usize) void {
-        if (chase.apple_arm and self.fast_count > 0) _ = std.c.pthread_set_qos_class_self_np(workerQos(id, self.fast_count), 0);
+        if (chase.apple_arm and self.fast_count > 0) {
+            _ = c.pthread_set_qos_class_self_np(workerQos(id, self.fast_count), 0);
+        }
         // The first dispatch may precede thread startup.
         var seen: u32 = 0;
         while (true) {
@@ -117,24 +136,48 @@ pub const WorkPool = struct {
             self.completion.finish(self.io);
         }
     }
+
     fn execute(self: *WorkPool, job: Job, id: usize) void {
         var wc = WorkerCtx{ .worker_id = id };
         job.run(self, job.context, &wc, job.count);
     }
 
-    pub fn parallelFor(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+    pub fn parallelFor(
+        self: *WorkPool,
+        count: usize,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void,
+    ) void {
         self.dispatch(count, ctx, func, .static);
     }
-    pub fn parallelForLpt(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+
+    pub fn parallelForLpt(
+        self: *WorkPool,
+        count: usize,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void,
+    ) void {
         self.dispatch(count, ctx, func, .lpt);
     }
-    pub fn parallelForSteal(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+
+    pub fn parallelForSteal(
+        self: *WorkPool,
+        count: usize,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void,
+    ) void {
         self.dispatch(count, ctx, func, .steal);
     }
 
     const Schedule = enum { static, steal, lpt };
 
-    fn dispatch(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void, comptime schedule: Schedule) void {
+    fn dispatch(
+        self: *WorkPool,
+        count: usize,
+        ctx: anytype,
+        comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void,
+        comptime schedule: Schedule,
+    ) void {
         if (count == 0) return;
         const n = self.workers;
         if (count == 1 or n == 1) {
@@ -144,7 +187,9 @@ pub const WorkPool = struct {
             for (0..count) |i| func(ctx, i, &wc);
             return;
         }
-        if (schedule != .static) self.next_idx.store(if (schedule == .lpt) @min(count, self.fast_count) else 0, .monotonic);
+        if (schedule != .static) {
+            self.next_idx.store(if (schedule == .lpt) @min(count, self.fast_count) else 0, .monotonic);
+        }
 
         const Runner = struct {
             fn run(pool: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, total: usize) void {
@@ -169,9 +214,12 @@ pub const WorkPool = struct {
                     func(arg.*, wc.worker_id, wc);
                 const step: usize = if (schedule == .lpt) 1 else @max(1, total / (workers * 4));
                 // Reserve one partial chunk and one failed claim per worker.
-                const can_add = step <= (std.math.maxInt(usize) - total) / (workers + 1);
+                const can_add = step <= (math.maxInt(usize) - total) / (workers + 1);
                 while (true) {
-                    const start = if (can_add) pool.next_idx.fetchAdd(step, .monotonic) else pool.claimTail(total, step);
+                    const start = if (can_add)
+                        pool.next_idx.fetchAdd(step, .monotonic)
+                    else
+                        pool.claimTail(total, step);
                     if (start >= total) return;
                     for (start..@min(total, start +| step)) |i| func(arg.*, i, wc);
                 }
@@ -206,8 +254,8 @@ pub const WorkPool = struct {
 var shared_pool_mutex: sync.Lock = .{};
 var shared_pool_instance: ?*WorkPool = null;
 /// The thread that holds the lock. It would wait for itself if it took the lock again.
-var shared_pool_holder: Atomic(std.Thread.Id) = .init(nobody);
-const nobody = std.math.maxInt(std.Thread.Id);
+var shared_pool_holder: Atomic(Thread.Id) = .init(nobody);
+const nobody = math.maxInt(Thread.Id);
 
 pub const SharedPoolLease = struct {
     pool: *WorkPool,
@@ -228,7 +276,7 @@ pub const SharedPoolLease = struct {
 
 pub fn requestedJobs() !?u32 {
     if (@import("builtin").is_test) return 2;
-    const value = @import("os_fast.zig").envVar("BLAZE_JOBS") orelse return null;
+    const value = os_fast.envVar("BLAZE_JOBS") orelse return null;
     const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
     if (n == 0 or n > 64) return error.InvalidBlazeJobs;
     return n;
@@ -236,15 +284,15 @@ pub fn requestedJobs() !?u32 {
 
 /// Acquires the process-wide pool (at most six cores) or a temporary pool
 /// when `jobs != 0`. A caller may acquire it again except inside a job.
-pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
+pub fn acquirePool(io: Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
             .pool = try WorkPool.init(general, io, jobs),
             .from = .own,
         };
     }
-    const parking = std.Io.Threaded.global_single_threaded.io();
-    const me = std.Thread.getCurrentId();
+    const parking = Io.Threaded.global_single_threaded.io();
+    const me = Thread.getCurrentId();
     // Only this thread ever stores its own id, so a match cannot be stale.
     if (shared_pool_holder.load(.monotonic) == me) {
         const pool = shared_pool_instance.?;
@@ -253,7 +301,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     shared_pool_mutex.lock();
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
-        const cpus = try requestedJobs() orelse std.Thread.getCpuCount() catch 4;
+        const cpus = try requestedJobs() orelse Thread.getCpuCount() catch 4;
         shared_pool_instance = try WorkPool.init(general, parking, @min(6, cpus));
     }
     shared_pool_holder.store(me, .monotonic);
@@ -261,44 +309,46 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
 }
 
 pub fn acquireSharedPool() !SharedPoolLease {
-    return acquirePool(std.Io.Threaded.global_single_threaded.io(), 0);
+    return acquirePool(Io.Threaded.global_single_threaded.io(), 0);
 }
 
 pub const MappedFile = struct {
     data: []const u8,
-    mapping: if (darwin) []align(std.heap.page_size_min) const u8 else std.Io.File.MemoryMap,
+    mapping: if (darwin) []align(std.heap.page_size_min) const u8 else Io.File.MemoryMap,
 
     pub fn deinit(self: *MappedFile) void {
-        if (self.data.len != 0) if (darwin) @import("os_fast.zig").munmap(self.mapping) else self.mapping.destroy(std.Io.Threaded.global_single_threaded.io());
+        if (self.data.len != 0) {
+            if (darwin) os_fast.munmap(self.mapping) else self.mapping.destroy(Io.Threaded.global_single_threaded.io());
+        }
         self.data = "";
     }
 };
 
 pub fn readFileMmap(path: []const u8) !MappedFile {
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const io = Io.Threaded.global_single_threaded.io();
     const file = if (darwin)
         try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)
     else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
+        try Io.Dir.cwd().openFile(io, path, .{});
     defer if (darwin) {
-        _ = std.c.close(file);
+        _ = c.close(file);
     } else file.close(io);
     const size = if (darwin) blk: {
-        var st: std.c.Stat = undefined;
-        while (std.c.fstat(file, &st) != 0) {
-            if (std.c.errno(-1) != .INTR) return error.StatFailed;
+        var st: c.Stat = undefined;
+        while (c.fstat(file, &st) != 0) {
+            if (c.errno(-1) != .INTR) return error.StatFailed;
         }
-        if (!std.c.S.ISREG(st.mode)) return error.NotRegularFile;
+        if (!c.S.ISREG(st.mode)) return error.NotRegularFile;
         break :blk st.size;
     } else blk: {
         const st = try file.stat(io);
         if (st.kind != .file) return error.NotRegularFile;
         break :blk st.size;
     };
-    const len = std.math.cast(usize, size) orelse return error.FileTooBig;
+    const len = math.cast(usize, size) orelse return error.FileTooBig;
     if (len == 0) return .{ .data = "", .mapping = undefined };
     const map = if (darwin)
-        try @import("os_fast.zig").mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
+        try os_fast.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
     else
         try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true, .write = false } });
     return .{ .data = if (darwin) map else map.memory, .mapping = map };
@@ -308,40 +358,44 @@ test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
     const Batch = struct {
         owners: [37]usize = @splat(99),
         classes: [18]?CallerQos = @splat(null),
+
         fn record(batch: *@This(), i: usize, wc: *WorkerCtx) void {
             batch.owners[i] = wc.worker_id;
         }
+
         fn inspect(batch: *@This(), i: usize, _: *WorkerCtx) void {
             batch.classes[i] = CallerQos.read();
         }
     };
     var batch: Batch = .{};
-    const team = try WorkPool.init(std.testing.allocator, std.testing.io, 18);
+    const team = try WorkPool.init(testing.allocator, testing.io, 18);
     defer team.deinit();
     if (chase.apple_arm and team.fast_count != 0) {
         const before = CallerQos.read() orelse return error.MissingQos;
         team.parallelFor(18, &batch, Batch.inspect);
-        try std.testing.expectEqual(before, CallerQos.read() orelse return error.MissingQos);
+        try testing.expectEqual(before, CallerQos.read() orelse return error.MissingQos);
         for (batch.classes, 0..) |value, id| {
             if (id == 0 and before.class == .UNSPECIFIED) continue;
-            try std.testing.expectEqual(workerQos(id, team.fast_count), (value orelse return error.MissingQos).class);
+            try testing.expectEqual(workerQos(id, team.fast_count), (value orelse return error.MissingQos).class);
         }
     }
     team.parallelForLpt(batch.owners.len, &batch, Batch.record);
     for (batch.owners, 0..) |id, i| {
-        try std.testing.expect(id < team.threadCount());
-        if (i < team.fast_count) try std.testing.expectEqual(i, id);
+        try testing.expect(id < team.threadCount());
+        if (i < team.fast_count) try testing.expectEqual(i, id);
     }
 }
 
 test "work_pool: the holder of the shared pool borrows it again, but not inside a job" {
-    const t = std.testing;
+    const t = testing;
     const Job = struct {
         fn nested(seen: *Atomic(u32), _: usize, wc: *WorkerCtx) void {
             // Only the caller's thread holds the lease. Another would wait until it is released.
             if (wc.worker_id != 0) return;
-            if (acquireSharedPool()) |lease| lease.release() else |err| {
-                if (err == error.SharedPoolBusy) _ = seen.fetchAdd(1, .monotonic);
+            if (acquireSharedPool()) |lease| {
+                lease.release();
+            } else |err| if (err == error.SharedPoolBusy) {
+                _ = seen.fetchAdd(1, .monotonic);
             }
         }
     };

@@ -3,6 +3,7 @@ const std = @import("std");
 const ssa = @import("mod.zig");
 const IrType = ssa.IrType;
 const Op = ssa.Op;
+const math = std.math;
 
 /// What a binary integer operation means on each lane of words of type T.
 /// Shift counts wrap at the width. A zero divisor is the caller's to refuse.
@@ -10,7 +11,7 @@ pub fn lanes(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n,
     const w = @bitSizeOf(T);
     const V = @Vector(n, T);
     const S = @Vector(n, @Int(.signed, w));
-    const count: @Vector(n, std.math.Log2Int(T)) = @truncate(b);
+    const count: @Vector(n, math.Log2Int(T)) = @truncate(b);
     const yes: V = @splat(1);
     const no: V = @splat(0);
     const sa: S = @bitCast(a);
@@ -52,10 +53,30 @@ pub fn lanes(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n,
 /// Null for a zero divisor, a quotient that does not fit, and anything that is not a binary operation.
 pub fn binary(op: Op, a: u64, b: u64) ?u64 {
     return switch (op) {
-        inline .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => |o| word(o, a, b),
-        .ror32 => std.math.rotr(u32, @truncate(a), b % 32),
+        inline .add,
+        .sub,
+        .mul,
+        .umulh,
+        .smulh,
+        .adds_c,
+        .subs_b,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .lsr,
+        .asr,
+        .ror,
+        .cmp_eq,
+        .cmp_ne,
+        .cmp_lt,
+        .cmp_le,
+        .cmp_ult,
+        .cmp_ule,
+        => |o| word(o, a, b),
+        .ror32 => math.rotr(u32, @truncate(a), b % 32),
         inline .udiv, .urem => |o| if (b != 0) word(o, a, b) else null,
-        .sdiv => if (b == 0 or (a == 1 << 63 and b == std.math.maxInt(u64))) null else word(.sdiv, a, b),
+        .sdiv => if (b == 0 or (a == 1 << 63 and b == math.maxInt(u64))) null else word(.sdiv, a, b),
         .fadd => @bitCast(@as(f64, @bitCast(a)) + @as(f64, @bitCast(b))),
         .fsub => @bitCast(@as(f64, @bitCast(a)) - @as(f64, @bitCast(b))),
         .fmul => @bitCast(@as(f64, @bitCast(a)) * @as(f64, @bitCast(b))),
@@ -103,16 +124,22 @@ pub fn unary(op: Op, from: IrType, to: IrType, bits: u64) ?u64 {
             const x: f64 = @bitCast(bits);
             break :blk if (x >= 0) @bitCast(@sqrt(x)) else null;
         },
-        .u64_to_f64 => if (to == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(bits)))) else @bitCast(@as(f64, @floatFromInt(bits))),
-        .i64_to_f64 => if (to == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(@as(i64, @bitCast(bits)))))) else @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(bits))))),
+        .u64_to_f64 => if (to == .f32)
+            @as(u32, @bitCast(@as(f32, @floatFromInt(bits))))
+        else
+            @bitCast(@as(f64, @floatFromInt(bits))),
+        .i64_to_f64 => if (to == .f32)
+            @as(u32, @bitCast(@as(f32, @floatFromInt(@as(i64, @bitCast(bits))))))
+        else
+            @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(bits))))),
         .f64_to_u64 => blk: {
             const f: f64 = if (from == .f32) @as(f32, @bitCast(@as(u32, @truncate(bits)))) else @bitCast(bits);
-            if (!std.math.isFinite(f) or f < 0 or f >= 18446744073709551616.0) return null;
+            if (!math.isFinite(f) or f < 0 or f >= 18446744073709551616.0) return null;
             break :blk @intFromFloat(f);
         },
         .f64_to_i64 => blk: {
             const f: f64 = if (from == .f32) @as(f32, @bitCast(@as(u32, @truncate(bits)))) else @bitCast(bits);
-            if (!std.math.isFinite(f) or f < -9223372036854775808.0 or f >= 9223372036854775808.0) return null;
+            if (!math.isFinite(f) or f < -9223372036854775808.0 or f >= 9223372036854775808.0) return null;
             break :blk @bitCast(@as(i64, @intFromFloat(f)));
         },
         .float_resize => switch (from) {
@@ -250,11 +277,15 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
 
 /// The number of bits comes modulo the width.
 fn shifted(comptime T: type, way: enum { left, right }, x: [2]u64, y: [2]u64) [2]u64 {
-    const by: @Vector(16 / @sizeOf(T), std.math.Log2Int(T)) = @truncate(@as(@Vector(16 / @sizeOf(T), @Int(.unsigned, @bitSizeOf(T))), @bitCast(y)));
+    const by: @Vector(16 / @sizeOf(T), math.Log2Int(T)) = @truncate(@as(
+        @Vector(16 / @sizeOf(T), @Int(.unsigned, @bitSizeOf(T))),
+        @bitCast(y),
+    ));
     return @bitCast(if (way == .left) split(T, x) << by else split(T, x) >> by);
 }
-fn turned(comptime T: type, op: ssa.VectorOp, x: [2]u64, by: std.math.Log2Int(T)) ?[2]u64 {
-    const V = @Vector(16 / @sizeOf(T), std.math.Log2Int(T));
+
+fn turned(comptime T: type, op: ssa.VectorOp, x: [2]u64, by: math.Log2Int(T)) ?[2]u64 {
+    const V = @Vector(16 / @sizeOf(T), math.Log2Int(T));
     const n: V = @splat(by);
     const v = split(T, x);
     return switch (op) {
@@ -265,27 +296,34 @@ fn turned(comptime T: type, op: ssa.VectorOp, x: [2]u64, by: std.math.Log2Int(T)
         else => null,
     };
 }
+
 fn split(comptime T: type, x: [2]u64) @Vector(16 / @sizeOf(T), T) {
     return @bitCast(x);
 }
+
 fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
     return @bitCast(lanes(T, 16 / @sizeOf(T), op, split(T, x), split(T, y)));
 }
+
 fn doubles(comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
     return .{ binary(op, x[0], y[0]).?, binary(op, x[1], y[1]).? };
 }
+
 fn ones(comptime T: type, yes: @Vector(16 / @sizeOf(T), bool)) [2]u64 {
     const V = @Vector(16 / @sizeOf(T), T);
-    return @bitCast(@select(T, yes, @as(V, @splat(std.math.maxInt(T))), @as(V, @splat(0))));
+    return @bitCast(@select(T, yes, @as(V, @splat(math.maxInt(T))), @as(V, @splat(0))));
 }
+
 fn even(comptime T: type, x: [2]u64) u64 {
     const V = @Vector(8 / @sizeOf(T), T);
     return @bitCast(@as(V, @truncate(split(@Int(.unsigned, 2 * @bitSizeOf(T)), x))));
 }
+
 fn odd(comptime T: type, x: [2]u64) u64 {
     const Wide = @Int(.unsigned, 2 * @bitSizeOf(T));
     return even(T, @bitCast(split(Wide, x) >> @splat(@bitSizeOf(T))));
 }
+
 fn interlaced(comptime T: type, x: u64, y: u64) [2]u64 {
     const V = @Vector(8 / @sizeOf(T), T);
     return @bitCast(std.simd.interlace(.{ @as(V, @bitCast(x)), @as(V, @bitCast(y)) }));

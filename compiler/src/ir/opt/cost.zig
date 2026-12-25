@@ -24,25 +24,20 @@ pub fn sinks(f: *const ssa.Function, x: ssa.Inst, condition: ssa.ValueId) bool {
     var held: usize = 0;
     var inputs = x.directOperands();
     var last: ssa.ValueId = ssa.NONE;
-    const asked = named(f, condition);
+    const asked = f.original(condition);
     while (inputs.next()) |input| {
-        if (input.value < f.insts.len and named(f, input.value) == asked) return true;
-        if (input.value == last or input.value >= f.insts.len or f.insts.items(.op)[input.value] == .const_u64) continue;
+        if (input.value < f.insts.len and f.original(input.value) == asked) return true;
+        if (input.value == last or input.value >= f.insts.len or f.insts.items(.op)[input.value] == .const_u64) {
+            continue;
+        }
         last = input.value;
         held += 1;
     }
     return held <= 1;
 }
 
-/// The value itself. A copy only says more of it.
-fn named(f: *const ssa.Function, v: ssa.ValueId) ssa.ValueId {
-    var at = v;
-    while (f.insts.items(.op)[at] == .copy) at = f.insts.items(.lhs)[at];
-    return at;
-}
-
-/// How much of a block is copied to save one branch, besides phis and constants. `threaded_insts` counts what is left to
-/// compute on the way that gets the copy, and `threaded_most` everything.
+/// How much of a block is copied to save one branch, besides phis and constants. `threaded_insts` counts what is left
+/// to compute on the way that gets the copy, and `threaded_most` everything.
 pub const threaded_insts = 8;
 pub const threaded_most = 24;
 
@@ -75,8 +70,8 @@ pub fn shortLoopGrowth(insts: usize) usize {
     return @max(short_local_insts, insts / 2);
 }
 
-/// How many comparisons one byte may take: a value, a span, or a value that the program computes. A set of more spans is
-/// looked up in two tables, which take six operations whatever the set is.
+/// How many comparisons one byte may take: a value, a span, or a value that the program computes. A set of more spans
+/// is looked up in two tables, which take six operations whatever the set is.
 pub const searched_tests = 5;
 
 /// Each search takes about 90 instructions.

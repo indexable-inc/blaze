@@ -7,6 +7,7 @@ const Typed = @import("../body/typed.zig").Typed;
 const ty = @import("../types/ty.zig");
 const primRange = @import("range/prove.zig").primRange;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 const Int = i130;
 const budget = 256;
 const terms = @import("range/terms.zig");
@@ -75,11 +76,15 @@ fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     const checked = try stored.checked(q, d);
     if (checked.* != .body or !checked.body.has_contracts)
         return .{ .kind = .contracts, .body = out, .final = checked.* == .body };
-    if (q.reads == null) if (q.db.recordOf(d, .contracts)) |record| if (try record.miss(?Answer, Answer.read(record, q.a, d.index))) |found| {
-        out.* = found;
-        checked.body.leave(q.db, .contracts);
-        return .{ .kind = .contracts, .body = out, .final = true, .mapped = true };
-    };
+    if (q.reads == null) {
+        if (q.db.recordOf(d, .contracts)) |record| {
+            if (try record.miss(?Answer, Answer.read(record, q.a, d.index))) |found| {
+                out.* = found;
+                checked.body.leave(q.db, .contracts);
+                return .{ .kind = .contracts, .body = out, .final = true, .mapped = true };
+            }
+        }
+    }
     const scope = try stored.Stay.begin(q, d);
     defer scope.end(q);
     const scratch = scope.room.arena.allocator();
@@ -88,7 +93,17 @@ fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         return q.failed(d, err);
     };
     const cycles = q.cycles;
-    out.findings = try searchFor(q.a, scratch, scope.ts, q, &body.h, &body.t, q.text(q.name(d)), null, try walked(q, scratch, scope.ts, &body));
+    out.findings = try searchFor(
+        q.a,
+        scratch,
+        scope.ts,
+        q,
+        &body.h,
+        &body.t,
+        q.text(q.name(d)),
+        null,
+        try walked(q, scratch, scope.ts, &body),
+    );
     out.bounds = try bounds(q.a, scratch, scope.ts, q.lang(.slice_len_fn), &body.h, &body.t, out.*);
     out.slots = try slotContracts(q, scope.ts, &body.h, &body.t);
     const final = cycles == q.cycles;
@@ -106,8 +121,17 @@ fn walked(q: *Worker, a: A, ts: ty.Types, body: *const stored.Checked.Body) quer
     const flow = @import("mod.zig");
     const d = body.h.owner;
     const mark = q.mark();
-    const output = @import("stored.zig").declared(ts, q, d) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else out;
-    const list = flow.clauses(a, ts, q, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition) catch |err| {
+    const output = @import("stored.zig").declared(ts, q, d) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else out;
+    const list = flow.clauses(
+        a,
+        ts,
+        q,
+        &body.h,
+        &body.t,
+        output,
+        q.db.crates.inReuseKey()[d.crate].options.edition,
+    ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // Whoever asks for the graph meets the same and reports it.
         q.forget(mark);
@@ -125,7 +149,14 @@ fn walked(q: *Worker, a: A, ts: ty.Types, body: *const stored.Checked.Body) quer
     return out;
 }
 
-fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, measure: Def, loan: enum { shared, any }) ?u32 {
+fn sliceParam(
+    ts: ty.Types,
+    b: *const h.Body,
+    t: *const Typed,
+    limit: h.Expr,
+    measure: Def,
+    loan: enum { shared, any },
+) ?u32 {
     const i = @backingInt(limit);
     const call = b.exprs[i];
     if (call != .method or t.resolution[i] != .item or t.resolution[i].item.def != measure) return null;
@@ -142,7 +173,14 @@ fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, me
     if (receiver != .local) return null;
     for (b.params, 0..) |pat, j| {
         const p = b.pats[@backingInt(pat)];
-        if (p != .bind or p.bind.local != receiver.local or p.bind.mode.is_mut or p.bind.mode.by_ref or p.bind.sub != .none) continue;
+        if (p != .bind or
+            p.bind.local != receiver.local or
+            p.bind.mode.is_mut or
+            p.bind.mode.by_ref or
+            p.bind.sub != .none)
+        {
+            continue;
+        }
         const k = ts.get(t.pat_ty[@backingInt(pat)]);
         if (k != .ref or (loan == .shared and k.ref.mutability != .not) or ts.tag(k.ref.ty) != .slice) return null;
         return @intCast(j);
@@ -152,7 +190,7 @@ fn sliceParam(ts: ty.Types, b: *const h.Body, t: *const Typed, limit: h.Expr, me
 
 fn slotContracts(q: *Worker, ts: ty.Types, b: *const h.Body, t: *const Typed) A.Error![]const Slot {
     const measure = q.lang(.slice_len_fn) orelse return &.{};
-    var list: std.ArrayList(Slot) = .empty;
+    var list: ArrayList(Slot) = .empty;
     for (b.input_bounds) |condition| {
         const slice = sliceParam(ts, b, t, condition.limit, measure, .shared) orelse continue;
         for (b.params, 0..) |pat, i| {
@@ -169,9 +207,17 @@ fn slotContracts(q: *Worker, ts: ty.Types, b: *const h.Body, t: *const Typed) A.
 }
 
 /// What each condition that is proved says of the result, one entry for each part joined by `&&`.
-fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *const Typed, answer: Answer) A.Error![]const Bound {
-    var list: std.ArrayList(Bound) = .empty;
-    var parts: std.ArrayList(h.Expr) = .empty;
+fn bounds(
+    a: A,
+    scratch: A,
+    ts: ty.Types,
+    measure: ?Def,
+    b: *const h.Body,
+    t: *const Typed,
+    answer: Answer,
+) A.Error![]const Bound {
+    var list: ArrayList(Bound) = .empty;
+    var parts: ArrayList(h.Expr) = .empty;
     for (b.contracts, 0..) |c, i_clause| {
         // A caller has the value only on one side of a `match`, which these facts do not say yet.
         if (!c.native or !c.ensures or c.success or !answer.proved(i_clause)) continue;
@@ -205,7 +251,10 @@ fn bounds(a: A, scratch: A, ts: ty.Types, measure: ?Def, b: *const h.Body, t: *c
                 // One that wraps is another number.
                 if ((Domain.of(t.expr_ty[r], ts.word()) orelse continue).fit(rhs.lit.int.value) == null) continue;
                 try list.append(a, .{ .op = op, .number = rhs.lit.int.value });
-            } else if (rhs == .local and Domain.of(t.expr_ty[r], ts.word()) != null and t.adjust_at[r] == t.adjust_at[r + 1]) {
+            } else if (rhs == .local and
+                Domain.of(t.expr_ty[r], ts.word()) != null and
+                t.adjust_at[r] == t.adjust_at[r + 1])
+            {
                 for (b.params, 0..) |id, position| {
                     const p = b.pats[@backingInt(id)];
                     if (p != .bind or p.bind.local != rhs.local or p.bind.mode.is_mut or p.bind.mode.by_ref) continue;
@@ -249,8 +298,8 @@ const Question = struct {
     }
 };
 
-/// Every small slice with the first values of each kind, which are its edges. Where there is no slice, nothing: scalars alone
-/// are enumerated or sampled.
+/// Every small slice with the first values of each kind, which are its edges. Where there is no slice, nothing: scalars
+/// alone are enumerated or sampled.
 const Grid = struct {
     /// How many values each scalar and element takes.
     side: usize = 0,
@@ -328,7 +377,9 @@ const Input = struct {
     const longest = 2;
 
     fn add(p: *Input, v: Int) void {
-        if (p.len == budget or p.domain.fit(v) == null or std.mem.indexOfScalar(Int, p.values[0..p.len], v) != null) return;
+        if (p.len == budget or p.domain.fit(v) == null or std.mem.indexOfScalar(Int, p.values[0..p.len], v) != null) {
+            return;
+        }
         p.values[p.len] = v;
         p.len += 1;
     }
@@ -361,11 +412,14 @@ fn valueOf(b: *const h.Body, t: *const Typed, e: h.Expr) ?h.Local {
     if (node != .unary or node.unary.op != .deref) return null;
     const i = @backingInt(node.unary.value);
     const base = b.exprs[i];
-    if (base != .local or !b.locals[@backingInt(base.local)].through or t.adjust_at[i] != t.adjust_at[i + 1]) return null;
+    if (base != .local or !b.locals[@backingInt(base.local)].through or t.adjust_at[i] != t.adjust_at[i + 1]) {
+        return null;
+    }
     return base.local;
 }
 
-/// Which `before(..)` left its value in `local`. The proof here follows no assignment, so it reads the expression where it stands.
+/// Which `before(..)` left its value in `local`. The proof here follows no assignment, so it reads the expression where
+/// it stands.
 fn entered(b: *const h.Body, local: h.Local) ?usize {
     for (b.befores, 0..) |entry, i| if (entry.local == local) return i;
     return null;
@@ -510,7 +564,10 @@ const Model = struct {
             return null;
         }
         const node = m.b.exprs[i];
-        const local = if (node == .unary and node.unary.op == .deref) m.b.exprs[@backingInt(node.unary.value)] else node;
+        const local = if (node == .unary and node.unary.op == .deref)
+            m.b.exprs[@backingInt(node.unary.value)]
+        else
+            node;
         if (local != .local) return null;
         for (m.args) |*p| if (p.local == local.local and p.part == .length) return local.local;
         return null;
@@ -524,11 +581,14 @@ const Model = struct {
     /// Null outside the slice, where the program stops.
     fn element(m: *const Model, local: h.Local, index: Int) ?Int {
         if (index < 0 or index >= m.length(local)) return null;
-        for (m.args) |*p| if (p.local == local and p.part == .element and p.field == @as(usize, @intCast(index))) return p.value;
+        for (m.args) |*p| {
+            if (p.local == local and p.part == .element and p.field == @as(usize, @intCast(index))) return p.value;
+        }
         unreachable;
     }
 
-    /// Runs `body` once and says whether its loop `e` goes on. Null if that is not known or something further out goes on.
+    /// Runs `body` once and says whether its loop `e` goes on. Null if that is not known or something further out goes
+    /// on.
     fn turn(m: *Model, e: h.Expr, body: h.Expr, depth: usize) ?bool {
         if (m.passes(body, depth - 1)) return true;
         const jump = m.jump orelse return null;
@@ -557,7 +617,9 @@ const Model = struct {
         if (xs) |local| {
             end = m.length(local);
         } else {
-            if (over != .struct_ or over.struct_.path.base != .lang or over.struct_.path.base.lang != .Range) return false;
+            if (over != .struct_ or over.struct_.path.base != .lang or over.struct_.path.base.lang != .Range) {
+                return false;
+            }
             const fields = over.struct_.fields;
             at = m.eval(m.b.field_inits[fields.start].value, depth - 1) orelse return false;
             end = m.eval(m.b.field_inits[fields.start + 1].value, depth - 1) orelse return false;
@@ -579,8 +641,15 @@ const Model = struct {
             .expr => |x| if (!m.passes(x.value, depth - 1)) return false,
             .let => |x| {
                 const pat = m.b.pats[@backingInt(x.pat)];
-                if (x.else_ != .none or x.assigned or pat != .bind or pat.bind.sub != .none or pat.bind.mode.by_ref) return false;
-                if (!m.bind(pat.bind.local, m.eval(x.init.unwrap() orelse return false, depth - 1) orelse return false)) return false;
+                if (x.else_ != .none or x.assigned or pat != .bind or pat.bind.sub != .none or pat.bind.mode.by_ref) {
+                    return false;
+                }
+                if (!m.bind(
+                    pat.bind.local,
+                    m.eval(x.init.unwrap() orelse return false, depth - 1) orelse return false,
+                )) {
+                    return false;
+                }
             },
             .item => return false,
         };
@@ -590,15 +659,20 @@ const Model = struct {
     fn store(m: *Model, place: h.Expr, v: Int) bool {
         const i = @backingInt(place);
         const node = m.b.exprs[i];
-        if (node != .local or m.b.locals[@backingInt(node.local)].through or m.t.adjust_at[i] != m.t.adjust_at[i + 1]) return false;
-        for (m.bindings[0..m.bound]) |*binding| if (binding.local == node.local) {
-            binding.value = v;
-            return true;
-        };
+        if (node != .local or m.b.locals[@backingInt(node.local)].through or m.t.adjust_at[i] != m.t.adjust_at[i + 1]) {
+            return false;
+        }
+        for (m.bindings[0..m.bound]) |*binding| {
+            if (binding.local == node.local) {
+                binding.value = v;
+                return true;
+            }
+        }
         return false;
     }
 
-    /// Whether the code after `e`, whose value nothing uses, runs. False with `left` and `jump` unset if that is not known.
+    /// Whether the code after `e`, whose value nothing uses, runs. False with `left` and `jump` unset if that is not
+    /// known.
     fn passes(m: *Model, e: h.Expr, depth: usize) bool {
         if (depth == 0 or m.fuel == 0) return false;
         m.fuel -= 1;
@@ -614,7 +688,8 @@ const Model = struct {
             },
             .continue_ => |label| m.jump = .{ .loop = label, .again = true },
             .tuple => |x| return x.len == 0,
-            .assign => |x| return m.t.resolution[i] == .builtin and m.store(x.lhs, m.eval(x.rhs, depth - 1) orelse return false),
+            .assign => |x| return m.t.resolution[i] == .builtin and
+                m.store(x.lhs, m.eval(x.rhs, depth - 1) orelse return false),
             .assign_op => |x| {
                 const d = Domain.of(m.t.expr_ty[@backingInt(x.lhs)], m.ts.word()) orelse return false;
                 if (m.t.resolution[i] != .builtin) return false;
@@ -658,7 +733,12 @@ const Model = struct {
             .add => l + r,
             .sub => l - r,
             .mul => std.math.mul(Int, l, r) catch return null,
-            .div, .rem => if (r == 0 or (l == d.lo and r == -1)) return null else if (op == .div) @divTrunc(l, r) else @rem(l, r),
+            .div, .rem => if (r == 0 or (l == d.lo and r == -1))
+                return null
+            else if (op == .div)
+                @divTrunc(l, r)
+            else
+                @rem(l, r),
             .bit_and => l & r,
             .bit_or => l | r,
             .bit_xor => l ^ r,
@@ -683,7 +763,9 @@ const Model = struct {
         const d = Domain.of(m.t.expr_ty[i], m.ts.word()) orelse return null;
         if (m.b.exprs[i] == .call) return d.fit(m.invoke(i, depth) orelse return null);
         if (m.b.exprs[i] == .method) {
-            if (m.t.resolution[i] != .item or m.measure == null or m.t.resolution[i].item.def != m.measure.?) return null;
+            if (m.t.resolution[i] != .item or m.measure == null or m.t.resolution[i].item.def != m.measure.?) {
+                return null;
+            }
             return m.length(m.slice(m.b.exprs[i].method.receiver) orelse return null);
         }
         if (m.t.resolution[i] == .item) return null;
@@ -694,14 +776,18 @@ const Model = struct {
                 .byte => |x| x,
                 .float, .char, .str, .byte_str, .c_str => return null,
             },
-            .local => |l| if (entered(m.b, l)) |k| m.entries[k] orelse return null else m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
+            .local => |l| if (entered(m.b, l)) |k|
+                m.entries[k] orelse return null
+            else
+                m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
             inline .field, .index => |x, tag| blk: {
                 if (tag == .index) if (m.slice(x.value)) |local|
                     break :blk m.element(local, m.eval(x.index, depth - 1) orelse return null) orelse return null;
                 if (m.record.projection(m, i, m.result)) |j| break :blk m.fields[j];
                 const base = valueOf(m.b, m.t, x.value) orelse return null;
                 const field: usize = if (m.b.exprs[i] == .index)
-                    std.math.cast(usize, m.eval(m.b.exprs[i].index.index, depth - 1) orelse return null) orelse return null
+                    std.math.cast(usize, m.eval(m.b.exprs[i].index.index, depth - 1) orelse return null) orelse
+                        return null
                 else if (m.t.resolution[i] == .field) m.t.resolution[i].field else return null;
                 for (m.args) |*arg| {
                     if (arg.local == base and arg.field == field) break :blk arg.value;
@@ -717,7 +803,8 @@ const Model = struct {
             .if_ => |x| blk: {
                 const taken = (m.eval(x.cond, depth - 1) orelse return null) == 1;
                 m.edge(i, taken);
-                break :blk m.eval(if (taken) x.then else x.else_.unwrap() orelse return null, depth - 1) orelse return null;
+                break :blk m.eval(if (taken) x.then else x.else_.unwrap() orelse return null, depth - 1) orelse
+                    return null;
             },
             .unary => |x| switch (x.op) {
                 .neg => -(m.eval(x.value, depth - 1) orelse return null),
@@ -739,12 +826,46 @@ const Model = struct {
             },
             // Between integers a cast keeps the low bits.
             .cast => |x| @mod((m.eval(x.value, depth - 1) orelse return null) - d.lo, d.hi - d.lo + 1) + d.lo,
-            .path, .assign, .assign_op, .assign_pat, .borrow, .call, .method, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+            .path,
+            .assign,
+            .assign_op,
+            .assign_pat,
+            .borrow,
+            .call,
+            .method,
+            .let_,
+            .match,
+            .loop,
+            .const_block,
+            .break_,
+            .continue_,
+            .return_,
+            .become_,
+            .pin_mut,
+            .task_context,
+            .suspend_,
+            .yield_,
+            .closure,
+            .tuple,
+            .array,
+            .repeat,
+            .struct_,
+            .offset_of,
+            .format,
+            .asm_,
+            .use_temp,
+            .inline_for,
+            .member,
+            .downcast,
+            .zero_sized,
+            .err,
+            => return null,
         };
         return d.fit(v);
     }
 
     const Attempt = enum { excluded, unknown, pass, fail };
+
     fn attempt(m: *Model, clause: h.Body.Contract) Attempt {
         m.fuel = 1024;
         m.novel = false;
@@ -815,7 +936,11 @@ const Model = struct {
             }
             try w.writer.writeAll(p.prefix);
             if (p.label.len != 0) try w.writer.print("{s}: ", .{p.label});
-            if (p.domain.boolean) try w.writer.writeAll(if (p.value == 0) "false" else "true") else try w.writer.print("{d}", .{p.value});
+            if (p.domain.boolean) {
+                try w.writer.writeAll(if (p.value == 0) "false" else "true");
+            } else {
+                try w.writer.print("{d}", .{p.value});
+            }
             try w.writer.writeAll(p.suffix);
             if (p.part == .element and p.field.? + 1 == m.length(p.local)) try w.writer.writeByte(']');
         }
@@ -900,7 +1025,45 @@ const Proof = struct {
                 if (bound.lo < d.lo or bound.hi > d.hi) return null;
                 return try s.op(k, l, r, d.lo, d.hi);
             },
-            .local, .if_, .path, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .field, .index, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+            .local,
+            .if_,
+            .path,
+            .assign,
+            .assign_op,
+            .assign_pat,
+            .borrow,
+            .cast,
+            .call,
+            .method,
+            .field,
+            .index,
+            .let_,
+            .match,
+            .loop,
+            .const_block,
+            .break_,
+            .continue_,
+            .return_,
+            .become_,
+            .pin_mut,
+            .task_context,
+            .suspend_,
+            .yield_,
+            .closure,
+            .tuple,
+            .array,
+            .repeat,
+            .struct_,
+            .offset_of,
+            .format,
+            .asm_,
+            .use_temp,
+            .inline_for,
+            .member,
+            .downcast,
+            .zero_sized,
+            .err,
+            => return null,
         }
         return null;
     }
@@ -948,8 +1111,16 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
         if (list == .slice) {
             if (Input.longest + 1 > slots.len - used) return null;
             const domain = Domain.of(list.slice.elem, ts.word()) orelse return null;
-            slots[used] = .{ .local = local, .field = 0, .part = .length, .prefix = if (lent == .ref) "&[" else "[", .domain = .{ .lo = 0, .hi = Input.longest, .boolean = false } };
-            for (slots[used + 1 ..][0..Input.longest], 0..) |*slot, j| slot.* = .{ .local = local, .field = j, .part = .element, .domain = domain };
+            slots[used] = .{
+                .local = local,
+                .field = 0,
+                .part = .length,
+                .prefix = if (lent == .ref) "&[" else "[",
+                .domain = .{ .lo = 0, .hi = Input.longest, .boolean = false },
+            };
+            for (slots[used + 1 ..][0..Input.longest], 0..) |*slot, j| {
+                slot.* = .{ .local = local, .field = j, .part = .element, .domain = domain };
+            }
             used += Input.longest + 1;
             continue;
         }
@@ -962,14 +1133,23 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
         const k = ts.get(v);
         if (k == .adt) {
             const def = k.adt.def;
-            if (q.parent(def) != q.parent(b.owner) or k.adt.args != @import("../types/ty.zig").Term.no_args or q.attrs(def).len != 0) return null;
+            if (q.parent(def) != q.parent(b.owner) or k.adt.args != ty.Term.no_args or q.attrs(def).len != 0) {
+                return null;
+            }
             const info = try q.adt(def);
-            if (info.kind != .struct_ or info.sealed or info.flags.unsafe_fields or info.variants[0].shape != .record) return null;
+            if (info.kind != .struct_ or info.sealed or info.flags.unsafe_fields or info.variants[0].shape != .record) {
+                return null;
+            }
             const fields = info.variants[0].fields;
             if (fields.len == 0 or fields.len > slots.len - used) return null;
             for (fields, 0..) |field, j| {
                 if (q.column(field, .vis) != .public) return null;
-                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(try q.typeOf(field), ts.word()) orelse return null, .label = q.text(q.name(field)) };
+                slots[used] = .{
+                    .local = local,
+                    .field = j,
+                    .domain = Domain.of(try q.typeOf(field), ts.word()) orelse return null,
+                    .label = q.text(q.name(field)),
+                };
                 used += 1;
             }
             slots[start].prefix = try std.fmt.allocPrint(a, "{s} {{ ", .{q.text(q.name(def))});
@@ -978,7 +1158,11 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
             const fields = ts.items(k.tuple.elems);
             if (fields.len == 0 or fields.len > slots.len - used) return null;
             for (fields, 0..) |field, j| {
-                slots[used] = .{ .local = local, .field = j, .domain = Domain.of(field.term(), ts.word()) orelse return null };
+                slots[used] = .{
+                    .local = local,
+                    .field = j,
+                    .domain = Domain.of(field.term(), ts.word()) orelse return null,
+                };
                 used += 1;
             }
             slots[start].prefix = "(";
@@ -1000,13 +1184,20 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
     return slots[0..used];
 }
 
-const Impl = @import("../types/query.zig").Impl;
+const Impl = query.Impl;
 const Def = @import("../ids.zig").Def;
 
 /// Ask for the typed source of direct helpers only. This records a body read
 /// for invalidation. The same bounded interpreter must understand every
 /// operation on the path. No native function or effect is dispatched.
-fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, implementation: ?*const Impl) A.Error![]const ?*const stored.Checked.Body {
+fn helpers(
+    a: A,
+    ts: ty.Types,
+    q: anytype,
+    b: *const h.Body,
+    t: *const Typed,
+    implementation: ?*const Impl,
+) A.Error![]const ?*const stored.Checked.Body {
     const calls = try a.alloc(?*const stored.Checked.Body, b.exprs.len);
     @memset(calls, null);
     var left: usize = 8;
@@ -1032,7 +1223,9 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
         };
         if (d == b.owner) continue;
         const n = q.node(d);
-        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.suspends()) continue;
+        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.suspends()) {
+            continue;
+        }
         if (left == 0) break;
         left -= 1;
         const mark = q.mark();
@@ -1049,13 +1242,24 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
     return calls;
 }
 
-fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8, implementation: ?*const Impl, settled: []const bool) A.Error![]const Finding {
+fn searchFor(
+    a: A,
+    scratch: A,
+    ts: ty.Types,
+    q: anytype,
+    b: *const h.Body,
+    t: *const Typed,
+    name: []const u8,
+    implementation: ?*const Impl,
+    settled: []const bool,
+) A.Error![]const Finding {
     for (b.contracts) |c| {
         if (c.law or (c.native and c.ensures)) break;
     } else return &.{};
-    var findings: std.ArrayList(Finding) = .empty;
+    var findings: ArrayList(Finding) = .empty;
     const slots = try scratch.alloc(Input, 8);
-    const inputs = reflect(scratch, ts, q, b, t, slots) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
+    const inputs = reflect(scratch, ts, q, b, t, slots) catch |err|
+        if (err == error.OutOfMemory) return error.OutOfMemory else null;
     const supported = inputs != null;
     const args = inputs orelse slots[0..0];
     var total: usize = 1;
@@ -1068,10 +1272,20 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
     var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t, .measure = q.lang(.slice_len_fn) };
     for (b.contracts, 0..) |clause, index_of_clause| {
         if (!clause.law and (!clause.native or !clause.ensures)) continue;
-        var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
-        model.record = Record.result(q, &model, clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else .{};
+        var finding: Finding = .{
+            .law = clause.law,
+            .index = @intCast(index_of_clause),
+            .origin = clause.origin,
+            .tried = 0,
+            .call = "",
+        };
+        model.record = Record.result(q, &model, clause) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else .{};
         var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
-        if ((settled.len != 0 and settled[index_of_clause]) or b.params.len <= slots.len and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
+        if ((settled.len != 0 and settled[index_of_clause]) or
+            b.params.len <= slots.len and
+                (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false))
+        {
             finding.proof = .range;
             try findings.append(a, finding);
             continue;
@@ -1082,9 +1296,11 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
             try findings.append(a, finding);
             continue;
         }
-        if (supported) for (args) |*p| {
-            if (p.len == 0) p.generate(b);
-        };
+        if (supported) {
+            for (args) |*p| {
+                if (p.len == 0) p.generate(b);
+            }
+        }
 
         var complete = supported and total <= budget;
         // Keep inputs opening a new edge. Change one argument at a time
@@ -1096,39 +1312,46 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
             @memset(model.edges, 0);
         }
         const grid: Grid = if (supported) .of(args) else .{};
-        if (supported) for (finding.seed..grid.count + @min(total, budget)) |round| {
-            const k = round -| grid.count;
-            if (round < grid.count) {
-                if (!grid.set(args, round)) continue;
-            } else for (args, 0..) |*p, i| {
-                var index = k;
-                for (args[0..i]) |before| index /= before.len;
-                const digit = if (total <= budget) index % p.len else if (k < 3) k % p.len else (k * (2 * i + 1) + i * (k / 4)) % p.len;
-                p.value = p.values[digit];
-            }
-            if (k >= 32 and count != 0 and k % 2 == 1 and args.len > 1) {
-                const seed = &seeds[(k / 2) % count];
-                for (args, 0..) |*p, j| {
-                    p.value = if (j == (k / 2 / count) % args.len) p.values[((k - 32) / 2) % p.len] else seed[j];
+        if (supported) {
+            for (finding.seed..grid.count + @min(total, budget)) |round| {
+                const k = round -| grid.count;
+                if (round < grid.count) {
+                    if (!grid.set(args, round)) continue;
+                } else for (args, 0..) |*p, i| {
+                    var index = k;
+                    for (args[0..i]) |before| index /= before.len;
+                    const digit = if (total <= budget)
+                        index % p.len
+                    else if (k < 3)
+                        k % p.len
+                    else
+                        (k * (2 * i + 1) + i * (k / 4)) % p.len;
+                    p.value = p.values[digit];
+                }
+                if (k >= 32 and count != 0 and k % 2 == 1 and args.len > 1) {
+                    const seed = &seeds[(k / 2) % count];
+                    for (args, 0..) |*p, j| {
+                        p.value = if (j == (k / 2 / count) % args.len) p.values[((k - 32) / 2) % p.len] else seed[j];
+                    }
+                }
+                const answer = model.attempt(clause);
+                if (model.novel and count < seeds.len) {
+                    for (args, 0..) |*p, j| seeds[count][j] = p.value;
+                    count += 1;
+                }
+                switch (answer) {
+                    .excluded => continue,
+                    .unknown => complete = false,
+                    .pass => finding.tried += 1,
+                    .fail => {
+                        finding.tried += 1;
+                        model.shrink(clause);
+                        finding.call = model.call(a, name) catch return error.OutOfMemory;
+                        break;
+                    },
                 }
             }
-            const answer = model.attempt(clause);
-            if (model.novel and count < seeds.len) {
-                for (args, 0..) |*p, j| seeds[count][j] = p.value;
-                count += 1;
-            }
-            switch (answer) {
-                .excluded => continue,
-                .unknown => complete = false,
-                .pass => finding.tried += 1,
-                .fail => {
-                    finding.tried += 1;
-                    model.shrink(clause);
-                    finding.call = model.call(a, name) catch return error.OutOfMemory;
-                    break;
-                },
-            }
-        };
+        }
         if (complete and finding.call.len == 0) finding.proof = .all_values;
         try findings.append(a, finding);
     }
@@ -1265,7 +1488,7 @@ fn isSelf(k: anytype) bool {
 }
 
 pub fn premises(a: A, body: *const h.Body) A.Error![]const u32 {
-    var indices: std.ArrayList(u32) = .empty;
+    var indices: ArrayList(u32) = .empty;
     for (body.contracts, 0..) |c, i| {
         if (c.native and !c.ensures) try indices.append(a, @intCast(i));
     }
@@ -1274,16 +1497,16 @@ pub fn premises(a: A, body: *const h.Body) A.Error![]const u32 {
 
 pub const Obligation = struct { declaration: Def, finding: Finding, assumes: []const u32 };
 
-/// Check the trait's original predicate even if the impl shadows it. Only
-/// substitute Self and a shared reference to it, which is how a lent Self arrives. A generic term, associated type or unresolved
-/// dispatch remains outside the model and cannot produce proof.
+/// Check the trait's original predicate even if the impl shadows it. Only substitute Self and a shared reference to it,
+/// which is how a lent Self arrives. A generic term, associated type or unresolved dispatch remains outside the model
+/// and cannot produce proof.
 pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const Obligation {
     const imp = try q.impl(d);
     const tr = imp.trait orelse return &.{};
     if (tr.polarity != .positive) return &.{};
     const registry = &q.db.crates.inReuseKey()[tr.def.crate].builtins.attributes.contracts;
     if (registry.count() == 0) return &.{};
-    var out: std.ArrayList(Obligation) = .empty;
+    var out: ArrayList(Obligation) = .empty;
     for ((try q.trait(tr.def)).items) |item| {
         if (q.kind(item) != .assoc_fn) continue;
         for (q.attrs(item)) |attr| {
@@ -1311,7 +1534,9 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
         t.pat_ty = pat;
         q.current = d.owner();
         for (try searchFor(a, scratch, ts, q, &body.h, &t, q.text(q.name(item)), imp, &.{})) |finding| {
-            if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding, .assumes = try premises(a, &body.h) });
+            if (finding.law) {
+                try out.append(a, .{ .declaration = item, .finding = finding, .assumes = try premises(a, &body.h) });
+            }
         }
     }
     return out.items;
@@ -1329,6 +1554,7 @@ pub fn totalScalar(scratch: A, ts: ty.Types, b: *const h.Body, t: *const Typed) 
     }
     var model: Model = .{ .ts = ts, .args = &.{}, .b = b, .t = t };
     var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
-    const term = proof.term(b.value, 64) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else return false;
+    const term = proof.term(b.value, 64) catch |err|
+        if (err == error.OutOfMemory) return error.OutOfMemory else return false;
     return term != null;
 }

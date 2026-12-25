@@ -72,7 +72,9 @@ fn Held(comptime Walk: type) type {
             var direct: std.ArrayList(Bound) = .empty;
             for (0..tokens.tags.len) |i| {
                 const token: u32 = @intCast(i);
-                if (c.direct.fetchRemove(.{ .buffer = target, .token = token })) |e| try direct.append(c.work, .{ .token = token, .def = e.value });
+                if (c.direct.fetchRemove(.{ .buffer = target, .token = token })) |e| {
+                    try direct.append(c.work, .{ .token = token, .def = e.value });
+                }
             }
             try h.outputs.append(c.work, .{ .scope = scope, .at = at, .tokens = tokens, .direct = direct.items });
             // `#[default]` is the one helper that a derive of the compiler leaves on the parts of an item.
@@ -111,7 +113,13 @@ const Ghost = struct {
     }
 
     fn add(g: *Ghost, kind: defs.Kind, name: ids.Symbol, parent: Def, at: Place, places: []const Place) !Def {
-        return g.c.add(.{ .kind = kind, .name = name, .parent = parent, .place = at, .vis = .public }, .{ .places = places });
+        return g.c.add(.{
+            .kind = kind,
+            .name = name,
+            .parent = parent,
+            .place = at,
+            .vis = .public,
+        }, .{ .places = places });
     }
 
     fn parts(g: *Ghost, parent: Def, buffer: ids.Buffer, list: tree.List) anyerror!void {
@@ -120,9 +128,19 @@ const Ghost = struct {
         for (0..list.len) |i| {
             // Deciding a `cfg_attr` adds nodes, which can move the lists.
             const p: Place = .{ .buffer = buffer, .node = t.list(list)[i] };
-            const x: struct { kind: defs.Kind, name: ?tree.Token, attrs: tree.List, inside: tree.List = .{} } = switch (t.get(p.node)) {
+            const x: struct {
+                kind: defs.Kind,
+                name: ?tree.Token,
+                attrs: tree.List,
+                inside: tree.List = .{},
+            } = switch (t.get(p.node)) {
                 .field => |y| .{ .kind = .field, .name = y.name.unwrap(), .attrs = y.attrs },
-                .variant => |y| .{ .kind = .variant, .name = y.name, .attrs = y.attrs, .inside = proc.fields(t, y.data) },
+                .variant => |y| .{
+                    .kind = .variant,
+                    .name = y.name,
+                    .attrs = y.attrs,
+                    .inside = proc.fields(t, y.data),
+                },
                 .param_type => |y| .{ .kind = .param_type, .name = y.name, .attrs = y.attrs },
                 .param_const => |y| .{ .kind = .param_const, .name = y.name, .attrs = y.attrs },
                 .param_lifetime => |y| .{ .kind = .param_lifetime, .name = y.name, .attrs = y.attrs },
@@ -135,7 +153,11 @@ const Ghost = struct {
             const name = if (x.name) |token| c.symbol(p, token) else .empty;
             const d = try g.add(x.kind, name, parent, p, places);
             switch (x.kind) {
-                .param_type, .param_const, .param_lifetime => try c.params.put(c.work, .{ .owner = parent, .name = name }, d),
+                .param_type, .param_const, .param_lifetime => try c.params.put(
+                    c.work,
+                    .{ .owner = parent, .name = name },
+                    d,
+                ),
                 else => {},
             }
             try g.parts(d, buffer, x.inside);
@@ -175,8 +197,18 @@ test "rust.names derives of the compiler before an attribute macro bind their ow
     , .read = proc.Fake.read, .edition = .rust2021 });
     try t.expectEqual(0, m.faults().len);
     var fake: proc.Fake = .{ .a = a };
-    const source = "pub trait Tr { type X; } #[derive(m::Copied, m::Made)] #[m::wrap] pub enum E<T: Tr> { #[default] A, B(T::X) } pub struct After;";
-    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = source, .read = proc.Fake.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = m }}, .expander = .{ .context = &fake, .run = proc.Fake.run } });
+    const source =
+        "pub trait Tr { type X; } #[derive(m::Copied, m::Made)] #[m::wrap] pub enum E<T: Tr> { #[default] A, B(T::X) } pub struct After;";
+    const c = try front.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "sample",
+        .file = source,
+        .read = proc.Fake.read,
+        .edition = .rust2021,
+        .deps = &.{.{ .name = "m", .crate = m }},
+        .expander = .{ .context = &fake, .run = proc.Fake.run },
+    });
     for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
     try t.expectEqual(0, c.faults().len);
     var enums: u32 = 0;

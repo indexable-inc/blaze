@@ -29,7 +29,15 @@ pub const Shelf = struct {
     pub const Place = struct { shelf: *Shelf, path: []const u8, kept: *Kept };
 
     /// Null where nobody says what the package is made from.
-    pub fn open(s: *Shelf, a: A, backing: A, db: *session.Database, root: *const names.Crate, product: *const mono.Product, team: Team) !?Place {
+    pub fn open(
+        s: *Shelf,
+        a: A,
+        backing: A,
+        db: *session.Database,
+        root: *const names.Crate,
+        product: *const mono.Product,
+        team: Team,
+    ) !?Place {
         const from = s.own.place orelse return null;
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
@@ -54,7 +62,12 @@ pub const Shelf = struct {
         const bytes: []align(16) const u8 = try publication.read(s.io, Io.Dir.cwd(), path, a, .@"16") orelse &.{};
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, bytes, team);
-        s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });
+        s.shared.join(kept, .{
+            .target = product.target,
+            .panic = try root.options.panics(),
+            .code = true,
+            .obligations = db.obligations,
+        });
         return .{ .shelf = s, .path = path, .kept = kept };
     }
 

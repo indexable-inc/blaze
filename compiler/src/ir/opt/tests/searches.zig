@@ -7,6 +7,8 @@ const search = @import("../loop_search.zig");
 const lanes = @import("../loop_lanes.zig");
 const Interp = ssa.Interp;
 const Id = ssa.ValueId;
+const debug = std.debug;
+const testing = std.testing;
 
 /// One comparison of the byte.
 const Term = union(enum) {
@@ -42,7 +44,19 @@ const Shape = struct {
     needle: u8,
 
     fn init(r: std.Random) Shape {
-        var s: Shape = .{ .terms = undefined, .len = if (r.boolean()) r.intRangeAtMost(usize, 1, 5) else r.intRangeAtMost(usize, 6, most_terms), .apart = false, .asks_first = r.boolean(), .equal = false, .pointer = r.boolean(), .down = r.boolean(), .top = r.uintLessThan(u8, 4) == 0, .answer = r.uintLessThan(u8, 4) == 0, .step = r.int(u8), .needle = r.int(u8) };
+        var s: Shape = .{
+            .terms = undefined,
+            .len = if (r.boolean()) r.intRangeAtMost(usize, 1, 5) else r.intRangeAtMost(usize, 6, most_terms),
+            .apart = false,
+            .asks_first = r.boolean(),
+            .equal = false,
+            .pointer = r.boolean(),
+            .down = r.boolean(),
+            .top = r.uintLessThan(u8, 4) == 0,
+            .answer = r.uintLessThan(u8, 4) == 0,
+            .step = r.int(u8),
+            .needle = r.int(u8),
+        };
         s.equal = s.asks_first and r.boolean();
         s.answer = s.answer and s.asks_first and !s.top;
         s.apart = s.len <= 3 and r.boolean();
@@ -52,7 +66,10 @@ const Shape = struct {
             if (ways != 0 and r.uintLessThan(u8, 6) == 0) {
                 const x = r.int(u8);
                 const last = x +| r.uintLessThan(u8, if (s.len > 5) 6 else 60);
-                t.* = if (r.boolean()) .{ .except = .{ x, last, r.intRangeAtMost(u8, x, last) } } else .{ .unless = .{ x, last } };
+                t.* = if (r.boolean())
+                    .{ .except = .{ x, last, r.intRangeAtMost(u8, x, last) } }
+                else
+                    .{ .unless = .{ x, last } };
                 ways -= 1;
                 continue;
             }
@@ -60,9 +77,15 @@ const Shape = struct {
                 0...2 => .{ .byte = r.int(u8) },
                 3...5 => blk: {
                     const x = r.int(u8);
-                    break :blk .{ .span = .{ x, x +| r.uintLessThan(u8, if (s.len > 5) 5 else if (r.boolean()) 12 else 160) } };
+                    break :blk .{ .span = .{
+                        x,
+                        x +| r.uintLessThan(u8, if (s.len > 5) 5 else if (r.boolean()) 12 else 160),
+                    } };
                 },
-                6 => if (s.len > 5) .{ .byte = r.int(u8) } else .{ .bits = @as(u8, 0xff) << r.intRangeAtMost(u3, 5, 7) },
+                6 => if (s.len > 5)
+                    .{ .byte = r.int(u8) }
+                else
+                    .{ .bits = @as(u8, 0xff) << r.intRangeAtMost(u3, 5, 7) },
                 else => .needle,
             };
         }
@@ -180,14 +203,16 @@ fn idle(f: *const ssa.Function) usize {
     var n: usize = 0;
     for (0..f.insts.len) |i| {
         const x = f.insts.get(i);
-        if (x.op == .add or x.op == .sub) n += @intFromBool(f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) == 0);
+        if (x.op == .add or x.op == .sub) {
+            n += @intFromBool(f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) == 0);
+        }
     }
     return n;
 }
 
 /// Whether the search took the loop.
 fn compare(a: A, seed: u64, loud: bool) !bool {
-    errdefer if (loud) std.debug.print("search of seed {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
+    errdefer if (loud) debug.print("search of seed {d}, alone with BLAZE_RANDOM_PROGRAM={d}\n", .{ seed, seed });
     var random: std.Random.DefaultPrng = .init(seed);
     const r = random.random();
     const shape: Shape = .init(r);
@@ -204,43 +229,62 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
     joined += @intFromBool(branches);
     const lookup: ssa.VectorOp = .tbl;
     const insts = m.functions.items[after].insts;
-    for (insts.items(.op), insts.items(.aux)) |op, aux| if (op == .v128 and aux == lookup.encode()) {
-        tables += 1;
-        break;
-    };
+    for (insts.items(.op), insts.items(.aux)) |op, aux| {
+        if (op == .v128 and aux == lookup.encode()) {
+            tables += 1;
+            break;
+        }
+    }
 
     var passing: [256]u8 = undefined;
     var stopping: [256]u8 = undefined;
     var pass: usize = 0;
     var stop: usize = 0;
-    for (0..256) |x| if (shape.stops(@intCast(x))) {
-        stopping[stop] = @intCast(x);
-        stop += 1;
-    } else {
-        passing[pass] = @intCast(x);
-        pass += 1;
-    };
+    for (0..256) |x| {
+        if (shape.stops(@intCast(x))) {
+            stopping[stop] = @intCast(x);
+            stop += 1;
+        } else {
+            passing[pass] = @intCast(x);
+            pass += 1;
+        }
+    }
     if (pass == 0 or stop == 0) return true;
     const n = r.uintAtMost(u32, if (seed % 8 == 0) 400 else 100);
     const front = r.uintLessThan(u32, 70);
     var run: Interp = .init(a, &m, .{});
     run.place = 64 * r.uintLessThan(u64, 64);
-    // One byte more than the bound says, for a loop that does not ask before its first turn. Behind it nothing is known.
+    // One byte more than the bound says, for a loop that does not ask before its first turn. Behind it nothing is
+    // known.
     const object = run.allocate(front + n + 1 + r.uintLessThan(u32, 40), 1) catch unreachable;
     const mean = r.intRangeAtMost(u32, 1, 120);
     for (0..front + n + 1) |k| {
         // Those before the text stop the loop, if anything looks at them.
         const stops = k < front or r.uintLessThan(u32, mean) == 0;
-        run.store(.{ .slot = object }, @intCast(k), 1, .{ .word = if (stops) stopping[r.uintLessThan(usize, stop)] else passing[r.uintLessThan(usize, pass)] }) catch unreachable;
+        run.store(.{ .slot = object }, @intCast(k), 1, .{
+            .word = if (stops) stopping[r.uintLessThan(usize, stop)] else passing[r.uintLessThan(usize, pass)],
+        }) catch unreachable;
     }
     for (0..n + 1) |from| {
-        errdefer if (loud) std.debug.print("{any}\n{d} bytes from {d}, {d} before them, page {d}\n", .{ shape, n, from, front, run.place.? });
-        const args = [_]Interp.Value{ .{ .slot = .{ .base = object.base, .size = object.size, .off = front } }, .{ .word = from }, .{ .word = n }, .{ .word = shape.needle } };
+        errdefer if (loud)
+            debug.print("{any}\n{d} bytes from {d}, {d} before them, page {d}\n", .{
+                shape,
+                n,
+                from,
+                front,
+                run.place.?,
+            });
+        const args = [_]Interp.Value{
+            .{ .slot = .{ .base = object.base, .size = object.size, .off = front } },
+            .{ .word = from },
+            .{ .word = n },
+            .{ .word = shape.needle },
+        };
         run.fuel = 100_000;
         const want = try run.call(before, &args);
         run.fuel = 100_000 + @as(u32, @intCast(from));
         const got = run.call(after, &args) catch |err| {
-            if (loud and err == error.Unknown) std.debug.print("stopped at {?}\n", .{run.stopped});
+            if (loud and err == error.Unknown) debug.print("stopped at {?}\n", .{run.stopped});
             return err;
         };
         if (want.word != got.word) return error.Different;
@@ -249,7 +293,7 @@ fn compare(a: A, seed: u64, loud: bool) !bool {
 }
 
 test "searches for random sets keep what random programs do" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     if (try ssa.testing.random.number("BLAZE_RANDOM_PROGRAM")) |seed| {
         _ = try compare(a, seed, true);
         return;
@@ -259,22 +303,25 @@ test "searches for random sets keep what random programs do" {
     tables = 0;
     joined = 0;
     for (0..count) |seed| taken += @intFromBool(try compare(a, seed, true));
-    errdefer std.debug.print("{d} taken of {d}, {d} by tables, {d} with ways\n", .{ taken, count, tables, joined });
-    try std.testing.expect(taken > count / 4 and tables > count / 20 and joined > count / 20);
+    errdefer debug.print("{d} taken of {d}, {d} by tables, {d} with ways\n", .{ taken, count, tables, joined });
+    try testing.expect(taken > count / 4 and tables > count / 20 and joined > count / 20);
 }
 
 test "a search that asks nothing of the page, or looks at bytes that are not its own, is found out" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     defer search.planted = .nothing;
     for ([_]search.Plant{ .page, .before, .behind, .page64, .before64, .behind64 }) |plant| {
         search.planted = plant;
-        errdefer std.debug.print("planted {t}\n", .{plant});
+        errdefer debug.print("planted {t}\n", .{plant});
         // One before the text is seen only if the text begins right behind the start of a page.
         const found = for (0..20_000) |seed| {
             _ = compare(a, seed, false) catch |err| break err;
         } else return error.NotFound;
         // A turn too many reads what nothing wrote.
-        const right = if (plant == .page or plant == .page64) found == error.FalseClaim else found == error.Different or found == error.Unknown;
+        const right = if (plant == .page or plant == .page64)
+            found == error.FalseClaim
+        else
+            found == error.Different or found == error.Unknown;
         if (!right) return found;
     }
 }
@@ -327,43 +374,55 @@ fn prefix(a: A, width: u32, masked: bool) !ssa.Function {
 }
 
 test "word searches respect masked mismatches, page boundaries and counter overflow" {
-    const a = std.testing.allocator;
-    for ([_]u32{ 2, 4, 8 }) |width| for ([_]bool{ false, true }) |masked| {
-        var m: ssa.Module = .{};
-        defer m.deinit(a);
-        const before = try m.addFunction(a, try prefix(a, width, masked));
-        const after = try m.addFunction(a, try prefix(a, width, masked));
-        try std.testing.expect(try lanes.run(a, &m.functions.items[after], a));
-        try ssa.validateModule(a, &m);
-        try std.testing.expect(std.mem.containsAtLeastScalar(ssa.Op, m.functions.items[after].insts.items(.op), .peek128, 4));
-        const group = 64 / width;
-        const high: u64 = @as(u64, 1) << @intCast(8 * width - 1);
-        const mask = high | 1;
-        for (0..group * 2 + 2) |match| {
-            var run: Interp = .init(a, &m, .{});
-            const object = try run.allocate(@intCast(width * (match + 1)), 1);
-            for (0..match + 1) |i| {
-                const x = if (i == match) 1 else high | 1;
-                try run.store(.{ .slot = object }, @intCast(i * width), width, .{ .word = if (masked) x | 2 else x });
-            }
-            for ([_]u64{ 0, 3, ssa.smallest_page - 64, ssa.smallest_page - 63, ssa.smallest_page - 1 }) |at| {
-                run.place = at;
-                // The bound may exceed the allocation. Only a mismatch keeps that loop in bounds.
-                for ([_]u64{ match, group * 3, 0 }) |n| {
-                    const last = std.math.maxInt(u64);
-                    for ([_]u64{ 0, last - @as(u64, group), last - 1 }) |start| {
-                        var expected = mask;
-                        if (start == 0 and at == 3 and width < 8) expected |= high * 2;
-                        if (start == 0 and at == ssa.smallest_page - 64 and masked) expected |= 2;
-                        const values = [_]Interp.Value{ .{ .slot = object }, .{ .word = n }, .{ .word = mask }, .{ .word = expected }, .{ .word = start } };
-                        run.fuel = 10000;
-                        const want = try run.call(before, &values);
-                        run.fuel = 10000;
-                        const got = try run.call(after, &values);
-                        try std.testing.expectEqual(want.word, got.word);
+    const a = testing.allocator;
+    for ([_]u32{ 2, 4, 8 }) |width| {
+        for ([_]bool{ false, true }) |masked| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            const before = try m.addFunction(a, try prefix(a, width, masked));
+            const after = try m.addFunction(a, try prefix(a, width, masked));
+            try testing.expect(try lanes.run(a, &m.functions.items[after], a));
+            try ssa.validateModule(a, &m);
+            try testing.expect(std.mem.containsAtLeastScalar(
+                ssa.Op,
+                m.functions.items[after].insts.items(.op),
+                .peek128,
+                4,
+            ));
+            const group = 64 / width;
+            const high: u64 = @as(u64, 1) << @intCast(8 * width - 1);
+            const mask = high | 1;
+            for (0..group * 2 + 2) |match| {
+                var run: Interp = .init(a, &m, .{});
+                const object = try run.allocate(@intCast(width * (match + 1)), 1);
+                for (0..match + 1) |i| {
+                    const x = if (i == match) 1 else high | 1;
+                    try run.store(.{ .slot = object }, @intCast(i * width), width, .{
+                        .word = if (masked) x | 2 else x,
+                    });
+                }
+                for ([_]u64{ 0, 3, ssa.smallest_page - 64, ssa.smallest_page - 63, ssa.smallest_page - 1 }) |at| {
+                    run.place = at;
+                    // The bound may exceed the allocation. Only a mismatch keeps that loop in bounds.
+                    for ([_]u64{ match, group * 3, 0 }) |n| {
+                        const last = std.math.maxInt(u64);
+                        for ([_]u64{ 0, last - @as(u64, group), last - 1 }) |start| {
+                            var expected = mask;
+                            if (start == 0 and at == 3 and width < 8) expected |= high * 2;
+                            if (start == 0 and at == ssa.smallest_page - 64 and masked) expected |= 2;
+                            const values = [_]Interp.Value{
+                                .{ .slot = object },   .{ .word = n },     .{ .word = mask },
+                                .{ .word = expected }, .{ .word = start },
+                            };
+                            run.fuel = 10000;
+                            const want = try run.call(before, &values);
+                            run.fuel = 10000;
+                            const got = try run.call(after, &values);
+                            try testing.expectEqual(want.word, got.word);
+                        }
                     }
                 }
             }
         }
-    };
+    }
 }

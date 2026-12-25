@@ -23,14 +23,21 @@ pub fn make(queue: *mono.Queue, root: *const names.Crate, workers: anytype, meas
         if (kind == .static) return error.GapStaticExport;
         if ((try q.generics(d)).count() != 0) return error.GapGenericExport;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
-        if (sig.abi == .empty or sig.flags.variadic or queue.follows(sig.abi) != queue.out.target) return refuse(queue, q.text(name), "is not `extern \"C\"`", error.GapExportAbi);
+        if (sig.abi == .empty or sig.flags.variadic or queue.follows(sig.abi) != queue.out.target) {
+            return refuse(queue, q.text(name), "is not `extern \"C\"`", error.GapExportAbi);
+        }
         const id = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
         try queue.seed(d);
         std.debug.assert(queue.jobs.items.len == id + 1);
         const all = queue.ts.items(sig.tys);
         const params = try queue.a.alloc(ssa.IrType, all.len - 1);
         for (params, all[0..params.len]) |*to, t| to.* = try seen(queue, q.text(name), t.term(), false);
-        try list.append(queue.a, .{ .name = q.text(name), .function = id, .params = params, .result = try seen(queue, q.text(name), all[params.len].term(), true) });
+        try list.append(queue.a, .{
+            .name = q.text(name),
+            .function = id,
+            .params = params,
+            .result = try seen(queue, q.text(name), all[params.len].term(), true),
+        });
     }
     if (list.items.len == 0) return error.MissingExport;
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers, null);
@@ -60,7 +67,12 @@ fn seen(queue: *mono.Queue, name: []const u8, t: ty.Ty, result: bool) !ssa.IrTyp
         },
         else => {},
     }
-    return refuse(queue, name, "takes or returns something that is no number and no pointer of one word", error.GapExportType);
+    return refuse(
+        queue,
+        name,
+        "takes or returns something that is no number and no pointer of one word",
+        error.GapExportType,
+    );
 }
 
 fn refuse(queue: *mono.Queue, name: []const u8, why: []const u8, err: anyerror) anyerror {

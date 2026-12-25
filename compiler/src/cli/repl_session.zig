@@ -4,22 +4,28 @@ const Symbols = @import("../rust/symbols.zig").Symbols;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Tag = @import("../rust/syntax/tokens.zig").Tag;
+const mem = std.mem;
 
 fn oneOf(tag: Tag, list: []const Tag) bool {
-    return std.mem.indexOfScalar(Tag, list, tag) != null;
+    return mem.indexOfScalar(Tag, list, tag) != null;
 }
 
 /// Null for an expression. `BrokenReplItem` is one that the parser refuses, so a check of it says where and why.
 pub fn declaration(a: A, text: S) !?S {
     // Shebangs disappear only at file scope.
-    if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
+    if (mem.startsWith(u8, text, "#!") or mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
     const symbols = try temp.create(Symbols);
     try symbols.init(temp);
     defer symbols.deinit();
-    const tokens = try @import("../rust/syntax/source.zig").lex(temp, symbols, text, @import("../rust/live_source.zig").edition);
+    const tokens = try @import("../rust/syntax/source.zig").lex(
+        temp,
+        symbols,
+        text,
+        @import("../rust/live_source.zig").edition,
+    );
     const tags = tokens.tags[0 .. tokens.tags.len - 1];
     if (tags.len == 0) return null;
     if (tags.len >= 2 and tags[1] == .l_brace and oneOf(tags[0], &.{ .kw_async, .kw_const, .kw_unsafe })) return null;
@@ -34,22 +40,55 @@ pub fn declaration(a: A, text: S) !?S {
         if (tags.len < 4 or tags[1] != .ident or tags[2] != .eq) return error.UnsupportedReplBinding;
         const semi = tags[tags.len - 1] == .semi;
         for (tags[3 .. tags.len - @intFromBool(semi)]) |tag| {
-            if (!oneOf(tag, &.{ .int_lit, .float_lit, .kw_true, .kw_false, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .plus, .minus, .star, .slash, .percent, .l_paren, .r_paren, .comma })) return error.CannotReplayLet;
+            if (!oneOf(
+                tag,
+                &.{
+                    .int_lit,     .float_lit, .kw_true, .kw_false, .char_lit, .byte_lit, .str_lit,
+                    .raw_str_lit, .plus,      .minus,   .star,     .slash,    .percent,  .l_paren,
+                    .r_paren,     .comma,
+                },
+            )) {
+                return error.CannotReplayLet;
+            }
         }
-        return if (semi) text else try std.mem.concat(a, u8, &.{ text, "\n;" });
+        return if (semi) text else try mem.concat(a, u8, &.{ text, "\n;" });
     }
     // Statements may start like these two, and then the cell is an expression.
     const maybe = tags[0] == .kw_use or tags[0] == .pound;
-    if (!maybe and !oneOf(tags[0], &.{ .kw_fn, .kw_struct, .kw_enum, .kw_impl, .kw_trait, .kw_type, .kw_const, .kw_pub, .kw_async, .kw_unsafe })) return null;
+    if (!maybe and
+        !oneOf(
+            tags[0],
+            &.{
+                .kw_fn,    .kw_struct, .kw_enum, .kw_impl, .kw_trait, .kw_type, .kw_const, .kw_pub,
+                .kw_async, .kw_unsafe,
+            },
+        ))
+    {
+        return null;
+    }
     const item = try @import("../rust/syntax/parse.zig").parse(temp, &tokens, .item, 0);
-    if (item.node != .none and item.tree.faults().len == 0 and item.end < tags.len and item.remainder == null) return null;
-    const whole = item.node != .none and item.tree.faults().len == 0 and item.end == tags.len and item.remainder == null;
+    if (item.node != .none and item.tree.faults().len == 0 and item.end < tags.len and item.remainder == null) {
+        return null;
+    }
+    const whole = item.node != .none and
+        item.tree.faults().len == 0 and
+        item.end == tags.len and
+        item.remainder == null;
     if (maybe and !whole) return null;
     if (item.node == .none or item.tree.faults().len != 0) return error.BrokenReplItem;
     if (!whole) return error.ExpectedOneReplItem;
     const kind = item.tree.tag(item.node);
     if (kind == .item_use) return text;
-    if (kind != .item_fn and kind != .item_struct and kind != .item_enum and kind != .item_impl and kind != .item_trait and kind != .item_type and kind != .item_const) return error.UnsupportedReplItem;
+    if (kind != .item_fn and
+        kind != .item_struct and
+        kind != .item_enum and
+        kind != .item_impl and
+        kind != .item_trait and
+        kind != .item_type and
+        kind != .item_const)
+    {
+        return error.UnsupportedReplItem;
+    }
     return text;
 }
 
@@ -65,7 +104,7 @@ pub fn restore(a: A, snapshot: S) !S {
     var rest = snapshot;
     var out: std.ArrayList(u8) = .empty;
     while (rest.len != 0) {
-        const split = std.mem.indexOfScalar(u8, rest, '\n') orelse return error.InvalidSession;
+        const split = mem.indexOfScalar(u8, rest, '\n') orelse return error.InvalidSession;
         const len = try std.fmt.parseInt(usize, rest[0..split], 10);
         rest = rest[split + 1 ..];
         if (len == 0 or len > rest.len) return error.InvalidSession;
@@ -86,10 +125,14 @@ pub fn advice(err: anyerror) ?S {
         error.BrokenReplItem => "this is not one whole declaration",
         error.UnsupportedReplItem => "the session keeps fn, struct, enum, trait, impl, type, const and use",
         error.UnsupportedCellHeader => "a cell has no #! line and no byte order mark",
-        error.InvalidProjectCall, error.UnsupportedProjectCall => "the calls are project.check(), project.build(\"BINARY\"), project.test(\"FILTER\") and project.sig(\"PATH\"), alone in their cell",
+        error.InvalidProjectCall,
+        error.UnsupportedProjectCall,
+        => "the calls are project.check(), project.build(\"BINARY\"), project.test(\"FILTER\") and project.sig(\"PATH\"), alone in their cell",
         error.InvalidProjectArgument => "a call of project takes at most one string literal, which does not start with -",
         error.ExpectedSignaturePath => "write project.sig(\"PATH\")",
-        error.ExpectedProjectQuery, error.UnsupportedProjectQuery => "use .where(...), .sort(...) or .take(...) after a project call, optionally ending in .count() or .explain()",
+        error.ExpectedProjectQuery,
+        error.UnsupportedProjectQuery,
+        => "use .where(...), .sort(...) or .take(...) after a project call, optionally ending in .count() or .explain()",
         error.SessionTooLarge, error.CellTooLarge => "the session and the cell may have 64 MiB together",
         error.CellOutputTooLarge => "the cell printed more than 64 MiB",
         else => null,
@@ -112,8 +155,16 @@ test "repl snapshots exclude effects and mixed cells" {
     try t.expect(try declaration(a, "fn f() {} f();") == null);
     try t.expectError(error.InvalidSession, restore(a, try append(a, "", "let x = 1; run();")));
     try t.expectError(error.CannotReplayLet, declaration(a, "let r = { run(); 1 };"));
-    for ([_]S{ "use std::fmt;", "#[derive(Clone)]\ntype P(x: i32)", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
-    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] type P() f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
+    for ([_]S{
+        "use std::fmt;",
+        "#[derive(Clone)]\ntype P(x: i32)",
+        "impl P { fn x(self) -> i32 { self.x } }",
+    }) |kept| {
+        try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
+    }
+    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] type P() f()" }) |ran| {
+        try t.expectEqual(null, try declaration(a, ran));
+    }
     try t.expectError(error.BrokenReplItem, declaration(a, "impl P { fn x(&self) -> i32 { self.x } }"));
     try t.expectError(error.BrokenReplItem, declaration(a, "fn f( {}"));
     try t.expectError(error.InvalidSession, restore(a, "4\nf();"));

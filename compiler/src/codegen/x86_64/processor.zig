@@ -1,21 +1,23 @@
 //! Whether code only asks the processor what it is, by the bytes of its instructions.
 const std = @import("std");
 
-/// Whether every instruction of `code` is `cpuid`, `xgetbv` or one that changes only general registers from others:
-/// `mov`, `xchg`, `or` and `shl`, which the texts around those two need. None of them reads or writes memory, enters the
-/// system or jumps, so the code does no io. Bytes that are not in this list are refused, whatever they do.
+/// Whether every instruction of `code` is `cpuid`, `xgetbv` or one that changes only general registers from others: `mov`, `xchg`, `or`
+/// and `shl`, which the texts around those two need. None of them reads or writes memory, enters the system or jumps,
+/// so the code does no io. Bytes that are not in this list are refused, whatever they do.
 pub fn asks(code: []const u8) bool {
     var i: usize = 0;
     while (i < code.len) {
         const rex: u8 = if (code[i] & 0xf0 == 0x40) code[i] else 0;
         i += @intFromBool(rex != 0);
         const rest = code[i..];
-        if (rex == 0) if (for ([_][]const u8{ "\x0f\xa2", "\x0f\x01\xd0" }) |known| {
-            if (std.mem.startsWith(u8, rest, known)) break known.len;
-        } else null) |n| {
-            i += n;
-            continue;
-        };
+        if (rex == 0) {
+            if (for ([_][]const u8{ "\x0f\xa2", "\x0f\x01\xd0" }) |known| {
+                if (std.mem.startsWith(u8, rest, known)) break known.len;
+            } else null) |n| {
+                i += n;
+                continue;
+            }
+        }
         if (rest.len == 0) return false;
         // `xchg` with rax has its register in the first byte.
         if (rest[0] & 0xf8 == 0x90) {

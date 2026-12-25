@@ -7,9 +7,12 @@ const jit = @import("../../codegen/jit.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const images = @import("../../codegen/jit_image.zig");
 const Allocator = std.mem.Allocator;
+const c = std.c;
+const mem = std.mem;
+const testing = std.testing;
 const Arg = ?[*:0]const u8;
 
-fn containsCallback(info: *std.c.dl_phdr_info, _: usize, ctx: ?*anyopaque) callconv(.c) c_int {
+fn containsCallback(info: *c.dl_phdr_info, _: usize, ctx: ?*anyopaque) callconv(.c) c_int {
     const value: *const u64 = @ptrCast(@alignCast(ctx.?));
     var anchor = false;
     var found = false;
@@ -28,11 +31,13 @@ fn hostPointer(value: u64) bool {
     if (value == 0) return false;
     if (comptime builtin.os.tag == .linux) {
         var candidate = value;
-        return std.c.dl_iterate_phdr(containsCallback, &candidate) != 0;
+        return c.dl_iterate_phdr(containsCallback, &candidate) != 0;
     }
-    var anchor: std.c.dl_info = undefined;
-    var candidate: std.c.dl_info = undefined;
-    return std.c.dladdr(@ptrFromInt(value), &candidate) != 0 and std.c.dladdr(@ptrCast(&jit.blazeTestPanicUnwind), &anchor) != 0 and candidate.fbase == anchor.fbase;
+    var anchor: c.dl_info = undefined;
+    var candidate: c.dl_info = undefined;
+    return c.dladdr(@ptrFromInt(value), &candidate) != 0 and
+        c.dladdr(@ptrCast(&jit.blazeTestPanicUnwind), &anchor) != 0 and
+        candidate.fbase == anchor.fbase;
 }
 
 // Compiler callbacks, including the panic landing pad, move across exec.
@@ -40,6 +45,7 @@ fn hostPointer(value: u64) bool {
 // the new address and cannot be patched after selection.
 const relative = "\x00self";
 const known = jit.JitArena.known;
+
 pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -67,7 +73,7 @@ pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
             }
             var name: [relative.len + 8]u8 = undefined;
             @memcpy(name[0..relative.len], relative);
-            std.mem.writeInt(u64, name[relative.len..], address -% @intFromPtr(&jit.blazeTestPanicUnwind), .little);
+            mem.writeInt(u64, name[relative.len..], address -% @intFromPtr(&jit.blazeTestPanicUnwind), .little);
             f.insts.set(i, .{ .op = .extern_addr, .ty = .ptr, .lhs = try input.internExternSym(tmp, &name) });
         }
     }
@@ -79,17 +85,23 @@ pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
 /// Gives the callbacks their addresses in this process.
 fn relocate(m: *arm.CompiledModule) !void {
     for (m.extern_syms.items) |name| {
-        if (!std.mem.startsWith(u8, name, relative)) continue;
+        if (!mem.startsWith(u8, name, relative)) continue;
         if (name.len != relative.len + 8) return error.Corrupt;
-        const delta = std.mem.readInt(u64, name[relative.len..][0..8], .little);
+        const delta = mem.readInt(u64, name[relative.len..][0..8], .little);
         const address = @intFromPtr(&jit.blazeTestPanicUnwind) +% delta;
         if (!hostPointer(address)) return error.Corrupt;
         name[0..relative.len].* = known.*;
-        std.mem.writeInt(u64, name[relative.len..][0..8], address, .little);
+        mem.writeInt(u64, name[relative.len..][0..8], address, .little);
     }
 }
 
-pub fn encode(a: Allocator, compiled: *const arm.CompiledModule, ids: []const u32, argc: u64, argv_ptr: u64) ![]const u8 {
+pub fn encode(
+    a: Allocator,
+    compiled: *const arm.CompiledModule,
+    ids: []const u32,
+    argc: u64,
+    argv_ptr: u64,
+) ![]const u8 {
     if (ids.len == 0 or (argv_ptr == 0 and argc != 0)) return error.InvalidTestImage;
     var buf = std.Io.Writer.Allocating.init(a);
     errdefer buf.deinit();
@@ -106,7 +118,7 @@ pub fn encode(a: Allocator, compiled: *const arm.CompiledModule, ids: []const u3
         try images.put(w, envc);
         for (argv[0 .. argc + 1 + envc], 0..) |arg, i| {
             if (i == argc) continue;
-            const str = std.mem.span(arg orelse return error.InvalidTestImage);
+            const str = mem.span(arg orelse return error.InvalidTestImage);
             try images.put(w, str.len);
             try w.writeAll(str);
         }
@@ -115,14 +127,16 @@ pub fn encode(a: Allocator, compiled: *const arm.CompiledModule, ids: []const u3
     defer a.free(image);
     try w.writeAll(image);
     const data = buf.written();
-    std.mem.writeInt(u64, data[0..8], std.hash.Wyhash.hash(0, data[8..]), .little);
+    mem.writeInt(u64, data[0..8], std.hash.Wyhash.hash(0, data[8..]), .little);
     return buf.toOwnedSlice();
 }
 
 pub const Loaded = struct { arena: jit.JitArena, ids: []const u32 };
 
 pub fn load(a: Allocator, bytes: []const u8) !Loaded {
-    if (bytes.len < 24 or std.mem.readInt(u64, bytes[0..8], .little) != std.hash.Wyhash.hash(0, bytes[8..])) return error.Corrupt;
+    if (bytes.len < 24 or mem.readInt(u64, bytes[0..8], .little) != std.hash.Wyhash.hash(0, bytes[8..])) {
+        return error.Corrupt;
+    }
     var r = std.Io.Reader.fixed(bytes[8..]);
     const n = try images.get(&r);
     if (n == 0 or n > r.bufferedLen() / 4) return error.Corrupt;
@@ -140,26 +154,26 @@ pub fn load(a: Allocator, bytes: []const u8) !Loaded {
         const len = try images.get(&r);
         if (len > r.bufferedLen()) return error.Corrupt;
         const value = try r.take(len);
-        if (std.mem.findScalar(u8, value, 0) != null) return error.Corrupt;
+        if (mem.findScalar(u8, value, 0) != null) return error.Corrupt;
         arg.* = (try a.dupeSentinel(u8, value, 0)).ptr;
     }
     if (r.bufferedLen() < 7) return error.Corrupt;
     var image = try images.decode(a, r.buffered());
-    if (!std.mem.eql(u8, image.target_tag, images.target_tag) or image.main != ids[0]) return error.Corrupt;
+    if (!mem.eql(u8, image.target_tag, images.target_tag) or image.main != ids[0]) return error.Corrupt;
     const m = &image.compiled;
     for (ids) |id| {
         if (id >= m.fn_byte_offsets.items.len or m.fn_byte_offsets.items[id] / 4 >= m.code_words) return error.Corrupt;
     }
     try relocate(m);
     const arena = try jit.JitArena.loadNamed(a, m, null);
-    std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
-    std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
+    mem.writeInt(u64, arena.globals[0..8], argc, .little);
+    mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
     return .{ .arena = arena, .ids = ids };
 }
 
 test "main.worker refuses truncated and corrupted test handover" {
     if (comptime !jit.arm_host) return error.SkipZigTest;
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     var code: arm.CompiledModule = .{ .code_words = 1 };
@@ -167,17 +181,17 @@ test "main.worker refuses truncated and corrupted test handover" {
     try code.fn_byte_offsets.append(a, 0);
     try code.fn_frame_sizes.append(a, 0);
     const data = try encode(a, &code, &.{0}, 0, 0);
-    for (0..data.len) |n| try std.testing.expectError(error.Corrupt, load(a, data[0..n]));
+    for (0..data.len) |n| try testing.expectError(error.Corrupt, load(a, data[0..n]));
     const damaged = try a.dupe(u8, data);
     damaged[8] ^= 1;
-    try std.testing.expectError(error.Corrupt, load(a, damaged));
-    std.mem.writeInt(u64, damaged[0..8], std.hash.Wyhash.hash(0, damaged[8..]), .little);
-    try std.testing.expectError(error.Corrupt, load(a, damaged));
+    try testing.expectError(error.Corrupt, load(a, damaged));
+    mem.writeInt(u64, damaged[0..8], std.hash.Wyhash.hash(0, damaged[8..]), .little);
+    try testing.expectError(error.Corrupt, load(a, damaged));
 }
 
 test "main.worker relocates compiler callbacks and rebuilds argv and envp" {
     if (comptime !jit.arm_host) return error.SkipZigTest;
-    const t = std.testing;
+    const t = testing;
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -198,9 +212,13 @@ test "main.worker relocates compiler callbacks and rebuilds argv and envp" {
     var loaded = try load(a, bytes);
     defer loaded.arena.deinit();
     const globals = loaded.arena.globals;
-    try t.expectEqual(2, std.mem.readInt(u64, globals[0..8], .little));
-    const argv: [*]const Arg = @ptrFromInt(std.mem.readInt(u64, globals[8..16], .little));
+    try t.expectEqual(2, mem.readInt(u64, globals[0..8], .little));
+    const argv: [*]const Arg = @ptrFromInt(mem.readInt(u64, globals[8..16], .little));
     for (args, argv[0..args.len]) |expected, actual| {
-        if (expected) |value| try t.expectEqualStrings(std.mem.span(value), std.mem.span(actual.?)) else try t.expect(actual == null);
+        if (expected) |value| {
+            try t.expectEqualStrings(mem.span(value), mem.span(actual.?));
+        } else {
+            try t.expect(actual == null);
+        }
     }
 }

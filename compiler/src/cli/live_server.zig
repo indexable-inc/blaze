@@ -9,6 +9,8 @@ const S = []const u8;
 const engine = @import("cell.zig");
 const wire = @import("../project/live_wire.zig");
 const hash = @import("../store/file_hash.zig");
+const heap = std.heap;
+const mem = std.mem;
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
 const events = @import("../project/events.zig");
@@ -16,7 +18,8 @@ const Batch = @import("cell_events.zig").Batch;
 // Use the same event lines across the persistent daemon boundary. In
 // particular, stdout may not be UTF-8, even when the next chunk completes it.
 const Answer = struct {
-    /// Null while the cell runs. Such a part has the events up to an output, so that they stay when the cell is stopped.
+    /// Null while the cell runs. Such a part has the events up to an output, so that they stay when the cell is
+    /// stopped.
     status: ?u8,
     snapshot: ?S,
     did: []const @import("behavior.zig").Did,
@@ -26,12 +29,19 @@ const Answer = struct {
 
     fn encode(a: A, r: engine.Result, last: bool) !S {
         var out: Io.Writer.Allocating = .init(a);
-        const meta: Answer = .{ .status = if (last) r.status else null, .snapshot = r.snapshot, .did = r.did, .say = r.say, .output = r.output, .diagnostics_text = r.diagnostics_text };
+        const meta: Answer = .{
+            .status = if (last) r.status else null,
+            .snapshot = r.snapshot,
+            .did = r.did,
+            .say = r.say,
+            .output = r.output,
+            .diagnostics_text = r.diagnostics_text,
+        };
         try std.json.Stringify.value(meta, .{}, &out.writer);
         try out.writer.writeByte('\n');
         for (r.events) |event| {
-            const line = try events.line(std.heap.page_allocator, event);
-            defer std.heap.page_allocator.free(line);
+            const line = try events.line(heap.page_allocator, event);
+            defer heap.page_allocator.free(line);
             try out.writer.writeAll(line);
         }
         return out.written();
@@ -40,20 +50,38 @@ const Answer = struct {
     const Part = struct { last: bool, result: engine.Result };
 
     fn decode(a: A, data: S) !Part {
-        if (!std.mem.endsWith(u8, data, "\n")) return error.HostFrame;
-        var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+        if (!mem.endsWith(u8, data, "\n")) return error.HostFrame;
+        var lines = mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
         const meta = try std.json.parseFromSliceLeaky(Answer, a, lines.next() orelse return error.HostFrame, .{});
         var items: std.ArrayList(events.Event) = .empty;
         while (lines.next()) |line| try items.append(a, try events.event(a, line));
-        return .{ .last = meta.status != null, .result = .{ .status = meta.status orelse 0, .snapshot = meta.snapshot, .did = meta.did, .say = meta.say, .output = meta.output, .diagnostics_text = meta.diagnostics_text, .events = items.items } };
+        return .{
+            .last = meta.status != null,
+            .result = .{
+                .status = meta.status orelse 0,
+                .snapshot = meta.snapshot,
+                .did = meta.did,
+                .say = meta.say,
+                .output = meta.output,
+                .diagnostics_text = meta.diagnostics_text,
+                .events = items.items,
+            },
+        };
     }
 
     /// The requester has the connection in `context`.
     fn publish(context: *anyopaque, batch: *const Batch, event: events.Event) !void {
         const fd: *const c_int = @ptrCast(@alignCast(context));
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = heap.ArenaAllocator.init(heap.page_allocator);
         defer arena.deinit();
-        try send(fd.*, try encode(arena.allocator(), .{ .status = 0, .diagnostics_text = "", .did = batch.did, .say = batch.say, .events = &.{event} }, false));
+        try send(
+            fd.*,
+            try encode(
+                arena.allocator(),
+                .{ .status = 0, .diagnostics_text = "", .did = batch.did, .say = batch.say, .events = &.{event} },
+                false,
+            ),
+        );
     }
 };
 
@@ -72,9 +100,9 @@ const Grants = struct {
         hash.add(&h, try cwd.realPathFileAlloc(io, ".", a));
         hash.add(&h, exe);
         const stat = try cwd.statFile(io, exe, .{});
-        hash.add(&h, std.mem.asBytes(&stat.inode));
+        hash.add(&h, mem.asBytes(&stat.inode));
         const changed: i128 = stat.ctime.nanoseconds;
-        hash.add(&h, std.mem.asBytes(&changed));
+        hash.add(&h, mem.asBytes(&changed));
         hash.add(&h, try std.json.Stringify.valueAlloc(a, g, .{}));
         for ([_][]const S{ g.read, g.write }) |paths| {
             for (paths) |path| hash.add(&h, try cwd.realPathFileAlloc(io, path, a));
@@ -99,9 +127,16 @@ const Request = struct {
     json: bool,
     interactive: bool,
 
-    fn run(req: Request, a: A, io: Io, runtime: *engine.Runtime, scope: *?hash.Digest, requester: *c_int) !engine.Result {
+    fn run(
+        req: Request,
+        a: A,
+        io: Io,
+        runtime: *engine.Runtime,
+        scope: *?hash.Digest,
+        requester: *c_int,
+    ) !engine.Result {
         const key = try req.grants.identity(a, io, try std.process.executablePathAlloc(io, a));
-        if (!std.mem.eql(u8, &key, &req.scope) or (scope.* != null and !std.mem.eql(u8, &key, &scope.*.?))) return .{
+        if (!mem.eql(u8, &key, &req.scope) or (scope.* != null and !mem.eql(u8, &key, &scope.*.?))) return .{
             .status = 2,
             .snapshot = try engine.forget(a, req.snapshot),
             .diagnostics_text = "This session needs the original compiler, directory, grants and granted environment. Use another session name to change them.\n",
@@ -186,7 +221,7 @@ const max_frame = 512 << 20;
 fn send(fd: c_int, data: S) !void {
     if (data.len > max_frame) return error.SessionTooLarge;
     var size: [4]u8 = undefined;
-    std.mem.writeInt(u32, &size, @intCast(data.len), .little);
+    mem.writeInt(u32, &size, @intCast(data.len), .little);
     try wire.write(fd, &size);
     try wire.write(fd, data);
 }
@@ -194,7 +229,7 @@ fn send(fd: c_int, data: S) !void {
 fn receive(a: A, fd: c_int) !S {
     var size: [4]u8 = undefined;
     if (!try wire.read(fd, &size)) return error.HostPipe;
-    const n = std.mem.readInt(u32, &size, .little);
+    const n = mem.readInt(u32, &size, .little);
     if (n > max_frame) return error.SessionTooLarge;
     const data = try a.alloc(u8, n);
     if (!try wire.read(fd, data)) return error.HostPipe;
@@ -206,7 +241,13 @@ pub fn submit(a: A, io: Io, dir: Io.Dir, cell: engine.Cell) !engine.Result {
     try @import("live_runtime.zig").needLibrary(io);
     const exe = try std.process.executablePathAlloc(io, a);
     const opts = cell.options;
-    const grants: Grants = .{ .net = opts.net, .audio = opts.audio, .read = opts.read, .write = opts.write, .env = opts.env };
+    const grants: Grants = .{
+        .net = opts.net,
+        .audio = opts.audio,
+        .read = opts.read,
+        .write = opts.write,
+        .env = opts.env,
+    };
     const req: Request = .{
         .scope = try grants.identity(a, io, exe),
         .grants = grants,
@@ -279,7 +320,7 @@ pub fn serve(_: A, io: Io, args: []const S) !u8 {
                 _ = c.close(fd);
             };
             if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.SessionConnect;
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            var arena = heap.ArenaAllocator.init(heap.page_allocator);
             defer arena.deinit();
             const a = arena.allocator();
             // An interrupted front end can vanish mid-frame. The next
@@ -298,7 +339,11 @@ pub fn serve(_: A, io: Io, args: []const S) !u8 {
             const result = req.run(a, io, &runtime, &scope, &requester) catch |err| blk: {
                 var log = Io.Writer.Allocating.init(a);
                 try engine.refuse(&log.writer, err);
-                break :blk engine.Result{ .status = 2, .diagnostics_text = log.written(), .snapshot = try engine.forget(a, req.snapshot) };
+                break :blk engine.Result{
+                    .status = 2,
+                    .diagnostics_text = log.written(),
+                    .snapshot = try engine.forget(a, req.snapshot),
+                };
             };
             send(fd, try Answer.encode(a, result, true)) catch |err| {
                 if (err != error.HostPipe) return err;

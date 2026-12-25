@@ -11,6 +11,10 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 const join = path.join;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+
+const blanks = " \t";
 
 pub const Sdk = struct {
     /// Canonical.
@@ -27,12 +31,18 @@ pub const Sdk = struct {
 
     /// Those of Zig's library come first, so that a source that needed no SDK compiles as it did.
     pub fn flags(sdk: Sdk, a: A) ![4]S {
-        return .{ "-iframework", try join(a, &.{ sdk.dir, frameworks }), "-idirafter", try join(a, &.{ sdk.dir, "usr/include" }) };
+        return .{
+            "-iframework",
+            try join(a, &.{ sdk.dir, frameworks }),
+            "-idirafter",
+            try join(a, &.{ sdk.dir, "usr/include" }),
+        };
     }
 
     fn has(sdk: Sdk, a: A, io: Io, header: S) !bool {
         const at = try place(a, header);
-        return there(io, try join(a, &.{ sdk.dir, "usr/include", header })) or (at.len != 0 and there(io, try join(a, &.{ sdk.dir, frameworks, at })));
+        return there(io, try join(a, &.{ sdk.dir, "usr/include", header })) or
+            (at.len != 0 and there(io, try join(a, &.{ sdk.dir, frameworks, at })));
     }
 };
 
@@ -52,14 +62,14 @@ pub fn asked(sdk: ?Sdk) Asked {
 }
 
 pub fn among(list: []const Asked) bool {
-    for (list) |one| if (std.mem.eql(u8, &one.question, &question)) return true;
+    for (list) |one| if (mem.eql(u8, &one.question, &question)) return true;
     return false;
 }
 
 /// Where a framework keeps `Name/Header.h`. Empty for a header of no framework.
 fn place(a: A, header: S) !S {
-    const at = std.mem.findScalar(u8, header, '/') orelse return "";
-    return std.mem.concat(a, u8, &.{ header[0..at], ".framework/Headers", header[at..] });
+    const at = mem.findScalar(u8, header, '/') orelse return "";
+    return mem.concat(a, u8, &.{ header[0..at], ".framework/Headers", header[at..] });
 }
 
 fn there(io: Io, file: S) bool {
@@ -70,27 +80,43 @@ fn there(io: Io, file: S) bool {
 /// The SDK of the selected developer directory, else of the command line tools. Null when there is none.
 pub fn installed(a: A, io: Io) !?Sdk {
     var buffer: [1024]u8 = undefined;
-    const selected: S = if (Dir.cwd().readLink(io, "/var/db/xcode_select_link", &buffer)) |n| try a.dupe(u8, buffer[0..n]) else |_| "/Applications/Xcode.app/Contents/Developer";
-    for ([_]S{ selected, "/Library/Developer/CommandLineTools" }) |developer| for ([_]S{ "Platforms/MacOSX.platform/Developer/SDKs", "SDKs" }) |sdks| {
-        const dir = Dir.cwd().realPathFileAlloc(io, try join(a, &.{ developer, sdks, "MacOSX.sdk" }), a) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => continue,
-            else => return err,
-        };
-        return try read(a, io, dir);
-    };
+    const selected: S = if (Dir.cwd().readLink(io, "/var/db/xcode_select_link", &buffer)) |n|
+        try a.dupe(u8, buffer[0..n])
+    else |_|
+        "/Applications/Xcode.app/Contents/Developer";
+    for ([_]S{ selected, "/Library/Developer/CommandLineTools" }) |developer| {
+        for ([_]S{ "Platforms/MacOSX.platform/Developer/SDKs", "SDKs" }) |sdks| {
+            const dir = Dir.cwd().realPathFileAlloc(
+                io,
+                try join(a, &.{ developer, sdks, "MacOSX.sdk" }),
+                a,
+            ) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => return err,
+            };
+            return try read(a, io, dir);
+        }
+    }
     return null;
 }
 
 fn read(a: A, io: Io, dir: S) !Sdk {
     const settings = try Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "SDKSettings.json" }), a, .limited(4 << 20));
-    const version = (std.json.parseFromSliceLeaky(struct { Version: S }, a, settings, .{ .ignore_unknown_fields = true }) catch return error.CorruptAppleSdk).Version;
-    const list = try Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "System/Library/CoreServices/SystemVersion.plist" }), a, .limited(1 << 20));
+    const version = (std.json.parseFromSliceLeaky(struct { Version: S }, a, settings, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.CorruptAppleSdk).Version;
+    const list = try Dir.cwd().readFileAlloc(
+        io,
+        try join(a, &.{ dir, "System/Library/CoreServices/SystemVersion.plist" }),
+        a,
+        .limited(1 << 20),
+    );
     const key = "<key>ProductBuildVersion</key>";
-    const rest = list[(std.mem.find(u8, list, key) orelse return error.CorruptAppleSdk) + key.len ..];
-    const trimmed = std.mem.trimStart(u8, rest, " \t\r\n");
-    if (!std.mem.startsWith(u8, trimmed, "<string>")) return error.CorruptAppleSdk;
+    const rest = list[(mem.find(u8, list, key) orelse return error.CorruptAppleSdk) + key.len ..];
+    const trimmed = mem.trimStart(u8, rest, " \t\r\n");
+    if (!mem.startsWith(u8, trimmed, "<string>")) return error.CorruptAppleSdk;
     const text = trimmed["<string>".len..];
-    const build = text[0 .. std.mem.findScalar(u8, text, '<') orelse return error.CorruptAppleSdk];
+    const build = text[0 .. mem.findScalar(u8, text, '<') orelse return error.CorruptAppleSdk];
     if (version.len == 0 or build.len == 0) return error.CorruptAppleSdk;
     return .{ .dir = dir, .version = version, .build = build };
 }
@@ -117,30 +143,32 @@ pub const Finder = struct {
             f.sdk = try installed(f.a, f.io);
             f.looked = true;
         }
-        var dirs: std.ArrayList(S) = .empty;
-        var queue: std.ArrayList(S) = .empty;
+        var dirs: ArrayList(S) = .empty;
+        var queue: ArrayList(S) = .empty;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
             const value: ?S = for ([_]S{ "-isystem", "-iquote", "-idirafter", "-include", "-I" }) |flag| {
-                if (!std.mem.startsWith(u8, arg, flag)) continue;
+                if (!mem.startsWith(u8, arg, flag)) continue;
                 if (arg.len != flag.len) break arg[flag.len..];
                 i += 1;
                 break if (i < args.len) args[i] else null;
             } else null;
             if (value) |text| {
                 const full = try path.resolvePosix(a, &.{ cwd, text });
-                if (std.mem.startsWith(u8, arg, "-include")) try queue.append(a, full) else try dirs.append(a, full);
-            } else if (std.mem.eql(u8, arg, "-framework")) {
+                if (mem.startsWith(u8, arg, "-include")) try queue.append(a, full) else try dirs.append(a, full);
+            } else if (mem.eql(u8, arg, "-framework")) {
                 i += 1;
                 if (i < args.len) return args[i];
-            } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "-target") or std.mem.eql(u8, arg, "-x")) {
+            } else if (mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "-target") or mem.eql(u8, arg, "-x")) {
                 i += 1;
             } else if (arg.len != 0 and arg[0] != '-') {
-                for ([_]S{ ".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm", ".h", ".hpp" }) |end| if (std.mem.endsWith(u8, arg, end)) {
-                    try queue.append(a, try path.resolvePosix(a, &.{ cwd, arg }));
-                    break;
-                };
+                for ([_]S{ ".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm", ".h", ".hpp" }) |end| {
+                    if (mem.endsWith(u8, arg, end)) {
+                        try queue.append(a, try path.resolvePosix(a, &.{ cwd, arg }));
+                        break;
+                    }
+                }
             }
         }
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -171,7 +199,9 @@ pub const Finder = struct {
 
     /// Whether only the SDK can have it. Without one, any framework of Apple's form might be in it.
     fn lacks(f: *const Finder, a: A, header: S) !bool {
-        for ([_]S{ "include", "libc/include/any-darwin-any", "libcxx/include" }) |dir| if (there(f.io, try join(a, &.{ f.zig, dir, header }))) return false;
+        for ([_]S{ "include", "libc/include/any-darwin-any", "libcxx/include" }) |dir| {
+            if (there(f.io, try join(a, &.{ f.zig, dir, header }))) return false;
+        }
         return if (f.sdk) |sdk| sdk.has(a, f.io, header) else framework(header);
     }
 
@@ -179,7 +209,8 @@ pub const Finder = struct {
     fn names(f: *Finder, a: A, file: S) !?[]const Named {
         if (f.files.get(file)) |known| return known;
         // The compiler is confined and this is not, so a link that leads out is not followed here.
-        const real = Dir.cwd().realPathFileAlloc(f.io, file, a) catch |err| return if (err == error.OutOfMemory) err else null;
+        const real = Dir.cwd().realPathFileAlloc(f.io, file, a) catch |err|
+            return if (err == error.OutOfMemory) err else null;
         const stays = for (f.fixed) |root| {
             if (inside(root, real) and inside(root, file)) break true;
         } else false;
@@ -187,22 +218,23 @@ pub const Finder = struct {
             if (inside(root, real)) break;
         } else return null;
         const keep = if (stays) f.a else a;
-        const text = Dir.cwd().readFileAlloc(f.io, file, a, .limited(64 << 20)) catch |err| return if (err == error.OutOfMemory) err else null;
-        var list: std.ArrayList(Named) = .empty;
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        const text = Dir.cwd().readFileAlloc(f.io, file, a, .limited(64 << 20)) catch |err|
+            return if (err == error.OutOfMemory) err else null;
+        var list: ArrayList(Named) = .empty;
+        var lines = mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
-            var rest = std.mem.trimStart(u8, line, " \t");
+            var rest = mem.trimStart(u8, line, blanks);
             if (rest.len == 0 or rest[0] != '#') continue;
-            rest = std.mem.trimStart(u8, rest[1..], " \t");
+            rest = mem.trimStart(u8, rest[1..], blanks);
             for ([_]S{ "include_next", "include", "import" }) |word| {
-                if (!std.mem.startsWith(u8, rest, word)) continue;
-                try add(keep, &list, std.mem.trimStart(u8, rest[word.len..], " \t"));
+                if (!mem.startsWith(u8, rest, word)) continue;
+                try add(keep, &list, mem.trimStart(u8, rest[word.len..], blanks));
                 break;
             } else {
                 const ask = "__has_include(";
-                while (std.mem.find(u8, rest, ask)) |start| {
+                while (mem.find(u8, rest, ask)) |start| {
                     rest = rest[start + ask.len ..];
-                    try add(keep, &list, std.mem.trimStart(u8, rest, " \t"));
+                    try add(keep, &list, mem.trimStart(u8, rest, blanks));
                 }
             }
         }
@@ -210,23 +242,30 @@ pub const Finder = struct {
         return list.items;
     }
 
-    fn add(a: A, list: *std.ArrayList(Named), text: S) !void {
+    fn add(a: A, list: *ArrayList(Named), text: S) !void {
         if (text.len == 0 or (text[0] != '<' and text[0] != '"')) return;
         const quoted = text[0] == '"';
-        const end = std.mem.findScalarPos(u8, text, 1, if (quoted) '"' else '>') orelse return;
+        const end = mem.findScalarPos(u8, text, 1, if (quoted) '"' else '>') orelse return;
         if (end == 1) return;
         try list.append(a, .{ .name = try a.dupe(u8, text[1..end]), .quoted = quoted });
     }
 };
 
 fn inside(root: S, file: S) bool {
-    return std.mem.startsWith(u8, file, root) and file.len > root.len and file[root.len] == '/';
+    return mem.startsWith(u8, file, root) and file.len > root.len and file[root.len] == '/';
 }
 
 /// Whether `Name/Header.h` is one of Apple's own, for a machine that has no SDK to look in.
 fn framework(header: S) bool {
-    const at = std.mem.findScalar(u8, header, '/') orelse return false;
-    for ([_]S{ "AppKit", "AudioToolbox", "AudioUnit", "Cocoa", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreServices", "Foundation", "IOKit", "Metal", "OpenGL", "Security", "SystemConfiguration" }) |name| if (std.mem.eql(u8, name, header[0..at])) return true;
+    const at = mem.findScalar(u8, header, '/') orelse return false;
+    for ([_]S{
+        "AppKit",     "AudioToolbox",        "AudioUnit",    "Cocoa",
+        "CoreAudio",  "CoreFoundation",      "CoreGraphics", "CoreServices",
+        "Foundation", "IOKit",               "Metal",        "OpenGL",
+        "Security",   "SystemConfiguration",
+    }) |name| {
+        if (mem.eql(u8, name, header[0..at])) return true;
+    }
     return false;
 }
 
@@ -246,7 +285,10 @@ test "rust.host a compile asks for the Apple SDK only by a header that Zig's lib
         .{ "sdk/usr/include/os/log.h", "" },
         .{ "sdk/System/Library/Frameworks/Cocoa.framework/Headers/Cocoa.h", "" },
         .{ "sdk/SDKSettings.json", "{\"Version\":\"27.2\",\"Other\":1}" },
-        .{ "sdk/System/Library/CoreServices/SystemVersion.plist", "<key>ProductBuildVersion</key>\n\t<string>26B118</string>" },
+        .{
+            "sdk/System/Library/CoreServices/SystemVersion.plist",
+            "<key>ProductBuildVersion</key>\n\t<string>26B118</string>",
+        },
         .{ "src/plain.c", "#include <stdio.h>\n#include <windows.h>\n// <Cocoa/Cocoa.h>\n#include \"own.h\"\n" },
         .{ "src/own.h", "#include <own/deep.h>\n" },
         .{ "src/inc/own/deep.h", "#pragma once\n#include \"plain.h\"\n" },
@@ -260,9 +302,17 @@ test "rust.host a compile asks for the Apple SDK only by a header that Zig's lib
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const src = try join(a, &.{ base, "src" });
     const sdk = try read(a, t.io, try join(a, &.{ base, "sdk" }));
-    try t.expectEqualStrings("27.2 26B118", try std.mem.join(a, " ", &.{ sdk.version, sdk.build }));
-    try t.expect(!std.mem.eql(u8, &sdk.digest(), &(Sdk{ .dir = sdk.dir, .version = "27.2", .build = "26B119" }).digest()));
-    var f: Finder = .{ .a = a, .io = t.io, .zig = try join(a, &.{ base, "zig" }), .fixed = &.{src}, .out = try join(a, &.{ base, "out" }), .sdk = sdk, .looked = true };
+    try t.expectEqualStrings("27.2 26B118", try mem.join(a, " ", &.{ sdk.version, sdk.build }));
+    try t.expect(!mem.eql(u8, &sdk.digest(), &(Sdk{ .dir = sdk.dir, .version = "27.2", .build = "26B119" }).digest()));
+    var f: Finder = .{
+        .a = a,
+        .io = t.io,
+        .zig = try join(a, &.{ base, "zig" }),
+        .fixed = &.{src},
+        .out = try join(a, &.{ base, "out" }),
+        .sdk = sdk,
+        .looked = true,
+    };
     for ([_]struct { []const S, ?S }{
         .{ &.{ "cc", "-I", "inc", "-c", "plain.c", "-o", "asks.c" }, null },
         .{ &.{ "cc", "-Iinc", "-c", "far.c" }, "Cocoa/Cocoa.h" },
@@ -270,10 +320,16 @@ test "rust.host a compile asks for the Apple SDK only by a header that Zig's lib
         .{ &.{ "cc", "-c", "asks.c" }, "os/log.h" },
         .{ &.{ "cc", "-include", "asks.c", "-c", "plain.c" }, "os/log.h" },
         .{ &.{ "cc", "x.o", "-framework", "Metal" }, "Metal" },
-    }) |case| for (0..2) |_| {
-        const found = try f.need(a, src, case[0]);
-        if (case[1]) |name| try t.expectEqualStrings(name, found orelse return error.NotFound) else try t.expectEqual(null, found);
-    };
+    }) |case| {
+        for (0..2) |_| {
+            const found = try f.need(a, src, case[0]);
+            if (case[1]) |name| {
+                try t.expectEqualStrings(name, found orelse return error.NotFound);
+            } else {
+                try t.expectEqual(null, found);
+            }
+        }
+    }
     // A file that no grant covers is not read to find out.
     try t.expectEqual(null, try f.need(a, base, &.{ "cc", "-c", "zig/libc/include/any-darwin-any/stdio.h" }));
     // Without an SDK the refusal still knows what asked for one.

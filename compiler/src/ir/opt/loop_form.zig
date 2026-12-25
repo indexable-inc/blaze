@@ -1,6 +1,6 @@
-//! What a loop is. This reads one and changes nothing, and nothing else knows what a loop looks like: whoever wants to run
-//! its turns in another way (`loop_plan.zig`) asks the form. The shape of the control flow is no condition. A loop that
-//! the form does not know in every part is refused with a reason, since half of a loop is a guess.
+//! What a loop is. This reads one and changes nothing, and nothing else knows what a loop looks like: whoever wants to
+//! run its turns in another way (`loop_plan.zig`) asks the form. The shape of the control flow is no condition. A loop
+//! that the form does not know in every part is refused with a reason, since half of a loop is a guess.
 //!
 //! A word of a turn is a `Sum`: a constant, some values times a number each, and what every turn adds, modulo 2^64 as
 //! the words themselves, so no overflow has to be excluded. The values are those from before the loop and those that a
@@ -18,6 +18,11 @@ const F = ssa.Function;
 const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const ArrayList = std.ArrayList;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
 
 /// So many instructions of a loop are read. A longer one gains nothing from another way to run its turns.
 pub const most_insts = 1024;
@@ -52,13 +57,18 @@ pub const Step = struct {
     by: ?Part = null,
 
     fn plus(x: Step, y: Step, times: u64) ?Step {
-        const other: ?Part = if (y.by) |p| if (p.times *% times == 0) null else .{ .value = p.value, .times = p.times *% times } else null;
+        const other: ?Part = if (y.by) |p|
+            if (p.times *% times == 0) null else .{ .value = p.value, .times = p.times *% times }
+        else
+            null;
         var z: Step = .{ .at = x.at +% y.at *% times, .by = x.by orelse other };
-        if (x.by) |p| if (other) |q| {
-            if (p.value != q.value) return null;
-            const all = p.times +% q.times;
-            z.by = if (all == 0) null else .{ .value = p.value, .times = all };
-        };
+        if (x.by) |p| {
+            if (other) |q| {
+                if (p.value != q.value) return null;
+                const all = p.times +% q.times;
+                z.by = if (all == 0) null else .{ .value = p.value, .times = all };
+            }
+        }
         return z;
     }
 
@@ -133,7 +143,7 @@ pub const Sum = struct {
 
     /// `x - y` when that is a constant in every turn.
     pub fn less(x: Sum, y: Sum) ?i64 {
-        const d = x.plus(y, std.math.maxInt(u64)) orelse return null;
+        const d = x.plus(y, math.maxInt(u64)) orelse return null;
         return if (d.len == 0 and d.turn.none()) @bitCast(d.at) else null;
     }
 };
@@ -185,7 +195,8 @@ pub const Access = struct {
     /// The address of the first byte.
     place: Sum,
     how: How,
-    /// How many bytes from the parts on that are known before the loop it can touch, where the rest is made in the turn.
+    /// How many bytes from the parts on that are known before the loop it can touch, where the rest is made in the
+    /// turn.
     reach: ?u64 = null,
     /// The same where a question of the turn has compared the rest with a value from before the loop.
     below: ?Id = null,
@@ -204,7 +215,7 @@ pub const Access = struct {
     };
 
     pub fn stride(a: Access) i64 {
-        std.debug.assert(a.how == .steps or a.how == .fixed);
+        assert(a.how == .steps or a.how == .fixed);
         return @bitCast(a.place.turn.at);
     }
 };
@@ -279,10 +290,10 @@ pub const Form = struct {
     pairs: []const Pair = &.{},
     exits: []const Exit = &.{},
     /// What each value of the loop is as a sum, counters and all.
-    sums: std.AutoHashMapUnmanaged(Id, Sum) = .empty,
+    sums: AutoHashMapUnmanaged(Id, Sum) = .empty,
 
     pub fn has(form: *const Form, b: Block) bool {
-        return std.mem.findScalar(Block, form.blocks, b) != null;
+        return mem.findScalar(Block, form.blocks, b) != null;
     }
 
     /// The word is the same in each turn, or moves by the same step.
@@ -318,7 +329,14 @@ pub const Reader = struct {
     pub fn look(a: A, f: *const F, callees: ssa.CalleeFacts) !?*Reader {
         if (f.blocks.items.len < 2 or f.insts.len > cost.flow_insts) return null;
         const r = try a.create(Reader);
-        r.* = .{ .a = a, .f = f, .callees = callees, .tree = try ssa.computeDominators(a, f), .nodes = undefined, .store = undefined };
+        r.* = .{
+            .a = a,
+            .f = f,
+            .callees = callees,
+            .tree = try ssa.computeDominators(a, f),
+            .nodes = undefined,
+            .store = undefined,
+        };
         r.nodes = try loop_tree.build(a, f, &r.tree);
         for (r.nodes) |n| {
             if (n.header) break;
@@ -332,8 +350,8 @@ pub const Reader = struct {
         return r;
     }
 
-    /// Whether the loop touches memory or carries doubles, and has nothing at first sight that `form` refuses. An innermost one without calls
-    /// and vectors.
+    /// Whether the loop touches memory or carries doubles, and has nothing at first sight that `form` refuses. An
+    /// innermost one without calls and vectors.
     pub fn plain(r: *const Reader, head: Block) bool {
         const ops = r.f.insts.items(.op);
         var insts: u32 = 0;
@@ -358,7 +376,7 @@ pub const Reader = struct {
 
     /// The heads of all loops, in the order in which control gets to them.
     pub fn heads(r: *const Reader) ![]const Block {
-        var out: std.ArrayList(Block) = .empty;
+        var out: ArrayList(Block) = .empty;
         for (r.tree.rpo_order) |b| if (r.nodes[b].header) try out.append(r.a, b);
         return out.items;
     }
@@ -384,7 +402,7 @@ fn learn(s: *facts.Store) !void {
     const f = s.f;
     const order = try s.a.alloc(Block, s.tree.rpo_order.len);
     for (s.tree.rpo_order) |b| order[s.tree.tin[b]] = b;
-    var open: std.ArrayList(struct { last: u32, before: facts.Mark }) = .empty;
+    var open: ArrayList(struct { last: u32, before: facts.Mark }) = .empty;
     for (order, 0..) |b, at| {
         while (open.items.len != 0 and open.getLast().last < at) s.leave(open.pop().?.before);
         try open.append(s.a, .{ .last = s.tree.tout[b], .before = s.mark() });
@@ -421,13 +439,13 @@ const Build = struct {
     r: *Reader,
     f: *const F,
     form: Form,
-    latches: std.ArrayList(Block) = .empty,
-    phis: std.ArrayList(Id) = .empty,
-    /// Which phis of the head a value of the loop is made from, by their place in `phis`. The last bit stands for all from
-    /// there on, so what it says of one of them may be about another: that makes a chain of what is none.
-    from: std.AutoHashMapUnmanaged(Id, u64) = .empty,
+    latches: ArrayList(Block) = .empty,
+    phis: ArrayList(Id) = .empty,
+    /// Which phis of the head a value of the loop is made from, by their place in `phis`. The last bit stands for all
+    /// from there on, so what it says of one of them may be about another: that makes a chain of what is none.
+    from: AutoHashMapUnmanaged(Id, u64) = .empty,
     /// Of each phi of the head that is no counter, the values between it and what the next turn starts with.
-    between: std.AutoHashMapUnmanaged(Id, u64) = .empty,
+    between: AutoHashMapUnmanaged(Id, u64) = .empty,
 
     fn refuse(b: *Build, why: Why, at: Id) error{Refused} {
         b.form.refused = .{ .why = why, .at = at };
@@ -454,7 +472,7 @@ const Build = struct {
 
     fn members(b: *Build) !void {
         const r = b.r;
-        var list: std.ArrayList(Block) = .empty;
+        var list: ArrayList(Block) = .empty;
         try list.append(r.a, b.form.head);
         var inner = false;
         var child = r.nodes[b.form.head].first;
@@ -463,12 +481,12 @@ const Build = struct {
             try list.append(r.a, child);
         }
         const nums = r.tree.rpo_num;
-        std.mem.sortUnstable(Block, list.items, nums, struct {
+        mem.sortUnstable(Block, list.items, nums, struct {
             fn before(n: []const u32, x: Block, y: Block) bool {
                 return n[x] < n[y];
             }
         }.before);
-        std.debug.assert(list.items[0] == b.form.head);
+        assert(list.items[0] == b.form.head);
         b.form.blocks = list.items;
         for (list.items) |m| b.form.insts += b.f.blocks.items[m].inst_end - b.f.blocks.items[m].inst_start - 1;
         if (inner) return b.refuse(.inner_loop, NONE);
@@ -484,7 +502,7 @@ const Build = struct {
                 if (!b.form.has(p) or nums[p] >= nums[m]) return b.refuse(.two_ways_in, NONE);
             }
         }
-        std.debug.assert(b.latches.items.len != 0);
+        assert(b.latches.items.len != 0);
     }
 
     fn always(b: *const Build, m: Block) bool {
@@ -533,9 +551,13 @@ const Build = struct {
                 if (x.op.producesValue()) try b.form.sums.put(r.a, id, b.add(id, x) orelse .of(id));
             }
         }
-        for (b.phis.items) |phi| for (f.phiArgsOf(phi)) |arg| {
-            if (!b.inside(arg.value) and !b.form.sums.contains(arg.value)) try b.form.sums.put(r.a, arg.value, b.outer(arg.value, 8));
-        };
+        for (b.phis.items) |phi| {
+            for (f.phiArgsOf(phi)) |arg| {
+                if (!b.inside(arg.value) and !b.form.sums.contains(arg.value)) {
+                    try b.form.sums.put(r.a, arg.value, b.outer(arg.value, 8));
+                }
+            }
+        }
     }
 
     /// Whether this file knows what the instruction does to the world.
@@ -581,7 +603,7 @@ const Build = struct {
         switch (x.op) {
             .const_u64 => return .constant(x.constVal()),
             .add => return b.sum(x.lhs).plus(b.sum(x.rhs), 1),
-            .sub => return b.sum(x.lhs).plus(b.sum(x.rhs), std.math.maxInt(u64)),
+            .sub => return b.sum(x.lhs).plus(b.sum(x.rhs), math.maxInt(u64)),
             .gep => return b.sum(x.lhs).plus(b.sum(x.rhs), x.aux),
             .mul => {
                 if (b.constantOf(x.rhs)) |c| return Sum.constant(0).plus(b.sum(x.lhs), c);
@@ -595,7 +617,10 @@ const Build = struct {
             .bit_and => {
                 // It takes nothing away.
                 const c = b.constantOf(x.rhs) orelse return null;
-                return if (c & (c +% 1) == 0 and x.lhs < b.r.store.settled.len and b.r.store.settled[x.lhs].umax <= c) b.sum(x.lhs) else null;
+                return if (c & (c +% 1) == 0 and x.lhs < b.r.store.settled.len and b.r.store.settled[x.lhs].umax <= c)
+                    b.sum(x.lhs)
+                else
+                    null;
             },
             .copy, .reinterpret => {
                 const ty = f.insts.items(.ty)[x.lhs];
@@ -622,15 +647,21 @@ const Build = struct {
     fn outer(b: *const Build, v: Id, left: u8) Sum {
         const x = b.f.insts.get(v);
         if (left == 0 or x.ty != .u64 and x.ty != .ptr) return .of(v);
-        const minus = std.math.maxInt(u64);
+        const minus = math.maxInt(u64);
         const s: ?Sum = switch (x.op) {
             .const_u64 => .constant(x.constVal()),
             .add => b.outer(x.lhs, left - 1).plus(b.outer(x.rhs, left - 1), 1),
             .sub => b.outer(x.lhs, left - 1).plus(b.outer(x.rhs, left - 1), minus),
             .gep => b.outer(x.lhs, left - 1).plus(b.outer(x.rhs, left - 1), x.aux),
             .mul => if (b.constantOf(x.rhs)) |c| Sum.constant(0).plus(b.outer(x.lhs, left - 1), c) else null,
-            .shl => if (b.constantOf(x.rhs)) |c| if (c < 64) Sum.constant(0).plus(b.outer(x.lhs, left - 1), @as(u64, 1) << @intCast(c)) else null else null,
-            .copy, .reinterpret => if (b.f.insts.items(.ty)[x.lhs] == .u64 or b.f.insts.items(.ty)[x.lhs] == .ptr) b.outer(x.lhs, left - 1) else null,
+            .shl => if (b.constantOf(x.rhs)) |c|
+                if (c < 64) Sum.constant(0).plus(b.outer(x.lhs, left - 1), @as(u64, 1) << @intCast(c)) else null
+            else
+                null,
+            .copy, .reinterpret => if (b.f.insts.items(.ty)[x.lhs] == .u64 or b.f.insts.items(.ty)[x.lhs] == .ptr)
+                b.outer(x.lhs, left - 1)
+            else
+                null,
             else => null,
         };
         return s orelse .of(v);
@@ -639,7 +670,7 @@ const Build = struct {
     // What the turns count
 
     fn count(b: *Build) !void {
-        var out: std.ArrayList(Counter) = .empty;
+        var out: ArrayList(Counter) = .empty;
         for (b.phis.items) |phi| {
             const ty = b.f.insts.items(.ty)[phi];
             if (ty != .u64 and ty != .ptr) continue;
@@ -653,7 +684,7 @@ const Build = struct {
                     from = b.sum(arg.value);
                     continue;
                 }
-                const next = b.sum(arg.value).plus(.of(phi), std.math.maxInt(u64)) orelse break false;
+                const next = b.sum(arg.value).plus(.of(phi), math.maxInt(u64)) orelse break false;
                 const by: Step = .{ .at = next.at, .by = if (next.len == 1) next.parts[0] else null };
                 if (next.len > 1 or next.len == 1 and b.inside(next.parts[0].value)) break false;
                 if (step) |s| if (!s.eql(by)) break false;
@@ -670,7 +701,7 @@ const Build = struct {
     const Grown = struct { kind: ?Carried.Kind, sometimes: bool = false };
 
     fn carry(b: *Build) !void {
-        var out: std.ArrayList(Carried) = .empty;
+        var out: ArrayList(Carried) = .empty;
         phis: for (b.phis.items, 0..) |phi, k| {
             for (b.form.counters) |c| if (c.phi == phi) continue :phis;
             var all: ?Grown = null;
@@ -728,13 +759,19 @@ const Build = struct {
                 const right = b.inside(x.rhs) and b.made(x.rhs) & mask != 0;
                 if (left and right) return .{ .kind = .chain };
                 const before = try b.grows(phi, mask, if (left) x.lhs else x.rhs);
-                return .{ .kind = if (before.kind == null or before.kind == kind) kind else .chain, .sometimes = before.sometimes };
+                return .{
+                    .kind = if (before.kind == null or before.kind == kind) kind else .chain,
+                    .sometimes = before.sometimes,
+                };
             },
             .sub, .fsub => {
                 if (b.inside(x.rhs) and b.made(x.rhs) & mask != 0) return .{ .kind = .chain };
                 const kind: Carried.Kind = if (x.op == .sub) .add else .ordered;
                 const before = try b.grows(phi, mask, x.lhs);
-                return .{ .kind = if (before.kind == null or before.kind == kind) kind else .chain, .sometimes = before.sometimes };
+                return .{
+                    .kind = if (before.kind == null or before.kind == kind) kind else .chain,
+                    .sometimes = before.sometimes,
+                };
             },
             .select => {
                 if (b.inside(x.lhs) and b.made(x.lhs) & mask != 0) {
@@ -794,13 +831,15 @@ const Build = struct {
             if (!b.inside(entry.key_ptr.*)) continue;
             var s: Sum = .{ .at = entry.value_ptr.at };
             const whole = parts: for (entry.value_ptr.list()) |p| {
-                for (b.form.counters) |c| if (c.phi == p.value) {
-                    var from = c.from;
-                    std.debug.assert(from.turn.none());
-                    from.turn = c.step;
-                    s = s.plus(from, p.times) orelse break :parts false;
-                    continue :parts;
-                };
+                for (b.form.counters) |c| {
+                    if (c.phi == p.value) {
+                        var from = c.from;
+                        assert(from.turn.none());
+                        from.turn = c.step;
+                        s = s.plus(from, p.times) orelse break :parts false;
+                        continue :parts;
+                    }
+                }
                 s = s.plus(.of(p.value), p.times) orelse break :parts false;
             } else true;
             // Its own number stands for a value that no sum tells, and never for a counter: those have few parts.
@@ -811,17 +850,17 @@ const Build = struct {
     // Ways out
 
     fn leave(b: *Build) !void {
-        var out: std.ArrayList(Exit) = .empty;
+        var out: ArrayList(Exit) = .empty;
         for (b.form.blocks) |m| {
             const end = b.f.terminator(m);
             if (end.op != .branch or end.rhs == end.aux) {
-                std.debug.assert(b.form.has(end.aux));
+                assert(b.form.has(end.aux));
                 continue;
             }
             const stays = [2]bool{ b.form.has(end.aux), b.form.has(end.rhs) };
             if (stays[0] and stays[1]) continue;
             // One of both, or the block would lead nowhere in the loop.
-            std.debug.assert(stays[0] or stays[1]);
+            assert(stays[0] or stays[1]);
             const to = if (stays[1]) end.aux else end.rhs;
             try out.append(b.r.a, .{
                 .from = m,
@@ -852,7 +891,9 @@ const Build = struct {
             else => {},
         };
         if (x.op == .const_u64) return .{ .count = true };
-        if (x.op.isCompare() and b.form.regular(b.r, b.sum(x.lhs)) and b.form.regular(b.r, b.sum(x.rhs))) return .{ .count = true };
+        if (x.op.isCompare() and b.form.regular(b.r, b.sum(x.lhs)) and b.form.regular(b.r, b.sum(x.rhs))) {
+            return .{ .count = true };
+        }
         const mask = b.uncounted(b.made(cond));
         if (mask == 0) return .{ .data = true };
         if (b.overflows(x, mask)) return .{ .overflow = true };
@@ -889,19 +930,23 @@ const Build = struct {
         };
         const own = b.between.get(sum_) orelse return false;
         if (own & mask == 0 or mask & ~own != 0) return false;
-        for (b.phis.items, 0..) |phi, k| if (own & mask & bit(k) != 0) {
-            for (@constCast(b.form.carried)) |*c| if (c.phi == phi) {
-                if (c.kind != .add) return false;
-                c.checked = true;
-            };
-        };
+        for (b.phis.items, 0..) |phi, k| {
+            if (own & mask & bit(k) != 0) {
+                for (@constCast(b.form.carried)) |*c| {
+                    if (c.phi == phi) {
+                        if (c.kind != .add) return false;
+                        c.checked = true;
+                    }
+                }
+            }
+        }
         return true;
     }
 
     fn masked(b: *const Build, v: Id) struct { of: Id, mask: u64 } {
         const x = b.f.insts.get(v);
         if (x.op == .bit_and) if (b.constantOf(x.rhs)) |c| if (c & (c +% 1) == 0) return .{ .of = x.lhs, .mask = c };
-        return .{ .of = v, .mask = std.math.maxInt(u64) };
+        return .{ .of = v, .mask = math.maxInt(u64) };
     }
 
     /// Whether every way from here ends the program, or what a pass or a callee calls rare.
@@ -916,7 +961,7 @@ const Build = struct {
 
     /// Finds the turns that read what the ones before made of a sum.
     fn runs(b: *Build) !void {
-        var asked = std.AutoHashMapUnmanaged(Id, void).empty;
+        var asked = AutoHashMapUnmanaged(Id, void).empty;
         for (b.form.exits) |e| try b.reach(&asked, e.cond);
         for (b.form.blocks) |m| {
             const info = b.f.blocks.items[m];
@@ -933,7 +978,7 @@ const Build = struct {
                 while (inputs.next()) |input| {
                     if (input.value >= b.f.insts.len or !b.inside(input.value)) continue;
                     for (@constCast(b.form.carried)) |*c| {
-                        const k = std.mem.findScalar(Id, b.phis.items, c.phi).?;
+                        const k = mem.findScalar(Id, b.phis.items, c.phi).?;
                         const source = input.value == c.phi or (b.between.get(input.value) orelse 0) & bit(k) != 0 or
                             asked.contains(input.value) and b.made(input.value) & bit(k) != 0;
                         if (!source or own & bit(k) != 0) continue;
@@ -946,9 +991,9 @@ const Build = struct {
         }
     }
 
-    fn reach(b: *const Build, asked: *std.AutoHashMapUnmanaged(Id, void), v: Id) A.Error!void {
+    fn reach(b: *const Build, asked: *AutoHashMapUnmanaged(Id, void), v: Id) A.Error!void {
         if (v >= b.f.insts.len or !b.inside(v) or b.uncounted(b.made(v)) == 0) return;
-        if (b.between.contains(v) or std.mem.findScalar(Id, b.phis.items, v) != null) return;
+        if (b.between.contains(v) or mem.findScalar(Id, b.phis.items, v) != null) return;
         if ((try asked.getOrPut(b.r.a, v)).found_existing) return;
         var inputs = b.f.operands(v);
         while (inputs.next()) |input| try b.reach(asked, input.value);
@@ -957,7 +1002,7 @@ const Build = struct {
     // Memory
 
     fn touch(b: *Build) !void {
-        var out: std.ArrayList(Access) = .empty;
+        var out: ArrayList(Access) = .empty;
         for (b.form.blocks) |m| {
             const info = b.f.blocks.items[m];
             for (info.inst_start + 1..info.inst_end) |i| {
@@ -995,7 +1040,12 @@ const Build = struct {
     fn object(b: *const Build, place: Sum) Id {
         var found: Id = NONE;
         for (place.list()) |p| {
-            if (p.times != 1 or b.inside(p.value) and b.f.insts.items(.op)[p.value] != .stack_alloc or !b.address(p.value)) continue;
+            if (p.times != 1 or
+                b.inside(p.value) and b.f.insts.items(.op)[p.value] != .stack_alloc or
+                !b.address(p.value))
+            {
+                continue;
+            }
             if (found != NONE) return NONE;
             found = p.value;
         }
@@ -1051,7 +1101,7 @@ const Build = struct {
     }
 
     fn compare(b: *Build) !void {
-        var out: std.ArrayList(Pair) = .empty;
+        var out: ArrayList(Pair) = .empty;
         for (b.form.accesses, 0..) |*w, i| {
             if (!w.write) continue;
             for (b.form.accesses, 0..) |*o, k| {
@@ -1066,16 +1116,18 @@ const Build = struct {
     fn pair(b: *const Build, w: *const Access, o: *const Access, i: u32, k: u32) Pair {
         var p: Pair = .{ .write = i, .other = k, .how = .unknown };
         const steps = w.how == .fixed or w.how == .steps;
-        if (steps and (o.how == .fixed or o.how == .steps) and w.place.turn.eql(o.place.turn)) if (w.place.less(o.place)) |d| {
-            const there = again(d, w.stride(), w.width, o.width);
-            const back = if (o.write and i != k) again(-%d, w.stride(), o.width, w.width) else null;
-            const first = if (there) |x| if (back) |y| @min(x, y) else x else back;
-            p.how = if (first == null) .apart else .later;
-            p.turns = first orelse 0;
-            // The accesses stand in the order of the turn, where one comes behind the other at all.
-            p.within = !o.write and k > i and meets(d, w.width, o.width);
-            return p;
-        };
+        if (steps and (o.how == .fixed or o.how == .steps) and w.place.turn.eql(o.place.turn)) {
+            if (w.place.less(o.place)) |d| {
+                const there = again(d, w.stride(), w.width, o.width);
+                const back = if (o.write and i != k) again(-%d, w.stride(), o.width, w.width) else null;
+                const first = if (there) |x| if (back) |y| @min(x, y) else x else back;
+                p.how = if (first == null) .apart else .later;
+                p.turns = first orelse 0;
+                // The accesses stand in the order of the turn, where one comes behind the other at all.
+                p.within = !o.write and k > i and meets(d, w.width, o.width);
+                return p;
+            }
+        }
         if (w.object != NONE and o.object != NONE and w.object != o.object) {
             const x = memory.Access.init(b.f, w.object, 0, 1);
             const y = memory.Access.init(b.f, o.object, 0, 1);
@@ -1110,7 +1162,7 @@ const Build = struct {
         const end = @max(1, far + @divTrunc(width, size) + 1);
         while (t <= end) : (t += 1) {
             const now = @as(i128, d) - stride * t;
-            if (meets(now, w, o)) return @intCast(@min(t, std.math.maxInt(u32)));
+            if (meets(now, w, o)) return @intCast(@min(t, math.maxInt(u32)));
         }
         return null;
     }

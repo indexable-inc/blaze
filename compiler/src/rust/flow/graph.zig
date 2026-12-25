@@ -19,6 +19,7 @@ pub const Place = struct {
     local: Local,
     /// In `Body.projections`.
     path: Range = .{},
+
     pub fn of(local: Local) Place {
         return .{ .local = local };
     }
@@ -33,9 +34,29 @@ pub const Projection = union(enum) {
     downcast: u32,
 };
 
-pub const Operand = union(enum) { copy: Place, move: Place, constant: Constant };
+pub const Operand = union(enum) {
+    copy: Place,
+    move: Place,
+    constant: Constant,
+
+    /// The same operand at the place that `m.place` gives for its own.
+    pub fn at(op: Operand, m: anytype) !Operand {
+        return switch (op) {
+            .copy => |p| .{ .copy = try m.place(p) },
+            .move => |p| .{ .move = try m.place(p) },
+            .constant => op,
+        };
+    }
+};
+
 pub fn integerTerm(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Const {
-    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+    return ts.make(.{ .ct_int = .{
+        .ty = t,
+        .w0 = @truncate(bits),
+        .w1 = @truncate(bits >> 32),
+        .w2 = @truncate(bits >> 64),
+        .w3 = @truncate(bits >> 96),
+    } });
 }
 
 pub const Constant = struct {
@@ -57,8 +78,8 @@ pub const Constant = struct {
 /// Lifetimes that the source gives to the item of a path. Types erase them. Only the borrow check reads this.
 pub const Written = struct {
     ty: ty.Term,
-    /// `ty` has the first arguments of the item, or is the type before the member of an inherent impl or before a constructor.
-    /// Or it has the inputs of a closure and its result.
+    /// `ty` has the first arguments of the item, or is the type before the member of an inherent impl or before a
+    /// constructor. Or it has the inputs of a closure and its result.
     is: enum { args, owner, signature },
 };
 /// The source gives `place` the type `ty`.
@@ -66,7 +87,26 @@ pub const Claim = struct { place: Place, ty: ty.Ty, origin: Origin };
 pub const WrittenRange = struct { start: u32 = 0, len: u32 = 0 };
 
 pub const BorrowKind = enum { shared, fake, mutable, two_phase, unique_capture };
-pub const BinaryOp = enum { add, sub, mul, div, rem, bit_xor, bit_and, bit_or, shl, shr, eq, lt, le, ne, ge, gt, cmp, offset };
+pub const BinaryOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    bit_xor,
+    bit_and,
+    bit_or,
+    shl,
+    shr,
+    eq,
+    lt,
+    le,
+    ne,
+    ge,
+    gt,
+    cmp,
+    offset,
+};
 pub const CastKind = enum {
     int_to_int,
     float_to_int,
@@ -133,7 +173,11 @@ pub const Statement = union(enum) {
     /// A loan of an element leaves the length alone.
     fake_read: struct { cause: enum { match_guard, measured, guard_binding, let, index, destructure }, place: Place },
     /// The place has a type that the source wrote, or the type of another value, which is not read.
-    ascribe: struct { place: Place, to: union(enum) { annotation: u32, value: Operand }, variance: enum { invariant, covariant, contravariant } },
+    ascribe: struct {
+        place: Place,
+        to: union(enum) { annotation: u32, value: Operand },
+        variance: enum { invariant, covariant, contravariant },
+    },
     /// Uses what the place holds, without reading it.
     mention: Place,
 };
@@ -155,7 +199,13 @@ pub const Terminator = union(enum) {
     /// Targets are in `Body.targets`; `otherwise` takes every other value.
     /// `variants` targets are variant indices: flow does not evaluate declared values. `value`
     /// is then a discriminant read in this block, and lowering compares with the declared values.
-    switch_int: struct { value: Operand, ty: ty.Ty, targets: Range, otherwise: ?Block, names: enum { values, variants } = .values },
+    switch_int: struct {
+        value: Operand,
+        ty: ty.Ty,
+        targets: Range,
+        otherwise: ?Block,
+        names: enum { values, variants } = .values,
+    },
     return_,
     unwind_resume,
     unwind_terminate,

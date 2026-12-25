@@ -30,9 +30,8 @@ pub fn run() i64 {
     total += half(8).?;
     total += first(&.{ null, null, 6 }) + first(&.{null});
     total += clamp(null) * clamp(3) + clamp(70);
-    const found = blk: {
+    return blk: {
         if (total > 3) break :blk total * 2;
         break :blk 0;
     };
-    return found;
 }

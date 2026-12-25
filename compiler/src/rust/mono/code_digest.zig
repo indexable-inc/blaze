@@ -27,6 +27,10 @@ const Site = constants.Site;
 const Def = ids.Def;
 const T = ty.Term;
 const Hash = std.crypto.hash.Blake3;
+const assert = std.debug.assert;
+const fmt = std.fmt;
+const mem = std.mem;
+const meta = std.meta;
 
 pub const Digest = [Hash.digest_length]u8;
 
@@ -63,13 +67,21 @@ pub fn of(queue: *Queue, t: T) anyerror!Digest {
     var w: Walk = .{ .queue = queue, .a = queue.scratch, .site = undefined };
     w.hash.update(domain);
     const root = try item(queue.ts, t) orelse {
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "`code_digest` needs a function or a closure, and `{s}` does not say which one runs", .{try intrinsics.typeName(queue, t)});
+        queue.out.fault = try fmt.allocPrint(
+            queue.a,
+            "`code_digest` needs a function or a closure, and `{s}` does not say which one runs",
+            .{try intrinsics.typeName(queue, t)},
+        );
         return error.UnknownCode;
     };
     w.site = dispatch.definitionSite(queue.q, queue.ts.get(root).fn_def.def);
     try w.function(root);
     if (w.nodes.count() == 0) {
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "`code_digest` needs one function, and `{s}` asks an object which one runs", .{try intrinsics.typeName(queue, t)});
+        queue.out.fault = try fmt.allocPrint(
+            queue.a,
+            "`code_digest` needs one function, and `{s}` asks an object which one runs",
+            .{try intrinsics.typeName(queue, t)},
+        );
         return error.UnknownCode;
     }
     // Of the impl, when it was asked for the method of a trait.
@@ -96,12 +108,12 @@ fn item(ts: ty.Types, t: T) !?T {
 
 /// What runs from here on is the end of a program that failed, and what it prints is not covered.
 fn panics(lang: LangItem) bool {
-    return lang != .panic_location and (lang == .begin_panic or std.mem.startsWith(u8, @tagName(lang), "panic"));
+    return lang != .panic_location and (lang == .begin_panic or mem.startsWith(u8, @tagName(lang), "panic"));
 }
 
 const Walk = struct {
     queue: *Queue,
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     hash: Hash = .init(.{}),
     nodes: std.AutoArrayHashMapUnmanaged(Node, Found) = .empty,
     /// The memory of constants, which holds no cycle, by content.
@@ -124,7 +136,7 @@ const Walk = struct {
 
     fn int(w: *Walk, n: anytype) void {
         var bytes: [16]u8 = undefined;
-        std.mem.writeInt(u128, &bytes, n, .little);
+        mem.writeInt(u128, &bytes, n, .little);
         w.hash.update(&bytes);
     }
 
@@ -148,14 +160,14 @@ const Walk = struct {
     }
 
     fn node(w: *Walk, n: Node) anyerror!void {
-        std.debug.assert(w.depth == 0);
-        w.int(@backingInt(std.meta.activeTag(n)));
+        assert(w.depth == 0);
+        w.int(@backingInt(meta.activeTag(n)));
         switch (n) {
             .function => |key| try w.behaviour(key),
             .type => |t| try w.held(t),
             .static => |d| try w.initial(d),
         }
-        std.debug.assert(w.depth == 0);
+        assert(w.depth == 0);
     }
 
     // Functions
@@ -182,10 +194,15 @@ const Walk = struct {
         if (w.outside == null) w.outside = how;
     }
 
-    /// What the compiler supplies for the library, such as the allocator. Which one a program has is not what its code means.
+    /// What the compiler supplies for the library, such as the allocator. Which one a program has is not what its code
+    /// means.
     fn runtime(w: *Walk, d: Def) bool {
         const q = w.queue.q;
-        return !d.isMade() and q.kind(d) == .fn_ and has(q, d, .rustc_std_internal_symbol) and q.node(d) == .item_fn and q.node(d).item_fn.body == .none;
+        return !d.isMade() and
+            q.kind(d) == .fn_ and
+            has(q, d, .rustc_std_internal_symbol) and
+            q.node(d) == .item_fn and
+            q.node(d).item_fn.body == .none;
     }
 
     fn behaviour(w: *Walk, key: T) anyerror!void {
@@ -194,10 +211,12 @@ const Walk = struct {
         const f = queue.ts.get(key).fn_def;
         const Is = enum { panic, runtime, intrinsic, forward, foreign, body };
         if (!f.def.isMade()) {
-            if (q.langOf(f.def)) |lang| if (panics(lang)) {
-                w.int(@backingInt(Is.panic));
-                return w.text(@tagName(lang));
-            };
+            if (q.langOf(f.def)) |lang| {
+                if (panics(lang)) {
+                    w.int(@backingInt(Is.panic));
+                    return w.text(@tagName(lang));
+                }
+            }
             if (w.runtime(f.def)) {
                 w.int(@backingInt(Is.runtime));
                 return w.text(try dispatch.linkName(q, f.def));
@@ -234,8 +253,16 @@ const Walk = struct {
         const name = try dispatch.linkName(q, d);
         const by = w.nodes.values()[w.at].by;
         const caller = w.nodes.keys()[by];
-        const known = caller == .function and !w.queue.ts.get(caller.function).fn_def.def.isMade() and try q.enables(w.queue.ts.get(caller.function).fn_def.def, "staged_api");
-        if (!known) return w.refuse(by, w.site, try std.fmt.allocPrint(w.a, "calls the foreign function `{s}`, whose code is not here", .{name}));
+        const known = caller == .function and
+            !w.queue.ts.get(caller.function).fn_def.def.isMade() and
+            try q.enables(w.queue.ts.get(caller.function).fn_def.def, "staged_api");
+        if (!known) {
+            return w.refuse(
+                by,
+                w.site,
+                try fmt.allocPrint(w.a, "calls the foreign function `{s}`, whose code is not here", .{name}),
+            );
+        }
         w.text(name);
         const sig = try w.typeOf((try q.signature(d)).sig, args);
         try w.term(sig);
@@ -303,7 +330,7 @@ const Walk = struct {
     }
 
     fn terminator(w: *Walk, t: *const g.Terminator) anyerror!void {
-        w.int(@backingInt(std.meta.activeTag(t.*)));
+        w.int(@backingInt(meta.activeTag(t.*)));
         switch (t.*) {
             .switch_int => |x| {
                 try w.any(x.value);
@@ -316,7 +343,10 @@ const Walk = struct {
             },
             .drop => |x| {
                 try w.any(x.place);
-                try w.ends(try w.typeOf(try g.placeType(w.queue.ts, w.body.locals, w.body.projections, x.place), w.args), x.shell);
+                try w.ends(
+                    try w.typeOf(try g.placeType(w.queue.ts, w.body.locals, w.body.projections, x.place), w.args),
+                    x.shell,
+                );
                 try w.any(x.target);
                 try w.any(x.unwind);
             },
@@ -332,7 +362,14 @@ const Walk = struct {
                 try w.any(x.args);
             },
             .false_edge, .false_unwind, .yield => return error.GraphNotLowered,
-            inline .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .assert => |x| try w.any(x),
+            inline .goto,
+            .return_,
+            .unwind_resume,
+            .unwind_terminate,
+            .unreachable_,
+            .canceled,
+            .assert,
+            => |x| try w.any(x),
         }
     }
 
@@ -399,7 +436,7 @@ const Walk = struct {
         }
         switch (@typeInfo(V)) {
             .pointer => |info| {
-                comptime std.debug.assert(info.size == .slice);
+                comptime assert(info.size == .slice);
                 w.int(v.len);
                 for (v) |x| try w.any(x);
             },
@@ -408,12 +445,15 @@ const Walk = struct {
                 if (v) |x| try w.any(x);
             },
             .@"union" => {
-                w.int(@backingInt(std.meta.activeTag(v)));
+                w.int(@backingInt(meta.activeTag(v)));
                 switch (v) {
                     inline else => |x| try w.any(x),
                 }
             },
-            .@"struct" => |info| if (info.layout == .@"packed") w.int(@as(info.backing_integer.?, @bitCast(v))) else inline for (comptime std.meta.fieldNames(V)) |name| try w.any(@field(v, name)),
+            .@"struct" => |info| if (info.layout == .@"packed")
+                w.int(@as(info.backing_integer.?, @bitCast(v)))
+            else inline for (comptime meta.fieldNames(V)) |name|
+                try w.any(@field(v, name)),
             .@"enum" => w.int(@backingInt(v)),
             .int => w.int(v),
             .bool => w.int(@intFromBool(v)),
@@ -424,7 +464,7 @@ const Walk = struct {
 
     fn aggregate(w: *Walk, kind: g.Aggregate) !void {
         const ts = w.queue.ts;
-        w.int(@backingInt(std.meta.activeTag(kind)));
+        w.int(@backingInt(meta.activeTag(kind)));
         switch (kind) {
             .tuple => {},
             .array => |t| try w.any(t),
@@ -487,7 +527,7 @@ const Walk = struct {
         const t = try w.typeOf(k.ty, w.args);
         try w.term(t);
         if (queue.ts.tag(t) == .fn_def) return;
-        w.int(@backingInt(std.meta.activeTag(k.value)));
+        w.int(@backingInt(meta.activeTag(k.value)));
         switch (k.value) {
             .zero_sized => {},
             .term => |x| try w.any(x),
@@ -495,7 +535,11 @@ const Walk = struct {
             .bytes => |x| try w.any(x),
             .assembly => |n| try w.assembly(&w.body.asms[n]),
             .item => |x| {
-                const key: @TypeOf(x) = .{ .def = x.def, .args = try queue.normalized(x.args, w.args), .promoted = x.promoted };
+                const key: @TypeOf(x) = .{
+                    .def = x.def,
+                    .args = try queue.normalized(x.args, w.args),
+                    .promoted = x.promoted,
+                };
                 if (x.promoted == null) try queue.evaluate(key) else try queue.promote(w.stored, key, 1);
                 try w.memory(queue.pool.items.get(key).?.image);
             },
@@ -508,12 +552,15 @@ const Walk = struct {
         try w.any(x.clobber_abis);
         w.int(x.operands.len);
         for (x.operands) |op| {
-            w.int(@backingInt(std.meta.activeTag(op)));
+            w.int(@backingInt(meta.activeTag(op)));
             switch (op) {
                 .const_ => |c| switch (c) {
                     .term => |t| try w.any(t),
                     .item => |i| {
-                        const key: @FieldType(@FieldType(g.Constant, "value"), "item") = .{ .def = i.def, .args = try w.queue.normalized(i.args, w.args) };
+                        const key: @FieldType(@FieldType(g.Constant, "value"), "item") = .{
+                            .def = i.def,
+                            .args = try w.queue.normalized(i.args, w.args),
+                        };
                         try w.queue.evaluate(key);
                         try w.memory(w.queue.pool.items.get(key).?.image);
                     },
@@ -530,10 +577,14 @@ const Walk = struct {
         if (it.static) {
             var statics = queue.pool.statics.iterator();
             // A declaration of it elsewhere has the same memory.
-            while (statics.next()) |entry| if (entry.value_ptr.* == id) {
-                const source = queue.q.node(entry.key_ptr.*);
-                if (source == .item_static and source.item_static.value != .none) return w.ref(.{ .static = entry.key_ptr.* });
-            };
+            while (statics.next()) |entry| {
+                if (entry.value_ptr.* == id) {
+                    const source = queue.q.node(entry.key_ptr.*);
+                    if (source == .item_static and source.item_static.value != .none) {
+                        return w.ref(.{ .static = entry.key_ptr.* });
+                    }
+                }
+            }
             return error.InvalidConstantImage;
         }
         if (w.memories.get(id)) |known| return w.hash.update(&known);
@@ -550,7 +601,7 @@ const Walk = struct {
 
     fn content(w: *Walk, it: constants.Image) anyerror!void {
         if (it.state == .missing) return it.state.missing;
-        w.int(@backingInt(std.meta.activeTag(it.is)));
+        w.int(@backingInt(meta.activeTag(it.is)));
         switch (it.is) {
             .function => |key| try w.function(key),
             .vtable => {
@@ -627,7 +678,7 @@ const Walk = struct {
         try w.deeper();
         defer w.depth -= 1;
         const kind = ts.get(t);
-        w.int(@backingInt(std.meta.activeTag(kind)));
+        w.int(@backingInt(meta.activeTag(kind)));
         switch (kind) {
             .prim => |x| w.int(@backingInt(x)),
             .arbitrary_int => |x| w.int(@as(u32, @bitCast(x.value))),
@@ -675,19 +726,28 @@ const Walk = struct {
             name: []const u8,
             args: T,
             is: T,
+
             fn before(_: void, x: @This(), y: @This()) bool {
-                return std.mem.lessThan(u8, x.name, y.name);
+                return mem.lessThan(u8, x.name, y.name);
             }
         };
         var parts: std.ArrayList(Part) = .empty;
         for (ts.items(preds)) |pred| switch (ts.get(pred.term())) {
-            .exists_trait => |x| try parts.append(w.a, .{ .name = q.text(q.name(x.trait)), .args = x.args, .is = T.no_args }),
-            .exists_projection => |x| try parts.append(w.a, .{ .name = q.text(q.name(x.def)), .args = x.args, .is = x.term.term() }),
+            .exists_trait => |x| try parts.append(w.a, .{
+                .name = q.text(q.name(x.trait)),
+                .args = x.args,
+                .is = T.no_args,
+            }),
+            .exists_projection => |x| try parts.append(w.a, .{
+                .name = q.text(q.name(x.def)),
+                .args = x.args,
+                .is = x.term.term(),
+            }),
             // It has no methods.
             .exists_auto => {},
             else => return error.GapOpenInstance,
         };
-        std.mem.sort(Part, parts.items, {}, Part.before);
+        mem.sort(Part, parts.items, {}, Part.before);
         w.int(parts.items.len);
         for (parts.items) |part| {
             w.text(part.name);
@@ -704,10 +764,14 @@ const Walk = struct {
                 const info = try queue.q.adt(x.def);
                 const f = info.flags;
                 w.int(@backingInt(info.kind));
-                for ([_]bool{ f.phantom_data, f.owned_box, f.manually_drop, f.unsafe_cell, f.maybe_dangling }) |flag| w.int(@intFromBool(flag));
+                for ([_]bool{ f.phantom_data, f.owned_box, f.manually_drop, f.unsafe_cell, f.maybe_dangling }) |flag| {
+                    w.int(@intFromBool(flag));
+                }
                 try w.any(info.repr);
                 w.int(info.variants.len);
-                if (info.kind == .enum_) for (try queue.layout.discriminants(w.a, info)) |value| w.int(@as(u128, @bitCast(value)));
+                if (info.kind == .enum_) {
+                    for (try queue.layout.discriminants(w.a, info)) |value| w.int(@as(u128, @bitCast(value)));
+                }
                 for (info.variants) |variant| {
                     w.int(variant.fields.len);
                     for (variant.fields) |field| try w.term(try w.typeOf(try queue.q.typeOf(field), x.args));
@@ -745,7 +809,10 @@ const Walk = struct {
         defer w.depth -= 1;
         switch (ts.get(t)) {
             .fn_ptr, .dynamic => return true,
-            inline .ref, .ptr => |x| return if (where == .behind or ts.tag(x.ty) == .dynamic) w.holds(x.ty, where, seen) else false,
+            inline .ref, .ptr => |x| return if (where == .behind or ts.tag(x.ty) == .dynamic)
+                w.holds(x.ty, where, seen)
+            else
+                false,
             .pattern => |x| return w.holds(x.ty, where, seen),
             inline .array, .slice => |x| return w.holds(x.elem, where, seen),
             .tuple => |x| for (ts.items(x.elems)) |part| {
@@ -773,7 +840,7 @@ const Walk = struct {
             .object => "calls a method of a trait object",
             .compiled => "runs code that is compiled while the program runs",
         };
-        return w.refuse(open.by, open.site, try std.fmt.allocPrint(w.a, "{s}, {s}", .{ what, switch (outside) {
+        return w.refuse(open.by, open.site, try fmt.allocPrint(w.a, "{s}, {s}", .{ what, switch (outside) {
             .argument => "and an argument can bring one that nobody knows here",
             .static => "and what writes to a static can put one there",
             .number => "and a transmute makes one of a number",
@@ -791,16 +858,25 @@ const Walk = struct {
         var place = site;
         while (place.crate != own and at != 0) {
             const found = w.nodes.values()[at];
-            std.debug.assert(found.by < at);
+            assert(found.by < at);
             place = found.site;
             at = found.by;
         }
         const root = try w.shown(0);
         const where = try @import("locations.zig").Locations.shown(queue, place);
         queue.out.fault = if (at == by)
-            try std.fmt.allocPrint(queue.a, "the code of `{s}` is not all known: `{s}` {s}, at {s}", .{ root, try w.shown(at), what, where })
+            try fmt.allocPrint(queue.a, "the code of `{s}` is not all known: `{s}` {s}, at {s}", .{
+                root,
+                try w.shown(at),
+                what,
+                where,
+            })
         else
-            try std.fmt.allocPrint(queue.a, "the code of `{s}` is not all known: a call in `{s}`, at {s}, leads to `{s}`, which {s}", .{ root, try w.shown(at), where, try w.shown(by), what });
+            try fmt.allocPrint(
+                queue.a,
+                "the code of `{s}` is not all known: a call in `{s}`, at {s}, leads to `{s}`, which {s}",
+                .{ root, try w.shown(at), where, try w.shown(by), what },
+            );
         return error.UnknownCode;
     }
 

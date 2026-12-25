@@ -4,6 +4,7 @@ const h = @import("../hir.zig");
 const ids = @import("../../ids.zig");
 const Symbols = @import("../../symbols.zig").Symbols;
 const A = std.mem.Allocator;
+const heap = std.heap;
 
 fn fixture(a: A, edition: ids.Edition, comptime source: []const u8) !h.Body {
     return withLibrary(a, edition, source, null);
@@ -18,7 +19,18 @@ fn withLibrary(a: A, edition: ids.Edition, comptime source: []const u8, comptime
     const symbols = try a.create(Symbols);
     try symbols.init(a);
     const front = @import("../../names/crate.zig");
-    const lib: ?front.Crate = if (library) |src| try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "std", .file = "std.rs", .source = src, .read = File.read, .edition = .rust2024 }) else null;
+    const lib: ?front.Crate = if (library) |src|
+        try front.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "std",
+            .file = "std.rs",
+            .source = src,
+            .read = File.read,
+            .edition = .rust2024,
+        })
+    else
+        null;
     if (lib) |*l| try t.expectEqual(0, l.faults().len);
     const names = try front.build(a, .{
         .symbols = symbols,
@@ -34,10 +46,13 @@ fn withLibrary(a: A, edition: ids.Edition, comptime source: []const u8, comptime
     try t.expectEqual(0, names.faults().len);
     for (names.children(names.table.root)) |d| {
         const row = names.row(d);
-        if (row.kind == .impl) for (names.children(d)) |child| {
-            if (names.row(child).kind == .assoc_fn and std.mem.eql(u8, names.text(names.row(child).name), "example"))
-                return @import("mod.zig").lower(a, &names, child, symbols);
-        };
+        if (row.kind == .impl) {
+            for (names.children(d)) |child| {
+                if (names.row(child).kind == .assoc_fn and
+                    std.mem.eql(u8, names.text(names.row(child).name), "example"))
+                    return @import("mod.zig").lower(a, &names, child, symbols);
+            }
+        }
         if (row.kind == .fn_ and std.mem.eql(u8, names.text(row.name), "example"))
             return @import("mod.zig").lower(a, &names, d, symbols);
     }
@@ -62,7 +77,7 @@ fn use(b: *const h.Body, e: h.Expr, through: bool) !h.Local {
 }
 
 test "rust.body only a code argument becomes a zero parameter closure" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const b = try fixture(arena.allocator(), .blaze2027,
         \\fn run(tag: u8, code test: fn() -> bool) -> bool { test() }
@@ -77,7 +92,7 @@ test "rust.body only a code argument becomes a zero parameter closure" {
 }
 
 test "rust.body modes through names in assignment, borrow, macro, format and closure" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const source =
         \\struct S(u8);
@@ -110,7 +125,7 @@ test "rust.body modes through names in assignment, borrow, macro, format and clo
 }
 
 test "rust.body modes call arguments, constructors, loop heads and pattern editions" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const source =
         \\struct S(u8);
@@ -158,10 +173,12 @@ test "rust.body modes call arguments, constructors, loop heads and pattern editi
         try t.expect(stmts[6].let.look == .moves);
         try t.expectEqual(look, stmts[7].let.look);
         var conditions: usize = 0;
-        for (b.exprs) |n| if (n == .let_) {
-            conditions += 1;
-            try t.expectEqual(look, n.let_.look);
-        };
+        for (b.exprs) |n| {
+            if (n == .let_) {
+                conditions += 1;
+                try t.expectEqual(look, n.let_.look);
+            }
+        }
         try t.expectEqual(2, conditions);
         const m = tail(&b).match;
         try t.expectEqual(look, m.look);
@@ -175,7 +192,7 @@ test "rust.body modes call arguments, constructors, loop heads and pattern editi
 }
 
 test "rust.body modes explicitly change or keep arguments and places" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const b = try fixture(arena.allocator(), .blaze2027,
         \\fn f(mut a:u8,move b:u8){}
@@ -208,7 +225,7 @@ test "rust.body modes explicitly change or keep arguments and places" {
 }
 
 test "rust.body modes parameter parts and redundant ref" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const b = try fixture(a, .blaze2027,
@@ -218,21 +235,26 @@ test "rust.body modes parameter parts and redundant ref" {
     try t.expectEqual(2, params.len);
     try t.expect(params[0].let.look == .looks and params[1].let.look == .changes);
     var assignments: usize = 0;
-    for (b.exprs) |n| if (n == .assign) {
-        assignments += 1;
-        _ = try use(&b, n.assign.lhs, true);
-        _ = try use(&b, n.assign.rhs, true);
-    };
+    for (b.exprs) |n| {
+        if (n == .assign) {
+            assignments += 1;
+            _ = try use(&b, n.assign.lhs, true);
+            _ = try use(&b, n.assign.rhs, true);
+        }
+    }
     try t.expectEqual(2, assignments);
     inline for (.{ "ref", "ref mut" }) |mode| {
         const source = "fn example(x:u8){ match x { " ++ mode ++ " n => n } }";
-        try t.expectError(error.@"remove `ref` or `ref mut` because the pattern already borrows this binding", fixture(a, .blaze2027, source));
+        try t.expectError(
+            error.@"remove `ref` or `ref mut` because the pattern already borrows this binding",
+            fixture(a, .blaze2027, source),
+        );
         _ = try fixture(a, .rust2024, source);
     }
 }
 
 test "rust.body modes is binds in a condition and yields bool elsewhere" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const b = try fixture(arena.allocator(), .blaze2027,
         \\type E { V(u8) | N }
@@ -257,7 +279,7 @@ test "rust.body modes is binds in a condition and yields bool elsewhere" {
 }
 
 test "rust.body modes default evaluates the alternative only on Break" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const b = try fixture(arena.allocator(), .blaze2027,
         \\type Option { Some(u8) | None }
@@ -279,13 +301,17 @@ test "rust.body modes default evaluates the alternative only on Break" {
         try t.expect(no.path.base.lang == .Break);
         try t.expect(b.pats[@backingInt(b.list(no.elems)[0])] == .wild);
         const other = node(&b, arms[1].body);
-        if (input == b.params[0]) m = other.match else try t.expectEqual(b.pats[@backingInt(b.params[2])].bind.local, other.local);
+        if (input == b.params[0]) {
+            m = other.match;
+        } else {
+            try t.expectEqual(b.pats[@backingInt(b.params[2])].bind.local, other.local);
+        }
     }
     try t.expectEqual(0, b.passes.len);
 }
 
 test "rust.body modes named places look while constants and temporaries move" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const source =
         \\static PLACE:u8 = 0;
@@ -314,7 +340,7 @@ test "rust.body modes named places look while constants and temporaries move" {
 }
 
 test "rust.body modes interpolated text must have expanded" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(Symbols);
@@ -323,12 +349,15 @@ test "rust.body modes interpolated text must have expanded" {
     const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
     const tr = &parsed.tree;
     try t.expectEqual(0, tr.faults().len);
-    const names = @import("sugar.zig").Fixture{ .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } }, .root = tr.list(tr.as(.root, .none).items)[0] };
+    const names = @import("sugar.zig").Fixture{
+        .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } },
+        .root = tr.list(tr.as(.root, .none).items)[0],
+    };
     try t.expectError(error.ExpansionRoot, @import("mod.zig").lower(a, &names, ids.Def.fromRaw(0), symbols));
 }
 
 test "rust.body modes receivers look through self and exclude foreign and closure parameters" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |ed| {
@@ -342,7 +371,7 @@ test "rust.body modes receivers look through self and exclude foreign and closur
 }
 
 test "rust.body modes pass order includes a block reserved before its nested argument" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const src =
         \\struct S;

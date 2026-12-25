@@ -12,6 +12,7 @@ const S = []const u8;
 const Arena = std.heap.ArenaAllocator;
 pub const Slot = cell.Slot;
 pub const Binding = cell.Binding;
+const mem = std.mem;
 
 pub const Report = extern struct {
     ptr: [*]u8,
@@ -140,13 +141,13 @@ pub const Session = struct {
 
     pub fn hasBinding(s: *const Session, name: S) bool {
         const state = s.current orelse return false;
-        for (state.record.bindings) |b| if (std.mem.eql(u8, b.name, name)) return true;
+        for (state.record.bindings) |b| if (mem.eql(u8, b.name, name)) return true;
         return false;
     }
 
     pub fn previous(s: *const Session, a: A) !S {
         const state = s.current orelse return "";
-        return std.mem.join(a, "\n", state.cells);
+        return mem.join(a, "\n", state.cells);
     }
 
     pub fn abandon(s: *Session) void {
@@ -172,11 +173,13 @@ pub const Session = struct {
     /// so the host discards its fork even if describe changed interior state.
     pub fn addSample(s: *Session, id: u32, ask: Ask) !Proposal {
         const state = s.current orelse return error.MissingResultBinding;
-        const i = std.mem.indexOfScalar(u32, state.numbers, id) orelse return error.MissingResultBinding;
+        const i = mem.indexOfScalar(u32, state.numbers, id) orelse return error.MissingResultBinding;
         const slot = state.results[i] orelse return error.MissingResultBinding;
         var buf: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "r{d}", .{id});
-        for (state.record.bindings) |b| if (b.id > slot and std.mem.eql(u8, name, b.name)) return error.MissingResultBinding;
+        for (state.record.bindings) |b| {
+            if (b.id > slot and mem.eql(u8, name, b.name)) return error.MissingResultBinding;
+        }
         return s.propose("", id, ask, false);
     }
 
@@ -196,9 +199,11 @@ pub const Session = struct {
         const inputs = try a.alloc(?Input, index);
         if (s.current) |state| @memcpy(inputs[0..old], state.inputs);
         inputs[old] = if (rows) |r| r.input else null;
-        for (inputs) |*entry| if (entry.*) |*written| {
-            written.text = try a.dupe(u8, written.text);
-        };
+        for (inputs) |*entry| {
+            if (entry.*) |*written| {
+                written.text = try a.dupe(u8, written.text);
+            }
+        }
         const numbers = try a.alloc(u32, index);
         numbers[old] = assigned orelse index;
         const results = try a.alloc(?u32, index);
@@ -242,9 +247,24 @@ pub const Session = struct {
             var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan, .audit_caps = recording };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io, s.cli);
             const retry_temporary = !transient[old] and src.result != null;
-            const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
+            const repairs: ?driver.Repairs = if (rows) |dest|
+                .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary }
+            else
+                null;
             var feedback = driver.Feedback{ .a = a, .heat = &s.heat };
-            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs, &feedback);
+            const errors = try driver.build(
+                &s.base.?.lib,
+                temp,
+                s.backing,
+                s.io,
+                src.text,
+                &product,
+                s.dir,
+                path,
+                s.cli,
+                repairs,
+                &feedback,
+            );
             if (errors.len != 0) {
                 if (retry_temporary and errors[0].temporary) {
                     transient[old] = true;
@@ -260,17 +280,36 @@ pub const Session = struct {
             s.serial = serial;
             const record = try plan.after.copy(a);
             var shown: ?u32 = null;
-            if (src.result) |name| if (!transient[old]) {
-                for (record.bindings[before.bindings.len..]) |b| {
-                    if (std.mem.eql(u8, b.name, name)) shown = b.id;
+            if (src.result) |name| {
+                if (!transient[old]) {
+                    for (record.bindings[before.bindings.len..]) |b| {
+                        if (mem.eql(u8, b.name, name)) shown = b.id;
+                    }
+                    if (shown == null) return error.MissingResultBinding;
                 }
-                if (shown == null) return error.MissingResultBinding;
-            };
+            }
             const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
             results[old] = shown;
-            s.pending = .{ .memory = memory, .results = results, .cells = cells, .inputs = inputs, .numbers = numbers, .transient = transient, .record = record };
+            s.pending = .{
+                .memory = memory,
+                .results = results,
+                .cells = cells,
+                .inputs = inputs,
+                .numbers = numbers,
+                .transient = transient,
+                .record = record,
+            };
             const audit = if (recording) ReplayAudit.of(&product, plan.entry) else null;
-            return .{ .ready = .{ .layout = feedback.layout, .replay_audit = audit, .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
+            return .{ .ready = .{
+                .layout = feedback.layout,
+                .replay_audit = audit,
+                .path = path,
+                .new_slots = record.slots[before.slots.len..],
+                .bindings = record.bindings,
+                .shown = shown,
+                .type_name = type_name,
+                .size = plan.shown_size,
+            } };
         }
     }
 };
@@ -289,12 +328,16 @@ fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32, inputs: []c
     const here = primary orelse related orelse {
         const where = e.generated orelse if (e.start) |pos| @import("report.zig").Where{
             .file = source.main_file,
-            .line = 1 + std.mem.countScalar(u8, src.text[0..@min(pos, src.text.len)], '\n'),
+            .line = 1 + mem.countScalar(u8, src.text[0..@min(pos, src.text.len)], '\n'),
         } else return .{ .cell = current, .message = try a.dupe(u8, e.message) };
         return .{
             .cell = current,
             .generated = .{ .file = try a.dupe(u8, where.file), .line = where.line },
-            .message = try std.fmt.allocPrint(a, "Compiler fault in generated {s}:{d}: {s}", .{ where.file, where.line, e.message }),
+            .message = try std.fmt.allocPrint(a, "Compiler fault in generated {s}:{d}: {s}", .{
+                where.file,
+                where.line,
+                e.message,
+            }),
         };
     };
     var result: Fault = .{
@@ -304,11 +347,13 @@ fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32, inputs: []c
         .code = if (e.code) |name| try a.dupe(u8, name) else null,
     };
     if (primary != null) {
-        if (e.end) |end| if (end > e.start.?) {
-            if (writtenPoint(src, end - 1, inputs)) |last| {
-                if (last.cell == here.cell and last.offset >= here.offset) result.end = last.offset + 1;
+        if (e.end) |end| {
+            if (end > e.start.?) {
+                if (writtenPoint(src, end - 1, inputs)) |last| {
+                    if (last.cell == here.cell and last.offset >= here.offset) result.end = last.offset + 1;
+                }
             }
-        };
+        }
         // A new use can extend a loan across an already accepted write.
         // Link that write to the triggering cell and retain the borrow site.
         if (here.cell != current and (related == null or related.?.cell != current)) {
@@ -334,7 +379,13 @@ test "live faults map the generated result binding or identify a compiler line" 
     try t.expectEqualStrings("Compiler fault in generated src/main.bl:1: bad helper", bug.message);
     try t.expect(bug.offset == null and bug.generated.?.line == 1);
     const cells = try source.generate(a, &.{ "let mut x = 1;", "let r = &x;", "x = 2;", "*r" }, "");
-    const loan = try mapFault(a, cells, .{ .message = "borrowed", .start = cells.starts[2], .related = cells.starts[1] + 8 }, 4, &.{});
+    const loan = try mapFault(
+        a,
+        cells,
+        .{ .message = "borrowed", .start = cells.starts[2], .related = cells.starts[1] + 8 },
+        4,
+        &.{},
+    );
     try t.expectEqual(3, loan.cell);
     try t.expectEqual(@as(?u32, 4), loan.related);
     try t.expect(loan.related_offset == null);
@@ -398,7 +449,12 @@ fn cliPrelude(a: A, ask: Ask, probe: bool) !S {
             try buf.appendSlice(a, "\".to_string()));\n");
         },
     };
-    try buf.print(a, "Ask {{ path, skip: {d}u64, items: {d}u32, text: {d}u32, depth: {d}u32 }} }}\n", .{ ask.skip, ask.items, ask.text, ask.depth });
+    try buf.print(a, "Ask {{ path, skip: {d}u64, items: {d}u32, text: {d}u32, depth: {d}u32 }} }}\n", .{
+        ask.skip,
+        ask.items,
+        ask.text,
+        ask.depth,
+    });
     return buf.items;
 }
 
@@ -408,7 +464,12 @@ test "rust.live compiler history stops at the host's oldest parent" {
     defer session.deinit();
     const cells: [10]S = @splat("1");
     for (1..cells.len + 1) |n| {
-        session.pending = .{ .memory = Arena.init(t.allocator), .cells = cells[0..n], .transient = &.{}, .record = .{} };
+        session.pending = .{
+            .memory = Arena.init(t.allocator),
+            .cells = cells[0..n],
+            .transient = &.{},
+            .record = .{},
+        };
         session.commit();
     }
     for (1..9) |n| {
@@ -431,13 +492,13 @@ test "rust.live ask borrows the saved result after the cut and never injects a p
         .path = &.{ .{ .Field = hostile }, .{ .Item = 4 } },
         .skip = std.math.maxInt(u64),
     }, true);
-    try t.expect(std.mem.find(u8, head, "should_not_run") == null);
-    try t.expect(std.mem.find(u8, head, "Step::Item(4u64)") != null);
-    try t.expect(std.mem.find(u8, head, "18446744073709551615u64") != null);
+    try t.expect(mem.find(u8, head, "should_not_run") == null);
+    try t.expect(mem.find(u8, head, "Step::Item(4u64)") != null);
+    try t.expect(mem.find(u8, head, "18446744073709551615u64") != null);
     const src = try source.body(a, &.{ "side_effect()", "" }, head, &.{}, true, &.{ 7, 8 }, 7);
-    const start = std.mem.find(u8, src.text, "__blaze_begin();") orelse return error.TestUnexpectedResult;
-    try t.expect(std.mem.find(u8, src.text[start..], "side_effect()") == null);
-    try t.expect(std.mem.find(u8, src.text[start..], "__blaze_show(__blaze_report, &r7)") != null);
+    const start = mem.find(u8, src.text, "__blaze_begin();") orelse return error.TestUnexpectedResult;
+    try t.expect(mem.find(u8, src.text[start..], "side_effect()") == null);
+    try t.expect(mem.find(u8, src.text[start..], "__blaze_show(__blaze_report, &r7)") != null);
     try t.expect(src.result == null);
 }
 

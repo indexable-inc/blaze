@@ -9,9 +9,18 @@ const Key = @import("../paths.zig").Key;
 const count = @import("../paths.zig").count;
 const IdMap = @import("../../map.zig").Map;
 const A = std.mem.Allocator;
+const mem = std.mem;
 const none = std.math.maxInt(u32);
 
-const Node = struct { t: ty.Ty, parent: u32, step: g.Projection, first: u32 = none, next: u32 = none, own: bool = true, ruled: Bits = .{} };
+const Node = struct {
+    t: ty.Ty,
+    parent: u32,
+    step: g.Projection,
+    first: u32 = none,
+    next: u32 = none,
+    own: bool = true,
+    ruled: Bits = .{},
+};
 /// The words of `Audit.ruled` that have a bit for each variant of an enum.
 const Bits = struct { start: u32 = 0, len: u32 = 0 };
 /// What a path knows of one node. `known` is the variant that an enum is in.
@@ -39,9 +48,11 @@ pub fn skip(reason: Reason) void {
     const root = @import("root");
     if (@hasDecl(root, "after")) root.after.store(&settle, .monotonic);
 }
+
 fn settle() anyerror!void {
     try expect(.{});
 }
+
 /// A test whose bodies cannot all be checked says how many cannot, and why.
 pub fn expect(expected: Counts) !void {
     var found: Counts = .{};
@@ -94,12 +105,17 @@ fn Audit(comptime Pass: type) type {
                 try s.places(block.terminator);
             }
             var words: u32 = 0;
-            for (s.nodes.items, 0..) |*n, i| if (n.first != none) {
-                n.own = try s.owns(@intCast(i));
-                if (!s.opened(@intCast(i))) continue;
-                n.ruled = .{ .start = words, .len = try std.math.divCeil(u32, try s.variants(n.t) orelse continue, 32) };
-                words += n.ruled.len;
-            };
+            for (s.nodes.items, 0..) |*n, i| {
+                if (n.first != none) {
+                    n.own = try s.owns(@intCast(i));
+                    if (!s.opened(@intCast(i))) continue;
+                    n.ruled = .{
+                        .start = words,
+                        .len = try std.math.divCeil(u32, try s.variants(n.t) orelse continue, 32),
+                    };
+                    words += n.ruled.len;
+                }
+            }
             s.ruled = try s.a.alloc(u32, words);
             s.parts = try s.a.alloc(Part, s.nodes.items.len);
             s.values = try s.a.alloc(Value, s.b.locals.len);
@@ -113,14 +129,20 @@ fn Audit(comptime Pass: type) type {
                 .downcast => return false,
                 .constant_index => {
                     const len = count(s.ts, n.t).?;
-                    for (0..len) |i| if (!s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .element })) return true;
+                    for (0..len) |i| {
+                        if (!s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .element })) return true;
+                    }
                     return false;
                 },
                 .field, .index, .subslice => {},
             }
             const owner = if (n.step == .downcast) s.nodes.items[n.parent].t else n.t;
             for (try s.pass.fields(owner, if (n.step == .downcast) n.step.downcast else 0), 0..) |field, i| {
-                if (s.pass.droppable(field.term()) and !s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .field })) return true;
+                if (s.pass.droppable(field.term()) and
+                    !s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .field }))
+                {
+                    return true;
+                }
             }
             return false;
         }
@@ -128,7 +150,11 @@ fn Audit(comptime Pass: type) type {
         fn places(s: *S, value: anytype) anyerror!void {
             const T = @TypeOf(value);
             if (T == g.Operand) {
-                if (value == .move and s.pass.droppable(try g.placeType(s.ts, s.b.locals, s.b.projections, value.move))) _ = try s.find(value.move, true);
+                if (value == .move and
+                    s.pass.droppable(try g.placeType(s.ts, s.b.locals, s.b.projections, value.move)))
+                {
+                    _ = try s.find(value.move, true);
+                }
                 return;
             }
             switch (@typeInfo(T)) {
@@ -225,6 +251,7 @@ fn Audit(comptime Pass: type) type {
         fn use(s: *S, op: g.Operand) !void {
             if (op == .move) try s.take(op.move);
         }
+
         fn list(s: *S, r: g.Range) !void {
             for (s.b.operands[r.start..][0..r.len]) |op| try s.use(op);
         }
@@ -247,11 +274,20 @@ fn Audit(comptime Pass: type) type {
                     try s.write(x.place);
                     if (x.place.path.len != 0) return;
                     const l = @backingInt(x.place.local);
-                    if (x.value == .discriminant) if (try s.find(x.value.discriminant, false)) |id| {
-                        s.values[l] = .{ .tag = .enumeration, .v = id };
-                    };
-                    if (l >= s.flags and s.b.locals[l].ty == ty.Ty.bool and x.value == .use and x.value.use == .constant) {
-                        s.values[l] = .{ .tag = .flag, .v = @intCast(s.ts.get(x.value.use.constant.value.term).ct_int.w0) };
+                    if (x.value == .discriminant) {
+                        if (try s.find(x.value.discriminant, false)) |id| {
+                            s.values[l] = .{ .tag = .enumeration, .v = id };
+                        }
+                    }
+                    if (l >= s.flags and
+                        s.b.locals[l].ty == ty.Ty.bool and
+                        x.value == .use and
+                        x.value.use == .constant)
+                    {
+                        s.values[l] = .{
+                            .tag = .flag,
+                            .v = @intCast(s.ts.get(x.value.use.constant.value.term).ct_int.w0),
+                        };
                     }
                 },
                 .storage_live, .storage_dead => |l| if (s.roots[@backingInt(l)] != none) {
@@ -269,21 +305,24 @@ fn Audit(comptime Pass: type) type {
         }
 
         fn save(s: *S) ![]const u8 {
-            return std.mem.concat(s.a, u8, &.{ dense.bytes(s.parts), dense.bytes(s.ruled), dense.bytes(s.values) });
+            return mem.concat(s.a, u8, &.{ dense.bytes(s.parts), dense.bytes(s.ruled), dense.bytes(s.values) });
         }
+
         fn load(s: *S, state: []const u8) void {
             var rest = state;
             inline for (.{ s.parts, s.ruled, s.values }) |into| {
-                const bytes = std.mem.sliceAsBytes(into);
+                const bytes = mem.sliceAsBytes(into);
                 @memcpy(bytes, rest[0..bytes.len]);
                 rest = rest[bytes.len..];
             }
         }
+
         fn to(s: *S, block: g.Block) !void {
             const state = try s.save();
-            const slot = try s.seen.getOrPut(s.a, try std.mem.concat(s.a, u8, &.{ dense.one(&block), state }));
+            const slot = try s.seen.getOrPut(s.a, try mem.concat(s.a, u8, &.{ dense.one(&block), state }));
             if (!slot.found_existing) try s.work.append(s.a, .{ .block = block, .state = state });
         }
+
         fn unwind(s: *S, u: g.Unwind) !void {
             switch (u) {
                 .cleanup => |block| try s.to(block),
@@ -291,12 +330,15 @@ fn Audit(comptime Pass: type) type {
                 .terminate, .unreachable_ => {},
             }
         }
+
         fn end(s: *S) !void {
             // Nothing ends a finished result when a later drop unwinds. rustc 1.102 leaks it there too.
-            for (s.roots[1..], 1..) |root, l| if (root != none and try s.owed(root)) {
-                std.debug.print("audit: local {d} is still owed\n", .{l});
-                return error.DropLeak;
-            };
+            for (s.roots[1..], 1..) |root, l| {
+                if (root != none and try s.owed(root)) {
+                    std.debug.print("audit: local {d} is still owed\n", .{l});
+                    return error.DropLeak;
+                }
+            }
         }
 
         fn walk(s: *S) !void {
@@ -360,7 +402,7 @@ fn Audit(comptime Pass: type) type {
 
         /// Whether a variant that is not ruled out has something to drop.
         fn others(s: *S, id: u32) !bool {
-            if (std.mem.allEqual(u32, s.ruledOut(id), 0)) return true;
+            if (mem.allEqual(u32, s.ruledOut(id), 0)) return true;
             const t = s.nodes.items[id].t;
             for (0..(try s.variants(t)).?) |i| {
                 if (s.excluded(id, i)) continue;
@@ -368,23 +410,28 @@ fn Audit(comptime Pass: type) type {
             }
             return false;
         }
+
         fn variants(s: *S, t: ty.Ty) !?u32 {
             if (comptime @TypeOf(s.pass.solver) == void) return null;
             if (s.ts.tag(t) != .adt) return null;
             return @intCast((try s.pass.solver.q.adt(s.ts.get(t).adt.def)).variants.len);
         }
+
         fn ruledOut(s: *const S, id: u32) []u32 {
             const at = s.nodes.items[id].ruled;
             return s.ruled[at.start..][0..at.len];
         }
+
         fn excluded(s: *const S, id: u32, variant: u128) bool {
             const words = s.ruledOut(id);
             return variant < words.len * 32 and words[@intCast(variant / 32)] >> @intCast(variant % 32) & 1 != 0;
         }
+
         /// Who borrows a place to change it can put it in any variant.
         fn lend(s: *S, p: g.Place) !void {
             s.forget(try s.find(p, false) orelse return);
         }
+
         fn forget(s: *S, id: u32) void {
             if (s.parts[id].live == 0) return;
             s.parts[id] = .{ .live = 1 };
@@ -394,29 +441,42 @@ fn Audit(comptime Pass: type) type {
         }
 
         fn branch(s: *S, x: @FieldType(g.Terminator, "switch_int")) !void {
-            const value: Value = if (x.value == .copy and x.value.copy.path.len == 0) s.values[@backingInt(x.value.copy.local)] else .{};
+            const value: Value = if (x.value == .copy and x.value.copy.path.len == 0)
+                s.values[@backingInt(x.value.copy.local)]
+            else
+                .{};
             const targets = s.b.targets[x.targets.start..][0..x.targets.len];
             if (value.tag == .flag) {
                 for (targets) |t| if (t.value == value.v) return s.to(t.block);
                 return s.to(x.otherwise.?);
             }
-            if (value.tag == .unknown and x.value == .copy and @backingInt(x.value.copy.local) >= s.flags and s.b.locals[@backingInt(x.value.copy.local)].ty == ty.Ty.bool) return error.UnsetDropFlag;
+            if (value.tag == .unknown and
+                x.value == .copy and
+                @backingInt(x.value.copy.local) >= s.flags and
+                s.b.locals[@backingInt(x.value.copy.local)].ty == ty.Ty.bool)
+            {
+                return error.UnsetDropFlag;
+            }
             const id = if (value.tag == .enumeration and x.names == .variants) value.v else {
                 for (targets) |t| try s.to(t.block);
                 if (x.otherwise) |t| try s.to(t);
                 return;
             };
             const was = s.parts[id];
-            for (targets) |t| if ((was.known == none or was.known == t.value) and !s.excluded(id, t.value)) {
-                s.parts[id].known = @intCast(t.value);
-                try s.to(t.block);
-            };
+            for (targets) |t| {
+                if ((was.known == none or was.known == t.value) and !s.excluded(id, t.value)) {
+                    s.parts[id].known = @intCast(t.value);
+                    try s.to(t.block);
+                }
+            }
             for (targets) |t| if (t.value == was.known) return;
             s.parts[id] = was;
             const words = s.ruledOut(id);
-            for (targets) |t| if (t.value < words.len * 32) {
-                words[@intCast(t.value / 32)] |= @as(u32, 1) << @intCast(t.value % 32);
-            };
+            for (targets) |t| {
+                if (t.value < words.len * 32) {
+                    words[@intCast(t.value / 32)] |= @as(u32, 1) << @intCast(t.value % 32);
+                }
+            }
             if (x.otherwise) |t| try s.to(t);
         }
     };

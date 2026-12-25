@@ -6,6 +6,8 @@ const publication = @import("../../store/publication.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
+const fs = std.fs;
+const mem = std.mem;
 const Digest = [32]u8;
 
 /// A file cannot change and keep its `ctime`.
@@ -16,7 +18,12 @@ pub const Identity = extern struct {
     ctime: [2]u64,
 
     pub fn of(stat: Io.File.Stat) Identity {
-        return .{ .size = stat.size, .inode = @intCast(stat.inode), .mtime = @bitCast(@as(i128, stat.mtime.nanoseconds)), .ctime = @bitCast(@as(i128, stat.ctime.nanoseconds)) };
+        return .{
+            .size = stat.size,
+            .inode = @intCast(stat.inode),
+            .mtime = @bitCast(@as(i128, stat.mtime.nanoseconds)),
+            .ctime = @bitCast(@as(i128, stat.ctime.nanoseconds)),
+        };
     }
 };
 const Row = extern struct { is: Identity, digest: Digest };
@@ -28,7 +35,8 @@ pub const Known = struct {
     io: Io,
     path: S,
     step: i96 = step,
-    /// Where the unpacked sources of published packages lie. Those never change, so the directory of one stands for all in it.
+    /// Where the unpacked sources of published packages lie. Those never change, so the directory of one stands for all
+    /// in it.
     published: S = "",
     lock: Io.Mutex = .init,
     old: std.AutoHashMapUnmanaged(Identity, Digest) = .empty,
@@ -40,11 +48,13 @@ pub const Known = struct {
         var out: Known = .{ .a = a, .io = io, .path = path };
         const bytes = try publication.read(io, Io.Dir.cwd(), path, a, .@"1") orelse return out;
         // Half written or damaged: as if there were none.
-        if (bytes.len < 32 or (bytes.len - 32) % @sizeOf(Row) != 0 or !std.mem.eql(u8, bytes[0..32], &sum(bytes[32..]))) return out;
+        if (bytes.len < 32 or (bytes.len - 32) % @sizeOf(Row) != 0 or !mem.eql(u8, bytes[0..32], &sum(bytes[32..]))) {
+            return out;
+        }
         const rows = (bytes.len - 32) / @sizeOf(Row);
         try out.old.ensureTotalCapacity(a, std.math.cast(u32, rows) orelse return out);
         for (0..rows) |i| {
-            const row = std.mem.bytesToValue(Row, bytes[32 + i * @sizeOf(Row) ..][0..@sizeOf(Row)]);
+            const row = mem.bytesToValue(Row, bytes[32 + i * @sizeOf(Row) ..][0..@sizeOf(Row)]);
             out.old.putAssumeCapacity(row.is, row.digest);
         }
         return out;
@@ -69,7 +79,9 @@ pub const Known = struct {
 
     /// The digest of the package in the directory `path`. One that was unpacked again has another identity.
     pub fn tree(k: *Known, a: A, path: S) !Digest {
-        if (k.published.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(path) orelse "", k.published)) return cache.snapshot(a, k.io, path, .package, k);
+        if (k.published.len == 0 or !mem.eql(u8, fs.path.dirname(path) orelse "", k.published)) {
+            return cache.snapshot(a, k.io, path, .package, k);
+        }
         const stat = try Io.Dir.cwd().statFile(k.io, path, .{ .follow_symlinks = false });
         const is: Identity = .of(stat);
         if (try k.find(is)) |digest| return digest;
@@ -96,8 +108,11 @@ pub const Known = struct {
         const rows = try k.a.alloc(Row, k.used.count());
         defer k.a.free(rows);
         for (rows, k.used.keys(), k.used.values()) |*row, is, digest| row.* = .{ .is = is, .digest = digest };
-        const bytes = std.mem.sliceAsBytes(rows);
-        try publication.write(k.io, Io.Dir.cwd(), k.path, &.{ &sum(bytes), bytes }, .{ .kind = .private, .make_path = true });
+        const bytes = mem.sliceAsBytes(rows);
+        try publication.write(k.io, Io.Dir.cwd(), k.path, &.{ &sum(bytes), bytes }, .{
+            .kind = .private,
+            .make_path = true,
+        });
     }
 
     fn sum(bytes: S) Digest {
@@ -115,8 +130,8 @@ test "rust.host a file is read once until it changes" {
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const store = try std.fs.path.join(a, &.{ root, "store", "known" });
-    const tree = try std.fs.path.join(a, &.{ root, "app" });
+    const store = try fs.path.join(a, &.{ root, "store", "known" });
+    const tree = try fs.path.join(a, &.{ root, "app" });
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/a", .data = "one" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/b", .data = "two" });
@@ -139,7 +154,8 @@ test "rust.host a file is read once until it changes" {
         switch (case[0]) {
             .none => {},
             .write => |text| {
-                // This test turns `step` off, so two writes must not share one step of the clock. Windows counts in 16 ms.
+                // This test turns `step` off, so two writes must not share one step of the clock. Windows counts in 16
+                // ms.
                 try t.io.sleep(.fromMilliseconds(50), .awake);
                 try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/b", .data = text });
             },
@@ -156,7 +172,10 @@ test "rust.host a file is read once until it changes" {
         }
         var known: Known = try .open(a, t.io, store);
         known.step = 0;
-        try t.expectEqual(try cache.snapshot(a, t.io, tree, .package, null), try cache.snapshot(a, t.io, tree, .package, &known));
+        try t.expectEqual(
+            try cache.snapshot(a, t.io, tree, .package, null),
+            try cache.snapshot(a, t.io, tree, .package, &known),
+        );
         try t.expectEqual(case[1], known.read);
         try known.keep();
     }
@@ -176,16 +195,19 @@ test "rust.host a published package is walked once until it is unpacked again" {
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const store = try std.fs.path.join(a, &.{ root, "store", "known" });
-    const src = try std.fs.path.join(a, &.{ root, "src" });
-    const one = try std.fs.path.join(a, &.{ src, "one-1.0.0" });
-    const own = try std.fs.path.join(a, &.{ root, "own" });
+    const store = try fs.path.join(a, &.{ root, "store", "known" });
+    const src = try fs.path.join(a, &.{ root, "src" });
+    const one = try fs.path.join(a, &.{ src, "one-1.0.0" });
+    const own = try fs.path.join(a, &.{ root, "own" });
     for ([_]S{ "src/one-1.0.0", "own" }) |dir| {
         try tmp.dir.createDirPath(t.io, dir);
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/a", .{dir}), .data = "one" });
     }
     var before: ?Digest = null;
-    for ([_]struct { again: bool = false, reads: usize }{ .{ .reads = 3 }, .{ .reads = 0 }, .{ .again = true, .reads = 2 }, .{ .reads = 0 } }) |case| {
+    for ([_]struct { again: bool = false, reads: usize }{
+        .{ .reads = 3 }, .{ .reads = 0 }, .{ .again = true, .reads = 2 },
+        .{ .reads = 0 },
+    }) |case| {
         if (case.again) {
             try tmp.dir.deleteTree(t.io, "src/one-1.0.0");
             try tmp.dir.createDirPath(t.io, "src/one-1.0.0");
@@ -196,7 +218,7 @@ test "rust.host a published package is walked once until it is unpacked again" {
         known.published = src;
         const digest = try known.tree(a, one);
         try t.expectEqual(try cache.snapshot(a, t.io, one, .package, null), digest);
-        try t.expectEqual(case.again or before == null, before == null or !std.mem.eql(u8, &before.?, &digest));
+        try t.expectEqual(case.again or before == null, before == null or !mem.eql(u8, &before.?, &digest));
         before = digest;
         try t.expectEqual(try cache.snapshot(a, t.io, own, .package, null), try known.tree(a, own));
         try t.expectEqual(case.reads, known.read);

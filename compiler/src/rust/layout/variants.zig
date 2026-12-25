@@ -18,6 +18,7 @@ pub const Variant = struct {
             if (f.uninhabited) break true;
         } else false;
     }
+
     /// No value of the enum needs room or a tag for it.
     fn absent(v: Variant) bool {
         if (!v.uninhabited()) return false;
@@ -124,7 +125,14 @@ fn niched(a: A, variants: []const Variant, r: Repr) !?Layout {
         .alignment = alignment,
         .class = if (alone) all[largest].class else .aggregate,
         .niche = kept.rest,
-        .tag = .{ .niche = .{ .payload = largest, .first = first.?, .last = last, .offset = niche.offset, .width = niche.width, .value = kept.value } },
+        .tag = .{ .niche = .{
+            .payload = largest,
+            .first = first.?,
+            .last = last,
+            .offset = niche.offset,
+            .width = niche.width,
+            .value = kept.value,
+        } },
         .variants = all,
         .uninhabited = for (all) |v| {
             if (!v.uninhabited) break false;
@@ -153,9 +161,13 @@ fn tagged(a: A, variants: []const Variant, r: Repr) !Layout {
     const needed = bytes(least, most);
     const min: u8 = if (r.int) |p| @intCast(layout.primitive(p, 8).size) else @max(needed, if (r.c) @as(u8, 4) else 1);
     var prefix: u32 = min;
-    if (r.c) for (variants) |v| for (v.fields) |f| {
-        prefix = @max(prefix, f.alignment);
-    };
+    if (r.c) {
+        for (variants) |v| {
+            for (v.fields) |f| {
+                prefix = @max(prefix, f.alignment);
+            }
+        }
+    }
     const all = try a.alloc(Layout, variants.len);
     var size: u64 = 0;
     var alignment: u32 = 1;
@@ -174,19 +186,23 @@ fn tagged(a: A, variants: []const Variant, r: Repr) !Layout {
     size = try layout.round(size, alignment);
     // The tag grows into padding that every variant leaves.
     const width: u8 = if (r.c or r.int != null or room > 16) min else @intCast(@max(min, @min(room, 8)));
-    if (width > min) for (all) |*l| {
-        const offsets = try a.dupe(u64, l.offsets);
-        for (offsets) |*o| o.* = @max(o.*, width);
-        l.offsets = offsets;
-        l.size = @max(l.size, width);
-    };
+    if (width > min) {
+        for (all) |*l| {
+            const offsets = try a.dupe(u64, l.offsets);
+            for (offsets) |*o| o.* = @max(o.*, width);
+            l.offsets = offsets;
+            l.size = @max(l.size, width);
+        }
+    }
     const values = try a.alloc(u128, variants.len);
     defer a.free(values);
     var n: usize = 0;
-    for (variants) |v| if (r.c or !v.uninhabited()) {
-        values[n] = @as(u128, @bitCast(v.discriminant)) & layout.mask(width);
-        n += 1;
-    };
+    for (variants) |v| {
+        if (r.c or !v.uninhabited()) {
+            values[n] = @as(u128, @bitCast(v.discriminant)) & layout.mask(width);
+            n += 1;
+        }
+    }
     var class: layout.Class = if (width == size) .scalar else .aggregate;
     if (class != .scalar) pair: {
         var common: ?struct { at: u64, size: u64 } = null;
@@ -201,11 +217,24 @@ fn tagged(a: A, variants: []const Variant, r: Repr) !Layout {
             }
         }
         const c = common orelse break :pair;
-        if (c.at == try layout.round(width, @intCast(c.size)) and alignment == @max(width, c.size) and size == try layout.round(c.at + c.size, alignment)) class = .pair;
+        if (c.at == try layout.round(width, @intCast(c.size)) and
+            alignment == @max(width, c.size) and
+            size == try layout.round(c.at + c.size, alignment))
+        {
+            class = .pair;
+        }
     }
     var uninhabited = true;
     for (all) |v| uninhabited = uninhabited and v.uninhabited;
-    return .{ .size = size, .alignment = alignment, .class = class, .niche = try smallest(values[0..n], width), .tag = .{ .direct = width }, .variants = all, .uninhabited = uninhabited };
+    return .{
+        .size = size,
+        .alignment = alignment,
+        .class = class,
+        .niche = try smallest(values[0..n], width),
+        .tag = .{ .direct = width },
+        .variants = all,
+        .uninhabited = uninhabited,
+    };
 }
 
 /// The shortest wrapping range that holds every tag leaves the largest niche.
@@ -216,7 +245,9 @@ fn smallest(values: []u128, width: u8) !Niche {
     var best: Niche = .{ .width = width, .start = values[0], .end = values[values.len - 1] };
     if (best.end - best.start <= (max >> 1) + 1) return best;
     for (values[0 .. values.len - 1], values[1..]) |end, start| {
-        if (end != start and (end -% start) & max < (best.end -% best.start) & max) best = .{ .width = width, .start = start, .end = end };
+        if (end != start and (end -% start) & max < (best.end -% best.start) & max) {
+            best = .{ .width = width, .start = start, .end = end };
+        }
     }
     return best;
 }
@@ -236,24 +267,110 @@ test "rust.layout enums match rustc" {
     const w = p(.u32);
     const d = p(.u64);
     const ref = layout.pointer(true, .none, 8);
-    const nonzero: Layout = .{ .size = 4, .alignment = 4, .class = .scalar, .niche = .{ .width = 4, .start = 1, .end = 0xffffffff } };
+    const nonzero: Layout = .{
+        .size = 4,
+        .alignment = 4,
+        .class = .scalar,
+        .niche = .{ .width = 4, .start = 1, .end = 0xffffffff },
+    };
     const never = p(.never);
-    const Case = struct { variants: []const []const Layout, repr: Repr = .{}, size: u64, alignment: u32, offsets: []const []const u64, option: u64 };
+    const Case = struct {
+        variants: []const []const Layout,
+        repr: Repr = .{},
+        size: u64,
+        alignment: u32,
+        offsets: []const []const u64,
+        option: u64,
+    };
     // Sizes and offsets printed by rustc 1.102.0-nightly (5f4effd57).
     for ([_]Case{
-        .{ .variants = &.{ &.{ b, w }, &.{h}, &.{} }, .size = 8, .alignment = 4, .offsets = &.{ &.{ 1, 4 }, &.{2}, &.{} }, .option = 8 },
-        .{ .variants = &.{ &.{ p(.bool), w }, &.{b}, &.{} }, .size = 8, .alignment = 4, .offsets = &.{ &.{ 1, 4 }, &.{1}, &.{} }, .option = 8 },
-        .{ .variants = &.{ &.{}, &.{p(.bool)}, &.{} }, .size = 1, .alignment = 1, .offsets = &.{ &.{}, &.{0}, &.{} }, .option = 1 },
-        .{ .variants = &.{ &.{ d, p(.bool) }, &.{w}, &.{ b, h } }, .size = 16, .alignment = 8, .offsets = &.{ &.{ 8, 1 }, &.{4}, &.{ 1, 2 } }, .option = 16 },
-        .{ .variants = &.{ &.{b}, &.{ b, h, b }, &.{try layout.array(b, 3)} }, .size = 6, .alignment = 2, .offsets = &.{ &.{1}, &.{ 1, 4, 2 }, &.{1} }, .option = 6 },
-        .{ .variants = &.{ &.{ ref, b }, &.{b}, &.{w} }, .size = 16, .alignment = 8, .offsets = &.{ &.{ 8, 1 }, &.{1}, &.{4} }, .option = 16 },
-        .{ .variants = &.{ &.{ w, b }, &.{d} }, .repr = .{ .int = .u8 }, .size = 16, .alignment = 8, .offsets = &.{ &.{ 4, 8 }, &.{8} }, .option = 16 },
-        .{ .variants = &.{ &.{ b, w }, &.{h} }, .repr = .{ .c = true }, .size = 12, .alignment = 4, .offsets = &.{ &.{ 4, 8 }, &.{4} }, .option = 12 },
-        .{ .variants = &.{ &.{ nonzero, w }, &.{w}, &.{} }, .size = 12, .alignment = 4, .offsets = &.{ &.{ 8, 4 }, &.{4}, &.{} }, .option = 12 },
+        .{
+            .variants = &.{ &.{ b, w }, &.{h}, &.{} },
+            .size = 8,
+            .alignment = 4,
+            .offsets = &.{ &.{ 1, 4 }, &.{2}, &.{} },
+            .option = 8,
+        },
+        .{
+            .variants = &.{ &.{ p(.bool), w }, &.{b}, &.{} },
+            .size = 8,
+            .alignment = 4,
+            .offsets = &.{ &.{ 1, 4 }, &.{1}, &.{} },
+            .option = 8,
+        },
+        .{
+            .variants = &.{ &.{}, &.{p(.bool)}, &.{} },
+            .size = 1,
+            .alignment = 1,
+            .offsets = &.{ &.{}, &.{0}, &.{} },
+            .option = 1,
+        },
+        .{
+            .variants = &.{ &.{ d, p(.bool) }, &.{w}, &.{ b, h } },
+            .size = 16,
+            .alignment = 8,
+            .offsets = &.{ &.{ 8, 1 }, &.{4}, &.{ 1, 2 } },
+            .option = 16,
+        },
+        .{
+            .variants = &.{ &.{b}, &.{ b, h, b }, &.{try layout.array(b, 3)} },
+            .size = 6,
+            .alignment = 2,
+            .offsets = &.{ &.{1}, &.{ 1, 4, 2 }, &.{1} },
+            .option = 6,
+        },
+        .{
+            .variants = &.{ &.{ ref, b }, &.{b}, &.{w} },
+            .size = 16,
+            .alignment = 8,
+            .offsets = &.{ &.{ 8, 1 }, &.{1}, &.{4} },
+            .option = 16,
+        },
+        .{
+            .variants = &.{ &.{ w, b }, &.{d} },
+            .repr = .{ .int = .u8 },
+            .size = 16,
+            .alignment = 8,
+            .offsets = &.{ &.{ 4, 8 }, &.{8} },
+            .option = 16,
+        },
+        .{
+            .variants = &.{ &.{ b, w }, &.{h} },
+            .repr = .{ .c = true },
+            .size = 12,
+            .alignment = 4,
+            .offsets = &.{ &.{ 4, 8 }, &.{4} },
+            .option = 12,
+        },
+        .{
+            .variants = &.{ &.{ nonzero, w }, &.{w}, &.{} },
+            .size = 12,
+            .alignment = 4,
+            .offsets = &.{ &.{ 8, 4 }, &.{4}, &.{} },
+            .option = 12,
+        },
         .{ .variants = &.{ &.{never}, &.{w} }, .size = 4, .alignment = 4, .offsets = &.{ &.{0}, &.{0} }, .option = 8 },
-        .{ .variants = &.{ &.{ never, b }, &.{w} }, .size = 8, .alignment = 4, .offsets = &.{ &.{ 1, 1 }, &.{4} }, .option = 8 },
-        .{ .variants = &.{ &.{ w, p(.char) }, &.{ b, b }, &.{} }, .size = 8, .alignment = 4, .offsets = &.{ &.{ 4, 0 }, &.{ 4, 5 }, &.{} }, .option = 8 },
-        .{ .variants = &.{ &.{ b, d, h }, &.{ h, b, p(.bool) } }, .size = 16, .alignment = 8, .offsets = &.{ &.{ 1, 8, 2 }, &.{ 4, 1, 2 } }, .option = 16 },
+        .{
+            .variants = &.{ &.{ never, b }, &.{w} },
+            .size = 8,
+            .alignment = 4,
+            .offsets = &.{ &.{ 1, 1 }, &.{4} },
+            .option = 8,
+        },
+        .{
+            .variants = &.{ &.{ w, p(.char) }, &.{ b, b }, &.{} },
+            .size = 8,
+            .alignment = 4,
+            .offsets = &.{ &.{ 4, 0 }, &.{ 4, 5 }, &.{} },
+            .option = 8,
+        },
+        .{
+            .variants = &.{ &.{ b, d, h }, &.{ h, b, p(.bool) } },
+            .size = 16,
+            .alignment = 8,
+            .offsets = &.{ &.{ 1, 8, 2 }, &.{ 4, 1, 2 } },
+            .option = 16,
+        },
     }, 0..) |c, k| {
         errdefer std.debug.print("case {d}\n", .{k});
         const variants = try a.alloc(Variant, c.variants.len);
@@ -262,14 +379,38 @@ test "rust.layout enums match rustc" {
         try t.expectEqual(c.size, l.size);
         try t.expectEqual(c.alignment, l.alignment);
         for (c.offsets, l.variants) |want, v| try t.expectEqualSlices(u64, want, v.offsets);
-        const option = try enumeration(a, &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{l}, .discriminant = 1 } }, .{});
+        const option = try enumeration(
+            a,
+            &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{l}, .discriminant = 1 } },
+            .{},
+        );
         try t.expectEqual(c.option, option.size);
     }
     // The bits of `None` and of a nested `None`, from the same compiler.
     const Bits = struct { info: Layout, none: u128, nested: u128 };
-    const two = try enumeration(a, &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{p(.bool)}, .discriminant = 1 } }, .{});
-    const four = try enumeration(a, &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{p(.bool)}, .discriminant = 1 }, .{ .fields = &.{}, .discriminant = 2 }, .{ .fields = &.{}, .discriminant = 3 } }, .{});
-    const ordering = try enumeration(a, &.{ .{ .fields = &.{}, .discriminant = -1 }, .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{}, .discriminant = 1 } }, .{ .int = .i8 });
+    const two = try enumeration(
+        a,
+        &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{p(.bool)}, .discriminant = 1 } },
+        .{},
+    );
+    const four = try enumeration(
+        a,
+        &.{
+            .{ .fields = &.{}, .discriminant = 0 },
+            .{ .fields = &.{p(.bool)}, .discriminant = 1 },
+            .{ .fields = &.{}, .discriminant = 2 },
+            .{ .fields = &.{}, .discriminant = 3 },
+        },
+        .{},
+    );
+    const ordering = try enumeration(
+        a,
+        &.{
+            .{ .fields = &.{}, .discriminant = -1 }, .{ .fields = &.{}, .discriminant = 0 },
+            .{ .fields = &.{}, .discriminant = 1 },
+        },
+        .{ .int = .i8 },
+    );
     try t.expectEqual(2, four.tag.niche.value);
     try t.expectEqual(3, four.tag.niche.last);
     for ([_]Bits{
@@ -281,10 +422,21 @@ test "rust.layout enums match rustc" {
     }) |c| {
         var l = c.info;
         for ([_]u128{ c.none, c.nested }) |want| {
-            l = try enumeration(a, &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{l}, .discriminant = 1 } }, .{});
+            l = try enumeration(
+                a,
+                &.{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{l}, .discriminant = 1 } },
+                .{},
+            );
             try t.expectEqual(want, l.tag.niche.value);
         }
     }
-    const wide = try enumeration(a, &.{ .{ .fields = &.{}, .discriminant = 5 }, .{ .fields = &.{}, .discriminant = 300 }, .{ .fields = &.{}, .discriminant = -1 } }, .{});
+    const wide = try enumeration(
+        a,
+        &.{
+            .{ .fields = &.{}, .discriminant = 5 },  .{ .fields = &.{}, .discriminant = 300 },
+            .{ .fields = &.{}, .discriminant = -1 },
+        },
+        .{},
+    );
     try t.expectEqual(2, wide.size);
 }

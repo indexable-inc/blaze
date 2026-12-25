@@ -4,16 +4,17 @@ const std = @import("std");
 const recorded = @import("recorded.zig");
 const Case = recorded.Case;
 const S = []const u8;
+const Io = std.Io;
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len != 2) return error.NameTheFile;
-    const old = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], a, .unlimited);
+    const old = try Io.Dir.cwd().readFileAlloc(init.io, args[1], a, .unlimited);
     const table = std.mem.find(u8, old, "\npub const sed = ") orelse return error.NoTable;
     const after = std.mem.find(u8, old, "\npub fn check(") orelse return error.NoCheck;
     var buffer: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    var out = Io.File.stdout().writerStreaming(init.io, &buffer);
     const w = &out.interface;
     try w.writeAll(old[0..table]);
     inline for (.{ "sed", "awk", "grep" }) |name| {
@@ -32,10 +33,10 @@ pub fn main(init: std.process.Init) !void {
     try w.flush();
 }
 
-fn rows(a: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, name: S, cases: []const Case) !void {
+fn rows(a: std.mem.Allocator, io: Io, w: *Io.Writer, name: S, cases: []const Case) !void {
     const program = for ([_]S{ "/bin", "/usr/bin" }) |dir| {
         const full = try std.fs.path.join(a, &.{ dir, name });
-        std.Io.Dir.cwd().access(io, full, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
+        Io.Dir.cwd().access(io, full, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
         break full;
     } else return error.NoSuchProgram;
     for (cases) |case| {
@@ -53,7 +54,7 @@ fn rows(a: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, name: S, cases: []c
     }
 }
 
-fn ask(a: std.mem.Allocator, io: std.Io, program: S, case: Case) !struct { u8, S } {
+fn ask(a: std.mem.Allocator, io: Io, program: S, case: Case) !struct { u8, S } {
     var env: std.process.Environ.Map = .init(a);
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("LC_ALL", "C");
@@ -79,7 +80,7 @@ fn ask(a: std.mem.Allocator, io: std.Io, program: S, case: Case) !struct { u8, S
     };
 }
 
-fn string(w: *std.Io.Writer, text: S) !void {
+fn string(w: *Io.Writer, text: S) !void {
     try w.writeByte('"');
     for (text) |c| switch (c) {
         '\n' => try w.writeAll("\\n"),

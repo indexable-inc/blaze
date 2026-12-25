@@ -8,6 +8,9 @@ const builtin = @import("builtin");
 const ssa = @import("../ir/ssa/mod.zig");
 const enc = @import("aarch64/enc.zig");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const c = std.c;
+const math = std.math;
 const arm = builtin.cpu.arch == .aarch64;
 const darwin = builtin.os.tag.isDarwin();
 const windows = builtin.os.tag == .windows;
@@ -56,12 +59,12 @@ pub const Blocks = struct {
             .owner = 0,
         };
         if (comptime darwin) {
-            var key: std.c.pthread_key_t = undefined;
-            if (std.c.pthread_key_create(&key, null) != .SUCCESS) return error.TooManyThreadLocalImages;
+            var key: c.pthread_key_t = undefined;
+            if (c.pthread_key_create(&key, null) != .SUCCESS) return error.TooManyThreadLocalImages;
             self.key = @intCast(key);
         } else if (comptime windows) {
             const key = kernel32.TlsAlloc();
-            if (key == std.math.maxInt(u32)) return error.TooManyThreadLocalImages;
+            if (key == math.maxInt(u32)) return error.TooManyThreadLocalImages;
             // Later keys are behind a pointer that a thread may not have yet.
             if (key >= 64) {
                 _ = kernel32.TlsFree(key);
@@ -73,7 +76,7 @@ pub const Blocks = struct {
             defer cells_lock.unlock();
             const free = @ctz(~cells_taken);
             // The thunk compares with a signed 32-bit immediate.
-            if (free == cell_count or last_owner == std.math.maxInt(i32)) return error.TooManyThreadLocalImages;
+            if (free == cell_count or last_owner == math.maxInt(i32)) return error.TooManyThreadLocalImages;
             cells_taken |= @as(u64, 1) << @intCast(free);
             last_owner += 1;
             self.key = free;
@@ -86,7 +89,7 @@ pub const Blocks = struct {
     pub fn destroy(self: *Blocks) void {
         if (comptime !supported) return;
         if (comptime darwin) {
-            _ = std.c.pthread_key_delete(self.key);
+            _ = c.pthread_key_delete(self.key);
         } else if (comptime windows) {
             _ = kernel32.TlsFree(self.key);
         } else {
@@ -107,7 +110,7 @@ pub const Blocks = struct {
             std.process.exit(101);
         };
         if (comptime darwin) {
-            if (std.c.pthread_setspecific(self.key, block) != 0) std.process.exit(101);
+            if (c.pthread_setspecific(self.key, block) != 0) std.process.exit(101);
         } else if (comptime windows) {
             if (kernel32.TlsSetValue(self.key, block) == 0) std.process.exit(101);
         } else cells[self.key] = .{ .block = block, .owner = self.owner };
@@ -129,7 +132,7 @@ pub const Blocks = struct {
     pub fn thunk(self: *const Blocks, out: *[thunk_len]u8) Error!void {
         if (comptime !supported) return error.UnsupportedThreadLocal;
         const slow = @intFromPtr(&firstUse);
-        var w = std.Io.Writer.fixed(out);
+        var w = Io.Writer.fixed(out);
         (if (comptime arm) self.thunkArm(&w, slow) else self.thunkX86(&w, slow)) catch |err| switch (err) {
             error.UnsupportedThreadLocal => return error.UnsupportedThreadLocal,
             // `thunk_len` holds the longest form.
@@ -142,14 +145,16 @@ pub const Blocks = struct {
         return @bitCast(@intFromPtr(&cells[self.key]) -% thread);
     }
 
-    const ThunkError = std.Io.Writer.Error || error{UnsupportedThreadLocal};
-    fn thunkArm(self: *const Blocks, w: *std.Io.Writer, slow: usize) ThunkError!void {
+    const ThunkError = Io.Writer.Error || error{UnsupportedThreadLocal};
+
+    fn thunkArm(self: *const Blocks, w: *Io.Writer, slow: usize) ThunkError!void {
         const mrs_x17: u32 = if (darwin) 0xD53BD071 else 0xD53BD051; // tpidrro_el0, tpidr_el0
         try w.writeInt(u32, mrs_x17, .little);
         if (comptime darwin) {
             for ([_]u32{
                 0x927DF231, // and x17, x17, #~7: the low bits number the processor
-                0xF9400220 | (std.math.cast(u12, self.key) orelse return error.UnsupportedThreadLocal) * @as(u32, 1 << 10), // ldr x0, [x17, #key * 8]
+                // ldr x0, [x17, #key * 8]
+                0xF9400220 | (math.cast(u12, self.key) orelse return error.UnsupportedThreadLocal) * @as(u32, 1 << 10),
                 enc.cbz(0, 2),
                 enc.RET,
             }) |word| try w.writeInt(u32, word, .little);
@@ -157,7 +162,7 @@ pub const Blocks = struct {
             const thread = asm ("mrs %[ret], tpidr_el0"
                 : [ret] "=r" (-> usize),
             );
-            const at = std.math.cast(u32, self.cellOffset(thread)) orelse return error.UnsupportedThreadLocal;
+            const at = math.cast(u32, self.cellOffset(thread)) orelse return error.UnsupportedThreadLocal;
             for ([_]u32{
                 enc.movz(16, @truncate(at), 0),
                 enc.movk(16, @truncate(at >> 16), 1),
@@ -177,12 +182,12 @@ pub const Blocks = struct {
         try w.writeInt(u32, enc.br(16), .little);
     }
 
-    fn thunkX86(self: *const Blocks, w: *std.Io.Writer, slow: usize) ThunkError!void {
+    fn thunkX86(self: *const Blocks, w: *Io.Writer, slow: usize) ThunkError!void {
         if (comptime builtin.os.tag == .linux) {
             const thread = asm ("movq %%fs:0, %[ret]"
                 : [ret] "=r" (-> usize),
             );
-            const at = std.math.cast(i32, self.cellOffset(thread)) orelse return error.UnsupportedThreadLocal;
+            const at = math.cast(i32, self.cellOffset(thread)) orelse return error.UnsupportedThreadLocal;
             try w.writeAll("\x64\x48\x8b\x04\x25"); // mov rax, fs:[at]
             try w.writeInt(i32, at, .little);
             try w.writeAll("\x64\x81\x3c\x25"); // cmp dword fs:[at + 8], owner

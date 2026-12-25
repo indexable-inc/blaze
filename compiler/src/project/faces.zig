@@ -9,6 +9,7 @@ const Library = @import("library.zig").Library;
 const project = @import("package.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+const fs = std.fs;
 
 pub const Faces = struct {
     io: std.Io,
@@ -42,9 +43,11 @@ pub const Faces = struct {
         if (missing.items.len == 0) return out;
         const keep = f.memory.allocator();
         const here = o.graph.host;
-        if (f.library == null) if (f.dir) |dir| {
-            f.library = try .open(keep, general, f.io, dir, .{ .host = here, .target = here }, f.home, o.pool);
-        };
+        if (f.library == null) {
+            if (f.dir) |dir| {
+                f.library = try .open(keep, general, f.io, dir, .{ .host = here, .target = here }, f.home, o.pool);
+            }
+        }
         var arena = std.heap.ArenaAllocator.init(general);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -60,7 +63,10 @@ pub const Faces = struct {
             plan.why = ready.plan.why;
             plan.macros = ready.plan.macros;
             plan.scoring = ready.plan.scoring;
-            var front = if (f.library) |*l| try l.program(scratch, general) else try session.Session.init(scratch, &.{});
+            var front = if (f.library) |*l|
+                try l.program(scratch, general)
+            else
+                try session.Session.init(scratch, &.{});
             defer front.lane.deinit();
             _ = try files.build(&plan, &front, ready.reader(f.io), o.pool);
             for (asked, 0..) |i, n| {
@@ -85,22 +91,60 @@ test "rust.check a package for another system has the macros of this one and not
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][3]S{
-        .{ "app", "[dependencies]\nmade={path='../made'}\nboth={path='../both'}\n", "use made::{Give, at}; use both::THERE; struct Give;" },
+        .{
+            "app",
+            "[dependencies]\nmade={path='../made'}\nboth={path='../both'}\n",
+            "use made::{Give, at}; use both::THERE; struct Give;",
+        },
         // The library of its dependency writes one of its macros.
-        .{ "made", "[lib]\nproc-macro=true\n[dependencies]\nboth={path='../both'}\n", "use both::HERE; both::made!(at); #[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }" },
-        .{ "both", "", "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(not(target_os = \"macos\"))] pub const THERE: u8 = 1;" },
+        .{
+            "made",
+            "[lib]\nproc-macro=true\n[dependencies]\nboth={path='../both'}\n",
+            "use both::HERE; both::made!(at); #[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }",
+        },
+        .{
+            "both",
+            "",
+            "#[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro] pub fn $n(i: u8) -> u8 { i } } } #[cfg(target_os = \"macos\")] pub const HERE: u8 = 1; #[cfg(not(target_os = \"macos\"))] pub const THERE: u8 = 1;",
+        },
     }) |crate| {
-        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ crate[0], "src" }));
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n{s}", .{ crate[0], crate[1] }) });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "src", "lib.rs" }), .data = crate[2] });
+        try tmp.dir.createDirPath(t.io, try fs.path.join(a, &.{ crate[0], "src" }));
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fs.path.join(a, &.{ crate[0], "Cargo.toml" }),
+            .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n{s}", .{
+                crate[0],
+                crate[1],
+            }),
+        });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fs.path.join(a, &.{ crate[0], "src", "lib.rs" }),
+            .data = crate[2],
+        });
     }
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var cache: @import("../rust/package/mod.zig").Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try std.fs.path.join(a, &.{ base, "src" }), .index_dir = try std.fs.path.join(a, &.{ base, "index" }) };
+    var cache: @import("../rust/package/mod.zig").Cache = .{
+        .until = null,
+        .a = a,
+        .io = t.io,
+        .src_dir = try fs.path.join(a, &.{ base, "src" }),
+        .index_dir = try fs.path.join(a, &.{ base, "index" }),
+    };
     var faces: Faces = .{ .io = t.io, .dir = null, .home = null };
     defer faces.deinit();
-    var o: project.Options = .{ .dir = try std.fs.path.join(a, &.{ base, "app" }), .backing = t.allocator, .roots = &.{base}, .goal = .main, .graph = .{ .host = "aarch64-apple-darwin", .target = "x86_64-unknown-linux-gnu", .use_lock = false }, .faces = &faces };
+    var o: project.Options = .{
+        .dir = try fs.path.join(a, &.{ base, "app" }),
+        .backing = t.allocator,
+        .roots = &.{base},
+        .goal = .main,
+        .graph = .{ .host = "aarch64-apple-darwin", .target = "x86_64-unknown-linux-gnu", .use_lock = false },
+        .faces = &faces,
+    };
     // The macro crate runs here, where an address has eight bytes, whatever it has where the package runs.
-    for ([_][]const u8{ "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wasm32-unknown-unknown" }, [_]u8{ 8, 8, 4 }) |target, word| {
+    for ([_]S{
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "wasm32-unknown-unknown",
+    }, [_]u8{ 8, 8, 4 }) |target, word| {
         o.graph.target = target;
         var p = try project.Package.open(a, null, &cache, null, o);
         defer p.release();
@@ -132,6 +176,6 @@ test "rust.check a package for another system has the macros of this one and not
     o.faces = null;
     try t.expectError(error.UnitOfAnotherSystem, project.Package.open(a, null, &cache, null, o));
     o.faces = &faces;
-    o.dir = try std.fs.path.join(a, &.{ base, "made" });
+    o.dir = try fs.path.join(a, &.{ base, "made" });
     try t.expectError(error.UnitOfAnotherSystem, project.Package.open(a, null, &cache, null, o));
 }

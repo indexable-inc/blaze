@@ -188,7 +188,16 @@ fn counter(s: *const facts.Store, h: Block, at: ?Block, tested: Id, bound: Id) ?
     if (phi >= f.insts.len or bound >= f.insts.len or s.tree.dominates(h, s.home[bound])) return null;
     const x = f.insts.get(phi);
     if (x.op != .phi or x.aux != h or x.ty != .u64) return null;
-    var l: Counted = .{ .phi = phi, .tested = phi, .mask = full, .from = NONE, .bound = bound, .inclusive = false, .outside = NONE, .ahead = at != null };
+    var l: Counted = .{
+        .phi = phi,
+        .tested = phi,
+        .mask = full,
+        .from = NONE,
+        .bound = bound,
+        .inclusive = false,
+        .outside = NONE,
+        .ahead = at != null,
+    };
     for (f.phiArgsOf(phi)) |arg| {
         if (s.tree.rpo_num[arg.block] == NONE) return null;
         if (!s.tree.dominates(h, arg.block)) {
@@ -220,7 +229,15 @@ fn above(s: *const facts.Store, h: Block) ?Counted {
     if (guard.op == .cmp_eq or guard.op == .cmp_ne) return until(s, h, null, guard, end);
     if (guard.op != .cmp_ult and guard.op != .cmp_ule or guard.lhs >= f.insts.len) return null;
     if (f.predsOf(end.rhs).len != 1) return null;
-    var l: Counted = .{ .phi = guard.lhs, .tested = guard.lhs, .mask = full, .from = NONE, .bound = guard.rhs, .inclusive = guard.op == .cmp_ule, .outside = NONE };
+    var l: Counted = .{
+        .phi = guard.lhs,
+        .tested = guard.lhs,
+        .mask = full,
+        .from = NONE,
+        .bound = guard.rhs,
+        .inclusive = guard.op == .cmp_ule,
+        .outside = NONE,
+    };
     const tested = f.insts.get(guard.lhs);
     if (tested.op == .bit_and) {
         l.mask = s.of(tested.rhs).single() orelse return null;

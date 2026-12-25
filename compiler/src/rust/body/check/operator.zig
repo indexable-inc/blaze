@@ -10,6 +10,7 @@ const T = ty.Term;
 const E = h.Expr;
 const Def = @import("../../ids.zig").Def;
 const eq = @import("../../types/relate.zig").eq;
+const associated = @import("associated.zig");
 
 const Pair = struct { regular: L, assign: L };
 const pairs = std.enums.directEnumArrayDefault(h.Op, ?Pair, null, 0, .{
@@ -65,7 +66,35 @@ pub fn of(op: h.Op, assign: bool) Operator {
 
 pub fn traitOf(q: anytype, item: L) ?Def {
     return switch (item) {
-        inline .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign, .eq, .partial_ord, .index, .index_mut, .neg, .not, .deref, .deref_mut => |tag| q.lang(tag),
+        inline .add,
+        .sub,
+        .mul,
+        .div,
+        .rem,
+        .bitand,
+        .bitor,
+        .bitxor,
+        .shl,
+        .shr,
+        .add_assign,
+        .sub_assign,
+        .mul_assign,
+        .div_assign,
+        .rem_assign,
+        .bitand_assign,
+        .bitor_assign,
+        .bitxor_assign,
+        .shl_assign,
+        .shr_assign,
+        .eq,
+        .partial_ord,
+        .index,
+        .index_mut,
+        .neg,
+        .not,
+        .deref,
+        .deref_mut,
+        => |tag| q.lang(tag),
         else => null,
     };
 }
@@ -76,7 +105,9 @@ pub fn compared(c: anytype, e: E, value: T) !T {
     while (c.ts.tag(scalar) == .ref) scalar = c.table.shallow(c.ts.field(scalar, .ref, .ty));
     if (scalar == value) return value;
     const k = c.ts.get(scalar);
-    if (ops.class(c.ts, scalar) == .other and k != .arbitrary_int and !(k == .infer and k.infer.kind != .general)) return value;
+    if (ops.class(c.ts, scalar) == .other and k != .arbitrary_int and !(k == .infer and k.infer.kind != .general)) {
+        return value;
+    }
     var t = value;
     while (t != scalar) {
         t = c.table.shallow(c.ts.field(t, .ref, .ty));
@@ -147,7 +178,10 @@ pub fn unary(c: anytype, e: E, x: @FieldType(h.Node, "unary"), value: T) anyerro
     const op: Operator = switch (x.op) {
         .neg => .{ .trait = .neg },
         .not => .{ .trait = .not },
-        .deref => if (mutating(c, e)) .{ .trait = .deref_mut, .lhs = .mutable, .project = true } else .{ .trait = .deref, .lhs = .shared, .project = true },
+        .deref => if (mutating(c, e))
+            .{ .trait = .deref_mut, .lhs = .mutable, .project = true }
+        else
+            .{ .trait = .deref, .lhs = .shared, .project = true },
     };
     return apply(c, e, op, .{ .at = x.value, .ty = value }, null);
 }
@@ -175,7 +209,9 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
             continue;
         }
         // `x[1]` with `x: &_`: the steps from `x` to what has elements are part of the program.
-        if (k == .infer and k.infer.kind == .general and current != c.table.shallow(base)) return c.fault(e, .type_annotations_needed, base, .err);
+        if (k == .infer and k.infer.kind == .general and current != c.table.shallow(base)) {
+            return c.fault(e, .type_annotations_needed, base, .err);
+        }
         if (k != .adt and k != .param and k != .dynamic and !(k == .alias and k.alias.kind == .opaque_)) break;
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
@@ -204,7 +240,10 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         try step(c, e, x.value, current, next, mutability(if (mut) .mutable else .shared));
         current = next;
     } else return c.fault(e, .endless_deref, base, .err);
-    const op: Operator = if (mut) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
+    const op: Operator = if (mut)
+        .{ .trait = .index_mut, .lhs = .mutable, .project = true }
+    else
+        .{ .trait = .index, .lhs = .shared, .project = true };
     return apply(c, e, op, .{ .at = x.value, .ty = current }, .{ .at = x.index, .ty = idx });
 }
 
@@ -231,7 +270,11 @@ pub const Use = struct {
             const input = entry[0] orelse continue;
             if (mode == .value) continue;
             const m = mutability(mode);
-            try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } }, try ops.reference(c.ts, input.ty, m));
+            try c.adjust(
+                input.at,
+                .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } },
+                try ops.reference(c.ts, input.ty, m),
+            );
         }
     }
 };
@@ -252,7 +295,9 @@ pub fn decide(c: anytype) !void {
 }
 
 pub fn method(q: anytype, tr: Def, name: []const u8) !Def {
-    for ((try q.trait(tr)).items) |id| if (q.kind(id) == .assoc_fn and std.mem.eql(u8, q.text(q.name(id)), name)) return id;
+    for ((try q.trait(tr)).items) |id| {
+        if (q.kind(id) == .assoc_fn and std.mem.eql(u8, q.text(q.name(id)), name)) return id;
+    }
     return error.OperatorMethod;
 }
 
@@ -266,9 +311,12 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     const d = traitOf(c.q, op.trait) orelse return error.MissingOperatorTrait;
     const name = op.method orelse @tagName(op.trait);
     const item = try method(c.q, d, name);
-    const args = try c.ts.list(if (right) |r| &.{ ty.Arg.of(.ty, left.ty), ty.Arg.of(.ty, r.ty) } else &.{ty.Arg.of(.ty, left.ty)});
+    const args = try c.ts.list(if (right) |r|
+        &.{ ty.Arg.of(.ty, left.ty), ty.Arg.of(.ty, r.ty) }
+    else
+        &.{ty.Arg.of(.ty, left.ty)});
     if ((try c.q.generics(item)).count() != c.ts.items(args).len) return error.OperatorGenerics;
-    try @import("associated.zig").traitBound(c, e, d, args);
+    try associated.traitBound(c, e, d, args);
     try calls.bounds(c, e, d, args);
     try calls.bounds(c, e, item, args);
     const sig = try calls.deferProjections(c, e, try calls.signature(c, item, args));
@@ -277,7 +325,11 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     try argument(c, left, terms[0].term(), op.lhs);
     if (right) |r| try argument(c, r, terms[1].term(), op.rhs);
     const use: Use = .{ .at = e, .op = op, .lhs = left, .rhs = right };
-    if (open(c, left.ty) or (right != null and open(c, right.?.ty))) try c.operators.append(c.a, use) else try use.borrow(c);
+    if (open(c, left.ty) or (right != null and open(c, right.?.ty))) {
+        try c.operators.append(c.a, use);
+    } else {
+        try use.borrow(c);
+    }
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = item, .args = args } };
     const out = terms[terms.len - 1].term();
     if (!op.project) return out;
@@ -293,23 +345,34 @@ pub fn contents(c: anytype, t: T) ?T {
     return c.table.shallow(c.ts.items(kind.adt.args)[0].term());
 }
 
-/// Record that `at` is dereferenced from `base` to `next`. A type that inference had not decided must still turn out to have it.
+/// Record that `at` is dereferenced from `base` to `next`. A type that inference had not decided must still turn out to
+/// have it.
 pub fn step(c: anytype, e: E, at: E, base: T, next: T, mut: ty.Mutability) !void {
     const built_in = contents(c, base) != null;
     if (mut == .mut and !built_in) try mutable(c, e, base);
     try c.adjust(at, .{ .deref = if (built_in) null else mut }, next);
     if (built_in or !base.isLocal()) return;
     const args = try c.ts.list(&.{.of(.ty, base)});
-    if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, args);
+    if (c.q.lang(.deref)) |tr| try associated.traitBound(c, e, tr, args);
     // What `deref` asked for was idle.
-    if (c.q.lang(.deref_target)) |target| try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } }) });
+    if (c.q.lang(.deref_target)) |target| {
+        try c.pending.append(c.a, .{
+            .at = e,
+            .pred = try c.ts.make(.{ .is_projection = .{
+                .regions = 0,
+                .def = target,
+                .args = args,
+                .term = .of(.ty, next),
+            } }),
+        });
+    }
 }
 
 pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
     if (contents(c, base)) |t| return t;
     // Without the trait nothing can overload `*`.
     const tr = c.q.lang(.deref) orelse return null;
-    if (c.ts.tag(base) == .adt and !try @import("associated.zig").headed(c, s.env, tr, base)) return null;
+    if (c.ts.tag(base) == .adt and !try associated.headed(c, s.env, tr, base)) return null;
     const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
     // A step that is not taken owes nothing, and its debts would name variables that nothing decides.
     const mark = c.table.owed.items.len;
@@ -317,7 +380,12 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
     defer if (taken) calls.place(c, mark, at) else c.table.owed.shrinkRetainingCapacity(mark);
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});
-    const goal = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
+    const goal = try c.ts.make(.{ .is_projection = .{
+        .regions = 0,
+        .def = target,
+        .args = args,
+        .term = .of(.ty, next),
+    } });
     switch ((try s.prove(goal)).status) {
         .yes => {
             taken = true;
@@ -363,7 +431,7 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
 pub fn mutable(c: anytype, e: E, base: T) !void {
     const tr = c.q.lang(.deref_mut) orelse return error.MissingMutableDeref;
     const args = try c.ts.list(&.{.of(.ty, base)});
-    try @import("associated.zig").traitBound(c, e, tr, args);
+    try associated.traitBound(c, e, tr, args);
 }
 
 /// The place that `e` is a part of or is reached through.
@@ -405,7 +473,11 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
                 },
                 .borrow => |*b| if (borrower != null) {
                     b.mutability = .mut;
-                    change.adjustment.target = try ops.reference(c.ts, c.ts.field(change.adjustment.target, .ref, .ty), .mut);
+                    change.adjustment.target = try ops.reference(
+                        c.ts,
+                        c.ts.field(change.adjustment.target, .ref, .ty),
+                        .mut,
+                    );
                     borrower = null;
                 },
                 else => {},
@@ -413,9 +485,13 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
         }
         if (open_step) |i| try stepMutable(c, s, at, c.expr_ty[@backingInt(e)], i);
         // Its operand types are still open, so its borrows are not recorded yet.
-        if (borrower) |b| for (c.operators.items) |*u| if (u.at == b) {
-            u.op.lhs = .mutable;
-        };
+        if (borrower) |b| {
+            for (c.operators.items) |*u| {
+                if (u.at == b) {
+                    u.op.lhs = .mutable;
+                }
+            }
+        }
         borrower = null;
         const next = beneath(c, e) orelse return;
         const tr: ?L = switch (c.b.exprs[@backingInt(e)]) {
@@ -424,10 +500,14 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
             else => null,
         };
         const r = c.resolution[@backingInt(e)];
-        if (tr) |l| if (r == .item) if (try mutableItem(c, s, at, l, r.item.args)) |item| {
-            c.resolution[@backingInt(e)] = .{ .item = .{ .def = item, .args = r.item.args } };
-            borrower = e;
-        };
+        if (tr) |l| {
+            if (r == .item) {
+                if (try mutableItem(c, s, at, l, r.item.args)) |item| {
+                    c.resolution[@backingInt(e)] = .{ .item = .{ .def = item, .args = r.item.args } };
+                    borrower = e;
+                }
+            }
+        }
         e = next;
     }
 }
@@ -440,7 +520,9 @@ pub fn mutateValue(c: anytype, e: E) !void {
 }
 
 fn stepMutable(c: anytype, s: anytype, at: E, base: T, i: usize) !void {
-    if (try mutableItem(c, s, at, .deref_mut, try c.ts.list(&.{.of(.ty, base)})) != null) c.changes.items[i].adjustment.kind.deref = .mut;
+    if (try mutableItem(c, s, at, .deref_mut, try c.ts.list(&.{.of(.ty, base)})) != null) {
+        c.changes.items[i].adjustment.kind.deref = .mut;
+    }
 }
 
 /// The method of the operator trait `l` for these operands, which then must hold, or null where it cannot.
@@ -448,7 +530,7 @@ fn mutableItem(c: anytype, s: anytype, at: E, l: L, args: T) !?Def {
     const tr = traitOf(c.q, l) orelse return error.MissingOperatorTrait;
     var seen: @import("../../map.zig").Map(T, bool) = .empty;
     if (!try s.mayApply(try s.traitGoal(tr, args), &seen)) return null;
-    try @import("associated.zig").traitBound(c, at, tr, args);
+    try associated.traitBound(c, at, tr, args);
     return try method(c.q, tr, @tagName(l));
 }
 
@@ -458,7 +540,9 @@ const recursion = @import("../../recursion.zig");
 pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyerror!T {
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
-    if (c.table.loops.items.items.len != 0) if (try @import("comptime.zig").metadata(c, e, x, c.table.shallow(initial))) |value| return value;
+    if (c.table.loops.items.items.len != 0) {
+        if (try @import("comptime.zig").metadata(c, e, x, c.table.shallow(initial))) |value| return value;
+    }
     var base = initial;
     const mut = mutating(c, e);
     // A field that this body may not name does not stand in the way of one behind a deref.
@@ -524,7 +608,10 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
     var base = from;
     for (0..recursion.of(c.q) + 1) |_| {
         base = switch (c.ts.get(base)) {
-            .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut) return false else c.table.shallow(r.ty),
+            .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut)
+                return false
+            else
+                c.table.shallow(r.ty),
             .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
             else => return false,
         };

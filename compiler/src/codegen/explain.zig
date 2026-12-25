@@ -9,7 +9,14 @@ fn json(w: *W, v: anytype) !void {
     try std.json.Stringify.value(v, .{}, w);
 }
 
-pub fn save(t: *Trace, in: check.Input, decoder: anytype, units: anytype, cuts: []const u32, patches: check.Patches) error{OutOfMemory}!void {
+pub fn save(
+    t: *Trace,
+    in: check.Input,
+    decoder: anytype,
+    units: anytype,
+    cuts: []const u32,
+    patches: check.Patches,
+) error{OutOfMemory}!void {
     var out: W.Allocating = .init(t.arena.allocator());
     encode(&out.writer, in, decoder, units, cuts, patches) catch return error.OutOfMemory;
     t.machine = out.written();
@@ -17,7 +24,14 @@ pub fn save(t: *Trace, in: check.Input, decoder: anytype, units: anytype, cuts: 
 
 fn encode(w: *W, in: check.Input, decoder: anytype, units: anytype, cuts: []const u32, patches: check.Patches) !void {
     try w.writeAll(",\"homes\":{\"frame\":");
-    try json(w, .{ .entry_sp = in.entry_sp, .incoming = in.incoming, .gap = in.gap, .base = in.frame, .body_end = in.body_end, .end = in.end });
+    try json(w, .{
+        .entry_sp = in.entry_sp,
+        .incoming = in.incoming,
+        .gap = in.gap,
+        .base = in.frame,
+        .body_end = in.body_end,
+        .end = in.end,
+    });
     try w.writeAll(",\"locations\":");
     try json(w, in.locs);
     try w.writeAll(",\"vectors\":");
@@ -43,7 +57,10 @@ fn encode(w: *W, in: check.Input, decoder: anytype, units: anytype, cuts: []cons
             .move, .load, .store, .push, .pop => {
                 if (!first) try w.writeByte(',');
                 first = false;
-                try json(w, .{ pos, step.next, step.kind, step.rd, step.rd2, step.a, step.b, step.base, step.index, step.disp, step.width });
+                try json(w, .{
+                    pos,        step.next, step.kind,  step.rd, step.rd2, step.a, step.b, step.base,
+                    step.index, step.disp, step.width,
+                });
             },
             else => {},
         }

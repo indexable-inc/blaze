@@ -66,7 +66,7 @@ pub fn run() i64 {
     for (&slots, 0..) |*slot, i| slot.* = .{ .kind = .many, .name = "slot", .at = @intCast(i) };
     for (slots) |slot| sum += slot.at;
     for (lists(1), lists(4)) |a, b| sum += a * b;
-    if ((first("k=value") catch null)) |v| sum += @intCast(v.len);
+    if (first("k=value") catch null) |v| sum += @intCast(v.len);
     if ((first("nothing") catch null) == null) sum += 13;
     for ([_]u64{ 5, 1 << 31, 1 << 40 }) |wide| {
         const index = std.math.cast(u31, wide) orelse continue;

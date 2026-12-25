@@ -6,11 +6,13 @@ const Text = []const u8;
 const Ast = std.zig.Ast;
 const Node = Ast.Node.Index;
 const Token = Ast.TokenIndex;
+const mem = std.mem;
+const testing = std.testing;
 const Mode = enum { members, cases, elements };
 const Error = A.Error || error{InvalidTree};
 
 pub fn read(a: A, _: Text, text: Text) !?Piece {
-    if (text.len >= std.math.maxInt(u32) or std.mem.findScalar(u8, text, 0) != null) return null;
+    if (text.len >= std.math.maxInt(u32) or mem.findScalar(u8, text, 0) != null) return null;
     const tree = try Ast.parse(a, try a.dupeSentinel(u8, text, 0), .{});
     if (tree.errors.len != 0) return null;
     // Index body nodes by token so switches and literals are also found inside
@@ -58,8 +60,8 @@ const Reader = struct {
         if (i == 0) return 0;
         const start = self.after(i - 1);
         const gap = self.text[start..self.tree.tokenStart(i)];
-        if (std.mem.findScalar(u8, gap, '\n')) |nl| {
-            if (std.mem.findScalar(u8, gap[0..nl], '/') == null) return start + nl + 1;
+        if (mem.findScalar(u8, gap, '\n')) |nl| {
+            if (mem.findScalar(u8, gap[0..nl], '/') == null) return start + nl + 1;
         }
         return start;
     }
@@ -100,7 +102,15 @@ const Reader = struct {
         }
     }
 
-    fn children(self: Reader, parent: *Piece, offset: usize, begin: usize, nodes: []const Node, mode: Mode, depth: usize) Error!void {
+    fn children(
+        self: Reader,
+        parent: *Piece,
+        offset: usize,
+        begin: usize,
+        nodes: []const Node,
+        mode: Mode,
+        depth: usize,
+    ) Error!void {
         if (depth > 128) return error.InvalidTree;
         const tree = self.tree;
         const parts = try self.a.alloc(Piece, nodes.len);
@@ -120,9 +130,13 @@ const Reader = struct {
             // delimiter the next insertion needs a comma before the comment.
             const gap = self.text[end..tree.tokenStart(finish + 1)];
             var terminator: Text = if (missing) "," else "";
-            if (std.mem.findScalar(u8, gap, '\n')) |nl| {
-                if (!missing) end += nl + 1 else if (std.mem.findScalar(u8, gap[0..nl], '/') != null) return error.InvalidTree;
-            } else if (tree.tokenTag(finish + 1) == .eof and std.mem.findScalar(u8, gap, '/') != null) {
+            if (mem.findScalar(u8, gap, '\n')) |nl| {
+                if (!missing) {
+                    end += nl + 1;
+                } else if (mem.findScalar(u8, gap[0..nl], '/') != null) {
+                    return error.InvalidTree;
+                }
+            } else if (tree.tokenTag(finish + 1) == .eof and mem.findScalar(u8, gap, '/') != null) {
                 if (missing) return error.InvalidTree;
                 end += gap.len;
                 terminator = "\n";
@@ -200,7 +214,7 @@ const Reader = struct {
                     const tag = tree.nodeTag(value);
                     if (tag == .enum_literal) continue;
                     const literal = tree.tokenSlice(tree.nodeMainToken(value));
-                    if (tag != .number_literal or std.mem.findNone(u8, literal, "0123456789") != null or
+                    if (tag != .number_literal or mem.findNone(u8, literal, "0123456789") != null or
                         (literal.len > 1 and literal[0] == '0')) ordered = true;
                 }
             } else if (tree.fullArrayInit(&buf, node)) |arr| {
@@ -234,17 +248,17 @@ const Reader = struct {
 };
 
 fn check(base: Text, ours: Text, theirs: Text, expected: ?Text) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const result = try @import("merge.zig").merge(a, "file.zig", base, ours, theirs);
     if (expected) |text| {
-        try std.testing.expect(result.conflicts.len == 0);
-        try std.testing.expectEqualStrings(text, result.text);
-        try std.testing.expect(try read(a, "file.zig", result.text) != null);
+        try testing.expect(result.conflicts.len == 0);
+        try testing.expectEqualStrings(text, result.text);
+        try testing.expect(try read(a, "file.zig", result.text) != null);
     } else {
-        try std.testing.expect(result.conflicts.len == 1);
-        try std.testing.expect(std.mem.findScalar(u8, result.text, '|') != null);
+        try testing.expect(result.conflicts.len == 1);
+        try testing.expect(mem.findScalar(u8, result.text, '|') != null);
     }
 }
 
@@ -284,7 +298,12 @@ test "merge Zig recurses through switch cases in a function" {
 }
 
 test "merge Zig rejects concurrent additions with implied layout or order" {
-    try check("const S = extern struct {};", "const S = extern struct { a: u8, };", "const S = extern struct { b: u8, };", null);
+    try check(
+        "const S = extern struct {};",
+        "const S = extern struct { a: u8, };",
+        "const S = extern struct { b: u8, };",
+        null,
+    );
     try check("const E = enum { a };", "const E = enum { a, b };", "const E = enum { a, c };", null);
     try check("fn f() void {\n}\n", "fn f() void {\n a();\n}\n", "fn f() void {\n b();\n}\n", null);
 }
@@ -297,9 +316,15 @@ test "merge Zig carries edits across a rename but conflicts on deletion" {
 }
 
 test "merge Zig keeps independent edits outside the conflicting item" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const result = try @import("merge.zig").merge(arena.allocator(), "x.zig", "const a = 0;\nconst b = 0;\n", "const a = 1;\nconst b = 0;\n", "const a = 2;\nconst b = 3;\n");
-    try std.testing.expect(result.conflicts.len == 1);
-    try std.testing.expect(std.mem.endsWith(u8, result.text, "const b = 3;\n"));
+    const result = try @import("merge.zig").merge(
+        arena.allocator(),
+        "x.zig",
+        "const a = 0;\nconst b = 0;\n",
+        "const a = 1;\nconst b = 0;\n",
+        "const a = 2;\nconst b = 3;\n",
+    );
+    try testing.expect(result.conflicts.len == 1);
+    try testing.expect(mem.endsWith(u8, result.text, "const b = 3;\n"));
 }

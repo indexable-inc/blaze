@@ -9,6 +9,7 @@ const fold = @import("fold.zig");
 const Def = ids.Def;
 const Term = ty.Term;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 
 pub const Instance = struct { def: Def, args: Term };
 
@@ -28,7 +29,9 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     if (f.has_infer or f.has_param or f.has_placeholder or f.has_err or f.outer != 0)
         return error.NonConcreteInstance;
     const parent = s.q.parent(method) orelse return error.NotTraitMethod;
-    if (s.q.kind(parent) != .trait or (s.q.kind(method) != .assoc_fn and s.q.kind(method) != .assoc_const)) return error.NotTraitMethod;
+    if (s.q.kind(parent) != .trait or (s.q.kind(method) != .assoc_fn and s.q.kind(method) != .assoc_const)) {
+        return error.NotTraitMethod;
+    }
     const all = ts.items(args);
     const trait_args = try query.front(s.q, ts, parent, args);
     if (trait_args == Term.no_args or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
@@ -54,9 +57,14 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     if (impl.provides(s.q, method)) |id| {
         return .{ .def = id, .args = try join(s.table.a, ts, ts.items(chosen.args), all[ts.items(trait_args).len..]) };
     }
-    if (comptime @hasDecl(std.meta.Child(@TypeOf(s)), "inherited")) if (try s.inherited(parent, trait_args, chosen.def, method)) |from| {
-        return .{ .def = from.def, .args = try join(s.table.a, ts, ts.items(from.args), all[ts.items(trait_args).len..]) };
-    };
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(s)), "inherited")) {
+        if (try s.inherited(parent, trait_args, chosen.def, method)) |from| {
+            return .{
+                .def = from.def,
+                .args = try join(s.table.a, ts, ts.items(from.args), all[ts.items(trait_args).len..]),
+            };
+        }
+    }
     return .{ .def = method, .args = args };
 }
 
@@ -108,8 +116,8 @@ pub fn vtable(s: anytype, arena: A, object: Term) !Object {
 
 const Builder = struct {
     a: A,
-    methods: std.ArrayList(Instance) = .empty,
-    shapes: std.ArrayList(Shape) = .empty,
+    methods: ArrayList(Instance) = .empty,
+    shapes: ArrayList(Shape) = .empty,
     /// Null while the trait's supertraits are being read.
     visited: IdMap(Instance, ?u32) = .empty,
 
@@ -118,8 +126,8 @@ const Builder = struct {
         const entry = try b.visited.getOrPut(b.a, tr);
         if (entry.found_existing) return entry.value_ptr.* orelse error.SupertraitCycle;
         entry.value_ptr.* = null;
-        var methods: std.ArrayList(u32) = .empty;
-        var supers: std.ArrayList(u32) = .empty;
+        var methods: ArrayList(u32) = .empty;
+        var supers: ArrayList(u32) = .empty;
         for (try s.q.superPredicates(tr.def)) |pred| {
             const p = switch (s.ts.get(try fold.subst(s.ts, pred, tr.args))) {
                 .is_trait => |p| p,
@@ -204,7 +212,9 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         .array => |arr| {
             // Elements without a destructor settle an array of any length.
             const known = ts.get(arr.len);
-            if (known == .ct_int and known.ct_int.w0 | known.ct_int.w1 | known.ct_int.w2 | known.ct_int.w3 == 0) return false;
+            if (known == .ct_int and known.ct_int.w0 | known.ct_int.w1 | known.ct_int.w2 | known.ct_int.w3 == 0) {
+                return false;
+            }
             // One of unknown length may have elements.
             return dropInner(s, arr.elem, seen, depth + 1);
         },
@@ -238,12 +248,14 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
             if (s.q.lang(.drop)) |tr| {
                 if (try s.selectImpl(tr, try ts.list(&.{.of(.ty, t)})) != null) return true;
             }
-            if (info.kind != .union_) for (info.variants) |variant| {
-                for (variant.fields) |field| {
-                    const ft = try fold.subst(ts, try s.q.typeOf(field), adt.args);
-                    if (try dropInner(s, ft, seen, depth + 1)) return true;
+            if (info.kind != .union_) {
+                for (info.variants) |variant| {
+                    for (variant.fields) |field| {
+                        const ft = try fold.subst(ts, try s.q.typeOf(field), adt.args);
+                        if (try dropInner(s, ft, seen, depth + 1)) return true;
+                    }
                 }
-            };
+            }
         },
         .tuple => |tuple| {
             for (ts.items(tuple.elems)) |elem| {
@@ -281,47 +293,71 @@ const Fixture = struct {
     const Q = struct {
         supers: []const Term,
         ty_of: Term,
+
         pub fn kind(_: Q, id: Def) defs.Kind {
             return if (id == method or id == override) .assoc_fn else .trait;
         }
+
         pub fn name(_: Q, _: Def) ids.Symbol {
             return .empty;
         }
+
         fn parent(_: Q, _: Def) ?Def {
             return tr;
         }
+
         fn impl(_: Q, _: Def) !*const query.Impl {
             return &.{ .trait = null, .self = .unit, .items = &.{override}, .has_defaults = false };
         }
+
         const p: query.Generics.Param = .{ .sort = .ty, .name = .empty, .def = .none };
         const g: query.Generics = .{ .parent = null, .start = 0, .own = &.{p}, .has_self = true, .late_regions = 0 };
+
         pub fn generics(_: Q, id: Def) !*const query.Generics {
             if (id == method) return &.{ .parent = &g, .start = 1, .own = &.{p}, .has_self = true, .late_regions = 0 };
             if (id == override) return &.{ .parent = &g, .start = 1, .own = &.{}, .has_self = true, .late_regions = 0 };
             return &g;
         }
+
         fn trait(_: Q, id: Def) !*const query.Trait {
             if (id == tr) return &.{ .items = &.{}, .flags = .{} };
             return &.{ .items = &.{override}, .flags = .{} };
         }
+
         fn lang(_: Q, comptime l: query.LangItem) ?Def {
             return if (l == .drop) destructor else null;
         }
+
         fn superPredicates(q: Q, id: Def) ![]const Term {
             return if (id == tr) q.supers else &.{};
         }
+
         fn predicates(_: Q, _: Def) ![]const Term {
             return &.{};
         }
+
         fn signature(_: Q, _: Def) !query.Signature {
             return .{ .regions = 0, .sig = .unit, .constness = .not, .has_self = true };
         }
+
         fn adt(_: Q, _: Def) !*const query.Adt {
-            return &.{ .kind = .struct_, .repr = .{}, .variants = &.{.{ .def = .none, .constructor = null, .shape = .tuple, .fields = &.{.none}, .discriminant = .previous_plus_one }} };
+            return &.{
+                .kind = .struct_,
+                .repr = .{},
+                .variants = &.{.{
+                    .def = .none,
+                    .constructor = null,
+                    .shape = .tuple,
+                    .fields = &.{.none},
+                    .discriminant = .previous_plus_one,
+                }},
+            };
         }
+
         pub fn typeOf(q: Q, _: Def) !Term {
             return q.ty_of;
         }
+
         fn callable(_: Q, _: Def) !query.Callable {
             return error.Reported;
         }
@@ -340,14 +376,23 @@ test "rust.types select method suffix, supertrait slots and transitive drop" {
     var supers: [2]Term = undefined;
     for (&supers, 6..) |*p, i| p.* = try ts.traitGoal(Def.fromRaw(@intCast(i)), self);
     const prefix = try ts.list(&.{.of(.ty, .bool)});
-    var s: Fixture = .{ .ts = ts, .table = .{ .a = t.allocator }, .q = .{ .supers = &supers, .ty_of = param }, .chosen = .{ .def = .none, .args = prefix } };
+    var s: Fixture = .{
+        .ts = ts,
+        .table = .{ .a = t.allocator },
+        .q = .{ .supers = &supers, .ty_of = param },
+        .chosen = .{ .def = .none, .args = prefix },
+    };
     const leaf = try ts.make(.{ .adt = .{ .def = Fixture.droppable, .args = prefix } });
     const args = try ts.list(&.{ .of(.ty, leaf), .of(.ty, .i32) });
     const instance = try resolveInstance(&s, Fixture.method, args);
     try t.expectEqual(Fixture.override, instance.def);
     try t.expectEqualSlices(ty.Arg, &.{ .of(.ty, .bool), .of(.ty, .i32) }, ts.items(instance.args));
     const principal = try ts.make(.{ .exists_trait = .{ .trait = Fixture.tr, .args = .no_args } });
-    const dyn = try ts.make(.{ .dynamic = .{ .regions = 0, .preds = try ts.list(&.{.of(.ty, principal)}), .region = .re_erased } });
+    const dyn = try ts.make(.{ .dynamic = .{
+        .regions = 0,
+        .preds = try ts.list(&.{.of(.ty, principal)}),
+        .region = .re_erased,
+    } });
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const object = try vtable(&s, arena.allocator(), dyn);

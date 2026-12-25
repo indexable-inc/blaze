@@ -5,6 +5,7 @@ const common = @import("../common.zig");
 const enc = @import("enc.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const Loc = common.Loc;
+const testing = std.testing;
 /// `high` is the upper half of the vector register that the argument before it took.
 const Slot = union(enum) { loc: Loc, xmm: u8, high: u8 };
 const Cursor = struct {
@@ -71,53 +72,75 @@ pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
     var slots: [ssa.MAX_PARAMS]Slot = undefined;
     var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + 16 + row.shadow };
     for (c.f.param_types[0..c.f.param_count], 0..) |ty, i| {
-        if (ty.isVector() or (c.strict and (ty.isFloat() or ty == .u16)) or ((c.strict or row.positional) and isQuad(ty))) return error.UnsupportedOp;
+        if (ty.isVector() or
+            (c.strict and (ty.isFloat() or ty == .u16)) or
+            ((c.strict or row.positional) and isQuad(ty)))
+        {
+            return error.UnsupportedOp;
+        }
         slots[i] = cursor.next(ty);
     }
     var params: std.ArrayListUnmanaged(common.Move) = .empty;
     const ops = c.f.insts.items(.op);
     const aux = c.f.insts.items(.aux);
     var delayed = false;
-    for (ops, 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
-        if (aux[i] >= c.f.param_count) return error.TooManyCallArgs;
-        switch (slots[aux[i]]) {
-            .loc => |src| try params.append(c.tmp, .{ .dst = c.loc[i], .src = src }),
-            .xmm, .high => delayed = true,
+    for (ops, 0..) |op, i| {
+        if (op == .param and c.loc[i].tag != .none) {
+            if (aux[i] >= c.f.param_count) return error.TooManyCallArgs;
+            switch (slots[aux[i]]) {
+                .loc => |src| try params.append(c.tmp, .{ .dst = c.loc[i], .src = src }),
+                .xmm, .high => delayed = true,
+            }
+            const ty = c.f.param_types[aux[i]];
+            if (ty == .u16 or ty == .f32) delayed = true;
         }
-        const ty = c.f.param_types[aux[i]];
-        if (ty == .u16 or ty == .f32) delayed = true;
-    };
+    }
     try c.parallel(params.items);
     // Do not overwrite a source of the parallel moves above.
-    if (delayed) for (ops, 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
-        const ty = c.f.param_types[aux[i]];
-        switch (slots[aux[i]]) {
-            .xmm => |index| try fromXmm(c, index, ty),
-            .high => |index| try fromHigh(c, index),
-            .loc => {
-                if (ty != .u16 and ty != .f32) continue;
-                try c.read(@intCast(i), .rax);
-                if (ty == .u16) try narrow(c) else try enc.movReg32(c.b, c.a, .rax, .rax);
-            },
+    if (delayed) {
+        for (ops, 0..) |op, i| {
+            if (op == .param and c.loc[i].tag != .none) {
+                const ty = c.f.param_types[aux[i]];
+                switch (slots[aux[i]]) {
+                    .xmm => |index| try fromXmm(c, index, ty),
+                    .high => |index| try fromHigh(c, index),
+                    .loc => {
+                        if (ty != .u16 and ty != .f32) continue;
+                        try c.read(@intCast(i), .rax);
+                        if (ty == .u16) try narrow(c) else try enc.movReg32(c.b, c.a, .rax, .rax);
+                    },
+                }
+                try c.emitMove(c.loc[i], rax);
+            }
         }
-        try c.emitMove(c.loc[i], rax);
-    };
+    }
 }
 
-pub fn arguments(c: anytype, args: []const u32, row: *const ssa.convention.Convention, syscall: bool, variadic: bool) !void {
+pub fn arguments(
+    c: anytype,
+    args: []const u32,
+    row: *const ssa.convention.Convention,
+    syscall: bool,
+    variadic: bool,
+) !void {
     if (syscall and args.len > row.gp.len) return error.TooManyCallArgs;
     var cursor = Cursor{ .row = row, .stack = row.shadow };
     var moves: [6]common.Move = undefined;
     var count: usize = 0;
     for (args, 0..) |v, j| {
         const ty = c.f.insts.items(.ty)[v];
-        if (((syscall or c.strict or row.positional) and isQuad(ty)) or (syscall and ty.isFloat())) return error.UnsupportedOp;
+        if (((syscall or c.strict or row.positional) and isQuad(ty)) or (syscall and ty.isFloat())) {
+            return error.UnsupportedOp;
+        }
         switch (cursor.next(ty)) {
             .loc => |dst| {
                 if (dst.tag == .spill) {
                     try c.emitMove(dst, c.loc[v]);
                 } else {
-                    moves[count] = .{ .dst = if (syscall and j == 3) .{ .tag = .reg, .val = @backingInt(enc.Reg.r10) } else dst, .src = c.loc[v] };
+                    moves[count] = .{
+                        .dst = if (syscall and j == 3) .{ .tag = .reg, .val = @backingInt(enc.Reg.r10) } else dst,
+                        .src = c.loc[v],
+                    };
                     count += 1;
                 }
             },
@@ -164,7 +187,7 @@ pub fn signed(c: anytype, x: ssa.Inst) !void {
 
 test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
     const x86 = @import("../x86_64.zig");
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var m = ssa.Module{};
     defer m.deinit(a);
     const types = [_]ssa.IrType{ .ptr, .f32, .u16, .f32 };
@@ -196,7 +219,10 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var image = try @import("../jit.zig").JitArena.load(a, &c);
             defer image.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native) .{ .x86_64_sysv = .{} } else .{ .x86_64_win = .{} };
+            const abi: std.lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
             const Fn = *const fn (*[2]u16, f32, u16, f32) callconv(abi) f32;
             for ([_]u32{ id, call_id }) |target| {
                 const run = try image.getFn(Fn, target);
@@ -204,8 +230,8 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
                     var words = [_]u16{ 9, 0 };
                     const half: u16 = @bitCast(@as(i16, @bitCast(input)) >> 1);
                     const sum = run(&words, 1.25, input, -0.5);
-                    try std.testing.expectEqual(@as(f32, 0.75), sum);
-                    try std.testing.expectEqualSlices(u16, &.{ 9 +% half, half }, &words);
+                    try testing.expectEqual(@as(f32, 0.75), sum);
+                    try testing.expectEqualSlices(u16, &.{ 9 +% half, half }, &words);
                 }
             }
         }
@@ -218,10 +244,10 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
             "\x66\xf0\x41\x0f\xc1\x02",
             "\xf3\x0f\x58\xc1",
             "\x66\x0f\x6e\xc0",
-        }) |bytes| try std.testing.expect(std.mem.count(u8, code, bytes) > 0);
+        }) |bytes| try testing.expect(std.mem.count(u8, code, bytes) > 0);
         const second: u8 = if (mode == .native) 0xc8 else 0xd8;
-        try std.testing.expect(std.mem.count(u8, code, &.{ 0x66, 0x0f, 0x7e, second }) > 0);
-        try std.testing.expect(std.mem.count(u8, c.functionBytes(call_id), &.{ 0x66, 0x0f, 0x6e, second }) > 0);
+        try testing.expect(std.mem.count(u8, code, &.{ 0x66, 0x0f, 0x7e, second }) > 0);
+        try testing.expect(std.mem.count(u8, c.functionBytes(call_id), &.{ 0x66, 0x0f, 0x6e, second }) > 0);
     }
 }
 
@@ -241,6 +267,7 @@ pub fn returnPair(c: anytype, ty: ssa.IrType, base: u32) !void {
     try enc.loadRsp64(c.b, c.a, .rax, @intCast(second));
     if (ty == .pair_ff) try toXmm(c, 1, .f64);
 }
+
 pub fn receivePair(c: anytype, ty: ssa.IrType, base: u32) !void {
     if (ty == .pair_quad) {
         try fromXmm(c, 0, .f64);

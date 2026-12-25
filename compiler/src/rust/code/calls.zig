@@ -1,5 +1,4 @@
 pub const records_api = @import("records.zig");
-const slices = @import("slices.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
 const interchangeable = @import("../types/relate.zig").interchangeable;
@@ -39,6 +38,7 @@ pub const Entry = struct {
     registers: abi.Registers,
     indirect: ?V,
     location: V,
+
     pub fn finish(e: Entry, c: *Context) !void {
         // `fn f<T>(t: T) -> T { t }` returns in the instance for `!` too, where nothing gets that far.
         if (c.body.locals[0].ty == ty.Ty.never) return c.b.trap();
@@ -48,20 +48,32 @@ pub const Entry = struct {
         const spread = e.c_abi and try abi.spread(c.ts, c.records, result);
         if (spread or e.registers.len != 0 and try values.inMemory(c.ts, c.records, result)) {
             const size = (try values.layoutOf(c.ts, c.records, result)).size;
-            const base = if (spread) try spill(c, result, try values.read(c, .{ .copy = .of(.ret) })) else c.homes.?[0].base;
+            const base = if (spread)
+                try spill(c, result, try values.read(c, .{ .copy = .of(.ret) }))
+            else
+                c.homes.?[0].base;
             if (e.indirect) |ptr| {
                 try arrays.copyBytes(c, ptr, base, size);
                 return c.b.ret(if (c.b.ret_type == .void) null else ptr);
             }
-            const slot = e.result orelse return c.b.ret(try floats.bits(c.b, try aggregate.load(c.b, e.registers, 0, size, base), c.b.ret_type));
-            for (0..e.registers.len) |i| try c.b.store64(slot, try aggregate.load(c.b, e.registers, @intCast(i), size, base), @intCast(8 * i));
+            const slot = e.result orelse
+                return c.b.ret(try floats.bits(c.b, try aggregate.load(c.b, e.registers, 0, size, base), c.b.ret_type));
+            for (0..e.registers.len) |i| {
+                try c.b.store64(slot, try aggregate.load(c.b, e.registers, @intCast(i), size, base), @intCast(8 * i));
+            }
             return c.b.ret(slot);
         }
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
             if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
             if (rec.number() != null) return c.b.ret(try rec.combine(c, .{ .lo = try c.read(0), .hi = ssa.NONE }));
-            if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
+            if (rec.compact() and e.result == null) {
+                return c.b.ret(try floats.bits(
+                    c.b,
+                    try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }),
+                    c.b.ret_type,
+                ));
+            }
         }
         if (e.indirect) |ptr| {
             if (ptr != c.homes.?[0].base) try values.store(c, result, ptr, 0, .{ .memory = c.homes.?[0].base });
@@ -75,6 +87,7 @@ pub const Entry = struct {
         if (c.b.ret_type == .void) return c.b.ret(null);
         try e.word(c, result, try c.read(0));
     }
+
     fn pass(e: Entry, c: *Context, as: ty.Ty, value: values.Value) !void {
         switch (value) {
             .word => |v| try e.word(c, as, v),
@@ -86,9 +99,14 @@ pub const Entry = struct {
             .none, .memory => return error.InvalidCarrier,
         }
     }
+
     fn word(e: Entry, c: *Context, t: ty.Ty, whole: V) !void {
         var v = whole;
-        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try floats.bits(c.b, try (try Integer.of(c.ts, t)).extend(c.b, v), c.b.ret_type);
+        if (floats.kind(t) != null) {
+            v = try floats.bits(c.b, v, c.b.ret_type);
+        } else if (e.c_abi and !places.pointer(c.ts, t)) {
+            v = try floats.bits(c.b, try (try Integer.of(c.ts, t)).extend(c.b, v), c.b.ret_type);
+        }
         try c.b.ret(v);
     }
 };
@@ -102,11 +120,16 @@ fn spill(c: *Context, t: ty.Ty, value: values.Value) !V {
 
 /// Puts one register or stack slot of a C value into its local.
 fn receive(c: *Context, dest: places.Slot, v: V) !void {
-    if (records_api.nominal(c.ts, dest.t)) return (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(c.b, v, .u64));
+    if (records_api.nominal(c.ts, dest.t)) {
+        return (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(c.b, v, .u64));
+    }
     if (floats.kind(dest.t)) |f| return c.write(dest.id, try floats.bits(c.b, v, f));
     // The upper bits of a narrow argument are the caller's garbage.
     const word = try floats.bits(c.b, v, .u64);
-    try c.write(dest.id, if (places.pointer(c.ts, dest.t)) word else try (try Integer.of(c.ts, dest.t)).narrow(c.b, word));
+    try c.write(
+        dest.id,
+        if (places.pointer(c.ts, dest.t)) word else try (try Integer.of(c.ts, dest.t)).narrow(c.b, word),
+    );
 }
 
 fn receivePair(c: *Context, dest: places.Slot, base: V, offset: u32) !void {
@@ -122,7 +145,9 @@ fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const 
         try land(c, temp, info.size, passed, args, area);
         return values.put(c, dest, try values.load(c, dest.t, temp));
     }
-    if (try values.inMemory(c.ts, c.records, dest.t)) return land(c, c.homes.?[dest.id].base, info.size, passed, args, area);
+    if (try values.inMemory(c.ts, c.records, dest.t)) {
+        return land(c, c.homes.?[dest.id].base, info.size, passed, args, area);
+    }
     switch (passed) {
         .registers => |r| {
             const regs = args[@intFromBool(r.pad)..][0..r.len];
@@ -140,7 +165,8 @@ fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const 
 /// Writes the bytes of a C value to `base`.
 fn land(c: *Context, base: V, size: u64, passed: abi.Passed, args: []const V, area: V) !void {
     switch (passed) {
-        .registers => |r| for (args[@intFromBool(r.pad)..][0..r.len], 0..) |v, k| try aggregate.store(c.b, r, @intCast(k), size, base, v),
+        .registers => |r| for (args[@intFromBool(r.pad)..][0..r.len], 0..) |v, k|
+            try aggregate.store(c.b, r, @intCast(k), size, base, v),
         .stack => |s| try arrays.copyBytes(c, base, try c.b.add(area, try c.b.constU64(s.offset)), size),
         .pointer => |slot| try arrays.copyBytes(c, base, if (slot) |s| try s.load(c.b, area) else args[0], size),
     }
@@ -186,7 +212,16 @@ pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: consta
 /// Writes the words of a `carrier` over the wrapper's bytes.
 fn hold(c: *Context, dest: places.Slot, as: ty.Ty, parts: [2]V, n: u2) !void {
     const kind: ssa.IrType = floats.kind(as) orelse .u64;
-    try values.store(c, as, try dest.address(c), 0, if (n == 2) .{ .pair = .{ .lo = parts[0], .hi = parts[1] } } else .{ .word = try floats.bits(c.b, parts[0], kind) });
+    try values.store(
+        c,
+        as,
+        try dest.address(c),
+        0,
+        if (n == 2)
+            .{ .pair = .{ .lo = parts[0], .hi = parts[1] } }
+        else
+            .{ .word = try floats.bits(c.b, parts[0], kind) },
+    );
 }
 
 fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
@@ -198,7 +233,9 @@ fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
         else => ref.ty,
     };
     var proof = ssa.Borrow{ .input = input, .alignment = 1 };
-    const info = if (c.ts.tag(elem) == .prim) @import("../layout/mod.zig").known(c.ts.get(elem).prim, c.ts.word()) else blk: {
+    const info = if (c.ts.tag(elem) == .prim)
+        @import("../layout/mod.zig").known(c.ts.get(elem).prim, c.ts.word())
+    else blk: {
         const table = c.records orelse return proof;
         const record = table.get(elem) orelse return proof;
         if (record.refused != null) return proof;
@@ -252,7 +289,13 @@ fn takePlaces(c: *Context, plan: *const Plan, args: []const V) !void {
 /// Nobody but this function uses the bytes behind an input while it runs.
 fn alone(c: *Context, v: V, input: u32, info: @import("../layout/mod.zig").Extent, made: bool) void {
     if (input >= ssa.MAX_PARAMS) return;
-    c.b.insts.items(.rhs)[v] = @bitCast(ssa.Borrow{ .input = @intCast(input), .exclusive = true, .made = made, .alignment = @intCast(@min(info.alignment, 64)), .bytes = @intCast(@min(info.size, 255)) });
+    c.b.insts.items(.rhs)[v] = @bitCast(ssa.Borrow{
+        .input = @intCast(input),
+        .exclusive = true,
+        .made = made,
+        .alignment = @intCast(@min(info.alignment, 64)),
+        .bytes = @intCast(@min(info.size, 255)),
+    });
 }
 
 pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
@@ -285,7 +328,9 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
                 };
             } else {
                 // A union or an enum around a reference comes as the same word and may hold none.
-                if (plan.offset(index) == null and opts.alone(i)) promise(c, args[index], as, i, @intCast(index - first), opts);
+                if (plan.offset(index) == null and opts.alone(i)) {
+                    promise(c, args[index], as, i, @intCast(index - first), opts);
+                }
                 for (parts[0..n]) |*part| {
                     part.* = try wordAt(c.b, plan, &args, index);
                     index += 1;
@@ -314,12 +359,22 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
                 if (c.ts.tag(t) == .ref) promise(c, v, t, i, @intCast(index - first), opts);
             }
             if (!records_api.nominal(c.ts, local.ty) or n != 1) {
-                if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
+                if (floats.kind(local.ty)) |ft| {
+                    v = try floats.bits(c.b, v, ft);
+                } else if (n == 1 and !places.pointer(c.ts, local.ty)) {
+                    v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
+                }
             }
             try c.write(@intCast(dest.id + j), v);
         }
     }
-    return .{ .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE, .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c != null, .registers = plan.registers, .result = if (plan.result == 2) args[0] else null };
+    return .{
+        .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE,
+        .indirect = if (plan.indirect) args[0] else null,
+        .c_abi = plan.c != null,
+        .registers = plan.registers,
+        .result = if (plan.result == 2) args[0] else null,
+    };
 }
 
 const Out = struct {
@@ -334,14 +389,26 @@ const Out = struct {
         defer o.index += passed.count();
         const args = o.args[o.index..];
         if (try abi.empty(c.ts, c.records, item)) return;
-        const value: values.Value = if (try abi.spread(c.ts, c.records, item)) .{ .memory = try spill(c, item, held) } else held;
+        const value: values.Value = if (try abi.spread(c.ts, c.records, item))
+            .{ .memory = try spill(c, item, held) }
+        else
+            held;
         if (value == .memory) {
             const info = try values.layoutOf(c.ts, c.records, item);
-            if (passed == .stack) return arrays.copyBytes(c, try b.add(o.area, try b.constU64(passed.stack.offset)), value.memory, info.size);
+            if (passed == .stack) {
+                return arrays.copyBytes(
+                    c,
+                    try b.add(o.area, try b.constU64(passed.stack.offset)),
+                    value.memory,
+                    info.size,
+                );
+            }
             if (passed == .registers) {
                 const r = passed.registers;
                 if (r.pad) args[0] = try b.constU64(0);
-                for (args[@intFromBool(r.pad)..][0..r.len], r.types[0..r.len], 0..) |*arg, kind, k| arg.* = try floats.bits(b, try aggregate.load(b, r, @intCast(k), info.size, value.memory), kind);
+                for (args[@intFromBool(r.pad)..][0..r.len], r.types[0..r.len], 0..) |*arg, kind, k| {
+                    arg.* = try floats.bits(b, try aggregate.load(b, r, @intCast(k), info.size, value.memory), kind);
+                }
                 return;
             }
             const temp = try values.reserve(c, info);
@@ -376,7 +443,10 @@ const Out = struct {
                     try b.store64(o.area, pair.lo, s.offset);
                     return b.store64(o.area, pair.hi, s.offset + 8);
                 }
-                const word = if (adt) try (try records_api.lookup(c.records, item)).combine(c, pair) else try floats.bits(b, pair.lo, .u64);
+                const word = if (adt)
+                    try (try records_api.lookup(c.records, item)).combine(c, pair)
+                else
+                    try floats.bits(b, pair.lo, .u64);
                 try s.store(b, o.area, word);
             },
             .pointer => |slot| {
@@ -387,6 +457,7 @@ const Out = struct {
             },
         }
     }
+
     fn address(o: *Out, b: *Builder, slot: anytype, ptr: V) !void {
         if (slot) |s| return s.store(b, o.area, ptr);
         o.args[o.index] = try b.reinterpret(ptr, .u64);
@@ -434,12 +505,14 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const dest = try c.slot(call.dest);
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
-    if (opts.intrinsics) |table| if (table.native(t)) |op| {
-        if (c.ts.tag(t) != .fn_def) return error.GapCallee;
-        try checkItem(call.callee);
-        try intrinsics.emit(c, op, dest, operands);
-        return if (target) |to| c.b.jump(to) else c.b.trap();
-    };
+    if (opts.intrinsics) |table| {
+        if (table.native(t)) |op| {
+            if (c.ts.tag(t) != .fn_def) return error.GapCallee;
+            try checkItem(call.callee);
+            try intrinsics.emit(c, op, dest, operands);
+            return if (target) |to| c.b.jump(to) else c.b.trap();
+        }
+    }
     const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
     var location = false;
@@ -478,14 +551,24 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const actual = try c.operandType(op);
         if (i < fixed) {
             const owned = i == 0 and method != null and method.?.owned;
-            if (types[i].sort != .ty or !try interchangeable(c.ts, if (owned) try places.pointee(c.ts, types[i].term()) else types[i].term(), actual)) return error.CallArgumentType;
+            if (types[i].sort != .ty or
+                !try interchangeable(
+                    c.ts,
+                    if (owned) try places.pointee(c.ts, types[i].term()) else types[i].term(),
+                    actual,
+                ))
+            {
+                return error.CallArgumentType;
+            }
         } else {
             if (i == fixed) plan.c.?.cursor.variadic();
             if (c.ts.tag(actual) == .prim) switch (c.ts.get(actual).prim) {
                 .i8, .i16, .u8, .u16, .bool, .f16, .f32 => return error.UnpromotedVariadicArgument,
                 .i128, .u128, .f128 => return error.GapWideVararg,
                 else => {},
-            } else if (!places.pointer(c.ts, actual) and !records_api.nominal(c.ts, actual)) return error.GapAggregateVararg;
+            } else if (!places.pointer(c.ts, actual) and !records_api.nominal(c.ts, actual)) {
+                return error.GapAggregateVararg;
+            }
         }
         try plan.add(c.ts, if (method != null and i == 0) ty.Ty.prim(.u64) else actual);
     }
@@ -495,7 +578,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
     const spread = is_c and dest.t != ty.Ty.never and try abi.spread(c.ts, c.records, dest.t);
-    const landing = if (spread or plan.indirect and !c.makesInPlace()) try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t)) else null;
+    const landing = if (spread or plan.indirect and !c.makesInPlace())
+        try values.reserve(c, try values.layoutOf(c.ts, c.records, dest.t))
+    else
+        null;
     // Before the call, which can change what leads to the destination.
     const in_words = !spread and plan.registers.len != 0 and try values.inMemory(c.ts, c.records, dest.t);
     const place = if (in_words or plan.indirect and !spread) try dest.address(c) else ssa.NONE;
@@ -517,7 +603,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.cArgument(c, &cursor.?, item, try carried(c, op, whole, item));
         } else switch (value: {
             var value = try carried(c, op, whole, item);
-            if (value == .memory and !c.givesAway(call.args.start + i)) value = .{ .memory = try spill(c, item, value) };
+            if (value == .memory and !c.givesAway(call.args.start + i)) {
+                value = .{ .memory = try spill(c, item, value) };
+            }
             if (i < held.len) held[i] = value;
             break :value value;
         }) {
@@ -537,13 +625,31 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     try @import("unwind.zig").leave(c, call.unwind);
     const as = try abi.carrier(c.ts, c.records, dest.t, is_c);
     if (as != dest.t) {
-        const parts: [2]V = if (pair_slot != ssa.NONE) .{ try b.load64(pair_slot, 0), try b.load64(pair_slot, 8) } else .{ v, ssa.NONE };
+        const parts: [2]V = if (pair_slot != ssa.NONE)
+            .{ try b.load64(pair_slot, 0), try b.load64(pair_slot, 8) }
+        else
+            .{ v, ssa.NONE };
         try hold(c, dest, as, parts, plan.result);
     } else if (landing != null or in_words) {
         const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
         const base = landing orelse place;
-        for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
-        if (landing) |from| if (place != ssa.NONE) try values.store(c, dest.t, place, 0, .{ .memory = from }) else try values.put(c, dest, try values.load(c, dest.t, from));
+        for (0..plan.registers.len) |i| {
+            try aggregate.store(
+                b,
+                plan.registers,
+                @intCast(i),
+                size,
+                base,
+                if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v,
+            );
+        }
+        if (landing) |from| {
+            if (place != ssa.NONE) {
+                try values.store(c, dest.t, place, 0, .{ .memory = from });
+            } else {
+                try values.put(c, dest, try values.load(c, dest.t, from));
+            }
+        }
     } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
@@ -552,7 +658,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     } else if (plan.result == 1 and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
         try values.put(c, dest, .{ .word = v });
     } else if (plan.result == 1 and !plan.indirect) {
-        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
+        const bits = if (floats.kind(dest.t)) |ft|
+            try floats.bits(b, v, ft)
+        else if (is_c and !places.pointer(c.ts, dest.t))
+            try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64))
+        else
+            v;
         try dest.put(c, bits);
         if (target != null) for (bounds) |bound| try know(c, dest.t, bits, bound, types[0..fixed], &held);
     }
@@ -589,7 +700,9 @@ pub fn tail(c: *Context, call: @FieldType(g.Terminator, "tail_call"), own: *cons
     if (types.len == 0) return error.InvalidSignature;
     const fixed = types.len - 1;
     const result = c.body.locals[0].ty;
-    if (fixed != c.body.args or fixed != operands.len or types[fixed].sort != .ty or types[fixed].term() != result) return error.GapTailCallSignature;
+    if (fixed != c.body.args or fixed != operands.len or types[fixed].sort != .ty or types[fixed].term() != result) {
+        return error.GapTailCallSignature;
+    }
     var plan = try Plan.init(c.ts, result, null, opts);
     for (operands, types[0..fixed], c.body.locals[1..][0..fixed]) |op, want, have| {
         if (want.sort != .ty or want.term() != have.ty) return error.GapTailCallSignature;
@@ -597,10 +710,23 @@ pub fn tail(c: *Context, call: @FieldType(g.Terminator, "tail_call"), own: *cons
         try plan.add(c.ts, want.term());
     }
     // A result in memory, an argument on the stack or a caller's location would lie in the frame that the jump frees.
-    if (plan.indirect or plan.indirect_pair or plan.output.isPair() or plan.bytes() != 0 or plan.count > limit or own.location) return error.GapTailCallFrame;
+    if (plan.indirect or
+        plan.indirect_pair or
+        plan.output.isPair() or
+        plan.bytes() != 0 or
+        plan.count > limit or
+        own.location)
+    {
+        return error.GapTailCallFrame;
+    }
     const mine = own.signature();
     const theirs = plan.signature();
-    if (mine.result != theirs.result or mine.convention != theirs.convention or !std.mem.eql(ssa.IrType, mine.params, theirs.params)) return error.GapTailCallSignature;
+    if (mine.result != theirs.result or
+        mine.convention != theirs.convention or
+        !std.mem.eql(ssa.IrType, mine.params, theirs.params))
+    {
+        return error.GapTailCallSignature;
+    }
     const b = c.b;
     var out: Out = .{ .plan = &plan };
     for (operands, types[0..fixed]) |op, want| {
@@ -621,7 +747,14 @@ pub fn tail(c: *Context, call: @FieldType(g.Terminator, "tail_call"), own: *cons
 }
 
 /// Tells the optimizer one thing that the callee's body proves of its result.
-fn know(c: *Context, t: ty.Ty, result: V, bound: @import("../body/contracts.zig").Bound, types: []const ty.Arg, held: []const values.Value) !void {
+fn know(
+    c: *Context,
+    t: ty.Ty,
+    result: V,
+    bound: @import("../body/contracts.zig").Bound,
+    types: []const ty.Arg,
+    held: []const values.Value,
+) !void {
     const int = Integer.of(c.ts, t) catch return;
     // Registers hold a signed number zero extended.
     if (int.signed or int.bits > 64) return;
@@ -662,7 +795,10 @@ pub fn routine(c: *Context, instance: Instance, args: []const values.Value) !val
     const types = instance.signature.items(c.ts);
     if (types.len != args.len + 1 or instance.location()) return error.InvalidSignature;
     const result = types[args.len].term();
-    var plan = try Plan.init(c.ts, result, c.target orelse return error.GapCTarget, .{ .records = c.records, .target = c.target });
+    var plan = try Plan.init(c.ts, result, c.target orelse return error.GapCTarget, .{
+        .records = c.records,
+        .target = c.target,
+    });
     for (types[0..args.len]) |t| try plan.add(c.ts, t.term());
     var out: Out = .{ .plan = &plan };
     if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);

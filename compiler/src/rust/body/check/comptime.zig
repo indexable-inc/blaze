@@ -10,6 +10,7 @@ const solver = @import("../../types/solve/root.zig");
 const eq = @import("../../types/relate.zig").eq;
 const T = ty.Term;
 const E = hir.Expr;
+const ops = @import("ops.zig");
 
 pub fn domainType(c: anytype, e: E, path: *const hir.Path) anyerror!T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
@@ -44,7 +45,13 @@ pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T
         return null;
     };
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
-    if (!l.active and !l.payload and !c.b.editionAt(l.origin).isBlaze() and hir.reflection(c.b.exprs[@backingInt(l.unroll.domain)]) == null) return null;
+    if (!l.active and
+        !l.payload and
+        !c.b.editionAt(l.origin).isBlaze() and
+        hir.reflection(c.b.exprs[@backingInt(l.unroll.domain)]) == null)
+    {
+        return null;
+    }
     if (c.lambda.scope != null) return error.GapMemberCapture;
     if (c.resolution[@backingInt(x.value)] != .local) return error.GapMemberExpression;
     if (operator.mutating(c, e)) return c.fault(e, .invalid_place, base, .err);
@@ -55,7 +62,7 @@ pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T
         .name => {},
         .payload => {
             if (!l.active) return c.fault(e, .no_field, base, .err);
-            return try @import("ops.zig").reference(c.ts, base, .not);
+            return try ops.reference(c.ts, base, .not);
         },
         .value => {
             if (!variants) return c.fault(e, .no_field, base, .err);
@@ -70,7 +77,7 @@ pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T
             return T.prim(.usize);
         },
     }
-    return try @import("ops.zig").reference(c.ts, .prim(.str), .not);
+    return try ops.reference(c.ts, .prim(.str), .not);
 }
 
 // Each loop owns fresh parameters. Keep their bounds for deferred goals too.
@@ -141,21 +148,46 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (tag == .param or tag == .alias) {
         if (!try c.table.loops.inside(c.ts, container)) {
             if (!direct and !c.b.editionAt(c.b.expr_origins[@backingInt(e)]).isBlaze()) return error.GapGenericMembers;
-            if (variants) try bound(c, x.domain, container, .blaze_enum) else try bound(c, x.domain, container, .blaze_struct);
+            if (variants) {
+                try bound(c, x.domain, container, .blaze_enum);
+            } else {
+                try bound(c, x.domain, container, .blaze_struct);
+            }
         }
     } else if (direct) {
         if (variants) {
-            if (try members.enumerable(c.ts, c.q, container) != true) return c.fault(x.domain, .not_iterable, container, .err);
-        } else if (tag != .tuple and (tag != .adt or (try c.q.adt(c.ts.field(container, .adt, .def))).kind != .struct_)) {
+            if (try members.enumerable(c.ts, c.q, container) != true) {
+                return c.fault(x.domain, .not_iterable, container, .err);
+            }
+        } else if (tag != .tuple and
+            (tag != .adt or (try c.q.adt(c.ts.field(container, .adt, .def))).kind != .struct_))
+        {
             return c.fault(x.domain, .not_iterable, container, .err);
         }
     }
-    if (!variants and try members.reflectable(c.ts, c.q, container, c.b.owner) == false) return c.fault(x.domain, .private, container, .err);
+    if (!variants and try members.reflectable(c.ts, c.q, container, c.b.owner) == false) {
+        return c.fault(x.domain, .private, container, .err);
+    }
     const own = try members.params(c.ts, (try c.q.generics(c.b.owner)).count(), x.index);
-    try c.table.loops.items.append(c.table.a, .{ .unroll = x, .origin = c.b.expr_origins[@backingInt(e)], .domain = domain, .active = active, .payload = payload, .key = own.key, .value = own.value });
-    if (!variants and !payload and (c.ts.flags(container).has_param or tag == .alias)) try assumeFields(c, container, own.value);
+    try c.table.loops.items.append(c.table.a, .{
+        .unroll = x,
+        .origin = c.b.expr_origins[@backingInt(e)],
+        .domain = domain,
+        .active = active,
+        .payload = payload,
+        .key = own.key,
+        .value = own.value,
+    });
+    if (!variants and !payload and (c.ts.flags(container).has_param or tag == .alias)) {
+        try assumeFields(c, container, own.value);
+    }
     try c.loops.append(c.a, .{ .label = e, .ty = .unit });
-    try @import("pattern.zig").pattern(c, x.pat, if (payload) try @import("ops.zig").reference(c.ts, own.value, .not) else own.key, .move);
+    try @import("pattern.zig").pattern(
+        c,
+        x.pat,
+        if (payload) try ops.reference(c.ts, own.value, .not) else own.key,
+        .move,
+    );
     _ = try c.expr(x.body, .unit);
     _ = c.loops.pop();
     return .unit;
@@ -202,7 +234,19 @@ pub fn blamed(c: anytype, fault: typed.Fault) typed.Fault {
     var f = fault;
     const who = c.table.loops.culprit orelse return f;
     switch (f.code) {
-        .unsatisfied_bound, .undecided_bound, .call_inputs, .call_arity, .closure_kind, .no_method, .invalid_operand, .assigned_operand, .unary_operand, .not_indexable, .not_dereferencable, .projection_mismatch => {},
+        .unsatisfied_bound,
+        .undecided_bound,
+        .call_inputs,
+        .call_arity,
+        .closure_kind,
+        .no_method,
+        .invalid_operand,
+        .assigned_operand,
+        .unary_operand,
+        .not_indexable,
+        .not_dereferencable,
+        .projection_mismatch,
+        => {},
         else => return f,
     }
     f.origin = who.loop;
@@ -234,7 +278,8 @@ fn payloadUse(c: anytype, e: E) bool {
     for (c.b.stmts) |stmt| {
         if (stmt != .let or stmt.let.init.unwrap() != e) continue;
         const pat = c.b.pats[@backingInt(stmt.let.pat)];
-        return pat == .wild or (pat == .bind and !pat.bind.mode.is_mut and !pat.bind.mode.by_ref and pat.bind.sub == .none);
+        return pat == .wild or
+            (pat == .bind and !pat.bind.mode.is_mut and !pat.bind.mode.by_ref and pat.bind.sub == .none);
     }
     return false;
 }
@@ -243,25 +288,33 @@ fn payloadUse(c: anytype, e: E) bool {
 pub fn contained(c: anytype) !void {
     if (c.table.loops.items.items.len == 0) return;
     const columns = .{ .{ c.expr_ty, "expr" }, .{ c.pat_ty, "pat" }, .{ c.local_ty, "local" } };
-    inline for (columns) |column| for (column[0], 0..) |t, i| {
-        if (!c.ts.flags(t).has_param) continue;
-        for (c.table.loops.items.items) |l| {
-            const first = @field(l.unroll.first, column[1]);
-            const last = @field(l.unroll.last, column[1]);
-            if (i >= first and i < last) {
-                if (comptime column[1][0] == 'e') {
-                    if (l.active and c.ts.tag(t) == .ref and c.ts.field(t, .ref, .ty) == l.key and !payloadUse(c, @fromBackingInt(@as(u32, @intCast(i))))) return error.GapMemberPayloadUse;
+    inline for (columns) |column| {
+        for (column[0], 0..) |t, i| {
+            if (!c.ts.flags(t).has_param) continue;
+            for (c.table.loops.items.items) |l| {
+                const first = @field(l.unroll.first, column[1]);
+                const last = @field(l.unroll.last, column[1]);
+                if (i >= first and i < last) {
+                    if (comptime column[1][0] == 'e') {
+                        if (l.active and
+                            c.ts.tag(t) == .ref and
+                            c.ts.field(t, .ref, .ty) == l.key and
+                            !payloadUse(c, @fromBackingInt(@as(u32, @intCast(i)))))
+                        {
+                            return error.GapMemberPayloadUse;
+                        }
+                    }
+                    continue;
                 }
-                continue;
+                if (!try members.mentions(c.ts, t, .{ .key = l.key, .value = l.value })) continue;
+                const origin = switch (comptime column[1][0]) {
+                    'e' => c.b.expr_origins[i],
+                    'p' => c.b.pat_origins[i],
+                    'l' => c.b.locals[i].origin,
+                    else => comptime unreachable,
+                };
+                return c.report(origin, .member_escapes, t, .err);
             }
-            if (!try members.mentions(c.ts, t, .{ .key = l.key, .value = l.value })) continue;
-            const origin = switch (comptime column[1][0]) {
-                'e' => c.b.expr_origins[i],
-                'p' => c.b.pat_origins[i],
-                'l' => c.b.locals[i].origin,
-                else => comptime unreachable,
-            };
-            return c.report(origin, .member_escapes, t, .err);
         }
-    };
+    }
 }

@@ -25,16 +25,25 @@ test "rust.code clone of tuples, closures and functions" {
         "twice(&g)()",
         "let p:fn()->i32=g; let a=p.code(); if a.0 as usize==p as usize {let q:fn()->i32=unsafe{Pointer::back(a)}; q()} else {0}",
         "twice(&()); let mut t=(N(1),0i32); t.clone_from(&(N(35),1)); t.0.0+t.1",
-    }) |case| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }), 37) catch |err| {
-        std.debug.print("clone case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
+    }) |case| {
+        dispatch.expectSource(
+            try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }),
+            37,
+        ) catch |err| {
+            std.debug.print("clone case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
     try std.testing.expectEqual(0, failed);
 }
 
 test "rust.code closures as function pointers" {
     const mono = @import("../../mono/mod.zig");
-    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
+    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(
+        u8,
+        mono.closure_fixture,
+        "#[unsafe(no_mangle)]",
+    ).?] ++ "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     var failed: usize = 0;
     for ([_][]const u8{
         "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",

@@ -4,8 +4,11 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const mem = std.mem;
+const testing = std.testing;
 
-const Strings = std.ArrayListUnmanaged([]const u8);
+const Strings = ArrayListUnmanaged([]const u8);
 
 const TomlCursor = @import("manifest_toml.zig").TomlCursor;
 const ParseError = @import("manifest_toml.zig").ParseError;
@@ -48,7 +51,17 @@ pub const PackageInfo = struct {
     inherits: std.EnumSet(Inherited) = .empty,
 
     /// Text that a member may take from `[workspace.package]`.
-    pub const Inherited = enum { version, edition, rust_version, authors, description, homepage, repository, license, license_file };
+    pub const Inherited = enum {
+        version,
+        edition,
+        rust_version,
+        authors,
+        description,
+        homepage,
+        repository,
+        license,
+        license_file,
+    };
 
     /// False leaves in `inherits` what the workspace does not have.
     pub fn inherit(self: *PackageInfo, workspace: PackageInfo) bool {
@@ -74,27 +87,27 @@ pub const PatchSpec = struct {
 pub const Manifest = struct {
     call_grant: ?[]const u8 = null,
     call_context: ?[]const u8 = null,
-    patches: std.ArrayListUnmanaged(PatchSpec) = .empty,
+    patches: ArrayListUnmanaged(PatchSpec) = .empty,
     decoded: std.heap.ArenaAllocator.State = .init,
     feature_names: Strings = .empty,
     default_features: Strings = .empty,
-    feature_values: std.ArrayListUnmanaged(Strings) = .empty,
+    feature_values: ArrayListUnmanaged(Strings) = .empty,
 
     package: PackageInfo = .{},
     lib_path: ?[]const u8 = null,
     lib_name: ?[]const u8 = null,
     has_workspace: bool = false,
-    workspace_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
+    workspace_dependencies: ArrayListUnmanaged(Dependency) = .empty,
     workspace_package: PackageInfo = .{},
     workspace_defaults: ?Strings = null,
     workspace_exclude: Strings = .empty,
-    workspace_members: std.ArrayListUnmanaged([]const u8) = .empty,
-    examples: std.ArrayListUnmanaged(TargetEntry) = .empty,
-    bins: std.ArrayListUnmanaged(TargetEntry) = .empty,
-    tests: std.ArrayListUnmanaged(TargetEntry) = .empty,
-    dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
-    dev_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
-    build_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
+    workspace_members: ArrayListUnmanaged([]const u8) = .empty,
+    examples: ArrayListUnmanaged(TargetEntry) = .empty,
+    bins: ArrayListUnmanaged(TargetEntry) = .empty,
+    tests: ArrayListUnmanaged(TargetEntry) = .empty,
+    dependencies: ArrayListUnmanaged(Dependency) = .empty,
+    dev_dependencies: ArrayListUnmanaged(Dependency) = .empty,
+    build_dependencies: ArrayListUnmanaged(Dependency) = .empty,
 
     pub fn deinit(self: *Manifest, gpa: Allocator) void {
         self.decoded.promote(gpa).deinit();
@@ -103,7 +116,10 @@ pub const Manifest = struct {
         self.default_features.deinit(gpa);
         for (self.feature_values.items) |*values| values.deinit(gpa);
         self.feature_values.deinit(gpa);
-        for ([_][]Dependency{ self.dependencies.items, self.workspace_dependencies.items, self.dev_dependencies.items, self.build_dependencies.items }) |deps| {
+        for ([_][]Dependency{
+            self.dependencies.items,       self.workspace_dependencies.items, self.dev_dependencies.items,
+            self.build_dependencies.items,
+        }) |deps| {
             for (deps) |*dep| dep.features.deinit(gpa);
         }
         if (self.workspace_defaults) |*defaults| defaults.deinit(gpa);
@@ -120,16 +136,16 @@ pub const Manifest = struct {
     }
 
     pub fn featureEnables(self: *const Manifest, name: []const u8) []const []const u8 {
-        if (std.mem.eql(u8, name, "default")) return self.default_features.items;
+        if (mem.eql(u8, name, "default")) return self.default_features.items;
         for (self.feature_names.items, self.feature_values.items) |key, values| {
-            if (std.mem.eql(u8, name, key)) return values.items;
+            if (mem.eql(u8, name, key)) return values.items;
         }
         return &.{};
     }
 
     fn lookup(deps: []const Dependency, name: []const u8) ?Dependency {
         for (deps) |dep| {
-            if (std.mem.eql(u8, dep.name, name)) return dep;
+            if (mem.eql(u8, dep.name, name)) return dep;
         }
         return null;
     }
@@ -161,10 +177,10 @@ pub const LockPackage = struct {
 
 /// Match a component prefix, without interpreting it as a full Cargo range.
 pub fn matchesVersionPrefix(version: []const u8, requirement: []const u8) bool {
-    const req = std.mem.trimStart(u8, requirement, " \t^~<>=");
-    const prefix = std.mem.trimEnd(u8, req, " \t.");
-    if (std.mem.eql(u8, prefix, "*")) return true;
-    if (prefix.len == 0 or !std.mem.startsWith(u8, version, prefix)) return false;
+    const req = mem.trimStart(u8, requirement, " \t^~<>=");
+    const prefix = mem.trimEnd(u8, req, " \t.");
+    if (mem.eql(u8, prefix, "*")) return true;
+    if (prefix.len == 0 or !mem.startsWith(u8, version, prefix)) return false;
     return version.len == prefix.len or switch (version[prefix.len]) {
         '.', '-', '+' => true,
         else => false,
@@ -173,7 +189,7 @@ pub fn matchesVersionPrefix(version: []const u8, requirement: []const u8) bool {
 
 pub const CargoLock = struct {
     decoded: std.heap.ArenaAllocator.State = .init,
-    packages: std.ArrayListUnmanaged(LockPackage) = .empty,
+    packages: ArrayListUnmanaged(LockPackage) = .empty,
 
     pub fn deinit(self: *CargoLock, gpa: Allocator) void {
         self.decoded.promote(gpa).deinit();
@@ -184,7 +200,7 @@ pub const CargoLock = struct {
 
     pub fn findPackage(self: *const CargoLock, name: []const u8, version_prefix: ?[]const u8) ?*const LockPackage {
         for (self.packages.items) |*pkg| {
-            if (!std.mem.eql(u8, pkg.name, name)) continue;
+            if (!mem.eql(u8, pkg.name, name)) continue;
             if (version_prefix) |prefix| {
                 if (!matchesVersionPrefix(pkg.version, prefix)) continue;
             }
@@ -213,7 +229,7 @@ pub fn parseCargoLock(gpa: Allocator, src: []const u8) !CargoLock {
             cur.skipLine();
             continue;
         }
-        const key = std.mem.trim(u8, cur.readKey(), " \t");
+        const key = mem.trim(u8, cur.readKey(), " \t");
         if (cur.peek() != '=' or key.len == 0) {
             @branchHint(.unlikely);
             return error.InvalidCargoLock;
@@ -244,7 +260,7 @@ pub fn parseCargoLock(gpa: Allocator, src: []const u8) !CargoLock {
 }
 
 test "target dependency subtables preserve cfg and dependency bucket" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var m = try parse(gpa,
         \\[target.'cfg(unix)'.dependencies.libc]
         \\version = "0.2"
@@ -254,15 +270,15 @@ test "target dependency subtables preserve cfg and dependency bucket" {
         \\version = "1"
     );
     defer m.deinit(gpa);
-    try std.testing.expectEqualStrings("libc", m.dependencies.items[0].name);
-    try std.testing.expectEqualStrings("cfg(unix)", m.dependencies.items[0].target.?);
-    try std.testing.expectEqualStrings("0.2", m.dependencies.items[0].version.?);
-    try std.testing.expect(m.dev_dependencies.items[0].optional);
-    try std.testing.expectEqualStrings("cc", m.build_dependencies.items[0].name);
+    try testing.expectEqualStrings("libc", m.dependencies.items[0].name);
+    try testing.expectEqualStrings("cfg(unix)", m.dependencies.items[0].target.?);
+    try testing.expectEqualStrings("0.2", m.dependencies.items[0].version.?);
+    try testing.expect(m.dev_dependencies.items[0].optional);
+    try testing.expectEqualStrings("cc", m.build_dependencies.items[0].name);
 }
 
 test "manifest feature edges and dependency requests" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var m = try parse(gpa,
         \\[features]
         \\default = ["std"]
@@ -273,15 +289,15 @@ test "manifest feature edges and dependency requests" {
         \\features = ["extra"]
     );
     defer m.deinit(gpa);
-    try std.testing.expectEqual(2, m.feature_names.items.len);
-    try std.testing.expectEqualStrings("std", m.default_features.items[0]);
-    try std.testing.expectEqualStrings("dep:foo", m.featureEnables("std")[0]);
-    try std.testing.expectEqualStrings("std", m.findDependency("foo").?.features.items[0]);
-    try std.testing.expectEqualStrings("extra", m.findDependency("bar").?.features.items[0]);
+    try testing.expectEqual(2, m.feature_names.items.len);
+    try testing.expectEqualStrings("std", m.default_features.items[0]);
+    try testing.expectEqualStrings("dep:foo", m.featureEnables("std")[0]);
+    try testing.expectEqualStrings("std", m.findDependency("foo").?.features.items[0]);
+    try testing.expectEqualStrings("extra", m.findDependency("bar").?.features.items[0]);
 }
 
 test "Cargo.lock package versions and multiline dependency edges" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var lock = try parseCargoLock(gpa,
         \\version = 4
         \\[[package]]
@@ -298,17 +314,17 @@ test "Cargo.lock package versions and multiline dependency edges" {
         \\]
     );
     defer lock.deinit(gpa);
-    try std.testing.expectEqual(2, lock.packages.items.len);
+    try testing.expectEqual(2, lock.packages.items.len);
     const pkg = lock.findPackage("foo", "2.").?;
-    try std.testing.expectEqualStrings("registry+example", pkg.source.?);
-    try std.testing.expectEqualStrings("abc", pkg.checksum.?);
-    try std.testing.expectEqualStrings("foo 1.0.2", pkg.dependencies.items[0]);
-    try std.testing.expectEqualStrings("bar", pkg.dependencies.items[1]);
-    try std.testing.expect(lock.findPackage("foo", "3") == null);
+    try testing.expectEqualStrings("registry+example", pkg.source.?);
+    try testing.expectEqualStrings("abc", pkg.checksum.?);
+    try testing.expectEqualStrings("foo 1.0.2", pkg.dependencies.items[0]);
+    try testing.expectEqualStrings("bar", pkg.dependencies.items[1]);
+    try testing.expect(lock.findPackage("foo", "3") == null);
 }
 
 test "manifest workspace inheritance, escapes and dependency defaults" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var m = try parse(gpa,
         \\[package]
         \\version.workspace = true
@@ -324,19 +340,19 @@ test "manifest workspace inheritance, escapes and dependency defaults" {
         \\default-features = false
     );
     defer m.deinit(gpa);
-    try std.testing.expect(m.package.inherits.contains(.version));
-    try std.testing.expectEqualStrings("1.2", m.workspace_package.version);
-    try std.testing.expectEqualStrings("\"\\\n\r\t\x08\x0cé😀", m.package.description);
-    try std.testing.expectEqualStrings("a/b", m.workspace_exclude.items[0]);
-    try std.testing.expectEqualStrings("a\\n", m.workspace_exclude.items[1]);
+    try testing.expect(m.package.inherits.contains(.version));
+    try testing.expectEqualStrings("1.2", m.workspace_package.version);
+    try testing.expectEqualStrings("\"\\\n\r\t\x08\x0cé😀", m.package.description);
+    try testing.expectEqualStrings("a/b", m.workspace_exclude.items[0]);
+    try testing.expectEqualStrings("a\\n", m.workspace_exclude.items[1]);
     for ([_][]const u8{ "foo", "bar", "baz" }) |name| {
-        try std.testing.expect(!m.findDependency(name).?.default_features);
+        try testing.expect(!m.findDependency(name).?.default_features);
     }
-    try std.testing.expectError(error.InvalidEscape, parse(gpa, "[package]\nname = \"\\uD800\""));
+    try testing.expectError(error.InvalidEscape, parse(gpa, "[package]\nname = \"\\uD800\""));
 }
 
 test "lock lookup respects version component boundaries and decoded values" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var lock = try parseCargoLock(gpa,
         \\[[package]]
         \\name = "a"
@@ -349,9 +365,9 @@ test "lock lookup respects version component boundaries and decoded values" {
         \\version = "1.2.9"
     );
     defer lock.deinit(gpa);
-    try std.testing.expectEqualStrings("1.20.0", lock.findPackage("a", "1").?.version);
-    try std.testing.expectEqualStrings("1.2.9", lock.findPackage("a", "^ 1.2").?.version);
-    try std.testing.expect(!matchesVersionPrefix("20.0.0", "2."));
-    try std.testing.expect(!matchesVersionPrefix("1.0.20", "1.0.2"));
-    try std.testing.expect(matchesVersionPrefix("1.0.2+build", "=1.0.2"));
+    try testing.expectEqualStrings("1.20.0", lock.findPackage("a", "1").?.version);
+    try testing.expectEqualStrings("1.2.9", lock.findPackage("a", "^ 1.2").?.version);
+    try testing.expect(!matchesVersionPrefix("20.0.0", "2."));
+    try testing.expect(!matchesVersionPrefix("1.0.20", "1.0.2"));
+    try testing.expect(matchesVersionPrefix("1.0.2+build", "=1.0.2"));
 }

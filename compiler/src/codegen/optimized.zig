@@ -34,7 +34,13 @@ pub const Session = struct {
     fn open(context: *anyopaque, index: usize, m: *const ssa.Module, callees: ssa.CalleeFacts, layout: bool) !void {
         const s = of(context);
         std.debug.assert(s.round == null);
-        s.round = .{ .arena = .init(std.heap.smp_allocator), .store = undefined, .callees = callees, .layout = layout, .module = m };
+        s.round = .{
+            .arena = .init(std.heap.smp_allocator),
+            .store = undefined,
+            .callees = callees,
+            .layout = layout,
+            .module = m,
+        };
         errdefer s.deinit();
         const r = &s.round.?;
         r.store = try .openPack(r.arena.allocator(), s.io, s.home, s.options, s.target, s.cpu, m, index);
@@ -66,7 +72,9 @@ const Round = struct {
         input.name = "";
         digest.add(&h, input);
         digest.add(&h, c.layout);
-        for (f.insts.items(.op), 0..) |op, id| if (op == .str_ptr or op == .global_addr) digest.add(&h, c.module.constant(f.insts.get(id)));
+        for (f.insts.items(.op), 0..) |op, id| {
+            if (op == .str_ptr or op == .global_addr) digest.add(&h, c.module.constant(f.insts.get(id)));
+        }
         if (c.store.options.goal == .speed) {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
                 if (op != .call) continue;

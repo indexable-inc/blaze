@@ -13,6 +13,7 @@ const A = std.mem.Allocator;
 const F = ssa.Function;
 const Block = ssa.BlockId;
 const NONE = ssa.NONE;
+const mem = std.mem;
 
 /// Loops inside each other need one round each, from the inside.
 const rounds = 4;
@@ -20,7 +21,8 @@ const rounds = 4;
 /// Whether a look at the graph may pay. A loop without a phi is of no interest.
 pub fn candidate(f: F) bool {
     if (f.blocks.items.len < 3 or f.insts.len > cost.flow_insts) return false;
-    return std.mem.findScalar(ssa.Op, f.insts.items(.op), .jump) != null and std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi) != null;
+    return mem.findScalar(ssa.Op, f.insts.items(.op), .jump) != null and
+        mem.findScalar(ssa.Op, f.insts.items(.op), .phi) != null;
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
@@ -55,7 +57,7 @@ fn round(a: A, f: *F, s: A) !bool {
         for (ways.items) |w| {
             const other = f.terminator(w.over);
             const near = [_]Block{ w.over, w.from, other.rhs, other.aux };
-            if (std.mem.findAny(Block, &near, &.{ top, back, end.rhs, end.aux }) != null) break;
+            if (mem.findAny(Block, &near, &.{ top, back, end.rhs, end.aux }) != null) break;
         } else try ways.append(s, .{ .from = back, .over = top, .to = NONE });
         if (ways.items.len == cost.rotated_loops) break;
     }
@@ -106,11 +108,13 @@ fn leaves(f: *const F, s: A, inside: Bitset, top: Block, back: Block) !bool {
     if (!inside.get(back)) try todo.append(s, back);
     inside.set(back);
     // Each block goes in once.
-    while (todo.pop()) |b| for (f.predsOf(b)) |from| {
-        if (inside.get(from)) continue;
-        inside.set(from);
-        try todo.append(s, from);
-    };
+    while (todo.pop()) |b| {
+        for (f.predsOf(b)) |from| {
+            if (inside.get(from)) continue;
+            inside.set(from);
+            try todo.append(s, from);
+        }
+    }
     const end = f.terminator(top);
     return inside.get(end.rhs) != inside.get(end.aux);
 }
@@ -145,7 +149,7 @@ test "a turn of a loop that asks at its top takes one branch" {
     try ssa.validateFunc(a, &f, null);
     // The question before the first turn, the turns, and the end.
     try t.expectEqual(3, f.blocks.items.len);
-    try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .jump));
+    try t.expectEqual(null, mem.findScalar(ssa.Op, f.insts.items(.op), .jump));
     const turn = f.terminator(1);
     try t.expect(turn.op == .branch and turn.rhs == 1 and turn.aux == 2);
     try t.expect(!try run(a, &f, a));

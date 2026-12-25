@@ -31,13 +31,18 @@ test "native samples count slid call graph frames once and reject stale reports"
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const map = "blaze-macho-v1 abababababababababababababababab 4030 4000 4010 4020\nblaze-samples-v1 arm 1\n-\tf\n-\tg\n-\th\n";
+    const map =
+        "blaze-macho-v1 abababababababababababababababab 4030 4000 4010 4020\nblaze-samples-v1 arm 1\n-\tf\n-\tg\n-\th\n";
     const images = "\nBinary Images:\n  0x100000 - 0x110000 +app (0) <ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB> /app\n";
-    const report = "Call graph:\n    7 Thread_42\n    + 7 ??? (in app)  [0x104000]\n    + ! 4 g  (in app) + 0,4,...  [0x104010,0x104014,...]\n    + : 3 f  (in app) + 8  [0x104008]\n    + | 1 start [0x104030]\nTotal number in stack:\n  4 g [0x104010]" ++ images;
+    const report =
+        "Call graph:\n    7 Thread_42\n    + 7 ??? (in app)  [0x104000]\n    + ! 4 g  (in app) + 0,4,...  [0x104010,0x104014,...]\n    + : 3 f  (in app) + 8  [0x104008]\n    + | 1 start [0x104030]\nTotal number in stack:\n  4 g [0x104010]" ++ images;
     try t.expectEqualStrings("blaze-samples-v1 arm 1\n10\tf\n4\tg\n0\th\n", try convert(a, map, report));
     try t.expectError(error.ProfileImageMismatch, convert(a, map, "Call graph:\nBinary Images:\n"));
     try t.expectError(error.NoProgramSamples, convert(a, map, "Call graph:\n  1 other [0x1]" ++ images));
-    try t.expectError(error.Overflow, convert(a, map, "Call graph:\n  18446744073709551615 f [0x104000]\n  1 f [0x104000]" ++ images));
+    try t.expectError(
+        error.Overflow,
+        convert(a, map, "Call graph:\n  18446744073709551615 f [0x104000]\n  1 f [0x104000]" ++ images),
+    );
 }
 
 test "native samples skip empty function ranges without losing their symbol rows" {
@@ -56,7 +61,10 @@ test "native samples skip empty function ranges without losing their symbol rows
         \\Binary Images:
         \\  0x100000 - 0x110000 +app (0) <ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB> /app
     ;
-    try t.expectEqualStrings("blaze-samples-v1 arm 1\n-\ta\n5\tb\n-\tc\n4\td\n0\te\n-\tf\n", try convert(a, prefix ++ "4000 4000 4010 4010 4020 4030" ++ rows, report));
+    try t.expectEqualStrings(
+        "blaze-samples-v1 arm 1\n-\ta\n5\tb\n-\tc\n4\td\n0\te\n-\tf\n",
+        try convert(a, prefix ++ "4000 4000 4010 4010 4020 4030" ++ rows, report),
+    );
     try t.expectError(error.InvalidMap, convert(a, prefix ++ "4000 4010 4000 4010 4020 4030" ++ rows, report));
     try t.expectError(error.InvalidMap, convert(a, prefix ++ "4000 4000 4010 4010 4020 4034" ++ rows, report));
     try t.expectError(error.InvalidMap, convert(a, prefix ++ "4030 4030 4030 4030 4030 4030" ++ rows, report));

@@ -8,6 +8,7 @@ const jit = @import("../jit.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 const IrType = ssa.IrType;
+const math = std.math;
 
 test "JIT acquire/release, atomic RMW and CAS under contention" {
     const allocator = testing.allocator;
@@ -55,7 +56,10 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
     }
     _ = try opt.optimizeModule(allocator, &mod);
     try ssa.validateModule(allocator, &mod);
-    const order = [_]ssa.Op{ .atomic_store, .atomic_load, .atomic_rmw_xchg, .atomic_rmw_sub, .atomic_fence, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_load };
+    const order = [_]ssa.Op{
+        .atomic_store,  .atomic_load,    .atomic_rmw_xchg, .atomic_rmw_sub, .atomic_fence, .atomic_rmw_and,
+        .atomic_rmw_or, .atomic_rmw_xor, .atomic_load,
+    };
     for (mod.functions.items[2..]) |*func| {
         var next: usize = 0;
         for (func.insts.items(.op)) |op| {
@@ -75,6 +79,7 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
     const Worker = struct {
         const Add = *const fn (u64) callconv(.c) u64;
         const Cas = *const fn (u64, u64) callconv(.c) u64;
+
         fn run(add: Add, cas: Cas, addr: u64) void {
             for (0..10000) |_| {
                 var expected = add(addr) + 1;
@@ -101,8 +106,8 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
         }
     }
     try testing.expectEqual(@as(u64, 80000), counter);
-    for ([_]u64{ 0xff, 0xffff_ffff, std.math.maxInt(u64) }, 2..) |mask, id| {
-        counter = std.math.maxInt(u64);
+    for ([_]u64{ 0xff, 0xffff_ffff, math.maxInt(u64) }, 2..) |mask, id| {
+        counter = math.maxInt(u64);
         try testing.expectEqual(@as(u64, 91 + 0x3a), try arena.call1(@intCast(id), addr));
         try testing.expectEqual(~mask | 0x3a, counter);
     }
@@ -372,7 +377,7 @@ test "3. Live MAP_JIT execution: grep-matcher ByteSet 256-bit stack bitset + mem
     try testing.expectEqual(@as(u64, 12), try arena.call1(3, 'r'));
     try testing.expectEqual(@as(u64, 0), try arena.call1(3, 'h'));
     try testing.expectEqual(@as(u64, 19), try arena.call1(3, '\n'));
-    try testing.expectEqual(std.math.maxInt(u64), try arena.call1(3, 'Q'));
+    try testing.expectEqual(math.maxInt(u64), try arena.call1(3, 'Q'));
 }
 
 test "native loop spills cold outer values but keeps the hot recurrence in registers" {
@@ -496,50 +501,68 @@ test "a comparison with a small constant on either side takes one instruction an
     const limits = [_]u64{ 0, 1, 9, 4095, 4096 };
     var mod: Module = .{};
     defer mod.deinit(allocator);
-    for (ops) |op| for (limits) |limit| for ([_]bool{ false, true }) |first| for ([_]bool{ false, true }) |branches| {
-        var b = try SsaBuilder.init(allocator, "compare", &.{.u64}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const x = try b.param(0);
-        const c = try b.constU64(limit);
-        const answer = if (first) try b.cmp(op, c, x) else try b.cmp(op, x, c);
-        if (branches) {
-            const yes = try b.createBlock();
-            const no = try b.createBlock();
-            try b.branch(answer, yes, no);
-            b.switchToBlock(yes);
-            try b.ret(try b.constU64(1));
-            b.switchToBlock(no);
-            try b.ret(try b.constU64(0));
-        } else try b.ret(answer);
-        _ = try mod.addFunction(allocator, try b.finish());
-    };
+    for (ops) |op| {
+        for (limits) |limit| {
+            for ([_]bool{ false, true }) |first| {
+                for ([_]bool{ false, true }) |branches| {
+                    var b = try SsaBuilder.init(allocator, "compare", &.{.u64}, .u64);
+                    defer b.deinit();
+                    b.switchToBlock(try b.createBlock());
+                    const x = try b.param(0);
+                    const c = try b.constU64(limit);
+                    const answer = if (first) try b.cmp(op, c, x) else try b.cmp(op, x, c);
+                    if (branches) {
+                        const yes = try b.createBlock();
+                        const no = try b.createBlock();
+                        try b.branch(answer, yes, no);
+                        b.switchToBlock(yes);
+                        try b.ret(try b.constU64(1));
+                        b.switchToBlock(no);
+                        try b.ret(try b.constU64(0));
+                    } else try b.ret(answer);
+                    _ = try mod.addFunction(allocator, try b.finish());
+                }
+            }
+        }
+    }
     var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
     // subs xzr, xN, #limit
     var immediate: usize = 0;
-    for (compiled.words.items[0..compiled.code_words]) |w| immediate += @intFromBool(w & 0xFF80001F == 0xF100001F and w >> 10 & 4095 == 9);
+    for (compiled.words.items[0..compiled.code_words]) |w| {
+        immediate += @intFromBool(w & 0xFF80001F == 0xF100001F and w >> 10 & 4095 == 9);
+    }
     try testing.expectEqual(ops.len * 4, immediate);
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
     var next: u32 = 0;
-    for (ops) |op| for (limits) |limit| for ([_]bool{ false, true }) |first| for ([_]bool{ false, true }) |_| {
-        const run = try arena.getFn(*const fn (u64) callconv(.c) u64, next);
-        next += 1;
-        for ([_]u64{ 0, 1, 2, 8, 9, 10, 4094, 4095, 4096, 4097, 1 << 63, (1 << 63) - 1, std.math.maxInt(u64) }) |x| {
-            const l = if (first) limit else x;
-            const r = if (first) x else limit;
-            const says = switch (op) {
-                .cmp_eq => l == r,
-                .cmp_ne => l != r,
-                .cmp_lt => @as(i64, @bitCast(l)) < @as(i64, @bitCast(r)),
-                .cmp_le => @as(i64, @bitCast(l)) <= @as(i64, @bitCast(r)),
-                .cmp_ult => l < r,
-                .cmp_ule => l <= r,
-                else => unreachable,
-            };
-            try testing.expectEqual(@intFromBool(says), run(x));
+    for (ops) |op| {
+        for (limits) |limit| {
+            for ([_]bool{ false, true }) |first| {
+                for ([_]bool{ false, true }) |_| {
+                    const run = try arena.getFn(*const fn (u64) callconv(.c) u64, next);
+                    next += 1;
+                    for ([_]u64{
+                        0,       1,             2,                8,    9,
+                        10,      4094,          4095,             4096, 4097,
+                        1 << 63, (1 << 63) - 1, math.maxInt(u64),
+                    }) |x| {
+                        const l = if (first) limit else x;
+                        const r = if (first) x else limit;
+                        const says = switch (op) {
+                            .cmp_eq => l == r,
+                            .cmp_ne => l != r,
+                            .cmp_lt => @as(i64, @bitCast(l)) < @as(i64, @bitCast(r)),
+                            .cmp_le => @as(i64, @bitCast(l)) <= @as(i64, @bitCast(r)),
+                            .cmp_ult => l < r,
+                            .cmp_ule => l <= r,
+                            else => unreachable,
+                        };
+                        try testing.expectEqual(@intFromBool(says), run(x));
+                    }
+                }
+            }
         }
-    };
+    }
 }

@@ -1,6 +1,6 @@
-//! The outputs of build scripts and the programs of macro crates that a plan needs. A program that stops is made and run
-//! once, confined, and every later command reads what it left. What published packages need is kept with their sources
-//! in the corpus, all else in ~/.blaze/store/host.
+//! The outputs of build scripts and the programs of macro crates that a plan needs. A program that stops is made and
+//! run once, confined, and every later command reads what it left. What published packages need is kept with their
+//! sources in the corpus, all else in ~/.blaze/store/host.
 const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const host = @import("../rust/host/mod.zig");
@@ -14,15 +14,14 @@ const isPublished = replay.isPublished;
 const homes = replay.homes;
 const expanders = replay.expanders;
 const host_program = @import("host_program.zig");
-const commands = @import("commands.zig");
 const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
-const Options = @import("../rust/package/mod.zig").Options;
-const machine = @import("../rust/package/mod.zig").machine;
+const Options = package.Options;
+const machine = package.machine;
 const now = @import("../accel/platform.zig").now;
 const processor = @import("../accel/platform.zig").processor;
-const Unit = @import("../rust/package/mod.zig").Unit;
+const Unit = package.Unit;
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -30,6 +29,10 @@ const path = std.fs.path;
 
 /// Why a script has no output, or a macro crate no program.
 pub const Refusal = host.images.Refusal;
+const package = @import("../rust/package/mod.zig");
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 /// A script with an output: `unit` while its plan is at hand, and then whether a system library is missing for it, so
 /// that its output is for checking only.
@@ -39,9 +42,13 @@ pub const Ran = struct { unit: ?usize, checking: bool = false };
 fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
     const called = try a.alloc(bool, units.len);
     @memset(called, false);
-    for (units, needed) |unit, wanted| if (wanted) for (unit.dependencies) |dep| {
-        if (units[dep.unit].target.kind == .proc_macro) called[dep.unit] = true;
-    };
+    for (units, needed) |unit, wanted| {
+        if (wanted) {
+            for (unit.dependencies) |dep| {
+                if (units[dep.unit].target.kind == .proc_macro) called[dep.unit] = true;
+            }
+        }
+    }
     return called;
 }
 
@@ -78,23 +85,36 @@ const Making = struct {
         return Io.Dir.cwd().realPathFileAlloc(m.io, dir, m.a);
     }
 
-    /// What the last command for `what` read, a directory or a name of ours. Two that share a file read more, not wrong.
+    /// What the last command for `what` read, a directory or a name of ours. Two that share a file read more, not
+    /// wrong.
     fn knownOf(a: A, io: Io, home: S, what: S) !*host.known.Known {
         var name: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(what, &name, .{});
         const known = try a.create(host.known.Known);
-        known.* = try .open(a, io, try std.fmt.allocPrint(a, "{s}/.blaze/store/hashes-1/{x:0>3}", .{ home, std.mem.readInt(u16, name[0..2], .little) % (1 << 12) }));
+        known.* = try .open(
+            a,
+            io,
+            try fmt.allocPrint(a, "{s}/.blaze/store/hashes-1/{x:0>3}", .{
+                home,
+                mem.readInt(u16, name[0..2], .little) % (1 << 12),
+            }),
+        );
         return known;
     }
 
     /// The store in `dir`, whose tools are those that this program came with. Null when it came with none.
     fn install(m: *const Making, dir: S, published: ?host.images.Store) !?host.images.Store {
-        const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
+        const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{
+            .truncate = false,
+            .lock = .exclusive,
+        });
         defer guard.close(m.io);
         const parts = try tools(m.a, m.io, m.home, published, m.w) orelse return null;
         const native = try host_program.Compiler.digest(m.a);
         if (try host.images.Store.open(m.a, m.io, dir)) |store| {
-            if (store.native != null and std.mem.eql(u8, &store.native.?, &native) and try parts.same(m.a, store)) return store;
+            if (store.native != null and mem.eql(u8, &store.native.?, &native) and try parts.same(m.a, store)) {
+                return store;
+            }
         }
         var store = (try host.images.Builder.install(m.a, m.io, dir, parts)).store;
         store.native = native;
@@ -103,7 +123,10 @@ const Making = struct {
 
     /// Lets readers use `store`, unless another command did it first.
     fn commit(m: *const Making, store: host.images.Store) !void {
-        const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ store.home, "lock" }), .{ .truncate = false, .lock = .exclusive });
+        const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ store.home, "lock" }), .{
+            .truncate = false,
+            .lock = .exclusive,
+        });
         defer guard.close(m.io);
         try store.commit(m.a);
     }
@@ -126,9 +149,11 @@ const Making = struct {
 /// tells it which outputs stay.
 fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
     var result = store;
-    if (store.native) |last| if (!std.mem.eql(u8, &last, &native)) {
-        result.earlier = last;
-    };
+    if (store.native) |last| {
+        if (!mem.eql(u8, &last, &native)) {
+            result.earlier = last;
+        }
+    }
     result.native = native;
     return result;
 }
@@ -201,7 +226,9 @@ pub const Command = struct {
 
             pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
                 const id = before.keys[index];
-                if (isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, id, before.outputs);
+                if (isPublished(s.store, s.base, units[index])) {
+                    return s.store.image(s.a, units, index, id, before.outputs);
+                }
                 const own = s.own orelse return null;
                 var result = try own.store.image(s.a, units, index, id, before.outputs) orelse return null;
                 result.place = try own.ofImage(s.a);
@@ -209,7 +236,10 @@ pub const Command = struct {
             }
 
             pub fn answers(s: @This(), units: []const Unit, index: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {
-                const store = if (isPublished(s.store, s.base, units[index])) s.store else (s.own orelse return null).store;
+                const store = if (isPublished(s.store, s.base, units[index]))
+                    s.store
+                else
+                    (s.own orelse return null).store;
                 return store.answers(s.a, asks);
             }
 
@@ -220,8 +250,15 @@ pub const Command = struct {
                 return err;
             }
         };
-        const known = try Making.knownOf(self.making.a, self.making.io, self.making.home, if (plan.printed) |p| p.dir else "");
-        if (path.dirname(self.published.store.home)) |corpus| known.published = try path.join(self.making.a, &.{ corpus, "src" });
+        const known = try Making.knownOf(
+            self.making.a,
+            self.making.io,
+            self.making.home,
+            if (plan.printed) |p| p.dir else "",
+        );
+        if (path.dirname(self.published.store.home)) |corpus| {
+            known.published = try path.join(self.making.a, &.{ corpus, "src" });
+        }
         self.published.store.known = known;
         self.published.cache.known = known;
         self.published.cache.script_inputs = self.script_inputs;
@@ -232,31 +269,42 @@ pub const Command = struct {
             r.dir.close(r.io);
             self.published.cache.reruns = null;
         };
-        var found = try self.published.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.published.store, .own = self.own, .base = base, .units = plan.units, .w = self.making.w });
+        var found = try self.published.cache.collect(a, plan.units, plan.needed, Supply{
+            .a = a,
+            .store = self.published.store,
+            .own = self.own,
+            .base = base,
+            .units = plan.units,
+            .w = self.making.w,
+        });
         const published = self.published.place();
         const making = self.making;
         var why: []const S = &.{};
         const called = try calledMacros(a, plan.units, plan.needed);
-        if (self.stored_macros) for (called, plan.units) |*yes, unit| {
-            yes.* = yes.* and !isPublished(self.published.store, base, unit);
-        };
+        if (self.stored_macros) {
+            for (called, plan.units) |*yes, unit| {
+                yes.* = yes.* and !isPublished(self.published.store, base, unit);
+            }
+        }
         if (try self.lacks(a, plan, called, found, base)) {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
             } else false;
-            if (mine) if (try making.install(try making.directory(), self.published.store)) |made| {
-                var store = made;
-                store.known = self.published.store.known;
-                if (self.own) |old| old.close();
-                self.own = try .open(making.a, store);
-            };
+            if (mine) {
+                if (try making.install(try making.directory(), self.published.store)) |made| {
+                    var store = made;
+                    store.known = self.published.store.known;
+                    if (self.own) |old| old.close();
+                    self.own = try .open(making.a, store);
+                }
+            }
             const probes: Place = try .open(a, self.published.store);
             defer probes.close();
             const live = try making.open(probes, if (mine) self.own else null);
             defer making.cache.store.?.close(making.io);
             live.library = making.library orelse blk: {
                 const lib = try making.a.create(library.Library);
-                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .own, making.workers);
+                lib.* = try .load(making.a, heap.smp_allocator, making.io, .own, making.workers);
                 making.library = lib;
                 making.loaded = lib;
                 break :blk lib;
@@ -268,7 +316,12 @@ pub const Command = struct {
             making.cache.hashes = self.published.cache.hashes;
             making.cache.script_inputs = self.script_inputs;
             found = try live.replay(a, plan.units, plan.needed, called);
-            if (making.cache.executions != 0) try making.w.print("  ran {d} build script{s}\n", .{ making.cache.executions, if (making.cache.executions == 1) "" else "s" });
+            if (making.cache.executions != 0) {
+                try making.w.print("  ran {d} build script{s}\n", .{
+                    making.cache.executions,
+                    if (making.cache.executions == 1) "" else "s",
+                });
+            }
             why = live.why;
             if (mine) try making.commit(self.own.?.store);
         }
@@ -278,13 +331,23 @@ pub const Command = struct {
         try known.keep();
     }
 
-    fn lacks(self: *const Command, a: A, plan: *const session.Plan, called: []const bool, found: host.Cache.Collected, base: S) !bool {
+    fn lacks(
+        self: *const Command,
+        a: A,
+        plan: *const session.Plan,
+        called: []const bool,
+        found: host.Cache.Collected,
+        base: S,
+    ) !bool {
         for (plan.units, plan.needed, 0..) |unit, needed, i| {
             if (!needed) continue;
             if (unit.build_script) |script| if (found.outputs[script] == null) return true;
             if (!called[i]) continue;
             const id = found.macros[i] orelse return true;
-            const store = if (isPublished(self.published.store, base, unit)) self.published.store else (self.own orelse return true).store;
+            const store = if (isPublished(self.published.store, base, unit))
+                self.published.store
+            else
+                (self.own orelse return true).store;
             if (try store.macrosOf(a, id) == null) return true;
         }
         return false;
@@ -330,22 +393,55 @@ pub const Live = struct {
     base: S,
     workers: ?*pool.WorkPool,
     library: ?*const library.Library = null,
-    of_library: Arena = .init(std.heap.smp_allocator),
+    of_library: Arena = .init(heap.smp_allocator),
     /// Of the library's own scripts. None while those run.
     outputs: []const ?host.Output = &.{},
     /// Whether the library has `outputs`, so that a source can be checked.
     probes: bool = false,
     /// By the other systems that `prepare` met.
-    others: std.StringArrayHashMapUnmanaged(struct { outputs: []const ?host.Output, library: ?*const library.Library = null }) = .empty,
+    others: std.StringArrayHashMapUnmanaged(struct {
+        outputs: []const ?host.Output,
+        library: ?*const library.Library = null,
+    }) = .empty,
 
     /// `cache` runs what is missing. `prober` answers what a script asks `rustc`. `by` names this program, whose
     /// refusals to compile a script are its own.
-    pub fn open(l: *Live, keep: A, io: Io, published: Place, own: ?Place, cache: *host.Cache, prober: *const Prober, by: [32]u8, w: *Io.Writer, compiles_macros: bool, workers: ?*pool.WorkPool) !void {
+    pub fn open(
+        l: *Live,
+        keep: A,
+        io: Io,
+        published: Place,
+        own: ?Place,
+        cache: *host.Cache,
+        prober: *const Prober,
+        by: [32]u8,
+        w: *Io.Writer,
+        compiles_macros: bool,
+        workers: ?*pool.WorkPool,
+    ) !void {
         // The library and the unpacked crates never change under a finished path.
         cache.immutable = true;
-        l.* = .{ .a = keep, .keep = keep, .io = io, .w = w, .published = published, .own = own, .cache = cache, .base = try session.pinned(keep), .compiles_macros = compiles_macros, .workers = workers, .by = by };
+        l.* = .{
+            .a = keep,
+            .keep = keep,
+            .io = io,
+            .w = w,
+            .published = published,
+            .own = own,
+            .cache = cache,
+            .base = try session.pinned(keep),
+            .compiles_macros = compiles_macros,
+            .workers = workers,
+            .by = by,
+        };
         cache.runner.probes = prober.records(published.probes);
-        for ([_]?Place{ published, own }) |place| if (place) |p| for ([_]S{ "locks", "refused" }) |name| try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ p.store.home, name }));
+        for ([_]?Place{ published, own }) |place| {
+            if (place) |p| {
+                for ([_]S{ "locks", "refused" }) |name| {
+                    try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ p.store.home, name }));
+                }
+            }
+        }
     }
 
     pub fn at(l: *const Live, unit: Unit) Place {
@@ -358,7 +454,12 @@ pub const Live = struct {
 
     fn refusedBefore(l: *Live, index: usize, id: [32]u8) !bool {
         const r = l.refusals.get(id) orelse blk: {
-            const text = Io.Dir.cwd().readFileAlloc(l.io, try l.refusalFile(index, id), l.keep, .limited(1 << 20)) catch |err| switch (err) {
+            const text = Io.Dir.cwd().readFileAlloc(
+                l.io,
+                try l.refusalFile(index, id),
+                l.keep,
+                .limited(1 << 20),
+            ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
             };
@@ -372,7 +473,7 @@ pub const Live = struct {
 
     /// This compiler refuses the same program again, so it is not asked again.
     fn refusalFile(l: *const Live, index: usize, id: [32]u8) !S {
-        const name = try std.fmt.allocPrint(l.a, "{x}-{x}", .{ &id, l.by[0..8] });
+        const name = try fmt.allocPrint(l.a, "{x}-{x}", .{ &id, l.by[0..8] });
         return path.join(l.a, &.{ l.at(l.units[index]).store.home, "refused", name });
     }
 
@@ -383,7 +484,7 @@ pub const Live = struct {
     }
 
     fn lock(l: *Live, unit: Unit, id: [32]u8) !Io.File {
-        const file = try path.join(l.a, &.{ l.at(unit).store.home, "locks", &std.fmt.bytesToHex(id, .lower) });
+        const file = try path.join(l.a, &.{ l.at(unit).store.home, "locks", &fmt.bytesToHex(id, .lower) });
         return Io.Dir.cwd().createFile(l.io, file, .{ .truncate = false, .lock = .exclusive });
     }
 
@@ -395,7 +496,7 @@ pub const Live = struct {
     pub fn probed(context: *anyopaque, target: S) !?*const library.Library {
         const l: *Live = @ptrCast(@alignCast(context));
         if (!l.probes) return null;
-        if (std.mem.eql(u8, target, machine)) {
+        if (mem.eql(u8, target, machine)) {
             if (l.library == null) l.library = try l.load(.own, l.outputs);
             return l.library;
         }
@@ -437,16 +538,35 @@ pub const Live = struct {
         if (!try l.begin(units, index, asks)) return null;
         const store = l.at(units[index]).store;
         const seed = before.keys[index];
-        if (try store.answers(l.a, asks)) |given| if (try store.compiled(l.a, host.Cache.with(seed, given)) != null) return given;
-        const given = (try l.compile(units, index, asks, seed, before.macros, before.outputs, try l.script(units[index]))).?;
+        if (try store.answers(l.a, asks)) |given| {
+            if (try store.compiled(l.a, host.Cache.with(seed, given)) != null) return given;
+        }
+        const given = (try l.compile(
+            units,
+            index,
+            asks,
+            seed,
+            before.macros,
+            before.outputs,
+            try l.script(units[index]),
+        )).?;
         try store.answered(l.a, asks, given);
         return given;
     }
 
-    /// Compiles unit `index` as program `id`: a script, or the program that runs the macros of a macro crate. What this compiler cannot build is refused by its causes. `crates` are the keys of the macro crates.
-    /// With `seed`, `id` is what a script asks its macros: the program gets the key that has their answers, which are
-    /// returned.
-    fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, seed: ?[32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S) !?[32]u8 {
+    /// Compiles unit `index` as program `id`: a script, or the program that runs the macros of a macro crate. What this
+    /// compiler cannot build is refused by its causes. `crates` are the keys of the macro crates. With `seed`, `id` is
+    /// what a script asks its macros: the program gets the key that has their answers, which are returned.
+    fn compile(
+        l: *Live,
+        units: []const Unit,
+        index: usize,
+        id: [32]u8,
+        seed: ?[32]u8,
+        crates: []const ?[32]u8,
+        outputs: []const ?host.Output,
+        name: S,
+    ) !?[32]u8 {
         const place = l.at(units[index]);
         const store = place.store;
         const plan = try session.Plan.init(l.a, units, &.{index});
@@ -454,9 +574,11 @@ pub const Live = struct {
         for (needed_crates, plan.needed, 0..) |*to, needed, i| {
             to.* = if (needed and i < crates.len) crates[i] else null;
             // A macro crate that has no program is a named gap of the crate that calls it.
-            if (i != index and to.* != null and (units[index].target.kind != .proc_macro or l.compiles_macros)) try l.macros(units, i, crates, outputs);
+            if (i != index and to.* != null and (units[index].target.kind != .proc_macro or l.compiles_macros)) {
+                try l.macros(units, i, crates, outputs);
+            }
         }
-        var arena: Arena = .init(std.heap.smp_allocator);
+        var arena: Arena = .init(heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
         if (l.library == null) l.library = try l.load(.own, l.outputs);
@@ -476,9 +598,18 @@ pub const Live = struct {
         };
         const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, &given);
         const to = try path.join(a, &.{ dir, "new" });
-        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = try homes(a, l.published, l.own), .workers = l.workers };
+        const compiler: host_program.Compiler = .{
+            .io = l.io,
+            .library = l.library.?,
+            .code = store.home,
+            .stored = try homes(a, l.published, l.own),
+            .workers = l.workers,
+        };
         // The compiler reads real paths.
-        var seen: files.Reader.Seen = .{ .a = a, .dir = try Io.Dir.cwd().realPathFileAlloc(l.io, units[index].package.dir, a) };
+        var seen: files.Reader.Seen = .{
+            .a = a,
+            .dir = try Io.Dir.cwd().realPathFileAlloc(l.io, units[index].package.dir, a),
+        };
         var made = id;
         const why = if (seed) |key| script: {
             const front = try compiler.resolved(a, units, index, outputs, stored, &seen);
@@ -491,11 +622,18 @@ pub const Live = struct {
         } else try compiler.compile(a, units, index, outputs, stored, &seen, to);
         if (why) |text| {
             var line = Io.Writer.Allocating.init(l.a);
-            for (try host_program.causes(a, text), 0..) |cause, i| try line.writer.print("{s}{f}", .{ if (i == 0) "" else "; ", cause });
+            for (try host_program.causes(a, text), 0..) |cause, i| {
+                try line.writer.print("{s}{f}", .{ if (i == 0) "" else "; ", cause });
+            }
             l.diagnostic = line.written();
             return error.HostProgramDoesNotCompile;
         }
-        if (units[index].target.kind == .build and seed == null) try Io.Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "sources" }), .data = try std.mem.join(a, "\n", seen.files.keys()) });
+        if (units[index].target.kind == .build and seed == null) {
+            try Io.Dir.cwd().writeFile(l.io, .{
+                .sub_path = try path.join(a, &.{ dir, "sources" }),
+                .data = try mem.join(a, "\n", seen.files.keys()),
+            });
+        }
         try (host.images.Builder{ .store = store }).adopt(a, made, store.native.?, to);
         l.compiled += 1;
         try l.w.print("  {s} in {d:.1} s\n", .{ name, @as(f64, @floatFromInt(now() - start)) / 1e9 });
@@ -504,7 +642,13 @@ pub const Live = struct {
     }
 
     /// Makes the program that runs the macros of unit `index`, unless this run refused it before.
-    fn macros(l: *Live, units: []const Unit, index: usize, crates: []const ?[32]u8, outputs: []const ?host.Output) anyerror!void {
+    fn macros(
+        l: *Live,
+        units: []const Unit,
+        index: usize,
+        crates: []const ?[32]u8,
+        outputs: []const ?host.Output,
+    ) anyerror!void {
         const store = l.at(units[index]).store;
         const id = host.images.macroProgram(crates[index].?);
         const guard = try l.lock(units[index], id);
@@ -512,7 +656,7 @@ pub const Live = struct {
         if (try store.ours(l.a, id, store.native.?) != null) return;
         if (try l.refusedBefore(index, id)) return;
         const unit = units[index];
-        const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ unit.package.name, unit.package.version });
+        const name = try fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ unit.package.name, unit.package.version });
         l.diagnostic = "";
         _ = l.compile(units, index, id, null, crates, outputs, name) catch |err| return l.stopped(index, id, name, err);
     }
@@ -529,17 +673,23 @@ pub const Live = struct {
         var plan = try library.plan(a, l.io, l.base, options);
         plan.scripts = outputs;
         const lib = try a.create(library.Library);
-        lib.* = try .build(a, std.heap.smp_allocator, l.io, plan, &.{ l.base, l.published.store.home }, l.workers);
-        _ = try lib.index(a, std.heap.smp_allocator, if (l.workers) |p| @intCast(p.threadCount()) else 1);
+        lib.* = try .build(a, heap.smp_allocator, l.io, plan, &.{ l.base, l.published.store.home }, l.workers);
+        _ = try lib.index(a, heap.smp_allocator, if (l.workers) |p| @intCast(p.threadCount()) else 1);
         return lib;
     }
 
     fn script(l: *Live, unit: Unit) !S {
-        return std.fmt.allocPrint(l.keep, "{s}-{s}", .{ unit.package.name, unit.package.version });
+        return fmt.allocPrint(l.keep, "{s}-{s}", .{ unit.package.name, unit.package.version });
     }
 
     /// Runs the scripts that `targets` need and makes the programs of the macro crates in `programs`.
-    pub fn replay(l: *Live, a: A, units: []const Unit, targets: []const bool, programs: []const bool) !host.Cache.Collected {
+    pub fn replay(
+        l: *Live,
+        a: A,
+        units: []const Unit,
+        targets: []const bool,
+        programs: []const bool,
+    ) !host.Cache.Collected {
         l.a = a;
         l.units = units;
         l.why = try a.alloc(S, units.len);
@@ -547,28 +697,41 @@ pub const Live = struct {
         defer l.release();
         const found = try l.cache.collect(a, units, targets, l);
         l.release();
-        for (l.ran.keys(), l.ran.values()) |id, *r| if (r.unit) |i| {
-            if (l.cache.reruns) |reruns| if (found.outputs[i]) |output| {
-                const name = try path.join(a, &.{ try l.at(units[i]).store.of(a, id), "sources" });
-                // Without it nobody knows what the program is made of.
-                if (Io.Dir.cwd().readFileAlloc(l.io, name, a, .limited(16 << 20))) |text| {
-                    var list: std.ArrayList(S) = .empty;
-                    var lines = std.mem.tokenizeScalar(u8, text, '\n');
-                    while (lines.next()) |line| try list.append(a, line);
-                    try reruns.keep(a, i, units[i], list.items, output.ordered);
-                } else |err| if (err != error.FileNotFound) return err;
-            };
-            r.* = .{ .unit = null, .checking = if (found.outputs[i]) |o| o.without.len != 0 else false };
-        };
-        for (found.macros, programs, 0..) |key, wanted, i| if (wanted and key != null) try l.macros(units, i, found.macros, found.outputs);
+        for (l.ran.keys(), l.ran.values()) |id, *r| {
+            if (r.unit) |i| {
+                if (l.cache.reruns) |reruns| {
+                    if (found.outputs[i]) |output| {
+                        const name = try path.join(a, &.{ try l.at(units[i]).store.of(a, id), "sources" });
+                        // Without it nobody knows what the program is made of.
+                        if (Io.Dir.cwd().readFileAlloc(l.io, name, a, .limited(16 << 20))) |text| {
+                            var list: std.ArrayList(S) = .empty;
+                            var lines = mem.tokenizeScalar(u8, text, '\n');
+                            while (lines.next()) |line| try list.append(a, line);
+                            try reruns.keep(a, i, units[i], list.items, output.ordered);
+                        } else |err| if (err != error.FileNotFound) return err;
+                    }
+                }
+                r.* = .{ .unit = null, .checking = if (found.outputs[i]) |o| o.without.len != 0 else false };
+            }
+        }
+        for (found.macros, programs, 0..) |key, wanted, i| {
+            if (wanted and key != null) try l.macros(units, i, found.macros, found.outputs);
+        }
         for (try host.Cache.required(a, units, targets), units, found.outputs, l.why) |need, unit, output, *why| {
-            if (need and unit.target.kind == .build and output == null and why.len == 0) why.* = "a script or a macro crate that it needs was refused";
+            if (need and unit.target.kind == .build and output == null and why.len == 0) {
+                why.* = "a script or a macro crate that it needs was refused";
+            }
         }
         return found;
     }
 
     fn refuse(l: *Live, index: usize, id: [32]u8, name: S, err: anyerror, detail: S) !void {
-        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try host.causes.gist(l.keep, detail) };
+        const r: Refusal = .{
+            .id = try fmt.allocPrint(l.keep, "{x}", .{&id}),
+            .script = name,
+            .err = @errorName(err),
+            .detail = try host.causes.gist(l.keep, detail),
+        };
         try l.refusals.put(l.keep, id, r);
         // For readers, who do not run anything.
         try l.meet(index, id, r);
@@ -603,7 +766,7 @@ pub const Live = struct {
     /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of
     /// this machine all the same.
     pub fn prepare(l: *Live, target: S) !void {
-        if (std.mem.eql(u8, target, machine) or l.others.contains(target)) return;
+        if (mem.eql(u8, target, machine) or l.others.contains(target)) return;
         const name = try l.keep.dupe(u8, target);
         const outputs = try l.libraryScriptsFor(.to(name));
         try l.others.put(l.keep, name, .{ .outputs = outputs });
@@ -611,7 +774,12 @@ pub const Live = struct {
 
     fn libraryScriptsFor(l: *Live, options: Options) ![]const ?host.Output {
         const plan = try library.plan(l.keep, l.io, l.base, options);
-        return (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
+        return (try l.replay(
+            l.keep,
+            plan.units,
+            plan.needed,
+            try calledMacros(l.keep, plan.units, plan.needed),
+        )).outputs;
     }
 };
 
@@ -634,7 +802,7 @@ test "rust.check only a macro crate that is called needs a program" {
 
 test "rust.check a refused compile is remembered by this compiler, and nothing that may pass next time is" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -645,7 +813,21 @@ test "rust.check a refused compile is remembered by this compiler, and nothing t
     unit.package.dir = "/app";
     var why = [_]S{""};
     var cache: host.Cache = undefined;
-    const fresh: Live = .{ .a = a, .keep = a, .io = t.io, .w = undefined, .published = .{ .store = store, .records = undefined, .probes = undefined }, .own = null, .cache = &cache, .by = @splat(1), .units = &.{unit}, .why = &why, .compiles_macros = true, .base = "/library", .workers = null };
+    const fresh: Live = .{
+        .a = a,
+        .keep = a,
+        .io = t.io,
+        .w = undefined,
+        .published = .{ .store = store, .records = undefined, .probes = undefined },
+        .own = null,
+        .cache = &cache,
+        .by = @splat(1),
+        .units = &.{unit},
+        .why = &why,
+        .compiles_macros = true,
+        .base = "/library",
+        .workers = null,
+    };
     var live = fresh;
     try live.refuse(0, @splat(7), "app-1.0.0", error.HostProgramDoesNotCompile, "a cause");
     try live.refuse(0, @splat(8), "app-1.0.0", error.HostScriptTimeout, "");

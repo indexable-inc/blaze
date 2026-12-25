@@ -4,6 +4,8 @@ const std = @import("std");
 const Piece = @import("../merge/mod.zig").Piece;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ascii = std.ascii;
+const mem = std.mem;
 
 const Block = struct {
     start: usize,
@@ -15,7 +17,7 @@ const Block = struct {
 };
 
 fn starts(s: S, prefix: S) bool {
-    return std.mem.startsWith(u8, s, prefix);
+    return mem.startsWith(u8, s, prefix);
 }
 
 fn run(s: S) usize {
@@ -28,7 +30,7 @@ fn cell(s: S) ?S {
     const v = if (starts(s, "|")) s[1..] else s;
     var escaped = false;
     for (v, 0..) |c, i| {
-        if (!escaped and c == '|') return std.mem.trim(u8, v[0..i], " \t");
+        if (!escaped and c == '|') return mem.trim(u8, v[0..i], " \t");
         escaped = !escaped and c == '\\';
     }
     return null;
@@ -37,12 +39,12 @@ fn cell(s: S) ?S {
 fn link(s: S) ?S {
     if (s.len < 3) return null;
     var marker: usize = 0;
-    while (marker < s.len and std.ascii.isDigit(s[marker])) marker += 1;
-    if (marker > 9 or marker + 1 >= s.len or !std.ascii.isWhitespace(s[marker + 1])) return null;
+    while (marker < s.len and ascii.isDigit(s[marker])) marker += 1;
+    if (marker > 9 or marker + 1 >= s.len or !ascii.isWhitespace(s[marker + 1])) return null;
     const markers: S = if (marker == 0) "-*+" else ".)";
-    if (std.mem.findScalar(u8, markers, s[marker]) == null) return null;
-    const sep = std.mem.find(u8, s, "](") orelse return null;
-    if (std.mem.findScalar(u8, s[2..sep], '[') == null) return null;
+    if (mem.findScalar(u8, markers, s[marker]) == null) return null;
+    const sep = mem.find(u8, s, "](") orelse return null;
+    if (mem.findScalar(u8, s[2..sep], '[') == null) return null;
     const target = s[sep + 2 ..];
     var depth: usize = 0;
     for (target, 0..) |c, i| {
@@ -64,15 +66,15 @@ fn scan(a: A, text: S) ![]const Block {
     var table = false;
     while (pos < text.len) {
         const content = pos;
-        const stop = std.mem.findScalarPos(u8, text, pos, '\n') orelse text.len;
+        const stop = mem.findScalarPos(u8, text, pos, '\n') orelse text.len;
         const raw = text[pos..stop];
-        const line = std.mem.trim(u8, raw, " \t\r");
+        const line = mem.trim(u8, raw, " \t\r");
         pos = if (stop < text.len) stop + 1 else stop;
         var block: Block = .{ .start = start, .content = content, .end = pos };
         if (fence.len != 0) {
             if (starts(line, fence) and run(line) == line.len) fence = "";
         } else if (comment or starts(line, "<!--")) {
-            comment = std.mem.find(u8, line, "-->") == null;
+            comment = mem.find(u8, line, "-->") == null;
             continue;
         } else if (line.len == 0) {
             table = false;
@@ -81,16 +83,16 @@ fn scan(a: A, text: S) ![]const Block {
             fence = line[0..run(line)];
             table = false;
         } else {
-            const next = text[pos..][0 .. std.mem.findScalar(u8, text[pos..], '\n') orelse text.len - pos];
-            const separator = cell(std.mem.trim(u8, next, " \t\r")) orelse "";
+            const next = text[pos..][0 .. mem.findScalar(u8, text[pos..], '\n') orelse text.len - pos];
+            const separator = cell(mem.trim(u8, next, " \t\r")) orelse "";
             const first = cell(line);
             table = first != null and (table or starts(line, "|") or
-                (separator.len != 0 and std.mem.trim(u8, separator, ":-").len == 0));
+                (separator.len != 0 and mem.trim(u8, separator, ":-").len == 0));
             const hashes = run(line);
-            if (line[0] == '#' and hashes <= 6 and hashes < line.len and std.ascii.isWhitespace(line[hashes])) {
+            if (line[0] == '#' and hashes <= 6 and hashes < line.len and ascii.isWhitespace(line[hashes])) {
                 block.kind = "section";
                 block.level = hashes;
-                block.key = std.mem.trimStart(u8, line[hashes..], " \t");
+                block.key = mem.trimStart(u8, line[hashes..], " \t");
                 table = false;
             } else if (table) {
                 block.kind = "row";
@@ -102,7 +104,9 @@ fn scan(a: A, text: S) ![]const Block {
         }
         if (block.key.len == 0 and blocks.items.len > 0) {
             const prev = &blocks.items[blocks.items.len - 1];
-            if (prev.key.len == 0 or (std.mem.eql(u8, prev.kind, "link") and content == start and raw.len > 0 and std.ascii.isWhitespace(raw[0]))) {
+            if (prev.key.len == 0 or
+                (mem.eql(u8, prev.kind, "link") and content == start and raw.len > 0 and ascii.isWhitespace(raw[0])))
+            {
                 prev.end = pos;
                 start = pos;
                 continue;
@@ -128,7 +132,10 @@ const Reader = struct {
             const b = r.blocks[r.i];
             if (b.level != 0 and b.level <= level) break;
             r.i += 1;
-            var child: Piece = if (b.level == 0) .{ .text = r.text[b.start..b.end] } else try r.section(b.level, b.start, b.end);
+            var child: Piece = if (b.level == 0)
+                .{ .text = r.text[b.start..b.end] }
+            else
+                try r.section(b.level, b.start, b.end);
             child.kind = b.kind;
             child.key = b.key;
             child.docs = r.text[b.start..b.content];

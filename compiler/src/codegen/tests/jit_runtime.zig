@@ -8,6 +8,9 @@ const jit = @import("../jit.zig");
 const macho = @import("../macho.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
+const math = std.math;
+const mem = std.mem;
+const posix = std.posix;
 
 test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SVC #0x80 write + exit 42" {
     try fixture.requireAppleSilicon();
@@ -21,7 +24,8 @@ test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SV
     const hay_off = try mod.addRodata(allocator, hay);
     const ok_off = try mod.addRodata(allocator, ok_msg);
 
-    // Fn 0 (`main`): runs memchr(hay, 'r', hay.len); if == 12 writes "BLAZE_OK\n" via SVC #0x80 (SYS_write = 4) and exits 42 via SVC #0x80 (SYS_exit = 1).
+    // Fn 0 (`main`): runs memchr(hay, 'r', hay.len); if == 12 writes "BLAZE_OK\n" via SVC #0x80 (SYS_write = 4) and
+    // exits 42 via SVC #0x80 (SYS_exit = 1).
     {
         var b = try SsaBuilder.init(allocator, "main", &.{}, .u64);
         defer b.deinit();
@@ -65,7 +69,13 @@ test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SV
     try verifySignedChild(&compiled, 0, "blaze_macho_live_test", "BLAZE_OK\n", 42);
 }
 
-fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptime name: []const u8, stdout: []const u8, code: u8) !void {
+fn verifySignedChild(
+    compiled: *aarch64.CompiledModule,
+    entry: ssa.FnId,
+    comptime name: []const u8,
+    stdout: []const u8,
+    code: u8,
+) !void {
     const allocator = testing.allocator;
     const io = testing.io;
     const out_path = "/tmp/" ++ name;
@@ -127,7 +137,7 @@ test "native mixed vector reductions retain independent result widths" {
     for ([_][4]u32{ @splat(0xffff_ffff), .{ 0x1234_5678, 0x8000_0000, 11, 0x00ff_aa55 } }) |words| {
         var actual: [4]u64 = undefined;
         var expected: [4]u64 = @splat(0);
-        for (std.mem.asBytes(&words)) |byte| expected[1] += byte;
+        for (mem.asBytes(&words)) |byte| expected[1] += byte;
         expected[0] = expected[1] & 255;
         for (words) |word| {
             expected[2] += word;
@@ -155,17 +165,22 @@ test "MAP_JIT typed vector load survives overwriting both source lanes" {
     _ = try mod.addFunction(testing.allocator, try b.finish());
     var arena = try fixture.load(&mod);
     defer arena.deinit();
-    var input = [2]u64{ std.math.maxInt(u64), 21 };
+    var input = [2]u64{ math.maxInt(u64), 21 };
     var output: [2]u64 = @splat(0);
     try testing.expectEqual(@as(u64, 42), try arena.call2(0, @intFromPtr(&input), @intFromPtr(&output)));
     try testing.expectEqual([2]u64{ 0, 0 }, input);
-    try testing.expectEqual([2]u64{ std.math.maxInt(u64) - 1, 42 }, output);
+    try testing.expectEqual([2]u64{ math.maxInt(u64) - 1, 42 }, output);
 }
 
 test "MAP_JIT signed and unsigned high products, carry and borrow on runtime operands" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);
-    inline for (.{ SsaBuilder.umulh, SsaBuilder.addsC, SsaBuilder.subsB, SsaBuilder.smulh }, .{ "high", "carry", "borrow", "signed_high" }) |emit, name| {
+    inline for (.{
+        SsaBuilder.umulh,
+        SsaBuilder.addsC,
+        SsaBuilder.subsB,
+        SsaBuilder.smulh,
+    }, .{ "high", "carry", "borrow", "signed_high" }) |emit, name| {
         var b = try fixture.builder(name, &.{ .u64, .u64 });
         defer b.deinit();
         const a = try b.param(0);
@@ -175,7 +190,7 @@ test "MAP_JIT signed and unsigned high products, carry and borrow on runtime ope
     }
     var arena = try fixture.load(&mod);
     defer arena.deinit();
-    const max = std.math.maxInt(u64);
+    const max = math.maxInt(u64);
     try testing.expectEqual(@as(u64, 1 << 62), try arena.call2(0, 1 << 63, 1 << 63));
     try testing.expectEqual(@as(u64, max - 1), try arena.call2(0, max, max));
     try testing.expectEqual(@as(u64, 1), try arena.call2(1, max, 1));
@@ -193,7 +208,7 @@ test "MAP_JIT Darwin close(-1) returns negative EBADF" {
     defer mod.deinit(testing.allocator);
     var b = try fixture.builder("close_invalid", &.{});
     defer b.deinit();
-    const fd = try b.constU64(std.math.maxInt(u64));
+    const fd = try b.constU64(math.maxInt(u64));
     try b.ret(try b.syscall(6, &.{fd}));
     const id = try mod.addFunction(testing.allocator, try b.finish());
     var arena = try fixture.load(&mod);
@@ -353,7 +368,7 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
 
     var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
-    try testing.expectEqual(@as(usize, 2), std.mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
+    try testing.expectEqual(@as(usize, 2), mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
@@ -363,7 +378,7 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
     @memset(storage, 'a');
     const bytes = storage[1..];
     const key = 0xDEAD_BEEF_0000_0100 | 'z';
-    const absent = std.math.maxInt(usize);
+    const absent = math.maxInt(usize);
     for (0..4097) |n| {
         bytes[n] = 'z';
         try testing.expectEqual(@as(usize, absent), scan(bytes.ptr, key, n));
@@ -423,24 +438,24 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !void {
     var len: usize = 0;
     while (len < buf.len) {
         const n = std.c.read(pipe[0], buf[len..].ptr, buf.len - len);
-        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n < 0 and posix.errno(n) == .INTR) continue;
         if (n <= 0) break;
         len += @intCast(n);
     }
     var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) if (std.posix.errno(-1) != .INTR) return error.WaitFailed;
+    while (std.c.waitpid(pid, &status, 0) < 0) if (posix.errno(-1) != .INTR) return error.WaitFailed;
     const trace = buf[0..len];
     errdefer std.debug.print("{s}", .{trace});
     const sig = status & 127;
-    try testing.expect(sig == @backingInt(std.posix.SIG.SEGV) or sig == @backingInt(std.posix.SIG.BUS));
-    try testing.expect(std.mem.startsWith(u8, trace, "blaze crash: SIG"));
-    try testing.expect(std.mem.find(u8, trace, " at 0x") != null);
-    try testing.expect(std.mem.find(u8, trace, "\n  #0 0x") != null);
-    try testing.expect(std.mem.find(u8, trace, "trigger_fault +0x") != null);
+    try testing.expect(sig == @backingInt(posix.SIG.SEGV) or sig == @backingInt(posix.SIG.BUS));
+    try testing.expect(mem.startsWith(u8, trace, "blaze crash: SIG"));
+    try testing.expect(mem.find(u8, trace, " at 0x") != null);
+    try testing.expect(mem.find(u8, trace, "\n  #0 0x") != null);
+    try testing.expect(mem.find(u8, trace, "trigger_fault +0x") != null);
 }
 
 /// Returns the address of the global at `offset` in x0.
-fn globalAddressImage(a: std.mem.Allocator, offset: u32) !aarch64.CompiledModule {
+fn globalAddressImage(a: mem.Allocator, offset: u32) !aarch64.CompiledModule {
     var code: aarch64.CompiledModule = .{};
     errdefer code.deinit(a);
     // The two words of the address, then RET.
@@ -467,8 +482,8 @@ test "backend Mach-O grows __bss by pages and rejects out-of-range ADRP" {
     defer code.deinit(a);
     const image = try macho.emitExecutable(a, &code, 0, "globals");
     defer a.free(image);
-    const section = std.mem.find(u8, image, "__bss") orelse return error.MissingBss;
-    try testing.expectEqual(32768, std.mem.readInt(u64, image[section + 40 ..][0..8], .little));
+    const section = mem.find(u8, image, "__bss") orelse return error.MissingBss;
+    try testing.expectEqual(32768, mem.readInt(u64, image[section + 40 ..][0..8], .little));
     code.global_patches.items[0].target = .{ .global = 0xffff_fff0 };
     try testing.expectError(error.AdrpOutOfRange, macho.emitExecutable(a, &code, 0, "globals"));
 }
@@ -505,12 +520,14 @@ test "saved images and lazy JITs build the thread locals of their own process" {
             // Running it put no address into what is saved.
             try testing.expectEqualSlices(u8, bytes, try images.encode(a, loaded));
         }
-        if (alignment == 8) for (0..bytes.len) |end| {
-            if (images.decode(a, bytes[0..end])) |_| return error.TruncationAccepted else |err| switch (err) {
-                error.EndOfStream, error.Corrupt => {},
-                else => return err,
+        if (alignment == 8) {
+            for (0..bytes.len) |end| {
+                if (images.decode(a, bytes[0..end])) |_| return error.TruncationAccepted else |err| switch (err) {
+                    error.EndOfStream, error.Corrupt => {},
+                    else => return err,
+                }
             }
-        };
+        }
         for (0..4) |k| {
             var wrong = image;
             const threads = &wrong.compiled.threads;

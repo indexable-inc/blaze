@@ -6,12 +6,19 @@ const system = @import("../fast/system_libraries.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
+const mem = std.mem;
 
 /// Folders in which every loader looks, and which a confined program can read (`confined.zig`).
 fn folders(machine: elf.EM) []const S {
     return switch (machine) {
-        .X86_64 => &.{ "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64", "/lib", "/usr/lib" },
-        else => &.{ "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/lib64", "/usr/lib64", "/lib", "/usr/lib" },
+        .X86_64 => &.{
+            "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64",
+            "/usr/lib64",            "/lib",                      "/usr/lib",
+        },
+        else => &.{
+            "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/lib64",
+            "/usr/lib64",             "/lib",                       "/usr/lib",
+        },
     };
 }
 
@@ -37,14 +44,14 @@ fn needs(a: A, bytes: S) !?struct { machine: elf.EM, libraries: []const *const s
         if (word(dynamic, 2 * i) != elf.DT_NEEDED) continue;
         const from = std.math.cast(usize, at +| word(dynamic, 2 * i + 1)) orelse return null;
         if (from >= bytes.len) return null;
-        const file = bytes[from .. std.mem.findScalarPos(u8, bytes, from, 0) orelse return null];
+        const file = bytes[from .. mem.findScalarPos(u8, bytes, from, 0) orelse return null];
         if (system.ofFile(file)) |l| try out.append(a, l);
     }
     return .{ .machine = header.machine, .libraries = out.items };
 }
 
 fn word(bytes: S, index: usize) u64 {
-    return std.mem.readInt(u64, bytes[8 * index ..][0..8], .little);
+    return mem.readInt(u64, bytes[8 * index ..][0..8], .little);
 }
 
 fn slice(bytes: S, at: u64, len: u64) ?S {
@@ -56,15 +63,21 @@ fn slice(bytes: S, at: u64, len: u64) ?S {
 fn absent(a: A, io: Io, root: S, bytes: S, more: ?S) !?*const system.Library {
     const need = try needs(a, bytes) orelse return null;
     if (need.libraries.len == 0) return null;
-    // The loader's own list has folders that only one system knows. It names files by their path and ends each with a zero.
-    const list = Io.Dir.cwd().readFileAlloc(io, try std.mem.concat(a, u8, &.{ root, "/etc/ld.so.cache" }), a, .limited(64 << 20)) catch |err| switch (err) {
+    // The loader's own list has folders that only one system knows. It names files by their path and ends each with a
+    // zero.
+    const list = Io.Dir.cwd().readFileAlloc(
+        io,
+        try mem.concat(a, u8, &.{ root, "/etc/ld.so.cache" }),
+        a,
+        .limited(64 << 20),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => "",
     };
     next: for (need.libraries) |l| {
-        if (std.mem.find(u8, list, try std.fmt.allocPrint(a, "/{s}\x00", .{l.file})) != null) continue;
+        if (mem.find(u8, list, try std.fmt.allocPrint(a, "/{s}\x00", .{l.file})) != null) continue;
         for (folders(need.machine)) |dir| if (try there(a, io, &.{ root, dir, "/", l.file })) continue :next;
-        var each = std.mem.tokenizeAny(u8, more orelse "", ":;");
+        var each = mem.tokenizeAny(u8, more orelse "", ":;");
         while (each.next()) |dir| if (try there(a, io, &.{ dir, "/", l.file })) continue :next;
         return l;
     }
@@ -73,7 +86,8 @@ fn absent(a: A, io: Io, root: S, bytes: S, more: ?S) !?*const system.Library {
 
 fn there(a: A, io: Io, parts: []const S) !bool {
     // One that cannot be looked at is the loader's to judge.
-    Io.Dir.cwd().access(io, try std.mem.concat(a, u8, parts), .{}) catch |err| return err != error.FileNotFound and err != error.NotDir;
+    Io.Dir.cwd().access(io, try mem.concat(a, u8, parts), .{}) catch |err|
+        return err != error.FileNotFound and err != error.NotDir;
     return true;
 }
 
@@ -89,7 +103,10 @@ pub fn refused(a: A, io: Io, file: S, w: *Io.Writer) !bool {
 }
 
 fn say(w: *Io.Writer, program: S, l: *const system.Library) !void {
-    try w.print("not run: `{s}` needs {s} of the library {s}, which this system does not have. Install the package of your system that has this file\n", .{ program, l.file, l.name });
+    try w.print(
+        "not run: `{s}` needs {s} of the library {s}, which this system does not have. Install the package of your system that has this file\n",
+        .{ program, l.file, l.name },
+    );
 }
 
 test "project.loaded a program that needs a missing library is refused by its name" {
@@ -103,7 +120,11 @@ test "project.loaded a program that needs a missing library is refused by its na
     const elf64 = @import("../codegen/elf64.zig");
     const code: [16]u8 = @splat(0);
     for (std.enums.values(elf64.Machine), [_]S{ "usr/lib/x86_64-linux-gnu", "usr/lib64" }) |machine, dir| {
-        const bytes = try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{ "exit", "snd_pcm_open", "libudev.so.1!udev_new" }, .libraries = &.{ "libasound.so.2", "libGL.so.1" } });
+        const bytes = try elf64.emitLinkedElf(a, machine, .{
+            .code = &code,
+            .extern_syms = &.{ "exit", "snd_pcm_open", "libudev.so.1!udev_new" },
+            .libraries = &.{ "libasound.so.2", "libGL.so.1" },
+        });
         const need = (try needs(a, bytes)).?;
         try t.expectEqual(2, need.libraries.len);
         try t.expectEqualStrings("alsa", (try absent(a, t.io, root, bytes, null)).?.name);
@@ -116,15 +137,30 @@ test "project.loaded a program that needs a missing library is refused by its na
         try tmp.dir.writeFile(t.io, .{ .sub_path = "own/libudev.so.1", .data = "" });
         try t.expectEqual(null, try absent(a, t.io, root, bytes, own));
         try tmp.dir.createDirPath(t.io, "etc");
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/ld.so.cache", .data = "libudev.so.1\x00/opt/x/libudev.so.1\x00" });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "etc/ld.so.cache",
+            .data = "libudev.so.1\x00/opt/x/libudev.so.1\x00",
+        });
         try t.expectEqual(null, try absent(a, t.io, root, bytes, null));
         try tmp.dir.deleteTree(t.io, "etc");
         // Every program without such a library starts, and so does what is no image of ours.
-        try t.expectEqual(null, try absent(a, t.io, root, try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{"exit"} }), null));
+        try t.expectEqual(
+            null,
+            try absent(
+                a,
+                t.io,
+                root,
+                try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{"exit"} }),
+                null,
+            ),
+        );
         for ([_]usize{ 0, 63, 200, bytes.len / 2 }) |len| _ = try absent(a, t.io, root, bytes[0..len], null);
         try t.expectEqual(null, try absent(a, t.io, root, "#!/bin/sh\n", null));
     }
     var said: Io.Writer.Allocating = .init(a);
     try say(&said.writer, "player", system.linked("asound").?);
-    try t.expectEqualStrings("not run: `player` needs libasound.so.2 of the library alsa, which this system does not have. Install the package of your system that has this file\n", said.written());
+    try t.expectEqualStrings(
+        "not run: `player` needs libasound.so.2 of the library alsa, which this system does not have. Install the package of your system that has this file\n",
+        said.written(),
+    );
 }

@@ -35,7 +35,8 @@ pub fn toolchain(d: *Dev) !S {
     const home = d.env.get("RUSTUP_HOME") orelse try d.path(&.{ d.home, ".rustup" });
     const all = try d.path(&.{ home, "toolchains" });
     missing: {
-        var dir = std.Io.Dir.cwd().openDir(d.io, all, .{ .iterate = true }) catch |err| if (err == error.FileNotFound) break :missing else return err;
+        var dir = std.Io.Dir.cwd().openDir(d.io, all, .{ .iterate = true }) catch |err|
+            if (err == error.FileNotFound) break :missing else return err;
         defer dir.close(d.io);
         var it = dir.iterate();
         while (try it.next(d.io)) |entry| {

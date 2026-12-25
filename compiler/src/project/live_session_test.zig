@@ -7,6 +7,7 @@ const t = std.testing;
 const S = []const u8;
 const events = @import("events.zig");
 const Sample = events.Sample;
+const c = std.c;
 
 fn number(comptime n: S) Sample {
     return .{ .Number = n };
@@ -48,7 +49,7 @@ const Trial = struct {
         if (!supported) return;
         // Large functions of the library are not walked to the end.
         @import("../rust/flow/drops/audit.zig").allow(.states);
-        while (s.images.pop()) |handle| std.debug.assert(std.c.dlclose(handle) == 0);
+        while (s.images.pop()) |handle| std.debug.assert(c.dlclose(handle) == 0);
         s.session.deinit();
         s.arena.deinit();
         s.tmp.cleanup();
@@ -71,12 +72,12 @@ const Trial = struct {
         const a = s.arena.allocator();
         const path = try a.dupeSentinel(u8, next.path, 0);
         try s.images.ensureUnusedCapacity(a, 1);
-        const handle = std.c.dlopen(path.ptr, .{ .NOW = true, .LOCAL = true }) orelse {
-            std.debug.print("{s}\n", .{std.c.dlerror() orelse "no reason"});
+        const handle = c.dlopen(path.ptr, .{ .NOW = true, .LOCAL = true }) orelse {
+            std.debug.print("{s}\n", .{c.dlerror() orelse "no reason"});
             return error.LibraryOpenFailed;
         };
         s.images.appendAssumeCapacity(handle);
-        const entry: Entry = @ptrCast(@alignCast(std.c.dlsym(handle, "cell") orelse return error.MissingCellEntry));
+        const entry: Entry = @ptrCast(@alignCast(c.dlsym(handle, "cell") orelse return error.MissingCellEntry));
         const first = s.slots.items.len;
         s.shown = null;
         const Wire = struct { id: u32, size: usize, alignment: usize };

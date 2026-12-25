@@ -9,6 +9,11 @@ const mains = @import("mains.zig");
 const slot = @import("slot.zig");
 const Dev = r.Dev;
 const S = []const u8;
+const Io = std.Io;
+const c = std.c;
+const fmt = std.fmt;
+const fs = std.fs;
+const mem = std.mem;
 
 pub const usage =
     \\dev fast test FILTER...       the edit loop on a Mac, 4 s: run the tests whose name contains a filter (`gate`: all)
@@ -30,8 +35,8 @@ pub const usage =
 fn suite(filters: []const S) S {
     var widest: enum { ir, codegen, all } = .ir;
     for (filters) |filter| {
-        if (std.mem.startsWith(u8, filter, "ir.")) continue;
-        widest = if (widest != .all and std.mem.startsWith(u8, filter, "codegen.")) .codegen else .all;
+        if (mem.startsWith(u8, filter, "ir.")) continue;
+        widest = if (widest != .all and mem.startsWith(u8, filter, "codegen.")) .codegen else .all;
     }
     return switch (widest) {
         .ir => "-Mroot=src/ir_tests.zig",
@@ -50,10 +55,10 @@ test suite {
 
 /// Resolve before entering the checkout. A dangling symlink is an existing entry.
 fn output(d: *Dev, name: S) !S {
-    _ = std.Io.Dir.cwd().statFile(d.io, name, .{ .follow_symlinks = false }) catch |err| {
-        if (err != error.FileNotFound or name.len == 0 or std.fs.path.isSep(name[name.len - 1])) return err;
-        const parent = try d.real(std.fs.path.dirname(name) orelse ".");
-        return d.path(&.{ parent, std.fs.path.basename(name) });
+    _ = Io.Dir.cwd().statFile(d.io, name, .{ .follow_symlinks = false }) catch |err| {
+        if (err != error.FileNotFound or name.len == 0 or fs.path.isSep(name[name.len - 1])) return err;
+        const parent = try d.real(fs.path.dirname(name) orelse ".");
+        return d.path(&.{ parent, fs.path.basename(name) });
     };
     return d.real(name);
 }
@@ -71,7 +76,7 @@ test "fast resolves new outputs from the caller and keeps existing symlink targe
     var d: Dev = .{ .a = a, .io = t.io, .env = &env, .root = root, .compiler = "", .home = "" };
     const cwd = try d.real(".");
     const file = try d.path(&.{ root, "new" });
-    const relative = try std.fs.path.relativeAlloc(a, cwd, null, cwd, file);
+    const relative = try fs.path.relativeAlloc(a, cwd, null, cwd, file);
     try t.expectEqualStrings(file, try output(&d, relative));
     try t.expectEqualStrings(file, try output(&d, file));
     try t.expect(!try d.exists(file));
@@ -94,8 +99,18 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const What = enum { @"test", blaze, lab, ladder, steady, random };
     const what = std.meta.stringToEnum(What, args[0]) orelse return error.Usage;
     const rest = args[1..];
-    const fuel = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseUnsigned(u64, rest[0], 10) catch return error.Usage;
-    if (what == .random and fuel == 0 or what == .@"test" and rest.len == 0 or (what == .blaze or what == .lab) and rest.len > 1) return error.Usage;
+    const fuel = if (what != .random)
+        0
+    else if (rest.len == 0)
+        return error.Usage
+    else
+        fmt.parseUnsigned(u64, rest[0], 10) catch return error.Usage;
+    if (what == .random and fuel == 0 or
+        what == .@"test" and rest.len == 0 or
+        (what == .blaze or what == .lab) and rest.len > 1)
+    {
+        return error.Usage;
+    }
     const out_override: ?S = if ((what == .blaze or what == .lab) and rest.len == 1) try output(d, rest[0]) else null;
     try @import("git.zig").enter(d);
     try mains.wait(d);
@@ -105,7 +120,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try d.env.put("ZIG_LIB_DIR", d.env.get("ZIG_LIB_DIR") orelse try d.path(&.{ d.home, ".local", "zig", "lib" }));
     // Rosetta has AVX2 and FMA, and cpuid says so only when asked.
     try d.env.put("ROSETTA_ADVERTISE_AVX", "1");
-    try std.Io.Dir.cwd().createDirPath(d.io, dir);
+    try Io.Dir.cwd().createDirPath(d.io, dir);
     try leftovers(d);
     if (what == .random and rest.len > 2) return packages(d, fuel, rest[1], rest[2..]);
     const zig = try @import("zig_fast.zig").place(d);
@@ -116,7 +131,10 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const sources = try digests(d);
     // One output per tool and process, so that two runs do not replace each other's program.
     const stays = what == .blaze or what == .lab;
-    const program = if (stays) (out_override orelse try d.fmt("{s}/{t}", .{ dir, what })) else try d.fmt("{s}/{t}.{d}", .{ dir, what, std.c.getpid() });
+    const program = if (stays)
+        (out_override orelse try d.fmt("{s}/{t}", .{ dir, what }))
+    else
+        try d.fmt("{s}/{t}.{d}", .{ dir, what, c.getpid() });
     defer if (!stays) d.discard(program);
     defer if (!stays) d.discard(d.fmt("{s}.dSYM", .{program}) catch @panic("OOM"));
     var build: std.ArrayList(S) = .empty;
@@ -127,11 +145,35 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         .blaze, .lab, .steady => "-Ofast",
     };
     const tests = what == .@"test" or what == .random;
-    const root: S = if (what == .@"test") suite(rest) else if (tests) "-Mroot=src/all_tests.zig" else if (what == .blaze) "-Mroot=src/main.zig" else if (what == .lab) "-Mroot=src/lab_main.zig" else "-Mroot=src/ladder_main.zig";
+    const root: S = if (what == .@"test")
+        suite(rest)
+    else if (tests)
+        "-Mroot=src/all_tests.zig"
+    else if (what == .blaze)
+        "-Mroot=src/main.zig"
+    else if (what == .lab)
+        "-Mroot=src/lab_main.zig"
+    else
+        "-Mroot=src/ladder_main.zig";
     // f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
-    try build.appendSlice(d.a, &.{ zig, if (tests) "test" else "build-exe", "-fno-llvm", "-target", "x86_64-macos", "-mcpu=baseline+f16c", "-lc", "--stack", "268435456", "--cache-dir", ".zig-cache", optimise, "--dep", "sources", root, sources });
+    try build.appendSlice(
+        d.a,
+        &.{
+            zig,           if (tests) "test" else "build-exe", "-fno-llvm",
+            "-target",     "x86_64-macos",                     "-mcpu=baseline+f16c",
+            "-lc",         "--stack",                          "268435456",
+            "--cache-dir", ".zig-cache",                       optimise,
+            "--dep",       "sources",                          root,
+            sources,
+        },
+    );
     const any = "rust.reuse after any";
-    const filters: []const S = if (what == .random) &.{any} else if (what != .@"test" or rest.len == 1 and r.eql(rest[0], "gate")) &.{} else rest;
+    const filters: []const S = if (what == .random)
+        &.{any}
+    else if (what != .@"test" or rest.len == 1 and r.eql(rest[0], "gate"))
+        &.{}
+    else
+        rest;
     for (filters) |filter| try build.appendSlice(d.a, &.{ "--test-filter", filter });
     if (tests) try build.appendSlice(d.a, &.{ "--test-runner", "test_runner.zig", "--test-no-exec" });
     try build.append(d.a, try d.fmt("-femit-bin={s}", .{program}));
@@ -156,9 +198,15 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
             try scored(d, &command, rest);
         },
         .random => {
-            const seed = if (rest.len > 1) std.fmt.parseUnsigned(u64, rest[1], 10) catch return error.Usage else 1;
+            const seed = if (rest.len > 1) fmt.parseUnsigned(u64, rest[1], 10) catch return error.Usage else 1;
             try d.say("{d} edits, seed {d}\n", .{ fuel, seed });
-            try d.run(.{ .argv = &.{ program, "--filter=" ++ any }, .env = &.{ .{ "BLAZE_EDIT_FUEL", try d.fmt("{d}", .{fuel}) }, .{ "BLAZE_SEED", try d.fmt("{d}", .{seed}) } } });
+            try d.run(.{
+                .argv = &.{ program, "--filter=" ++ any },
+                .env = &.{
+                    .{ "BLAZE_EDIT_FUEL", try d.fmt("{d}", .{fuel}) },
+                    .{ "BLAZE_SEED", try d.fmt("{d}", .{seed}) },
+                },
+            });
             return .ok;
         },
     }
@@ -170,24 +218,28 @@ const dir = ".zig-cache/fast";
 
 /// What a killed run left: the name ends in its process.
 fn leftovers(d: *Dev) !void {
-    var all = try std.Io.Dir.cwd().openDir(d.io, dir, .{ .iterate = true });
+    var all = try Io.Dir.cwd().openDir(d.io, dir, .{ .iterate = true });
     defer all.close(d.io);
     var it = all.iterate();
     while (try it.next(d.io)) |entry| {
-        var parts = std.mem.splitScalar(u8, entry.name, '.');
+        var parts = mem.splitScalar(u8, entry.name, '.');
         const name = parts.first();
         for ([_]S{ "test", "ladder", "steady", "random" }) |tool| {
             if (r.eql(name, tool)) break;
         } else continue;
-        const pid = std.fmt.parseInt(std.c.pid_t, parts.next() orelse continue, 10) catch continue;
-        const code = std.c.kill(pid, @fromBackingInt(@intCast(0)));
-        if (code != 0 and std.c.errno(code) == .SRCH) try all.deleteTree(d.io, entry.name);
+        const pid = fmt.parseInt(c.pid_t, parts.next() orelse continue, 10) catch continue;
+        const code = c.kill(pid, @fromBackingInt(@intCast(0)));
+        if (code != 0 and c.errno(code) == .SRCH) try all.deleteTree(d.io, entry.name);
     }
 }
 
 /// Let Zig track transitive imports of the generator, including the Blaze lexer.
 fn digests(d: *Dev) !S {
-    try d.run(.{ .argv = &.{ try slot.real(d), "run", "-Osafe", "sources.zig", "--cache-dir", ".zig-cache", "--", "src", dir ++ "/sources.zig", "0.0.0-dev" } });
+    try d.run(.{ .argv = &.{
+        try slot.real(d),      "run",        "-Osafe", "sources.zig",
+        "--cache-dir",         ".zig-cache", "--",     "src",
+        dir ++ "/sources.zig", "0.0.0-dev",
+    } });
     return "-Msources=" ++ dir ++ "/sources.zig";
 }
 
@@ -201,19 +253,22 @@ fn scored(d: *Dev, command: *std.ArrayList(S), args: []const S) !void {
         if (r.eql(arg, "--score")) score = true;
         if (ownsLedger(arg)) ledger = true;
         if (r.starts(arg, "--jobs=")) jobs = true;
-        if (std.mem.cutPrefix(u8, arg, "--rung=")) |name| rung = name;
+        if (mem.cutPrefix(u8, arg, "--rung=")) |name| rung = name;
     }
     if (!score) return;
     if (!ledger) {
         const mine = try d.fmt("{s}/score.{s}.ledger", .{ dir, rung });
         const shared = try d.path(&.{ d.home, ".blaze", try d.fmt("ladder-300.{s}.ledger", .{rung}) });
-        if (!try d.exists(mine) and try d.exists(shared)) try std.Io.Dir.cwd().copyFile(shared, .cwd(), mine, d.io, .{});
+        if (!try d.exists(mine) and try d.exists(shared)) try Io.Dir.cwd().copyFile(shared, .cwd(), mine, d.io, .{});
         try command.append(d.a, try d.fmt("--ledger={s}", .{mine}));
     }
     if (!jobs) {
         const load = try d.text(.{ .argv = &.{ "/usr/sbin/sysctl", "-n", "vm.loadavg" } });
-        var words = std.mem.tokenizeAny(u8, load, "{ }");
-        const idle = @as(f64, @floatFromInt(try std.Thread.getCpuCount())) - try std.fmt.parseFloat(f64, words.next() orelse return error.UnknownLoad);
+        var words = mem.tokenizeAny(u8, load, "{ }");
+        const idle = @as(f64, @floatFromInt(try std.Thread.getCpuCount())) - try fmt.parseFloat(
+            f64,
+            words.next() orelse return error.UnknownLoad,
+        );
         try command.append(d.a, try d.fmt("--jobs={d}", .{@as(u32, @intFromFloat(std.math.clamp(idle, 4, 12)))}));
     }
 }
@@ -229,20 +284,34 @@ test "fast ladder leaves both verification ledgers to the scorer" {
 }
 
 fn packages(d: *Dev, fuel: u64, first: S, dirs: []const S) !r.Exit {
-    const seed = std.fmt.parseUnsigned(u64, first, 10) catch return error.Usage;
+    const seed = fmt.parseUnsigned(u64, first, 10) catch return error.Usage;
     // These need the optimised ones, which other builds of this checkout replace.
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "ladder-score", "user", "host-scripts" }) });
-    const own = try d.fmt("{s}/random.{d}", .{ dir, std.c.getpid() });
-    try std.Io.Dir.cwd().createDirPath(d.io, own);
+    const own = try d.fmt("{s}/random.{d}", .{ dir, c.getpid() });
+    try Io.Dir.cwd().createDirPath(d.io, own);
     defer d.discard(own);
-    for ([_]S{ "blaze-ladder", "blaze-user", "blaze-host-tool", "blaze-host-worker", "libblaze-host-parents.dylib", "libblaze-macro-host.dylib" }) |name|
-        try std.Io.Dir.cwd().copyFile(try d.path(&.{ "zig-out/bin", name }), .cwd(), try d.path(&.{ own, name }), d.io, .{});
+    for ([_]S{
+        "blaze-ladder",      "blaze-user",                  "blaze-host-tool",
+        "blaze-host-worker", "libblaze-host-parents.dylib", "libblaze-macro-host.dylib",
+    }) |name|
+        try Io.Dir.cwd().copyFile(
+            try d.path(&.{ "zig-out/bin", name }),
+            .cwd(),
+            try d.path(&.{ own, name }),
+            d.io,
+            .{},
+        );
     const ladder = try d.path(&.{ own, "blaze-ladder" });
     const user = try d.path(&.{ own, "blaze-user" });
     var exit: r.Exit = .ok;
     for (dirs) |package| {
         // 1: a difference, which stays on disk. All others end the run.
-        if (try d.runFor(.{ .argv = &.{ ladder, "--edits", user, package, try d.fmt("{d}", .{fuel}), try d.fmt("{d}", .{seed}) } }, &.{ 0, 1 }) == 1) exit = .fail;
+        if (try d.runFor(
+            .{ .argv = &.{ ladder, "--edits", user, package, try d.fmt("{d}", .{fuel}), try d.fmt("{d}", .{seed}) } },
+            &.{ 0, 1 },
+        ) == 1) {
+            exit = .fail;
+        }
     }
     return exit;
 }

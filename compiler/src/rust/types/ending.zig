@@ -50,9 +50,11 @@ pub const Parts = struct {
             } else {
                 const info = try solver.q.adt(k.adt.def);
                 if (info.flags.manually_drop or info.kind == .union_) return row;
-                for (info.variants) |variant| for (variant.fields) |field| {
-                    try p.add(solver, try held(solver, field, k.adt.args), depth, &errors);
-                };
+                for (info.variants) |variant| {
+                    for (variant.fields) |field| {
+                        try p.add(solver, try held(solver, field, k.adt.args), depth, &errors);
+                    }
+                }
             }
         }
         row.errors = errors.items;

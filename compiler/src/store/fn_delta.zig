@@ -3,6 +3,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
+const fmt = std.fmt;
+const mem = std.mem;
 const Hash = [32]u8;
 const Io = std.Io;
 pub const FnEntry = struct { fn_valid: Hash, bytes: Bytes };
@@ -26,6 +28,7 @@ const digest = @import("../cas.zig").hashRaw;
 // copy(start, count), literal(size, bytes), repeat(output_offset, size).
 const Op = enum(u8) { copy, literal, repeat };
 const Source = union(enum) { base: usize, output: usize };
+
 fn copyRun(w: *Io.Writer, start: usize, count: usize) !void {
     if (count == 0) return;
     try w.writeByte(@backingInt(Op.copy));
@@ -107,11 +110,12 @@ pub fn applyDelta(gpa: Allocator, old: []const FnEntry, delta: Delta, expected_r
             },
         }
     }
-    if (output.end != image.len or !std.mem.eql(u8, &digest(image), &expected_root_hash)) return error.DigestMismatch;
+    if (output.end != image.len or !mem.eql(u8, &digest(image), &expected_root_hash)) return error.DigestMismatch;
     return image;
 }
 
 const chunk_size = 64 * 1024;
+
 fn chunks(gpa: Allocator, bytes: Bytes) ![]FnEntry {
     const entries = try gpa.alloc(FnEntry, try std.math.divCeil(usize, bytes.len, chunk_size));
     for (entries, 0..) |*entry, i| {
@@ -121,6 +125,7 @@ fn chunks(gpa: Allocator, bytes: Bytes) ![]FnEntry {
     }
     return entries;
 }
+
 pub fn computeChunkDelta(gpa: Allocator, old: Bytes, new: Bytes) !Delta {
     const base = try chunks(gpa, old);
     defer gpa.free(base);
@@ -128,6 +133,7 @@ pub fn computeChunkDelta(gpa: Allocator, old: Bytes, new: Bytes) !Delta {
     defer gpa.free(target);
     return computeDelta(gpa, base, target);
 }
+
 pub fn applyChunkDelta(gpa: Allocator, old: Bytes, delta: Delta, expected_root_hash: Hash) ![]u8 {
     const base = try chunks(gpa, old);
     defer gpa.free(base);
@@ -138,20 +144,21 @@ pub fn applyChunkDelta(gpa: Allocator, old: Bytes, delta: Delta, expected_root_h
 // one "<64 hex FnValId> <decimal byte count>" per line, including data.
 // Missing sidecars select chunks. Malformed or partial ones are errors.
 const suffix = ".functions";
+
 fn manifest(io: Io, a: Allocator, dir: Io.Dir, path: Bytes, image: Bytes) !?[]const FnEntry {
-    const name = try std.mem.concat(a, u8, &.{ path, suffix });
+    const name = try mem.concat(a, u8, &.{ path, suffix });
     const text = dir.readFileAlloc(io, name, a, .limited(64 << 20)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     var entries: std.ArrayList(FnEntry) = .empty;
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    var lines = mem.tokenizeAny(u8, text, "\r\n");
     var rest = image;
     while (lines.next()) |line| {
         if (line.len < 66 or line[64] != ' ') return error.InvalidManifest;
         var id: Hash = undefined;
-        _ = try std.fmt.hexToBytes(&id, line[0..64]);
-        const size = try std.fmt.parseInt(usize, line[65..], 10);
+        _ = try fmt.hexToBytes(&id, line[0..64]);
+        const size = try fmt.parseInt(usize, line[65..], 10);
         if (size == 0 or size > rest.len) return error.InvalidManifest;
         try entries.append(a, .{ .fn_valid = id, .bytes = rest[0..size] });
         rest = rest[size..];
@@ -171,7 +178,7 @@ pub fn compareDirectories(io: Io, arena: Allocator, old: Bytes, new: Bytes) !Sta
     while (try walker.next(io)) |file| {
         if (file.kind == .directory) continue;
         if (file.kind != .file) return error.UnsupportedFileType;
-        if (std.mem.endsWith(u8, file.path, suffix)) continue;
+        if (mem.endsWith(u8, file.path, suffix)) continue;
         var scratch = std.heap.ArenaAllocator.init(arena);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -200,12 +207,13 @@ pub fn compareDirectories(io: Io, arena: Allocator, old: Bytes, new: Bytes) !Sta
 }
 
 const t = std.testing;
+
 pub fn testFunctions() !void {
     const a = t.allocator;
     var bytes: [1000][128]u8 = @splat(@splat(0));
     var old: [1000]FnEntry = undefined;
     for (&bytes, &old, 0..) |*data, *entry, i| {
-        std.mem.writeInt(u32, data[0..4], @intCast(i), .little);
+        mem.writeInt(u32, data[0..4], @intCast(i), .little);
         entry.* = .{ .bytes = data, .fn_valid = digest(data) };
     }
     var updated = bytes;
@@ -220,7 +228,7 @@ pub fn testFunctions() !void {
     try t.expectEqual(990, delta.stats.reused);
     try t.expectEqual(10, delta.stats.transferred);
     try t.expect(delta.patch.len * 50 < delta.stats.total_bytes);
-    const expected = std.mem.asBytes(&updated);
+    const expected = mem.asBytes(&updated);
     var root = digest(expected);
     const image = try applyDelta(a, &old, delta, root);
     defer a.free(image);
@@ -243,6 +251,7 @@ pub fn testChunks() !void {
     defer a.free(image);
     try t.expectEqualSlices(u8, &new, image);
 }
+
 test "function and chunk patch streams" {
     try testFunctions();
     try testChunks();
@@ -255,10 +264,13 @@ pub fn testDirectories() !void {
     try tmp.dir.createDir(t.io, "new", .default_dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "old/compiler", .data = "one" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "new/compiler", .data = "onetwo" });
-    const one = std.fmt.bytesToHex(digest("one"), .lower);
-    const two = std.fmt.bytesToHex(digest("two"), .lower);
+    const one = fmt.bytesToHex(digest("one"), .lower);
+    const two = fmt.bytesToHex(digest("two"), .lower);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "old/compiler.functions", .data = &(one ++ " 3\n".*) });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "new/compiler.functions", .data = &(one ++ " 3\n".* ++ two ++ " 3\n".*) });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "new/compiler.functions",
+        .data = &(one ++ " 3\n".* ++ two ++ " 3\n".*),
+    });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "new/foreign", .data = "three" });
     const root = ".zig-cache/tmp/" ++ tmp.sub_path;
     const stats = try compareDirectories(t.io, t.allocator, root ++ "/old", root ++ "/new");

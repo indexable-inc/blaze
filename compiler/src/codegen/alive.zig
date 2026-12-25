@@ -1,8 +1,8 @@
 //! Where each value is alive, exact to the half instruction and along the edges of the graph.
 //!
 //! An instruction has two moments. At the first it reads, at the second it writes. Two values can share a register if
-//! they are never alive at the same moment, wherever their blocks stand. 32 instructions are the 64 bits of one word, so
-//! the question is an `and`, and a value that lives long has one word for each 32 instructions.
+//! they are never alive at the same moment, wherever their blocks stand. 32 instructions are the 64 bits of one word,
+//! so the question is an `and`, and a value that lives long has one word for each 32 instructions.
 //!
 //! A phi is written before anything in its block runs, with all the others there, and reads at the very end of the
 //! block before it. A parameter is written before the first instruction, with all the others.
@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const Function = ssa.Function;
 const NONE = ssa.NONE;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const mem = std.mem;
 
 pub const Span = struct {
     /// The moments `64 * chunk` to `64 * chunk + 63`.
@@ -31,7 +33,21 @@ pub fn chunksOf(f: *const Function) usize {
 /// Other instructions may be several in the machine, of which an early one writes and a late one reads.
 fn readsFirst(op: ssa.Op) bool {
     return switch (op) {
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .copy, .call, .call_indirect => true,
+        .add,
+        .sub,
+        .mul,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .lsr,
+        .asr,
+        .ror,
+        .ror32,
+        .copy,
+        .call,
+        .call_indirect,
+        => true,
         else => false,
     };
 }
@@ -70,23 +86,27 @@ pub const Alive = struct {
         @memset(user, NONE);
         const last = try a.alloc(u32, n);
         for (last, 0..) |*x, i| x.* = @intCast(i);
-        var uses: std.ArrayListUnmanaged(Use) = .empty;
+        var uses: ArrayListUnmanaged(Use) = .empty;
         const home = try a.alloc(u32, n);
-        for (f.blocks.items, 0..) |block, b| for (block.inst_start..block.inst_end) |i| {
-            home[i] = @intCast(b);
-            var inputs = f.operands(i);
-            while (inputs.next()) |x| if (x.value < n) {
-                const from: u32 = x.block orelse @intCast(b);
-                const at: u32 = if (ops[i] == .phi) f.blocks.items[from].inst_end - 1 else @intCast(i);
-                // What leaves a block reads until the edge is taken.
-                const end = 2 * at + @as(u32, if (ops[i] != .phi and readsFirst(ops[i])) 1 else 2);
-                try uses.append(a, .{ .block = from, .end = end, .next = heads[x.value] });
-                heads[x.value] = @intCast(uses.items.len - 1);
-                count[x.value] +|= 1;
-                user[x.value] = @intCast(i);
-                last[x.value] = @max(last[x.value], at);
-            };
-        };
+        for (f.blocks.items, 0..) |block, b| {
+            for (block.inst_start..block.inst_end) |i| {
+                home[i] = @intCast(b);
+                var inputs = f.operands(i);
+                while (inputs.next()) |x| {
+                    if (x.value < n) {
+                        const from: u32 = x.block orelse @intCast(b);
+                        const at: u32 = if (ops[i] == .phi) f.blocks.items[from].inst_end - 1 else @intCast(i);
+                        // What leaves a block reads until the edge is taken.
+                        const end = 2 * at + @as(u32, if (ops[i] != .phi and readsFirst(ops[i])) 1 else 2);
+                        try uses.append(a, .{ .block = from, .end = end, .next = heads[x.value] });
+                        heads[x.value] = @intCast(uses.items.len - 1);
+                        count[x.value] +|= 1;
+                        user[x.value] = @intCast(i);
+                        last[x.value] = @max(last[x.value], at);
+                    }
+                }
+            }
+        }
 
         const first = try a.alloc(u32, n + 1);
         var walk: Walk = .{
@@ -99,7 +119,7 @@ pub const Alive = struct {
         };
         @memset(walk.into, NONE);
         @memset(walk.seen, NONE);
-        var spans: std.ArrayListUnmanaged(Span) = .empty;
+        var spans: ArrayListUnmanaged(Span) = .empty;
         const loops_to_entry = f.predsOf(0).len != 0;
         for (ops, 0..) |op, i| {
             const v: u32 = @intCast(i);
@@ -111,8 +131,8 @@ pub const Alive = struct {
                 .param => 2 * f.blocks.items[0].inst_start,
                 else => 2 * v + 1,
             };
-            // The code before the first instruction makes a parameter, wherever its instruction stands, so it goes into the
-            // first block like any other.
+            // The code before the first instruction makes a parameter, wherever its instruction stands, so it goes into
+            // the first block like any other.
             const made = if (op != .param) home[i] else if (loops_to_entry) NONE else 0;
             try walk.value(a, &spans, first[i], v, made, start, uses.items, heads[i]);
         }
@@ -148,7 +168,17 @@ const Walk = struct {
         w.open += 1;
     }
 
-    fn value(w: *Walk, a: Allocator, spans: *std.ArrayListUnmanaged(Span), first: u32, v: u32, made: u32, start: u32, uses: []const Use, head: u32) !void {
+    fn value(
+        w: *Walk,
+        a: Allocator,
+        spans: *ArrayListUnmanaged(Span),
+        first: u32,
+        v: u32,
+        made: u32,
+        start: u32,
+        uses: []const Use,
+        head: u32,
+    ) !void {
         const blocks = w.f.blocks.items;
         w.len = 0;
         w.open = 0;
@@ -166,7 +196,7 @@ const Walk = struct {
         }
         // It is written even if nothing reads it.
         if (w.len == 0) return add(a, spans, first, start, 2 * v + 2);
-        std.mem.sort(u32, w.touched[0..w.len], blocks, before);
+        mem.sort(u32, w.touched[0..w.len], blocks, before);
         for (w.touched[0..w.len]) |b| {
             const from = if (w.into[b] == v) 2 * blocks[b].inst_start else start;
             try add(a, spans, first, from, @max(w.until[b], from + 1));
@@ -177,7 +207,7 @@ const Walk = struct {
         return blocks[x].inst_start < blocks[y].inst_start;
     }
 
-    fn add(a: Allocator, spans: *std.ArrayListUnmanaged(Span), first: u32, start: u32, end: u32) !void {
+    fn add(a: Allocator, spans: *ArrayListUnmanaged(Span), first: u32, start: u32, end: u32) !void {
         std.debug.assert(start < end);
         var at = start;
         while (at < end) {
@@ -259,9 +289,9 @@ test "a value is alive on the way to its uses and nowhere else" {
     const f = try b.finish();
     const alive = try Alive.init(a, &f);
     const ops = f.insts.items(.op);
-    const p = std.mem.findScalar(ssa.Op, ops, .param).?;
-    const s: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .add).?);
-    const m: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .mul).?);
+    const p = mem.findScalar(ssa.Op, ops, .param).?;
+    const s: u32 = @intCast(mem.findScalar(ssa.Op, ops, .add).?);
+    const m: u32 = @intCast(mem.findScalar(ssa.Op, ops, .mul).?);
     const lefts = f.blocks.items[left];
     const rights = f.blocks.items[right];
     // `x` is read left alone, the sum right alone.
@@ -293,10 +323,12 @@ test "a parameter is alive from the start, also where its instruction stands in 
     const f = try b.finish();
     const alive = try Alive.init(a, &f);
     const ops = f.insts.items(.op);
-    const late: u32 = @intCast(std.mem.findScalarLast(ssa.Op, ops, .param).?);
-    const made: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .mul).?);
+    const late: u32 = @intCast(mem.findScalarLast(ssa.Op, ops, .param).?);
+    const made: u32 = @intCast(mem.findScalar(ssa.Op, ops, .mul).?);
     try t.expectEqual(next, alive.home[late]);
-    for (2 * f.blocks.items[entry].inst_start..reads(f.blocks.items[next].inst_start) + 1) |moment| try t.expect(holds(alive.of(late), @intCast(moment)));
+    for (2 * f.blocks.items[entry].inst_start..reads(f.blocks.items[next].inst_start) + 1) |moment| {
+        try t.expect(holds(alive.of(late), @intCast(moment)));
+    }
     // Else the product could take its register.
     try t.expect(meet(alive.of(late), alive.of(made)));
 }

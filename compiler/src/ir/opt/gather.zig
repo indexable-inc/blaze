@@ -16,6 +16,7 @@ const A = std.mem.Allocator;
 const F = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const mem = std.mem;
 
 /// Bytes `lane..lane + width` of the word are those from `at` on, behind `root`.
 const Part = struct {
@@ -82,14 +83,16 @@ const Gather = struct {
             var lane = at.lane;
             var x = f.insts.get(at.id);
             var alone = at.id == word or g.uses[at.id] == 1;
-            if (deep and alone and x.op == .shl and x.ty == root.ty) if (g.constant(x.rhs)) |by| {
-                const below = f.insts.get(x.lhs);
-                if (by % 8 == 0 and by / 8 + lane < root.ty.byteWidth() and below.op == root.op) {
-                    lane += @intCast(by / 8);
-                    alone = g.uses[x.lhs] == 1;
-                    x = below;
+            if (deep and alone and x.op == .shl and x.ty == root.ty) {
+                if (g.constant(x.rhs)) |by| {
+                    const below = f.insts.get(x.lhs);
+                    if (by % 8 == 0 and by / 8 + lane < root.ty.byteWidth() and below.op == root.op) {
+                        lane += @intCast(by / 8);
+                        alone = g.uses[x.lhs] == 1;
+                        x = below;
+                    }
                 }
-            };
+            }
             if (alone and x.op == root.op and x.ty == root.ty) {
                 if (g.len + g.others + count + 2 > open.len) return false;
                 if (lane != at.lane) {
@@ -133,7 +136,15 @@ const Gather = struct {
         if (!load.op.isLoad() or width > 4 or load.ty != ty) return null;
         if (lane > ty.byteWidth() or lane + width > ty.byteWidth()) return null;
         const place = g.placeOf(load.lhs, load.rhs) orelse return null;
-        return .{ .lane = @intCast(lane), .width = width, .root = place.root, .at = place.at, .load = v, .own = v == direct and g.uses[v] == 1, .block = g.blocks[v] };
+        return .{
+            .lane = @intCast(lane),
+            .width = width,
+            .root = place.root,
+            .at = place.at,
+            .load = v,
+            .own = v == direct and g.uses[v] == 1,
+            .block = g.blocks[v],
+        };
     }
 
     fn placeOf(g: *const Gather, base: Id, offset: u32) ?struct { root: Id, at: u64 } {
@@ -185,7 +196,9 @@ const Gather = struct {
             n += 1;
             filled += p.width;
             // A part that this function stored comes sooner from its store than a word that spans two stores.
-            if (filled == size) return if (n > 1 and g.written[head.root] >= size and g.quiet(out[0..n]) != null) out[0..n] else &.{};
+            if (filled == size) {
+                return if (n > 1 and g.written[head.root] >= size and g.quiet(out[0..n]) != null) out[0..n] else &.{};
+            }
             if (filled > size) return &.{};
         }
         return &.{};
@@ -213,7 +226,7 @@ const Gather = struct {
 
 pub fn run(gpa: A, f: *F, scratch: A) !bool {
     const ops = f.insts.items(.op);
-    if (std.mem.findScalar(ssa.Op, ops, .shl) == null) return false;
+    if (mem.findScalar(ssa.Op, ops, .shl) == null) return false;
     var narrow: usize = 0;
     for (ops) |op| narrow += @intFromBool(op.isLoad() and op.accessWidth() <= 4);
     if (narrow < 2) return false;
@@ -229,21 +242,29 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
     @memset(taken, false);
     for (ops, 0..) |op, i| {
         var inputs = f.operands(i);
-        while (inputs.next()) |input| if (input.value < ops.len) {
-            uses[input.value] += 1;
-            if (joins(op) and ops[input.value] == op and f.insts.items(.ty)[i] == f.insts.items(.ty)[input.value]) inner[input.value] = true;
-        };
+        while (inputs.next()) |input| {
+            if (input.value < ops.len) {
+                uses[input.value] += 1;
+                if (joins(op) and ops[input.value] == op and f.insts.items(.ty)[i] == f.insts.items(.ty)[input.value]) {
+                    inner[input.value] = true;
+                }
+            }
+        }
     }
     const blocks = try a.alloc(u32, ops.len);
     for (f.blocks.items, 0..) |b, k| @memset(blocks[b.inst_start..b.inst_end], @intCast(k));
     const written = try a.alloc(u8, ops.len);
     @memset(written, 16);
     const whole: Gather = .{ .f = f, .uses = uses, .blocks = blocks, .written = written };
-    for (ops, 0..) |op, i| if (op.isStore()) {
-        const x = f.insts.get(i);
-        const place = whole.placeOf(x.lhs, x.aux) orelse continue;
-        if (place.root < ops.len and ops[place.root] == .stack_alloc) written[place.root] = @min(written[place.root], op.accessWidth());
-    };
+    for (ops, 0..) |op, i| {
+        if (op.isStore()) {
+            const x = f.insts.get(i);
+            const place = whole.placeOf(x.lhs, x.aux) orelse continue;
+            if (place.root < ops.len and ops[place.root] == .stack_alloc) {
+                written[place.root] = @min(written[place.root], op.accessWidth());
+            }
+        }
+    }
     var plan: Plan = .{ .a = a, .base = ops.len };
     // From the end, so that a word comes before what it is made of.
     var i = ops.len;
@@ -254,33 +275,35 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
         if (!joins(op) or ty != .u64 and ty != .u32 or inner[i] and uses[i] == 1 or taken[i]) continue;
         var g = whole;
         if (!g.split(@intCast(i), true) and !g.split(@intCast(i), false) or g.len < 2) continue;
-        std.mem.sort(Part, g.parts[0..g.len], {}, Part.before);
+        mem.sort(Part, g.parts[0..g.len], {}, Part.before);
         var words: [4]struct { lane: u8, value: Id } = undefined;
         var n: usize = 0;
-        for ([_]u8{ 8, 4, 2 }) |size| for (0..g.len) |first| {
-            if (g.parts[first].taken) continue;
-            var found: [8]u8 = undefined;
-            const turned, const parts = for ([_]bool{ false, true }) |turned| {
-                // Two bytes the other way round take more to turn than to load.
-                if (turned and size == 2) continue;
-                const parts = g.run(first, size, turned, &found);
-                if (parts.len != 0) break .{ turned, parts };
-            } else continue;
-            const low = g.parts[parts[if (turned) parts.len - 1 else 0]];
-            const offset = std.math.cast(u32, low.at) orelse continue;
-            for (parts) |k| g.parts[k].taken = true;
-            const wide = try plan.emit(.{ .op = switch (size) {
-                8 => .load64,
-                4 => .load32,
-                else => .load16,
-            }, .ty = ty, .lhs = low.root, .rhs = offset });
-            const value = if (turned) try turn(&plan, wide, ty, size) else wide;
-            try plan.stage(g.quiet(parts).?, .insert);
-            // A load stays even if nobody reads it, because it could fail. The wide one fails for all of these.
-            for (parts) |k| if (g.parts[k].own) try plan.replace(g.parts[k].load, wide);
-            words[n] = .{ .lane = g.parts[first].lane, .value = value };
-            n += 1;
-        };
+        for ([_]u8{ 8, 4, 2 }) |size| {
+            for (0..g.len) |first| {
+                if (g.parts[first].taken) continue;
+                var found: [8]u8 = undefined;
+                const turned, const parts = for ([_]bool{ false, true }) |turned| {
+                    // Two bytes the other way round take more to turn than to load.
+                    if (turned and size == 2) continue;
+                    const parts = g.run(first, size, turned, &found);
+                    if (parts.len != 0) break .{ turned, parts };
+                } else continue;
+                const low = g.parts[parts[if (turned) parts.len - 1 else 0]];
+                const offset = std.math.cast(u32, low.at) orelse continue;
+                for (parts) |k| g.parts[k].taken = true;
+                const wide = try plan.emit(.{ .op = switch (size) {
+                    8 => .load64,
+                    4 => .load32,
+                    else => .load16,
+                }, .ty = ty, .lhs = low.root, .rhs = offset });
+                const value = if (turned) try turn(&plan, wide, ty, size) else wide;
+                try plan.stage(g.quiet(parts).?, .insert);
+                // A load stays even if nobody reads it, because it could fail. The wide one fails for all of these.
+                for (parts) |k| if (g.parts[k].own) try plan.replace(g.parts[k].load, wide);
+                words[n] = .{ .lane = g.parts[first].lane, .value = value };
+                n += 1;
+            }
+        }
         if (n == 0) continue;
         for (g.below[0..g.passed]) |id| taken[id] = true;
         var word: Id = NONE;
@@ -290,14 +313,16 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
             .lhs = w.value,
             .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, w.lane) * 8)),
         }), ty);
-        for (g.parts[0..g.len]) |p| if (!p.taken) {
-            word = try join(&plan, op, word, if (p.lane == 0) p.load else try plan.emit(.{
-                .op = .shl,
-                .ty = ty,
-                .lhs = p.load,
-                .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, p.lane) * 8)),
-            }), ty);
-        };
+        for (g.parts[0..g.len]) |p| {
+            if (!p.taken) {
+                word = try join(&plan, op, word, if (p.lane == 0) p.load else try plan.emit(.{
+                    .op = .shl,
+                    .ty = ty,
+                    .lhs = p.load,
+                    .rhs = try plan.emit(ssa.Inst.makeConst(.u64, @as(u64, p.lane) * 8)),
+                }), ty);
+            }
+        }
         for (g.rest[0..g.others]) |id| word = try join(&plan, op, word, id, ty);
         // Where the wide load is the whole word, nothing is written here.
         if (plan.edits.getLast().end == plan.base + plan.code.items.len) {
@@ -329,8 +354,18 @@ fn turn(plan: *Plan, value: Id, ty: ssa.IrType, size: u8) !Id {
             else => 0xffff_ffff,
         })));
         const k = try plan.emit(ssa.Inst.makeConst(.u64, by));
-        const down = try plan.emit(.{ .op = .bit_and, .ty = ty, .lhs = try plan.emit(.{ .op = .lsr, .ty = ty, .lhs = v, .rhs = k }), .rhs = mask });
-        const up = try plan.emit(.{ .op = .shl, .ty = ty, .lhs = try plan.emit(.{ .op = .bit_and, .ty = ty, .lhs = v, .rhs = mask }), .rhs = k });
+        const down = try plan.emit(.{
+            .op = .bit_and,
+            .ty = ty,
+            .lhs = try plan.emit(.{ .op = .lsr, .ty = ty, .lhs = v, .rhs = k }),
+            .rhs = mask,
+        });
+        const up = try plan.emit(.{
+            .op = .shl,
+            .ty = ty,
+            .lhs = try plan.emit(.{ .op = .bit_and, .ty = ty, .lhs = v, .rhs = mask }),
+            .rhs = k,
+        });
         v = try plan.emit(.{ .op = .bit_or, .ty = ty, .lhs = down, .rhs = up });
     }
     return v;
@@ -404,7 +439,10 @@ test "bytes side by side are one load, in either order, and not across a write o
             } else other;
             if (lane == case.kept) sum = try b.add(sum, byte);
             if (case.climbs) {
-                word = if (word == NONE) byte else try b.binop(case.join, .u64, try b.shl(word, try b.constU64(8)), byte);
+                word = if (word == NONE)
+                    byte
+                else
+                    try b.binop(case.join, .u64, try b.shl(word, try b.constU64(8)), byte);
                 continue;
             }
             const middle = case.at.len / 2;
@@ -420,11 +458,13 @@ test "bytes side by side are one load, in either order, and not across a write o
         // Two answers in one: a change of either shows.
         try b.ret(try b.add(try b.mul(sum, try b.constU64(0x1_0000_0001)), word));
         var f = try b.finish();
-        if (case.borrowed) |x| for (0..f.insts.len) |i| {
-            if (ssa.Known.decode(f.insts.get(i)) == null) continue;
-            f.insts.items(.rhs)[i] = @bitCast(x);
-            f.insts.items(.aux)[i] = 1;
-        };
+        if (case.borrowed) |x| {
+            for (0..f.insts.len) |i| {
+                if (ssa.Known.decode(f.insts.get(i)) == null) continue;
+                f.insts.items(.rhs)[i] = @bitCast(x);
+                f.insts.items(.aux)[i] = 1;
+            }
+        }
         const before = try answer(&f);
         const changed = try run(a, &f, a);
         try ssa.validateFunc(a, &f, null);
@@ -434,9 +474,11 @@ test "bytes side by side are one load, in either order, and not across a write o
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(before, try answer(&f));
         var left: [4]usize = @splat(0);
-        for (f.insts.items(.op)) |op| if (op.isLoad()) {
-            left[@ctz(op.accessWidth())] += 1;
-        };
+        for (f.insts.items(.op)) |op| {
+            if (op.isLoad()) {
+                left[@ctz(op.accessWidth())] += 1;
+            }
+        }
         t.expectEqual(case.left, left) catch |err| {
             std.debug.print("{any}\n", .{case});
             return err;
@@ -467,7 +509,11 @@ fn answer(f: *const F) !u64 {
             .bit_or => values[i] = l | r,
             .bit_xor => values[i] = l ^ r,
             .store8 => bytes[l + x.aux] = @truncate(r),
-            .load8, .load16, .load32, .load64 => values[i] = std.mem.readVarInt(u64, bytes[l + x.rhs ..][0..x.op.accessWidth()], .little),
+            .load8, .load16, .load32, .load64 => values[i] = mem.readVarInt(
+                u64,
+                bytes[l + x.rhs ..][0..x.op.accessWidth()],
+                .little,
+            ),
             .ret => return l,
             else => return error.UnexpectedInstruction,
         }
@@ -483,16 +529,18 @@ test "words read by bytes at p + k need no address but p" {
     b.switchToBlock(try b.createBlock());
     const p = try b.param(0);
     var words: [2]Id = undefined;
-    for (&words, 0..) |*word, k| for (0..4) |at| {
-        const byte = try b.load8(try b.add(p, try b.constU64(4 * k + at)), 0);
-        word.* = if (at == 0) byte else try b.bitOr(word.*, try b.shl(byte, try b.constU64(8 * at)));
-    };
+    for (&words, 0..) |*word, k| {
+        for (0..4) |at| {
+            const byte = try b.load8(try b.add(p, try b.constU64(4 * k + at)), 0);
+            word.* = if (at == 0) byte else try b.bitOr(word.*, try b.shl(byte, try b.constU64(8 * at)));
+        }
+    }
     try b.ret(try b.mul(words[0], words[1]));
     var m: ssa.Module = .{};
     defer m.deinit(a);
     const id = try m.addFunction(a, try b.finish());
     _ = try @import("driver.zig").optimizeModule(a, &m);
     const ops = m.functions.items[id].insts.items(.op);
-    try t.expectEqual(2, std.mem.countScalar(ssa.Op, ops, .load32));
-    for ([_]ssa.Op{ .load8, .add, .shl, .bit_or }) |op| try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, op));
+    try t.expectEqual(2, mem.countScalar(ssa.Op, ops, .load32));
+    for ([_]ssa.Op{ .load8, .add, .shl, .bit_or }) |op| try t.expectEqual(null, mem.findScalar(ssa.Op, ops, op));
 }

@@ -19,6 +19,7 @@ pub const runnable = @import("entry.zig").check;
 const Member = overlap.Member;
 const Members = overlap.Members;
 const propagate = overlap.propagate;
+const ArrayList = std.ArrayList;
 
 fn required(q: anytype, d: Def) bool {
     return switch (q.node(d)) {
@@ -33,7 +34,7 @@ pub const Parameters = struct {
     ts: ty.Types,
     found: []bool,
     inputs: bool = false,
-    changed: ?*std.ArrayList(usize) = null,
+    changed: ?*ArrayList(usize) = null,
     depth: u32 = 0,
     seen: IdMap(ty.Term, void) = .empty,
 
@@ -71,15 +72,19 @@ fn constrained(q: anytype, d: Def, i: *const query.Impl) Error!void {
     defer params.seen.deinit(a);
     const term = if (i.trait) |tr| tr.args else i.self;
     _ = params.visit(term) catch |err| return propagate(q, d, err);
-    for (used[g.start..]) |present| if (!present) {
-        try constrainProjections(q, d, if (i.trait) |tr| .{ .def = tr.def, .args = tr.args } else null, &params);
-        break;
-    };
+    for (used[g.start..]) |present| {
+        if (!present) {
+            try constrainProjections(q, d, if (i.trait) |tr| .{ .def = tr.def, .args = tr.args } else null, &params);
+            break;
+        }
+    }
     var loose = false;
-    for (g.own, used[g.start..]) |param, present| if (!present) {
-        if (param.sort != .region) return q.fail(param.def, "E0207");
-        loose = true;
-    };
+    for (g.own, used[g.start..]) |param, present| {
+        if (!present) {
+            if (param.sort != .region) return q.fail(param.def, "E0207");
+            loose = true;
+        }
+    }
     if (loose) if (i.trait) |tr| for (i.items) |item| try fixed(q, item, tr.def, used);
 }
 
@@ -93,7 +98,9 @@ fn fixed(q: anytype, item: Def, tr: Def, used: []const bool) Error!void {
             if (!try hides(q, decl)) return;
             const g = try q.generics(q.parent(item).?);
             // The hidden type of the method names every parameter in scope.
-            if (try hides(q, item)) for (g.own, used[g.start..]) |param, present| if (!present) return q.fail(param.def, "E0207");
+            if (try hides(q, item)) {
+                for (g.own, used[g.start..]) |param, present| if (!present) return q.fail(param.def, "E0207");
+            }
             break try result(q, item);
         } else return,
         else => return,
@@ -103,7 +110,7 @@ fn fixed(q: anytype, item: Def, tr: Def, used: []const bool) Error!void {
     defer a.free(all);
     @memset(all, true);
     @memcpy(all[0..used.len], used);
-    var missing: std.ArrayList(usize) = .empty;
+    var missing: ArrayList(usize) = .empty;
     defer missing.deinit(a);
     var params: Parameters = .{ .ts = q.types, .found = all, .inputs = true, .changed = &missing };
     defer params.seen.deinit(a);
@@ -118,6 +125,7 @@ fn hides(q: anytype, d: Def) Error!bool {
     const Opaque = struct {
         ts: ty.Types,
         found: bool = false,
+
         pub fn visit(w: *@This(), t: ty.Term) types.fold.Error!ty.Term {
             if (w.found or !w.ts.flags(t).has_alias) return t;
             const k = w.ts.get(t);
@@ -136,18 +144,23 @@ fn result(q: anytype, d: Def) Error!ty.Term {
 }
 
 /// Marks what the clauses of `d` decide from what is marked. `own` is the trait that an impl is for.
-pub fn constrainProjections(q: anytype, d: Def, own: ?struct { def: Def, args: ty.List }, output: *Parameters) Error!void {
+pub fn constrainProjections(
+    q: anytype,
+    d: Def,
+    own: ?struct { def: Def, args: ty.List },
+    output: *Parameters,
+) Error!void {
     const Rule = struct { pending: usize, term: ty.Term };
     const a = q.types.allocator();
-    const watchers = try a.alloc(std.ArrayList(usize), output.found.len);
+    const watchers = try a.alloc(ArrayList(usize), output.found.len);
     defer a.free(watchers);
     @memset(watchers, .empty);
     defer for (watchers) |*list| list.deinit(a);
-    var rules: std.ArrayList(Rule) = .empty;
+    var rules: ArrayList(Rule) = .empty;
     defer rules.deinit(a);
-    var ready: std.ArrayList(usize) = .empty;
+    var ready: ArrayList(usize) = .empty;
     defer ready.deinit(a);
-    var missing: std.ArrayList(usize) = .empty;
+    var missing: ArrayList(usize) = .empty;
     defer missing.deinit(a);
     var inputs: Parameters = .{ .ts = q.types, .found = output.found, .inputs = true, .changed = &missing };
     defer inputs.seen.deinit(a);
@@ -192,7 +205,12 @@ fn above(q: anytype, a: std.mem.Allocator, tr: Def) Error!Traits {
         for (try q.superPredicates(set.keys()[i])) |pred| {
             const p = q.types.get(pred);
             // An alias of traits speaks of other types too.
-            if (p == .is_trait and p.is_trait.polarity == .positive and q.types.items(p.is_trait.args)[0].term() == q.types.items(try q.identity(set.keys()[i]))[0].term()) try set.put(a, p.is_trait.trait, {});
+            if (p == .is_trait and
+                p.is_trait.polarity == .positive and
+                q.types.items(p.is_trait.args)[0].term() == q.types.items(try q.identity(set.keys()[i]))[0].term())
+            {
+                try set.put(a, p.is_trait.trait, {});
+            }
         }
     }
     return set;
@@ -218,23 +236,28 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     };
     const trait = try q.trait(tr.def);
     if (trait.flags.deny_explicit_impl) return q.fail(d, "E0322");
-    if (q.types.tag(i.self) == .dynamic) for (q.types.items(q.types.field(i.self, .dynamic, .preds))) |p| {
-        const of = switch (q.types.get(p.term())) {
-            inline .exists_trait, .exists_auto => |x| x.trait,
-            else => continue,
-        };
-        // The object is one of these already, with any arguments.
-        var all = try above(q, a, of);
-        defer all.deinit(a);
-        if (all.contains(tr.def) and try q.objectSafe(tr.def)) return q.fail(d, "E0371");
-    };
+    if (q.types.tag(i.self) == .dynamic) {
+        for (q.types.items(q.types.field(i.self, .dynamic, .preds))) |p| {
+            const of = switch (q.types.get(p.term())) {
+                inline .exists_trait, .exists_auto => |x| x.trait,
+                else => continue,
+            };
+            // The object is one of these already, with any arguments.
+            var all = try above(q, a, of);
+            defer all.deinit(a);
+            if (all.contains(tr.def) and try q.objectSafe(tr.def)) return q.fail(d, "E0371");
+        }
+    }
     if (tr.polarity == .negative) {
         if (unsafe_) return q.fail(d, "E0198");
         if (i.items.len != 0) return q.fail(d, "E0749");
         return if (trait.flags.auto) @import("whole.zig").check(q, d, i);
     }
     // To copy an unsafe field is a promise about it.
-    const promises = trait.flags.unsafe_ or (q.langOf(tr.def) == .copy and q.types.tag(i.self) == .adt and (try q.adt(q.types.field(i.self, .adt, .def))).flags.unsafe_fields);
+    const promises = trait.flags.unsafe_ or
+        (q.langOf(tr.def) == .copy and
+            q.types.tag(i.self) == .adt and
+            (try q.adt(q.types.field(i.self, .adt, .def))).flags.unsafe_fields);
     if (!promises) {
         const dangling = for (q.children(d)) |child| {
             if (hasAttribute(q, child, .may_dangle)) break true;
@@ -242,14 +265,22 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         if (unsafe_ != dangling) return q.fail(d, if (unsafe_) "E0199" else "E0569");
     }
     if (!unsafe_ and promises) return q.fail(d, "E0200");
-    var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = tr.args, .members = &members };
+    var projections: methods.MethodTypes(@TypeOf(q)) = .{
+        .q = q,
+        .owner = d,
+        .trait = tr.def,
+        .args = tr.args,
+        .members = &members,
+    };
     defer projections.seen.deinit(a);
     var inherited: Members = .empty;
     defer inherited.deinit(a);
     var searched = false;
     for (trait.items) |decl| {
         const member = members.get(Member.key(q, decl)) orelse {
-            if ((required(q, decl) or try @import("data.zig").hiddenDefault(q, decl, d)) and !q.node(d).item_impl.flags.is_default) {
+            if ((required(q, decl) or try @import("data.zig").hiddenDefault(q, decl, d)) and
+                !q.node(d).item_impl.flags.is_default)
+            {
                 if (!searched) {
                     try overlap.inheritedMembers(q, d, i, &inherited);
                     searched = true;
@@ -260,7 +291,9 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             }
             continue;
         };
-        if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
+        if (q.kind(member) != q.kind(decl)) {
+            return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
+        }
         switch (q.kind(member)) {
             .assoc_fn => try methods.check(q, member, decl, tr.args, &projections),
             .assoc_type => try methods.checkType(q, member, decl, tr.args, &projections),
@@ -292,9 +325,15 @@ fn checkImpl(q: anytype, d: Def) Error!void {
 fn checkData(q: anytype, d: Def) Error!void {
     const adt = try q.adt(d);
     if (adt.kind == .union_ and adt.variants[0].fields.len == 0) return q.fail(d, "union without fields");
-    if (adt.kind == .enum_ and adt.variants.len == 0 and (adt.repr.c or adt.repr.int != null)) return q.fail(d, "E0084");
+    if (adt.kind == .enum_ and adt.variants.len == 0 and (adt.repr.c or adt.repr.int != null)) {
+        return q.fail(d, "E0084");
+    }
     if (adt.repr.alignment != null and adt.repr.pack != null) return q.fail(d, "E0587");
-    if (adt.repr.transparent and (adt.repr.c or adt.repr.pack != null or adt.repr.int != null or adt.repr.alignment != null)) return q.fail(d, "E0692");
+    if (adt.repr.transparent and
+        (adt.repr.c or adt.repr.pack != null or adt.repr.int != null or adt.repr.alignment != null))
+    {
+        return q.fail(d, "E0692");
+    }
     if (adt.repr.transparent and adt.kind == .enum_ and adt.variants.len != 1) return q.fail(d, "E0731");
     const a = q.types.allocator();
     var names: IdMap(ids.Symbol, void) = .empty;
@@ -329,10 +368,14 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         },
         .type_alias => try unused.alias(q, d),
         .fn_ => {
-            if (q.parent(d)) |block| if (q.kind(block) == .foreign_mod) for ((try q.generics(d)).own) |p| {
-                // One symbol is one function.
-                if (p.sort != .region) return q.fail(d, if (p.synthetic) "E0562" else "E0044");
-            };
+            if (q.parent(d)) |block| {
+                if (q.kind(block) == .foreign_mod) {
+                    for ((try q.generics(d)).own) |p| {
+                        // One symbol is one function.
+                        if (p.sort != .region) return q.fail(d, if (p.synthetic) "E0562" else "E0044");
+                    }
+                }
+            }
             @import("entry.zig").handler(q, d) catch |err| return propagate(q, d, err);
         },
         // A block without functions names a convention as well.

@@ -33,7 +33,16 @@ fn cast(ts: ty.Types, stmt: g.Statement) ?@FieldType(g.Rvalue, "cast") {
     return if (c.kind == .unsize and ts.tag(c.ty) == .adt) c else null;
 }
 
-fn fields(queue: anytype, r: *Rewrite, block: *g.BlockInfo, dest: g.Place, to: T, src: g.Place, from: T, depth: u32) anyerror!void {
+fn fields(
+    queue: anytype,
+    r: *Rewrite,
+    block: *g.BlockInfo,
+    dest: g.Place,
+    to: T,
+    src: g.Place,
+    from: T,
+    depth: u32,
+) anyerror!void {
     const ts = r.ts;
     if (from == to) {
         if (to != T.unit) try r.push(block, .{ .assign = .{ .place = dest, .value = .{ .use = .{ .move = src } } } });
@@ -42,7 +51,10 @@ fn fields(queue: anytype, r: *Rewrite, block: *g.BlockInfo, dest: g.Place, to: T
     switch (ts.get(to)) {
         .ref, .ptr => {
             try queue.dispatch.vtable(queue, try places.pointee(ts, from), try places.pointee(ts, to), depth);
-            try r.push(block, .{ .assign = .{ .place = dest, .value = .{ .cast = .{ .kind = .unsize, .value = .{ .move = src }, .ty = to } } } });
+            try r.push(block, .{ .assign = .{
+                .place = dest,
+                .value = .{ .cast = .{ .kind = .unsize, .value = .{ .move = src }, .ty = to } },
+            } });
         },
         .pattern => |p| {
             if (ts.tag(from) != .pattern) return error.InvalidUnsize;
@@ -50,7 +62,10 @@ fn fields(queue: anytype, r: *Rewrite, block: *g.BlockInfo, dest: g.Place, to: T
             const narrow = try r.temporary(block, thin, try r.transmute(queue, .{ .move = src }, thin));
             const wide = try r.temporary(block, p.ty, null);
             try fields(queue, r, block, wide, p.ty, narrow, thin, depth);
-            try r.push(block, .{ .assign = .{ .place = dest, .value = try r.transmute(queue, .{ .move = wide }, to) } });
+            try r.push(block, .{ .assign = .{
+                .place = dest,
+                .value = try r.transmute(queue, .{ .move = wide }, to),
+            } });
         },
         .adt => |x| {
             if (ts.tag(from) != .adt or ts.get(from).adt.def != x.def) return error.InvalidUnsize;

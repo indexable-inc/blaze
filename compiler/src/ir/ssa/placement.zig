@@ -10,29 +10,33 @@ const BlockId = ssa.BlockId;
 const ValueId = ssa.ValueId;
 const VarId = ssa.VarId;
 const NONE = ssa.NONE;
+const ArrayList = std.ArrayList;
+const heap = std.heap;
 
 const Read = struct { block: BlockId, phi: ValueId };
 const Write = struct { block: BlockId, value: ValueId };
-const Variable = struct { id: VarId, reads: std.ArrayList(Read) = .empty, writes: std.ArrayList(Write) = .empty };
+const Variable = struct { id: VarId, reads: ArrayList(Read) = .empty, writes: ArrayList(Write) = .empty };
 
 /// Seals every block that is still open.
 pub fn settle(b: *SsaBuilder) Allocator.Error!void {
-    var arena: std.heap.ArenaAllocator = .init(b.allocator);
+    var arena: heap.ArenaAllocator = .init(b.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // By variable: its place in `variables`, if a block asked for it.
     const index = try a.alloc(u32, b.vars.items.len);
     @memset(index, NONE);
-    var variables: std.ArrayList(Variable) = .empty;
+    var variables: ArrayList(Variable) = .empty;
     for (b.blocks.items, 0..) |*block, i| {
-        if (!block.sealed) for (block.incomplete_phis.items) |x| {
-            const slot = &index[x.var_id];
-            if (slot.* == NONE) {
-                slot.* = @intCast(variables.items.len);
-                try variables.append(a, .{ .id = x.var_id });
+        if (!block.sealed) {
+            for (block.incomplete_phis.items) |x| {
+                const slot = &index[x.var_id];
+                if (slot.* == NONE) {
+                    slot.* = @intCast(variables.items.len);
+                    try variables.append(a, .{ .id = x.var_id });
+                }
+                try variables.items[slot.*].reads.append(a, .{ .block = @intCast(i), .phi = x.phi });
             }
-            try variables.items[slot.*].reads.append(a, .{ .block = @intCast(i), .phi = x.phi });
-        };
+        }
         block.sealed = true;
         block.incomplete_phis.clearAndFree(b.allocator);
     }
@@ -76,12 +80,12 @@ const Solver = struct {
     a: Allocator,
     tree: Tree,
     marks: []Mark = &.{},
-    work: std.ArrayList(BlockId) = .empty,
+    work: ArrayList(BlockId) = .empty,
     /// The blocks that write the variable or join its values.
-    sources: std.ArrayList(BlockId) = .empty,
-    open: std.ArrayList(BlockId) = .empty,
-    reach: std.ArrayList(Reach) = .empty,
-    placed: std.ArrayList(Read) = .empty,
+    sources: ArrayList(BlockId) = .empty,
+    open: ArrayList(BlockId) = .empty,
+    reach: ArrayList(Reach) = .empty,
+    placed: ArrayList(Read) = .empty,
 
     fn variable(s: *Solver, v: *const Variable, epoch: u32) !void {
         s.work.clearRetainingCapacity();
@@ -101,14 +105,16 @@ const Solver = struct {
             try s.work.append(s.a, w.block);
             try s.sources.append(s.a, w.block);
         }
-        while (s.work.pop()) |x| for (s.tree.frontier(x)) |y| {
-            const m = &s.marks[y];
-            if (m.joins == epoch) continue;
-            m.joins = epoch;
-            if (m.written == epoch) continue;
-            try s.work.append(s.a, y);
-            try s.sources.append(s.a, y);
-        };
+        while (s.work.pop()) |x| {
+            for (s.tree.frontier(x)) |y| {
+                const m = &s.marks[y];
+                if (m.joins == epoch) continue;
+                m.joins = epoch;
+                if (m.written == epoch) continue;
+                try s.work.append(s.a, y);
+                try s.sources.append(s.a, y);
+            }
+        }
         try s.spread();
         const ty = try s.b.typeOf(v.id);
         for (v.reads.items) |r| {
@@ -273,16 +279,20 @@ fn dominators(a: Allocator, b: *const SsaBuilder) !Dominators {
     const n = blocks.len;
     const starts = try a.alloc(u32, n + 1);
     @memset(starts, 0);
-    for (blocks) |block| for (block.preds.items) |p| {
-        starts[p + 1] += 1;
-    };
+    for (blocks) |block| {
+        for (block.preds.items) |p| {
+            starts[p + 1] += 1;
+        }
+    }
     for (starts[1..], 0..) |*x, i| x.* += starts[i];
     const successors = try a.alloc(BlockId, starts[n]);
     const next = try a.dupe(u32, starts[0..n]);
-    for (blocks, 0..) |block, i| for (block.preds.items) |p| {
-        successors[next[p]] = @intCast(i);
-        next[p] += 1;
-    };
+    for (blocks, 0..) |block, i| {
+        for (block.preds.items) |p| {
+            successors[next[p]] = @intCast(i);
+            next[p] += 1;
+        }
+    }
     @memcpy(next, starts[0..n]);
 
     // From here on blocks have their numbers in the order of a walk. Number 0 is above the entry and all other roots.
@@ -291,32 +301,39 @@ fn dominators(a: Allocator, b: *const SsaBuilder) !Dominators {
     const order = try a.alloc(BlockId, n + 1);
     const parent = try a.alloc(u32, n + 1);
     var count: u32 = 0;
-    var stack: std.ArrayList(BlockId) = .empty;
-    for ([_]bool{ true, false }) |only_sources| for (blocks, 0..) |block, i| {
-        if (number[i] != 0 or only_sources and i != 0 and block.preds.items.len != 0) continue;
-        count += 1;
-        number[i] = count;
-        order[count] = @intCast(i);
-        parent[count] = 0;
-        try stack.append(a, @intCast(i));
-        while (stack.getLastOrNull()) |x| {
-            if (next[x] == starts[x + 1]) {
-                _ = stack.pop();
-                continue;
-            }
-            const y = successors[next[x]];
-            next[x] += 1;
-            if (number[y] != 0) continue;
+    var stack: ArrayList(BlockId) = .empty;
+    for ([_]bool{ true, false }) |only_sources| {
+        for (blocks, 0..) |block, i| {
+            if (number[i] != 0 or only_sources and i != 0 and block.preds.items.len != 0) continue;
             count += 1;
-            number[y] = count;
-            order[count] = y;
-            parent[count] = number[x];
-            try stack.append(a, y);
+            number[i] = count;
+            order[count] = @intCast(i);
+            parent[count] = 0;
+            try stack.append(a, @intCast(i));
+            while (stack.getLastOrNull()) |x| {
+                if (next[x] == starts[x + 1]) {
+                    _ = stack.pop();
+                    continue;
+                }
+                const y = successors[next[x]];
+                next[x] += 1;
+                if (number[y] != 0) continue;
+                count += 1;
+                number[y] = count;
+                order[count] = y;
+                parent[count] = number[x];
+                try stack.append(a, y);
+            }
         }
-    };
+    }
     std.debug.assert(count == n);
 
-    var forest: Forest = .{ .a = a, .above = try a.alloc(u32, n + 1), .least = try a.alloc(u32, n + 1), .semi = try a.alloc(u32, n + 1) };
+    var forest: Forest = .{
+        .a = a,
+        .above = try a.alloc(u32, n + 1),
+        .least = try a.alloc(u32, n + 1),
+        .semi = try a.alloc(u32, n + 1),
+    };
     @memset(forest.above, NONE);
     for (forest.least, forest.semi, 0..) |*least, *semi, i| {
         least.* = @intCast(i);
@@ -356,7 +373,7 @@ const Forest = struct {
     /// The number with the lowest `semi` on the way up that `above` leaves out.
     least: []u32,
     semi: []u32,
-    path: std.ArrayList(u32) = .empty,
+    path: ArrayList(u32) = .empty,
 
     /// The number with the lowest `semi` from `v` up to the root of its tree, without that root.
     fn lowest(f: *Forest, v: u32) !u32 {
@@ -378,7 +395,7 @@ test "ir.ssa reads through random graphs see the last write, and memory grows wi
     const r = prng.random();
     const Step = struct { read: bool, id: VarId, value: u64 };
     for (0..300) |_| {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const n = r.intRangeAtMost(u32, 2, 14);
@@ -389,10 +406,16 @@ test "ir.ssa reads through random graphs see the last write, and memory grows wi
         for (0..n) |i| {
             const block: BlockId = @intCast(i);
             b.switchToBlock(block);
-            var list: std.ArrayList(Step) = .empty;
+            var list: ArrayList(Step) = .empty;
             // Nothing reads a variable that has no value yet.
-            if (i == 0) for (0..4) |id| try list.append(a, .{ .read = false, .id = @intCast(id), .value = @as(u64, 3) * r.int(u32) + 1 });
-            for (0..r.uintLessThan(usize, 6)) |_| try list.append(a, .{ .read = r.boolean(), .id = r.uintLessThan(u32, 4), .value = r.int(u32) });
+            if (i == 0) {
+                for (0..4) |id| {
+                    try list.append(a, .{ .read = false, .id = @intCast(id), .value = @as(u64, 3) * r.int(u32) + 1 });
+                }
+            }
+            for (0..r.uintLessThan(usize, 6)) |_| {
+                try list.append(a, .{ .read = r.boolean(), .id = r.uintLessThan(u32, 4), .value = r.int(u32) });
+            }
             for (list.items) |s| if (s.read) {
                 _ = try b.add(try b.readVar(s.id, block), try b.constU64(s.value));
             } else if (s.value % 3 == 0) {
@@ -414,13 +437,17 @@ test "ir.ssa reads through random graphs see the last write, and memory grows wi
             var from: BlockId = NONE;
             for (0..24) |_| {
                 const block = f.blocks.items[at];
-                var phis: std.ArrayList([2]u64) = .empty;
-                for (block.inst_start..block.inst_end) |i| if (ops[i] == .phi) {
-                    const x = f.insts.get(i);
-                    for (f.phi_incomings.items[x.lhs..][0..x.rhs]) |in| if (in.block == from) try phis.append(a, .{ i, values[in.value] });
-                };
+                var phis: ArrayList([2]u64) = .empty;
+                for (block.inst_start..block.inst_end) |i| {
+                    if (ops[i] == .phi) {
+                        const x = f.insts.get(i);
+                        for (f.phi_incomings.items[x.lhs..][0..x.rhs]) |in| {
+                            if (in.block == from) try phis.append(a, .{ i, values[in.value] });
+                        }
+                    }
+                }
                 for (phis.items) |p| values[@intCast(p[0])] = p[1];
-                var sums: std.ArrayList(u64) = .empty;
+                var sums: ArrayList(u64) = .empty;
                 for (block.inst_start..block.inst_end) |i| {
                     const x = f.insts.get(i);
                     if (x.op == .const_u64) values[i] = x.constVal();
@@ -429,15 +456,19 @@ test "ir.ssa reads through random graphs see the last write, and memory grows wi
                     try sums.append(a, values[i]);
                 }
                 var seen: usize = 0;
-                for (steps[at]) |s| if (s.read) {
-                    try t.expectEqual(vars[s.id] +% s.value, sums.items[seen]);
-                    seen += 1;
-                } else {
-                    vars[s.id] = if (s.value % 3 == 0) vars[(s.id + 1) % 4] else s.value;
-                };
-                if (at == 0) for (&vars, 0..) |*v, id| {
-                    v.* = id;
-                };
+                for (steps[at]) |s| {
+                    if (s.read) {
+                        try t.expectEqual(vars[s.id] +% s.value, sums.items[seen]);
+                        seen += 1;
+                    } else {
+                        vars[s.id] = if (s.value % 3 == 0) vars[(s.id + 1) % 4] else s.value;
+                    }
+                }
+                if (at == 0) {
+                    for (&vars, 0..) |*v, id| {
+                        v.* = id;
+                    }
+                }
                 try t.expectEqual(seen, sums.items.len);
                 from = at;
                 at = next[at][@intFromBool(r.boolean())];
@@ -447,7 +478,7 @@ test "ir.ssa reads through random graphs see the last write, and memory grows wi
     // Every value of a long chain of blocks is read at its end. A map from variable and block has n * n entries.
     var sizes: [3]usize = undefined;
     for (&sizes, 1..) |*size, k| {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const n: u32 = @intCast(1000 * k);
         var b: SsaBuilder = try .init(arena.allocator(), "f", &.{}, .u64);
@@ -473,7 +504,7 @@ test "ir.ssa a chain of blocks twice as long costs twice as much" {
     const Meter = @import("../../fast/meter.zig").Meter;
     var cost: [3]u64 = undefined;
     for (&cost, [_]u32{ 4000, 8000, 16000 }) |*c, n| {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         var b: SsaBuilder = try .init(arena.allocator(), "f", &.{}, .u64);
         const start = try b.createBlock();
@@ -521,7 +552,7 @@ test "ir.ssa a dominator is on every way from a root" {
     var prng = std.Random.DefaultPrng.init(5);
     const r = prng.random();
     for (0..500) |_| {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const n = r.intRangeAtMost(u32, 1, 12);
@@ -539,16 +570,20 @@ test "ir.ssa a dominator is on every way from a root" {
         const idom = (try dominators(a, &b)).idom;
         // The roots, found as `dominators` does: the entry, what has no predecessor, then what none of them reaches.
         var root: [12]bool = @splat(false);
-        for ([_]bool{ true, false }) |only_sources| for (0..n) |i| {
-            if (reaches(&b, &root, NONE)[i]) continue;
-            if (!only_sources or i == 0 or b.blocks.items[i].preds.items.len == 0) root[i] = true;
-        };
+        for ([_]bool{ true, false }) |only_sources| {
+            for (0..n) |i| {
+                if (reaches(&b, &root, NONE)[i]) continue;
+                if (!only_sources or i == 0 or b.blocks.items[i].preds.items.len == 0) root[i] = true;
+            }
+        }
         for (0..n) |i| {
             // All blocks that every way to `i` goes through, by leaving each out.
             var want: u16 = 0;
-            for (0..n) |x| if (x != i and !reaches(&b, &root, @intCast(x))[i]) {
-                want |= @as(u16, 1) << @intCast(x);
-            };
+            for (0..n) |x| {
+                if (x != i and !reaches(&b, &root, @intCast(x))[i]) {
+                    want |= @as(u16, 1) << @intCast(x);
+                }
+            }
             var got: u16 = 0;
             var x = idom[i];
             while (x != NONE) : (x = idom[x]) got |= @as(u16, 1) << @intCast(x);
@@ -564,10 +599,16 @@ fn reaches(b: *const SsaBuilder, root: *const [12]bool, left_out: BlockId) [12]b
     var changed = true;
     while (changed) {
         changed = false;
-        for (b.blocks.items, 0..) |block, i| if (!seen[i] and i != left_out) for (block.preds.items) |p| if (seen[p]) {
-            seen[i] = true;
-            changed = true;
-        };
+        for (b.blocks.items, 0..) |block, i| {
+            if (!seen[i] and i != left_out) {
+                for (block.preds.items) |p| {
+                    if (seen[p]) {
+                        seen[i] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
     return seen;
 }

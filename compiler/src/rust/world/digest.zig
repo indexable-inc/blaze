@@ -1,5 +1,6 @@
-//! What an item says, without where it stands: its tokens and the names of the items that it uses. Spaces and plain comments
-//! count for nothing, doc comments do. A member stands in it as its name, so an item changes only when it is edited.
+//! What an item says, without where it stands: its tokens and the names of the items that it uses. Spaces and plain
+//! comments count for nothing, doc comments do. A member stands in it as its name, so an item changes only when it is
+//! edited.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const outline = @import("outline.zig");
@@ -24,6 +25,7 @@ const Two = struct {
         h.update(&len);
         h.update(text);
     }
+
     fn end(h: *Hash, uses: []const S) Digest {
         for (uses) |x| add(h, 'u', x);
         return h.finalResult()[0..16].*;
@@ -50,7 +52,9 @@ pub fn all(a: A, o: *const outline.Outline, uses: []const UsesOf) ![]const Pair 
     @memset(files, no_file);
     for (o.files) |f| {
         const base = o.homes[@backingInt(f.buffer)].base;
-        if (o.c.sources()[@backingInt(f.buffer)].from == .file and o.definitions[base].place.buffer != f.buffer) files[base] = f.buffer;
+        if (o.c.sources()[@backingInt(f.buffer)].from == .file and o.definitions[base].place.buffer != f.buffer) {
+            files[base] = f.buffer;
+        }
     }
     for (o.definitions, out, uses, files, 0..) |x, *to, used, file, i| {
         var two: Two = .{};

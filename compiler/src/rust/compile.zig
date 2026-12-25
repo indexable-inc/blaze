@@ -15,13 +15,21 @@ fn complete(c: *const names.Crate, out: *Product) !void {
         return error.NameFault;
     }
     if (c.resolved != c.total) return error.UnresolvedNames;
-    for (c.sources()) |src| if (src.from == .file) {
-        const starts = src.tokens.starts orelse return error.MissingFileOffsets;
-        out.bytes += starts.at(starts.len() - 1);
-    };
+    for (c.sources()) |src| {
+        if (src.from == .file) {
+            const starts = src.tokens.starts orelse return error.MissingFileOffsets;
+            out.bytes += starts.at(starts.len() - 1);
+        }
+    }
 }
 
-pub fn compile(a: A, crates: []const *const names.Crate, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product) !void {
+pub fn compile(
+    a: A,
+    crates: []const *const names.Crate,
+    root: *const names.Crate,
+    workers: ?*work.WorkPool,
+    out: *Product,
+) !void {
     for (crates) |c| try complete(c, out);
     var session = try Session.init(a, crates);
     var db = try session.queries(1);
@@ -58,7 +66,15 @@ pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edit
 }
 
 /// Compiles one file on top of the crates the session already holds.
-pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: Edition, deps: []const names.Dependency) !void {
+pub fn onTop(
+    a: A,
+    s: *Session,
+    src: S,
+    workers: ?*work.WorkPool,
+    out: *Product,
+    edition: Edition,
+    deps: []const names.Dependency,
+) !void {
     const c = try add(s, src, out, edition, deps);
     var db = try s.queries(1);
     return mono.fromDatabase(a, &db, c, workers, out, null);
@@ -68,7 +84,19 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 pub fn add(s: *Session, src: S, out: *Product, edition: Edition, deps: []const names.Dependency) !*const names.Crate {
     source = src;
     defer source = null;
-    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = try s.preludes(deps), .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .values = out.cfg, .flags = out.cfg_flags } });
-    for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.offsets.len) try complete(dep, out);
+    const c = try s.add(.{
+        .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))),
+        .symbols = s.symbols,
+        .libraries = try s.preludes(deps),
+        .edition = edition,
+        .deps = deps,
+        .name = "entry",
+        .file = "entry.rs",
+        .read = read,
+        .cfg = .{ .values = out.cfg, .flags = out.cfg_flags },
+    });
+    for (s.crates.items) |dep| {
+        if (s.base == null or @backingInt(dep.options.id) >= s.base.?.offsets.len) try complete(dep, out);
+    }
     return c;
 }

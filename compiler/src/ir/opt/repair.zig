@@ -46,19 +46,23 @@ fn find(s: A, f: *const F, copies: []const Copy) ![]Use {
     const homes = try s.alloc(Block, f.insts.len);
     @memset(homes, NONE);
     for (copies) |c| homes[c.value] = 0;
-    for (f.blocks.items, 0..) |b, i| for (homes[b.inst_start..b.inst_end]) |*home| {
-        if (home.* != NONE) home.* = @intCast(i);
-    };
-    var uses: std.ArrayList(Use) = .empty;
-    for (f.blocks.items, 0..) |b, i| for (b.inst_start + 1..b.inst_end) |user| {
-        var inputs = f.operands(user);
-        while (inputs.next()) |input| {
-            if (input.value >= homes.len or homes[input.value] == NONE) continue;
-            const at = input.block orelse @as(Block, @intCast(i));
-            if (homes[input.value] == at) continue;
-            try uses.append(s, .{ .value = input.value, .user = @intCast(user), .input = input, .block = at });
+    for (f.blocks.items, 0..) |b, i| {
+        for (homes[b.inst_start..b.inst_end]) |*home| {
+            if (home.* != NONE) home.* = @intCast(i);
         }
-    };
+    }
+    var uses: std.ArrayList(Use) = .empty;
+    for (f.blocks.items, 0..) |b, i| {
+        for (b.inst_start + 1..b.inst_end) |user| {
+            var inputs = f.operands(user);
+            while (inputs.next()) |input| {
+                if (input.value >= homes.len or homes[input.value] == NONE) continue;
+                const at = input.block orelse @as(Block, @intCast(i));
+                if (homes[input.value] == at) continue;
+                try uses.append(s, .{ .value = input.value, .user = @intCast(user), .input = input, .block = at });
+            }
+        }
+    }
     std.mem.sort(Use, uses.items, {}, below);
     return uses.items;
 }
@@ -92,7 +96,10 @@ const Walk = struct {
         const defs: Defs = .{ .value = value, .home = home, .copies = copies };
         for (uses) |*use| {
             // A phi reads its input at the end of the predecessor, all else reads where no definition of its own is.
-            use.value = if (use.input.block != null) try w.end(defs, ty, use.block) else try w.start(defs, ty, use.block);
+            use.value = if (use.input.block != null)
+                try w.end(defs, ty, use.block)
+            else
+                try w.start(defs, ty, use.block);
         }
         var next = old;
         while (next < w.phis.items.len) : (next += 1) {
@@ -111,7 +118,8 @@ const Walk = struct {
         const found = for (0..w.here.len) |_| {
             if (w.here[at] != NONE) break w.here[at];
             const preds = w.f.predsOf(at);
-            // The old definition dominated the use, so every way up ends at one, or in a block that lost its last way in.
+            // The old definition dominated the use, so every way up ends at one, or in a block that lost its last way
+            // in.
             if (preds.len == 0) break defs.value;
             if (preds.len != 1) {
                 const id: Id = w.base + @as(Id, @intCast(w.phis.items.len));
@@ -180,8 +188,16 @@ const Walk = struct {
         for (left.items, 0..) |item, i| {
             const phi = w.phis.items[item.phi];
             const at: u32 = @intCast(f.phi_incomings.items.len);
-            for (phi.inputs, f.predsOf(phi.block)) |input, from| try f.phi_incomings.append(a, .{ .block = from, .value = input });
-            ids[item.phi] = try plan.emit(.{ .op = .phi, .ty = phi.ty, .lhs = at, .rhs = @intCast(phi.inputs.len), .aux = phi.block });
+            for (phi.inputs, f.predsOf(phi.block)) |input, from| {
+                try f.phi_incomings.append(a, .{ .block = from, .value = input });
+            }
+            ids[item.phi] = try plan.emit(.{
+                .op = .phi,
+                .ty = phi.ty,
+                .lhs = at,
+                .rhs = @intCast(phi.inputs.len),
+                .aux = phi.block,
+            });
             if (i + 1 == left.items.len or left.items[i + 1].block != phi.block)
                 try plan.stage(f.blocks.items[phi.block].inst_start + 1, .insert);
         }

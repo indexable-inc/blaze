@@ -12,7 +12,11 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
     const adt = try queue.q.adt(a.def);
     _ = try b.local(T.unit);
     const self = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = .not, .region = .re_erased } }));
-    const state = try b.local(try ts.make(.{ .ref = .{ .ty = args[1].term(), .mutability = .mut, .region = .re_erased } }));
+    const state = try b.local(try ts.make(.{ .ref = .{
+        .ty = args[1].term(),
+        .mutability = .mut,
+        .region = .re_erased,
+    } }));
 
     // Match derive's input stream. Single-variant enums have no tag in it.
     if (adt.kind == .enum_ and adt.variants.len > 1) {
@@ -21,7 +25,10 @@ pub fn emit(b: anytype, queue: anytype, key: T) !void {
         const place = try b.project(self, .deref);
         try b.statements.append(b.a, .{ .assign = .{ .place = .of(value), .value = .{ .discriminant = place } } });
         const ref = try b.local(try ts.make(.{ .ref = .{ .ty = tag, .mutability = .not, .region = .re_erased } }));
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .of(value) } } } });
+        try b.statements.append(b.a, .{ .assign = .{
+            .place = .of(ref),
+            .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .of(value) } },
+        } });
         try feed(b, ts, key, tag, ref, state);
     }
 

@@ -13,6 +13,9 @@ const constrained = @import("constrained.zig");
 const error_set = @import("error_set.zig");
 const Def = ids.Def;
 const Error = query.Error;
+const mem = std.mem;
+
+const no_source = "body source unavailable";
 
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
@@ -72,7 +75,9 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
                 if (written.tag(param) == .param and written.measure(written.as(.param, param).ty) != null) break true;
             } else false);
             result.named = f.body != .none and (written.resultLength(f.ret) != null or for (active) |param| {
-                if (written.tag(param) == .param and written.lengthPath(written.as(.param, param).ty) != null) break true;
+                if (written.tag(param) == .param and written.lengthPath(written.as(.param, param).ty) != null) {
+                    break true;
+                }
             } else false);
             return result;
         },
@@ -88,7 +93,16 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
             }
             var unsaid = false;
             c.unsaid = &unsaid;
-            const result = try function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret, null);
+            const result = try function(
+                q,
+                d,
+                &c,
+                .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen },
+                .empty,
+                f.params,
+                f.ret,
+                null,
+            );
             return if (unsaid) (try q.callable(d)).signature else result;
         },
         // An `async` or `gen` block. Its body says what it gives.
@@ -99,8 +113,25 @@ fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
 
 pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
-    var nested = Context{ .regions = f.binder.len, .binder = .of(q, d, f.binder), .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .shut = true };
-    const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret, null);
+    var nested = Context{
+        .regions = f.binder.len,
+        .binder = .of(q, d, f.binder),
+        .depth = c.depth + 1,
+        .generics = c.generics,
+        .holes = c.holes,
+        .around = c,
+        .shut = true,
+    };
+    const result = try function(
+        q,
+        d,
+        &nested,
+        f.flags,
+        try convention(q, d, f.flags.is_extern, f.abi),
+        f.params,
+        f.ret,
+        null,
+    );
     const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
     try constrained.check(q, d, .pointer, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
     return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
@@ -108,12 +139,26 @@ pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
 
 /// Every convention that Rust has a name for, and whether some system that blaze writes code for has it.
 const conventions = std.StaticStringMap(bool).initComptime(.{
-    .{ "C", true },                  .{ "C-unwind", true },           .{ "system", true },               .{ "system-unwind", true },         .{ "cdecl", true },             .{ "cdecl-unwind", true },   .{ "efiapi", true },
-    .{ "sysv64", true },             .{ "sysv64-unwind", true },      .{ "win64", true },                .{ "win64-unwind", true },          .{ "x86-interrupt", true },     .{ "stdcall", true },        .{ "stdcall-unwind", true },
-    .{ "fastcall", true },           .{ "fastcall-unwind", true },    .{ "vectorcall", true },           .{ "vectorcall-unwind", true },     .{ "Rust", true },              .{ "rust-call", true },      .{ "rust-cold", true },
-    .{ "rust-preserve-none", true }, .{ "tail", true },               .{ "custom", true },               .{ "llvm-intrinsic", true },        .{ "rust-invalid", false },     .{ "thiscall", false },      .{ "thiscall-unwind", false },
-    .{ "aapcs", false },             .{ "aapcs-unwind", false },      .{ "ptx-kernel", false },          .{ "gpu-kernel", false },           .{ "msp430-interrupt", false }, .{ "avr-interrupt", false }, .{ "avr-non-blocking-interrupt", false },
-    .{ "riscv-interrupt-m", false }, .{ "riscv-interrupt-s", false }, .{ "cmse-nonsecure-call", false }, .{ "cmse-nonsecure-entry", false },
+    .{ "C", true },                           .{ "C-unwind", true },
+    .{ "system", true },                      .{ "system-unwind", true },
+    .{ "cdecl", true },                       .{ "cdecl-unwind", true },
+    .{ "efiapi", true },                      .{ "sysv64", true },
+    .{ "sysv64-unwind", true },               .{ "win64", true },
+    .{ "win64-unwind", true },                .{ "x86-interrupt", true },
+    .{ "stdcall", true },                     .{ "stdcall-unwind", true },
+    .{ "fastcall", true },                    .{ "fastcall-unwind", true },
+    .{ "vectorcall", true },                  .{ "vectorcall-unwind", true },
+    .{ "Rust", true },                        .{ "rust-call", true },
+    .{ "rust-cold", true },                   .{ "rust-preserve-none", true },
+    .{ "tail", true },                        .{ "custom", true },
+    .{ "llvm-intrinsic", true },              .{ "rust-invalid", false },
+    .{ "thiscall", false },                   .{ "thiscall-unwind", false },
+    .{ "aapcs", false },                      .{ "aapcs-unwind", false },
+    .{ "ptx-kernel", false },                 .{ "gpu-kernel", false },
+    .{ "msp430-interrupt", false },           .{ "avr-interrupt", false },
+    .{ "avr-non-blocking-interrupt", false }, .{ "riscv-interrupt-m", false },
+    .{ "riscv-interrupt-s", false },          .{ "cmse-nonsecure-call", false },
+    .{ "cmse-nonsecure-entry", false },
 });
 
 /// Those of them that say how `...` is passed.
@@ -126,13 +171,13 @@ const variadic = std.StaticStringMap(void).initComptime(.{
 pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.Symbol {
     const tok = abi.unwrap() orelse return if (external) try q.symbol("C") else .empty;
     const literal = q.text(q.source(d).tokens.text.at(@backingInt(tok)));
-    const start = std.mem.findScalar(u8, literal, '"') orelse return q.fail(d, "ABI literal");
-    const end = std.mem.findScalarLast(u8, literal, '"') orelse return q.fail(d, "ABI literal");
+    const start = mem.findScalar(u8, literal, '"') orelse return q.fail(d, "ABI literal");
+    const end = mem.findScalarLast(u8, literal, '"') orelse return q.fail(d, "ABI literal");
     if (end == start) return q.fail(d, "ABI literal");
     const name = literal[start + 1 .. end];
-    if (std.mem.findScalar(u8, name, '\\') != null) return q.gap(d, "escaped ABI");
+    if (mem.findScalar(u8, name, '\\') != null) return q.gap(d, "escaped ABI");
     if (!(conventions.get(name) orelse return q.fail(d, "E0703"))) return q.fail(d, "E0570");
-    return if (std.mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
+    return if (mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
 fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_self: *bool, native: bool) Error!ty.Ty {
@@ -145,26 +190,42 @@ fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_s
             const base = try lower.lower(q, d, c, p.ty);
             if (p.by_ref == .yes) {
                 const region = try lower.lifetime(q, d, c, p.lifetime);
-                break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
+                break :blk try q.types.make(.{ .ref = .{
+                    .ty = base,
+                    .region = region,
+                    .mutability = if (p.mutability == .mut) .mut else .not,
+                } });
             }
             break :blk base;
         },
         .param => |p| blk: {
             if (p.ty == .none) return q.fail(d, "inferred closure parameter");
-            const borrowed_input = native and modes.through(p.mode, tr, p.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)));
+            const borrowed_input = native and
+                modes.through(p.mode, tr, p.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)));
             const input = if (borrowed_input)
                 try lower.reference(q, d, c, p.ty, .none, if (p.mode == .change) .mut else .not)
             else
                 try lower.lower(q, d, c, p.ty);
             // The caller borrows the default just as it borrows a supplied value.
-            if (p.default != .none) try q.expectConst(d, p.default, if (borrowed_input) q.types.field(input, .ref, .ty) else input);
+            if (p.default != .none) {
+                try q.expectConst(d, p.default, if (borrowed_input) q.types.field(input, .ref, .ty) else input);
+            }
             break :blk input;
         },
         else => return q.fail(d, "parameter syntax"),
     };
 }
 
-fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index, from: ?tree.List) Error!query.Signature {
+fn function(
+    q: anytype,
+    d: Def,
+    c: *Context,
+    flags: tree.FnFlags,
+    abi: ids.Symbol,
+    list: tree.List,
+    ret: tree.Index,
+    from: ?tree.List,
+) Error!query.Signature {
     if (flags.variadic and !variadic.has(q.text(abi))) return q.fail(d, "E0045");
     const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
@@ -192,23 +253,48 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     c.input = false;
     c.said = null;
     const receiver = if (has_self) try borrowed(q, d, args[0].term()) else null;
-    const named_view = if (q.source(d).tree.lengthPath(ret)) |path| if (q.path(d, path)) |r| r.res == .local else false else false;
+    const named_view = if (q.source(d).tree.lengthPath(ret)) |path|
+        if (q.path(d, path)) |r| r.res == .local else false
+    else
+        false;
     if (from) |sources| {
         if (named_view or @import("generics.zig").leavesOut(q, d, ret)) {
             const borrow = if (receiver) |r| r.output(.{}) else null;
-            c.output = try @import("result_regions.zig").select(q, d, params[0..count], args[0..count], sources, first, &c.regions, borrow, said, carried);
+            c.output = try @import("result_regions.zig").select(
+                q,
+                d,
+                params[0..count],
+                args[0..count],
+                sources,
+                first,
+                &c.regions,
+                borrow,
+                said,
+                carried,
+            );
             if (c.output == null) return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
     } else c.output = if (receiver) |r| r.output(said) else said.output();
-    const result_ty = if (named_view) try lower.reference(q, d, c, ret, .none, .not) else if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
+    const result_ty = if (named_view)
+        try lower.reference(q, d, c, ret, .none, .not)
+    else if (ret != .none)
+        try lower.lower(q, d, c, ret)
+    else
+        ty.Term.unit;
     args[count] = .of(.ty, if (flags.suspends()) try hiddenOutput(q, d, c) else result_ty);
-    if (abi != .empty) for (args) |arg| {
-        const part = q.types.get(arg.term());
-        if (part == .tuple and part.tuple.names != .empty)
-            return q.fail(d, "a structural record has no foreign ABI");
-    };
+    if (abi != .empty) {
+        for (args) |arg| {
+            const part = q.types.get(arg.term());
+            if (part == .tuple and part.tuple.names != .empty)
+                return q.fail(d, "a structural record has no foreign ABI");
+        }
+    }
     return .{
-        .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args), .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic, .pure = flags.pure }, .abi = abi } }),
+        .sig = try q.types.make(.{ .sig = .{
+            .tys = try q.types.list(args),
+            .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic, .pure = flags.pure },
+            .abi = abi,
+        } }),
         .regions = c.regions,
         .constness = if (flags.is_const) .const_ else .not,
         .has_self = has_self,
@@ -228,7 +314,10 @@ fn hiddenOutput(q: anytype, d: Def, c: *Context) Error!ty.Ty {
 
 fn constructor(q: anytype, d: Def) Error!query.Signature {
     const variant = q.parent(d) orelse return q.fail(d, "constructor parent");
-    const adt = if (q.kind(variant) == .variant) q.parent(variant) orelse return q.fail(d, "variant parent") else variant;
+    const adt = if (q.kind(variant) == .variant)
+        q.parent(variant) orelse return q.fail(d, "variant parent")
+    else
+        variant;
     const children = q.children(variant);
     var buf: [16]ty.Arg = undefined;
     const args: []ty.Arg = if (children.len < buf.len) &buf else try q.a.alloc(ty.Arg, children.len + 1);
@@ -239,38 +328,47 @@ fn constructor(q: anytype, d: Def) Error!query.Signature {
         count += 1;
     }
     args[count] = .of(.ty, try q.types.make(.{ .adt = .{ .def = adt, .args = try q.identity(adt) } }));
-    return .{ .regions = 0, .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args[0 .. count + 1]), .abi = .empty, .flags = .{} } }), .has_self = false, .constness = .const_ };
+    return .{
+        .regions = 0,
+        .sig = try q.types.make(.{ .sig = .{
+            .tys = try q.types.list(args[0 .. count + 1]),
+            .abi = .empty,
+            .flags = .{},
+        } }),
+        .has_self = false,
+        .constness = .const_,
+    };
 }
 
 pub const Closure = query.Closure;
 
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
-    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    const above = q.db.above orelse return q.fail(owner, no_source);
     return above.closures(q, owner);
 }
 
 pub fn opaques(q: anytype, d: Def) Error![]const Def {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.opaques(q, d);
 }
 
 pub fn checked(q: anytype, d: Def) Error!query.Stored {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.checked(q, d);
 }
 
 pub fn graph(q: anytype, d: Def) Error!query.Stored {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.graph(q, d, false);
 }
 
 pub fn graphInConst(q: anytype, d: Def) Error!query.Stored {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.graph(q, d, true);
 }
 
 pub fn revealed(q: anytype, d: Def) Error!ty.Ty {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.revealed(q, d);
 }
 
@@ -285,7 +383,7 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
 }
 
 pub fn suspended(q: anytype, owner: Def) Error![]const query.Held {
-    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    const above = q.db.above orelse return q.fail(owner, no_source);
     return above.held(q, owner);
 }
 
@@ -307,7 +405,8 @@ fn closure(q: anytype, d: Def) Error!Closure {
     return record(q, d, try q.closures(try maker(q, d)));
 }
 
-/// Whether the checked body still has the closure. A text that borrows its holes is lowered without the one it was read with.
+/// Whether the checked body still has the closure. A text that borrows its holes is lowered without the one it was read
+/// with.
 pub fn made(q: anytype, d: Def) Error!bool {
     for (try q.closures(try maker(q, d))) |x| if (x.def == d) return true;
     return false;
@@ -382,7 +481,8 @@ fn borrowed(q: anytype, d: Def, receiver: ty.Ty) Error!SelfBorrow {
     return borrow;
 }
 
-/// What a function says that it returns, which of an async one is what its future gives, and of one that yields what each turn gets.
+/// What a function says that it returns, which of an async one is what its future gives, and of one that yields what
+/// each turn gets.
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
     const t = try outlined(q, d);
     return if (try error_set.hole(q, d) == null) t else error_set.filled(q.types, t, try q.errorSet(d));

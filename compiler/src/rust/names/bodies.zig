@@ -13,11 +13,37 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
             else => true,
         },
         .global_asm => true,
-        // The default of a field, the number of a variant, and `const { .. }`: the body around that one only gives it its types.
-        .anon_const => root.column(d, .const_context) == .inline_body or root.column(d, .const_context) == .record_default or switch (root.column(root.column(d, .parent), .kind)) {
-            .field, .variant => true,
-            else => false,
-        },
-        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
+        // The default of a field, the number of a variant, and `const { .. }`: the body around that one only gives it
+        // its types.
+        .anon_const => root.column(d, .const_context) == .inline_body or
+            root.column(d, .const_context) == .record_default or
+            switch (root.column(root.column(d, .parent), .kind)) {
+                .field, .variant => true,
+                else => false,
+            },
+        .module,
+        .struct_,
+        .union_,
+        .enum_,
+        .variant,
+        .constructor,
+        .trait,
+        .trait_alias,
+        .type_alias,
+        .impl,
+        .assoc_type,
+        .field,
+        .param_type,
+        .param_const,
+        .param_lifetime,
+        .opaque_type,
+        .param_impl,
+        .closure,
+        .foreign_mod,
+        .foreign_type,
+        .macro,
+        .extern_crate,
+        .use,
+        => false,
     };
 }

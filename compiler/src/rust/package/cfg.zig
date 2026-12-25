@@ -2,13 +2,18 @@
 //! features. Preserve parse errors even when the answer is already known.
 const std = @import("std");
 const S = @import("model.zig").S;
+const mem = std.mem;
+const testing = std.testing;
+
+const reliable_f16 = "target_has_reliable_f16";
+const reliable_f16_math = "target_has_reliable_f16_math";
 
 /// Build scripts, macro crates and what they use run while a crate is built.
 pub const Side = enum { host, target };
 
 pub fn flags(triple: S, side: Side) ![]const S {
     inline for (platforms) |platform| {
-        if (std.mem.eql(u8, triple, platform.triple)) return switch (side) {
+        if (mem.eql(u8, triple, platform.triple)) return switch (side) {
             .target => platform.cfg,
             .host => comptime unwinding(platform.cfg),
         };
@@ -39,21 +44,21 @@ pub const Profile = enum {
 fn unwinding(comptime cfg: []const S) []const S {
     @setEvalBranchQuota(100_000);
     var out: [cfg.len]S = undefined;
-    for (&out, cfg) |*flag, x| flag.* = if (std.mem.startsWith(u8, x, "panic=")) "panic=\"unwind\"" else x;
+    for (&out, cfg) |*flag, x| flag.* = if (mem.startsWith(u8, x, "panic=")) "panic=\"unwind\"" else x;
     const fixed = out;
     return &fixed;
 }
 
 pub fn matches(expr: S, triple: S, side: Side) !bool {
     const cfg = try flags(triple, side);
-    const input = std.mem.trim(u8, expr, " \t\n\r");
-    if (!std.mem.startsWith(u8, input, "cfg(")) {
+    const input = mem.trim(u8, expr, " \t\n\r");
+    if (!mem.startsWith(u8, input, "cfg(")) {
         if (input.len == 0) return error.InvalidTargetSelector;
         for (input) |c| switch (c) {
             'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.' => {},
             else => return error.InvalidTargetSelector,
         };
-        return std.mem.eql(u8, input, triple);
+        return mem.eql(u8, input, triple);
     }
     var p: Parser = .{ .rest = input[4..], .cfg = cfg };
     const yes = try p.predicate(0);
@@ -74,7 +79,7 @@ const Parser = struct {
     cfg: []const S,
 
     fn eat(self: *Parser, c: u8) bool {
-        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
+        self.rest = mem.trimStart(u8, self.rest, " \t\r\n");
         if (self.rest.len == 0 or self.rest[0] != c) return false;
         self.rest = self.rest[1..];
         return true;
@@ -82,8 +87,8 @@ const Parser = struct {
 
     fn predicate(self: *Parser, depth: u32) !bool {
         if (depth == 128) return error.TargetSelectorDepth;
-        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
-        const raw = std.mem.startsWith(u8, self.rest, "r#");
+        self.rest = mem.trimStart(u8, self.rest, " \t\r\n");
+        const raw = mem.startsWith(u8, self.rest, "r#");
         if (raw) self.rest = self.rest[2..];
         const input = self.rest;
         if (input.len == 0 or std.ascii.isDigit(input[0])) return error.InvalidTargetSelector;
@@ -93,13 +98,13 @@ const Parser = struct {
         const key = input[0..i];
         self.rest = input[i..];
         if (!raw and self.eat('(')) {
-            if (std.mem.eql(u8, key, "not")) {
+            if (mem.eql(u8, key, "not")) {
                 const value = try self.predicate(depth + 1);
                 if (!self.eat(')')) return error.InvalidTargetSelector;
                 return !value;
             }
-            const all = std.mem.eql(u8, key, "all");
-            if (!all and !std.mem.eql(u8, key, "any")) return error.UnsupportedTargetPredicate;
+            const all = mem.eql(u8, key, "all");
+            if (!all and !mem.eql(u8, key, "any")) return error.UnsupportedTargetPredicate;
             var result = all;
             while (!self.eat(')')) {
                 const value = try self.predicate(depth + 1);
@@ -113,19 +118,19 @@ const Parser = struct {
         }
         if (self.eat('=')) {
             if (!self.eat('"')) return error.InvalidTargetSelector;
-            const end = std.mem.indexOfScalar(u8, self.rest, '"') orelse return error.InvalidTargetSelector;
+            const end = mem.indexOfScalar(u8, self.rest, '"') orelse return error.InvalidTargetSelector;
             const value = self.rest[0..end];
             self.rest = self.rest[end + 1 ..];
             for (self.cfg) |flag| {
-                if (flag.len < key.len + 3 or flag[key.len] != '=' or !std.mem.startsWith(u8, flag, key)) continue;
-                if (std.mem.eql(u8, flag[key.len + 2 .. flag.len - 1], value)) return true;
+                if (flag.len < key.len + 3 or flag[key.len] != '=' or !mem.startsWith(u8, flag, key)) continue;
+                if (mem.eql(u8, flag[key.len + 2 .. flag.len - 1], value)) return true;
             }
             return false;
         }
         for (self.cfg) |flag| {
-            if (std.mem.eql(u8, flag, key)) return true;
+            if (mem.eql(u8, flag, key)) return true;
         }
-        return !raw and std.mem.eql(u8, key, "true");
+        return !raw and mem.eql(u8, key, "true");
     }
 };
 
@@ -133,7 +138,7 @@ const Parser = struct {
 pub fn pointerWidth(triple: S) !S {
     const key = "target_pointer_width=\"";
     for (try flags(triple, .target)) |flag| {
-        if (std.mem.startsWith(u8, flag, key)) return flag[key.len .. flag.len - 1];
+        if (mem.startsWith(u8, flag, key)) return flag[key.len .. flag.len - 1];
     }
     unreachable; // A test reads it for every target.
 }
@@ -145,7 +150,9 @@ pub const Panic = enum { abort, unwind };
 /// that no panic is caught.
 pub fn panic(triple: S, side: Side) !Panic {
     for (try flags(triple, side)) |flag| {
-        if (std.mem.startsWith(u8, flag, "panic=\"")) return std.meta.stringToEnum(Panic, flag["panic=\"".len .. flag.len - 1]).?;
+        if (mem.startsWith(u8, flag, "panic=\"")) {
+            return std.meta.stringToEnum(Panic, flag["panic=\"".len .. flag.len - 1]).?;
+        }
     }
     unreachable; // A test reads it for every target.
 }
@@ -193,8 +200,8 @@ const apple = [_]S{
     "target_has_atomic=\"128\"",
     "target_has_atomic_load_store=\"128\"",
     "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
+    reliable_f16,
+    reliable_f16_math,
     "target_object_format=\"mach-o\"",
     "target_os=\"macos\"",
     "target_vendor=\"apple\"",
@@ -222,8 +229,8 @@ const windows = [_]S{
 };
 const linux = [_]S{
     "target_family=\"unix\"",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
+    reliable_f16,
+    reliable_f16_math,
     "target_object_format=\"elf\"",
     "target_os=\"linux\"",
     "target_vendor=\"unknown\"",
@@ -240,8 +247,8 @@ const wasm = [_]S{
     "target_feature=\"nontrapping-fptoint\"",
     "target_feature=\"reference-types\"",
     "target_feature=\"sign-ext\"",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
+    reliable_f16,
+    reliable_f16_math,
     "target_object_format=\"wasm\"",
     "target_pointer_width=\"32\"",
     "target_vendor=\"unknown\"",
@@ -313,8 +320,8 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
     }) },
     .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ aborts ++ native ++ intel ++ windows ++ [_]S{
         "target_env=\"msvc\"",
-        "target_has_reliable_f16",
-        "target_has_reliable_f16_math",
+        reliable_f16,
+        reliable_f16_math,
     }) },
     .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ aborts ++ native ++ intel ++ windows ++ [_]S{
         "target_env=\"gnu\"",
@@ -345,40 +352,60 @@ test "rust.package target tables use target facts only" {
         .{ mac, "cfg(all())", true },
         .{ mac, "cfg(any())", false },
     };
-    for (cases) |case| try std.testing.expectEqual(case[2], try matches(case[1], case[0], .target));
-    for ([_]S{ "cfg(not())", "cfg(any(unix,))x", "cfg(any(unix, =))", "cfg(not(unix, windows))", "cfg(target_os=)" }) |bad| {
-        try std.testing.expectError(error.InvalidTargetSelector, matches(bad, mac, .target));
+    for (cases) |case| try testing.expectEqual(case[2], try matches(case[1], case[0], .target));
+    for ([_]S{
+        "cfg(not())",      "cfg(any(unix,))x", "cfg(any(unix, =))", "cfg(not(unix, windows))",
+        "cfg(target_os=)",
+    }) |bad| {
+        try testing.expectError(error.InvalidTargetSelector, matches(bad, mac, .target));
     }
-    try std.testing.expectError(error.UnsupportedTargetPredicate, matches("cfg(all(windows, unknown()))", mac, .target));
-    try std.testing.expectError(error.UnsupportedPackageTarget, flags("unlisted", .target));
+    try testing.expectError(error.UnsupportedTargetPredicate, matches("cfg(all(windows, unknown()))", mac, .target));
+    try testing.expectError(error.UnsupportedPackageTarget, flags("unlisted", .target));
 }
 
 test "rust.package every unit cfg round trips through target selection" {
     var buf: [160]u8 = undefined;
     for (platforms) |platform| {
         const cfg = try flags(platform.triple, .target);
-        const tables = for ([_]S{ "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu" }) |x| {
-            if (std.mem.eql(u8, platform.triple, x)) break true;
+        const tables = for ([_]S{
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+        }) |x| {
+            if (mem.eql(u8, platform.triple, x)) break true;
         } else false;
-        try std.testing.expectEqual(if (tables) Panic.unwind else .abort, try panic(platform.triple, .target));
-        try std.testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
-        try std.testing.expectEqualStrings(if (std.mem.startsWith(u8, platform.triple, "wasm32")) "32" else "64", try pointerWidth(platform.triple));
+        try testing.expectEqual(if (tables) Panic.unwind else .abort, try panic(platform.triple, .target));
+        try testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
+        try testing.expectEqualStrings(
+            if (mem.startsWith(u8, platform.triple, "wasm32")) "32" else "64",
+            try pointerWidth(platform.triple),
+        );
         // Only the panic strategy tells the sides apart.
         for (cfg, try flags(platform.triple, .host)) |x, y| {
-            if (std.mem.startsWith(u8, x, "panic=")) try std.testing.expectEqualStrings("panic=\"unwind\"", y) else try std.testing.expectEqualStrings(x, y);
+            if (mem.startsWith(u8, x, "panic=")) {
+                try testing.expectEqualStrings("panic=\"unwind\"", y);
+            } else {
+                try testing.expectEqualStrings(x, y);
+            }
         }
         for (cfg, 0..) |flag, i| {
-            for (cfg[0..i]) |prior| try std.testing.expect(!std.mem.eql(u8, flag, prior));
+            for (cfg[0..i]) |prior| try testing.expect(!mem.eql(u8, flag, prior));
             const expr = try std.fmt.bufPrint(&buf, "cfg({s})", .{flag});
-            try std.testing.expect(try matches(expr, platform.triple, .target));
+            try testing.expect(try matches(expr, platform.triple, .target));
         }
     }
 }
 
 test "rust.package a program built for speed stops at an overflow and drops what a test asserts" {
-    const t = std.testing;
-    for ([_]Profile{ .dev, .optimized, .release }, [_][3]bool{ .{ true, true, true }, .{ true, false, false }, .{ false, false, false } }) |p, want| {
-        for ([_]S{ "overflow_checks", "debug_assertions", "ub_checks" }, want) |flag, on| try t.expectEqual(on, p.has(flag));
+    const t = testing;
+    for ([_]Profile{ .dev, .optimized, .release }, [_][3]bool{
+        .{ true, true, true },
+        .{ true, false, false },
+        .{ false, false, false },
+    }) |p, want| {
+        for ([_]S{ "overflow_checks", "debug_assertions", "ub_checks" }, want) |flag, on| {
+            try t.expectEqual(on, p.has(flag));
+        }
         try t.expect(p.has("unix"));
     }
 }

@@ -10,13 +10,43 @@ const Context = @import("context.zig").Context;
 const G = query.Generics;
 const E = query.Error;
 const Def = ids.Def;
+const testing = std.testing;
 
 fn inherits(q: anytype, d: Def) bool {
     return switch (q.kind(d)) {
-        .assoc_fn, .assoc_type, .assoc_const, .field, .constructor, .variant, .opaque_type, .closure, .param_impl, .param_lifetime, .param_const, .param_type => true,
+        .assoc_fn,
+        .assoc_type,
+        .assoc_const,
+        .field,
+        .constructor,
+        .variant,
+        .opaque_type,
+        .closure,
+        .param_impl,
+        .param_lifetime,
+        .param_const,
+        .param_type,
+        => true,
         // A discriminant can name no parameter: each variant has one number for all arguments of the enum.
         .anon_const => if (q.parent(d)) |p| q.kind(p) != .variant else true,
-        .module, .struct_, .union_, .enum_, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .fn_, .const_, .static, .use, .extern_crate, .foreign_mod, .global_asm, .macro => false,
+        .module,
+        .struct_,
+        .union_,
+        .enum_,
+        .trait,
+        .trait_alias,
+        .type_alias,
+        .foreign_type,
+        .impl,
+        .fn_,
+        .const_,
+        .static,
+        .use,
+        .extern_crate,
+        .foreign_mod,
+        .global_asm,
+        .macro,
+        => false,
     };
 }
 
@@ -34,7 +64,9 @@ fn before(q: anytype, d: Def) E!G {
 
 pub fn generics(q: anytype, d: Def) E!G {
     // The parameter's own bounds can name each parameter. Only its default cannot.
-    if (q.kind(d) == .anon_const) if (q.parent(d)) |p| if (q.kind(p) == .param_type or q.kind(p) == .param_const) return before(q, p);
+    if (q.kind(d) == .anon_const) {
+        if (q.parent(d)) |p| if (q.kind(p) == .param_type or q.kind(p) == .param_const) return before(q, p);
+    }
     const parent = if (inherits(q, d)) try q.generics(q.parent(d) orelse return q.fail(d, "generic owner")) else null;
     const has_self = q.kind(d) == .trait or q.kind(d) == .trait_alias;
     var g: G = .{
@@ -47,7 +79,19 @@ pub fn generics(q: anytype, d: Def) E!G {
     // Inherited definitions can share their parent's syntax node, e.g. constructors.
     const fun = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
     switch (q.kind(d)) {
-        .trait, .trait_alias, .fn_, .assoc_fn, .assoc_type, .assoc_const, .const_, .impl, .type_alias, .struct_, .union_, .enum_ => {},
+        .trait,
+        .trait_alias,
+        .fn_,
+        .assoc_fn,
+        .assoc_type,
+        .assoc_const,
+        .const_,
+        .impl,
+        .type_alias,
+        .struct_,
+        .union_,
+        .enum_,
+        => {},
         else => return g,
     }
     var count: usize = @intFromBool(has_self);
@@ -142,7 +186,10 @@ pub fn generics(q: anytype, d: Def) E!G {
         var ctx: Context = .{ .generics = &g, .input = fun, .regions = g.late_regions };
         const paths = @import("paths.zig");
         const target = try q.generics(dep.target);
-        const prefix = if (target.has_self) try q.types.list(&.{.of(.ty, if (fun) .err else try lowering.lower(q, d, &ctx, q.node(d).item_impl.self))}) else ty.Term.no_args;
+        const prefix = if (target.has_self)
+            try q.types.list(&.{.of(.ty, if (fun) .err else try lowering.lower(q, d, &ctx, q.node(d).item_impl.self))})
+        else
+            ty.Term.no_args;
         const actual = try paths.args(q, d, &ctx, dep.target, dep.args, prefix);
         p.const_ty = try paths.subst(q, d, p.const_ty.?, actual);
         if (q.types.flags(p.const_ty.?).has_err) return q.fail(d, "E0770");
@@ -219,6 +266,7 @@ const Use = struct {
     input: bool = false,
     output: bool = false,
     predicate: bool = false,
+
     fn late(self: Use) bool {
         return !self.predicate and (self.input or !self.output);
     }
@@ -233,12 +281,14 @@ pub fn implSelfRegions(q: anytype, d: Def) u32 {
 /// How many lifetimes the bounds of the `impl Trait` arguments leave out.
 fn argumentRegions(q: anytype, d: Def) E!u32 {
     var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
-    for (q.children(d)) |child| if (q.kind(child) == .param_impl) {
-        uses.owner = child;
-        uses.text = q.source(child).tokens.text;
-        uses.t = &q.source(child).tree;
-        uses.list(q.node(child).ty_impl.bounds, .header);
-    };
+    for (q.children(d)) |child| {
+        if (q.kind(child) == .param_impl) {
+            uses.owner = child;
+            uses.text = q.source(child).tokens.text;
+            uses.t = &q.source(child).tree;
+            uses.list(q.node(child).ty_impl.bounds, .header);
+        }
+    }
     if (uses.elided > 1 << 21) return q.fail(d, "argument lifetime count");
     return uses.elided;
 }
@@ -268,7 +318,10 @@ pub fn modes(q: anytype, d: Def) bool {
 
 pub fn fieldOwner(q: anytype, field: Def) E!?Def {
     const parent = q.parent(field) orelse return q.fail(field, "field without parent");
-    const owner = if (q.kind(parent) == .variant) q.parent(parent) orelse return q.fail(field, "variant without parent") else parent;
+    const owner = if (q.kind(parent) == .variant)
+        q.parent(parent) orelse return q.fail(field, "variant without parent")
+    else
+        parent;
     return if (modes(q, owner)) owner else null;
 }
 
@@ -342,6 +395,7 @@ const Position = enum {
         return pos == .header or pos == .result or pos == .storage;
     }
 };
+
 fn Uses(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -433,7 +487,8 @@ fn Uses(comptime Q: type) type {
 
         fn expansion(self: *Self, n: tree.Index, pos: Position) void {
             const q = self.worker;
-            const out = q.fact(self.owner, .shell).output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
+            const out = q.fact(self.owner, .shell).output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse
+                return;
             const saved = .{ q.expansion, self.text, self.t };
             defer q.expansion, self.text, self.t = saved;
             q.expansion = .{ .owner = self.owner, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -470,22 +525,30 @@ fn Uses(comptime Q: type) type {
                     continue;
                 }
                 var expected: ?ty.Ty = null;
-                if (q.path(self.owner, path)) |r| if (r.res == .def) {
-                    var index: usize = 0;
-                    for (q.children(r.res.def)) |child| {
-                        const k = q.kind(child);
-                        if (k != .param_type and k != .param_const) continue;
-                        if (index == slot) {
-                            if (k == .param_const) {
-                                const declared = try q.typeOf(child);
-                                if (q.types.flags(declared).has_param) try self.dependent.append(q.a, .{ .index = self.anonymous.items.len, .target = r.res.def, .args = args });
-                                expected = declared;
+                if (q.path(self.owner, path)) |r| {
+                    if (r.res == .def) {
+                        var index: usize = 0;
+                        for (q.children(r.res.def)) |child| {
+                            const k = q.kind(child);
+                            if (k != .param_type and k != .param_const) continue;
+                            if (index == slot) {
+                                if (k == .param_const) {
+                                    const declared = try q.typeOf(child);
+                                    if (q.types.flags(declared).has_param) {
+                                        try self.dependent.append(q.a, .{
+                                            .index = self.anonymous.items.len,
+                                            .target = r.res.def,
+                                            .args = args,
+                                        });
+                                    }
+                                    expected = declared;
+                                }
+                                break;
                             }
-                            break;
+                            index += 1;
                         }
-                        index += 1;
                     }
-                };
+                }
                 self.addHole(n, expected);
             }
         }
@@ -544,7 +607,9 @@ fn Uses(comptime Q: type) type {
                         self.list(x.bounds, pos);
                         for (self.t.list(x.bounds)) |b| {
                             if (self.t.tag(b) == .bound_use) break;
-                        } else if (lowering.capturesAll(self.worker, self.owner, self.worker.source(self.owner), n)) self.everyOutput();
+                        } else if (lowering.capturesAll(self.worker, self.owner, self.worker.source(self.owner), n)) {
+                            self.everyOutput();
+                        }
                     },
                 },
                 .ty_macro => self.expansion(n, pos),
@@ -555,7 +620,11 @@ fn Uses(comptime Q: type) type {
                         return;
                     };
                     // A projection in an input type, `Self::Item<'a>` too, cannot constrain its arguments.
-                    if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
+                    if (pos == .input and
+                        (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false)))
+                    {
+                        return;
+                    }
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
                     if (pos == .anonymous) {
@@ -571,7 +640,11 @@ fn Uses(comptime Q: type) type {
                         return;
                     }
                     if (pos == .header or pos == .result) self.elided +|= omitted(self.worker, self.owner, n);
-                    if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
+                    if (pos == .input and segments.len != 0) {
+                        self.walk(segments[segments.len - 1], pos);
+                    } else {
+                        self.list(x.segments, pos);
+                    }
                 },
                 .segment => |x| self.walk(x.args, pos),
                 .angle_args => |x| self.list(x.args, pos),
@@ -600,7 +673,7 @@ fn Uses(comptime Q: type) type {
 }
 
 test "rust.items slots of unnamed lifetimes in nested impl paths" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = @import("fixture.zig");
@@ -613,22 +686,30 @@ test "rust.items slots of unnamed lifetimes in nested impl paths" {
         \\struct S<'a, 'b, T>(&'a T, &'b T);
         \\impl A<S<'_, '_, u8>> for S<'_, '_, &u8> {}
     );
-    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var db = try @import("mod.zig").Database(fixture.Crate).init(
+        a,
+        symbols,
+        global,
+        &.{&crate},
+        &.{crate.count()},
+        1,
+        null,
+    );
     var q = db.worker(a, 0);
     const d = crate.first(.impl);
     const g = try q.generics(d);
-    try std.testing.expectEqual(5, g.count());
+    try testing.expectEqual(5, g.count());
     const header = try q.impl(d);
     const self = q.types.items(q.types.field(header.self, .adt, .args));
     const tr = q.types.items(header.trait.?.args)[1].term();
     const args = q.types.items(q.types.field(tr, .adt, .args));
-    try std.testing.expectEqual(0, q.types.field(self[0].term(), .re_param, .index));
-    try std.testing.expectEqual(2, q.types.field(q.types.field(self[2].term(), .ref, .region), .re_param, .index));
-    try std.testing.expectEqual(4, q.types.field(args[1].term(), .re_param, .index));
+    try testing.expectEqual(0, q.types.field(self[0].term(), .re_param, .index));
+    try testing.expectEqual(2, q.types.field(q.types.field(self[2].term(), .ref, .region), .re_param, .index));
+    try testing.expectEqual(4, q.types.field(args[1].term(), .re_param, .index));
 }
 
 test "rust.items a lifetime that only a projection has is early, however the projection is written" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = @import("fixture.zig");
@@ -639,17 +720,25 @@ test "rust.items a lifetime that only a projection has is early, however the pro
     const crate = try fixture.parse(a, symbols,
         \\trait F { type Out<'a>; fn short<'a>(x: Self::Out<'a>) -> Self::Out<'a>; fn long<'a>(x: <Self as F>::Out<'a>) -> &'a u8; fn plain<'a>(x: &'a u8, y: Self::Out<'a>) -> &'a u8; }
     );
-    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var db = try @import("mod.zig").Database(fixture.Crate).init(
+        a,
+        symbols,
+        global,
+        &.{&crate},
+        &.{crate.count()},
+        1,
+        null,
+    );
     var q = db.worker(a, 0);
     for ([_][]const u8{ "short", "long", "plain" }, [_]usize{ 1, 1, 0 }) |name, early| {
         const g = try q.generics(crate.named(name));
-        try std.testing.expectEqual(early, g.own.len);
-        try std.testing.expectEqual(1 - early, g.late_regions);
+        try testing.expectEqual(early, g.own.len);
+        try testing.expectEqual(1 - early, g.late_regions);
     }
 }
 
 test "rust.items hidden region precedes T even when the impl was written by a Rust macro" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = @import("fixture.zig");
@@ -671,23 +760,34 @@ test "rust.items hidden region precedes T even when the impl was written by a Ru
     };
     origins[@backingInt(crate.source.tree.token(crate.row(p).place.node))].edition = .blaze2027;
     crate.source.tokens.origin = .{ .loose = origins };
-    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var db = try @import("mod.zig").Database(fixture.Crate).init(
+        a,
+        symbols,
+        global,
+        &.{&crate},
+        &.{crate.count()},
+        1,
+        null,
+    );
     var q = db.worker(a, 0);
     const g = try q.generics(p);
-    try std.testing.expectEqual(2, g.count());
-    try std.testing.expect(g.at(0).synthetic and g.at(0).sort == .region);
+    try testing.expectEqual(2, g.count());
+    try testing.expect(g.at(0).synthetic and g.at(0).sort == .region);
     const args = q.types.items(try q.identity(p));
     const ctor = try q.signature(crate.first(.constructor));
     const terms = q.types.items(q.types.field(ctor.sig, .sig, .tys));
-    try std.testing.expectEqual(args[0].term(), q.types.field(terms[0].term(), .ref, .region));
-    try std.testing.expectEqual(args[1].term(), q.types.field(terms[0].term(), .ref, .ty));
-    try std.testing.expectEqual(try q.typeOf(p), terms[1].term());
+    try testing.expectEqual(args[0].term(), q.types.field(terms[0].term(), .ref, .region));
+    try testing.expectEqual(args[1].term(), q.types.field(terms[0].term(), .ref, .ty));
+    try testing.expectEqual(try q.typeOf(p), terms[1].term());
     const ways = try @import("../types/variance.zig").of(a, q.types, &q, try q.memory(), p);
-    try std.testing.expect(ways.at(0) == .co and ways.at(1) == .co);
+    try testing.expect(ways.at(0) == .co and ways.at(1) == .co);
     const bounds = try q.inferredOutlives(p);
-    try std.testing.expectEqual(1, bounds.len);
-    try std.testing.expectEqual(try @import("../types/outlives.zig").predicate(q.types, args[1].term(), args[0].term()), bounds[0]);
+    try testing.expectEqual(1, bounds.len);
+    try testing.expectEqual(
+        try @import("../types/outlives.zig").predicate(q.types, args[1].term(), args[0].term()),
+        bounds[0],
+    );
     const header = try q.impl(crate.first(.impl));
     const actual = q.types.items(q.types.field(header.self, .adt, .args));
-    try std.testing.expectEqual(args[0].term(), actual[0].term());
+    try testing.expectEqual(args[0].term(), actual[0].term());
 }

@@ -28,8 +28,23 @@ test "rust.flow overloaded index returns a borrowed place and assignment reserve
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+    const names = try rust.names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "flow.rs",
+        .read = Fixture.read,
+        .edition = .rust2024,
+    });
+    var db = try rust.items.Database(rust.names.Crate).init(
+        a,
+        symbols,
+        ts.global,
+        &.{&names},
+        &.{names.rows.len},
+        1,
+        &rust.mono.above,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
@@ -37,7 +52,17 @@ test "rust.flow overloaded index returns a borrowed place and assignment reserve
     var cache: types.solve.Cache = .{};
     const facts = try collect(a, ts, &q, &cache, &h, &checked, .prim(.u32), .whole);
     const built = try @import("../../flow/build/mod.zig").withFacts(a, ts, &h, &checked, .prim(.u32), true, facts);
-    const out = try @import("../../flow/mod.zig").runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u32), .rust2024, true);
+    const out = try @import("../../flow/mod.zig").runWithItems(
+        a,
+        ts,
+        &q,
+        &cache,
+        &h,
+        &checked,
+        .prim(.u32),
+        .rust2024,
+        true,
+    );
     try std.testing.expect(out == .body);
     var calls: usize = 0;
     for (out.body.blocks) |block| {

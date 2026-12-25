@@ -16,7 +16,11 @@ pub const Case = struct {
 fn program(a: A, cases: []const Case) !S {
     var text: std.ArrayList(u8) = .empty;
     for (cases, 0..) |row, i| {
-        try text.print(a, "mod sample{d} {{\n{s}\npub fn run() -> u32 {{ checksum(std::hint::black_box({d}u32)) }}\n}}\n", .{ i, row.source, row.input });
+        try text.print(
+            a,
+            "mod sample{d} {{\n{s}\npub fn run() -> u32 {{ checksum(std::hint::black_box({d}u32)) }}\n}}\n",
+            .{ i, row.source, row.input },
+        );
     }
     try text.appendSlice(a, "fn main() {\n");
     for (0..cases.len) |i| try text.print(a, "println!(\"{{}}\", sample{d}::run());\n", .{i});
@@ -53,7 +57,13 @@ pub fn compare(a: A, io: std.Io, cases: []const Case) !void {
     for (cases) |row| {
         const line = lines.next() orelse return error.StdoutMismatch;
         if (try std.fmt.parseInt(u32, line, 10) != row.expected) {
-            std.debug.print("seed {d} input {d} expected {d} rustc {s}\n{s}\n", .{ row.seed, row.input, row.expected, line, row.source });
+            std.debug.print("seed {d} input {d} expected {d} rustc {s}\n{s}\n", .{
+                row.seed,
+                row.input,
+                row.expected,
+                line,
+                row.source,
+            });
             return error.StdoutMismatch;
         }
     }

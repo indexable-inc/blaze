@@ -11,20 +11,23 @@ const items = @import("../../items/effects.zig");
 const Certain = @import("certain.zig").Certain;
 const choice = @import("chosen.zig");
 const Def = @import("../../ids.zig").Def;
+const ty = @import("../../types/ty.zig");
+const dispatch = @import("../dispatch.zig");
+const ArrayList = std.ArrayList;
 const Sink = struct {
     q: @FieldType(Certain, "q"),
     a: std.mem.Allocator,
     ids: *const code.calls.Instances,
     intrinsics: *const code.calls.intrinsics.Table,
-    types: @import("../../types/ty.zig").Types,
+    types: ty.Types,
     drops: *const ends.Table,
     non_null: ?Def,
     wrappers: [2]?Def,
     pool: *const code.constants.Pool,
     vtables: *const @import("../../code/virtual.zig").Registry,
-    edges: std.ArrayList(u32) = .empty,
+    edges: ArrayList(u32) = .empty,
     // Taking an address constrains its target without making it a call edge.
-    pure: std.ArrayList(u32) = .empty,
+    pure: ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
     /// Whether to list what `body` makes pointers and objects of. A record has it in its needs.
@@ -34,13 +37,28 @@ const Sink = struct {
     hooks: ?*const ends.Assertions = null,
     /// What the body at hand passes to its calls, which begin at edge `first`, and what is taken as given to it.
     first: usize = 0,
-    passes: std.ArrayList(choice.Pass) = .empty,
+    passes: ArrayList(choice.Pass) = .empty,
     values: ?choice.Body = null,
     chosen: choice.Chosen = .none,
     asked: u8 = 0,
+
     fn of(queue: anytype) Sink {
-        return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .wrappers = .{ queue.q.lang(.maybe_uninit), queue.q.lang(.manually_drop) }, .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
+        return .{
+            .q = queue.q,
+            .a = queue.scratch,
+            .ids = &queue.ids,
+            .intrinsics = &queue.dispatch.intrinsics,
+            .types = queue.ts,
+            .drops = &queue.drops,
+            .non_null = queue.q.lang(.non_null),
+            .wrappers = .{ queue.q.lang(.maybe_uninit), queue.q.lang(.manually_drop) },
+            .pool = &queue.pool,
+            .vtables = &queue.dispatch.vtables,
+            .records = &queue.records,
+            .jobs = @intCast(queue.jobs.items.len),
+        };
     }
+
     fn body(self: *Sink, queue: anytype, i: usize) !choice.Function {
         const work = queue.workOf(i);
         const job_key = queue.jobs.items[i].key;
@@ -72,7 +90,7 @@ const Sink = struct {
             self.bits = bits;
         }
         self.first = 0;
-        var list: std.ArrayList(choice.Way) = .empty;
+        var list: ArrayList(choice.Way) = .empty;
         var ways = try self.values.?.ways(self.q, self.asked) orelse return .{ .passes = passes };
         while (ways.next()) |chosen| {
             self.chosen = chosen;
@@ -82,76 +100,100 @@ const Sink = struct {
             self.bits = before;
             try flow.scan(self.a, work.body.?, self);
             if (self.bits == bits and std.mem.eql(u32, self.edges.items, calls)) continue;
-            try list.append(self.a, .{ .chosen = chosen, .calls = self.edges.items, .passes = self.passes.items, .effects = self.bits });
+            try list.append(self.a, .{
+                .chosen = chosen,
+                .calls = self.edges.items,
+                .passes = self.passes.items,
+                .effects = self.bits,
+            });
         }
         return .{ .passes = passes, .ways = list.items };
     }
+
     fn certain(self: *const Sink, b: *const g.Body) Certain {
         return .{ .q = self.q, .ts = self.types, .body = b };
     }
+
     pub fn holds(self: *const Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "assert")) !bool {
         return self.certain(b).holds(n, x);
     }
+
     pub fn taken(self: *Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
         return try self.certain(b).taken(n, x) orelse self.values.?.taken(self.q, n, x, self.chosen, &self.asked);
     }
-    pub fn ts(self: *const Sink) @import("../../types/ty.zig").Types {
+
+    pub fn ts(self: *const Sink) ty.Types {
         return self.types;
     }
+
     /// The code of an instance has the parts already.
-    pub fn rebuilds(_: *const Sink, _: @import("../../types/ty.zig").Ty) !bool {
+    pub fn rebuilds(_: *const Sink, _: ty.Ty) !bool {
         return false;
     }
+
     pub fn isNonNull(self: *const Sink, d: Def) bool {
         return self.non_null == d;
     }
+
     pub fn isWrapper(self: *const Sink, d: Def) bool {
         return self.wrappers[0] == d or self.wrappers[1] == d;
     }
+
     pub fn showsField(self: *const Sink, d: Def) error{OutOfMemory}!bool {
         return singleView(self.q, d);
     }
+
     pub fn isCell(self: *const Sink, d: Def) bool {
         return self.q.langOf(d) == .unsafe_cell;
     }
-    pub fn unwritten(self: *const Sink, d: Def) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
+
+    pub fn unwritten(self: *const Sink, d: Def) error{OutOfMemory}!?ty.Ty {
         return unwrittenStatic(self.q, d);
     }
+
     pub fn scratch(self: *const Sink) std.mem.Allocator {
         return self.a;
     }
+
     /// Adds the types of the fields of a struct, union or enum. False where it has no layout.
-    pub fn fields(self: *const Sink, t: @import("../../types/ty.zig").Ty, out: *std.ArrayList(@import("../../types/ty.zig").Ty)) error{OutOfMemory}!bool {
+    pub fn fields(self: *const Sink, t: ty.Ty, out: *ArrayList(ty.Ty)) error{OutOfMemory}!bool {
         const record = self.records.get(t) orelse return false;
         if (record.refused != null) return false;
         try out.appendSlice(self.a, record.fields);
         if (record.enumeration) |e| for (e.variants) |types| try out.appendSlice(self.a, types);
         return true;
     }
-    pub fn whole(_: *const Sink, t: @import("../../types/ty.zig").Ty) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
+
+    pub fn whole(_: *const Sink, t: ty.Ty) error{OutOfMemory}!?ty.Ty {
         return t;
     }
+
     pub fn seed(self: *Sink, e: row.Effect) void {
         self.bits |= row.bit(e);
     }
+
     pub fn unknown(self: *Sink) void {
         self.bits = row.all;
     }
+
     pub fn asserted(self: *Sink, n: usize, _: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {
         const hooks = self.hooks orelse return error.GapAssertInstance;
         const key = hooks.get(@fromBackingInt(@as(u32, @intCast(n)))) orelse return error.GapAssertInstance;
         const target = self.ids.get(key) orelse return error.GapAssertInstance;
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
+
     pub fn drop(self: *Sink, b: *const g.Body, d: @FieldType(g.Terminator, "drop")) !void {
         switch (try ends.resolve(self.drops, try g.placeType(self.types, b.locals, b.projections, d.place), d)) {
             .trivial => {},
             .item => |t| try self.call(.{ .constant = .{ .ty = t, .value = .zero_sized } }),
         }
     }
-    fn purePointer(self: *Sink, t: @import("../../types/ty.zig").Ty) bool {
+
+    fn purePointer(self: *Sink, t: ty.Ty) bool {
         return self.types.tag(t) == .fn_ptr and self.types.field(self.types.field(t, .fn_ptr, .sig), .sig, .flags).pure;
     }
+
     /// Whoever makes a pointer or an object answers for all that a call through it can do.
     pub fn cast(self: *Sink, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) !void {
         switch (c.kind) {
@@ -166,22 +208,32 @@ const Sink = struct {
             },
             .unsize => if (self.hands) {
                 const places = @import("../../code/places.zig");
-                const ends_ = try code.records_api.unsized(self.types, self.records, try places.pointee(self.types, from), try places.pointee(self.types, c.ty));
-                if (self.types.tag(ends_.to) == .dynamic and self.types.tag(ends_.from) != .dynamic) try self.object(.{ .source = ends_.from, .interface = ends_.to });
+                const ends_ = try code.records_api.unsized(
+                    self.types,
+                    self.records,
+                    try places.pointee(self.types, from),
+                    try places.pointee(self.types, c.ty),
+                );
+                if (self.types.tag(ends_.to) == .dynamic and self.types.tag(ends_.from) != .dynamic) {
+                    try self.object(.{ .source = ends_.from, .interface = ends_.to });
+                }
             },
             // Bits that were no function before: nobody made this one.
             .transmute => if (flow.conjures(self.types, from, c.ty)) self.unknown(),
             else => unreachable,
         }
     }
-    fn hand(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
+
+    fn hand(self: *Sink, key: ty.Ty) !void {
         const target = self.ids.get(key) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
+
     fn object(self: *Sink, key: @import("../../code/virtual.zig").Key) !void {
         const table = self.vtables.tables.get(key) orelse return self.unknown();
         for (table.entries) |entry| try self.hand(entry);
     }
+
     pub fn constant(self: *Sink, k: g.Constant) !void {
         if (!self.hands) return;
         switch (k.value) {
@@ -190,6 +242,7 @@ const Sink = struct {
             .zero_sized, .bytes, .assembly => {},
         }
     }
+
     /// The functions that an image leads to.
     fn memory(self: *Sink, root: code.constants.ImageId) !void {
         if (self.pool.image(root).pointers.len == 0 and self.pool.image(root).is == .data) return;
@@ -205,6 +258,7 @@ const Sink = struct {
             } else for (image.pointers) |p| try seen.put(self.a, p.target, {});
         }
     }
+
     /// What the code of a record takes the address of.
     fn needs(self: *Sink, linked: anytype) !void {
         for (linked.code.?.needs, linked.numbers) |need, number| switch (need) {
@@ -214,24 +268,30 @@ const Sink = struct {
             else => {},
         };
     }
+
     /// The vertex of what a record names.
     fn vertex(self: *const Sink, p: anytype) u32 {
         return if (p.foreign) self.jobs + p.number else p.number;
     }
-    fn requirePure(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
+
+    fn requirePure(self: *Sink, key: ty.Ty) !void {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
+
     pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
         const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
         const n = self.edges.items.len;
         try self.call(if (self.named(b, op)) |key| .{ .constant = .{ .ty = key, .value = .zero_sized } } else op);
-        if (self.edges.items.len != n) try self.values.?.passes(self.q, invocation.args, @intCast(n - self.first), &self.passes);
+        if (self.edges.items.len != n) {
+            try self.values.?.passes(self.q, invocation.args, @intCast(n - self.first), &self.passes);
+        }
     }
+
     /// The function behind a pointer that is a constant: `(const { pick::<T>() })(x)`, as `core` sorts. Null where the
     /// pointer may come from elsewhere.
-    fn named(self: *const Sink, b: *const g.Body, callee: g.Operand) ?@import("../../types/ty.zig").Ty {
+    fn named(self: *const Sink, b: *const g.Body, callee: g.Operand) ?ty.Ty {
         var op = callee;
         // Each step goes to the only assignment of a local. The bound ends a circle, which no value starts.
         for (0..8) |_| {
@@ -251,6 +311,7 @@ const Sink = struct {
         }
         return null;
     }
+
     /// What `local` always holds: its only assignment, where nothing else can write to it.
     fn only(b: *const g.Body, local: g.Local) ?g.Operand {
         const n = @backingInt(local);
@@ -275,13 +336,29 @@ const Sink = struct {
         };
         return found;
     }
+
     pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.seed(.given);
         if (self.vtables.methods.contains(op.constant.ty)) return self.seed(.given);
         if (self.intrinsics.native(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
-                .rotate_left, .rotate_right, .caller_location, .pointer_distance, .pointer_equal, .raw_equal, .square_root, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
-                .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
+                .rotate_left,
+                .rotate_right,
+                .caller_location,
+                .pointer_distance,
+                .pointer_equal,
+                .raw_equal,
+                .square_root,
+                .value_size,
+                .value_alignment,
+                .vtable_size,
+                .vtable_alignment,
+                => {},
+                .volatile_load,
+                .volatile_store,
+                .unaligned_volatile_load,
+                .unaligned_volatile_store,
+                => self.seed(.state),
                 .catch_panic => self.seed(.given),
                 .va_arg => {},
                 .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
@@ -305,35 +382,71 @@ pub fn singleView(q: anytype, d: Def) error{OutOfMemory}!bool {
 }
 
 /// The type of a static whose value is known here and that is not `mut`. What is in it may still have a cell.
-pub fn unwrittenStatic(q: anytype, d: Def) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
+pub fn unwrittenStatic(q: anytype, d: Def) error{OutOfMemory}!?ty.Ty {
     const node = q.node(d);
     const has = @import("../../items/data.zig").hasAttribute;
-    if (node != .item_static or node.item_static.flags.is_mut or node.item_static.value == .none or has(q, d, .linkage)) return null;
+    if (node != .item_static or
+        node.item_static.flags.is_mut or
+        node.item_static.value == .none or
+        has(q, d, .linkage))
+    {
+        return null;
+    }
     return q.typeOf(d) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
 }
 
 pub fn allocator(q: anytype, d: Def) bool {
     const attrs = q.asked(d);
-    return attrs.contains(.rustc_allocator) or attrs.contains(.rustc_reallocator) or attrs.contains(.rustc_allocator_zeroed);
+    return attrs.contains(.rustc_allocator) or
+        attrs.contains(.rustc_reallocator) or
+        attrs.contains(.rustc_allocator_zeroed);
 }
 
 /// Whether the text of a block only reads the processor. What the compiler puts around it only moves the operands.
-fn asksProcessor(target: ?@import("../../../ir/ssa/mod.zig").convention.Target, machine: *const @import("../../../ir/ssa/mod.zig").Machine) bool {
+fn asksProcessor(
+    target: ?@import("../../../ir/ssa/mod.zig").convention.Target,
+    machine: *const @import("../../../ir/ssa/mod.zig").Machine,
+) bool {
     if (target != .sysv and target != .win64) return false;
-    return machine.refs.len == 0 and @import("../../../codegen/x86_64/processor.zig").asks(machine.code[machine.text[0]..machine.text[1]]);
+    return machine.refs.len == 0 and
+        @import("../../../codegen/x86_64/processor.zig").asks(machine.code[machine.text[0]..machine.text[1]]);
 }
 
 /// What the declaration of a function says, the same for each of its instances.
 const Declaration = struct { allowed: row.Row, trusted: row.Row, seeds: row.Row = 0 };
+
 pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     // A function of the C library behind an intrinsic, such as `memcmp` for `compare_bytes`, has no row of its own.
     if (foreign) if (try @import("../intrinsics.zig").find(q, d)) |rule| if (rule == .symbol)
-        if (@import("symbols.zig").of(rule.symbol)) |known| return .{ .allowed = symbolRow(known), .trusted = 0 };
+        if (symbols.of(rule.symbol)) |known| return .{ .allowed = symbolRow(known), .trusted = 0 };
     const contract = try items.contract(q, d, foreign);
     var out: Declaration = .{ .allowed = contract.allowed, .trusted = contract.trusted };
     const has = @import("../../items/data.zig").hasAttribute;
     const panics = has(q, d, .panic_handler) or if (q.langOf(d)) |lang| switch (lang) {
-        .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl, .begin_panic => true,
+        .panic,
+        .panic_fmt,
+        .panic_nounwind,
+        .panic_bounds_check,
+        .panic_misaligned_pointer_dereference,
+        .panic_null_pointer_dereference,
+        .panic_const_add_overflow,
+        .panic_const_sub_overflow,
+        .panic_const_mul_overflow,
+        .panic_const_div_overflow,
+        .panic_const_rem_overflow,
+        .panic_const_neg_overflow,
+        .panic_const_shr_overflow,
+        .panic_const_shl_overflow,
+        .panic_const_div_by_zero,
+        .panic_const_rem_by_zero,
+        .panic_const_async_fn_resumed,
+        .panic_const_async_fn_resumed_panic,
+        .panic_const_gen_fn_none_panic,
+        .panic_cannot_unwind,
+        .panic_in_cleanup,
+        .panic_impl,
+        .begin_panic,
+        => true,
         else => false,
     } else false;
     // To run out of memory ends the program, and the row said that it allocates.
@@ -343,24 +456,33 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     if (allocates) out.seeds |= row.bit(.alloc);
     // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it, and
     // what its declaration says: the handler for no memory ends the program, and counts as an allocation.
-    if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end)
-        if (@import("symbols.zig").of(try @import("../dispatch.zig").linkName(q, d))) |known| {
+    if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end) {
+        if (symbols.of(try dispatch.linkName(q, d))) |known| {
             out.allowed &= symbolRow(known) | out.seeds;
-        };
+        }
+    }
     // What a panic does on its way, such as printing under a lock, and how an allocator works are not the caller's
     // business. `caps` sees both.
     if (panics or allocates or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;
     // `Arguments` keeps the text it was given behind a `NonNull`, which could write. Nobody else sees that field, and
     // the functions of the type itself only read it. What an impl of a trait does, such as to print, still counts.
-    if (!foreign and q.kind(d) == .assoc_fn) if (q.parent(d)) |impl| if (q.kind(impl) == .impl and q.node(impl).item_impl.trait == .none) {
-        const named = q.types.get(try q.typeOf(impl));
-        if (named == .adt and q.langOf(named.adt.def) == .format_arguments) out.trusted |= row.bit(.state);
-    };
+    if (!foreign and q.kind(d) == .assoc_fn) {
+        if (q.parent(d)) |impl| {
+            if (q.kind(impl) == .impl and q.node(impl).item_impl.trait == .none) {
+                const named = q.types.get(try q.typeOf(impl));
+                if (named == .adt and q.langOf(named.adt.def) == .format_arguments) out.trusted |= row.bit(.state);
+            }
+        }
+    }
     return out;
 }
 
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
-pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../types/ty.zig").Ty) !struct { edges: []const u32, pure: []const u32, bits: row.Row, function: choice.Function } {
+pub fn own(
+    queue: anytype,
+    i: usize,
+    pure_constants: []const ty.Ty,
+) !struct { edges: []const u32, pure: []const u32, bits: row.Row, function: choice.Function } {
     var sink = Sink.of(queue);
     sink.hands = false;
     const function = try sink.body(queue, i);
@@ -368,51 +490,69 @@ pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../type
     return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits, .function = function };
 }
 
-fn symbolRow(known: @import("symbols.zig").Known) row.Row {
-    const said = @import("reach.zig").Signature.from(.{ .yes = known.yes.bits.mask, .perhaps = known.perhaps.bits.mask }, 0);
+fn symbolRow(known: symbols.Known) row.Row {
+    const said = @import("reach.zig").Signature.from(
+        .{ .yes = known.yes.bits.mask, .perhaps = known.perhaps.bits.mask },
+        0,
+    );
     return if (said.unknown) row.all else said.bits;
 }
 
 /// The step from a call of a value to its code. No source names it, so a path leaves it out.
 const step = "<call>";
+
 /// What a message calls the function `d`. A closure goes by the function that has it.
 pub fn label(queue: anytype, d: Def) ![]const u8 {
     const q = queue.q;
     if (d.isMade()) return "<bounds>";
     if (q.langOf(d) == .drop_glue) return "<drop>";
-    if (q.kind(d) == .assoc_fn) if (q.parent(d)) |p| if (q.langOf(p)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) return step;
+    if (q.kind(d) == .assoc_fn) {
+        if (q.parent(d)) |p| {
+            if (q.langOf(p)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) return step;
+        }
+    }
     if (q.kind(d) != .closure) return q.text(q.name(d));
     var owner = d;
     while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return "<closure>";
     return std.fmt.allocPrint(queue.a, "<closure in {s}>", .{q.text(q.name(owner))});
 }
-fn follows(queue: anytype, msg: *std.ArrayList(u8), name: []const u8) !void {
+
+fn follows(queue: anytype, msg: *ArrayList(u8), name: []const u8) !void {
     if (name.len != 0 and name.ptr != step.ptr) try msg.print(queue.a, " -> {s}", .{name});
 }
 
 /// What a call chose, after the name of the function: `load(Release)`.
-fn values(queue: anytype, msg: *std.ArrayList(u8), pair: choice.Pair) !void {
+fn values(queue: anytype, msg: *ArrayList(u8), pair: choice.Pair) !void {
     const q = queue.q;
     const ts = queue.ts;
     const f = ts.get(queue.jobs.items[pair.f].key).fn_def;
     const inputs = ts.items(ts.get((try q.signature(f.def)).sig).sig.tys);
     var first = true;
-    for (pair.chosen.at, 0..) |value, i| if (value != choice.Chosen.open and i + 1 < inputs.len) {
-        const t = try @import("../../types/fold.zig").substErase(ts, inputs[i].term(), f.args);
-        const name = if (t == @import("../../types/ty.zig").Ty.bool) (if (value == 0) "false" else "true") else if (ts.tag(t) == .adt) name: {
-            const variants = (try q.adt(ts.get(t).adt.def)).variants;
-            break :name if (value < variants.len) q.text(q.name(variants[value].def)) else continue;
-        } else continue;
-        try msg.print(queue.a, "{s}{s}", .{ if (first) "(" else ", ", name });
-        first = false;
-    };
+    for (pair.chosen.at, 0..) |value, i| {
+        if (value != choice.Chosen.open and i + 1 < inputs.len) {
+            const t = try @import("../../types/fold.zig").substErase(ts, inputs[i].term(), f.args);
+            const name = if (t == ty.Ty.bool) (if (value == 0) "false" else "true") else if (ts.tag(t) == .adt) name: {
+                const variants = (try q.adt(ts.get(t).adt.def)).variants;
+                break :name if (value < variants.len) q.text(q.name(variants[value].def)) else continue;
+            } else continue;
+            try msg.print(queue.a, "{s}{s}", .{ if (first) "(" else ", ", name });
+            first = false;
+        }
+    }
     if (!first) try msg.append(queue.a, ')');
 }
 
-/// The calls of the program with one vertex more for each function whose source is trusted and which calls what its caller
-/// gave it. Trust is about the function's own code: that vertex has the calls of before, and the function has it and what
-/// was given. Null where there is none.
-const Split = struct { starts: []const usize, edges: []const u32, local: []row.Row, trusted: []row.Row, names: []const []const u8 };
+/// The calls of the program with one vertex more for each function whose source is trusted and which calls what its
+/// caller gave it. Trust is about the function's own code: that vertex has the calls of before, and the function has it
+/// and what was given. Null where there is none.
+const Split = struct {
+    starts: []const usize,
+    edges: []const u32,
+    local: []row.Row,
+    trusted: []row.Row,
+    names: []const []const u8,
+};
+
 fn split(queue: anytype, defs: *Definitions, all_calls: choice.Graph) !?Split {
     const a = queue.scratch;
     const starts = all_calls.starts;
@@ -443,10 +583,16 @@ fn split(queue: anytype, defs: *Definitions, all_calls: choice.Graph) !?Split {
     if (given.count() == 0) return null;
     const n = local.len;
     const more = n + given.count();
-    var to: Split = .{ .starts = undefined, .edges = undefined, .local = try a.alloc(row.Row, more), .trusted = try a.alloc(row.Row, more), .names = undefined };
+    var to: Split = .{
+        .starts = undefined,
+        .edges = undefined,
+        .local = try a.alloc(row.Row, more),
+        .trusted = try a.alloc(row.Row, more),
+        .names = undefined,
+    };
     const to_starts = try a.alloc(usize, more + 1);
     const to_names = try a.alloc([]const u8, more);
-    var to_edges: std.ArrayList(u32) = .empty;
+    var to_edges: ArrayList(u32) = .empty;
     for (0..n) |i| {
         to_starts[i] = to_edges.items.len;
         to_names[i] = names[i];
@@ -484,7 +630,7 @@ const flow = @import("../../flow/effects.zig");
 
 fn externalCaps(queue: anytype, d: Def) !u16 {
     // Match Queue.demand: a compiler intrinsic can name a different C function.
-    const name = try queue.dispatch.symbol(queue, d) orelse try @import("../dispatch.zig").linkName(queue.q, d);
+    const name = try queue.dispatch.symbol(queue, d) orelse try dispatch.linkName(queue.q, d);
     const known = symbols.of(name) orelse return opaque_call;
     const mask = comptime symbols.Set.initMany(&symbols.capabilities).bits.mask;
     return (known.yes.bits.mask | known.perhaps.bits.mask) & mask;
@@ -494,7 +640,8 @@ fn externalCaps(queue: anytype, d: Def) !u16 {
 /// for the same record, so compare their portable keys, never job numbers.
 fn settle(queue: anytype, calls: Split) ![]row.Row {
     const a = queue.scratch;
-    const kept = queue.out.kept orelse return graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
+    const kept = queue.out.kept orelse
+        return graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
     const jobs = queue.jobs.items;
     const old = try a.alloc(?graph.Previous, calls.local.len);
     @memset(old, null);
@@ -547,8 +694,19 @@ pub fn check(queue: anytype) !void {
         const d = queue.ts.get(job.key).fn_def.def;
         const made = queue.howOf(job);
         queue.out.at = d;
-        if (made.bounds != null or made.machine != null or made.shim != null or (if (queue.workOf(i).linked) |l| l.code.?.made else queue.made.contains(job.key))) {
-            names[i] = if (made.bounds != null) "<bounds>" else if (made.machine != null) "<assembly>" else if (made.shim != null) "<fn pointer>" else try label(queue, d);
+        if (made.bounds != null or
+            made.machine != null or
+            made.shim != null or
+            (if (queue.workOf(i).linked) |l| l.code.?.made else queue.made.contains(job.key)))
+        {
+            names[i] = if (made.bounds != null)
+                "<bounds>"
+            else if (made.machine != null)
+                "<assembly>"
+            else if (made.shim != null)
+                "<fn pointer>"
+            else
+                try label(queue, d);
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
@@ -581,34 +739,40 @@ pub fn check(queue: anytype) !void {
             try sink.edges.append(a, target);
         } else if (made.shim) |target| {
             try sink.edges.append(a, target);
-        } else {
-            if (queue.workOf(i).linked) |linked| {
-                const seeds = sink.bits;
-                sink.bits |= linked.code.?.effects;
-                for (linked.code.?.pure) |need| {
-                    try sink.pure.append(a, sink.vertex(linked.numbers[need]));
-                }
-                for (linked.code.?.calls) |need| try sink.edges.append(a, sink.vertex(linked.numbers[need]));
-                const calls = sink.edges.items.len;
-                try sink.needs(linked);
-                // What it takes the address of counts whatever the call chose.
-                const ways = try a.dupe(choice.Way, linked.code.?.ways);
-                for (ways) |*way| {
-                    const edges = try a.alloc(u32, way.calls.len + sink.edges.items.len - calls);
-                    for (edges[0..way.calls.len], way.calls) |*to, need| to.* = sink.vertex(linked.numbers[need]);
-                    @memcpy(edges[way.calls.len..], sink.edges.items[calls..]);
-                    way.calls = edges;
-                    way.effects |= seeds;
-                    if (sink.bits == row.all and linked.code.?.effects != row.all) way.effects = row.all;
-                }
-                functions[i] = .{ .passes = linked.code.?.passes, .ways = ways };
-            } else functions[i] = try sink.body(queue, i);
-        }
+        } else if (queue.workOf(i).linked) |linked| {
+            const seeds = sink.bits;
+            sink.bits |= linked.code.?.effects;
+            for (linked.code.?.pure) |need| {
+                try sink.pure.append(a, sink.vertex(linked.numbers[need]));
+            }
+            for (linked.code.?.calls) |need| try sink.edges.append(a, sink.vertex(linked.numbers[need]));
+            const calls = sink.edges.items.len;
+            try sink.needs(linked);
+            // What it takes the address of counts whatever the call chose.
+            const ways = try a.dupe(choice.Way, linked.code.?.ways);
+            for (ways) |*way| {
+                const edges = try a.alloc(u32, way.calls.len + sink.edges.items.len - calls);
+                for (edges[0..way.calls.len], way.calls) |*to, need| to.* = sink.vertex(linked.numbers[need]);
+                @memcpy(edges[way.calls.len..], sink.edges.items[calls..]);
+                way.calls = edges;
+                way.effects |= seeds;
+                if (sink.bits == row.all and linked.code.?.effects != row.all) way.effects = row.all;
+            }
+            functions[i] = .{ .passes = linked.code.?.passes, .ways = ways };
+        } else functions[i] = try sink.body(queue, i);
+
         local[i] = sink.bits;
         if (caps) |bits| {
             // Sink.unknown writes row.all for what nobody made, also stored by own() in cached bodies.
             // An external declaration's allowed effects are no evidence of its authority.
-            bits[i] = if (made.external != null) try externalCaps(queue, d) else if (sink.bits == row.all) opaque_call else if (sink.bits & row.bit(.given) != 0) given_call else 0;
+            bits[i] = if (made.external != null)
+                try externalCaps(queue, d)
+            else if (sink.bits == row.all)
+                opaque_call
+            else if (sink.bits & row.bit(.given) != 0)
+                given_call
+            else
+                0;
         }
     }
     for (queue.foreign.items, jobs.len..) |d, i| {
@@ -617,7 +781,10 @@ pub fn check(queue: anytype) !void {
         names[i] = queue.q.text(queue.q.name(d));
         const said = try declaration(queue.q, d, true);
         allowed[i] = said.allowed;
-        const given = if (queue.out.loads == null) null else @import("../module.zig").givenRow(try @import("../dispatch.zig").linkName(queue.q, d));
+        const given = if (queue.out.loads == null)
+            null
+        else
+            @import("../module.zig").givenRow(try dispatch.linkName(queue.q, d));
         local[i] = given orelse said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }
@@ -632,11 +799,23 @@ pub fn check(queue: anytype) !void {
     @memset(pure, false);
     for (sink.pure.items) |target| pure[target] = true;
     if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
-    const plain: choice.Graph = .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
+    const plain: choice.Graph = .{
+        .starts = starts,
+        .edges = sink.edges.items,
+        .local = local,
+        .trusted = trusted,
+        .names = names,
+    };
     const by_value = try choice.expand(a, plain, functions) orelse plain;
     var defs: Definitions = .init(queue, starts, sink.edges.items, &by_value);
     const calls: Split = try split(queue, &defs, by_value) orelse
-        .{ .starts = by_value.starts, .edges = by_value.edges, .local = by_value.local, .trusted = by_value.trusted, .names = by_value.names };
+        .{
+            .starts = by_value.starts,
+            .edges = by_value.edges,
+            .local = by_value.local,
+            .trusted = by_value.trusted,
+            .names = by_value.names,
+        };
     const rows = try settle(queue, calls);
     queue.out.effects = rows[0..jobs.len];
     if (caps) |bits| {
@@ -663,7 +842,7 @@ pub fn check(queue: anytype) !void {
         }
         queue.out.at = d;
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
-        var msg: std.ArrayList(u8) = .empty;
+        var msg: ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
         const path = if (generic) blk: {
             const way = try defs.witness(seen, d, row.bit(effect), calls, rows);

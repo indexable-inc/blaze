@@ -11,6 +11,7 @@ const hasAttribute = @import("../items/data.zig").hasAttribute;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const A = std.mem.Allocator;
 const T = ty.Term;
+const ArrayList = std.ArrayList;
 
 /// The intrinsic that calls one of two functions: its second argument in a constant, its third in the program.
 pub const chooser = "const_eval_select";
@@ -132,12 +133,14 @@ pub const Source = union(enum) {
             inline else => |x| x.drops,
         };
     }
+
     pub fn asked(s: Source, a: A, side: Side) !Asked {
         return switch (s) {
             .stored => |x| x.unpack(a, Asked, x.asked[@backingInt(side)]),
             .listed => |x| x.parts.get(side).asked,
         };
     }
+
     pub fn once(s: Source, a: A, side: Side) !Once {
         return switch (s) {
             .stored => |x| x.unpack(a, Once, x.once[@backingInt(side)]),
@@ -164,19 +167,22 @@ const Lister = struct {
     /// The types of the constants without a value that an event names already.
     named: IdMap(T, void) = .empty,
     counts: struct { open: u32 = 1, closed: u32 = 0 } = .{},
-    open: std.ArrayList(T) = .empty,
-    closed: std.ArrayList(T) = .empty,
-    holes: std.ArrayList(Hole) = .empty,
-    fixed: std.ArrayList(Hole) = .empty,
-    events: std.ArrayList(Event) = .empty,
-    drops: std.ArrayList(Drop) = .empty,
+    open: ArrayList(T) = .empty,
+    closed: ArrayList(T) = .empty,
+    holes: ArrayList(Hole) = .empty,
+    fixed: ArrayList(Hole) = .empty,
+    events: ArrayList(Event) = .empty,
+    drops: ArrayList(Drop) = .empty,
 
     fn part(s: *Lister, cleanup: bool) !Part {
         for (s.b.blocks, 0..) |*bb, i| if (bb.cleanup == cleanup) try s.block(@intCast(i), bb);
         defer inline for (.{ "open", "holes", "closed", "fixed", "events" }) |name| {
             @field(s, name) = .empty;
         };
-        return .{ .asked = .{ .open = s.open.items, .holes = s.holes.items, .events = s.events.items }, .once = .{ .closed = s.closed.items, .fixed = s.fixed.items } };
+        return .{
+            .asked = .{ .open = s.open.items, .holes = s.holes.items, .events = s.events.items },
+            .once = .{ .closed = s.closed.items, .fixed = s.fixed.items },
+        };
     }
 
     fn block(s: *Lister, i: u32, bb: *const g.BlockInfo) !void {
@@ -191,7 +197,10 @@ const Lister = struct {
                 } else try s.operands(c.args);
             },
             .drop => |d| {
-                const question: Drop = .{ .ty = try g.placeType(s.ts, s.b.locals, s.b.projections, d.place), .shell = d.shell };
+                const question: Drop = .{
+                    .ty = try g.placeType(s.ts, s.b.locals, s.b.projections, d.place),
+                    .shell = d.shell,
+                };
                 const n = for (s.drops.items, 0..) |x, n| {
                     if (x.ty == question.ty and x.shell == question.shell) break n;
                 } else n: {
@@ -261,12 +270,14 @@ const Lister = struct {
         if (V == T) return s.term(try s.at(column, p), p.*);
         if (V == g.Constant) return s.constant(column, p);
         switch (@typeInfo(V)) {
-            .@"struct" => |info| if (info.layout != .@"packed") inline for (comptime std.meta.fieldNames(V)) |name| try s.walk(column, &@field(p, name)),
+            .@"struct" => |info| if (info.layout != .@"packed")
+                inline for (comptime std.meta.fieldNames(V)) |name| try s.walk(column, &@field(p, name)),
             .@"union" => switch (p.*) {
                 inline else => |*x| try s.walk(column, x),
             },
             .optional => if (p.*) |*x| try s.walk(column, x),
-            .pointer => @compileError("a hole must lie in its column, and this lies behind a pointer: " ++ @typeName(V)),
+            .pointer => @compileError("a hole must lie in its column, and this lies behind a pointer: " ++
+                @typeName(V)),
             else => {},
         }
         if (V == g.Rvalue and p.* == .thread_local) try s.event(.{ .thread_local = p.thread_local });
@@ -274,7 +285,10 @@ const Lister = struct {
 
     fn at(s: *Lister, comptime column: Column, p: anytype) !At {
         const start = @intFromPtr(@field(s.b, @tagName(column)).ptr);
-        return .{ .column = column, .word = std.math.cast(u29, @divExact(@intFromPtr(p) - start, 4)) orelse return error.GapBodySize };
+        return .{
+            .column = column,
+            .word = std.math.cast(u29, @divExact(@intFromPtr(p) - start, 4)) orelse return error.GapBodySize,
+        };
     }
 
     fn constant(s: *Lister, comptime column: Column, k: *const g.Constant) !void {
@@ -290,7 +304,10 @@ const Lister = struct {
                 if (s.ts.tag(t.*) == .ct_int) return;
             },
             // A promoted constant has the arguments of its body.
-            .item => |*x| if (x.promoted != null) try s.holes.append(s.a, .{ .at = try s.at(column, &x.args), .answer = 0 }) else try s.walk(column, &x.args),
+            .item => |*x| if (x.promoted != null)
+                try s.holes.append(s.a, .{ .at = try s.at(column, &x.args), .answer = 0 })
+            else
+                try s.walk(column, &x.args),
             .static, .bytes, .assembly => {},
         }
         try s.event(.{ .constant = try s.at(column, k) });

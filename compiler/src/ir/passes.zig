@@ -113,9 +113,11 @@ pub fn key() u64 {
 }
 
 fn leftOut() Set {
-    if (builtin.is_test and builtin.os.tag != .windows) if (std.testing.environ.getPosix("BLAZE_WITHOUT")) |names| {
-        return parse(names) orelse @panic("BLAZE_WITHOUT names something that is no pass");
-    };
+    if (builtin.is_test and builtin.os.tag != .windows) {
+        if (std.testing.environ.getPosix("BLAZE_WITHOUT")) |names| {
+            return parse(names) orelse @panic("BLAZE_WITHOUT names something that is no pass");
+        }
+    }
     return left_out;
 }
 

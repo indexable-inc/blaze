@@ -12,6 +12,7 @@ const T = ty.Term;
 pub fn named(table: *Table, args: T) !T {
     const Walk = struct {
         table: *Table,
+
         pub fn visit(w: @This(), t: T) anyerror!T {
             if (t == T.re_erased) return w.table.fresh(.region, .general);
             if (!w.table.ts.flags(t).has_hidden) return t;
@@ -27,6 +28,7 @@ pub fn repeats(table: *Table, t: T) !bool {
         table: *Table,
         seen: IdMap(T, void) = .empty,
         found: bool = false,
+
         pub fn visit(w: *@This(), v: T) anyerror!T {
             if (w.found or !w.table.ts.flags(v).has_infer) return v;
             if (w.table.ts.tag(v) == .infer) {
@@ -72,7 +74,12 @@ const Solved = struct {
         switch (kind) {
             .infer, .re_infer => {
                 const slot = try w.known.getOrPut(w.table.a, t);
-                if (!slot.found_existing) slot.value_ptr.* = if (kind == .re_infer) try w.hole() else try (Hidden{ .w = w }).visit(try w.table.resolve(t));
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = if (kind == .re_infer)
+                        try w.hole()
+                    else
+                        try (Hidden{ .w = w }).visit(try w.table.resolve(t));
+                }
                 return fold.shift(ts, slot.value_ptr.*, w.depth);
             },
             .ct_infer => return w.table.resolve(t),
@@ -83,6 +90,7 @@ const Solved = struct {
         defer w.depth -= enters;
         return fold.mapChildren(ts, t, w);
     }
+
     fn hole(w: *Solved) !T {
         defer w.next += 1;
         return w.table.ts.make(.{ .re_bound = .{ .depth = 1, .index = w.next } });
@@ -92,6 +100,7 @@ const Solved = struct {
 const Hidden = struct {
     w: *Solved,
     depth: u32 = 0,
+
     pub fn visit(h: *const Hidden, t: T) anyerror!T {
         const ts = h.w.table.ts;
         if (t == T.re_erased) return fold.shift(ts, try h.w.hole(), h.depth);
@@ -108,6 +117,7 @@ pub fn count(ts: ty.Types, t: T) !u32 {
         ts: ty.Types,
         depth: u32 = 0,
         most: u32 = 0,
+
         pub fn visit(w: *@This(), v: T) anyerror!T {
             if (w.ts.flags(v).outer <= w.depth) return v;
             if (w.depth == 128) return error.FoldOverflow;

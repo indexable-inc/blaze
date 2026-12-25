@@ -5,6 +5,7 @@ const ty = @import("../../types/ty.zig");
 const A = std.mem.Allocator;
 const T = ty.Ty;
 const F = hir.Format;
+const testing = std.testing;
 
 test "rust.flow format uses the resolved constructor per piece and borrows its input once" {
     const rust = @import("../../mod.zig");
@@ -29,7 +30,7 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
@@ -37,8 +38,23 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+    const names = try rust.names.build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "flow.rs",
+        .read = Fixture.read,
+        .edition = .rust2024,
+    });
+    var db = try rust.items.Database(rust.names.Crate).init(
+        a,
+        symbols,
+        ts.global,
+        &.{&names},
+        &.{names.rows.len},
+        1,
+        &rust.mono.above,
+    );
     var q = db.worker(a, 0);
     try q.buildIndex();
     var h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
@@ -58,9 +74,11 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
     var plain = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);
     const nodes = try a.dupe(hir.Node, plain.exprs);
     plain.exprs = nodes;
-    for (nodes) |*n| if (n.* == .lit) {
-        n.* = .{ .format = &text };
-    };
+    for (nodes) |*n| {
+        if (n.* == .lit) {
+            n.* = .{ .format = &text };
+        }
+    }
     try called(a, ts, &q, &plain, &.{"from_str"});
 }
 
@@ -69,15 +87,15 @@ fn called(a: A, ts: ty.Types, q: anytype, h: *hir.Body, expected: []const []cons
     const checked = try rust.body.check(a, ts, q, h);
     var cache: @import("../../flow/mod.zig").Cache = .{};
     const out = try @import("../../flow/mod.zig").runWithItems(a, ts, q, &cache, h, &checked, .unit, .rust2024, true);
-    try std.testing.expect(out == .body);
+    try testing.expect(out == .body);
     var calls: usize = 0;
     for (out.body.blocks) |block| {
         if (block.terminator != .call) continue;
         const callee = block.terminator.call.callee.constant;
         const def = ts.get(callee.ty).fn_def.def;
-        try std.testing.expect(calls < expected.len);
-        try std.testing.expectEqualStrings(expected[calls], q.text(q.name(def)));
+        try testing.expect(calls < expected.len);
+        try testing.expectEqualStrings(expected[calls], q.text(q.name(def)));
         calls += 1;
     }
-    try std.testing.expectEqual(expected.len, calls);
+    try testing.expectEqual(expected.len, calls);
 }

@@ -6,6 +6,9 @@ const aarch64 = @import("../aarch64.zig");
 const compileModule = aarch64.compileModule;
 const enc = aarch64.enc;
 const SP = aarch64.SP;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
 
 comptime {
     _ = @import("tests/allocation.zig");
@@ -16,10 +19,10 @@ comptime {
 }
 
 test "arm64 double spills move directly between the stack and scalar registers" {
-    const t = std.testing;
+    const t = testing;
     const types = @import("types.zig");
     const f: ssa.Function = .{ .name = "ratio" };
-    const last: comptime_int = std.math.maxInt(u12);
+    const last: comptime_int = math.maxInt(u12);
     const Case = struct { mode: aarch64.CodegenMode, single: bool = false, far: bool = false };
     const cases = [_]Case{
         .{ .mode = .native },
@@ -45,7 +48,7 @@ test "arm64 double spills move directly between the stack and scalar registers" 
         }, .zero);
         if (c.far or c.single or c.mode.isSfi()) {
             const transfer = enc.precision(enc.fmovGprToD(1, types.SCR1), c.single);
-            try t.expect(std.mem.findScalar(u32, code.items, transfer) != null);
+            try t.expect(mem.findScalar(u32, code.items, transfer) != null);
         } else {
             try t.expectEqualSlices(u32, &.{
                 enc.ldrD(0, SP, 0),
@@ -58,7 +61,7 @@ test "arm64 double spills move directly between the stack and scalar registers" 
 }
 
 test "native parallel emission preserves function order and fuses carry and immediate masks" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     for (0..12) |i| {
@@ -80,7 +83,7 @@ test "native parallel emission preserves function order and fuses carry and imme
     defer first.deinit(a);
     var second = try compileModule(a, &module, .native, .native());
     defer second.deinit(a);
-    try std.testing.expectEqualSlices(u32, first.words.items, second.words.items);
+    try testing.expectEqualSlices(u32, first.words.items, second.words.items);
     const offsets = first.fn_byte_offsets.items;
     for (offsets, 0..) |start, i| {
         const end = if (i + 1 < offsets.len) offsets[i + 1] / 4 else first.code_words;
@@ -90,13 +93,13 @@ test "native parallel emission preserves function order and fuses carry and imme
             if (word & 0xffe0_fc00 == 0x9a00_0000) adc_count += 1;
             if (word >> 10 == (0x9240_0000 >> 10) + i) mask_count += 1;
         }
-        try std.testing.expectEqual(@as(usize, 1), adc_count);
-        try std.testing.expectEqual(@as(usize, 1), mask_count);
+        try testing.expectEqual(@as(usize, 1), adc_count);
+        try testing.expectEqual(@as(usize, 1), mask_count);
     }
 }
 
 test "native frameless leaves extract across two registers in either shift order" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     for ([_]bool{ false, true }) |reverse| {
@@ -113,14 +116,14 @@ test "native frameless leaves extract across two registers in either shift order
     var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     for (out.fn_byte_offsets.items, out.fn_frame_sizes.items) |offset, frame| {
-        try std.testing.expectEqual(@as(u32, 0), frame);
+        try testing.expectEqual(@as(u32, 0), frame);
         // The parameters are still where the caller left them: EXTR X0, X0, X1, #51. Then RET.
-        try std.testing.expectEqualSlices(u32, &.{ 0x93c1_cc00, 0xd65f_03c0 }, out.words.items[offset / 4 ..][0..2]);
+        try testing.expectEqualSlices(u32, &.{ 0x93c1_cc00, 0xd65f_03c0 }, out.words.items[offset / 4 ..][0..2]);
     }
 }
 
 test "native frames beyond 64 KiB preserve both SP immediate chunks and SFI limits" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "wide_frame", &.{}, .u64);
@@ -133,11 +136,15 @@ test "native frames beyond 64 KiB preserve both SP immediate chunks and SFI limi
 
     var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
-    try std.testing.expectEqual(@as(u32, 65552), out.fn_frame_sizes.items[0]);
+    try testing.expectEqual(@as(u32, 65552), out.fn_frame_sizes.items[0]);
     const words = out.words.items;
-    try std.testing.expectEqualSlices(u32, &.{ enc.subImm(SP, SP, 16, true), enc.subImm(SP, SP, 16, false) }, words[0..2]);
-    try std.testing.expect(std.mem.indexOf(u32, words, &.{ enc.addImm(SP, SP, 16, true), enc.addImm(SP, SP, 16, false) }) != null);
-    try std.testing.expectError(error.FrameTooLarge, compileModule(a, &module, .sc_sfi_guard4g, .native()));
+    try testing.expectEqualSlices(u32, &.{ enc.subImm(SP, SP, 16, true), enc.subImm(SP, SP, 16, false) }, words[0..2]);
+    try testing.expect(mem.indexOf(
+        u32,
+        words,
+        &.{ enc.addImm(SP, SP, 16, true), enc.addImm(SP, SP, 16, false) },
+    ) != null);
+    try testing.expectError(error.FrameTooLarge, compileModule(a, &module, .sc_sfi_guard4g, .native()));
 }
 
 test "small native branch falls through to true block" {
@@ -153,7 +160,7 @@ test "native compare branches directly on inverted condition for true fallthroug
 }
 
 fn checkBranch(case: enum { small, large, compare }) !void {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "branch", &.{.u64}, .u64);
@@ -180,14 +187,14 @@ fn checkBranch(case: enum { small, large, compare }) !void {
     for (words, 0..) |word, i| {
         if (case == .compare) {
             if (word & 0xffff_fc1f != enc.cmpImm(0, 7)) continue;
-            try std.testing.expectEqual(enc.bCond(.ge, 3), words[i + 1]);
+            try testing.expectEqual(enc.bCond(.ge, 3), words[i + 1]);
         } else if (case == .small) {
             if (word & 0xffff_ffe0 != enc.cbz(0, 3)) continue;
-            try std.testing.expect(words[i + 1] & 0xfc00_0000 != enc.b(0));
+            try testing.expect(words[i + 1] & 0xfc00_0000 != enc.b(0));
         } else {
             if (word & 0xffff_ffe0 != enc.cbz(0, 2)) continue;
-            try std.testing.expectEqual(enc.b(2), words[i + 1]);
-            try std.testing.expectEqual(enc.b(0), words[i + 2] & 0xfc00_0000);
+            try testing.expectEqual(enc.b(2), words[i + 1]);
+            try testing.expectEqual(enc.b(0), words[i + 2] & 0xfc00_0000);
         }
         return;
     }
@@ -195,23 +202,23 @@ fn checkBranch(case: enum { small, large, compare }) !void {
 }
 
 test "logical immediates cover all 5334 distinct DecodeBitMasks values" {
-    const all: u64 = std.math.maxInt(u64);
+    const all: u64 = math.maxInt(u64);
     for ([_]u64{ 0, all, 0x1234_5678, 0x8000_0000_0000_0005 }) |invalid|
-        try std.testing.expect(enc.encodeLogicalImm64(invalid) == null);
+        try testing.expect(enc.encodeLogicalImm64(invalid) == null);
     var size: usize = 2;
     while (size <= 64) : (size *= 2) {
         const repeat = all / (all >> @intCast(64 - size));
         for (1..size) |width| {
             const run = (@as(u64, 1) << @intCast(width)) - 1;
             for (0..size) |rotation| {
-                const value = std.math.rotr(u64, run * repeat, rotation);
+                const value = math.rotr(u64, run * repeat, rotation);
                 const imm = enc.encodeLogicalImm64(value) orelse return error.MissingLogicalImmediate;
                 // Highest set bit of N:NOT(imms) determines element size.
                 const selector = (@as(u7, imm.n) << 6) | ~imm.imms;
                 const decoded_size = @as(usize, 64) >> @clz(selector);
-                try std.testing.expectEqual(size, decoded_size);
-                try std.testing.expectEqual(width - 1, imm.imms & (size - 1));
-                try std.testing.expectEqual(rotation, imm.immr & (size - 1));
+                try testing.expectEqual(size, decoded_size);
+                try testing.expectEqual(width - 1, imm.imms & (size - 1));
+                try testing.expectEqual(rotation, imm.immr & (size - 1));
             }
         }
     }
@@ -223,7 +230,7 @@ fn expectWord(words: []const u32, mask: u32, expected: u32) !void {
 }
 
 test "native select materializes a compare mask with CSETM" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "mask", &.{ .u64, .u64 }, .u64);
@@ -231,7 +238,7 @@ test "native select materializes a compare mask with CSETM" {
     b.switchToBlock(try b.createBlock());
     const x = try b.param(0);
     const y = try b.param(1);
-    const ones = try b.constU64(std.math.maxInt(u64));
+    const ones = try b.constU64(math.maxInt(u64));
     const zero = try b.constU64(0);
     const cond = try b.cmp(.cmp_eq, x, y);
     try b.ret(try b.select(.u64, cond, ones, zero));
@@ -242,7 +249,7 @@ test "native select materializes a compare mask with CSETM" {
 }
 
 test "native unaligned, indexed and zero memory operations" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "memory", &.{ .u64, .u64 }, .u64);
@@ -265,7 +272,7 @@ test "native unaligned, indexed and zero memory operations" {
 }
 
 test "native UBFX and shifted ORR absorb single-use shifts" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "shifts", &.{ .u64, .u64 }, .u64);
@@ -284,7 +291,7 @@ test "native UBFX and shifted ORR absorb single-use shifts" {
 }
 
 test "native complements and same-source shifted operands take one instruction" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     const cases = enum { complement, sub_right, sub_left, or_right, or_left };
@@ -294,7 +301,7 @@ test "native complements and same-source shifted operands take one instruction" 
         b.switchToBlock(try b.createBlock());
         const x = try b.param(0);
         try b.ret(switch (op) {
-            .complement => try b.bitXor(x, try b.constU64(std.math.maxInt(u64))),
+            .complement => try b.bitXor(x, try b.constU64(math.maxInt(u64))),
             .sub_right => try b.sub(x, try b.lsr(x, try b.constU64(7))),
             .sub_left => try b.sub(x, try b.shl(x, try b.constU64(7))),
             .or_right => try b.bitOr(x, try b.lsr(x, try b.constU64(8))),
@@ -313,12 +320,12 @@ test "native complements and same-source shifted operands take one instruction" 
     };
     for (out.fn_byte_offsets.items, expected) |offset, word| {
         // The parameter arrives and the result leaves in X0, so nothing moves.
-        try std.testing.expectEqualSlices(u32, &.{ word, 0xd65f_03c0 }, out.words.items[offset / 4 ..][0..2]);
+        try testing.expectEqualSlices(u32, &.{ word, 0xd65f_03c0 }, out.words.items[offset / 4 ..][0..2]);
     }
 }
 
 test "native byte fill preserves bounds, stride and final induction value" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]u32{ 1, 2 }) |stride| {
         var module: Module = .{};
         defer module.deinit(a);
@@ -348,19 +355,24 @@ test "native byte fill preserves bounds, stride and final induction value" {
         _ = try module.addFunction(a, try b.finish());
         _ = try @import("../../ir/opt.zig").optimizeFunc(a, &module.functions.items[0]);
         // Bytes next to each other are written sixteen at a time, others not.
-        try std.testing.expectEqual(stride == 1, std.mem.findScalar(ssa.Op, module.functions.items[0].insts.items(.op), .store128) != null);
+        try testing.expectEqual(
+            stride == 1,
+            mem.findScalar(ssa.Op, module.functions.items[0].insts.items(.op), .store128) != null,
+        );
         var image = try compileModule(a, &module, .native, .native());
         defer image.deinit(a);
         if (!native_jit.Lazy.supported_host) continue;
         var arena = try native_jit.JitArena.load(a, &image);
         defer arena.deinit();
-        for (0..9) |start| for (0..49) |limit| {
-            var bytes: [100]u8 = @splat(0x55);
-            var expected = bytes;
-            for (start..@max(start, limit)) |j| expected[j * stride] = 0xab;
-            try std.testing.expectEqual(@max(start, limit), try arena.call3(0, @intFromPtr(&bytes), start, limit));
-            try std.testing.expectEqualSlices(u8, &expected, &bytes);
-        };
+        for (0..9) |start| {
+            for (0..49) |limit| {
+                var bytes: [100]u8 = @splat(0x55);
+                var expected = bytes;
+                for (start..@max(start, limit)) |j| expected[j * stride] = 0xab;
+                try testing.expectEqual(@max(start, limit), try arena.call3(0, @intFromPtr(&bytes), start, limit));
+                try testing.expectEqualSlices(u8, &expected, &bytes);
+            }
+        }
     }
 }
 
@@ -368,7 +380,7 @@ test "native MFunc schedules a bit field across an add only with a live source" 
     const mir = @import("../mfunc.zig");
     const selection = @import("selection.zig");
     const regalloc = @import("regalloc.zig");
-    const t = std.testing;
+    const t = testing;
     for ([_]bool{ false, true }) |live| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -386,8 +398,8 @@ test "native MFunc schedules a bit field across an add only with a live source" 
         const f = try b.finish();
         const alloc = try regalloc.allocate(a, &f, .native, null);
         const ops = f.insts.items(.op);
-        const shift: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .lsr).?);
-        const use: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .bit_and).?);
+        const shift: u32 = @intCast(mem.findScalar(ssa.Op, ops, .lsr).?);
+        const use: u32 = @intCast(mem.findScalar(ssa.Op, ops, .bit_and).?);
         const source = f.insts.items(.lhs)[shift];
         const body = f.blocks.items[0];
         var m = try mir.MFunc.init(t.allocator, f.blocks.items);
@@ -412,7 +424,7 @@ test "native MFunc schedules a bit field across an add only with a live source" 
 }
 
 test "unsigned wrap comparisons become ADDS ADCS ADC even for overlapping output" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "limbs", &.{ .ptr, .ptr }, .u64);
@@ -442,7 +454,7 @@ test "unsigned wrap comparisons become ADDS ADCS ADC even for overlapping output
             if (word & 0xffe0_fc00 == op) counts[k] += 1;
         }
     }
-    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, &counts);
+    try testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, &counts);
     const builtin = @import("builtin");
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return;
     var arena = try native_jit.JitArena.load(a, &image);
@@ -463,13 +475,13 @@ test "unsigned wrap comparisons become ADDS ADCS ADC even for overlapping output
         }
         const off = k % 5;
         const got = run(&words, words[off..].ptr);
-        try std.testing.expectEqualSlices(u64, expected[0..2], words[off..][0..2]);
-        try std.testing.expectEqual(expected[2], got);
+        try testing.expectEqualSlices(u64, expected[0..2], words[off..][0..2]);
+        try testing.expectEqual(expected[2], got);
     }
 }
 
 test "DSE split overwrite emits the same words as writing fresh storage" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var reference: std.ArrayList(u32) = .empty;
     defer reference.deinit(a);
     for ([_]bool{ false, true }) |fill| {
@@ -487,11 +499,11 @@ test "DSE split overwrite emits the same words as writing fresh storage" {
         const id = try module.addFunction(a, try b.finish());
         const f = &module.functions.items[id];
         const changed = @import("../../ir/opt.zig").testing.forwardStores(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
-        try std.testing.expectEqual(fill, changed);
+        try testing.expectEqual(fill, changed);
         var out = try compileModule(a, &module, .native, .native());
         defer out.deinit(a);
         if (fill) {
-            try std.testing.expectEqualSlices(u32, reference.items, out.words.items);
+            try testing.expectEqualSlices(u32, reference.items, out.words.items);
         } else {
             try reference.appendSlice(a, out.words.items);
         }
@@ -499,7 +511,7 @@ test "DSE split overwrite emits the same words as writing fresh storage" {
 }
 
 test "native become undoes the frame and jumps to its callee, direct or through x17" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
     // 0 and 2 give their arguments swapped to 1, which subtracts. 2 calls through a pointer.
@@ -526,12 +538,12 @@ test "native become undoes the frame and jumps to its callee, direct or through 
         var jumps: usize = 0;
         for (out.words.items[start..end], start..) |w, pc| {
             // Neither a call that comes back nor a return.
-            try std.testing.expect(w >> 26 != 0b100101 and w & 0xfffffc1f != 0xd63f0000 and w != enc.RET);
+            try testing.expect(w >> 26 != 0b100101 and w & 0xfffffc1f != 0xd63f0000 and w != enc.RET);
             if (w == enc.b(@intCast(@as(i64, target) - @as(i64, @intCast(pc)))) or w == enc.br(17)) jumps += 1;
         }
-        try std.testing.expectEqual(1, jumps);
+        try testing.expectEqual(1, jumps);
     }
     if (@import("builtin").cpu.arch == .aarch64 and @import("builtin").os.tag.isDarwin()) {
-        try std.testing.expectEqual(5, try @import("../tier0_aarch64.zig").runJitRaw(out.words.items, 3, 8, 0));
+        try testing.expectEqual(5, try @import("../tier0_aarch64.zig").runJitRaw(out.words.items, 3, 8, 0));
     }
 }

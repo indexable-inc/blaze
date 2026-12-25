@@ -6,8 +6,12 @@ const BlockId = ssa.BlockId;
 const FnId = ssa.FnId;
 
 /// A slot in the initialized globals that holds an address in the image, in the globals or in an import.
-pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32, external: ssa.ImportAddress } };
-/// A shared library of Linux that a script or `#[link]` names: `name` as they spell it, `soname` as the loader finds it.
+pub const DataPointer = struct {
+    at: u32,
+    target: union(enum) { image: u32, global: u32, external: ssa.ImportAddress },
+};
+/// A shared library of Linux that a script or `#[link]` names: `name` as they spell it, `soname` as the loader finds
+/// it.
 pub const Needed = struct { name: []const u8, soname: []const u8 };
 pub const Part = ssa.Machine.Ref.Part;
 pub const GlobalPatch = struct {
@@ -93,7 +97,11 @@ pub const Landing = struct {
     pub fn of(f: *const Function, i: usize, returns: u32) Landing {
         const pad = f.insts.items(.rhs)[i + 1];
         const caught = f.blocks.items[pad].inst_start + 1;
-        return .{ .returns = returns, .pad = pad, .catches = f.insts.items(.aux)[caught] == @backingInt(ssa.Op.Landing.catch_all) };
+        return .{
+            .returns = returns,
+            .pad = pad,
+            .catches = f.insts.items(.aux)[caught] == @backingInt(ssa.Op.Landing.catch_all),
+        };
     }
 
     pub fn place(landings: []Landing, starts: anytype) void {
@@ -120,7 +128,12 @@ pub const Settled = struct {
     places: []const union(enum) { import: u32, code: u32, global: u32 },
 
     /// Drops the defined ones from `names`. `offsets`: where each function starts.
-    pub fn init(a: Allocator, definitions: []const ssa.Definition, names: *std.ArrayListUnmanaged([]u8), offsets: []const u32) error{ OutOfMemory, UnsupportedOp }!Settled {
+    pub fn init(
+        a: Allocator,
+        definitions: []const ssa.Definition,
+        names: *std.ArrayListUnmanaged([]u8),
+        offsets: []const u32,
+    ) error{ OutOfMemory, UnsupportedOp }!Settled {
         const places = try a.alloc(std.meta.Elem(@FieldType(Settled, "places")), names.items.len);
         errdefer a.free(places);
         @memset(places, .{ .import = 0 });
@@ -128,7 +141,10 @@ pub const Settled = struct {
             if (d.sym >= places.len or places[d.sym] != .import) return error.UnsupportedOp;
             places[d.sym] = switch (d.at) {
                 .global => |offset| .{ .global = offset },
-                .code => |c| if (c.function < offsets.len) .{ .code = offsets[c.function] + c.offset } else return error.UnsupportedOp,
+                .code => |c| if (c.function < offsets.len)
+                    .{ .code = offsets[c.function] + c.offset }
+                else
+                    return error.UnsupportedOp,
             };
         }
         var kept: u32 = 0;
@@ -145,16 +161,18 @@ pub const Settled = struct {
     }
 
     pub fn pointers(s: Settled, list: []DataPointer) void {
-        for (list) |*p| if (p.target == .external) {
-            const to = p.target.external;
-            // It wraps as the loader's addition would.
-            const distance: u32 = @bitCast(to.distance);
-            p.target = switch (s.places[to.sym]) {
-                .import => |n| .{ .external = .{ .sym = n, .distance = to.distance } },
-                .code => |at| .{ .image = at +% distance },
-                .global => |at| .{ .global = at +% distance },
-            };
-        };
+        for (list) |*p| {
+            if (p.target == .external) {
+                const to = p.target.external;
+                // It wraps as the loader's addition would.
+                const distance: u32 = @bitCast(to.distance);
+                p.target = switch (s.places[to.sym]) {
+                    .import => |n| .{ .external = .{ .sym = n, .distance = to.distance } },
+                    .code => |at| .{ .image = at +% distance },
+                    .global => |at| .{ .global = at +% distance },
+                };
+            }
+        }
     }
 };
 

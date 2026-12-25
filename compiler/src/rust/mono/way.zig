@@ -1,5 +1,5 @@
-//! Which instance a message is about, and one chain of calls from the start of the program to it. A generic function fails for some
-//! of its types only, so its name and place alone do not say what to repair.
+//! Which instance a message is about, and one chain of calls from the start of the program to it. A generic function
+//! fails for some of its types only, so its name and place alone do not say what to repair.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
@@ -31,8 +31,12 @@ pub fn of(queue: anytype, i: usize) !Way {
 fn name(queue: anytype, key: ty.Ty) ![]const u8 {
     const f = queue.ts.get(key).fn_def;
     // A drop is told by what it drops.
-    if (!f.def.isMade() and queue.q.langOf(f.def) == .drop_glue) for (queue.ts.items(f.args)) |x| if (x.sort == .ty) {
-        return std.fmt.allocPrint(queue.a, "<drop of {s}>", .{try typeName(queue, x.term())});
-    };
+    if (!f.def.isMade() and queue.q.langOf(f.def) == .drop_glue) {
+        for (queue.ts.items(f.args)) |x| {
+            if (x.sort == .ty) {
+                return std.fmt.allocPrint(queue.a, "<drop of {s}>", .{try typeName(queue, x.term())});
+            }
+        }
+    }
     return label(queue, f.def);
 }

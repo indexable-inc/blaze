@@ -21,12 +21,20 @@ const enc = @import("enc.zig");
 // ============================================================================
 
 pub const alignUp = common.alignUp;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const math = std.math;
 
 pub inline fn dstRegOr(loc: Loc, fallback: u5) u5 {
     return if (loc.tag == .reg) @intCast(loc.val) else fallback;
 }
 
-pub fn emitFuelCheck(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), scratch: Allocator, patches: *std.ArrayListUnmanaged(u32), cost: u12) !void {
+pub fn emitFuelCheck(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    scratch: Allocator,
+    patches: *ArrayListUnmanaged(u32),
+    cost: u12,
+) !void {
     // x0 is reserved in SFI. Clear the result before the verifier-required guard pair.
     try code.append(allocator, enc.movz(0, 0, 0));
     try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, cost));
@@ -34,21 +42,25 @@ pub fn emitFuelCheck(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), s
     try code.append(allocator, enc.NOP);
 }
 
-pub fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u5, val: u64, mode: CodegenMode) !void {
+pub fn emitImm64(allocator: Allocator, code: *ArrayListUnmanaged(u32), rd: u5, val: u64, mode: CodegenMode) !void {
     if (val == 0) {
         try code.append(allocator, enc.movz(rd, 0, 0));
         return;
     }
-    if (val == std.math.maxInt(u64)) {
+    if (val == math.maxInt(u64)) {
         try code.append(allocator, enc.movn(rd, 0, 0));
         return;
     }
     if (mode == .native) {
         // Normalize to the first nonzero halfword to test MOVZ and MOVN.
         const shift: u6 = @intCast(@ctz(val) & 0x30);
-        if (val >> shift <= 0xffff) return code.append(allocator, enc.movz(rd, @intCast(val >> shift), @intCast(shift >> 4)));
+        if (val >> shift <= 0xffff) {
+            return code.append(allocator, enc.movz(rd, @intCast(val >> shift), @intCast(shift >> 4)));
+        }
         const inv_shift: u6 = @intCast(@ctz(~val) & 0x30);
-        if (~val >> inv_shift <= 0xffff) return code.append(allocator, enc.movn(rd, @intCast(~val >> inv_shift), @intCast(inv_shift >> 4)));
+        if (~val >> inv_shift <= 0xffff) {
+            return code.append(allocator, enc.movn(rd, @intCast(~val >> inv_shift), @intCast(inv_shift >> 4)));
+        }
         if (enc.encodeLogicalImm64(val)) |imm| return code.append(allocator, enc.orrImm(rd, types.XZR, imm));
         // Rounded reciprocals often differ by one from a logical immediate.
         // Materialize the repeating bits once and patch the low halfword.
@@ -74,24 +86,33 @@ pub fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u
     }
 }
 
-pub fn emitSubSp(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), bytes: u32) !void {
+pub fn emitSubSp(allocator: Allocator, code: *ArrayListUnmanaged(u32), bytes: u32) !void {
     const hi: u32 = bytes >> 12;
     const lo: u12 = @truncate(bytes);
     if (hi > 0) try code.append(allocator, enc.subImm(SP, SP, @intCast(hi), true));
     if (lo > 0) try code.append(allocator, enc.subImm(SP, SP, lo, false));
 }
 
-pub fn emitAddSp(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), bytes: u32) !void {
+pub fn emitAddSp(allocator: Allocator, code: *ArrayListUnmanaged(u32), bytes: u32) !void {
     const hi: u32 = bytes >> 12;
     const lo: u12 = @truncate(bytes);
     if (hi > 0) try code.append(allocator, enc.addImm(SP, SP, @intCast(hi), true));
     if (lo > 0) try code.append(allocator, enc.addImm(SP, SP, lo, false));
 }
 
-pub fn memoryOffset(mode: CodegenMode, op: Op, ptr: Loc, off: u32, size: u32, locals: u32, spills: u32, frame: u32) CodegenError!u32 {
+pub fn memoryOffset(
+    mode: CodegenMode,
+    op: Op,
+    ptr: Loc,
+    off: u32,
+    size: u32,
+    locals: u32,
+    spills: u32,
+    frame: u32,
+) CodegenError!u32 {
     if (ptr.tag != .stack_obj) return off;
     const denied = error.UnconfinedMemForbiddenInSfi;
-    const total = std.math.add(u32, ptr.val, off) catch return denied;
+    const total = math.add(u32, ptr.val, off) catch return denied;
     if (!mode.isSfi()) return total;
     const width: u32 = switch (op) {
         .load8, .store8 => 1,
@@ -101,13 +122,20 @@ pub fn memoryOffset(mode: CodegenMode, op: Op, ptr: Loc, off: u32, size: u32, lo
         else => unreachable,
     };
     if (off > size or width > size - off) return denied;
-    const end = std.math.add(u32, total, width) catch return denied;
+    const end = math.add(u32, total, width) catch return denied;
     if (total < locals or end > spills or end > frame) return denied;
-    if (total % width != 0 or total / width > std.math.maxInt(u12)) return denied;
+    if (total % width != 0 or total / width > math.maxInt(u12)) return denied;
     return total;
 }
 
-pub fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, loc: Loc, scratch: u5) !u5 {
+pub fn emitLoadFromLoc(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    loc: Loc,
+    scratch: u5,
+) !u5 {
     switch (loc.tag) {
         .reg => return @intCast(loc.val),
         .remat => {
@@ -128,12 +156,19 @@ pub fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32),
 }
 
 /// Only for operands where register 31 denotes the zero register.
-pub fn emitLoadFromLocZero(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, loc: Loc, scratch: u5) !u5 {
+pub fn emitLoadFromLocZero(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    loc: Loc,
+    scratch: u5,
+) !u5 {
     if (mode == .native and loc.tag == .remat and func.constValueAt(loc.val) == 0) return types.XZR;
     return emitLoadFromLoc(allocator, code, func, mode, loc, scratch);
 }
 
-pub fn emitStoreToLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), loc: Loc, src_reg: u5) !void {
+pub fn emitStoreToLoc(allocator: Allocator, code: *ArrayListUnmanaged(u32), loc: Loc, src_reg: u5) !void {
     switch (loc.tag) {
         .reg => {
             const dst_r: u5 = @intCast(loc.val);
@@ -147,12 +182,12 @@ pub fn emitStoreToLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), 
     }
 }
 
-pub fn emitAddImmLarge(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u5, rn: u5, imm: u32) !void {
+pub fn emitAddImmLarge(allocator: Allocator, code: *ArrayListUnmanaged(u32), rd: u5, rn: u5, imm: u32) !void {
     if (imm <= 4095) {
         try code.append(allocator, enc.addImm(rd, rn, @intCast(imm), false));
     } else {
         const hi: u32 = imm >> 12;
-        if (hi > std.math.maxInt(u12)) return error.FrameTooLarge;
+        if (hi > math.maxInt(u12)) return error.FrameTooLarge;
         const lo: u12 = @truncate(imm);
         try code.append(allocator, enc.addImm(rd, rn, @intCast(hi), true));
         if (lo > 0) try code.append(allocator, enc.addImm(rd, rd, lo, false));
@@ -161,9 +196,18 @@ pub fn emitAddImmLarge(allocator: Allocator, code: *std.ArrayListUnmanaged(u32),
 
 // SFI stack accesses pass memoryOffset alignment checks and spills are
 // eight-byte aligned, so only native accesses need unscaled addressing.
-inline fn memory(comptime op: Op, comptime scaled: anytype, comptime unscaled: anytype, allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rt: u5, base: u5, offset: u32) !void {
+inline fn memory(
+    comptime op: Op,
+    comptime scaled: anytype,
+    comptime unscaled: anytype,
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    rt: u5,
+    base: u5,
+    offset: u32,
+) !void {
     const width = comptime op.accessWidth();
-    if (offset % width == 0 and offset / width <= std.math.maxInt(u12))
+    if (offset % width == 0 and offset / width <= math.maxInt(u12))
         return code.append(allocator, scaled(rt, base, @intCast(offset / width)));
     if (width != 1 and offset <= 255)
         return code.append(allocator, unscaled(rt, base, @intCast(offset)));
@@ -176,7 +220,7 @@ inline fn memory(comptime op: Op, comptime scaled: anytype, comptime unscaled: a
     return code.append(allocator, scaled(rt, SCR2, 0));
 }
 
-pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
+pub fn emitLoadMem(allocator: Allocator, code: *ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
     if (op == Op.load8) return memory(Op.load8, enc.ldrbImm, enc.ldurb, allocator, code, rt, base, offset);
     if (op == Op.load16) return memory(Op.load16, enc.ldrhImm, enc.ldurH, allocator, code, rt, base, offset);
     if (op == Op.load32) return memory(Op.load32, enc.ldr32Imm, enc.ldurW, allocator, code, rt, base, offset);
@@ -184,7 +228,7 @@ pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op:
     unreachable;
 }
 
-pub fn emitStoreMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
+pub fn emitStoreMem(allocator: Allocator, code: *ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
     if (op == Op.store8) return memory(Op.store8, enc.strbImm, enc.sturb, allocator, code, rt, base, offset);
     if (op == Op.store16) return memory(Op.store16, enc.strhImm, enc.sturH, allocator, code, rt, base, offset);
     if (op == Op.store32) return memory(Op.store32, enc.str32Imm, enc.sturW, allocator, code, rt, base, offset);
@@ -196,7 +240,7 @@ pub const collectPhiMoves = common.collectPhiMoves;
 
 const MoveEmitter = struct {
     allocator: Allocator,
-    code: *std.ArrayListUnmanaged(u32),
+    code: *ArrayListUnmanaged(u32),
     func: *const Function,
     mode: CodegenMode,
 
@@ -206,7 +250,13 @@ const MoveEmitter = struct {
     }
 };
 
-pub fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, moves_in: []const Move) !void {
+pub fn emitParallelMoves(
+    allocator: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    mode: CodegenMode,
+    moves_in: []const Move,
+) !void {
     // Register-only destinations can load spills directly. Keep x17 intact
     // for BLR even when a later argument cycle needs a temporary.
     const cycle_reg: u5 = for (moves_in) |m| {
@@ -220,7 +270,7 @@ pub fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32
     });
 }
 
-pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32)) !void {
+pub fn emitMemchr(allocator: Allocator, code: *ArrayListUnmanaged(u32)) !void {
     try code.appendSlice(allocator, &.{
         enc.andByteW(1, 1),
         enc.movReg(3, 0),
@@ -295,13 +345,27 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32)) !voi
 
 pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, rev, rev32, abs };
 
-pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar, cssc: bool) !void {
+pub fn emitScalar(
+    a: Allocator,
+    code: *ArrayListUnmanaged(u32),
+    func: *const Function,
+    src: Loc,
+    dst: Loc,
+    kind: Scalar,
+    cssc: bool,
+) !void {
     const rn = try emitLoadFromLoc(a, code, func, .native, src, SCR0);
     const rd = dstRegOr(dst, SCR0);
     if (!cssc) switch (kind) {
         // The zeros after the last one are those before the first one of the reversed word.
         .ctz, .ctz32 => {
-            try code.appendSlice(a, if (kind == .ctz) &.{ enc.rbit(rd, rn), enc.clz(rd, rd) } else &.{ enc.rbitW(rd, rn), enc.clzW(rd, rd) });
+            try code.appendSlice(
+                a,
+                if (kind == .ctz)
+                    &.{ enc.rbit(rd, rn), enc.clz(rd, rd) }
+                else
+                    &.{ enc.rbitW(rd, rn), enc.clzW(rd, rd) },
+            );
             return emitStoreToLoc(a, code, dst, rd);
         },
         // Only NEON counts ones here. No value lives in v0 between instructions.

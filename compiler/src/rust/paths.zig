@@ -1,13 +1,14 @@
 //! Paths as text. What a person, a record or a generated source sees has `/` on every system.
 const std = @import("std");
+const mem = std.mem;
 
 /// What a source file's name ends with. A `.rs` file is taken before a `.bl` file of the same name.
-pub const extensions = [_][]const u8{ ".rs", ".bl" };
+pub const extensions = [_]S{ ".rs", ".bl" };
 
 /// Whether this names a source file of the language, with either ending.
-pub fn isSource(name: []const u8) bool {
+pub fn isSource(name: S) bool {
     return for (extensions) |ext| {
-        if (std.mem.endsWith(u8, name, ext)) break true;
+        if (mem.endsWith(u8, name, ext)) break true;
     } else false;
 }
 
@@ -16,8 +17,11 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// Every source file below `root_dir`, by name.
-pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
-    var dir = if (path.isAbsolute(root_dir)) try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
+pub fn collectSources(allocator: A, io: std.Io, root_dir: S) ![][]u8 {
+    var dir = if (path.isAbsolute(root_dir))
+        try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true })
+    else
+        try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(allocator);
     defer walker.deinit();
@@ -34,10 +38,10 @@ pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
     }
     const Order = struct {
         fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
+            return mem.lessThan(u8, a, b);
         }
     };
-    std.mem.sort([]u8, paths.items, {}, Order.less);
+    mem.sort([]u8, paths.items, {}, Order.less);
     return paths.toOwnedSlice(allocator);
 }
 
@@ -49,13 +53,13 @@ pub fn slashed(a: A, file: S) A.Error!S {
 fn from(a: A, file: S, sep: u8) A.Error!S {
     const out = try a.dupe(u8, file);
     // Elsewhere a backslash is part of a name.
-    if (sep != '/') std.mem.replaceScalar(u8, out, sep, '/');
+    if (sep != '/') mem.replaceScalar(u8, out, sep, '/');
     return out;
 }
 
 /// The part of `file` below `dir`, or null when it lies elsewhere. Both are canonical.
 pub fn below(dir: S, file: S) ?S {
-    if (file.len <= dir.len or !std.mem.startsWith(u8, file, dir) or !path.isSep(file[dir.len])) return null;
+    if (file.len <= dir.len or !mem.startsWith(u8, file, dir) or !path.isSep(file[dir.len])) return null;
     return file[dir.len + 1 ..];
 }
 

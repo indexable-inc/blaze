@@ -10,6 +10,8 @@ const Options = crate.Options;
 const PackageLimit = @import("../effect.zig").PackageLimit;
 const A = std.mem.Allocator;
 const Str = []const u8;
+const mem = std.mem;
+const meta = std.meta;
 
 fn Given(comptime name: Str) type {
     return @FieldType(Options, name);
@@ -61,37 +63,41 @@ pub const Settings = struct {
 
     pub fn of(a: A, o: Options) A.Error!Settings {
         var processor: std.ArrayList(Str) = .empty;
-        for (o.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_feature")) try processor.append(a, v.value);
+        for (o.cfg.values) |v| if (mem.eql(u8, v.key, "target_feature")) try processor.append(a, v.value);
         const made = .{
             .features = o.cfg.features,
             .panic = o.cfg.panic() catch null,
             .overflow = o.cfg.overflow(),
             .os = o.cfg.first("target_os"),
-            .word = @as(u8, if (std.mem.eql(u8, o.cfg.first("target_pointer_width") orelse "64", "32")) 4 else 8),
+            .word = @as(u8, if (mem.eql(u8, o.cfg.first("target_pointer_width") orelse "64", "32")) 4 else 8),
             .processor = @as([]const Str, processor.items),
             .wide_atomics = for (o.cfg.values) |v| {
-                if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) break true;
+                if (mem.eql(u8, v.key, "target_has_atomic") and mem.eql(u8, v.value, "128")) break true;
             } else false,
             .package_name = variable(o, "CARGO_PKG_NAME"),
             .package_version = variable(o, "CARGO_PKG_VERSION"),
         };
         var s: Settings = undefined;
-        inline for (comptime std.meta.fieldNames(Settings)) |name| @field(s, name) = @field(if (comptime @hasField(Options, name)) o else made, name);
+        inline for (comptime meta.fieldNames(Settings)) |name| {
+            @field(s, name) = @field(if (comptime @hasField(Options, name)) o else made, name);
+        }
         return s;
     }
 
     /// By content, which is the same in the next run while no address is.
     pub fn hash(s: *const Settings, h: *std.crypto.hash.Blake3) void {
-        inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !apart(name)) {
-            const x = @field(s, name);
-            // Where a limit is written only a report says.
-            std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
-        };
+        inline for (comptime meta.fieldNames(Settings)) |name| {
+            if (comptime !apart(name)) {
+                const x = @field(s, name);
+                // Where a limit is written only a report says.
+                std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
+            }
+        }
     }
 
     fn apart(comptime name: Str) bool {
         @setEvalBranchQuota(10_000);
-        for (elsewhere) |x| if (std.mem.eql(u8, x, name)) return true;
+        for (elsewhere) |x| if (mem.eql(u8, x, name)) return true;
         return false;
     }
 
@@ -101,7 +107,7 @@ pub const Settings = struct {
 
     fn variable(o: Options, key: Str) Str {
         return for (o.env) |v| {
-            if (std.mem.eql(u8, v.key, key)) break v.value;
+            if (mem.eql(u8, v.key, key)) break v.value;
         } else "";
     }
 };
@@ -125,20 +131,22 @@ pub const Unkeyed = struct {
 
     pub fn of(o: Options) Unkeyed {
         var u: Unkeyed = undefined;
-        inline for (comptime std.meta.fieldNames(Unkeyed)) |name| @field(u, name) = @field(o, name);
+        inline for (comptime meta.fieldNames(Unkeyed)) |name| @field(u, name) = @field(o, name);
         return u;
     }
 };
 
 comptime {
-    for (std.meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
+    for (meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
         @compileError("an option is in the key or it is not: " ++ name);
 }
 
 /// To read the crate again.
 pub fn options(c: *const crate.Crate) Options {
     var o: Options = undefined;
-    inline for (comptime std.meta.fieldNames(Options)) |name| @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.unkeyed, name);
+    inline for (comptime meta.fieldNames(Options)) |name| {
+        @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.unkeyed, name);
+    }
     return o;
 }
 
@@ -152,6 +160,7 @@ test "rust.names the key of the settings has their content and no address" {
             h.final(&out);
             return out;
         }
+
         /// The same at another address.
         fn copy(a: A, x: anytype) !@TypeOf(x) {
             return switch (@TypeOf(x)) {
@@ -165,6 +174,7 @@ test "rust.names the key of the settings has their content and no address" {
                 else => x,
             };
         }
+
         fn another(x: anytype) @TypeOf(x) {
             return switch (@TypeOf(x)) {
                 bool => !x,
@@ -183,28 +193,32 @@ test "rust.names the key of the settings has their content and no address" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var given: Settings = undefined;
-    inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !Settings.apart(name)) {
-        @field(given, name) = switch (@FieldType(Settings, name)) {
-            bool => false,
-            u8 => 8,
-            Str, ?Str => "text",
-            []const Str => &.{ "one", "two" },
-            ids.Edition => .rust2024,
-            ?[3]u16 => .{ 1, 81, 0 },
-            @import("../package/model.zig").Overflowing => .wrong,
-            PackageLimit => .{},
-            else => .unwind,
-        };
-    };
+    inline for (comptime meta.fieldNames(Settings)) |name| {
+        if (comptime !Settings.apart(name)) {
+            @field(given, name) = switch (@FieldType(Settings, name)) {
+                bool => false,
+                u8 => 8,
+                Str, ?Str => "text",
+                []const Str => &.{ "one", "two" },
+                ids.Edition => .rust2024,
+                ?[3]u16 => .{ 1, 81, 0 },
+                @import("../package/model.zig").Overflowing => .wrong,
+                PackageLimit => .{},
+                else => .unwind,
+            };
+        }
+    }
     const digest = Other.digest(given);
-    inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !Settings.apart(name)) {
-        errdefer std.debug.print("{s}\n", .{name});
-        var next = given;
-        @field(next, name) = try Other.copy(arena.allocator(), @field(given, name));
-        try t.expectEqual(digest, Other.digest(next));
-        @field(next, name) = Other.another(@field(given, name));
-        try t.expect(!std.meta.eql(digest, Other.digest(next)));
-    };
+    inline for (comptime meta.fieldNames(Settings)) |name| {
+        if (comptime !Settings.apart(name)) {
+            errdefer std.debug.print("{s}\n", .{name});
+            var next = given;
+            @field(next, name) = try Other.copy(arena.allocator(), @field(given, name));
+            try t.expectEqual(digest, Other.digest(next));
+            @field(next, name) = Other.another(@field(given, name));
+            try t.expect(!meta.eql(digest, Other.digest(next)));
+        }
+    }
 }
 
 test "rust.names only these files read what no key has" {
@@ -224,14 +238,14 @@ test "rust.names only these files read what no key has" {
     var walk = try dir.walk(arena.allocator());
     var found: usize = 0;
     while (try walk.next(t.io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        if (entry.kind != .file or !mem.endsWith(u8, entry.path, ".zig")) continue;
         const path = try @import("../paths.zig").slashed(arena.allocator(), entry.path);
-        if (std.mem.startsWith(u8, path, "rust/names/")) continue;
+        if (mem.startsWith(u8, path, "rust/names/")) continue;
         const text = try dir.readFileAlloc(t.io, entry.path, arena.allocator(), .limited(4 << 20));
-        if (std.mem.find(u8, text, "unkeyed") == null and std.mem.find(u8, text, "settings.zig") == null) continue;
+        if (mem.find(u8, text, "unkeyed") == null and mem.find(u8, text, "settings.zig") == null) continue;
         errdefer std.debug.print("{s} reads what a build script printed, and no key says so\n", .{path});
         for (readers) |r| {
-            if (std.mem.eql(u8, r.file, path)) break;
+            if (mem.eql(u8, r.file, path)) break;
         } else return error.ReadWithoutKey;
         found += 1;
     }

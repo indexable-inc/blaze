@@ -16,6 +16,8 @@ const propagate = @import("coherence.zig").propagate;
 const hasAttribute = @import("data.zig").hasAttribute;
 const Term = ty.Term;
 
+const overflows = "E0275";
+
 pub fn check(q: anytype, d: Def) query.Error!void {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
     defer arena.deinit();
@@ -35,7 +37,15 @@ pub fn waits(q: anytype, d: Def) bool {
 
 /// Judges the types that a body writes, each once.
 pub fn writtenIn(c: anytype, env: Term) !void {
-    var w: Checker(@TypeOf(c.q), @TypeOf(c)) = .{ .q = c.q, .a = c.a, .owner = c.b.owner, .at = c.b.owner, .ts = c.ts, .env = env, .body = c };
+    var w: Checker(@TypeOf(c.q), @TypeOf(c)) = .{
+        .q = c.q,
+        .a = c.a,
+        .owner = c.b.owner,
+        .at = c.b.owner,
+        .ts = c.ts,
+        .env = env,
+        .body = c,
+    };
     // These types have no lifetimes left: flow has them in `annotations`.
     const owed = c.table.owed.items.len;
     defer c.table.owed.shrinkRetainingCapacity(owed);
@@ -55,16 +65,27 @@ pub fn writtenIn(c: anytype, env: Term) !void {
         w.node = i;
         try w.type_(t);
     }
-    for (c.aliased.items) |x| if (std.mem.indexOfScalar(@TypeOf(x.node), results, x.node) == null) {
-        w.node = @backingInt(x.node);
-        try w.type_(x.ty);
-    };
+    for (c.aliased.items) |x| {
+        if (std.mem.indexOfScalar(@TypeOf(x.node), results, x.node) == null) {
+            w.node = @backingInt(x.node);
+            try w.type_(x.ty);
+        }
+    }
 }
 
 /// Judges the value `t` that a body gives to an alias's opaque type, and `promised`, under the alias's
 /// clauses `env`: who names the alias knows no others.
 pub fn given(c: anytype, env: Term, t: Term, promised: []const Term) !void {
-    var w: Checker(@TypeOf(c.q), @TypeOf(c)) = .{ .q = c.q, .a = c.a, .owner = c.b.owner, .at = c.b.owner, .ts = c.ts, .env = env, .body = c, .value = true };
+    var w: Checker(@TypeOf(c.q), @TypeOf(c)) = .{
+        .q = c.q,
+        .a = c.a,
+        .owner = c.b.owner,
+        .at = c.b.owner,
+        .ts = c.ts,
+        .env = env,
+        .body = c,
+        .value = true,
+    };
     // The body's own goals owe the lifetimes.
     const owed = c.table.owed.items.len;
     defer c.table.owed.shrinkRetainingCapacity(owed);
@@ -79,9 +100,11 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
         q: @TypeOf(q),
         ts: ty.Types,
         found: bool = false,
+
         fn crate(w: *@This(), d: Def) void {
             w.found = w.found or waits(w.q, d);
         }
+
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             switch (w.ts.get(t)) {
                 inline .adt, .alias, .foreign => |x| w.crate(x.def),
@@ -109,9 +132,17 @@ pub fn unsizes(ts: ty.Types, t: Term) bool {
     };
 }
 
-/// Whether `t`, which has no lifetimes, implements the trait `tr` without parameters under the clauses `env`, as `crate` sees
-/// the impls.
-pub fn implemented(q: anytype, a: std.mem.Allocator, ts: ty.Types, crate: ids.Crate, env: Term, tr: Def, t: Term) !bool {
+/// Whether `t`, which has no lifetimes, implements the trait `tr` without parameters under the clauses `env`, as `crate`
+/// sees the impls.
+pub fn implemented(
+    q: anytype,
+    a: std.mem.Allocator,
+    ts: ty.Types,
+    crate: ids.Crate,
+    env: Term,
+    tr: Def,
+    t: Term,
+) !bool {
     var table: infer.Table = .init(a, ts, crate);
     table.erased = true;
     var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), env);
@@ -170,7 +201,19 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const q = c.q;
             const d = c.owner;
             switch (q.kind(d)) {
-                .struct_, .union_, .enum_, .impl, .trait, .fn_, .assoc_fn, .const_, .assoc_const, .static, .opaque_type, .trait_alias => {},
+                .struct_,
+                .union_,
+                .enum_,
+                .impl,
+                .trait,
+                .fn_,
+                .assoc_fn,
+                .const_,
+                .assoc_const,
+                .static,
+                .opaque_type,
+                .trait_alias,
+                => {},
                 .type_alias, .assoc_type => if (for ((try q.generics(d)).own) |p| {
                     if (p.sort == .const_) break false;
                 } else true) return,
@@ -179,10 +222,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             var local: ty.Types.Local = undefined;
             try local.init(c.a);
             c.ts = .{ .global = q.types.global, .local = &local };
-            if (q.kind(d) == .impl) if ((try q.impl(d)).trait) |tr| {
-                // Nobody relies on what a negative impl names.
-                if (tr.polarity == .negative) return;
-            };
+            if (q.kind(d) == .impl) {
+                if ((try q.impl(d)).trait) |tr| {
+                    // Nobody relies on what a negative impl names.
+                    if (tr.polarity == .negative) return;
+                }
+            }
             try c.enter(d);
             for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p);
             // What an alias names is judged where it is used.
@@ -208,7 +253,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     const foreign = if (q.parent(d)) |owner| q.kind(owner) == .foreign_mod else false;
                     if (foreign and c.ts.tag(t) == .foreign) return;
                     if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
-                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, .thread_local)) try c.require(.sync, t);
+                    if (!foreign and q.node(d) == .item_static) {
+                        if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, .thread_local)) {
+                            try c.require(.sync, t);
+                        }
+                    }
                 },
                 else => unreachable,
             }
@@ -239,6 +288,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             defer c.code = "E0277";
             try c.prove(try c.ts.traitGoal(tr, try c.ts.list(&.{.of(.ty, t)})));
         }
+
         fn refuse(c: *Self, text: []const u8) !void {
             c.refused = true;
             const err = c.q.report(c.at, .wrong, text);
@@ -250,7 +300,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             var list: std.ArrayList(ty.Arg) = .empty;
             var from = d;
             for (0..64) |_| {
-                for (try c.q.predicates(from)) |p| if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, p)));
+                for (try c.q.predicates(from)) |p| {
+                    if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, p)));
+                }
                 if (c.q.kind(from) == .trait) try list.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{
                     .regions = 0,
                     .trait = from,
@@ -284,14 +336,16 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 }
                 if (valued and !plain) return c.q.fail(c.owner, "E0732");
             }
-            for (adt.variants) |variant| for (variant.fields, 0..) |f, i| {
-                c.at = f;
-                const t = try fold.eraseFree(c.ts, try c.q.typeOf(f));
-                try c.type_(t);
-                const last = adt.kind == .struct_ and i + 1 == variant.fields.len;
-                // Dropping a packed field moves it out first.
-                if (!last or (adt.repr.pack != null and try c.mayDrop(t))) try c.require(.sized, t);
-            };
+            for (adt.variants) |variant| {
+                for (variant.fields, 0..) |f, i| {
+                    c.at = f;
+                    const t = try fold.eraseFree(c.ts, try c.q.typeOf(f));
+                    try c.type_(t);
+                    const last = adt.kind == .struct_ and i + 1 == variant.fields.len;
+                    // Dropping a packed field moves it out first.
+                    if (!last or (adt.repr.pack != null and try c.mayDrop(t))) try c.require(.sized, t);
+                }
+            }
         }
 
         fn mayDrop(c: *Self, t: Term) !bool {
@@ -311,15 +365,22 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const sig = c.ts.get(try fold.eraseFree(c.ts, try fold.open(c.ts, s.sig, try c.ts.list(regions)))).sig;
             const tys = c.ts.items(sig.tys);
             for (tys) |t| try c.type_(t.term());
-            if (s.has_self) if (try @import("receiver.zig").refused(c.q, c.a, c.ts, c.env, c.owner, .{ .crate = c.owner.crate, .index = 0 })) |code| {
-                c.refused = true;
-                const err = c.q.report(c.at, .wrong, code);
-                if (err != error.Reported) return err;
-            };
+            if (s.has_self) {
+                if (try @import("receiver.zig").refused(c.q, c.a, c.ts, c.env, c.owner, .{
+                    .crate = c.owner.crate,
+                    .index = 0,
+                })) |code| {
+                    c.refused = true;
+                    const err = c.q.report(c.at, .wrong, code);
+                    if (err != error.Reported) return err;
+                }
+            }
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
-            if (body and !try c.q.enables(c.owner, "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
+            if (body and !try c.q.enables(c.owner, "unsized_fn_params")) {
+                for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
+            }
             const output = tys[tys.len - 1].term();
             if (body and c.ts.tag(output) == .dynamic) {
                 c.refused = true;
@@ -364,15 +425,33 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         }
 
         /// Proves the traits among `preds` once more, for the lifetimes that the impl names.
-        fn lasting(c: *Self, at: Def, preds: []const ty.Pred, args: Term, of: ?struct { decl: Def, value: Term }) !void {
+        fn lasting(
+            c: *Self,
+            at: Def,
+            preds: []const ty.Pred,
+            args: Term,
+            of: ?struct { decl: Def, value: Term },
+        ) !void {
             var list: std.ArrayList(Term) = .empty;
-            var swap: ?Value = if (of) |x| .{ .ts = c.ts, .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = x.decl, .args = args } }), .to = x.value } else null;
+            var swap: ?Value = if (of) |x|
+                .{
+                    .ts = c.ts,
+                    .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = x.decl, .args = args } }),
+                    .to = x.value,
+                }
+            else
+                null;
             for (preds) |p| {
                 if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) continue;
                 const need = try c.unconditional(try fold.subst(c.ts, p, args));
                 try list.append(c.a, if (swap) |*w| try w.visit(need) else need);
             }
-            const code = try @import("methods.zig").lasting(c.q, if (c.q.kind(at) == .impl) at else c.q.parent(at).?, at, list.items) orelse return;
+            const code = try @import("methods.zig").lasting(
+                c.q,
+                if (c.q.kind(at) == .impl) at else c.q.parent(at).?,
+                at,
+                list.items,
+            ) orelse return;
             c.refused = true;
             const err = c.q.report(c.at, .wrong, code);
             if (err != error.Reported) return err;
@@ -388,11 +467,16 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 for (try c.q.predicates(decl)) |p| try c.grounded(p, 0);
                 for (try c.q.itemBounds(decl)) |p| try c.predicate(p);
                 if (c.q.node(decl).item_type.ty == .none) continue;
-                try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
+                try c.associated(
+                    decl,
+                    try fold.erase(c.ts, try c.q.identity(decl)),
+                    try fold.eraseFree(c.ts, try c.q.typeOf(decl)),
+                );
             }
         }
 
-        /// Whether the owner is the impl that says what `decl<args>` is. A clause that says `Self: Trait` answers first.
+        /// Whether the owner is the impl that says what `decl<args>` is. A clause that says `Self: Trait` answers
+        /// first.
         fn gives(c: *Self, decl: Def, args: Term) !bool {
             const tr = (try c.q.impl(c.owner)).trait orelse return false;
             // A more special impl can give it instead.
@@ -400,7 +484,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const front = try query.front(c.q, c.ts, tr.def, args);
             var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
             table.erased = true;
-            const own = try fold.eraseFree(c.ts, try fold.subst(c.ts, tr.args, try @import("../types/solve/specialize.zig").fresh(c.q, c.owner, &table)));
+            const own = try fold.eraseFree(
+                c.ts,
+                try fold.subst(c.ts, tr.args, try @import("../types/solve/specialize.zig").fresh(c.q, c.owner, &table)),
+            );
             if (!try @import("../types/relate.zig").eq(&table, own, front)) return false;
             var facts: @import("outlives.zig").Facts = .empty;
             for (c.ts.items(c.env)) |p| try facts.put(c.a, p.term(), {});
@@ -408,7 +495,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             try @import("outlives.zig").supers(c.q, c.ts, c.a, &facts, &closed);
             for (facts.keys()) |p| {
                 const k = c.ts.get(p);
-                if (k == .is_trait and k.is_trait.polarity == .positive and k.is_trait.trait == tr.def and k.is_trait.args == front) return false;
+                if (k == .is_trait and
+                    k.is_trait.polarity == .positive and
+                    k.is_trait.trait == tr.def and
+                    k.is_trait.args == front)
+                {
+                    return false;
+                }
             }
             return true;
         }
@@ -426,25 +519,31 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .overflow => {},
                 .ambiguous => if (solver.cycles == 0) return error.GapWellFormedAmbiguous,
             }
-            try c.refuse("E0275");
+            try c.refuse(overflows);
             return false;
         }
 
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
         fn associated(c: *Self, decl: Def, args: Term, value: Term) !void {
             try c.type_(value);
-            var swap: Value = .{ .ts = c.ts, .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }), .to = value };
+            var swap: Value = .{
+                .ts = c.ts,
+                .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }),
+                .to = value,
+            };
             for (try c.q.itemBounds(decl)) |p| {
                 if (outlives.is(c.ts, p)) continue;
                 const need = try fold.substEraseFree(c.ts, p, args);
                 try c.whole(try swap.visit(need));
             }
         }
+
         const Value = struct {
             ts: ty.Types,
             from: Term,
             to: Term,
             depth: u32 = 0,
+
             pub fn visit(w: *Value, t: Term) fold.Error!Term {
                 if (t == w.from) return w.to;
                 if (!w.ts.flags(t).has_alias) return t;
@@ -461,6 +560,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             c: *Self,
             solver: *solve.Solver(Q),
             depth: u32 = 0,
+
             pub fn visit(w: *Own, t: Term) anyerror!Term {
                 const c = w.c;
                 if (!c.ts.flags(t).has_alias) return t;
@@ -469,12 +569,20 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 defer w.depth -= 1;
                 const k = c.ts.get(t);
                 const header = c.ts.get(c.header).is_trait;
-                if (k == .alias and k.alias.kind == .projection and k.alias.args == header.args and c.q.parent(k.alias.def) == header.trait) {
+                if (k == .alias and
+                    k.alias.kind == .projection and
+                    k.alias.args == header.args and
+                    c.q.parent(k.alias.def) == header.trait)
+                {
                     const own = (try c.q.impl(c.within)).provides(c.q, k.alias.def);
                     if (own) |d| {
                         if (!c.q.node(d).item_type.flags.is_default) return fold.eraseFree(c.ts, try c.q.typeOf(d));
-                    } else if (w.solver.inherited(header.trait, header.args, c.within, k.alias.def) catch |err| if (err == error.AmbiguousImpl) null else return err) |from| {
-                        if (!c.q.node(from.def).item_type.flags.is_default) return fold.substEraseFree(c.ts, try c.q.typeOf(from.def), from.args);
+                    } else if (w.solver.inherited(header.trait, header.args, c.within, k.alias.def) catch |err|
+                        if (err == error.AmbiguousImpl) null else return err) |from|
+                    {
+                        if (!c.q.node(from.def).item_type.flags.is_default) {
+                            return fold.substEraseFree(c.ts, try c.q.typeOf(from.def), from.args);
+                        }
                     }
                 }
                 return fold.mapChildren(c.ts, t, w);
@@ -487,8 +595,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             try c.grounded(p, 0);
         }
 
-        /// A clause that names no parameter and binds no lifetime is true or false here and now, whatever the item assumes.
-        /// An alias of traits can say such a thing for a clause that does name one.
+        /// A clause that names no parameter and binds no lifetime is true or false here and now, whatever the item
+        /// assumes. An alias of traits can say such a thing for a clause that does name one.
         fn grounded(c: *Self, p: Term, depth: u32) anyerror!void {
             // Even a closed false condition excludes instances without invalidating the declaration.
             if (c.ts.tag(p) == .const_holds) return;
@@ -497,8 +605,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 const x = c.ts.get(p).is_trait;
                 if (c.q.kind(x.trait) == .trait_alias and c.ts.flags(p).outer == 0 and x.regions == 0) {
                     if (depth == 64) return error.PredicateParentDepth;
-                    for (try c.q.predicates(x.trait)) |said| if (!outlives.is(c.ts, said) and c.ts.tag(said) != .const_has_type)
-                        try c.grounded(try fold.substEraseFree(c.ts, said, x.args), depth + 1);
+                    for (try c.q.predicates(x.trait)) |said| {
+                        if (!outlives.is(c.ts, said) and c.ts.tag(said) != .const_has_type)
+                            try c.grounded(try fold.substEraseFree(c.ts, said, x.args), depth + 1);
+                    }
                 }
             }
             if (c.ts.flags(p).has_param) return;
@@ -519,9 +629,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             c.header = .err;
             try c.prove(try fold.eraseFree(c.ts, p));
         }
+
         const Binds = struct {
             ts: ty.Types,
             found: bool = false,
+
             pub fn visit(w: *Binds, t: Term) anyerror!Term {
                 if (w.found or !w.ts.flags(t).has_region) return t;
                 if (w.ts.tag(t) == .re_bound) w.found = true;
@@ -536,12 +648,21 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     const items = c.ts.items(x.args);
                     // rustc takes `fn f() -> impl P<N<u8>>` where `N<u8>` breaks a bound of `N`.
                     if (c.q.kind(c.owner) != .opaque_type) for (items) |arg| try c.type_(arg.term());
-                    const tr = if (tag == .is_trait) x.trait else c.q.parent(x.def) orelse return error.MissingProjectionParent;
+                    const tr = if (tag == .is_trait)
+                        x.trait
+                    else
+                        c.q.parent(x.def) orelse return error.MissingProjectionParent;
                     const args = try query.front(c.q, c.ts, tr, x.args);
                     for (try c.q.predicates(tr)) |need| try c.declared(need, args);
                     if (tag == .is_projection) {
                         // `T: N<X = <T as N>::X>` says nothing of `X`, and only ever leads back to itself.
-                        if (x.term.term() == try c.ts.make(.{ .alias = .{ .kind = .projection, .def = x.def, .args = x.args } })) return c.refuse("E0275");
+                        if (x.term.term() == try c.ts.make(.{ .alias = .{
+                            .kind = .projection,
+                            .def = x.def,
+                            .args = x.args,
+                        } })) {
+                            return c.refuse(overflows);
+                        }
                         try c.type_(x.term.term());
                     }
                 },
@@ -554,6 +675,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         fn type_(c: *Self, t: Term) anyerror!void {
             _ = try c.visit(t);
         }
+
         pub fn visit(c: *Self, t: Term) anyerror!Term {
             const k = c.ts.get(t);
             switch (k) {
@@ -570,7 +692,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                         for ((try c.q.trait(trait_def)).items) |method| {
                             if (c.q.kind(method) != .assoc_fn) continue;
                             for (c.q.children(method)) |child| {
-                                if (c.q.kind(child) == .param_impl and c.q.node(child).ty_impl.callback != .none) break :reason "E0038 callback";
+                                if (c.q.kind(child) == .param_impl and c.q.node(child).ty_impl.callback != .none) {
+                                    break :reason "E0038 callback";
+                                }
                             }
                         }
                         break :reason "E0038";
@@ -584,13 +708,14 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (items.len > 1) for (items[0 .. items.len - 1]) |e| try c.require(.sized, e.term());
                 },
                 .alias => |x| {
-                    if (Body == void) if (c.ts.flags(t).outer == 0) {
+                    if (Body == void and c.ts.flags(t).outer == 0) {
                         if (c.giving and x.kind == .projection and try c.gives(x.def, x.args)) {
-                            try c.refuse("E0275");
+                            try c.refuse(overflows);
                             return t;
                         }
                         if (!try c.ends(t)) return t;
-                    };
+                    }
+
                     for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args);
                     if (x.kind == .opaque_) if (query.definer(c.q, x.def)) |of| if (c.q.kind(of) == .type_alias)
                         for (try c.q.predicates(of)) |p| try c.declared(p, x.args);
@@ -633,6 +758,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) return;
             try c.prove(try fold.substEraseFree(c.ts, p, args));
         }
+
         fn require(c: *Self, comptime lang: query.LangItem, t: Term) !void {
             if (c.ts.flags(t).outer != 0) return;
             const tr = c.q.lang(lang) orelse return;
@@ -653,11 +779,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (flags.outer != 0 or flags.has_err) return;
             if (goal == c.header) return;
             // The commonest question: an array has a size whatever its length is.
-            if (c.ts.get(goal) == .is_trait and c.ts.field(goal, .is_trait, .trait) == c.q.lang(.sized)) switch (c.ts.get(c.ts.items(c.ts.field(goal, .is_trait, .args))[0].term())) {
-                .prim => |p| if (p != .str) return,
-                .ref, .ptr, .array, .fn_ptr, .arbitrary_int => return,
-                else => {},
-            };
+            if (c.ts.get(goal) == .is_trait and c.ts.field(goal, .is_trait, .trait) == c.q.lang(.sized)) {
+                switch (c.ts.get(c.ts.items(c.ts.field(goal, .is_trait, .args))[0].term())) {
+                    .prim => |p| if (p != .str) return,
+                    .ref, .ptr, .array, .fn_ptr, .arbitrary_int => return,
+                    else => {},
+                }
+            }
             for (c.ts.items(c.env)) |fact| if (fact.term() == goal) return;
             var fresh: infer.Table = undefined;
             if (Body == void) {
@@ -688,7 +816,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (Body == void and answer.status == .yes) c.owes = c.owes or for (table.owed.items) |o| {
                 if (!o.open) break true;
             } else false;
-            if (answer.status == .no and try unexpanded(c.q, c.ts, answer.failed orelse goal)) return error.GapUnexpandedMacro;
+            if (answer.status == .no and try unexpanded(c.q, c.ts, answer.failed orelse goal)) {
+                return error.GapUnexpandedMacro;
+            }
             if (Body != void) switch (answer.status) {
                 .yes => return,
                 .no => {
@@ -710,8 +840,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     else => c.code,
                 },
                 // Nothing here is unknown, so only a goal that rests on itself is left without an answer.
-                .ambiguous => if (solver.cycles != 0) "E0275" else return error.GapWellFormedAmbiguous,
-                .overflow => "E0275",
+                .ambiguous => if (solver.cycles != 0) overflows else return error.GapWellFormedAmbiguous,
+                .overflow => overflows,
             };
             try c.refuse(text);
         }

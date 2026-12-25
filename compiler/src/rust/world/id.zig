@@ -1,9 +1,8 @@
-//! One name per item, the same in every run and whatever else stands around it: `crate::a::f`, `crate::a::<impl T for S>`.
-//! Items of one parent that would have the same name are numbered from the second on, `f#2`, by their place among equals.
+//! One name per item, the same in every run and whatever else stands around it: `crate::a::f`, `crate::a::<impl T for
+//! S>`. Items of one parent that would have the same name are numbered from the second on, `f#2`, by their place among
+//! equals.
 const std = @import("std");
 const ids = @import("../ids.zig");
-const defs = @import("../names/defs.zig");
-const tree = @import("../syntax/tree.zig");
 const tt = @import("../names/tt.zig");
 const extent = @import("../names/extent.zig");
 const Crate = @import("../names/crate.zig").Crate;
@@ -13,8 +12,25 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Tag = @import("../syntax/tokens.zig").Tag;
 const keyword = @import("../syntax/lex_scan.zig").keyword;
+const fmt = std.fmt;
+const mem = std.mem;
 
-pub const Kind = enum { mod, @"fn", @"struct", @"enum", @"union", trait, impl, @"const", static, type, use, macro, @"extern", call };
+pub const Kind = enum {
+    mod,
+    @"fn",
+    @"struct",
+    @"enum",
+    @"union",
+    trait,
+    impl,
+    @"const",
+    static,
+    type,
+    use,
+    macro,
+    @"extern",
+    call,
+};
 
 /// Null for what is a part of an item, and for a block with items, which has no name.
 pub fn kindOf(c: *const Crate, d: Def) ?Kind {
@@ -33,7 +49,18 @@ pub fn kindOf(c: *const Crate, d: Def) ?Kind {
         .foreign_mod => .@"extern",
         .macro => .macro,
         // Assembly has the place of its parsed text. The call that gives it is what the source has.
-        .global_asm, .variant, .constructor, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .field => null,
+        .global_asm,
+        .variant,
+        .constructor,
+        .param_type,
+        .param_const,
+        .param_lifetime,
+        .closure,
+        .anon_const,
+        .opaque_type,
+        .param_impl,
+        .field,
+        => null,
     };
 }
 
@@ -68,16 +95,16 @@ pub const Ids = struct {
             const label = if (sym != .empty) c.text(sym) else blk: {
                 var index: usize = 0;
                 for (c.children(parent)) |child| {
-                    if (child == d) break :blk try std.fmt.allocPrint(s.a, "{d}", .{index});
+                    if (child == d) break :blk try fmt.allocPrint(s.a, "{d}", .{index});
                     if (c.column(child, .kind) == .field) index += 1;
                 }
                 return error.NotAnItem;
             };
             const owner = if (c.column(parent, .kind) == .variant)
-                try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, c.text(c.column(parent, .name)) })
+                try fmt.allocPrint(s.a, "{s}::{s}", .{ above, c.text(c.column(parent, .name)) })
             else
                 above;
-            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ owner, label });
+            const name = try fmt.allocPrint(s.a, "{s}::<field {s}>", .{ owner, label });
             try s.known.put(s.a, d, name);
             return name;
         }
@@ -85,11 +112,18 @@ pub const Ids = struct {
         var list: std.ArrayList(Named) = .empty;
         defer list.deinit(s.a);
         try s.members(c, home, &list);
-        std.mem.sort(Named, list.items, {}, Named.before);
+        mem.sort(Named, list.items, {}, Named.before);
         for (list.items, 0..) |x, i| {
             var n: usize = 1;
-            while (n <= i and std.mem.eql(u8, list.items[i - n].name, x.name)) n += 1;
-            try s.known.put(s.a, x.def, if (n == 1) try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, x.name }) else try std.fmt.allocPrint(s.a, "{s}::{s}#{d}", .{ above, x.name, n }));
+            while (n <= i and mem.eql(u8, list.items[i - n].name, x.name)) n += 1;
+            try s.known.put(
+                s.a,
+                x.def,
+                if (n == 1)
+                    try fmt.allocPrint(s.a, "{s}::{s}", .{ above, x.name })
+                else
+                    try fmt.allocPrint(s.a, "{s}::{s}#{d}", .{ above, x.name, n }),
+            );
         }
         return s.known.get(d).?;
     }
@@ -98,13 +132,13 @@ pub const Ids = struct {
     // session order, independent of which body names either version first.
     fn external(s: *Ids, c: *const Crate, d: Def) A.Error!S {
         const name = c.text(c.column(d, .name));
-        var n: usize = if (std.mem.eql(u8, name, "crate")) 2 else 1;
+        var n: usize = if (mem.eql(u8, name, "crate")) 2 else 1;
         for (s.of.foreign.items[0..d.crate]) |slot| {
             const other = slot orelse continue;
             const root = other.rootModule() orelse continue;
-            if (std.mem.eql(u8, name, other.text(other.column(root, .name)))) n += 1;
+            if (mem.eql(u8, name, other.text(other.column(root, .name)))) n += 1;
         }
-        return if (n == 1) name else std.fmt.allocPrint(s.a, "{s}#{d}", .{ name, n });
+        return if (n == 1) name else fmt.allocPrint(s.a, "{s}#{d}", .{ name, n });
     }
 
     const Named = struct {
@@ -113,7 +147,7 @@ pub const Ids = struct {
         def: Def,
 
         fn before(_: void, x: Named, y: Named) bool {
-            return switch (std.mem.order(u8, x.name, y.name)) {
+            return switch (mem.order(u8, x.name, y.name)) {
                 .lt => true,
                 .gt => false,
                 .eq => if (x.space != y.space) x.space < y.space else x.def.index < y.def.index,
@@ -151,7 +185,10 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
     const v = c.view(p.buffer);
     const at = @backingInt(t.token(p.node));
     return switch (kind) {
-        .mod, .@"fn", .@"struct", .@"enum", .@"union", .trait, .@"const", .static, .type, .macro => c.text(c.column(d, .name)),
+        .mod, .@"fn", .@"struct", .@"enum", .@"union", .trait, .@"const", .static, .type, .macro => c.text(c.column(
+            d,
+            .name,
+        )),
         .impl => blk: {
             const x = t.as(.item_impl, p.node);
             var from = @backingInt(t.token(if (x.trait == .none) x.self else x.trait));
@@ -168,14 +205,26 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
                 else => {},
             };
             // What a derive writes names its trait by a word of its own, so the trait itself says its name.
-            const words = if (x.trait != .none and t.tag(x.trait) == .path) t.list(t.as(.path, x.trait).segments) else &.{};
-            if (words.len == 1) if (c.path(.{ .buffer = p.buffer, .node = x.trait })) |r| if (r.unresolved == 0 and r.res == .def) {
-                const word = @backingInt(t.token(words[0]));
-                const name = c.home(r.res.def).text(c.home(r.res.def).column(r.res.def, .name));
-                if (name.len != 0 and !std.mem.eql(u8, name, v.word(word)))
-                    break :blk std.fmt.allocPrint(a, "<impl {s}{s}{s}{s}>", .{ if (x.flags.is_negative) "!" else "", name, if (v.tokens.tags[word + 1] == .lt) "" else " ", try text(a, v, word + 1, end) });
-            };
-            break :blk std.fmt.allocPrint(a, "<impl {s}>", .{try text(a, v, from, end)});
+            const words = if (x.trait != .none and t.tag(x.trait) == .path)
+                t.list(t.as(.path, x.trait).segments)
+            else
+                &.{};
+            if (words.len == 1) {
+                if (c.path(.{ .buffer = p.buffer, .node = x.trait })) |r| {
+                    if (r.unresolved == 0 and r.res == .def) {
+                        const word = @backingInt(t.token(words[0]));
+                        const name = c.home(r.res.def).text(c.home(r.res.def).column(r.res.def, .name));
+                        if (name.len != 0 and !mem.eql(u8, name, v.word(word)))
+                            break :blk fmt.allocPrint(a, "<impl {s}{s}{s}{s}>", .{
+                                if (x.flags.is_negative) "!" else "",
+                                name,
+                                if (v.tokens.tags[word + 1] == .lt) "" else " ",
+                                try text(a, v, word + 1, end),
+                            });
+                    }
+                }
+            }
+            break :blk fmt.allocPrint(a, "<impl {s}>", .{try text(a, v, from, end)});
         },
         .use => blk: {
             const from = first(v, at);
@@ -185,7 +234,7 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
         },
         .@"extern" => blk: {
             const abi = t.as(.item_foreign_mod, p.node).abi.unwrap();
-            break :blk if (abi) |token| std.fmt.allocPrint(a, "extern {s}", .{v.word(@backingInt(token))}) else "extern";
+            break :blk if (abi) |token| fmt.allocPrint(a, "extern {s}", .{v.word(@backingInt(token))}) else "extern";
         },
         .call => unreachable, // `kindOf` gives none
     };

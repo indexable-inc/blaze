@@ -1,9 +1,13 @@
 const std = @import("std");
+const debug = std.debug;
+const heap = std.heap;
+const testing = std.testing;
 
 test "rust.mono boxed objects run, end and measure what their vtable names" {
     const programs = @import("../programs.zig");
     var rows: programs.Rows = .{};
-    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
+    const items =
+        "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "#[rustc_intrinsic] unsafe fn size_of_val<T:PointeeSized>(p:*const T)->usize; #[rustc_intrinsic] unsafe fn align_of_val<T:PointeeSized>(p:*const T)->usize; " ++
         "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} " ++
@@ -15,27 +19,61 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         "trait Once{fn once(self)->i32;} impl Once for D{fn once(self)->i32{self.1+3}} #[repr(align(32))] struct Wide(u8,i32); impl Show for Wide{fn show(&self)->i32{self.1}} struct Tail<T:?Sized>{head:u16,rest:T} fn f()->i32{let mut n=0; go(&mut n); n} ";
     inline for (.{
         // The object is called, its contents end through the vtable, then the box ends.
-        .{ "fn go(l:*mut i32){let mut d=D(l,4); let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); let v=b.0.p; unsafe{*l=(*v).show();}}", 7494 },
+        .{
+            "fn go(l:*mut i32){let mut d=D(l,4); let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); let v=b.0.p; unsafe{*l=(*v).show();}}",
+            7494,
+        },
         // Nothing to run for the contents.
-        .{ "fn go(l:*mut i32){let mut d:i32=5; let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); unsafe{*l=(*b).show();}}", 59 },
+        .{
+            "fn go(l:*mut i32){let mut d:i32=5; let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); unsafe{*l=(*b).show();}}",
+            59,
+        },
         // The call takes the contents and ends them, and what is left of the box ends after it.
-        .{ "fn go(l:*mut i32){let mut d=M(D(l,4)); let b:Box<dyn Once>=Box(Unique{p:&mut d.0,mark:Phantom},l); let v=(*b).once(); unsafe{*l=*l*100+v;}}", 4079 },
+        .{
+            "fn go(l:*mut i32){let mut d=M(D(l,4)); let b:Box<dyn Once>=Box(Unique{p:&mut d.0,mark:Phantom},l); let v=(*b).once(); unsafe{*l=*l*100+v;}}",
+            4079,
+        },
         // The length that an index is checked against is in the pointer inside the box, also behind a reference.
-        .{ "fn at(b:&Box<[i32]>,i:usize)->i32{b[i]} fn go(l:*mut i32){let mut d=[5,6,7]; let mut b:Box<[i32]>=Box(Unique{p:&mut d,mark:Phantom},l); b[1]=8; let n=at(&b,1)*10+b[2]; unsafe{*l=n;}}", 879 },
-        .{ "fn go(l:*mut i32){let mut d=Wide(1,2); let v:*mut dyn Show=&mut d; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 3232 },
-        .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,2)}; let v:&Tail<dyn Show>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 6432 },
-        .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:[1u8,2,3]}; let v:&Tail<[u8]>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 602 },
+        .{
+            "fn at(b:&Box<[i32]>,i:usize)->i32{b[i]} fn go(l:*mut i32){let mut d=[5,6,7]; let mut b:Box<[i32]>=Box(Unique{p:&mut d,mark:Phantom},l); b[1]=8; let n=at(&b,1)*10+b[2]; unsafe{*l=n;}}",
+            879,
+        },
+        .{
+            "fn go(l:*mut i32){let mut d=Wide(1,2); let v:*mut dyn Show=&mut d; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}",
+            3232,
+        },
+        .{
+            "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,2)}; let v:&Tail<dyn Show>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}",
+            6432,
+        },
+        .{
+            "fn go(l:*mut i32){let t=Tail{head:1,rest:[1u8,2,3]}; let v:&Tail<[u8]>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}",
+            602,
+        },
         // The object starts where its own alignment lets it, also inside another struct and behind a second pointer.
-        .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,30)}; let v:&Tail<dyn Show>=&t; let u=Tail{head:1,rest:7i32}; let w:&Tail<dyn Show>=&u; unsafe{*l=v.rest.show()+w.rest.show();}}", 37 },
-        .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Tail{head:2,rest:Wide(1,30)}}; let v:&Tail<Tail<dyn Show>>=&t; let r=&v; let s=&r.rest.rest; unsafe{*l=s.show()+r.rest.head as i32+5;}}", 37 },
-    }) |row| rows.check(programs.expectProgram("#![feature(unsized_fn_params)] " ++ programs.items, items ++ row[0], row[1]));
+        .{
+            "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,30)}; let v:&Tail<dyn Show>=&t; let u=Tail{head:1,rest:7i32}; let w:&Tail<dyn Show>=&u; unsafe{*l=v.rest.show()+w.rest.show();}}",
+            37,
+        },
+        .{
+            "fn go(l:*mut i32){let t=Tail{head:1,rest:Tail{head:2,rest:Wide(1,30)}}; let v:&Tail<Tail<dyn Show>>=&t; let r=&v; let s=&r.rest.rest; unsafe{*l=s.show()+r.rest.head as i32+5;}}",
+            37,
+        },
+    }) |row| {
+        rows.check(programs.expectProgram(
+            "#![feature(unsized_fn_params)] " ++ programs.items,
+            items ++ row[0],
+            row[1],
+        ));
+    }
     try rows.end();
 }
 
 test "rust.mono an object is called through a receiver that wraps its pointer" {
     var rows: @import("../programs.zig").Rows = .{};
     // A counted value lies behind a header, as in `Rc`, so the pointer leads to a struct that ends in the object.
-    const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} #[lang=\"dispatch_from_dyn\"] trait Dispatch<T>{} " ++
+    const items =
+        "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} #[lang=\"dispatch_from_dyn\"] trait Dispatch<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} impl<T:PointeeSized> Copy for &T{} " ++
         "impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T{} impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<&'a mut U> for &'a mut T{} " ++
@@ -96,10 +134,10 @@ test "rust.code unsizing through structs, to slices and to objects" {
         // Only the field of a record names the struct that it points to.
         "struct Two(usize,usize); fn f()->i32{let a=5i32; let r:Raw<Counted<[i32;2]>>=unsafe{transmute(Raw{p:&a as *const i32})}; let w:Raw<Counted<[i32]>>=r; let t:Two=unsafe{transmute(w)}; t.1 as i32+35}",
     }) |case| dispatch.expectProgram(prelude, case, 37) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, case });
+        debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
     };
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code pointers and integers behind a pattern" {
@@ -116,7 +154,7 @@ test "rust.code pointers and integers behind a pattern" {
         \\struct Inner{a:u8,code:i32}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var failed: usize = 0;
@@ -132,11 +170,20 @@ test "rust.code pointers and integers behind a pattern" {
         // A named constant that is a struct has a place, and a transmute reads it there.
         "const P:Pos=unsafe{transmute(37u32)}; const fn run()->i32{unsafe{transmute(P)}}",
         "const fn pass(b:Boxed<[i32]>,n:usize)->Boxed<[i32]>{b} const fn run()->i32{let x=[1,37]; let b=pass(many(&x),2); let m=Maybe::Yes(b); match m{Maybe::Yes(b)=>see(&b)[1],Maybe::No=>0}}",
-    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    }) |case| {
+        dispatch.expectSource(
+            try std.mem.concat(
+                a,
+                u8,
+                &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a niche of sixteen bytes marks the other variants" {
@@ -151,7 +198,7 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
         \\const fn which(x:&Four<Low>)->i32{match x{Four::A=>1,Four::B=>2,Four::C=>3,Four::Yes(_)=>4}}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var failed: usize = 0;
     for ([_][]const u8{
@@ -160,27 +207,47 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
         "const fn run()->i32{let n:u128=unsafe{transmute(Maybe::<Pos>::No)}; let a:u128=unsafe{transmute(four(0))}; let c:u128=unsafe{transmute(four(2))}; if n==0&&a==0xffff_ffff_ffff_ffff_0000_0000_0000_0001&&c==0xffff_ffff_ffff_ffff_0000_0000_0000_0004{37}else{0}}",
         "const fn run()->i32{let m:Maybe<Neg>=unsafe{transmute(0i128)}; let k:Maybe<Neg>=unsafe{transmute(-5i128)}; let a=match m{Maybe::No=>30,_=>0}; match k{Maybe::No=>0,Maybe::Yes(_)=>a+7}}",
         "const fn run()->i32{let mut p=(5u8,Maybe::Yes(pos(3))); p.1=Maybe::No; let a=match p.1{Maybe::No=>30,_=>0}; p.1=Maybe::Yes(pos(2)); match p.1{Maybe::Yes(x)=>a+p.0 as i32+plain(x) as i32,_=>0}}",
-    }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    }) |case| {
+        @import("../programs.zig").expectSource(
+            try std.mem.concat(
+                arena.allocator(),
+                u8,
+                &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code a variant that no value can have needs no tag" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const prelude = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Void{} ";
+    const prelude =
+        "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Void{} ";
     // Before the niche's variants, after them, and between them.
     for ([_][]const u8{
         "enum E{Never(Void),Flag(bool),A,B}",
         "enum E{Flag(bool),A,B,Never(Void)}",
         "enum E{A,Never(Void),Flag(bool),B}",
-    }) |e| try @import("../programs.zig").expectSource(try std.fmt.allocPrint(arena.allocator(), "{s}{s} {s}", .{ prelude, e, "const fn make(v:Void)->E{E::Never(v)} const fn pick(n:i32)->E{if n==0{E::A}else if n==1{E::B}else{E::Flag(n==2)}} const fn digit(e:E)->i32{match e{E::Never(v)=>digit(make(v)),E::A=>1,E::B=>2,E::Flag(true)=>3,E::Flag(false)=>4}} const fn run()->i32{digit(pick(0))*1000+digit(pick(1))*100+digit(pick(2))*10+digit(pick(3))-1197} const K:i32=run(); const F:fn(Void)->E=make; fn f()->i32{let g=F; if K==37 {run()} else {K+1000}}" }), 37);
+    }) |e| {
+        try @import("../programs.zig").expectSource(
+            try std.fmt.allocPrint(arena.allocator(), "{s}{s} {s}", .{
+                prelude,
+                e,
+                "const fn make(v:Void)->E{E::Never(v)} const fn pick(n:i32)->E{if n==0{E::A}else if n==1{E::B}else{E::Flag(n==2)}} const fn digit(e:E)->i32{match e{E::Never(v)=>digit(make(v)),E::A=>1,E::B=>2,E::Flag(true)=>3,E::Flag(false)=>4}} const fn run()->i32{digit(pick(0))*1000+digit(pick(1))*100+digit(pick(2))*10+digit(pick(3))-1197} const K:i32=run(); const F:fn(Void)->E=make; fn f()->i32{let g=F; if K==37 {run()} else {K+1000}}",
+            }),
+            37,
+        );
+    }
 }
 
 test "rust.code a type may hold a pointer to an array of itself" {
-    const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} #[rustc_intrinsic] const fn size_of<T>()->usize; const N:usize=2*2-1; trait Has{type X;} ";
+    const prelude =
+        "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} #[rustc_intrinsic] const fn size_of<T>()->usize; const N:usize=2*2-1; trait Has{type X;} ";
     for ([_][]const u8{
         "struct Leaf<'a,V>{n:i32,vals:[V;N],up:[Opt<&'a Leaf<'a,V>>;N]} enum Opt<T>{No,Yes(T)} enum Value<'a>{Num(i32),Map(Opt<&'a Leaf<'a,Value<'a>>>)} fn f()->i32{let l=Leaf{n:20,vals:[Value::Num(17),Value::Num(2),Value::Map(Opt::No)],up:[Opt::No,Opt::No,Opt::No]}; match &Value::Map(Opt::Yes(&l)){Value::Map(Opt::Yes(l))=>match &l.vals[0]{Value::Num(n)=>l.n+*n,_=>1},_=>2}}",
         "struct Tail<T:Has>{n:i32,last:T::X} struct Me<'a>(&'a Tail<Me<'a>>,i32); impl<'a> Has for Me<'a>{type X=[Me<'a>;0];} fn f()->i32{let t=Tail::<Me>{n:21,last:[]}; let m=Me(&t,16); m.0.n+m.1+(size_of::<Me>() as i32)-16}",
@@ -194,7 +261,7 @@ test "rust.code constants read and write packed fields" {
         \\#[repr(C)] struct Whole{x:u32,y:u32} #[repr(C,packed)] struct Holds{a:u8,w:Whole,o:Maybe<u32>} enum Maybe<T>{No,Yes(T)}
         \\
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var failed: usize = 0;
     for ([_][]const u8{
@@ -202,17 +269,27 @@ test "rust.code constants read and write packed fields" {
         "const fn run()->i32{let mut p=Two{a:1,n:30,s:[2,3]}; p.s[1]=4; p.n as i32+p.s[0] as i32+p.s[1] as i32+p.a as i32}",
         "const fn run()->i32{let x=30; let y=[1,7]; let p=Refs{a:1,r:&x,s:&y}; *p.r+p.s[1]}",
         "const fn run()->i32{let mut p=Holds{a:1,w:Whole{x:1,y:2},o:Maybe::No}; p.w=Whole{x:20,y:10}; p.w.y=11; p.o=Maybe::Yes(5); match p.o{Maybe::Yes(n)=>p.w.x as i32+p.w.y as i32+n as i32+p.a as i32,Maybe::No=>0}}",
-    }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
+    }) |case| {
+        @import("../programs.zig").expectSource(
+            try std.mem.concat(
+                arena.allocator(),
+                u8,
+                &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" },
+            ),
+            37,
+        ) catch |err| {
+            debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try testing.expectEqual(0, failed);
 }
 
 // rustc gives each the same answer.
 test "rust.code an integer in a constant holds neither a pointer nor nothing" {
     const programs = @import("../programs.zig");
-    const head = programs.items ++ "#[lang=\"copy\"] trait Copy{} impl Copy for u32{} impl Copy for usize{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"sync\"] unsafe auto trait Sync{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; union Maybe{no:(),yes:u32} static X:i32=37; ";
+    const head = programs.items ++
+        "#[lang=\"copy\"] trait Copy{} impl Copy for u32{} impl Copy for usize{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"sync\"] unsafe auto trait Sync{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; union Maybe{no:(),yes:u32} static X:i32=37; ";
     inline for (.{
         .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{yes:37}); let m=n; m};", null },
         .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{no:()}); 37};", null },
@@ -220,20 +297,31 @@ test "rust.code an integer in a constant holds neither a pointer nor nothing" {
         .{ "const K:u32=unsafe{let n:usize=transmute(&raw const X); 37};", null },
         .{ "const K:u32=unsafe{let n:usize=transmute(&raw const X); (n+1) as u32};", "PointerAsInteger" },
     }) |row| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        errdefer std.debug.print("{s}\n", .{row[0]});
+        errdefer debug.print("{s}\n", .{row[0]});
         if (@as(?[]const u8, row[1])) |fault| {
             var product: @import("../../mono/mod.zig").Product = .{};
-            const made = @import("../../compile.zig").singleEdition(arena.allocator(), head ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}", null, &product, .rust2024);
-            if (made) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqualStrings(fault, @errorName(err));
+            const made = @import("../../compile.zig").singleEdition(
+                arena.allocator(),
+                head ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}",
+                null,
+                &product,
+                .rust2024,
+            );
+            if (made) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try testing.expectEqualStrings(fault, @errorName(err));
+            }
         } else try programs.expectProgram(head, row[0] ++ " fn f()->i32{K as i32}", 37);
     }
 }
 
 // The results are the ones of rustc.
 test "rust.code the fields of a packed value end where a reference may point" {
-    const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} impl<T:PointeeSized> Copy for *mut T{} " ++
+    const items =
+        "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} impl<T:PointeeSized> Copy for *mut T{} " ++
         "struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{if (self as *mut D as usize)&7==0{*self.0=*self.0*10+self.1;}}}} " ++
         "#[repr(C,packed)] struct P{a:u8,x:D,y:D} #[repr(C,packed(2))] struct Q(u8,D,(D,u8)); #[repr(C,packed)] struct R{a:u8,x:D,y:D} impl Drop for R{fn drop(&mut self){let l=self.x.0; unsafe{*l=*l*10+7;}}} #[repr(C,packed)] struct G<T>(u8,T); fn f()->i32{let mut n=0; go(&mut n); n} ";
     var rows: @import("../programs.zig").Rows = .{};
@@ -249,8 +337,11 @@ test "rust.code the fields of a packed value end where a reference may point" {
 
 // The bound on P says that its sum is U, and the value of U is that sum. The result is the one of rustc.
 test "rust.code a projection of an alias takes the alias's value before the bounds it declares" {
-    try @import("../programs.zig").expectSource("struct A;struct B;struct C;struct One; trait Plus<R>{type Out;} impl Plus<One> for A{type Out=B;} impl Plus<A> for B{type Out=C;} trait Num{const N:i32;} impl Num for C{const N:i32=37;} " ++
-        "trait Size:Sized{type P:Plus<Self,Out=Self::U>;type U;} impl<T> Size for T where T:Plus<One>,<T as Plus<One>>::Out:Plus<T>{type P=<T as Plus<One>>::Out;type U=<Self::P as Plus<T>>::Out;} fn f()->i32{<<A as Size>::U as Num>::N}", 37);
+    try @import("../programs.zig").expectSource(
+        "struct A;struct B;struct C;struct One; trait Plus<R>{type Out;} impl Plus<One> for A{type Out=B;} impl Plus<A> for B{type Out=C;} trait Num{const N:i32;} impl Num for C{const N:i32=37;} " ++
+            "trait Size:Sized{type P:Plus<Self,Out=Self::U>;type U;} impl<T> Size for T where T:Plus<One>,<T as Plus<One>>::Out:Plus<T>{type P=<T as Plus<One>>::Out;type U=<Self::P as Plus<T>>::Out;} fn f()->i32{<<A as Size>::U as Num>::N}",
+        37,
+    );
 }
 
 // The results are the ones of rustc.
@@ -262,10 +353,10 @@ test "rust.code a constant comes from an impl for a static lifetime" {
         "trait Size{const N:i32;} trait Show<'a>{} impl Size for &'static dyn for<'a> Show<'a>{const N:i32=30;} impl Size for for<'a> fn(&'a i32){const N:i32=7;} fn n<T:Size>()->i32{T::N} fn f()->i32{n::<&'static dyn for<'a> Show<'a>>()+n::<for<'a> fn(&'a i32)>()}",
         "struct Name<'a>(&'a i32); trait Read{fn read()->i32;} trait Kind:Read{const K:i32;} impl<T:Kind> Read for T{fn read()->i32{Self::K}} impl Kind for Name<'static>{const K:i32=37;} fn f()->i32{Name::read()}",
     }) |case| @import("../programs.zig").expectSource(case, 37) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, case });
+        debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
     };
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code matches constants that hold a pattern type or a raw pointer" {
@@ -279,13 +370,19 @@ test "rust.code matches constants that hold a pattern type or a raw pointer" {
     ;
     var failed: usize = 0;
     inline for (.{
-        .{ "fn g(x:&Fault)->i32{match *x{LOW=>1,HIGH=>2,_=>3}} fn f()->i32{g(&fault(5))*100+g(&fault(0x80000001))*10+g(&fault(1))}", 123 },
-        .{ "fn g(x:&Raw)->i32{match *x{NULL=>1,TOP=>2,_=>3}} fn f()->i32{let n=1; g(&NULL)*1000+g(&TOP)*100+g(&Raw(&n,3))*10+g(&Raw(unsafe{transmute(0usize)},4))}", 1233 },
+        .{
+            "fn g(x:&Fault)->i32{match *x{LOW=>1,HIGH=>2,_=>3}} fn f()->i32{g(&fault(5))*100+g(&fault(0x80000001))*10+g(&fault(1))}",
+            123,
+        },
+        .{
+            "fn g(x:&Raw)->i32{match *x{NULL=>1,TOP=>2,_=>3}} fn f()->i32{let n=1; g(&NULL)*1000+g(&TOP)*100+g(&Raw(&n,3))*10+g(&Raw(unsafe{transmute(0usize)},4))}",
+            1233,
+        },
     }) |row| @import("../programs.zig").expectSource(prelude ++ row[0], row[1]) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, row[0] });
+        debug.print("case {t}: {s}\n", .{ err, row[0] });
         failed += 1;
     };
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code matches a constant that has strings among its parts" {
@@ -299,17 +396,24 @@ test "rust.code matches a constant that has strings among its parts" {
     ;
     var failed: usize = 0;
     inline for (.{
-        .{ "fn g(x:&Mime)->i32{match *x{A=>1,B=>2,E=>3,_=>4}} fn f()->i32{g(&m(\"ab\",2))*10000+g(&m(\"cd\",2))*1000+g(&m(\"\",2))*100+g(&m(\"ab\",3))*10+g(&Mime{s:Source::Held(1),n:2})}", 12344 },
-        .{ "fn g(x:&[&str])->i32{match x{L=>1,_=>2}} fn f()->i32{g(&[\"ab\",\"cd\"])*100+g(&[\"ab\",\"ce\"])*10+g(&[\"ab\"])}", 122 },
+        .{
+            "fn g(x:&Mime)->i32{match *x{A=>1,B=>2,E=>3,_=>4}} fn f()->i32{g(&m(\"ab\",2))*10000+g(&m(\"cd\",2))*1000+g(&m(\"\",2))*100+g(&m(\"ab\",3))*10+g(&Mime{s:Source::Held(1),n:2})}",
+            12344,
+        },
+        .{
+            "fn g(x:&[&str])->i32{match x{L=>1,_=>2}} fn f()->i32{g(&[\"ab\",\"cd\"])*100+g(&[\"ab\",\"ce\"])*10+g(&[\"ab\"])}",
+            122,
+        },
     }) |row| @import("../programs.zig").expectSource(prelude ++ row[0], row[1]) catch |err| {
-        std.debug.print("case {t}: {s}\n", .{ err, row[0] });
+        debug.print("case {t}: {s}\n", .{ err, row[0] });
         failed += 1;
     };
-    try std.testing.expectEqual(0, failed);
+    try testing.expectEqual(0, failed);
 }
 
 test "rust.code the opaque type of an alias is what its defining items give it" {
-    const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} " ++
+    const prelude =
+        "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} " ++
         "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} #[rustc_intrinsic] const fn size_of<T>()->usize; trait Has{fn size(&self)->i32;} impl<T> Has for T{fn size(&self)->i32{size_of::<T>() as i32}} trait Get{fn get(&self)->i32;} impl Get for i32{fn get(&self)->i32{*self}} impl Get for &i32{fn get(&self)->i32{**self}} ";
     for ([_][]const u8{
         "type L=impl Get; #[define_opaque(L)] fn m()->L{37i32} fn f()->i32{m().get()}",
@@ -322,12 +426,20 @@ test "rust.code the opaque type of an alias is what its defining items give it" 
         "type L=impl Get; #[define_opaque(L)] const C:L=37i32; fn f()->i32{C.get()}",
     }) |case| try @import("../programs.zig").expectProgram(prelude, case, 37);
     // Two values of different types have no common layout.
-    try std.testing.expectError(error.GapOpaqueInstantiation, @import("../programs.zig").expectProgram(prelude, "type L=impl Has; #[define_opaque(L)] fn m()->L{1u8} #[define_opaque(L)] fn k()->L{1u16} fn f()->i32{m().size()+k().size()}", 0));
+    try testing.expectError(
+        error.GapOpaqueInstantiation,
+        @import("../programs.zig").expectProgram(
+            prelude,
+            "type L=impl Has; #[define_opaque(L)] fn m()->L{1u8} #[define_opaque(L)] fn k()->L{1u16} fn f()->i32{m().size()+k().size()}",
+            0,
+        ),
+    );
 }
 
 test "rust.code a written cast adjusts its operand once" {
     var rows: @import("../programs.zig").Rows = .{};
-    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"unsize\"] trait Unsize<T:?Sized> {} impl<T:?Sized> Copy for &T {} " ++
+    const items =
+        "#[lang=\"copy\"] trait Copy {} #[lang=\"unsize\"] trait Unsize<T:?Sized> {} impl<T:?Sized> Copy for &T {} " ++
         "trait Show{fn show(&self)->i32;} impl Show for i32{fn show(&self)->i32{*self}} ";
     inline for (.{
         "fn wide(x:&[i32;2])->&[i32]{x as &[i32]} fn f()->i32{match wide(&[30,7]){[a,b]=>*a+*b,_=>0}}",
@@ -343,12 +455,16 @@ test "rust.code a written cast adjusts its operand once" {
 
 test "rust.code a comparison as an index fills the register that a failed check passes on" {
     const items = "#[lang=\"panic_bounds_check\"] fn failed(i:usize,_:usize)->!{while i<9 {} loop{}} ";
-    try @import("../programs.zig").expectSource(items ++ "fn at(b:u16,a:[i32;2])->i32{a[(b==1) as usize]} fn f()->i32{at(1,[5,30])+at(2,[7,5])}", 37);
+    try @import("../programs.zig").expectSource(
+        items ++ "fn at(b:u16,a:[i32;2])->i32{a[(b==1) as usize]} fn f()->i32{at(1,[5,30])+at(2,[7,5])}",
+        37,
+    );
 }
 
 test "rust.code a whole and copies of its parts are bound together" {
     var rows: @import("../programs.zig").Rows = .{};
-    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:?Sized>(_:&mut T){} impl<T:?Sized> Copy for *mut T{} " ++
+    const items =
+        "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:?Sized>(_:&mut T){} impl<T:?Sized> Copy for *mut T{} " ++
         "struct C([i32;3]); struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum O{A(D,i32),B} ";
     inline for (.{
         "fn f()->i32{let x@C([_,a,b])=C([1,2,4]); let C([p,q,r])=x; p+q*a+b*r+q*b+r*2}",
@@ -363,7 +479,8 @@ test "rust.code a whole and copies of its parts are bound together" {
 
 test "rust.code a float literal beyond its type is infinity" {
     var rows: @import("../programs.zig").Rows = .{};
-    const items = "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
+    const items =
+        "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
     inline for (.{
         // While compiling: x86-64 compares two f16 with a routine of the library, which a row does not have.
         "const B:bool={let m=1e+16; let x:f16=65504.0; x<m}; fn f()->i32{is(B)}",
@@ -374,5 +491,8 @@ test "rust.code a float literal beyond its type is infinity" {
 }
 
 test "rust.code a number written in a cast has the bits of the target" {
-    try @import("../programs.zig").expectSource("fn f()->i32{let a=0xff_0000_0025 as u64; let b=0x25 as char; if (a>>32) as i32==255 && b as i32==37 {a as i32}else{0}}", 37);
+    try @import("../programs.zig").expectSource(
+        "fn f()->i32{let a=0xff_0000_0025 as u64; let b=0x25 as char; if (a>>32) as i32==255 && b as i32==37 {a as i32}else{0}}",
+        37,
+    );
 }

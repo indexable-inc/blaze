@@ -5,18 +5,26 @@ const Io = std.Io;
 const S = []const u8;
 const expect = std.testing.expect;
 const equal = std.testing.expectEqualStrings;
+const debug = std.debug;
+const mem = std.mem;
+const process = std.process;
 
-pub fn exercise(init: std.process.Init, blaze: S) !void {
+pub fn exercise(init: process.Init, blaze: S) !void {
     if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
     const a = init.arena.allocator();
     const io = init.io;
     var env = try init.environ_map.clone(a);
     const home = try @import("../project/confined.zig").scratch(a, io, &env);
-    defer Io.Dir.cwd().deleteTree(io, home) catch |err| std.debug.print("could not remove {s} ({t})\n", .{ home, err });
+    defer Io.Dir.cwd().deleteTree(io, home) catch |err| debug.print("could not remove {s} ({t})\n", .{ home, err });
     const dir = try Io.Dir.openDirAbsolute(io, home, .{});
     defer dir.close(io);
     try dir.createDirPath(io, ".blaze");
-    try dir.symLink(io, try std.fs.path.join(a, &.{ env.get("HOME") orelse return error.MissingHome, ".blaze/library" }), ".blaze/library", .{ .is_directory = true });
+    try dir.symLink(
+        io,
+        try std.fs.path.join(a, &.{ env.get("HOME") orelse return error.MissingHome, ".blaze/library" }),
+        ".blaze/library",
+        .{ .is_directory = true },
+    );
     try env.put("HOME", home);
     try dir.createDirPath(io, "work");
     const data: [2000]u8 = @splat('x');
@@ -28,21 +36,24 @@ pub fn exercise(init: std.process.Init, blaze: S) !void {
     try test_case.events();
     try dir.createDirPath(io, "work/packages/rowfixture/src");
     try dir.writeFile(io, .{ .sub_path = "work/project.bl", .data = "name: \"demo\"\n" });
-    try dir.writeFile(io, .{ .sub_path = "work/packages/rowfixture/src/lib.bl", .data = "pub fn value() -> i32 { 1 }\n" });
+    try dir.writeFile(io, .{
+        .sub_path = "work/packages/rowfixture/src/lib.bl",
+        .data = "pub fn value() -> i32 { 1 }\n",
+    });
     try test_case.repl();
     try test_case.named(dir);
 }
 
 const Case = struct {
-    a: std.mem.Allocator,
+    a: mem.Allocator,
     io: Io,
-    env: *const std.process.Environ.Map,
+    env: *const process.Environ.Map,
     blaze: S,
     work: S,
 
     fn events(c: Case) !void {
         const wire = @import("../project/events.zig");
-        var child = try std.process.spawn(c.io, .{
+        var child = try process.spawn(c.io, .{
             .argv = &.{ c.blaze, "session", "--behavior", "wrap=ask" },
             .environ_map = c.env,
             .cwd = .{ .path = c.work },
@@ -87,7 +98,7 @@ const Case = struct {
             var seen: usize = 0;
             while (true) {
                 const line = try reader.interface.takeSentinel('\n');
-                errdefer std.debug.print("{s}\n{s}\n", .{ step.request, line });
+                errdefer debug.print("{s}\n{s}\n", .{ step.request, line });
                 const event = try wire.event(c.a, line);
                 seq += 1;
                 try expect(event.seq == seq and event.cell == step.cell);
@@ -99,7 +110,7 @@ const Case = struct {
                     if (i == 2) try expect(event.what.Value.sample == .InvalidStep);
                     if (i == 5) try equal("r4", event.what.Value.name);
                     if (step.cell == 5 or step.cell == 6) {
-                        try expect(std.mem.find(u8, line, "blaze_rows::") == null);
+                        try expect(mem.find(u8, line, "blaze_rows::") == null);
                         const sample = event.what.Value.sample;
                         try expect(sample == .List);
                         const rows = sample.List.items;
@@ -107,7 +118,7 @@ const Case = struct {
                         for (rows, 0..) |row, index| {
                             try expect(row == .Record);
                             const name = for (row.Record.fields) |field| {
-                                if (std.mem.eql(u8, field.name, "name")) break field.value;
+                                if (mem.eql(u8, field.name, "name")) break field.value;
                             } else return error.MissingNameColumn;
                             try expect(name == .Text);
                             if (step.cell == 6) try equal(if (index == 0) "large" else "medium", name.Text.start);
@@ -127,7 +138,7 @@ const Case = struct {
     }
 
     fn repl(c: Case) !void {
-        var child = try std.process.spawn(c.io, .{
+        var child = try process.spawn(c.io, .{
             .argv = &.{ c.blaze, "repl", "--json", "--limit", "1" },
             .environ_map = c.env,
             .cwd = .{ .path = c.work },
@@ -166,18 +177,23 @@ const Case = struct {
             .{ .text = "page(&vec![1, 2, 3], 2)", .output = "[3]\n" },
         };
         for (steps) |step| {
-            try child.stdin.?.writeStreamingAll(c.io, try std.mem.concat(c.a, u8, &.{ step.text, "\n" }));
+            try child.stdin.?.writeStreamingAll(c.io, try mem.concat(c.a, u8, &.{ step.text, "\n" }));
             const line = try reader.interface.takeDelimiter('\n') orelse return error.MissingCellReply;
-            errdefer std.debug.print("{s}\n{s}\n", .{ step.text, line });
-            const answer = try std.json.parseFromSliceLeaky(struct { status: u8, output: S, diagnostics: S }, c.a, line, .{ .ignore_unknown_fields = true });
+            errdefer debug.print("{s}\n{s}\n", .{ step.text, line });
+            const answer = try std.json.parseFromSliceLeaky(
+                struct { status: u8, output: S, diagnostics: S },
+                c.a,
+                line,
+                .{ .ignore_unknown_fields = true },
+            );
             if (step.failure) |why| {
                 try expect(answer.status != 0);
-                try expect(std.mem.find(u8, answer.diagnostics, why) != null);
+                try expect(mem.find(u8, answer.diagnostics, why) != null);
             } else {
                 try expect(answer.status == 0);
                 if (step.output) |output| try equal(output, answer.output);
-                if (step.contains) |part| try expect(std.mem.find(u8, answer.output, part) != null);
-                try expect(std.mem.find(u8, answer.output, "blaze_rows::") == null);
+                if (step.contains) |part| try expect(mem.find(u8, answer.output, part) != null);
+                try expect(mem.find(u8, answer.output, "blaze_rows::") == null);
             }
         }
         child.stdin.?.close(c.io);
@@ -186,14 +202,14 @@ const Case = struct {
     }
 
     fn eval(c: Case, name: S, text: S, expected: S) !void {
-        const result = try std.process.run(c.a, c.io, .{
+        const result = try process.run(c.a, c.io, .{
             .argv = &.{ c.blaze, "eval", "--session", name, "--grant", "fs=ro:input", text },
             .environ_map = c.env,
             .cwd = .{ .path = c.work },
             .stdout_limit = .limited(64 << 10),
             .stderr_limit = .limited(64 << 10),
         });
-        errdefer std.debug.print("{s}: {s}\n{s}{s}\n", .{ name, text, result.stdout, result.stderr });
+        errdefer debug.print("{s}: {s}\n{s}{s}\n", .{ name, text, result.stdout, result.stderr });
         try expect(result.term.success());
         try equal(expected, result.stdout);
     }
@@ -208,11 +224,11 @@ const Case = struct {
         // Replaying the first binding would read the second file contents.
         const bind = "let saved = std::fs::read_to_string(\"input\").unwrap()";
         try home.writeFile(c.io, .{ .sub_path = "work/input", .data = "abc" });
-        errdefer c.stop(home, "one") catch |err| std.debug.print("stop one ({t})\n", .{err});
+        errdefer c.stop(home, "one") catch |err| debug.print("stop one ({t})\n", .{err});
         try c.eval("one", bind, "");
         try home.writeFile(c.io, .{ .sub_path = "work/input", .data = "abcde" });
         {
-            errdefer c.stop(home, "two") catch |err| std.debug.print("stop two ({t})\n", .{err});
+            errdefer c.stop(home, "two") catch |err| debug.print("stop two ({t})\n", .{err});
             try c.eval("two", bind, "");
             try c.eval("one", "saved.len()", "3\n");
             try c.eval("two", "saved.len()", "5\n");

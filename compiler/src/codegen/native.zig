@@ -3,41 +3,92 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
-pub const TestFiles = @import("native_store.zig").TestFiles;
+pub const TestFiles = saved.TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;
 const opt = @import("../ir/opt.zig");
+const Io = std.Io;
+const heap = std.heap;
+const json = std.json;
+const mem = std.mem;
 
 /// The ladder and single-module clients have one slot. A project names each
 /// output separately so that its test programs do not evict one another.
-pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
+pub fn compile(
+    a: A,
+    io: Io,
+    home: []const u8,
+    target: executable.Target,
+    input: *const ssa.Module,
+    hits: *usize,
+) !Image {
     return build(a, io, home, target, input, hits, .{ .name = "module" });
 }
 
 const explain = @import("../ir/explain.zig");
 pub const extra_symbols = opt.max_clones;
 pub const Explanation = explain.Explanation;
-pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, ex: ?*Explanation) !Image {
+
+pub fn buildExplained(
+    a: A,
+    io: Io,
+    home: ?[]const u8,
+    target: executable.Target,
+    input: *const ssa.Module,
+    hits: *usize,
+    options: saved.Options,
+    ex: ?*Explanation,
+) !Image {
     if (ex == null) return build(a, io, home, target, input, hits, options);
     hits.* = 0;
     return generate(a, target, input, options.goal, null, ex);
 }
 
-pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+pub fn build(
+    a: A,
+    io: Io,
+    home: ?[]const u8,
+    target: executable.Target,
+    input: *const ssa.Module,
+    hits: *usize,
+    options: saved.Options,
+) !Image {
     return measured(a, io, home, target, input, hits, options, null);
 }
 
 pub const Inventory = saved.Inventory;
 
-pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, inventory: ?*Inventory) !Image {
+pub fn measured(
+    a: A,
+    io: Io,
+    home: ?[]const u8,
+    target: executable.Target,
+    input: *const ssa.Module,
+    hits: *usize,
+    options: saved.Options,
+    inventory: ?*Inventory,
+) !Image {
     hits.* = 0;
     // Its functions are quick to write and name each other by number, so none are kept.
     if (home == null or target == .wasm32) return generate(a, target, input, options.goal, null, null);
     const dir = home.?;
-    var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
+    var session: Session = .{
+        .io = io,
+        .home = dir,
+        .target = @tagName(target),
+        .cpu = target.features(),
+        .options = options,
+    };
     defer session.deinit();
-    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits, .inventory = inventory }, null);
+    return generate(
+        a,
+        target,
+        input,
+        options.goal,
+        .{ .session = &session, .hits = hits, .inventory = inventory },
+        null,
+    );
 }
 
 pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal) !Image {
@@ -46,20 +97,32 @@ pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
 
 const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory };
 
-fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache, ex: ?*Explanation) !Image {
+fn generate(
+    a: A,
+    target: executable.Target,
+    input: *const ssa.Module,
+    goal: Goal,
+    cache: ?Cache,
+    ex: ?*Explanation,
+) !Image {
     defer @import("regalloc_check.zig").reportTime();
-    var arena = std.heap.ArenaAllocator.init(a);
+    var arena = heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var source = input.*;
-    var out: std.Io.Writer.Allocating = undefined;
+    var out: Io.Writer.Allocating = undefined;
     if (ex) |log| {
         out = .init(a);
         try @import("explain_module.zig").write(scratch, &out.writer, log, input, target);
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
         // It shows every function that was asked for, also one that the program does without.
         source.entries = null;
-        for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
+        for (source.traces.?, log.symbols, 0..) |*t, name, i| {
+            t.* = .{
+                .enabled = mem.find(u8, name, log.filter) != null,
+                .original = if (i < input.functions.items.len) &input.functions.items[i] else null,
+            };
+        }
     }
     // A caller that brings traces of its own reads them afterwards.
     defer if (ex != null) for (source.traces.?) |*t| t.arena.deinit();
@@ -69,7 +132,10 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, target.vectors(), session);
     timer.lap("native optimize");
     const cpu = target.features();
-    var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
+    var saved_store: ?saved.Store = if (session) |s|
+        try .open(scratch, s.io, s.home, s.options, target, cpu, &module)
+    else
+        null;
     const store = if (saved_store) |*s| s else null;
     if (cache) |c| saved_store.?.inventory = c.inventory;
     timer.lap("native open");
@@ -115,7 +181,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
-    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    var storage = heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const a = storage.allocator();
     const home = try dir.dir.realPathFileAlloc(t.io, ".", a);
@@ -161,10 +227,19 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
         var inv: Inventory = .{ .a = a };
-        const actual = (try measured(a, t.io, home, .aarch64_macos, &m, &hits, .{ .name = "module" }, &inv)).aarch64_macos;
+        const actual = (try measured(
+            a,
+            t.io,
+            home,
+            .aarch64_macos,
+            &m,
+            &hits,
+            .{ .name = "module" },
+            &inv,
+        )).aarch64_macos;
         if (case.first and !case.hint and !case.cold) {
             if (previous) |before| {
-                try t.expect(!std.mem.eql(u8, before[0].digest, inv.functions[0].digest));
+                try t.expect(!mem.eql(u8, before[0].digest, inv.functions[0].digest));
                 try t.expectEqualStrings(before[1].digest, inv.functions[1].digest);
             }
             previous = inv.functions;
@@ -193,7 +268,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -223,7 +298,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
         // Retarget a call without moving the caller. Compare patched bytes on every backend.
         const caller = &m.functions.items[0];
-        const site = std.mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
+        const site = mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
         caller.insts.items(.aux)[site] = 3;
         const moved = try compile(a, t.io, home, target, &m, &hits);
         try t.expectEqual(20, hits);
@@ -232,7 +307,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
         caller.insts.items(.aux)[site] = 1;
         const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
         const file = store.pack.paths[0];
-        const dir = std.Io.Dir.cwd();
+        const dir = Io.Dir.cwd();
         const base = try dir.readFileAlloc(t.io, file, a, .limited(1 << 20));
         m.functions.items[2].attrs.cold = !m.functions.items[2].attrs.cold;
         _ = try compile(a, t.io, home, target, &m, &hits);
@@ -247,7 +322,9 @@ test "rust.mono native files reject damage and other targets and keep only the e
         try t.expectEqual(0, hits);
     }
 }
+
 pub const Goal = saved.Goal;
+
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
 pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
@@ -283,6 +360,7 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 }
 
 const Session = @import("optimized.zig").Session;
+
 /// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
     var view = switch (goal) {
@@ -305,16 +383,22 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
         try opt.compactModule(a, &view, kept);
     }
     // The tables that the optimizer made.
-    const tables = std.mem.alignForward(usize, constants, 8);
+    const tables = mem.alignForward(usize, constants, 8);
     if (view.entries != null and view.rodata.items.len > tables)
-        try view.pieces.append(a, .{ .at = @intCast(tables), .len = @intCast(view.rodata.items.len - tables), .alignment = 8, .global = false });
+        try view.pieces.append(a, .{
+            .at = @intCast(tables),
+            .len = @intCast(view.rodata.items.len - tables),
+            .alignment = 8,
+            .global = false,
+        });
     try opt.reach(a, &view, .all);
     try @import("forward.zig").run(a, &view);
     return view;
 }
+
 test "rust.mono optimization goals keep the stored program intact" {
     const t = std.testing;
-    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    var storage = heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const a = storage.allocator();
     var m: ssa.Module = .{};
@@ -342,8 +426,8 @@ test "rust.mono optimization goals keep the stored program intact" {
             try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
             try t.expectEqual(goal == .size, funcs[0].insts.len < m.functions.items[0].insts.len);
         }
-        try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
-        try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
+        try t.expect(mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
+        try t.expect(mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
     }
 
     m.functions.items[0].attrs.inlining = .hint;
@@ -357,7 +441,7 @@ test "rust.mono optimization goals keep the stored program intact" {
 
 test "rust.mono speed runs the module pipeline on ordinary native functions" {
     const t = std.testing;
-    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    var storage = heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const a = storage.allocator();
     var m: ssa.Module = .{};
@@ -369,14 +453,14 @@ test "rust.mono speed runs the module pipeline on ordinary native functions" {
     const fast = try optimized(a, t.allocator, &m, .speed);
     try ssa.validateModule(a, &fast);
     const ops = fast.functions.items[0].insts.items(.op);
-    try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
-    try t.expect(std.mem.findScalar(ssa.Op, ops, .umulh) != null);
-    try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .udiv) != null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .udiv) == null);
+    try t.expect(mem.findScalar(ssa.Op, ops, .umulh) != null);
+    try t.expect(mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .udiv) != null);
 }
 
 test "rust.mono parallel size cleanup preserves shared input across workers" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -399,13 +483,19 @@ test "rust.mono reuse optimized callers across private edits but track callee he
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const digest = ssa.digest;
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]Goal{ .speed, .size }) |goal| {
-        var session: Session = .{ .home = home, .io = t.io, .target = "aarch64_macos", .cpu = .{}, .options = .{ .name = "calls", .goal = goal } };
+        var session: Session = .{
+            .home = home,
+            .io = t.io,
+            .target = "aarch64_macos",
+            .cpu = .{},
+            .options = .{ .name = "calls", .goal = goal },
+        };
         for (0..4) |step| {
             var m: ssa.Module = .{};
             var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
@@ -427,7 +517,9 @@ test "rust.mono reuse optimized callers across private edits but track callee he
             const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session);
             const expected = try optimized(a, t.allocator, &m, goal);
             try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
-            for (expected.functions.items, actual.functions.items) |*x, *y| try t.expectEqual(digest.of(x), digest.of(y));
+            for (expected.functions.items, actual.functions.items) |*x, *y| {
+                try t.expectEqual(digest.of(x), digest.of(y));
+            }
             const hits: usize = switch (step) {
                 0 => 0,
                 1 => 24,
@@ -442,7 +534,7 @@ test "rust.mono reuse optimized callers across private edits but track callee he
 
 test "explain preserves executable bytes for every goal and selects symbols" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -459,7 +551,7 @@ test "explain preserves executable bytes for every goal and selects symbols" {
         var log = Explanation{ .symbols = &.{"step"}, .filter = "tep" };
         const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
         try t.expectEqualSlices(u8, try plain.link(a, 0, "step"), try traced.link(a, 0, "step"));
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
+        const row = try json.parseFromSliceLeaky(json.Value, a, log.functions(), .{});
         try t.expectEqualStrings("step", row.object.get("function").?.string);
         try @import("../ir/explain_test.zig").check(a, log.functions(), goal != .build);
         log.filter = "absent";
@@ -470,7 +562,7 @@ test "explain preserves executable bytes for every goal and selects symbols" {
 
 test "explain filtered caller includes the leaf before inlining and follows joins" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -496,7 +588,7 @@ test "explain filtered caller includes the leaf before inlining and follows join
         const plain = try build(a, t.io, null, target, &m, &hits, opts);
         const traced = try buildExplained(a, t.io, null, target, &m, &hits, opts, &log);
         try t.expectEqualSlices(u8, try plain.link(a, 1, "caller"), try traced.link(a, 1, "caller"));
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
+        const row = try json.parseFromSliceLeaky(json.Value, a, log.functions(), .{});
         try t.expectEqual(1, row.object.get("inlines").?.array.items.len);
         try t.expect(row.object.get("words").?.array.items.len != 0);
         if (target == .aarch64_macos) try @import("../ir/explain_test.zig").check(a, log.functions(), false);
@@ -505,7 +597,7 @@ test "explain filtered caller includes the leaf before inlining and follows join
 
 test "explain unwind removal includes a call-free entry graph under filtering" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -528,13 +620,13 @@ test "explain unwind removal includes a call-free entry graph under filtering" {
     var hits: usize = 0;
     var log = Explanation{ .entry = 1, .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
     _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
-    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
+    const row = try json.parseFromSliceLeaky(json.Value, a, log.functions(), .{});
     try @import("../ir/explain_test.zig").checkUnwind(row);
 }
 
 test "explain includes vector stack homes in the allocation input" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -549,7 +641,7 @@ test "explain includes vector stack homes in the allocation input" {
     for (executable.Target.systems) |target| {
         var log = Explanation{ .symbols = &.{"vector"} };
         _ = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "vector", .goal = .build }, &log);
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
+        const row = try json.parseFromSliceLeaky(json.Value, a, log.functions(), .{});
         try t.expect(row.object.contains("lowered"));
         try t.expect(row.object.get("homes").?.object.get("ranges").?.array.items.len != 0);
     }
@@ -557,7 +649,7 @@ test "explain includes vector stack homes in the allocation input" {
 
 test "explain distinguishes a mask proved by the table from a bound" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -570,13 +662,13 @@ test "explain distinguishes a mask proved by the table from a bound" {
     var hits: usize = 0;
     var log = Explanation{ .symbols = &.{"mask"} };
     _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "mask", .goal = .size }, &log);
-    try t.expect(std.mem.find(u8, log.bytes, "(bit_and (bit_and x A) B)") != null);
-    try t.expect(std.mem.find(u8, log.bytes, "[\"unknown\",\"scalar\"]") != null);
+    try t.expect(mem.find(u8, log.bytes, "(bit_and (bit_and x A) B)") != null);
+    try t.expect(mem.find(u8, log.bytes, "[\"unknown\",\"scalar\"]") != null);
 }
 
 test "explain keeps promotion across a join separate from scalar equalities" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -602,12 +694,12 @@ test "explain keeps promotion across a join separate from scalar equalities" {
     const plain = try build(a, t.io, null, .aarch64_macos, &m, &hits, opts);
     const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
     try t.expectEqualSlices(u8, try plain.link(a, 0, "join"), try traced.link(a, 0, "join"));
-    try t.expect(std.mem.find(u8, log.bytes, "[\"unknown\",\"mem2reg\"]") != null);
+    try t.expect(mem.find(u8, log.bytes, "[\"unknown\",\"mem2reg\"]") != null);
 }
 
 test "explain starts with the module even when no function matches" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -618,12 +710,12 @@ test "explain starts with the module even when no function matches" {
     var hits: usize = 0;
     var log = Explanation{ .symbols = &.{"start"}, .filter = "absent" };
     _ = try buildExplained(a, t.io, null, .aarch64_linux, &m, &hits, .{ .name = "start" }, &log);
-    try t.expect(std.mem.startsWith(u8, log.bytes, "{\"version\":2,\"revision\":"));
+    try t.expect(mem.startsWith(u8, log.bytes, "{\"version\":2,\"revision\":"));
 }
 
 test "explain replays every data byte and relocation into Mach-O and Arm ELF" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -632,7 +724,7 @@ test "explain replays every data byte and relocation into Mach-O and Arm ELF" {
     const at = try m.addGlobal(a, &@as([40]u8, @splat(0)), 8);
     const counter = try m.addGlobal(a, &.{ 3, 5, 0, 0, 0, 0, 0, 0 }, 16);
     const sym = try m.internExternSym(a, "getpid?");
-    std.mem.writeInt(u64, m.globals.items[at + 24 ..][0..8], 2, .little);
+    mem.writeInt(u64, m.globals.items[at + 24 ..][0..8], 2, .little);
     try m.addDataPointer(a, .{ .at = at, .target = .{ .function = 0 } });
     try m.addDataPointer(a, .{ .at = at + 8, .target = .{ .function = 1 } });
     try m.addDataPointer(a, .{ .at = at + 16, .target = .{ .global = counter } });
@@ -675,7 +767,10 @@ test "explain replays every data byte and relocation into Mach-O and Arm ELF" {
         wrong.globals.items[counter] ^= 1;
         switch (image) {
             .wasm32 => unreachable,
-            inline else => |machine| try t.expectError(error.GlobalLayoutMismatch, @import("explain_module.zig").check(a, &wrong, machine)),
+            inline else => |machine| try t.expectError(
+                error.GlobalLayoutMismatch,
+                @import("explain_module.zig").check(a, &wrong, machine),
+            ),
         }
     }
 }
@@ -684,30 +779,38 @@ test "explain replays every data byte and relocation into Mach-O and Arm ELF" {
 // from JSON, then require the entire executable, including fixups, to match.
 fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []const u8, file: []const u8) !void {
     const t = std.testing;
-    const V = std.json.Value;
+    const V = json.Value;
     const S = []const u8;
     var m: ssa.Module = .{ .functions = input.functions };
     var offsets: std.ArrayList(struct { at: u32, global: bool }) = .empty;
     var rows: std.ArrayList(V) = .empty;
     var entry: ?u32 = null;
-    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-    const top = (try std.json.parseFromSliceLeaky(V, a, lines.next().?, .{})).object;
+    var lines = mem.tokenizeScalar(u8, bytes, '\n');
+    const top = (try json.parseFromSliceLeaky(V, a, lines.next().?, .{})).object;
     try t.expectEqualStrings(target.triple(), top.get("target").?.string);
     try t.expectEqual(64, top.get("revision").?.string.len);
-    m.threads = try std.json.parseFromValueLeaky(ssa.Threads, a, top.get("threads").?, .{});
+    m.threads = try json.parseFromValueLeaky(ssa.Threads, a, top.get("threads").?, .{});
     var calls: usize = 0;
     while (lines.next()) |line| {
-        const row = try std.json.parseFromSliceLeaky(V, a, line, .{});
+        const row = try json.parseFromSliceLeaky(V, a, line, .{});
         const o = row.object;
         if (o.contains("function")) break;
         if (o.get("entry")) |id| {
             entry = @intCast(id.integer);
-            try t.expectEqualStrings(if (target == .aarch64_macos) "LC_MAIN" else "__libc_start_main", o.get("startup").?.string);
+            try t.expectEqualStrings(
+                if (target == .aarch64_macos) "LC_MAIN" else "__libc_start_main",
+                o.get("startup").?.string,
+            );
         } else if (o.get("import")) |id| {
             try t.expect(o.get("weak").?.bool);
-            if (target == .aarch64_macos) try t.expectEqualStrings(@import("macho_layout.zig").LIBSYSTEM_PATH, o.get("library").?.string);
+            if (target == .aarch64_macos) {
+                try t.expectEqualStrings(@import("macho_layout.zig").LIBSYSTEM_PATH, o.get("library").?.string);
+            }
             try t.expectEqual(1, o.get("signatures").?.array.items.len);
-            try t.expectEqual(id.integer, try m.internExternSym(a, try std.fmt.allocPrint(a, "{s}?", .{o.get("name").?.string})));
+            try t.expectEqual(
+                id.integer,
+                try m.internExternSym(a, try std.fmt.allocPrint(a, "{s}?", .{o.get("name").?.string})),
+            );
         } else if (o.contains("indirect")) {
             const list = o.get("targets").?.array.items;
             try t.expectEqual(([_]usize{ 1, 2, 1, 0 })[calls], list.len);
@@ -720,7 +823,7 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
             calls += 1;
         } else {
             try t.expectEqual(rows.items.len, @as(usize, @intCast(o.get("global").?.integer)));
-            const global = std.mem.eql(u8, o.get("section").?.string, "globals");
+            const global = mem.eql(u8, o.get("section").?.string, "globals");
             const list = if (global) &m.globals else &m.rodata;
             const alignment = if (global) &m.globals_alignment else &m.rodata_alignment;
             const at: u32 = @intCast(o.get("at").?.integer);
@@ -730,7 +833,7 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
             try t.expectEqual(size, init + @as(usize, @intCast(o.get("zeros").?.integer)));
             try t.expectEqual(list.items.len, at);
             try t.expectEqual(global and at >= m.threads.at, o.get("tls").?.bool);
-            if (std.mem.eql(u8, o.get("name").?.string, "COUNT")) try t.expect(o.get("writable").?.bool);
+            if (mem.eql(u8, o.get("name").?.string, "COUNT")) try t.expect(o.get("writable").?.bool);
             alignment.* = @max(alignment.*, @as(u32, @intCast(o.get("alignment").?.integer)));
             try list.appendNTimes(a, 0, size);
             _ = try std.fmt.hexToBytes(list.items[at..][0..init], hex);
@@ -747,7 +850,19 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
     try t.expectEqualSlices(u8, input.rodata.items, m.rodata.items);
     for (offsets.items, rows.items) |from, row| {
         for (row.object.get("relocations").?.array.items) |v| {
-            const r = try std.json.parseFromValueLeaky(struct { offset: u32, target: enum { function, global, import }, id: u32, addend: i32, width: u32, kind: S }, a, v, .{});
+            const r = try json.parseFromValueLeaky(
+                struct {
+                    offset: u32,
+                    target: enum { function, global, import },
+                    id: u32,
+                    addend: i32,
+                    width: u32,
+                    kind: S,
+                },
+                a,
+                v,
+                .{},
+            );
             const at = from.at + r.offset;
             if (!from.global) {
                 try t.expectEqualStrings("pc32", r.kind);

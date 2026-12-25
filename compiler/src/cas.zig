@@ -8,6 +8,8 @@ const Blake3 = std.crypto.hash.Blake3;
 pub const m5_alien = @import("accel/m5_alien.zig");
 pub const pacgaHash64 = m5_alien.pacgaHash64;
 pub const aeseMix128 = m5_alien.aeseMix128;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const ContentId = [32]u8;
 
@@ -19,7 +21,7 @@ pub fn hashRaw(data: []const u8) ContentId {
 }
 
 pub fn idEql(a: ContentId, b: ContentId) bool {
-    return std.mem.eql(u8, &a, &b);
+    return mem.eql(u8, &a, &b);
 }
 
 pub fn formatHex(id: ContentId) [64]u8 {
@@ -45,7 +47,7 @@ pub const LtHash = struct {
 
     pub fn fromItem(item_bytes: []const u8) LtHash {
         var item: LtHash = undefined;
-        Blake3.hash(item_bytes, std.mem.asBytes(&item.blocks), .{});
+        Blake3.hash(item_bytes, mem.asBytes(&item.blocks), .{});
         item.swapIfBig();
         return item;
     }
@@ -66,7 +68,7 @@ pub const LtHash = struct {
     pub fn finalize(self: LtHash) ContentId {
         var encoded = self;
         encoded.swapIfBig();
-        return hashRaw(std.mem.asBytes(&encoded.blocks));
+        return hashRaw(mem.asBytes(&encoded.blocks));
     }
 };
 
@@ -80,29 +82,29 @@ test "LtHash permutation, association and replacement" {
     var cab = c;
     cab.add(a);
     cab.add(b);
-    try std.testing.expectEqualDeep(abc, cab);
+    try testing.expectEqualDeep(abc, cab);
     var bc = b;
     bc.add(c);
     var grouped = a;
     grouped.add(bc);
-    try std.testing.expectEqualDeep(abc, grouped);
+    try testing.expectEqualDeep(abc, grouped);
     abc.update("a", "d");
     bc.add(LtHash.fromItem("d"));
-    try std.testing.expectEqual(bc.finalize(), abc.finalize());
+    try testing.expectEqual(bc.finalize(), abc.finalize());
     var stream: [128]u8 = undefined;
     Blake3.hash("a", &stream, .{});
-    try std.testing.expectEqual(hashRaw(&stream), a.finalize());
+    try testing.expectEqual(hashRaw(&stream), a.finalize());
 }
 
 test "LtHash exact inverse over 1000 items" {
     var sum: LtHash = .{};
     for (0..1000) |i| {
-        const item = LtHash.fromItem(std.mem.asBytes(&i));
+        const item = LtHash.fromItem(mem.asBytes(&i));
         const previous = sum;
         sum.add(item);
         var restored = sum;
         restored.remove(item);
-        try std.testing.expectEqualDeep(previous, restored);
+        try testing.expectEqualDeep(previous, restored);
     }
 }
 
@@ -113,21 +115,21 @@ test "LtHash benchmark single replacement in 1000 32-byte items" {
     var replacements: [1000]ContentId = undefined;
     var digest: LtHash = .{};
     for (&items, &replacements, 0..) |*item, *replacement, i| {
-        item.* = hashRaw(std.mem.asBytes(&i));
+        item.* = hashRaw(mem.asBytes(&i));
         replacement.* = hashRaw(item);
         digest.add(LtHash.fromItem(item));
     }
-    const start = Timestamp.now(std.testing.io, .awake);
+    const start = Timestamp.now(testing.io, .awake);
     for (&items, &replacements) |*item, *replacement| {
         digest.update(item, replacement);
-        std.mem.doNotOptimizeAway(digest.finalize());
+        mem.doNotOptimizeAway(digest.finalize());
     }
-    const mid = Timestamp.now(std.testing.io, .awake);
+    const mid = Timestamp.now(testing.io, .awake);
     for (&items, replacements) |*item, replacement| {
         item.* = replacement;
-        std.mem.doNotOptimizeAway(hashRaw(std.mem.asBytes(&items)));
+        mem.doNotOptimizeAway(hashRaw(mem.asBytes(&items)));
     }
-    const end = Timestamp.now(std.testing.io, .awake);
+    const end = Timestamp.now(testing.io, .awake);
     std.debug.print("LtHash update + finalize {d} ns/op, BLAKE3 1000 x 32 B {d} ns/op\n", .{
         @divTrunc(start.durationTo(mid).raw.nanoseconds, items.len),
         @divTrunc(mid.durationTo(end).raw.nanoseconds, items.len),

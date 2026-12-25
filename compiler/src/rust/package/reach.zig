@@ -1,9 +1,9 @@
-//! Which files the sources of a package may name, by `include_str!`, `include_bytes!`, `include!`, `#[path]` or a module that is
-//! a link. A package of the caller's own workspace may name any file of that workspace. The path stands in the source, so it is the
-//! declaration, and the file is an input like the package's own files.
-//! A package from anywhere else stays in its own directory: nobody of the workspace wrote its paths, and what it embeds is in
-//! a program that it helped to write. A package of git may name files of the repository that it was fetched with, which all
-//! come from its author. The rules hold for the path as it is written and for the place that it leads to.
+//! Which files the sources of a package may name, by `include_str!`, `include_bytes!`, `include!`, `#[path]` or a
+//! module that is a link. A package of the caller's own workspace may name any file of that workspace. The path stands
+//! in the source, so it is the declaration, and the file is an input like the package's own files. A package from
+//! anywhere else stays in its own directory: nobody of the workspace wrote its paths, and what it embeds is in a
+//! program that it helped to write. A package of git may name files of the repository that it was fetched with, which
+//! all come from its author. The rules hold for the path as it is written and for the place that it leads to.
 const std = @import("std");
 const below = @import("../paths.zig").below;
 const path = std.fs.path;
@@ -16,8 +16,8 @@ pub const Reach = struct {
     dirs: []const S = &.{},
     /// See `Package.workspace`.
     workspace: ?S = null,
-    /// A build script, a macro crate or what one of them uses is named by its content before it compiles. So of the workspace it
-    /// gets only the files that are in `dirs`, which `host/modules.zig` found in its sources.
+    /// A build script, a macro crate or what one of them uses is named by its content before it compiles. So of the
+    /// workspace it gets only the files that are in `dirs`, which `host/modules.zig` found in its sources.
     foreseen: bool = false,
 
     /// The directory of the reach in which `file` lies. It has no `..` in it.
@@ -76,7 +76,11 @@ test "rust.package a member names files of its workspace, and another package on
     }) |row| {
         errdefer std.debug.print("{s}\n", .{row[0]});
         inline for (.{ member, guest, script }, 1..) |reach, i| {
-            if (row[i]) |dir| try t.expectEqualStrings(dir, try reach.check(row[0])) else |err| try t.expectError(err, reach.check(row[0]));
+            if (row[i]) |dir| {
+                try t.expectEqualStrings(dir, try reach.check(row[0]));
+            } else |err| {
+                try t.expectError(err, reach.check(row[0]));
+            }
         }
     }
 }

@@ -14,6 +14,8 @@ const Inst = ssa.Inst;
 const V = ssa.ValueId;
 const NONE = ssa.NONE;
 const A = std.mem.Allocator;
+const math = std.math;
+const mem = std.mem;
 
 /// The first byte of each value type counts down from here: i32, i64, f32, f64, v128.
 const first_type = 0x7f;
@@ -24,7 +26,14 @@ const max_locals = 50_000;
 const void_type = 0x40;
 const code = @import("wasm_op.zig");
 
-pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function, layout: wasm.Layout, calls: *wasm.Calls) !void {
+pub fn write(
+    a: A,
+    w: *Writer,
+    module: *const ssa.Module,
+    f: *const ssa.Function,
+    layout: wasm.Layout,
+    calls: *wasm.Calls,
+) !void {
     if (f.convention != .system) return error.UnsupportedWasmFunction;
     if (f.machine) |m| {
         // What a vendor intrinsic stands for is an instruction of this machine between a load and a store.
@@ -38,14 +47,21 @@ pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function
     defer arena.deinit();
     const temp = arena.allocator();
     const params = @as(u32, f.param_count) + @intFromBool(layout.stack());
-    if (f.insts.len > std.math.maxInt(u32) - params) return error.WasmBodyTooLarge;
+    if (f.insts.len > math.maxInt(u32) - params) return error.WasmBodyTooLarge;
     try ssa.validateFunc(a, f, module);
     if (f.insts.items(.op)[1] == .phi) return error.InvalidWasmBlock;
 
     var dom = try ssa.computeDominators(temp, f);
     const structured = reducible(f, &dom);
     var lowered = f.*;
-    var body: Body = .{ .w = w, .f = &lowered, .module = module, .layout = layout, .calls = calls, .dispatcher = params };
+    var body: Body = .{
+        .w = w,
+        .f = &lowered,
+        .module = module,
+        .layout = layout,
+        .calls = calls,
+        .dispatcher = params,
+    };
     // Only reachable instructions have had their operands validated.
     if (dom.rpo_order.len == f.blocks.items.len) body.choices = try selectOperations(temp, f, &lowered);
     try body.assign(temp, params, structured);
@@ -56,10 +72,12 @@ pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function
 
 /// Whether every branch backwards goes to a block that dominates where it comes from.
 fn reducible(f: *const ssa.Function, dom: *const ssa.DomInfo) bool {
-    for (dom.rpo_order) |from| for (f.terminator(from).edges()) |to| {
-        if (to == NONE) continue;
-        if (dom.rpo_num[to] <= dom.rpo_num[from] and !dom.dominates(to, from)) return false;
-    };
+    for (dom.rpo_order) |from| {
+        for (f.terminator(from).edges()) |to| {
+            if (to == NONE) continue;
+            if (dom.rpo_num[to] <= dom.rpo_num[from] and !dom.dominates(to, from)) return false;
+        }
+    }
     return true;
 }
 
@@ -112,7 +130,7 @@ const Count = enum(u8) {
 
 fn wordPattern(a: A, f: *const ssa.Function) !BitCount {
     var pattern = BitCount.init(f);
-    if (std.mem.findScalar(ssa.Op, pattern.ops, .lsr) == null) return pattern;
+    if (mem.findScalar(ssa.Op, pattern.ops, .lsr) == null) return pattern;
     // The identities use word arithmetic with explicit masks. A narrower
     // operation may truncate earlier, so never look through one.
     const ops = try a.dupe(ssa.Op, pattern.ops);
@@ -193,9 +211,11 @@ pub const Body = struct {
         @memset(b.uses, 0);
         for (0..f.insts.len) |user| {
             var inputs = f.operands(user);
-            while (inputs.next()) |input| if (input.value < b.uses.len) {
-                b.uses[input.value] += 1;
-            };
+            while (inputs.next()) |input| {
+                if (input.value < b.uses.len) {
+                    b.uses[input.value] += 1;
+                }
+            }
         }
         var has_counts = false;
         for (b.choices, 0..) |*choice, i| {
@@ -221,13 +241,15 @@ pub const Body = struct {
         }
         counts[1] += words;
         counts[4] += vector;
-        for (0..ops.len) |i| if (b.holds(i)) {
-            counts[try b.home(i)] += 1;
-        };
+        for (0..ops.len) |i| {
+            if (b.holds(i)) {
+                counts[try b.home(i)] += 1;
+            }
+        }
         var total: u32 = params;
         for (counts) |n| total += n;
         if (total > max_locals) return error.WasmTooManyLocals;
-        try b.w.uleb(@intCast(counts.len - std.mem.countScalar(u32, &counts, 0)));
+        try b.w.uleb(@intCast(counts.len - mem.countScalar(u32, &counts, 0)));
         var next: u32 = params;
         for (&counts, 0..) |*count, i| {
             const start = next;
@@ -277,7 +299,9 @@ pub const Body = struct {
         const ops = f.insts.items(.op);
         const types = f.insts.items(.ty);
         b.floats = try a.alloc(bool, ops.len);
-        for (b.floats, ops, types, b.uses) |*to, op, t, n| to.* = (op == .load32 or op == .load64) and (t == .u64 or t == .ptr) and n != 0;
+        for (b.floats, ops, types, b.uses) |*to, op, t, n| {
+            to.* = (op == .load32 or op == .load64) and (t == .u64 or t == .ptr) and n != 0;
+        }
         for (ops, types, 0..) |op, t, user| {
             var inputs = f.operands(user);
             while (inputs.next()) |input| {
@@ -296,7 +320,7 @@ pub const Body = struct {
             if (t != .ptr) return error.WasmTypeMismatch;
             const x = f.insts.get(i);
             if (x.aux != NONE) return error.UnsupportedWasmOperation;
-            const start = std.mem.alignForward(u32, b.frame, x.rhs);
+            const start = mem.alignForward(u32, b.frame, x.rhs);
             const len = @max(x.lhs, 1);
             if (len > wasm.Layout.stack_limit - wasm.Layout.page - start) return error.WasmFrameTooLarge;
             b.frame = start + len;
@@ -305,7 +329,7 @@ pub const Body = struct {
             try b.set(@intCast(i));
         }
         if (b.frame == 0) return;
-        b.frame = std.mem.alignForward(u32, b.frame, b.layout.stack_align);
+        b.frame = mem.alignForward(u32, b.frame, b.layout.stack_align);
         try b.frameAddress(b.frame);
         try b.w.byte(code.i64_const);
         try b.w.sleb(wasm.Layout.stack_limit);
@@ -357,10 +381,12 @@ pub const Body = struct {
         const ways = try a.alloc(u32, count);
         @memset(ways, 0);
         @memset(n.header, false);
-        for (dom.rpo_order) |from| for (f.terminator(from).edges()) |to| {
-            if (to == NONE) continue;
-            if (dom.rpo_num[to] <= dom.rpo_num[from]) n.header[to] = true else ways[to] += 1;
-        };
+        for (dom.rpo_order) |from| {
+            for (f.terminator(from).edges()) |to| {
+                if (to == NONE) continue;
+                if (dom.rpo_num[to] <= dom.rpo_num[from]) n.header[to] = true else ways[to] += 1;
+            }
+        }
         @memset(n.inner_at, 0);
         @memset(n.size, 1);
         for (ways, n.meets, 0..) |k, *to, i| {
@@ -369,10 +395,12 @@ pub const Body = struct {
         }
         for (1..n.inner_at.len) |i| n.inner_at[i] += n.inner_at[i - 1];
         const filled = try a.dupe(u32, n.inner_at);
-        for (dom.rpo_order) |i| if (n.meets[i]) {
-            n.inner[filled[dom.idom[i]]] = i;
-            filled[dom.idom[i]] += 1;
-        };
+        for (dom.rpo_order) |i| {
+            if (n.meets[i]) {
+                n.inner[filled[dom.idom[i]]] = i;
+                filled[dom.idom[i]] += 1;
+            }
+        }
         var k = dom.rpo_order.len;
         while (k > 1) {
             k -= 1;
@@ -435,7 +463,12 @@ pub const Body = struct {
         const n = &b.nested;
         const targets = [2]u32{ end.rhs, end.aux };
         var weight: [2]u32 = undefined;
-        for (targets, &weight) |to, *x| x.* = if (!b.jumps(dom, id, to)) n.size[to] + 1 else @intFromBool(b.f.insts.items(.op)[b.f.blocks.items[to].inst_start + 1] == .phi);
+        for (targets, &weight) |to, *x| {
+            x.* = if (!b.jumps(dom, id, to))
+                n.size[to] + 1
+            else
+                @intFromBool(b.f.insts.items(.op)[b.f.blocks.items[to].inst_start + 1] == .phi);
+        }
         // The shorter way goes inside, so that a long chain of tests stays flat.
         const inside: usize = @intFromBool(weight[1] < weight[0]);
         try b.condition(end.lhs, inside == 1);
@@ -540,7 +573,8 @@ pub const Body = struct {
         try b.w.uleb(target - from - 1 + nesting);
     }
 
-    /// Puts all incoming values on the operand stack before it writes any local. This also handles a swap on a back edge.
+    /// Puts all incoming values on the operand stack before it writes any local. This also handles a swap on a back
+    /// edge.
     fn moves(b: *Body, from: u32, to: u32) !void {
         const blocks = b.f.blocks.items;
         if (to >= blocks.len) return error.InvalidWasmBlock;
@@ -603,7 +637,11 @@ pub const Body = struct {
         const local = b.locals[v];
         const bytes = &b.w.bytes;
         if (b.last.local == local and b.last.len == bytes.items.len) {
-            if (b.uses[v] == 1 and !b.again) bytes.shrinkRetainingCapacity(b.last.at) else bytes.items[b.last.at] = code.tee;
+            if (b.uses[v] == 1 and !b.again) {
+                bytes.shrinkRetainingCapacity(b.last.at);
+            } else {
+                bytes.items[b.last.at] = code.tee;
+            }
             b.last = .{};
             return;
         }
@@ -611,7 +649,9 @@ pub const Body = struct {
     }
 
     pub fn typeOf(b: *const Body, v: V) !Type {
-        if (v >= b.locals.len or (b.locals[v] == NONE and b.f.insts.items(.op)[v] != .const_u64)) return error.InvalidWasmOperand;
+        if (v >= b.locals.len or (b.locals[v] == NONE and b.f.insts.items(.op)[v] != .const_u64)) {
+            return error.InvalidWasmOperand;
+        }
         return b.f.insts.items(.ty)[v];
     }
 
@@ -626,7 +666,10 @@ pub const Body = struct {
         if (b.constant(v)) |value| {
             const whole = actual.isInt() or actual == .ptr;
             if (from != to and !(whole and (t.isInt() or t == .ptr))) return error.WasmTypeMismatch;
-            return b.number(t, if (actual == .i1 or actual.byteWidth() < 8 and whole) value & std.math.maxInt(u32) else value);
+            return b.number(
+                t,
+                if (actual == .i1 or actual.byteWidth() < 8 and whole) value & math.maxInt(u32) else value,
+            );
         }
         if (b.floats[v]) return error.WasmTypeMismatch;
         try b.read(v);
@@ -639,7 +682,7 @@ pub const Body = struct {
         const w = b.w;
         if (t.isFloat()) {
             var bytes: [8]u8 = undefined;
-            std.mem.writeInt(u64, &bytes, value, .little);
+            mem.writeInt(u64, &bytes, value, .little);
             try w.byte(if (t == .f32) 0x43 else 0x44);
             try w.slice(bytes[0..t.byteWidth()]);
         } else if (t == .u64 or t == .ptr) {
@@ -789,7 +832,15 @@ pub const Body = struct {
 
     fn emit(b: *Body, i: V, x: Inst) !void {
         const w = b.w;
-        if (x.ty == .void and x.op.producesValue() and x.op != .call and x.op != .call_indirect and x.op != .vector and x.op != .syscall) return error.UnsupportedWasmOperation;
+        if (x.ty == .void and
+            x.op.producesValue() and
+            x.op != .call and
+            x.op != .call_indirect and
+            x.op != .vector and
+            x.op != .syscall)
+        {
+            return error.UnsupportedWasmOperation;
+        }
         switch (x.op) {
             .str_ptr, .global_addr => {
                 if (x.ty != .ptr and x.ty != .u64) return error.WasmTypeMismatch;
@@ -803,7 +854,7 @@ pub const Body = struct {
                 // There is one thread.
                 const at = try b.module.threads.offset(x.lhs);
                 try w.byte(code.i64_const);
-                try w.sleb(try std.math.add(u32, b.layout.globals, try std.math.add(u32, b.module.threads.at, at)));
+                try w.sleb(try math.add(u32, b.layout.globals, try math.add(u32, b.module.threads.at, at)));
             },
             .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => try b.memory(i, x),
             .load128, .peek128 => {
@@ -823,7 +874,7 @@ pub const Body = struct {
                 } else {
                     try b.get(x.rhs, .u64);
                     if (x.aux != 1) {
-                        const shift = std.math.isPowerOfTwo(x.aux);
+                        const shift = math.isPowerOfTwo(x.aux);
                         try b.number(.u64, if (shift) @ctz(x.aux) else x.aux);
                         try w.byte(if (shift) 0x86 else code.i64_mul);
                     }
@@ -846,10 +897,33 @@ pub const Body = struct {
             // Only a call can name it, and that reads the name.
             .extern_addr => {
                 if (x.lhs >= b.module.extern_syms.items.len) return error.InvalidWasmCall;
-                if (wasm.Routine.of(try ssa.Import.parse(b.module.extern_syms.items[x.lhs])) == null) return error.UnresolvedWasmExternal;
+                if (wasm.Routine.of(try ssa.Import.parse(b.module.extern_syms.items[x.lhs])) == null) {
+                    return error.UnresolvedWasmExternal;
+                }
                 try w.slice(&.{ code.i64_const, 0 });
             },
-            .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .adds_c, .subs_b => try b.integer(x),
+            .add,
+            .sub,
+            .mul,
+            .udiv,
+            .sdiv,
+            .urem,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .lsr,
+            .asr,
+            .ror,
+            .cmp_eq,
+            .cmp_ne,
+            .cmp_lt,
+            .cmp_le,
+            .cmp_ult,
+            .cmp_ule,
+            .adds_c,
+            .subs_b,
+            => try b.integer(x),
             .ror32 => {
                 try b.get(x.lhs, .u32);
                 try b.get(x.rhs, .u32);
@@ -860,7 +934,16 @@ pub const Body = struct {
             .memchr => try b.search(x),
             .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try b.floating(x),
             .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try b.convert(x),
-            .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => try b.atomic(i, x),
+            .atomic_load,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_cas,
+            => try b.atomic(i, x),
             .v128 => {
                 b.again = true;
                 try vectors.emit(b, x.aux, &.{ x.lhs, x.rhs }, .values, x.ty);
@@ -874,8 +957,27 @@ pub const Body = struct {
                 if (x.aux != ssa.SMULH or args.len != 2) return error.UnsupportedWasmOperation;
                 try b.high(args[0], args[1], true);
             },
-            .block, .jump, .branch, .ret, .trap, .unwind, .phi, .caught, .atomic_fence, .param, .nop, .const_u64, .stack_alloc => return error.UnsupportedWasmControlFlow,
-            .encoded, .argument_area, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return error.UnsupportedWasmOperation,
+            .block,
+            .jump,
+            .branch,
+            .ret,
+            .trap,
+            .unwind,
+            .phi,
+            .caught,
+            .atomic_fence,
+            .param,
+            .nop,
+            .const_u64,
+            .stack_alloc,
+            => return error.UnsupportedWasmControlFlow,
+            .encoded,
+            .argument_area,
+            .sfi_load8,
+            .sfi_load64,
+            .sfi_store8,
+            .sfi_store64,
+            => return error.UnsupportedWasmOperation,
         }
     }
 
@@ -894,7 +996,7 @@ pub const Body = struct {
         if (x.op == .sdiv) {
             // Wasm traps on signed MIN / -1. SSA wraps, so negate for -1.
             try b.get(x.rhs, t);
-            try b.number(t, std.math.maxInt(u64));
+            try b.number(t, math.maxInt(u64));
             try w.byte(if (wide) 0x51 else 0x46);
             try w.slice(&.{ code.if_, try wasm.valueType(t) });
             try b.number(t, 0);
@@ -944,7 +1046,7 @@ pub const Body = struct {
         b.again = true;
         const middle = b.words;
         const cross = b.words + 1;
-        const low = std.math.maxInt(u32);
+        const low = math.maxInt(u32);
         // middle = high(x) * low(y) + (low(x) * low(y) >> 32), which cannot overflow.
         try b.shifted(x, 32);
         try b.masked(y, low);
@@ -971,20 +1073,24 @@ pub const Body = struct {
             try b.number(.u64, 32);
             try w.slice(&.{ code.i64_shr_u, code.i64_add });
         }
-        if (signed) for ([_][2]V{ .{ x, y }, .{ y, x } }) |pair| {
-            // A negative factor counts 2^64 too much.
-            try b.get(pair[0], .u64);
-            try b.number(.u64, 63);
-            try w.byte(code.i64_shr_s);
-            try b.get(pair[1], .u64);
-            try w.slice(&.{ code.i64_and, code.i64_sub });
-        };
+        if (signed) {
+            for ([_][2]V{ .{ x, y }, .{ y, x } }) |pair| {
+                // A negative factor counts 2^64 too much.
+                try b.get(pair[0], .u64);
+                try b.number(.u64, 63);
+                try w.byte(code.i64_shr_s);
+                try b.get(pair[1], .u64);
+                try w.slice(&.{ code.i64_and, code.i64_sub });
+            }
+        }
     }
+
     fn shifted(b: *Body, v: V, by: u64) !void {
         try b.get(v, .u64);
         try b.number(.u64, by);
         try b.w.byte(code.i64_shr_u);
     }
+
     fn masked(b: *Body, v: V, mask: u64) !void {
         try b.get(v, .u64);
         try b.number(.u64, mask);
@@ -1021,7 +1127,7 @@ pub const Body = struct {
     fn atomic(b: *Body, i: V, x: Inst) !void {
         const w = b.w;
         const t = if (x.op == .atomic_store and x.ty == .void) try b.typeOf(x.rhs) else x.ty;
-        const width = (t.atomicWidth() orelse if (t == .ptr) Type.AtomicWidth.double else return error.WasmTypeMismatch);
+        const width = t.atomicWidth() orelse if (t == .ptr) Type.AtomicWidth.double else return error.WasmTypeMismatch;
         const load: u8 = switch (width) {
             .byte => 0x2d,
             .half => 0x2f,

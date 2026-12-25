@@ -23,7 +23,12 @@ fn named(c: anytype, e: E) ?ids.Symbol {
 }
 
 fn refuse(c: anytype, e: E, code: typed.Code, value: T, name: ids.Symbol) anyerror {
-    return c.add(.{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = try c.table.resolve(value), .name = name });
+    return c.add(.{
+        .origin = c.b.expr_origins[@backingInt(e)],
+        .code = code,
+        .a = try c.table.resolve(value),
+        .name = name,
+    });
 }
 
 pub fn checkKeeps(c: anytype) !void {
@@ -85,7 +90,12 @@ pub fn apply(c: anytype, call: E, e: E, param: T, hint: T) anyerror!bool {
         .changed => {},
     }
     const suggested = c.ts.get(c.table.shallow(hint));
-    const target: ?T = if (suggested == .ref) try calls.known(c, suggested.ref.ty) else if (f == .ref) try calls.known(c, f.ref.ty) else null;
+    const target: ?T = if (suggested == .ref)
+        try calls.known(c, suggested.ref.ty)
+    else if (f == .ref)
+        try calls.known(c, f.ref.ty)
+    else
+        null;
     // A literal constructor can return the reference itself. Give it the full hint, as for a written borrow.
     const node = c.b.exprs[@backingInt(e)];
     const v = if (node == .borrow or (node == .lit and node.lit == .str and mark == .argument))

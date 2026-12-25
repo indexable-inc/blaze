@@ -5,12 +5,15 @@ pub const Effect = enum(u4) { panic, alloc, block, diverge, io, @"suspend", posi
 pub const Row = u10;
 pub const PackageLimit = struct { bits: Row = 0, file: []const u8 = "", line: u32 = 0 };
 pub const all = std.math.maxInt(Row);
+
 pub fn bit(e: Effect) Row {
     return @as(Row, 1) << @backingInt(e);
 }
+
 pub fn word(e: Effect) []const u8 {
     return @tagName(e);
 }
+
 pub const cycle = bit(.diverge) | bit(.unbounded);
 /// What a passing test can observe. A world operation has a recorded or
 /// deterministic answer only while the harness controls the whole test.
@@ -47,10 +50,27 @@ pub const Footprint = enum {
     release_fd,
     other_metadata,
 };
-pub const Mark = enum { limit, may, noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with, reflect, module, footprint };
+pub const Mark = enum {
+    limit,
+    may,
+    noalloc,
+    nonblocking,
+    nopanic,
+    pure,
+    sans_io,
+    linear,
+    consumes,
+    must_handle,
+    drop_with,
+    reflect,
+    module,
+    footprint,
+};
+
 pub fn mark(name: []const u8) ?Mark {
     return std.meta.stringToEnum(Mark, name);
 }
+
 pub fn limit(m: Mark) Row {
     return switch (m) {
         .noalloc => ~bit(.alloc),
@@ -94,7 +114,14 @@ fn list(symbols: anytype, tokens: anytype, start: usize, end: usize, m: Mark) !L
         if (tags[i] != .ident) return error.GapEffectArguments;
         const name = symbols.get(tokens.text.at(i));
         if (std.mem.eql(u8, name, "trusted")) {
-            if (m != .limit or bits == 0 or end - i != 3 or tags[i + 1] != .eq or (tags[i + 2] != .str_lit and tags[i + 2] != .raw_str_lit)) return error.GapEffectArguments;
+            if (m != .limit or
+                bits == 0 or
+                end - i != 3 or
+                tags[i + 1] != .eq or
+                (tags[i + 2] != .str_lit and tags[i + 2] != .raw_str_lit))
+            {
+                return error.GapEffectArguments;
+            }
             return .{ .bits = bits, .trust = i };
         }
         try addWord(&bits, name);

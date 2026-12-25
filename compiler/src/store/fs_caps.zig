@@ -7,6 +7,7 @@ const Io = std.Io;
 const H = Io.File.Handle;
 const cwd = Io.Dir.cwd;
 const t = std.testing;
+const mem = std.mem;
 pub const FsKind = enum { apfs, hfs, btrfs, xfs, zfs, bcachefs, ext4, f2fs, tmpfs, refs, ntfs, other };
 pub const CloneMode = enum { copy, apfs_clonefile, ficlone, copy_file_range, duplicate_extents };
 pub const FsStrategy = struct {
@@ -18,17 +19,30 @@ pub const FsStrategy = struct {
     skip_userspace_compression: bool = false,
     preferred_io_align: usize = 4096,
 };
+
 pub fn strategyFor(k: FsKind) FsStrategy {
     return switch (k) {
         .apfs => .{ .clone_mode = .apfs_clonefile, .supports_dir_clone = true, .preferred_io_align = 16384 },
-        .btrfs, .xfs, .bcachefs => .{ .clone_mode = .ficlone, .supports_extent_splice = true, .supports_o_tmpfile = true, .preferred_io_align = if (k == .btrfs) 65536 else 4096, .skip_userspace_compression = k != .xfs },
-        .zfs => .{ .clone_mode = .copy_file_range, .supports_extent_splice = true, .preferred_io_align = 131072, .skip_userspace_compression = true },
+        .btrfs, .xfs, .bcachefs => .{
+            .clone_mode = .ficlone,
+            .supports_extent_splice = true,
+            .supports_o_tmpfile = true,
+            .preferred_io_align = if (k == .btrfs) 65536 else 4096,
+            .skip_userspace_compression = k != .xfs,
+        },
+        .zfs => .{
+            .clone_mode = .copy_file_range,
+            .supports_extent_splice = true,
+            .preferred_io_align = 131072,
+            .skip_userspace_compression = true,
+        },
         .ext4, .f2fs => .{ .supports_o_tmpfile = true },
         .tmpfs => .{ .supports_o_tmpfile = true, .skip_fsync = true, .skip_userspace_compression = true },
         .refs => .{ .clone_mode = .duplicate_extents, .supports_extent_splice = true, .preferred_io_align = 65536 },
         .ntfs, .hfs, .other => .{},
     };
 }
+
 fn magic(n: u32) FsKind {
     return switch (n) {
         0x9123683E => .btrfs,
@@ -41,30 +55,37 @@ fn magic(n: u32) FsKind {
         else => .other,
     };
 }
+
 fn volume(name: []const u16) FsKind {
-    if (std.mem.eql(u16, name, &.{ 'R', 'e', 'F', 'S' })) return .refs;
-    if (std.mem.eql(u16, name, &.{ 'N', 'T', 'F', 'S' })) return .ntfs;
+    if (mem.eql(u16, name, &.{ 'R', 'e', 'F', 'S' })) return .refs;
+    if (mem.eql(u16, name, &.{ 'N', 'T', 'F', 'S' })) return .ntfs;
     return .other;
 }
+
 const Win = os_fast.Win;
+
 fn fsKind(s: *const os_fast.FsStats) FsKind {
     if (os == .linux) return magic(@truncate(s.word));
-    const name = std.mem.sliceTo(std.mem.asBytes(s)[72..88], 0);
-    inline for (.{ FsKind.apfs, FsKind.hfs, FsKind.tmpfs, FsKind.zfs }) |k| if (std.mem.eql(u8, name, @tagName(k))) return k;
+    const name = mem.sliceTo(mem.asBytes(s)[72..88], 0);
+    inline for (.{ FsKind.apfs, FsKind.hfs, FsKind.tmpfs, FsKind.zfs }) |k| {
+        if (mem.eql(u8, name, @tagName(k))) return k;
+    }
     return .other;
 }
+
 pub fn probeHandle(fd: H) FsKind {
     if (os == .windows) {
         var name: [64]u16 = undefined;
         if (Win.GetVolumeInformationByHandleW(fd, null, 0, null, null, null, &name, name.len) == 0) return .other;
-        return volume(std.mem.sliceTo(&name, 0));
+        return volume(mem.sliceTo(&name, 0));
     }
     if (os != .macos and os != .linux) return .other;
     var st: os_fast.FsStats = undefined;
     return if (os_fast.fstatfs(fd, &st) == 0) fsKind(&st) else .other;
 }
+
 pub fn probePath(path: []const u8) FsKind {
-    if (std.mem.findScalar(u8, path, 0) != null) return .other;
+    if (mem.findScalar(u8, path, 0) != null) return .other;
     if (os == .windows) {
         var wide: [32768]u16 = undefined;
         if (path.len >= wide.len) return .other;
@@ -114,9 +135,11 @@ pub fn cloneRangeForFs(src: H, so: u64, dst: H, target: u64, len: u64) bool {
         .copy, .apfs_clonefile, .duplicate_extents => return false,
     }
 }
+
 pub fn clonePath(io: Io, src: []const u8, dst: []const u8) !CloneMode {
     return cloneFileForFs(io, probePath(src), src, dst);
 }
+
 /// Exclusive creation. Report the actual operation, including byte fallback.
 pub fn cloneFileForFs(io: Io, k: FsKind, src: []const u8, dst: []const u8) !CloneMode {
     const mode = strategyFor(k).clone_mode;
@@ -129,7 +152,9 @@ pub fn cloneFileForFs(io: Io, k: FsKind, src: []const u8, dst: []const u8) !Clon
     const output = try cwd().createFile(io, dst, .{ .exclusive = true, .permissions = info.permissions });
     errdefer cwd().deleteFile(io, dst) catch |err| std.log.warn("cleanup {s}: {s}", .{ dst, @errorName(err) });
     defer output.close(io);
-    if (os == .linux and mode == .ficlone and L.ioctl(output.handle, 0x40049409, @intCast(input.handle)) == 0) return mode;
+    if (os == .linux and mode == .ficlone and L.ioctl(output.handle, 0x40049409, @intCast(input.handle)) == 0) {
+        return mode;
+    }
     if ((os == .windows and mode == .duplicate_extents) or (os == .linux and mode == .copy_file_range)) {
         if (os == .windows) try output.setLength(io, info.size);
         if (cloneRangeForFs(input.handle, 0, output.handle, 0, info.size)) return mode;
@@ -148,7 +173,7 @@ pub fn cloneFileForFs(io: Io, k: FsKind, src: []const u8, dst: []const u8) !Clon
 /// Exclusive publication. False requests named fallback before publication.
 pub fn atomicWriteHint(io: Io, dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool {
     if (os != .linux) return false;
-    if (name.len == 0 or std.mem.findAny(u8, name, "/\x00") != null) return error.InvalidName;
+    if (name.len == 0 or mem.findAny(u8, name, "/\x00") != null) return error.InvalidName;
     const fd = dir.handle;
     const policy = strategyFor(probeHandle(fd));
     if (!policy.supports_o_tmpfile) return false;
@@ -169,21 +194,47 @@ pub fn atomicWriteHint(io: Io, dir: Io.Dir, name: [:0]const u8, data: []const u8
 }
 
 test "main.check filesystem matrix" {
-    for ([_]u32{ 0x9123683E, 0x58465342, 0x2FC12FC1, 0xCA451A4E, 0xEF53, 0xF2F52010, 0x01021994, 0 }, [_]FsKind{ .btrfs, .xfs, .zfs, .bcachefs, .ext4, .f2fs, .tmpfs, .other }) |n, k| try t.expectEqual(k, magic(n));
+    for ([_]u32{
+        0x9123683E,
+        0x58465342,
+        0x2FC12FC1,
+        0xCA451A4E,
+        0xEF53,
+        0xF2F52010,
+        0x01021994,
+        0,
+    }, [_]FsKind{ .btrfs, .xfs, .zfs, .bcachefs, .ext4, .f2fs, .tmpfs, .other }) |n, k| {
+        try t.expectEqual(k, magic(n));
+    }
     try t.expectEqual(FsKind.refs, volume(&.{ 'R', 'e', 'F', 'S' }));
     try t.expectEqual(FsKind.ntfs, volume(&.{ 'N', 'T', 'F', 'S' }));
     try t.expectEqual(FsKind.other, volume(&.{}));
     inline for (std.meta.tags(FsKind)) |k| {
         const s = strategyFor(k);
         const reflink = k == .btrfs or k == .xfs or k == .bcachefs;
-        const mode: CloneMode = if (reflink) .ficlone else if (k == .refs) .duplicate_extents else if (k == .apfs) .apfs_clonefile else if (k == .zfs) .copy_file_range else .copy;
+        const mode: CloneMode = if (reflink)
+            .ficlone
+        else if (k == .refs)
+            .duplicate_extents
+        else if (k == .apfs)
+            .apfs_clonefile
+        else if (k == .zfs)
+            .copy_file_range
+        else
+            .copy;
         try t.expectEqual(mode, s.clone_mode);
         try t.expectEqual(k == .apfs, s.supports_dir_clone);
         try t.expectEqual(reflink or k == .refs or k == .zfs, s.supports_extent_splice);
         try t.expectEqual(reflink or k == .tmpfs or k == .ext4 or k == .f2fs, s.supports_o_tmpfile);
         try t.expectEqual(k == .tmpfs, s.skip_fsync);
         try t.expectEqual(k == .tmpfs or k == .btrfs or k == .bcachefs or k == .zfs, s.skip_userspace_compression);
-        try t.expectEqual(@as(usize, if (k == .apfs) 16384 else if (k == .zfs) 131072 else if (k == .refs or k == .btrfs) 65536 else 4096), s.preferred_io_align);
+        try t.expectEqual(
+            @as(
+                usize,
+                if (k == .apfs) 16384 else if (k == .zfs) 131072 else if (k == .refs or k == .btrfs) 65536 else 4096,
+            ),
+            s.preferred_io_align,
+        );
     }
 }
 
@@ -193,10 +244,12 @@ test "main.check filesystem clone isolation and exclusive publication" {
     defer tmp.cleanup();
     const io = t.io;
     const a = t.allocator;
-    if (!try atomicWriteHint(io, tmp.dir, "source", "before")) try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "before" });
+    if (!try atomicWriteHint(io, tmp.dir, "source", "before")) {
+        try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "before" });
+    }
     const src = try tmp.dir.realPathFileAlloc(io, "source", a);
     defer a.free(src);
-    const dst = try std.mem.concat(a, u8, &.{ src, ".copy" });
+    const dst = try mem.concat(a, u8, &.{ src, ".copy" });
     defer a.free(dst);
     const mode = try clonePath(io, src, dst);
     if (os == .macos) try t.expectEqual(CloneMode.apfs_clonefile, mode);

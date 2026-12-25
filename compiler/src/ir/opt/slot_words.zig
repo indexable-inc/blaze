@@ -1,6 +1,6 @@
 //! A word of a stack slot that some take whole and others by parts, as a value. A sum type is written so: the arm that
-//! makes it stores the tag and the field, a move copies the word, and a match loads the word and cuts it apart.
-//! `mem2reg.zig` needs every access to take a field whole, and `sroa.zig` one writer of each byte on all ways to a load.
+//! makes it stores the tag and the field, a move copies the word, and a match loads the word and cuts it apart. `mem2reg.zig`
+//! needs every access to take a field whole, and `sroa.zig` one writer of each byte on all ways to a load.
 //!
 //! A narrow store puts its bits into the word that was there before, and a narrow load takes them out, so each way
 //! through the function computes what memory would hold at its end. Bytes that nobody wrote since the slot was made are
@@ -90,15 +90,17 @@ fn same(list: []const Access) []const Access {
 fn find(s: A, f: *const F, tracked: Bits) ![]const Access {
     const ops = f.insts.items(.op);
     var list: std.ArrayList(Access) = .empty;
-    for (f.blocks.items, 0..) |info, b| for (info.inst_start + 1..info.inst_end) |i| {
-        const x = f.insts.get(i);
-        const width = x.op.accessWidth();
-        if (width == 0 or !tracked.get(x.lhs) or ops[x.lhs] != .stack_alloc) continue;
-        const from = offset(x);
-        for (from / 8..(from + width - 1) / 8 + 1) |word| {
-            try list.append(s, .{ .slot = x.lhs, .word = @intCast(word), .at = @intCast(i), .block = @intCast(b) });
+    for (f.blocks.items, 0..) |info, b| {
+        for (info.inst_start + 1..info.inst_end) |i| {
+            const x = f.insts.get(i);
+            const width = x.op.accessWidth();
+            if (width == 0 or !tracked.get(x.lhs) or ops[x.lhs] != .stack_alloc) continue;
+            const from = offset(x);
+            for (from / 8..(from + width - 1) / 8 + 1) |word| {
+                try list.append(s, .{ .slot = x.lhs, .word = @intCast(word), .at = @intCast(i), .block = @intCast(b) });
+            }
         }
-    };
+    }
     std.mem.sort(Access, list.items, {}, Access.less);
     return list.items;
 }
@@ -176,7 +178,10 @@ const Walk = struct {
             widths |= width;
             stores += @intFromBool(x.op.isStore());
         }
-        return .{ .fits = plain and (shared or (stores != 0 and stores != all.len and widths & (widths - 1) != 0)), .bound = bound };
+        return .{
+            .fits = plain and (shared or (stores != 0 and stores != all.len and widths & (widths - 1) != 0)),
+            .bound = bound,
+        };
     }
 
     fn word(w: *Walk, a: A, all: []const Access) !void {
@@ -212,7 +217,13 @@ const Walk = struct {
             } else if (s.live) {
                 const preds = f.predsOf(b);
                 if (preds.len == 1) v = w.state[preds[0]].out else {
-                    v = try w.plan.emit(.{ .op = .phi, .ty = .u64, .lhs = @intCast(f.phi_incomings.items.len), .rhs = @intCast(preds.len), .aux = b });
+                    v = try w.plan.emit(.{
+                        .op = .phi,
+                        .ty = .u64,
+                        .lhs = @intCast(f.phi_incomings.items.len),
+                        .rhs = @intCast(preds.len),
+                        .aux = b,
+                    });
                     try w.plan.stage(f.blocks.items[b].inst_start + 1, .insert);
                     for (preds) |p| try f.phi_incomings.append(a, .{ .block = p, .value = NONE });
                     s.phi = v;
@@ -221,13 +232,15 @@ const Walk = struct {
             for (all[s.first..s.last]) |access| v = try w.over(access.at, access.word, v);
             s.out = v;
         }
-        for (w.state) |s| if (s.phi != NONE) {
-            const x = w.plan.code.items[s.phi - w.plan.base];
-            for (f.phi_incomings.items[x.lhs..][0..x.rhs]) |*input| {
-                input.value = w.state[input.block].out;
-                std.debug.assert(input.value != NONE);
+        for (w.state) |s| {
+            if (s.phi != NONE) {
+                const x = w.plan.code.items[s.phi - w.plan.base];
+                for (f.phi_incomings.items[x.lhs..][0..x.rhs]) |*input| {
+                    input.value = w.state[input.block].out;
+                    std.debug.assert(input.value != NONE);
+                }
             }
-        };
+        }
     }
 
     fn ask(w: *Walk, b: Block, count: *usize) void {
@@ -265,7 +278,9 @@ const Walk = struct {
             // The shift leaves nothing else where the part goes to the end of the word.
             if (part.shift + part.count != 64) new = try p.immediate(.bit_and, new, part.mask());
             if (part.shift != 0) new = try p.immediate(.shl, new, part.shift);
-            if (v != w.zero) new = try p.binary(.bit_or, try p.immediate(.bit_and, v, ~(part.mask() << @intCast(part.shift))), new);
+            if (v != w.zero) {
+                new = try p.binary(.bit_or, try p.immediate(.bit_and, v, ~(part.mask() << @intCast(part.shift))), new);
+            }
         }
         // The next word takes the store away. What comes after it here is before every other code of the next place.
         if (ends) try p.replace(i, NONE) else if (p.code.items.len != start) try p.stage(i + 1, .insert);

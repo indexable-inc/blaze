@@ -1,5 +1,5 @@
-//! Which bits of a value anyone reads. Each input is then taken from further back if that has the same bits where its user
-//! reads: past an arm of an `or`, a mask, a pair of shifts, the payload that comes with a tag.
+//! Which bits of a value anyone reads. Each input is then taken from further back if that has the same bits where its
+//! user reads: past an arm of an `or`, a mask, a pair of shifts, the payload that comes with a tag.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const facts = @import("facts.zig");
@@ -8,6 +8,7 @@ const A = std.mem.Allocator;
 const F = ssa.Function;
 const Op = ssa.Op;
 const Id = ssa.ValueId;
+const heap = std.heap;
 const full = std.math.maxInt(u64);
 
 /// A loop can want one more bit on each turn. After this many turns everything is wanted.
@@ -89,9 +90,9 @@ fn constant(f: *const F, id: Id) ?u64 {
 
 /// `settled` holds what is true of each value wherever it is defined, or is empty.
 ///
-/// Every value keeps the bits of it that are wanted, and nothing else. That is enough for a new input: whoever reads some
-/// bits of `a | b` already wanted those bits of `a`. So a fact may show that an input is not needed, and never that the
-/// one that stays has other bits clear.
+/// Every value keeps the bits of it that are wanted, and nothing else. That is enough for a new input: whoever reads
+/// some bits of `a | b` already wanted those bits of `a`. So a fact may show that an input is not needed, and never
+/// that the one that stays has other bits clear.
 pub fn run(a: A, f: *F, settled: []const facts.Range, order: []const ssa.BlockId, scratch: A) !bool {
     var later: Later = .{};
     defer later.deinit(scratch);
@@ -146,14 +147,16 @@ pub fn reread(f: *F, settled: []const facts.Range, order: []const ssa.BlockId, l
                 input.set(f, i, v);
                 changed = true;
             }
-            if (oneShift(f, f.insts.get(i), wanted.bits[i])) |one| try later.shifts.append(scratch, .{ .at = i, .x = one });
+            if (oneShift(f, f.insts.get(i), wanted.bits[i])) |one| {
+                try later.shifts.append(scratch, .{ .at = i, .x = one });
+            }
         }
     }
     return changed;
 }
 
-/// A shift out and one of another distance back are one, for a reader of `bits` that the way out did not lose. So a field
-/// of a word that was just packed comes from the field itself.
+/// A shift out and one of another distance back are one, for a reader of `bits` that the way out did not lose. So a
+/// field of a word that was just packed comes from the field itself.
 fn oneShift(f: *const F, x: ssa.Inst, bits: u64) ?ssa.Inst {
     if (x.op != .shl and x.op != .lsr) return null;
     const by: u6 = @truncate(constant(f, x.rhs) orelse return null);
@@ -226,7 +229,7 @@ fn word(f: *const F, id: Id) bool {
 
 test "a pass that keeps only wanted bits does not lean on the bits it lets go" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "bits", &.{.u64}, .u64);
@@ -243,15 +246,13 @@ test "a pass that keeps only wanted bits does not lean on the bits it lets go" {
     for (0..3) |_| _ = try run(a, &f, s.settled, tree.rpo_order, a);
     try ssa.validateFunc(a, &f, null);
     // Following copies from the result to the word, a mask or the shifts must be on the way.
-    var id = f.insts.items(.lhs)[f.insts.len - 1];
-    while (f.insts.items(.op)[id] == .copy) id = f.insts.items(.lhs)[id];
-    const last = f.insts.items(.op)[id];
+    const last = f.insts.items(.op)[f.original(f.insts.items(.lhs)[f.insts.len - 1])];
     try t.expect(last == .bit_and or last == .lsr);
 }
 
 test "what a copy says of a masked word is not said of the word without its mask" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]u64{ 255, 1 }) |read| {
@@ -278,7 +279,7 @@ test "what a copy says of a masked word is not said of the word without its mask
 
 test "what a copy says of a sum is not said of one of its terms" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "sum", &.{.u64}, .u64);
@@ -301,7 +302,7 @@ test "what a copy says of a sum is not said of one of its terms" {
 
 test "the payload that comes with a tag goes when only the tag is read" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "tag", &.{ .u64, .u64 }, .u64);
@@ -320,7 +321,7 @@ test "the payload that comes with a tag goes when only the tag is read" {
 
 test "a field of a word that was just packed is the field itself" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][3]u6{ .{ 8, 16, 0 }, .{ 24, 8, 0 }, .{ 40, 48, 8 }, .{ 8, 56, 48 }, .{ 8, 60, 0 } }) |shifts| {

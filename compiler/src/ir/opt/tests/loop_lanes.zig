@@ -1,5 +1,5 @@
-//! Loops run in lanes do what they did turn by turn. Random loops over two stretches of memory, which may lie on each other,
-//! run in the interpreter before and after. A fault that is planted in the emitter must be found.
+//! Loops run in lanes do what they did turn by turn. Random loops over two stretches of memory, which may lie on each
+//! other, run in the interpreter before and after. A fault that is planted in the emitter must be found.
 const std = @import("std");
 const ssa = @import("../../ssa/mod.zig");
 const loop_lanes = @import("../loop_lanes.zig");
@@ -7,11 +7,34 @@ const random = ssa.testing.random;
 const A = std.mem.Allocator;
 const Id = ssa.ValueId;
 const Op = ssa.Op;
+const Random = std.Random;
+const debug = std.debug;
+const math = std.math;
+const testing = std.testing;
 
 test "loop lanes give a whole local copy one home only for disjoint lives" {
-    const Case = enum { forward, reverse, overlap, short, beyond, different, held, escaped, aliased, bypass, cycle, live_out, other_work, offset, alignment, source_call, dest_call, identity };
+    const Case = enum {
+        forward,
+        reverse,
+        overlap,
+        short,
+        beyond,
+        different,
+        held,
+        escaped,
+        aliased,
+        bypass,
+        cycle,
+        live_out,
+        other_work,
+        offset,
+        alignment,
+        source_call,
+        dest_call,
+        identity,
+    };
     for (std.enums.values(Case)) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var b = try ssa.SsaBuilder.init(a, "move", &.{.u64}, .u64);
@@ -30,7 +53,9 @@ test "loop lanes give a whole local copy one home only for disjoint lives" {
         const src = if (case == .reverse) y else x;
         const dst = if (case == .reverse) x else if (case == .overlap) x else y;
         const word = try b.reinterpret(src, .u64);
-        if (case == .source_call or case == .dest_call) _ = try b.call(1, .u64, &.{if (case == .source_call) src else dst});
+        if (case == .source_call or case == .dest_call) {
+            _ = try b.call(1, .u64, &.{if (case == .source_call) src else dst});
+        }
         for (0..8) |i| try b.store64(src, try b.constU64(i + 1), @intCast(8 * i));
         if (case == .escaped) try b.store64(dst, word, 0);
         if (case == .bypass) try b.store64(dst, n, 56);
@@ -73,19 +98,22 @@ test "loop lanes give a whole local copy one home only for disjoint lives" {
         _ = try loop_lanes.run(a, f, a);
         try ssa.validateModule(a, &m);
         if (should) try movedResult(a, &m);
-        try std.testing.expectEqual(if (should) @as(usize, 1) else 2, std.mem.countScalar(Op, f.insts.items(.op), .stack_alloc));
+        try testing.expectEqual(
+            if (should) @as(usize, 1) else 2,
+            std.mem.countScalar(Op, f.insts.items(.op), .stack_alloc),
+        );
     }
 }
 
 fn movedResult(a: A, m: *ssa.Module) !void {
     var interp = ssa.Interp.init(a, m, .{});
     const value = try interp.run(&m.functions.items[0], &.{.{ .word = 0 }});
-    try std.testing.expectEqual(9, try value.bits());
+    try testing.expectEqual(9, try value.bits());
 }
 
 test "loop lanes move through a join only when the other arm cannot see the source" {
     for ([_]bool{ false, true }) |shared| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var m: ssa.Module = .{};
@@ -127,15 +155,18 @@ test "loop lanes move through a join only when the other arm cannot see the sour
         const id = try m.addFunction(a, try b.finish());
         const f = &m.functions.items[id];
         for ([_]bool{ false, true }) |optimized| {
-            if (optimized) try std.testing.expect(try loop_lanes.run(a, f, a));
+            if (optimized) try testing.expect(try loop_lanes.run(a, f, a));
             try ssa.validateModule(a, &m);
             for ([_]u64{ 47, 81 }, 0..) |want, arg| {
                 var interp = ssa.Interp.init(a, &m, .{});
                 const result = try interp.run(f, &.{.{ .word = arg }});
-                try std.testing.expectEqual(want, try result.bits());
+                try testing.expectEqual(want, try result.bits());
             }
         }
-        try std.testing.expectEqual(if (shared) @as(usize, 2) else 1, std.mem.countScalar(Op, f.insts.items(.op), .stack_alloc));
+        try testing.expectEqual(
+            if (shared) @as(usize, 2) else 1,
+            std.mem.countScalar(Op, f.insts.items(.op), .stack_alloc),
+        );
     }
 }
 
@@ -161,7 +192,7 @@ test "loop lanes pair independent double fields without reordering a horizontal 
 }
 
 fn pairedFields(broadcast: bool) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "steps", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
@@ -202,21 +233,23 @@ fn pairedFields(broadcast: bool) !void {
     const f = &m.functions.items[0];
     const trials = [_]u64{ 0, 1, 3, 7 };
     var expected: [trials.len]Outcome = undefined;
-    for (trials, &expected) |turns, *want| want.* = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
-    try std.testing.expect(try loop_lanes.run(a, f, a));
+    for (trials, &expected) |turns, *want| {
+        want.* = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+    }
+    try testing.expect(try loop_lanes.run(a, f, a));
     try ssa.validateModule(a, &m);
-    try std.testing.expectEqual(1, std.mem.countScalar(Op, f.insts.items(.op), .fadd));
-    try std.testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .fmul));
+    try testing.expectEqual(1, std.mem.countScalar(Op, f.insts.items(.op), .fadd));
+    try testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .fmul));
     const header = f.blocks.items[head];
     var unpacked = false;
     for (header.inst_start..header.inst_end) |index| {
         const inst = f.insts.get(index);
         if (inst.op == .v128 and inst.aux == ssa.VectorOp.vword0.encode()) unpacked = true;
     }
-    try std.testing.expectEqual(broadcast, unpacked);
+    try testing.expectEqual(broadcast, unpacked);
     for (trials, &expected) |turns, want| {
         const got = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
-        try std.testing.expectEqualDeep(want, got);
+        try testing.expectEqualDeep(want, got);
     }
 }
 
@@ -234,9 +267,11 @@ pub const Input = struct {
 
     /// Equal bytes and zeros are often what is asked for.
     pub fn memory(in: Input) [bytes]u8 {
-        var fill = std.Random.DefaultPrng.init(in.fill);
+        var fill = Random.DefaultPrng.init(in.fill);
         var out: [bytes]u8 = undefined;
-        for (&out) |*byte| byte.* = if (in.fill % 3 == 0) fill.random().int(u8) else fill.random().uintLessThan(u8, 3) *% 85;
+        for (&out) |*byte| {
+            byte.* = if (in.fill % 3 == 0) fill.random().int(u8) else fill.random().uintLessThan(u8, 3) *% 85;
+        }
         return out;
     }
 };
@@ -244,7 +279,7 @@ pub const Input = struct {
 /// `fn(object, p, q, n, x)`.
 const Generator = struct {
     b: *ssa.SsaBuilder,
-    r: std.Random,
+    r: Random,
     p: Id = undefined,
     q: Id = undefined,
     x: Id = undefined,
@@ -259,9 +294,11 @@ const Generator = struct {
     fn below(g: *Generator, n: u64) u64 {
         return g.r.uintLessThan(u64, n);
     }
+
     fn some(g: *Generator) Id {
         return g.values[g.below(g.len)];
     }
+
     fn know(g: *Generator, v: Id) void {
         if (g.len == g.values.len) g.values[g.below(g.len)] = v else {
             g.values[g.len] = v;
@@ -274,7 +311,10 @@ const Generator = struct {
         const width = @as(u32, 1) << log;
         const base = if (g.below(2) == 0) g.p else g.q;
         const more: u32 = if (g.below(4) == 0) @intCast(g.below(20)) else 0;
-        const at = if (g.below(8) == 0) try b.add(try b.gep(base, g.i, width), try b.constU64(more)) else try b.gep(try b.gep(base, try b.constU64(more), 1), g.i, width);
+        const at = if (g.below(8) == 0)
+            try b.add(try b.gep(base, g.i, width), try b.constU64(more))
+        else
+            try b.gep(try b.gep(base, try b.constU64(more), 1), g.i, width);
         return .{ at, @intCast(g.below(2) * g.below(20)) };
     }
 
@@ -322,7 +362,7 @@ const Generator = struct {
     /// How many bits are one, of a word or of its lower half.
     fn ones(g: *Generator, v: Id, wide: bool) !Id {
         const b = g.b;
-        const all: u64 = if (wide) std.math.maxInt(u64) else std.math.maxInt(u32);
+        const all: u64 = if (wide) math.maxInt(u64) else math.maxInt(u32);
         const Each = struct {
             fn get(to: *ssa.SsaBuilder, x: Id, c: u64) !Id {
                 return to.bitAnd(x, try to.constU64(c));
@@ -331,8 +371,15 @@ const Generator = struct {
         const x = if (wide) v else try Each.get(b, v, all);
         const pairs = try b.sub(x, try Each.get(b, try b.lsr(x, try b.constU64(1)), 0x5555_5555_5555_5555 & all));
         const fours = 0x3333_3333_3333_3333 & all;
-        const nibbles = try b.add(try Each.get(b, pairs, fours), try Each.get(b, try b.lsr(pairs, try b.constU64(2)), fours));
-        const eight = try Each.get(b, try b.add(nibbles, try b.lsr(nibbles, try b.constU64(4))), 0x0f0f_0f0f_0f0f_0f0f & all);
+        const nibbles = try b.add(
+            try Each.get(b, pairs, fours),
+            try Each.get(b, try b.lsr(pairs, try b.constU64(2)), fours),
+        );
+        const eight = try Each.get(
+            b,
+            try b.add(nibbles, try b.lsr(nibbles, try b.constU64(4))),
+            0x0f0f_0f0f_0f0f_0f0f & all,
+        );
         const product = try b.mul(eight, try b.constU64(0x0101_0101_0101_0101 & all));
         return b.lsr(if (wide) product else try Each.get(b, product, all), try b.constU64(if (wide) 56 else 24));
     }
@@ -382,7 +429,10 @@ const Generator = struct {
         for ([_]Id{ g.x, g.i, try b.constU64(g.below(300)) }) |v| g.know(v);
         if (ring != 0) {
             const old = try b.readVar(3, head);
-            const next = if (g.below(4) == 0) try b.sub(old, try b.constU64(ring)) else try b.add(old, try b.constU64(ring));
+            const next = if (g.below(4) == 0)
+                try b.sub(old, try b.constU64(ring))
+            else
+                try b.add(old, try b.constU64(ring));
             try b.writeVar(3, head, next);
             // The number of the next turn too.
             for ([_]Id{ old, next, next, try b.add(from, one) }) |v| g.know(v);
@@ -403,10 +453,20 @@ const Generator = struct {
                 const mask = try b.constU64((@as(u64, 1) << bits) - 1);
                 const low = try b.bitAnd(new, mask);
                 const before = try b.bitAnd(if (g.below(2) == 0) old else added, mask);
-                try g.insist(if (g.below(2) == 0) try b.cmp(.cmp_ule, before, low) else try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, low, before), zero));
+                try g.insist(if (g.below(2) == 0)
+                    try b.cmp(.cmp_ule, before, low)
+                else
+                    try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, low, before), zero));
             } else try g.insist(if (signed)
-                try b.cmp(.cmp_ult, try b.bitAnd(try b.bitXor(new, old), try b.bitXor(new, added)), try b.constU64(1 << 63))
-            else if (g.below(2) == 0) try b.cmp(.cmp_ule, old, new) else try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, new, added), zero));
+                try b.cmp(
+                    .cmp_ult,
+                    try b.bitAnd(try b.bitXor(new, old), try b.bitXor(new, added)),
+                    try b.constU64(1 << 63),
+                )
+            else if (g.below(2) == 0)
+                try b.cmp(.cmp_ule, old, new)
+            else
+                try b.cmp(.cmp_eq, try b.cmp(.cmp_ult, new, added), zero));
         }
         for (0..g.below(3)) |_| try g.store(logs[g.below(2)]);
         const last = b.current_block;
@@ -432,7 +492,7 @@ const Generator = struct {
 pub fn program(a: A, seed: u64) !ssa.Module {
     var m: ssa.Module = .{};
     errdefer m.deinit(a);
-    var prng = std.Random.DefaultPrng.init(seed);
+    var prng = Random.DefaultPrng.init(seed);
     var b = try ssa.SsaBuilder.init(a, "loop", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
     defer b.deinit();
     for (0..4) |v| try b.declareVar(@intCast(v), .u64);
@@ -450,8 +510,16 @@ pub const Outcome = struct { returned: u64, mem: [bytes]u8 };
 pub fn outcome(a: A, m: *const ssa.Module, input: Input) !?Outcome {
     var i = ssa.Interp.init(a, m, .{ .fuel = 1 << 18 });
     const object = i.allocate(bytes, 8) catch unreachable;
-    for (input.memory(), 0..) |byte, k| i.store(.{ .slot = object }, @intCast(k), 1, .{ .word = byte }) catch unreachable;
-    const args = [_]ssa.Interp.Value{ .{ .slot = object }, .{ .word = input.p }, .{ .word = input.q }, .{ .word = input.n }, .{ .word = input.x } };
+    for (input.memory(), 0..) |byte, k| {
+        i.store(.{ .slot = object }, @intCast(k), 1, .{ .word = byte }) catch unreachable;
+    }
+    const args = [_]ssa.Interp.Value{
+        .{ .slot = object },
+        .{ .word = input.p },
+        .{ .word = input.q },
+        .{ .word = input.n },
+        .{ .word = input.x },
+    };
     const v = i.call(0, &args) catch |err| switch (err) {
         error.Unknown => return null,
         else => return err,
@@ -462,7 +530,7 @@ pub fn outcome(a: A, m: *const ssa.Module, input: Input) !?Outcome {
 }
 
 pub fn inputs(seed: u64) [6]Input {
-    var prng = std.Random.DefaultPrng.init(~seed);
+    var prng = Random.DefaultPrng.init(~seed);
     const r = prng.random();
     var all: [6]Input = undefined;
     for (&all, 0..) |*in, k| {
@@ -475,7 +543,7 @@ pub fn inputs(seed: u64) [6]Input {
         };
         // Many turns of narrow elements, or few of wide ones.
         in.n = r.uintAtMost(u64, if (r.boolean()) longest else longest / 2);
-        const all_ones: u64 = std.math.maxInt(u64);
+        const all_ones: u64 = math.maxInt(u64);
         in.x = switch (r.uintLessThan(u8, 8)) {
             0 => r.int(u64),
             1 => all_ones - r.uintLessThan(u64, 1 << 18),
@@ -497,7 +565,7 @@ const Count = struct { made: usize = 0, compared: usize = 0, different: usize = 
 fn compare(a: A, first: u64, number: usize, optimized: bool) !Count {
     var n: Count = .{};
     for (first..first + number) |seed| {
-        errdefer std.debug.print("random loop {d}\n", .{seed});
+        errdefer debug.print("random loop {d}\n", .{seed});
         var m = try program(a, seed);
         defer m.deinit(a);
         if (optimized) _ = try @import("../../opt.zig").optimizeModule(a, &m);
@@ -518,7 +586,7 @@ fn compare(a: A, first: u64, number: usize, optimized: bool) !Count {
             defer again.deinit(a);
             random.show(&again, "written");
             random.show(&m, "in lanes");
-            std.debug.print("with {any}: {?d} for {d}\n", .{ input, if (got) |x| x.returned else null, want.returned });
+            debug.print("with {any}: {?d} for {d}\n", .{ input, if (got) |x| x.returned else null, want.returned });
             return error.Different;
         }
     }
@@ -526,7 +594,7 @@ fn compare(a: A, first: u64, number: usize, optimized: bool) !Count {
 }
 
 test "lanes reuse vector accumulators across a long stream and its tail" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
     defer b.deinit();
     try b.declareVar(0, .u64);
@@ -558,37 +626,37 @@ test "lanes reuse vector accumulators across a long stream and its tail" {
     defer m.deinit(a);
     _ = try m.addFunction(a, try b.finish());
     const f = &m.functions.items[0];
-    try std.testing.expect(try loop_lanes.run(a, f, a));
+    try testing.expect(try loop_lanes.run(a, f, a));
     try ssa.validateModule(a, &m);
     var largest: usize = 0;
     for (f.blocks.items) |block| {
         const ops = f.insts.items(.op)[block.inst_start..block.inst_end];
         largest = @max(largest, std.mem.countScalar(Op, ops, .load128));
     }
-    try std.testing.expect(largest > 8);
+    try testing.expect(largest > 8);
     for (0..4 * largest + 4) |n_words| {
-        const in: Input = .{ .p = 0, .q = 0, .n = n_words, .x = std.math.maxInt(u64) - 7, .fill = 17 };
+        const in: Input = .{ .p = 0, .q = 0, .n = n_words, .x = math.maxInt(u64) - 7, .fill = 17 };
         const mem = in.memory();
         var want = in.x;
         for (0..n_words) |k| want +%= std.mem.readInt(u64, mem[k * 8 ..][0..8], .little);
         const got = (try outcome(a, &m, in)).?;
-        try std.testing.expectEqual(want, got.returned);
+        try testing.expectEqual(want, got.returned);
     }
 }
 
 test "random loops do in lanes what they do turn by turn" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     const more = try random.number("BLAZE_RANDOM_SEEDS") orelse 0;
     for ([_]bool{ false, true }) |optimized| {
         const number = @max(more, 600);
         const n = try compare(a, 0, number, optimized);
-        errdefer std.debug.print("{any} of {d}\n", .{ n, number });
-        try std.testing.expect(n.made > number / 6 and n.compared > 4 * n.made);
+        errdefer debug.print("{any} of {d}\n", .{ n, number });
+        try testing.expect(n.made > number / 6 and n.compared > 4 * n.made);
     }
 }
 
 test "random programs do in lanes what they do turn by turn" {
-    try random.check(std.testing.allocator, 400, struct {
+    try random.check(testing.allocator, 400, struct {
         fn change(a: A, m: *ssa.Module) !void {
             for (m.functions.items) |*f| _ = try loop_lanes.run(a, f, a);
         }
@@ -599,14 +667,14 @@ test "a wrong emitter of lanes is found out" {
     defer loop_lanes.planted = .nothing;
     for (std.enums.values(loop_lanes.Plant)) |fault| {
         loop_lanes.planted = fault;
-        const n = try compare(std.testing.allocator, 0, 600, false);
-        errdefer std.debug.print("{t} was not found: {any}\n", .{ fault, n });
-        try std.testing.expectEqual(fault == .nothing, n.different == 0);
+        const n = try compare(testing.allocator, 0, 600, false);
+        errdefer debug.print("{t} was not found: {any}\n", .{ fault, n });
+        try testing.expectEqual(fault == .nothing, n.different == 0);
     }
 }
 
 test "lanes widen a stream and keep scalar order when the two widths overlap" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]bool{ false, true }) |down| {
         var m: ssa.Module = .{};
         defer m.deinit(a);
@@ -640,9 +708,9 @@ test "lanes widen a stream and keep scalar order when the two widths overlap" {
         try b.ret(n);
         _ = try m.addFunction(a, try b.finish());
         const f = &m.functions.items[0];
-        try std.testing.expect(try loop_lanes.run(a, f, a));
+        try testing.expect(try loop_lanes.run(a, f, a));
         try ssa.validateModule(a, &m);
-        try std.testing.expect(std.mem.containsAtLeastScalar(Op, f.insts.items(.op), .store128, 8));
+        try testing.expect(std.mem.containsAtLeastScalar(Op, f.insts.items(.op), .store128, 8));
         // Test both orders of the streams, touching endpoints and partial overlap.
         for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 63 }) |len| {
             const out = 192;
@@ -655,7 +723,7 @@ test "lanes widen a stream and keep scalar order when the two widths overlap" {
                     std.mem.writeInt(u64, want[out + j * 8 ..][0..8], word, .little);
                 }
                 const got = (try outcome(a, &m, input)).?;
-                try std.testing.expectEqualSlices(u8, &want, &got.mem);
+                try testing.expectEqualSlices(u8, &want, &got.mem);
             }
         }
     }
@@ -704,13 +772,13 @@ fn byteCursor(a: A, c: Cursor) !ssa.Function {
 }
 
 test "a masked byte cursor searches only up to its bound and advances both counters" {
-    const a = std.testing.allocator;
-    for ([_]u64{ 1, std.math.maxInt(u64) }) |step| {
+    const a = testing.allocator;
+    for ([_]u64{ 1, math.maxInt(u64) }) |step| {
         var m: ssa.Module = .{};
         defer m.deinit(a);
         const before = try m.addFunction(a, try byteCursor(a, .{ .step = step }));
         const after = try m.addFunction(a, try byteCursor(a, .{ .step = step }));
-        try std.testing.expect(try loop_lanes.run(a, &m.functions.items[after], a));
+        try testing.expect(try loop_lanes.run(a, &m.functions.items[after], a));
         try ssa.validateModule(a, &m);
         var run: ssa.Interp = .init(a, &m, .{});
         run.place = 4032;
@@ -721,11 +789,15 @@ test "a masked byte cursor searches only up to its bound and advances both count
             for ([_]u64{ 0, 1, 17, 63, 64, 255 }) |from| {
                 for ([_]u32{ 0, 16, 63, 64, 125, 255 }) |hit| {
                     try run.store(.{ .slot = memory }, hit, 1, .{ .word = 42 });
-                    const args = [_]ssa.Interp.Value{ .{ .slot = memory }, .{ .word = 0x8000 + from }, .{ .word = end } };
+                    const args = [_]ssa.Interp.Value{
+                        .{ .slot = memory },
+                        .{ .word = 0x8000 + from },
+                        .{ .word = end },
+                    };
                     run.fuel = 100_000;
                     const want = try run.call(before, &args);
                     run.fuel = 100_000;
-                    try std.testing.expectEqual(want.word, (try run.call(after, &args)).word);
+                    try testing.expectEqual(want.word, (try run.call(after, &args)).word);
                     try run.store(.{ .slot = memory }, hit, 1, .{ .word = 0 });
                 }
             }
@@ -734,9 +806,9 @@ test "a masked byte cursor searches only up to its bound and advances both count
 }
 
 test "a masked byte cursor needs consecutive steps and a single counter bound" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for ([_]struct { Cursor, bool }{
-        .{ .{ .direct = true, .mask = std.math.maxInt(u32) }, true },
+        .{ .{ .direct = true, .mask = math.maxInt(u32) }, true },
         .{ .{ .mask = 0xef }, false },
         .{ .{ .step = 2 }, false },
         .{ .{ .second_bound = true }, false },
@@ -747,17 +819,17 @@ test "a masked byte cursor needs consecutive steps and a single counter bound" {
         const f = &m.functions.items[id];
         _ = try loop_lanes.run(a, f, a);
         try ssa.validateModule(a, &m);
-        try std.testing.expectEqual(case[1], std.mem.findScalar(Op, f.insts.items(.op), .peek128) != null);
+        try testing.expectEqual(case[1], std.mem.findScalar(Op, f.insts.items(.op), .peek128) != null);
     }
 }
 
 test "carry a scaled counter through a loop with wrapping stores" {
     try scatter(false, 0);
-    try scatter(true, std.math.maxInt(u64) - 1);
+    try scatter(true, math.maxInt(u64) - 1);
 }
 
 test "a loop carries a calculation that the previous turn already did" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     for (std.enums.values(enum { single, separate, different, skipped })) |case| {
         var b = try ssa.SsaBuilder.init(a, "rolling", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
         defer b.deinit();
@@ -804,22 +876,24 @@ test "a loop carries a calculation that the previous turn already did" {
         _ = try m.addFunction(a, try b.finish());
         const trials = [_]u64{ 0, 1, 2, 7, 61 };
         var expected: [trials.len]Outcome = undefined;
-        for (trials, &expected) |count, *want| want.* = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        for (trials, &expected) |count, *want| {
+            want.* = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        }
         const f = &m.functions.items[0];
         const carry = case == .single or case == .separate;
-        try std.testing.expectEqual(carry, try loop_lanes.run(a, f, a));
+        try testing.expectEqual(carry, try loop_lanes.run(a, f, a));
         try ssa.validateModule(a, &m);
         const store = std.mem.findScalar(Op, f.insts.items(.op), .store64).?;
-        try std.testing.expectEqual(if (carry) Op.phi else Op.bit_xor, f.insts.items(.op)[f.insts.items(.rhs)[store]]);
+        try testing.expectEqual(if (carry) Op.phi else Op.bit_xor, f.insts.items(.op)[f.insts.items(.rhs)[store]]);
         for (trials, &expected) |count, *want| {
             const got = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
-            try std.testing.expectEqualDeep(want.*, got);
+            try testing.expectEqualDeep(want.*, got);
         }
     }
 }
 
 fn scatter(test_first: bool, start: u64) !void {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "scatter", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
     defer b.deinit();
     try b.declareVar(0, .u64);
@@ -856,20 +930,22 @@ fn scatter(test_first: bool, start: u64) !void {
     const f = &m.functions.items[0];
     const trials = [_]u64{ 0, 1, 3, 64, 71, 256 };
     var expected: [trials.len]Outcome = undefined;
-    for (trials, &expected) |n_words, *want| want.* = (try outcome(a, &m, .{ .n = n_words, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
-    try std.testing.expect(try loop_lanes.run(a, f, a));
+    for (trials, &expected) |n_words, *want| {
+        want.* = (try outcome(a, &m, .{ .n = n_words, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+    }
+    try testing.expect(try loop_lanes.run(a, f, a));
     try ssa.validateModule(a, &m);
-    try std.testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .sub));
+    try testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .sub));
     const ops = f.insts.items(.op);
     const mask = std.mem.findScalar(Op, ops, .bit_and).?;
     const store = std.mem.findScalar(Op, ops, .store64).?;
     const scaled = f.insts.items(.lhs)[mask];
-    try std.testing.expectEqual(Op.phi, ops[scaled]);
+    try testing.expectEqual(Op.phi, ops[scaled]);
     for (f.phiArgsOf(scaled)) |arg| {
-        if (arg.block == body) try std.testing.expect(arg.value > store);
+        if (arg.block == body) try testing.expect(arg.value > store);
     }
     for (trials, &expected) |n_words, *want| {
         const got = (try outcome(a, &m, .{ .n = n_words, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
-        try std.testing.expectEqualDeep(want.*, got);
+        try testing.expectEqualDeep(want.*, got);
     }
 }

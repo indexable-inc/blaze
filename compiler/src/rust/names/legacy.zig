@@ -2,7 +2,6 @@
 //! as in `vget_lane_u64(v, 0)`. Names and body lowering both ask here, so that they agree on each argument.
 const std = @import("std");
 const ids = @import("../ids.zig");
-const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const Crate = @import("crate.zig").Crate;
 
@@ -18,10 +17,12 @@ pub const Legacy = struct {
     /// The const parameter that argument `i` gives.
     pub fn param(l: Legacy, c: *const Crate, i: usize) ?ids.Def {
         var left = std.mem.findScalar(u8, l.positions, std.math.cast(u8, i) orelse return null) orelse return null;
-        for (c.children(l.target)) |d| if (c.column(d, .kind) == .param_const) {
-            if (left == 0) return d;
-            left -= 1;
-        };
+        for (c.children(l.target)) |d| {
+            if (c.column(d, .kind) == .param_const) {
+                if (left == 0) return d;
+                left -= 1;
+            }
+        }
         return null;
     }
 };
@@ -45,7 +46,8 @@ pub fn of(c: *const Crate, callee: defs.Place, buf: *[16]u8) error{InvalidLegacy
     for (@backingInt(args.start)..@backingInt(args.end)) |i| {
         if (tokens.tags[i] != .int_lit and tokens.tags[i] != .float_lit) continue;
         if (n == buf.len) return error.InvalidLegacyConsts;
-        buf[n] = @import("../syntax/scale.zig").unsigned(u8, h.text(tokens.text.at(i)), 10) catch return error.InvalidLegacyConsts;
+        buf[n] = @import("../syntax/scale.zig").unsigned(u8, h.text(tokens.text.at(i)), 10) catch
+            return error.InvalidLegacyConsts;
         n += 1;
     }
     return .{ .target = target, .positions = buf[0..n] };

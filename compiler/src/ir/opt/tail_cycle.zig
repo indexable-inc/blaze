@@ -101,11 +101,20 @@ const Plan = struct {
                     const site = b.inst_end - 2;
                     if (from.insts.items(.op)[site] != .call or from.insts.items(.aux)[site] != s.id) continue;
                     const val = from.callArgsOf(site)[arg];
-                    try out.phi_incomings.append(a, .{ .block = src.base + @as(u32, @intCast(j)), .value = p.values[src.first + val] });
+                    try out.phi_incomings.append(a, .{
+                        .block = src.base + @as(u32, @intCast(j)),
+                        .value = p.values[src.first + val],
+                    });
                 }
             }
             std.debug.assert(out.insts.len == p.values[s.first + i]);
-            try out.insts.append(a, .{ .op = .phi, .ty = f.param_types[arg], .aux = s.base, .lhs = start, .rhs = @intCast(out.phi_incomings.items.len - start) });
+            try out.insts.append(a, .{
+                .op = .phi,
+                .ty = f.param_types[arg],
+                .aux = s.base,
+                .lhs = start,
+                .rhs = @intCast(out.phi_incomings.items.len - start),
+            });
         }
     }
 

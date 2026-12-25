@@ -13,13 +13,14 @@ const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 pub const limit: u32 = ssa.MAX_PARAMS;
 const lower = @import("lower.zig");
-const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
 const soft = @import("soft.zig");
 const aggregate = @import("aggregate.zig");
 const Integer = lower.Integer;
+const math = std.math;
+const mem = std.mem;
 
 pub const Instance = struct {
     /// A function of the module, or with `symbol` a position in the list of foreign functions.
@@ -37,29 +38,34 @@ pub const Instance = struct {
         number: u30 = 0,
 
         pub const plain: How = .{ .kind = .plain };
+
         /// Another image defines it under C's convention: calls and pointers go straight to it.
         pub fn foreign(external: u32) error{TooManyInstances}!How {
-            return .{ .kind = .foreign, .number = std.math.cast(u30, external) orelse return error.TooManyInstances };
+            return .{ .kind = .foreign, .number = math.cast(u30, external) orelse return error.TooManyInstances };
         }
+
         /// `yes`: it takes the address of its caller's location as a hidden last argument. The signature omits it.
         pub fn located(yes: bool) How {
             return .{ .kind = if (yes) .located else .plain };
         }
+
         /// `located`, and something takes its address: `shim` is the function without the hidden argument.
         pub fn shimmed(shim: ssa.FnId) error{TooManyInstances}!How {
-            return .{ .kind = .shimmed, .number = std.math.cast(u30, shim) orelse return error.TooManyInstances };
+            return .{ .kind = .shimmed, .number = math.cast(u30, shim) orelse return error.TooManyInstances };
         }
     };
 
     pub fn symbol(self: Instance) ?u32 {
         return if (self.how.kind == .foreign) self.how.number else null;
     }
+
     pub fn location(self: Instance) bool {
         return switch (self.how.kind) {
             .plain, .foreign => false,
             .located, .shimmed => true,
         };
     }
+
     pub fn pointer(self: Instance) !ssa.FnId {
         return switch (self.how.kind) {
             .plain => self.id,
@@ -68,11 +74,13 @@ pub const Instance = struct {
             .shimmed => self.how.number,
         };
     }
+
     /// A function pointer in data names either an import or a local function (possibly its shim).
     pub fn dataAddress(self: Instance) !@FieldType(ssa.DataPointer, "target") {
         if (self.symbol()) |sym| return .{ .external = .{ .sym = sym } };
         return .{ .function = try self.pointer() };
     }
+
     pub fn callee(self: Instance, b: *ssa.SsaBuilder) !ssa.Callee {
         return if (self.symbol()) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
     }
@@ -84,6 +92,7 @@ pub const Checks = struct {
     ub: bool,
     contracts: bool,
     overflow: bool,
+
     pub fn enabled(self: Checks, kind: @FieldType(g.Rvalue, "runtime_check")) bool {
         return switch (kind) {
             .ub => self.ub,
@@ -100,7 +109,10 @@ pub const Foreign = struct {
     const Meaning = enum { c, sysv, win64, efi, windows };
     /// A panic may leave through each name with `-unwind` after it. The two rows of a name are neighbours.
     const table = blk: {
-        const plain = [_]struct { []const u8, Meaning }{ .{ "C", .c }, .{ "system", .c }, .{ "cdecl", .c }, .{ "sysv64", .sysv }, .{ "win64", .win64 }, .{ "efiapi", .efi }, .{ "stdcall", .windows }, .{ "fastcall", .windows } };
+        const plain = [_]struct { []const u8, Meaning }{
+            .{ "C", .c },         .{ "system", .c },   .{ "cdecl", .c },         .{ "sysv64", .sysv },
+            .{ "win64", .win64 }, .{ "efiapi", .efi }, .{ "stdcall", .windows }, .{ "fastcall", .windows },
+        };
         var all: [plain.len * 2]struct { []const u8, Meaning } = undefined;
         for (plain, 0..) |x, i| all[2 * i ..][0..2].* = .{ .{ x[0], x[1] }, .{ x[0] ++ "-unwind", x[1] } };
         break :blk all;
@@ -112,22 +124,25 @@ pub const Foreign = struct {
         inline for (table, &out.names) |x, *name| name.* = try f(from, x[0]);
         return out;
     }
+
     /// For a table without the other names: `symbol` spells `name`.
     pub fn only(symbol: Symbol, comptime name: []const u8) Foreign {
         var out: Foreign = .{ .names = @splat(.empty) };
         out.names[
             comptime for (table, 0..) |x, i| {
-                if (std.mem.eql(u8, x[0], name)) break i;
+                if (mem.eql(u8, x[0], name)) break i;
             } else unreachable
         ] = symbol;
         return out;
     }
+
     pub fn c(f: *const Foreign) Symbol {
         return f.names[0];
     }
+
     /// The convention that `abi` names in code for `system`.
     pub fn follows(f: *const Foreign, abi: Symbol, system: Target) ?Target {
-        const i = std.mem.findScalar(Symbol, &f.names, abi) orelse return null;
+        const i = mem.findScalar(Symbol, &f.names, abi) orelse return null;
         const intel = system == .sysv or system == .win64;
         return switch (table[i][1]) {
             .c => system,
@@ -138,9 +153,10 @@ pub const Foreign = struct {
             .windows => if (system == .win64) system else null,
         };
     }
+
     /// A panic that reaches the end of such a function ends the program.
     pub fn holds(f: *const Foreign, abi: Symbol) bool {
-        return (std.mem.findScalar(Symbol, &f.names, abi) orelse return false) % 2 == 0;
+        return (mem.findScalar(Symbol, &f.names, abi) orelse return false) % 2 == 0;
     }
 };
 /// What the body of a callee proves of the number that it returns. See `flow/contracts.zig`.
@@ -149,8 +165,8 @@ pub const Options = struct {
     returns: []const Returns = &.{},
     /// Indexed by source argument, before splitting into ABI words.
     frozen_inputs: u32 = 0,
-    /// `&mut T` where T is `Unpin`, or a struct that is nothing but one: nobody else uses these bytes while the function
-    /// runs.
+    /// `&mut T` where T is `Unpin`, or a struct that is nothing but one: nobody else uses these bytes while the
+    /// function runs.
     exclusive_inputs: u32 = 0,
     /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.
     slots: []const ?u32 = &.{},
@@ -204,7 +220,8 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
     }
     switch (ts.tag(at)) {
         .prim, .ref, .ptr, .fn_ptr => {},
-        .adt, .closure, .coroutine, .coroutine_closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => if (c or try values.inMemory(ts, records, at))
+            return t,
         else => return t,
     }
     if (c) {
@@ -217,7 +234,10 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
 /// The pointer that a record is once its wrappers are taken off, as `Pin<Box<T>>` is `*const T`. A pointer is itself.
 pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty.Ty {
     var at = t;
-    while (records_api.nominal(ts, at)) at = ts.bare(try wrapped(ts, records, try records_api.lookup(records, at)) orelse return error.GapWrappedPointer);
+    while (records_api.nominal(ts, at)) {
+        at = ts.bare(try wrapped(ts, records, try records_api.lookup(records, at)) orelse
+            return error.GapWrappedPointer);
+    }
     return if (places.pointer(ts, at)) at else error.GapWrappedPointer;
 }
 
@@ -225,14 +245,19 @@ pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty
 pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: *const records_api.Record) !?ty.Ty {
     if (rec.info.class == .vector) return null;
     const fields, const offsets = if (rec.enumeration) |e| switch (e.info.tag) {
-        .niche => |n| if (n.value == 0 and e.count == 2) .{ e.variants[n.payload], e.info.variants[n.payload].offsets } else return null,
+        .niche => |n| if (n.value == 0 and e.count == 2)
+            .{ e.variants[n.payload], e.info.variants[n.payload].offsets }
+        else
+            return null,
         .direct, .single, .none => return null,
     } else .{ rec.fields, rec.info.offsets };
     var found: ?ty.Ty = null;
     for (fields, offsets) |field, offset| {
         const info = try values.layoutOf(ts, records, ts.bare(field));
         if (info.size == 0 and info.metadata == .none) continue;
-        if (found != null or offset != 0 or info.size != rec.info.size or info.alignment != rec.info.alignment) return null;
+        if (found != null or offset != 0 or info.size != rec.info.size or info.alignment != rec.info.alignment) {
+            return null;
+        }
         found = field;
     }
     return found;
@@ -247,7 +272,8 @@ pub fn empty(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !bool {
 /// Rust holds it in words that are not its bytes in order: a tuple's, whose fields the layout may swap, and those of an
 /// enum with a value in it. C gets the bytes, so on that side it goes through memory.
 pub fn spread(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !bool {
-    const known = ts.tag(t) == .tuple or records_api.nominal(ts, t) and (try records_api.lookup(records, t)).enumeration != null;
+    const known = ts.tag(t) == .tuple or
+        records_api.nominal(ts, t) and (try records_api.lookup(records, t)).enumeration != null;
     if (!known or try empty(ts, records, t) or try values.inMemory(ts, records, t)) return false;
     return ts.tag(t) == .tuple or (try records_api.lookup(records, t)).number() == null;
 }
@@ -269,7 +295,12 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
             if (rec.enumeration != null) return 1;
             // One field that is all of it is passed as the field, whatever the attribute.
             const inner = if (rec.c) null else try wrapped(ts, records, rec);
-            return if (inner) |field| words(ts, ts.bare(field), c, records) else if (class == .pair and !rec.compact()) 2 else 1;
+            return if (inner) |field|
+                words(ts, ts.bare(field), c, records)
+            else if (class == .pair and !rec.compact())
+                2
+            else
+                1;
         },
         else => {},
     }
@@ -289,6 +320,7 @@ pub const Stack = struct {
             else => error.InvalidStackArgument,
         };
     }
+
     pub fn store(slot: Stack, b: *Builder, base: V, v: V) !void {
         return switch (slot.size) {
             1 => b.store8(base, v, slot.offset),
@@ -312,18 +344,22 @@ pub const Registers = struct {
     pub fn one(t: ssa.IrType) Registers {
         return .{ .len = 1, .types = .{ t, .u64, .u64, .u64 } };
     }
+
     pub fn count(r: Registers) u32 {
         return @as(u32, r.len) + @intFromBool(r.pad);
     }
+
     fn floats(r: Registers) u8 {
         var n: u8 = 0;
         for (r.types[0..r.len]) |t| n += @intFromBool(t.isFloat() or t == .quad_lo);
         return n;
     }
+
     /// Bytes of a record in each register.
     pub fn step(r: Registers) u32 {
         return if (r.types[0] == .f32) 4 else 8;
     }
+
     fn quad(r: Registers) bool {
         return r.len == 2 and r.types[0] == .quad_lo;
     }
@@ -354,7 +390,9 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     if (floats.kind(t)) |f| return .one(f);
     // All of the vector register's low half, with the rest clear.
     if (t == ty.Ty.prim(.f16)) return .one(.f32);
-    if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi, .u64, .u64 } };
+    if (t == ty.Ty.prim(.f128)) {
+        return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi, .u64, .u64 } };
+    }
     if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     // A slice pointer is a record of two words.
     if (slices.fat(ts, records, t)) return .{ .len = if (row.records == .integer) 0 else 2 };
@@ -384,13 +422,15 @@ pub const Cursor = struct {
         if (row.closes and fp != 0) cur.fp = @intCast(row.fp.len);
         return false;
     }
+
     fn push(cur: *Cursor, size: u64, alignment: u32) !Stack {
         const slot: u32 = if (cur.unnamed) 8 else convention.of(cur.target).slot;
-        if (size > std.math.maxInt(u24) - 32 or cur.bytes > std.math.maxInt(u24) - 32 - size) return error.ArgumentAreaTooLarge;
-        const offset = std.mem.alignForward(u32, cur.bytes, @max(slot, alignment));
-        cur.bytes = offset + std.mem.alignForward(u32, @intCast(size), slot);
+        if (size > math.maxInt(u24) - 32 or cur.bytes > math.maxInt(u24) - 32 - size) return error.ArgumentAreaTooLarge;
+        const offset = mem.alignForward(u32, cur.bytes, @max(slot, alignment));
+        cur.bytes = offset + mem.alignForward(u32, @intCast(size), slot);
         return .{ .offset = offset, .size = @intCast(size) };
     }
+
     /// From here on the arguments are unnamed.
     pub fn variadic(cur: *Cursor) void {
         const row = convention.of(cur.target);
@@ -399,6 +439,7 @@ pub const Cursor = struct {
         cur.fp = @intCast(row.fp.len);
         cur.unnamed = true;
     }
+
     /// `t` is a `carrier`.
     pub fn next(cur: *Cursor, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Passed {
         const row = convention.of(cur.target);
@@ -409,22 +450,31 @@ pub const Cursor = struct {
         var regs = try registers(row, ts, records, t);
         if (regs.len == 0 and (row.large == .pointer or lower.wide(ts, t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
-        regs.pad = (lower.wideInteger(ts, t) or regs.len == 2 and regs.floats() == 0 and regs.natural == 16) and row.wide == .even_pair and cur.gp % 2 != 0;
+        regs.pad = (lower.wideInteger(ts, t) or regs.len == 2 and regs.floats() == 0 and regs.natural == 16) and
+            row.wide == .even_pair and
+            cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
         if (slices.fat(ts, records, t)) return .{ .stack = try cur.push(16, 8) };
         if (composite(ts, t)) {
             const info = try values.layoutOf(ts, records, t);
-            if (records_api.nominal(ts, t) and (try records_api.lookup(records, t)).number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
+            if (records_api.nominal(ts, t) and (try records_api.lookup(records, t)).number() != null) {
+                return .{ .stack = try cur.push(info.size, info.alignment) };
+            }
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
             // Only AAPCS64 itself ignores `repr(align)` here. Apple and x86-64 follow it.
             const alignment = if (row.wide == .even_pair and regs.natural != 0) regs.natural else info.alignment;
             const slot = try cur.push(info.size, if (words_only) @max(8, alignment) else alignment);
-            if (words_only) cur.bytes = std.mem.alignForward(u32, cur.bytes, 8);
+            if (words_only) cur.bytes = mem.alignForward(u32, cur.bytes, 8);
             return .{ .stack = slot };
         }
-        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else (try Integer.of(ts, t)).bytes();
+        const size: u8 = if (floats.kind(t)) |f|
+            f.byteWidth()
+        else if (places.pointer(ts, t))
+            8
+        else
+            (try Integer.of(ts, t)).bytes();
         return .{ .stack = try cur.push(size, size) };
     }
 };
@@ -459,7 +509,8 @@ pub const Plan = struct {
             1 => .u64,
             else => .pair64,
         } };
-        const memory = result != 0 and (try values.inMemory(ts, opts.records, output) or foreign != null and try spread(ts, opts.records, output));
+        const memory = result != 0 and
+            (try values.inMemory(ts, opts.records, output) or foreign != null and try spread(ts, opts.records, output));
         const target = foreign orelse {
             if (memory) {
                 const info = try values.layoutOf(ts, opts.records, output);
@@ -483,11 +534,15 @@ pub const Plan = struct {
             }
             return plan;
         };
-        plan.convention = convention.Choice.of(target, opts.target orelse return error.GapCTarget) orelse return error.GapCTarget;
+        plan.convention = convention.Choice.of(target, opts.target orelse return error.GapCTarget) orelse
+            return error.GapCTarget;
         const row = convention.of(target);
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
-        const regs: Registers = if (result == 0 or lower.wideInteger(ts, output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        const regs: Registers = if (result == 0 or lower.wideInteger(ts, output))
+            .{ .len = result }
+        else
+            try registers(row, ts, opts.records, output);
         plan.registers = regs;
         if (result != 0 and regs.len == 0) {
             plan.indirect = memory;
@@ -511,7 +566,16 @@ pub const Plan = struct {
         } else if (regs.len == 2) {
             const left = regs.types[0].isFloat();
             const right = regs.types[1].isFloat();
-            plan.output = if (regs.quad()) .pair_quad else if (left and right) .pair_ff else if (left) .pair_fi else if (right) .pair_if else .pair64;
+            plan.output = if (regs.quad())
+                .pair_quad
+            else if (left and right)
+                .pair_ff
+            else if (left)
+                .pair_fi
+            else if (right)
+                .pair_if
+            else
+                .pair64;
             plan.result = 2;
             plan.params[0] = .ptr;
             plan.count = 1;
@@ -522,6 +586,7 @@ pub const Plan = struct {
         plan.c = .{ .start = start, .cursor = start };
         return plan;
     }
+
     pub fn add(p: *Plan, ts: ty.Types, t: ty.Ty) !void {
         const n = try words(ts, t, p.c != null, p.records);
         if (p.c) |*c| {
@@ -535,34 +600,45 @@ pub const Plan = struct {
         }
         try p.push(n);
     }
+
     fn push(p: *Plan, n: u32) !void {
-        if (p.count > std.math.maxInt(u29) - n) return error.ArgumentAreaTooLarge;
+        if (p.count > math.maxInt(u29) - n) return error.ArgumentAreaTooLarge;
         p.count += n;
         if (p.count > limit) {
             p.params[limit - 1] = .ptr;
         }
     }
+
     /// The hidden argument of `Instance.location`, after every other one.
     pub fn addLocation(p: *Plan) !void {
         if (p.c != null) return error.GapLocationAbi;
         try p.push(1);
         p.location = true;
     }
+
     /// Bytes of stack arguments under the C convention.
     pub fn bytes(p: *const Plan) u32 {
         return if (p.c) |c| c.cursor.bytes else 0;
     }
+
     /// Whether SSA argument 0 is where the result goes, on either side of the call.
     pub fn hidden(p: *const Plan) bool {
         return p.output.isPair() or p.indirect or p.indirect_pair;
     }
+
     /// The bytes that argument 0 points at then, unless it is the result itself.
     pub fn slot(p: *const Plan) u32 {
         return if (p.output.isPair()) p.output.byteWidth() else 16;
     }
+
     pub fn signature(p: *const Plan) ssa.Signature {
-        return .{ .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)], .result = p.output, .convention = p.convention };
+        return .{
+            .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)],
+            .result = p.output,
+            .convention = p.convention,
+        };
     }
+
     pub fn offset(p: *const Plan, i: u32) ?u32 {
         if (p.count <= limit or i < limit - 1) return null;
         return (i - (limit - 1)) * 8;
@@ -579,7 +655,8 @@ comptime {
 
 pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
     var plan = try Plan.init(ts, body.locals[0].ty, opts.export_c, opts);
-    plan.fixed = std.math.sub(u32, body.args, @intFromBool(opts.variadic_definition == .parameter)) catch return error.GapVariadicDefinition;
+    plan.fixed = math.sub(u32, body.args, @intFromBool(opts.variadic_definition == .parameter)) catch
+        return error.GapVariadicDefinition;
     for (body.locals[1..][0..plan.fixed]) |arg| try plan.add(ts, arg.ty);
     if (opts.location) try plan.addLocation();
     return plan;

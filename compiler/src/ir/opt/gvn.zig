@@ -42,7 +42,14 @@ pub inline fn gvnLookup(slots: []const GvnSlot, mask: usize, key: GvnKey) ValueI
     }
 }
 
-pub inline fn gvnInsert(slots: []GvnSlot, mask: usize, undo: *std.ArrayListUnmanaged(u32), alloc: Allocator, key: GvnKey, val: ValueId) !void {
+pub inline fn gvnInsert(
+    slots: []GvnSlot,
+    mask: usize,
+    undo: *std.ArrayListUnmanaged(u32),
+    alloc: Allocator,
+    key: GvnKey,
+    val: ValueId,
+) !void {
     var idx: usize = @intCast(key.hash() & mask);
     while (slots[idx].val != NONE) {
         if (GvnKey.eql(slots[idx].key, key)) return;

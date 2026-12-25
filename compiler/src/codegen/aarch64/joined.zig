@@ -42,7 +42,15 @@ fn wide(f: *const Function, v: u32) bool {
 
 /// Emits the tree at `v` and returns the condition under which it holds, or with `not` does not hold. With `held`, that
 /// is also false wherever `held` was false before.
-pub fn flags(a: std.mem.Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, locs: []const types.Loc, v: u32, not: bool, held: ?Cond) types.CodegenError!Cond {
+pub fn flags(
+    a: std.mem.Allocator,
+    code: *std.ArrayListUnmanaged(u32),
+    f: *const Function,
+    locs: []const types.Loc,
+    v: u32,
+    not: bool,
+    held: ?Cond,
+) types.CodegenError!Cond {
     if (isComparison(f.insts.items(.op)[v])) return arithmetic.integerFlags(a, code, f, .native, locs, v, not, held);
     // Any side being enough is the opposite of a whole sequence.
     if ((f.insts.items(.op)[v] == .bit_or) != not) {

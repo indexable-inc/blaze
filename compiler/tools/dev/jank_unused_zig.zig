@@ -8,6 +8,10 @@ const r = @import("run.zig");
 const Ast = std.zig.Ast;
 const S = []const u8;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const fs = std.fs;
+const mem = std.mem;
+const zig = std.zig;
 
 const none = std.math.maxInt(u32);
 
@@ -23,9 +27,10 @@ const Decl = struct {
     last: u32,
     exported: bool = false,
     public: bool = false,
-    /// Its members can be reached through a value. True for all but the declarations of a file that is only a namespace.
+    /// Its members can be reached through a value. True for all but the declarations of a file that is only a
+    /// namespace.
     open: bool = true,
-    children: std.ArrayList(u32) = .empty,
+    children: ArrayList(u32) = .empty,
 };
 
 const File = struct { path: S, tree: Ast, owner: []u32, root: u32, opened: bool = false };
@@ -49,6 +54,7 @@ const Member = struct {
         pub fn hash(_: Context, m: Member) u64 {
             return std.hash.Wyhash.hash(m.parent, m.name);
         }
+
         pub fn eql(_: Context, x: Member, y: Member) bool {
             return x.parent == y.parent and r.eql(x.name, y.name);
         }
@@ -61,17 +67,17 @@ const Set = std.StringHashMapUnmanaged(void);
 
 pub const Graph = struct {
     a: A,
-    files: std.ArrayList(File) = .empty,
+    files: ArrayList(File) = .empty,
     paths: std.StringHashMapUnmanaged(u32) = .empty,
-    decls: std.ArrayList(Decl) = .empty,
-    named: std.array_hash_map.String(std.ArrayList(u32)) = .empty,
+    decls: ArrayList(Decl) = .empty,
+    named: std.array_hash_map.String(ArrayList(u32)) = .empty,
     within: std.HashMapUnmanaged(Member, u32, Member.Context, 80) = .empty,
     /// What a declaration is another name for, once asked.
     meanings: std.AutoHashMapUnmanaged(u32, Place) = .empty,
     live: []bool = &.{},
     /// What was live before the tests ran.
     product: []const bool = &.{},
-    todo: std.ArrayList(u32) = .empty,
+    todo: ArrayList(u32) = .empty,
     /// Names after a value, and after a module.
     loose: Set = .empty,
     wild: Set = .empty,
@@ -83,7 +89,14 @@ pub const Graph = struct {
         const file: u32 = @intCast(g.files.items.len);
         const root: u32 = @intCast(g.decls.items.len);
         try g.paths.putNoClobber(g.a, path, file);
-        try g.decls.append(g.a, .{ .file = file, .parent = none, .kind = .root, .name = "", .first = 0, .last = @intCast(tree.tokens.len - 1) });
+        try g.decls.append(g.a, .{
+            .file = file,
+            .parent = none,
+            .kind = .root,
+            .name = "",
+            .first = 0,
+            .last = @intCast(tree.tokens.len - 1),
+        });
         try g.members(file, &tree, tree.rootDecls());
         for (0..tree.nodes.len) |i| {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -92,7 +105,7 @@ pub const Graph = struct {
             if (node != .root) try g.members(file, &tree, container.ast.members);
         }
         const mine = g.decls.items[root + 1 ..];
-        std.mem.sort(Decl, mine, {}, struct {
+        mem.sort(Decl, mine, {}, struct {
             fn before(_: void, x: Decl, y: Decl) bool {
                 return if (x.first != y.first) x.first < y.first else x.last > y.last;
             }
@@ -115,7 +128,14 @@ pub const Graph = struct {
 
     fn members(g: *Graph, file: u32, tree: *const Ast, nodes: []const Ast.Node.Index) !void {
         for (nodes) |node| {
-            var d: Decl = .{ .file = file, .parent = none, .kind = .block, .name = "", .first = tree.firstToken(node), .last = tree.lastToken(node) };
+            var d: Decl = .{
+                .file = file,
+                .parent = none,
+                .kind = .block,
+                .name = "",
+                .first = tree.firstToken(node),
+                .last = tree.lastToken(node),
+            };
             const main = tree.nodeMainToken(node);
             switch (tree.nodeTag(node)) {
                 .test_decl => d.kind = .@"test",
@@ -178,10 +198,10 @@ pub const Graph = struct {
     }
 
     fn import(g: *Graph, file: u32, literal: S) !Place {
-        const name = try std.zig.string_literal.parseAlloc(g.a, literal);
+        const name = try zig.string_literal.parseAlloc(g.a, literal);
         for ([_]S{ "std", "builtin", "root" }) |known| if (r.eql(name, known)) return .foreign;
-        if (!std.mem.endsWith(u8, name, ".zig")) return .module;
-        const path = try resolve(g.a, std.fs.path.dirnamePosix(g.files.items[file].path) orelse ".", name);
+        if (!mem.endsWith(u8, name, ".zig")) return .module;
+        const path = try resolve(g.a, fs.path.dirnamePosix(g.files.items[file].path) orelse ".", name);
         return .{ .members = g.files.items[g.paths.get(path) orelse return .foreign].root };
     }
 
@@ -226,7 +246,10 @@ pub const Graph = struct {
         while (t < stop) : (t += 2) switch (place) {
             .foreign, .module => return place,
             .value => return .value,
-            .members => |id| place = try g.meaning(g.child(id, bare(tree.tokenSlice(t + 1))) orelse return .value, depth),
+            .members => |id| place = try g.meaning(
+                g.child(id, bare(tree.tokenSlice(t + 1))) orelse return .value,
+                depth,
+            ),
         };
         return place;
     }
@@ -257,17 +280,22 @@ pub const Graph = struct {
                         .members => |root| {
                             try g.mark(root);
                             const after = tree.tokenTag(t + 4);
-                            if (after != .period and !(d.kind == .variable and after == .semicolon) and !ignored(tree, t)) try g.open(g.decls.items[root].file);
+                            if (after != .period and
+                                !(d.kind == .variable and after == .semicolon) and
+                                !ignored(tree, t))
+                            {
+                                try g.open(g.decls.items[root].file);
+                            }
                         },
                         else => {},
                     }
                 },
                 .string_literal => {
                     if (!reflected(tree, t)) continue;
-                    const text = try std.zig.string_literal.parseAlloc(g.a, tree.tokenSlice(t));
+                    const text = try zig.string_literal.parseAlloc(g.a, tree.tokenSlice(t));
                     // A part of a name means every name that has it.
                     if (next == .plus_plus or tree.tokenTag(t - 1) == .plus_plus) {
-                        for (g.named.keys()) |name| if (std.mem.find(u8, name, text) != null) try g.say(name, true);
+                        for (g.named.keys()) |name| if (mem.find(u8, name, text) != null) try g.say(name, true);
                     } else try g.say(text, true);
                 },
                 .identifier => {
@@ -326,7 +354,7 @@ pub const Graph = struct {
         for (test_roots) |path| try g.begin(path);
         for (g.decls.items, 0..) |d, id| if (d.kind == .@"test") try g.mark(@intCast(id));
         try g.run();
-        var list: std.ArrayList(Found) = .empty;
+        var list: ArrayList(Found) = .empty;
         for (g.decls.items, 0..) |d, id| {
             if (g.product[id] or d.kind != .function and d.kind != .variable or !g.product[d.parent]) continue;
             const f = &g.files.items[d.file];
@@ -354,27 +382,39 @@ pub const Graph = struct {
         for (g.decls.items[f.root].children.items) |c| {
             const x = g.decls.items[c];
             if (x.kind != .@"test") continue;
-            for (x.first..x.last) |t| if (f.tree.tokenTag(@intCast(t)) == .identifier and r.eql(bare(f.tree.tokenSlice(@intCast(t))), d.name)) return true;
+            for (x.first..x.last) |t| {
+                if (f.tree.tokenTag(@intCast(t)) == .identifier and
+                    r.eql(bare(f.tree.tokenSlice(@intCast(t))), d.name))
+                {
+                    return true;
+                }
+            }
         }
         return false;
     }
 };
 
 fn line(tree: *const Ast, token: u32) usize {
-    return 1 + std.mem.countScalar(u8, tree.source[0..tree.tokenStart(token)], '\n');
+    return 1 + mem.countScalar(u8, tree.source[0..tree.tokenStart(token)], '\n');
 }
 
 fn resolve(a: A, dir: S, name: S) !S {
-    return std.fs.path.resolvePosix(a, &.{ dir, name });
+    return fs.path.resolvePosix(a, &.{ dir, name });
 }
 
 fn bare(name: S) S {
-    return if (std.mem.startsWith(u8, name, "@\"")) name[2 .. name.len - 1] else name;
+    return if (mem.startsWith(u8, name, "@\"")) name[2 .. name.len - 1] else name;
 }
 
 /// Members that std calls by name, or the system.
 fn called(name: S) bool {
-    for ([_]S{ "main", "panic", "std_options", "std_options_debug_io", "format", "formatNumber", "hash", "eql", "jsonStringify", "jsonParse", "jsonParseFromValue" }) |known| if (r.eql(name, known)) return true;
+    for ([_]S{
+        "main",          "panic",        "std_options",        "std_options_debug_io",
+        "format",        "formatNumber", "hash",               "eql",
+        "jsonStringify", "jsonParse",    "jsonParseFromValue",
+    }) |known| {
+        if (r.eql(name, known)) return true;
+    }
     return false;
 }
 
@@ -386,7 +426,11 @@ fn ignored(tree: *const Ast, t: u32) bool {
 /// The last token of `@import("x").a.b` or `a.b.c` that starts here.
 fn chainEnd(tree: *const Ast, start: u32) ?u32 {
     var t = start;
-    if (tree.tokenTag(t) == .builtin and r.eql(tree.tokenSlice(t), "@import")) t += 3 else if (tree.tokenTag(t) != .identifier) return null;
+    if (tree.tokenTag(t) == .builtin and r.eql(tree.tokenSlice(t), "@import")) {
+        t += 3;
+    } else if (tree.tokenTag(t) != .identifier) {
+        return null;
+    }
     while (tree.tokenTag(t + 1) == .period and tree.tokenTag(t + 2) == .identifier) t += 2;
     return t;
 }
@@ -399,7 +443,13 @@ fn chainStart(tree: *const Ast, last: u32) ?u32 {
             t -= 2;
             continue;
         }
-        if (t >= 5 and tree.tokenTag(t - 2) == .r_paren and tree.tokenTag(t - 3) == .string_literal and r.eql(tree.tokenSlice(t - 5), "@import")) return t - 5;
+        if (t >= 5 and
+            tree.tokenTag(t - 2) == .r_paren and
+            tree.tokenTag(t - 3) == .string_literal and
+            r.eql(tree.tokenSlice(t - 5), "@import"))
+        {
+            return t - 5;
+        }
         return null;
     }
     return t;
@@ -412,7 +462,8 @@ fn reflected(tree: *const Ast, t: u32) bool {
         i -= 1;
         switch (tree.tokenTag(i)) {
             .semicolon, .l_brace => return false,
-            .builtin => for ([_]S{ "@field", "@hasDecl", "@hasField" }) |name| if (r.eql(tree.tokenSlice(i), name)) return true,
+            .builtin => for ([_]S{ "@field", "@hasDecl", "@hasField" }) |name|
+                if (r.eql(tree.tokenSlice(i), name)) return true,
             else => {},
         }
     }
@@ -427,27 +478,47 @@ pub fn report(d: *r.Dev, dirs: []const S, limit: usize) !void {
     var dir = try std.Io.Dir.cwd().openDir(d.io, d.compiler, .{ .iterate = true });
     defer dir.close(d.io);
     var walk = try dir.walkSelectively(a);
-    var paths: std.ArrayList(S) = .empty;
+    var paths: ArrayList(S) = .empty;
     while (try walk.next(d.io)) |entry| {
-        if (entry.kind == .directory and entry.basename[0] != '.' and !r.eql(entry.basename, "zig-out") and !r.eql(entry.basename, "cases")) try walk.enter(d.io, entry);
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".zig")) try paths.append(a, try a.dupe(u8, entry.path));
+        if (entry.kind == .directory and
+            entry.basename[0] != '.' and
+            !r.eql(entry.basename, "zig-out") and
+            !r.eql(entry.basename, "cases"))
+        {
+            try walk.enter(d.io, entry);
+        }
+        if (entry.kind == .file and mem.endsWith(u8, entry.path, ".zig")) {
+            try paths.append(a, try a.dupe(u8, entry.path));
+        }
     }
-    for (r.sorted(paths.items)) |path| g.add(path, try dir.readFileAllocOptions(d.io, path, a, .unlimited, .of(u8), 0)) catch |err| {
-        try d.note("jank: {s}: {t}\n", .{ path, err });
-        return err;
-    };
-    var roots: std.ArrayList(S) = .empty;
-    var test_roots: std.ArrayList(S) = .empty;
+    for (r.sorted(paths.items)) |path| {
+        g.add(path, try dir.readFileAllocOptions(d.io, path, a, .unlimited, .of(u8), 0)) catch |err| {
+            try d.note("jank: {s}: {t}\n", .{ path, err });
+            return err;
+        };
+    }
+    var roots: ArrayList(S) = .empty;
+    var test_roots: ArrayList(S) = .empty;
     try programs(&g, &roots, &test_roots);
     const found = try g.unused(roots.items, test_roots.items);
     var shown: usize = 0;
     var lines: usize = 0;
-    for (g.files.items) |f| if (!g.product[f.root] and inside(dirs, f.path)) try d.say("no program imports {s}\n", .{f.path});
+    for (g.files.items) |f| {
+        if (!g.product[f.root] and inside(dirs, f.path)) try d.say("no program imports {s}\n", .{f.path});
+    }
     for (found) |x| {
         if (!inside(dirs, x.path)) continue;
         shown += 1;
         lines += x.end + 1 - x.line;
-        if (shown <= limit) try d.say("{s} {s}:{d}-{d} {s}\n", .{ if (x.by_tests) "only tests use" else "nothing uses", x.path, x.line, x.end, x.name });
+        if (shown <= limit) {
+            try d.say("{s} {s}:{d}-{d} {s}\n", .{
+                if (x.by_tests) "only tests use" else "nothing uses",
+                x.path,
+                x.line,
+                x.end,
+                x.name,
+            });
+        }
     }
     try d.say("{d} declarations, {d} lines\n", .{ shown, lines });
 }
@@ -455,30 +526,33 @@ pub fn report(d: *r.Dev, dirs: []const S, limit: usize) !void {
 fn inside(dirs: []const S, path: S) bool {
     if (dirs.len == 0) return true;
     for (dirs) |dir| {
-        const path_of = if (std.mem.startsWith(u8, dir, "compiler/")) dir["compiler/".len..] else dir;
-        if (std.mem.startsWith(u8, path, path_of)) return true;
+        const path_of = if (mem.startsWith(u8, dir, "compiler/")) dir["compiler/".len..] else dir;
+        if (mem.startsWith(u8, path, path_of)) return true;
     }
     return false;
 }
 
 /// Every file outside src/, and each file of src/ that one of them names in a string.
 /// Those whose name says so are roots of tests.
-fn programs(g: *Graph, roots: *std.ArrayList(S), test_roots: *std.ArrayList(S)) !void {
+fn programs(g: *Graph, roots: *ArrayList(S), test_roots: *ArrayList(S)) !void {
     for (g.files.items) |f| {
-        const inner = std.mem.startsWith(u8, f.path, "src/");
+        const inner = mem.startsWith(u8, f.path, "src/");
         if (!inner) try roots.append(g.a, f.path);
         if (inner) {
-            const stem = std.fs.path.stem(f.path);
-            if (std.mem.endsWith(u8, stem, "_tests") or std.mem.endsWith(u8, stem, "_test")) try test_roots.append(g.a, f.path);
+            const stem = fs.path.stem(f.path);
+            if (mem.endsWith(u8, stem, "_tests") or mem.endsWith(u8, stem, "_test")) try test_roots.append(g.a, f.path);
             continue;
         }
         for (0..f.tree.tokens.len) |t| {
             if (f.tree.tokenTag(@intCast(t)) != .string_literal) continue;
-            const text = try std.zig.string_literal.parseAlloc(g.a, f.tree.tokenSlice(@intCast(t)));
-            const at = std.mem.find(u8, text, "src/") orelse continue;
+            const text = try zig.string_literal.parseAlloc(g.a, f.tree.tokenSlice(@intCast(t)));
+            const at = mem.find(u8, text, "src/") orelse continue;
             if (!g.paths.contains(text[at..])) continue;
-            const name = std.fs.path.stem(text);
-            try (if (std.mem.endsWith(u8, name, "_tests") or std.mem.endsWith(u8, name, "_test")) test_roots else roots).append(g.a, text[at..]);
+            const name = fs.path.stem(text);
+            try (if (mem.endsWith(u8, name, "_tests") or mem.endsWith(u8, name, "_test")) test_roots else roots).append(
+                g.a,
+                text[at..],
+            );
         }
     }
 }
@@ -488,13 +562,22 @@ fn expectUnused(files: []const [2][:0]const u8, expected: []const S) !void {
     defer arena.deinit();
     var g: Graph = .{ .a = arena.allocator() };
     for (files) |f| try g.add(f[0], f[1]);
-    var roots: std.ArrayList(S) = .empty;
-    var test_roots: std.ArrayList(S) = .empty;
+    var roots: ArrayList(S) = .empty;
+    var test_roots: ArrayList(S) = .empty;
     try programs(&g, &roots, &test_roots);
     const found = try g.unused(roots.items, test_roots.items);
     for (0..@max(found.len, expected.len)) |i| {
         if (i == found.len) return std.testing.expectEqualStrings(expected[i], "");
-        const text = try g.a.dupe(u8, try std.fmt.allocPrint(g.a, "{s} {s}:{d}-{d} {s}", .{ if (found[i].by_tests) "tests" else "nobody", found[i].path, found[i].line, found[i].end, found[i].name }));
+        const text = try g.a.dupe(
+            u8,
+            try std.fmt.allocPrint(g.a, "{s} {s}:{d}-{d} {s}", .{
+                if (found[i].by_tests) "tests" else "nobody",
+                found[i].path,
+                found[i].line,
+                found[i].end,
+                found[i].name,
+            }),
+        );
         try std.testing.expectEqualStrings(if (i < expected.len) expected[i] else "", text);
     }
 }

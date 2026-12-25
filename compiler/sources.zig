@@ -7,6 +7,18 @@
 const std = @import("std");
 const S = []const u8;
 const Blake3 = std.crypto.hash.Blake3;
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const debug = std.debug;
+const fs = std.fs;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+
+const deploy = "deploy/";
+const ladder = "ladder/";
+const know = "know/";
+const cli = "cli/";
+const main_file = "main.zig";
 
 const Entry = struct {
     name: S,
@@ -22,41 +34,118 @@ const Entry = struct {
     unseen: []const S = &.{},
 };
 const entries = [_]Entry{
-    .{ .name = "names", .writer = "project/library_names.zig", .apart = &.{ "rust/types/", "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/", "rust/layout/", "codegen/", "ir/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
-    .{ .name = "library", .writer = "project/library.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
-    .{ .name = "verdicts", .writer = "project/verdicts.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
-    .{ .name = "instances", .writer = "project/instances.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
-    .{ .name = "probes", .writer = "project/prober.zig", .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{
+        .name = "names",
+        .writer = "project/library_names.zig",
+        .apart = &.{
+            "rust/types/",  "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/",
+            "rust/layout/", "codegen/",    "ir/",        deploy,       ladder,       know,
+            cli,            main_file,
+        },
+    },
+    .{
+        .name = "library",
+        .writer = "project/library.zig",
+        .apart = &.{
+            "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig",
+            "codegen/executable.zig",     "codegen/jit.zig",              "ir/opt/",
+            deploy,                       ladder,                         know,
+            cli,                          main_file,
+        },
+    },
+    .{
+        .name = "verdicts",
+        .writer = "project/verdicts.zig",
+        .apart = &.{
+            "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig",
+            "codegen/executable.zig",     "codegen/jit.zig",              "ir/opt/",
+            deploy,                       ladder,                         know,
+            cli,                          main_file,
+        },
+    },
+    .{
+        .name = "instances",
+        .writer = "project/instances.zig",
+        .apart = &.{
+            "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig",
+            "codegen/executable.zig",     "codegen/jit.zig",              "ir/opt/",
+            deploy,                       ladder,                         know,
+            cli,                          main_file,
+        },
+    },
+    .{
+        .name = "probes",
+        .writer = "project/prober.zig",
+        .apart = &.{ deploy, ladder, know, cli, main_file },
+    },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
-    .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
-    .{ .name = "contracts", .writer = "rust/flow/contracts.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
+    .{
+        .name = "checked",
+        .writer = "rust/body/stored.zig",
+        .apart = &(above_bodies ++ .{"rust/flow/"}),
+        .also = &.{"project/bodies.zig"},
+    },
+    .{
+        .name = "contracts",
+        .writer = "rust/flow/contracts.zig",
+        .apart = &above_bodies,
+        .also = &.{"project/bodies.zig"},
+    },
     .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
-    // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`, and
-    // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
-    // with an `inline for` or linear types, whose crates carry.zig never carries.
-    .{ .name = "code", .writer = "rust/mono/mod.zig", .apart = &.{ "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", "deploy/", "ladder/", "know/", "cli/", "main.zig" }, .leaves = &.{ "rust/flow/stored.zig", "rust/body/stored.zig" }, .unseen = &.{ "rust/flow/mod.zig", "rust/body/mod.zig", "rust/flow/held.zig" }, .also = &.{ "rust/body/written.zig", "ladder/carry.zig", "ladder/code.zig", "ladder/keys.zig", "ladder/items.zig", "ladder/names.zig", "project/shared.zig", "project/verdicts.zig", "project/package.zig", "rust/session.zig", "rust/front.zig" } },
-    .{ .name = "native", .writer = "codegen/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`,
+    // and `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the
+    // bodies with an `inline for` or linear types, whose crates carry.zig never carries.
+    .{
+        .name = "code",
+        .writer = "rust/mono/mod.zig",
+        .apart = &.{
+            "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", deploy,
+            ladder,             know,               cli,                main_file,
+        },
+        .leaves = &.{ "rust/flow/stored.zig", "rust/body/stored.zig" },
+        .unseen = &.{ "rust/flow/mod.zig", "rust/body/mod.zig", "rust/flow/held.zig" },
+        .also = &.{
+            "rust/body/written.zig", "ladder/carry.zig", "ladder/code.zig",    "ladder/keys.zig",
+            "ladder/items.zig",      "ladder/names.zig", "project/shared.zig", "project/verdicts.zig",
+            "project/package.zig",   "rust/session.zig", "rust/front.zig",
+        },
+    },
+    .{
+        .name = "native",
+        .writer = "codegen/native.zig",
+        .apart = &.{
+            "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", deploy,
+            ladder,              know,          cli,           main_file,
+        },
+    },
 };
 
-const above_bodies = [_]S{ "rust/mono/", "rust/code/", "rust/session.zig", "rust/front.zig", "codegen/", "ir/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" };
+const above_bodies = [_]S{
+    "rust/mono/", "rust/code/", "rust/session.zig", "rust/front.zig", "codegen/",
+    "ir/",        "project/",   deploy,             ladder,           know,
+    cli,          main_file,
+};
 
 const File = struct { digest: [32]u8, imports: []const S, errors: []const S };
 
 const Tree = struct {
-    a: std.mem.Allocator,
-    io: std.Io,
-    dir: std.Io.Dir,
+    a: Allocator,
+    io: Io,
+    dir: Io.Dir,
     files: std.StringHashMapUnmanaged(File) = .empty,
 
     fn file(t: *Tree, path: S) !File {
         const slot = try t.files.getOrPut(t.a, path);
         if (!slot.found_existing) {
             const text = t.dir.readFileAllocOptions(t.io, path, t.a, .limited(64 << 20), .of(u8), 0) catch |err| {
-                std.debug.print("sources: src/{s}: {t}\n", .{ path, err });
+                debug.print("sources: src/{s}: {t}\n", .{ path, err });
                 return err;
             };
-            slot.value_ptr.* = if (std.mem.endsWith(u8, path, ".zig")) read(t.a, path, text) catch |err| {
-                std.debug.print("sources: src/{s}: {t}: @src, @cImport or an import without a literal name\n", .{ path, err });
+            slot.value_ptr.* = if (mem.endsWith(u8, path, ".zig")) read(t.a, path, text) catch |err| {
+                debug.print("sources: src/{s}: {t}: @src, @cImport or an import without a literal name\n", .{
+                    path,
+                    err,
+                });
                 return err;
             } else .{ .digest = hash(text), .imports = &.{}, .errors = &.{} };
         }
@@ -82,12 +171,12 @@ const Tree = struct {
 };
 
 fn among(list: []const S, path: S) bool {
-    for (list) |x| if (std.mem.eql(u8, x, path)) return true;
+    for (list) |x| if (mem.eql(u8, x, path)) return true;
     return false;
 }
 
 fn less(_: void, x: S, y: S) bool {
-    return std.mem.lessThan(u8, x, y);
+    return mem.lessThan(u8, x, y);
 }
 
 fn hash(text: S) [32]u8 {
@@ -97,9 +186,9 @@ fn hash(text: S) [32]u8 {
 }
 
 /// The digest of the tokens outside of tests, and the files that they name.
-fn read(a: std.mem.Allocator, path: S, text: [:0]const u8) !File {
-    var imports: std.ArrayList(S) = .empty;
-    var errors: std.ArrayList(S) = .empty;
+fn read(a: Allocator, path: S, text: [:0]const u8) !File {
+    var imports: ArrayList(S) = .empty;
+    var errors: ArrayList(S) = .empty;
     // How far `error.Name` or `error{ Names }` has been read.
     var raised: enum { none, word, dot, set } = .none;
     var h = Blake3.init(.{});
@@ -141,15 +230,15 @@ fn read(a: std.mem.Allocator, path: S, text: [:0]const u8) !File {
             else => if (raised == .set) .set else .none,
         };
         if (token.tag == .builtin) {
-            takes_path = std.mem.eql(u8, word, "@import") or std.mem.eql(u8, word, "@embedFile");
-            if (std.mem.eql(u8, word, "@src") or std.mem.eql(u8, word, "@cImport")) return error.HiddenInput;
+            takes_path = mem.eql(u8, word, "@import") or mem.eql(u8, word, "@embedFile");
+            if (mem.eql(u8, word, "@src") or mem.eql(u8, word, "@cImport")) return error.HiddenInput;
         } else if (takes_path and token.tag != .l_paren) {
             takes_path = false;
             if (token.tag != .string_literal) return error.HiddenInput;
             const name = try std.zig.string_literal.parseAlloc(a, word);
             // A module without a file is Zig's own, whose version and target the key has beside this digest.
-            if (std.mem.findScalar(u8, name, '.') == null) continue;
-            const full = try std.fs.path.resolvePosix(a, &.{ "/", std.fs.path.dirnamePosix(path) orelse "", name });
+            if (mem.findScalar(u8, name, '.') == null) continue;
+            const full = try fs.path.resolvePosix(a, &.{ "/", fs.path.dirnamePosix(path) orelse "", name });
             try imports.append(a, full[1..]);
         }
     }
@@ -162,20 +251,28 @@ fn read(a: std.mem.Allocator, path: S, text: [:0]const u8) !File {
 fn digest(t: *Tree, e: Entry) !?[32]u8 {
     const found = try t.reach(e.writer, e.leaves, e.unseen);
     var bad = false;
-    for (found.keys()) |path| for (e.apart) |x| if (std.mem.startsWith(u8, path, x)) {
-        std.debug.print("sources: \"{s}\" would change with src/{s}, because its writer reaches it: src/{s}", .{ e.name, path, path });
-        var at = path;
-        while (true) {
-            at = found.get(at).?;
-            if (at.len == 0) break;
-            std.debug.print(" < {s}", .{at});
+    for (found.keys()) |path| {
+        for (e.apart) |x| {
+            if (mem.startsWith(u8, path, x)) {
+                debug.print("sources: \"{s}\" would change with src/{s}, because its writer reaches it: src/{s}", .{
+                    e.name,
+                    path,
+                    path,
+                });
+                var at = path;
+                while (true) {
+                    at = found.get(at).?;
+                    if (at.len == 0) break;
+                    debug.print(" < {s}", .{at});
+                }
+                debug.print("\n", .{});
+                bad = true;
+            }
         }
-        std.debug.print("\n", .{});
-        bad = true;
-    };
+    }
     if (bad) return null;
     const paths = try t.a.dupe(S, found.keys());
-    std.mem.sortUnstable(S, paths, {}, less);
+    mem.sortUnstable(S, paths, {}, less);
     var h = Blake3.init(.{});
     for (paths) |path| {
         h.update(path);
@@ -188,23 +285,29 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
     return out;
 }
 
-fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, some: ?[]const S) !void {
-    const project = try std.fs.path.join(a, &.{ packages, "..", "project.bl" });
+fn embedCrate(a: Allocator, io: Io, text: *ArrayList(u8), packages: S, comptime crate: S, some: ?[]const S) !void {
+    const project = try fs.path.join(a, &.{ packages, "..", "project.bl" });
     var why: S = "";
-    const known = @import("src/rust/package/project_file.zig").parse(a, try std.Io.Dir.cwd().readFileAlloc(io, project, a, .limited(1 << 20)), &why) catch |err| {
-        std.debug.print("{s}: {s}\n", .{ project, why });
+    const known = @import("src/rust/package/project_file.zig").parse(
+        a,
+        try Io.Dir.cwd().readFileAlloc(io, project, a, .limited(1 << 20)),
+        &why,
+    ) catch |err| {
+        debug.print("{s}: {s}\n", .{ project, why });
         return err;
     };
-    for (known.older) |older| if (std.mem.eql(u8, older.package, crate)) {
-        std.debug.print("project.bl: {s} is a dependency of each cell, so it cannot be in `older`\n", .{crate});
-        return error.WrongEmbeddedEdition;
-    };
+    for (known.older) |older| {
+        if (mem.eql(u8, older.package, crate)) {
+            debug.print("project.bl: {s} is a dependency of each cell, so it cannot be in `older`\n", .{crate});
+            return error.WrongEmbeddedEdition;
+        }
+    }
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
-    const src = try std.fs.path.join(a, &.{ packages, crate, "src" });
+    const src = try fs.path.join(a, &.{ packages, crate, "src" });
     for (some orelse try modules(a, io, src)) |name| {
-        const path = try std.fs.path.join(a, &.{ src, name });
-        const source: S = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
-            std.debug.print("sources: {s}: {t}\n", .{ path, err });
+        const path = try fs.path.join(a, &.{ src, name });
+        const source: S = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
+            debug.print("sources: {s}: {t}\n", .{ path, err });
             return err;
         };
         try text.print(a, "    .{{ .name = \"{s}\", .text = \"{f}\" }},\n", .{ name, std.zig.fmtString(source) });
@@ -213,17 +316,17 @@ fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packag
 }
 
 /// Every file of a crate but its tests. A cell compiles the whole crate, so one that is left out breaks each cell.
-fn modules(a: std.mem.Allocator, io: std.Io, src: S) ![]const S {
-    var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
+fn modules(a: Allocator, io: Io, src: S) ![]const S {
+    var dir = try Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
     defer dir.close(io);
-    var names: std.ArrayList(S) = .empty;
+    var names: ArrayList(S) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory) return error.NestedModules;
-        if (!std.mem.endsWith(u8, entry.name, ".bl") or std.mem.eql(u8, entry.name, "tests.bl")) continue;
+        if (!mem.endsWith(u8, entry.name, ".bl") or mem.eql(u8, entry.name, "tests.bl")) continue;
         try names.append(a, try a.dupe(u8, entry.name));
     }
-    std.mem.sortUnstable(S, names.items, {}, less);
+    mem.sortUnstable(S, names.items, {}, less);
     return names.items;
 }
 
@@ -231,27 +334,36 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len < 3) return error.Usage;
-    var tree: Tree = .{ .a = a, .io = init.io, .dir = try std.Io.Dir.cwd().openDir(init.io, args[1], .{}) };
+    var tree: Tree = .{ .a = a, .io = init.io, .dir = try Io.Dir.cwd().openDir(init.io, args[1], .{}) };
     defer tree.dir.close(init.io);
-    if (std.mem.eql(u8, args[2], "--list")) {
-        for (entries) |e| if (args.len > 3 and std.mem.eql(u8, e.name, args[3])) {
-            const found = try tree.reach(e.writer, e.leaves, e.unseen);
-            for (found.keys(), found.values()) |path, from| std.debug.print("{s} < {s}\n", .{ path, from });
-            return 0;
-        };
+    if (mem.eql(u8, args[2], "--list")) {
+        for (entries) |e| {
+            if (args.len > 3 and mem.eql(u8, e.name, args[3])) {
+                const found = try tree.reach(e.writer, e.leaves, e.unseen);
+                for (found.keys(), found.values()) |path, from| debug.print("{s} < {s}\n", .{ path, from });
+                return 0;
+            }
+        }
         return error.UnknownEntry;
     }
-    const keep_bounds = args.len == 5 and std.mem.eql(u8, args[4], "--keep-bounds");
+    const keep_bounds = args.len == 5 and mem.eql(u8, args[4], "--keep-bounds");
     if (args.len != 4 and !keep_bounds) return error.Usage;
     _ = try std.SemanticVersion.parse(args[3]);
-    var text: std.ArrayList(u8) = .empty;
+    var text: ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const keep_bounds = {};\n", .{keep_bounds});
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    const packages = try std.fs.path.resolve(a, &.{ args[1], "../../packages" });
+    const packages = try fs.path.resolve(a, &.{ args[1], "../../packages" });
     try @import("catalog.zig").emit(a, init.io, packages, &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
-    try embedCrate(a, init.io, &text, packages, "session", &.{ "live.bl", "rows.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" });
+    try embedCrate(
+        a,
+        init.io,
+        &text,
+        packages,
+        "session",
+        &.{ "live.bl", "rows.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" },
+    );
     try embedCrate(a, init.io, &text, packages, "rows", null);
     try embedCrate(a, init.io, &text, packages, "channel", null);
     try embedCrate(a, init.io, &text, packages, "view", &.{"call.bl"});
@@ -261,21 +373,25 @@ pub fn main(init: std.process.Init) !u8 {
             bad = true;
             continue;
         };
-        try text.print(a, "/// Every error that these files name. Each program numbers its errors in its own way.\npub const {s}_errors = error{{", .{e.name});
+        try text.print(
+            a,
+            "/// Every error that these files name. Each program numbers its errors in its own way.\npub const {s}_errors = error{{",
+            .{e.name},
+        );
         const found = try tree.reach(e.writer, e.leaves, e.unseen);
         var names: std.array_hash_map.String(void) = .empty;
         for (found.keys()) |path| for ((try tree.file(path)).errors) |name| try names.put(a, name, {});
-        std.mem.sortUnstable(S, names.keys(), {}, less);
+        mem.sortUnstable(S, names.keys(), {}, less);
         for (names.keys()) |name| try text.print(a, " {s},", .{name});
         try text.appendSlice(a, " };\n");
         // A differential build must never read or supply an optimized graph or object.
         const key = if (keep_bounds) hash(&("keep-bounds".* ++ d)) else d;
         try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, key });
     }
-    const revision = try digest(&tree, .{ .name = "compiler", .writer = "main.zig", .apart = &.{} }) orelse return 1;
+    const revision = try digest(&tree, .{ .name = "compiler", .writer = main_file, .apart = &.{} }) orelse return 1;
     try text.print(a, "pub const revision = \"{x}\";\n", .{&revision});
     if (bad) return 1;
-    var out = try std.Io.Dir.cwd().createFileAtomic(init.io, args[2], .{ .replace = true });
+    var out = try Io.Dir.cwd().createFileAtomic(init.io, args[2], .{ .replace = true });
     defer out.deinit(init.io);
     try out.file.writeStreamingAll(init.io, text.items);
     // Two builds of one checkout can run at a time.
@@ -289,7 +405,13 @@ test "sources: a leaf counts and what it imports does not" {
     defer arena.deinit();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][2]S{ .{ "a.zig", "const b = @import(\"b.zig\");" }, .{ "b.zig", "const c = @import(\"c.zig\");" }, .{ "c.zig", "" } }) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+    for ([_][2]S{
+        .{ "a.zig", "const b = @import(\"b.zig\");" },
+        .{ "b.zig", "const c = @import(\"c.zig\");" },
+        .{ "c.zig", "" },
+    }) |f| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+    }
     var tree: Tree = .{ .a = arena.allocator(), .io = t.io, .dir = tmp.dir };
     try t.expectEqual(3, (try tree.reach("a.zig", &.{}, &.{})).count());
     const cut = try tree.reach("a.zig", &.{"b.zig"}, &.{});
@@ -315,9 +437,13 @@ test "sources: comments, layout and tests are not part of a digest; everything e
         try t.expectEqualStrings("y/b.zig", got.imports[0]);
     }
     const other = try read(a, "x/a.zig", "const b = @import(\"../y/b.zig\");\nfn f() u8 { return 2; }\n");
-    try t.expect(!std.mem.eql(u8, &plain.digest, &other.digest));
+    try t.expect(!mem.eql(u8, &plain.digest, &other.digest));
     try t.expectError(error.HiddenInput, read(a, "x/a.zig", "const line = @src().line;"));
-    const raised = try read(a, "x/a.zig", "const E = error{ One, Two }; fn g() anyerror!void { if (e == error.Three) return error.Four; const z = .{ .five = e.six }; }");
+    const raised = try read(
+        a,
+        "x/a.zig",
+        "const E = error{ One, Two }; fn g() anyerror!void { if (e == error.Three) return error.Four; const z = .{ .five = e.six }; }",
+    );
     try t.expectEqual(4, raised.errors.len);
     for ([_]S{ "One", "Two", "Three", "Four" }, raised.errors) |want, got| try t.expectEqualStrings(want, got);
     const names = try read(a, "x/a.zig", "const s = @import(\"std\"); const text = @embedFile(\"t.txt\");");

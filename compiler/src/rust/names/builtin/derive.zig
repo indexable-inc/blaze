@@ -9,13 +9,32 @@ const generics = @import("generics.zig");
 const construct = @import("construct.zig");
 const lang = @import("input.zig").lang;
 const Str = []const u8;
+const heap = std.heap;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 const Bytes = std.ArrayList(u8);
 const Def = ids.Def;
-pub const Key = enum { Clone, Copy, PartialEq, Default, Eq, Debug, Hash, Ord, PartialOrd, CoercePointee, ConstParamTy, From, Reborrow, CoerceShared };
+pub const Key = enum {
+    Clone,
+    Copy,
+    PartialEq,
+    Default,
+    Eq,
+    Debug,
+    Hash,
+    Ord,
+    PartialOrd,
+    CoercePointee,
+    ConstParamTy,
+    From,
+    Reborrow,
+    CoerceShared,
+};
 
 fn eq(a: Str, b: Str) bool {
-    return std.mem.eql(u8, a, b);
+    return mem.eql(u8, a, b);
 }
+
 pub fn deferred(name: Str) bool {
     return eq(name, "derive") or eq(name, "derive_const");
 }
@@ -44,7 +63,8 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
         const t = c.ast(at.buffer);
         if (t.tag(at.node) != .attr or c.proc(at) != null or c.macros.refused_attrs.contains(at)) continue;
         const attr = t.as(.attr, at.node);
-        const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.column(d, .place), at);
+        const derived = c.builtins.attributes.derives.get(at) orelse
+            try @import("attributes.zig").settleDerive(c, c.scope(d), c.column(d, .place), at);
         if (derived) |is_const| {
             try list(c, walk, d, at, attr.args, is_const, &copy);
             continue;
@@ -53,17 +73,27 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
         if (path.global == .no and path.segments.len == 2 and c.options.edition.isBlaze()) {
             const words = t.list(path.segments);
             const v = c.view(at.buffer);
-            if (eq(v.word(@backingInt(t.token(words[0]))), "blaze") and eq(v.word(@backingInt(t.token(words[1]))), "intercept")) {
+            if (eq(v.word(@backingInt(t.token(words[0]))), "blaze") and
+                eq(v.word(@backingInt(t.token(words[1]))), "intercept"))
+            {
                 // `attrs.zig` has refused it elsewhere.
                 if (c.column(d, .kind) != .trait) continue;
                 const start = @backingInt(attr.args.start);
-                if (@backingInt(attr.args.end) != start + 3 or v.tokens.tags[start] != .l_paren or v.tokens.tags[start + 1] != .ident) {
+                if (@backingInt(attr.args.end) != start + 3 or
+                    v.tokens.tags[start] != .l_paren or
+                    v.tokens.tags[start + 1] != .ident)
+                {
                     try c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
                     continue;
                 }
                 const builtin = @import("../builtin.zig");
                 const scope = c.scope(d);
-                if (try generics.intercept(c, c.column(d, .place), v.word(start + 1), try builtin.moduleName(c, scope))) |source| {
+                if (try generics.intercept(
+                    c,
+                    c.column(d, .place),
+                    v.word(start + 1),
+                    try builtin.moduleName(c, scope),
+                )) |source| {
                     // The signatures are copied from the trait. Reparse them
                     // with their own receiver and parameter modes.
                     try walk.derived(scope, at, try builtin.generatedAt(c.work, v, v.origin(start), source));
@@ -90,7 +120,9 @@ const Named = struct {
     fn init(v: tt.View, args: tree.Range) error{InvalidDerive}!Named {
         const start = @backingInt(args.start);
         const end = @backingInt(args.end);
-        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate(start) != end - 1) return error.InvalidDerive;
+        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate(start) != end - 1) {
+            return error.InvalidDerive;
+        }
         return .{ .v = v, .i = start + 1, .end = end - 1 };
     }
 
@@ -123,14 +155,23 @@ const Named = struct {
         n.i += 1;
         const collect = @import("../collect.zig");
         const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
-        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse {
+        const r = collect.markedPath(
+            c,
+            scope,
+            site,
+            .attribute,
+            n.segments.items,
+            if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope,
+        ) orelse {
             // A helper probes before imports settle. Only the final list can search.
-            if (settled) |at| if (c.options.edition == .blaze2027 and !global and !collect.opaqueMark(c, site)) {
-                if (try c.foundMacro(scope, n.segments.items, at, .attribute)) |res| {
-                    if (res == .err) return .{ .tok = tok, .found = null, .reported = true };
-                    return .{ .tok = tok, .found = res.def };
+            if (settled) |at| {
+                if (c.options.edition == .blaze2027 and !global and !collect.opaqueMark(c, site)) {
+                    if (try c.foundMacro(scope, n.segments.items, at, .attribute)) |res| {
+                        if (res == .err) return .{ .tok = tok, .found = null, .reported = true };
+                        return .{ .tok = tok, .found = res.def };
+                    }
                 }
-            };
+            }
             return .{ .tok = tok, .found = null };
         };
         return .{ .tok = tok, .found = if (r.res == .def and r.unresolved == 0) r.res.def else null };
@@ -199,11 +240,23 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
                 const path = tree_at.as(.path, tree_at.as(.attr, pending.node).path);
                 const segments_at = tree_at.list(path.segments);
                 const label = c.view(pending.buffer).word(@backingInt(tree_at.token(segments_at[segments_at.len - 1])));
-                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: awaiting outer attribute {s}", .{ name, label }));
+                try c.fault(
+                    at,
+                    .gap,
+                    try std.fmt.allocPrint(c.a, "{s}: awaiting outer attribute {s}", .{ name, label }),
+                );
             } else try c.fault(at, .invalid_attribute, "derive on foreign type");
             continue;
         }
-        const result = derive(c, x.home, d, name, @import("../builtin.zig").generatedOrigin(v, tok), is_const, copy.*) catch |err| {
+        const result = derive(
+            c,
+            x.home,
+            d,
+            name,
+            @import("../builtin.zig").generatedOrigin(v, tok),
+            is_const,
+            copy.*,
+        ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
             continue;
@@ -213,9 +266,12 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
 }
 
 fn diagnostic(h: *const Crate, name: Str) ?Def {
-    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), name) and h.column(item.def, .kind) == .trait) return item.def;
+    for (h.diagnosticItems()) |item| {
+        if (eq(h.text(item.name), name) and h.column(item.def, .kind) == .trait) return item.def;
+    }
     return null;
 }
+
 fn required(h: *const Crate, d: Def) !Def {
     const p = h.column(d, .place);
     const t = h.ast(p.buffer);
@@ -227,6 +283,7 @@ fn required(h: *const Crate, d: Def) !Def {
     }
     return error.MissingDeriveMethod;
 }
+
 fn packedRepr(c: *const Crate, d: Def) bool {
     for (c.attrs(d)) |at| {
         const t = c.ast(at.buffer);
@@ -251,17 +308,23 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         inline .item_struct, .item_enum, .item_union => |x| x.generics,
         else => return error.InvalidDeriveTarget,
     };
-    if (key == .From or key == .Reborrow or key == .CoerceShared) return @import("extra.zig").expand(c, h, d, name, origin, is_const);
+    if (key == .From or key == .Reborrow or key == .CoerceShared) {
+        return @import("extra.zig").expand(c, h, d, name, origin, is_const);
+    }
     if (key == .CoercePointee) {
         if (is_const) return error.ConstPointee;
         return generics.pointee(c, h, d, p, g, origin);
     }
-    const trait = (if (key == .ConstParamTy) lang(c, h, "const_param_ty") else diagnostic(h, name)) orelse return error.MissingDeriveTrait;
+    const trait = (if (key == .ConstParamTy) lang(c, h, "const_param_ty") else diagnostic(h, name)) orelse
+        return error.MissingDeriveTrait;
     const equality = if (key == .ConstParamTy) diagnostic(h, "Eq") orelse return error.MissingEquality else Def.none;
     const union_clone = t.tag(p.node) == .item_union and key == .Clone;
     const is_packed = union_clone or (packedRepr(c, d) and key != .Default and key != .Copy);
     const copy = if (is_packed) lang(c, h, "copy") orelse return error.MissingPackedCopy else Def.none;
-    const marker = if (key == .PartialEq) lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker else Def.none;
+    const marker = if (key == .PartialEq)
+        lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker
+    else
+        Def.none;
     var spans: construct.SourceMap = .empty;
     var out: Bytes = .empty;
     // `Crate.source` copies what it gives.
@@ -270,8 +333,18 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     for (0..@as(usize, if (marker == Def.none) 1 else 2)) |i| {
         const structural = marker != Def.none and i == 0;
         const constant = is_const and !structural;
-        try out.appendSlice(a, if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl");
-        const bound: Str = if (key == .Default and t.tag(p.node) == .item_enum) "" else if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait";
+        try out.appendSlice(
+            a,
+            if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl",
+        );
+        const bound: Str = if (key == .Default and t.tag(p.node) == .item_enum)
+            ""
+        else if (key == .ConstParamTy)
+            "__Equality+__Trait"
+        else if (constant)
+            "[const] __Trait"
+        else
+            "__Trait";
         const packed_bound: ?Str = if (!structural and is_packed) "__Packed" else null;
         try generics.write(c, p, g, &out, bound, packed_bound);
         try out.appendSlice(a, if (structural) " __Structural for " else " __Trait for ");
@@ -304,12 +377,22 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
                 try out.appendSlice(a, check);
                 try construct.write(c, p, &out, &spans, .check, is_packed, fun);
                 try out.appendSlice(a, "}*self");
-            } else try construct.write(c, p, &out, &spans, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
+            } else try construct.write(
+                c,
+                p,
+                &out,
+                &spans,
+                if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default,
+                is_packed,
+                fun,
+            );
             try out.appendSlice(a, "}");
         },
         .Eq => {
             method = for (h.diagnosticItems()) |item| {
-                if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.column(item.def, .parent) == trait) break item.def;
+                if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.column(item.def, .parent) == trait) {
+                    break item.def;
+                }
             } else return error.MissingEqualityCheck;
             const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}(&self){{{s}", .{ fun, check });
@@ -321,7 +404,15 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             helpers = try formatting(c, h, method);
             const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
-            try construct.writeDebug(c, p, &out, &spans, is_packed, h.text(h.column(helpers.record, .name)), h.text(h.column(helpers.tuple, .name)));
+            try construct.writeDebug(
+                c,
+                p,
+                &out,
+                &spans,
+                is_packed,
+                h.text(h.column(helpers.record, .name)),
+                h.text(h.column(helpers.tuple, .name)),
+            );
             try out.append(a, '}');
         },
         .Hash => {
@@ -373,12 +464,40 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
-        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) try discriminant(c, h) else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == zs) lang(c, h, "sized") orelse return error.MissingSized else continue;
+        const def = if (s == ts)
+            (if (v.tokens.tags[i + 1] == .colon_colon) method else trait)
+        else if (s == es)
+            equality
+        else if (s == ps)
+            copy
+        else if (s == ms)
+            marker
+        else if (s == hs)
+            state
+        else if (s == os)
+            ordering
+        else if (s == qs)
+            option
+        else if (s == ds)
+            try discriminant(c, h)
+        else if (s == fs)
+            helpers.receiver
+        else if (s == rs)
+            helpers.result
+        else if (s == zs)
+            lang(c, h, "sized") orelse return error.MissingSized
+        else
+            continue;
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
     if (copied.len != 0) return error.InvalidDeriveSpan;
-    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
+    return .{
+        .tags = v.tokens.tags,
+        .text = v.tokens.text,
+        .origin = .{ .loose = origins },
+        .edition = origin.edition,
+    };
 }
 
 fn stateBound(h: *const Crate, method: Def) !Def {
@@ -395,7 +514,8 @@ fn stateBound(h: *const Crate, method: Def) !Def {
     var buf: [16]ids.Symbol = undefined;
     if (q.segments.len == 0 or q.segments.len > buf.len) return error.HashState;
     const seg = h.segments(.{ .buffer = p.buffer, .node = path }, &buf);
-    const r = h.table.resolve(h.scope(method), .types, seg, h.start(.{ .buffer = p.buffer, .node = path })) orelse return error.HashState;
+    const r = h.table.resolve(h.scope(method), .types, seg, h.start(.{ .buffer = p.buffer, .node = path })) orelse
+        return error.HashState;
     if (r.unresolved != 0 or r.res != .def) return error.HashState;
     return r.res.def;
 }
@@ -421,7 +541,7 @@ fn discriminant(c: *Crate, h: *const Crate) !Def {
 
 test "rust.builtin ten field expansion" {
     const fixture = struct {
-        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+        fn read(_: Allocator, _: Str) anyerror!Str {
             return
             \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
             \\#[lang="sized"] trait Size {}
@@ -430,13 +550,20 @@ test "rust.builtin ten field expansion" {
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    var c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    var c = try @import("../crate.zig").build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
     // A finished crate has none.
     c.work = a;
     const d = (c.lookup(c.table.root, .types, try c.intern("Record")) orelse return error.MissingRecord).def;
@@ -445,20 +572,26 @@ test "rust.builtin ten field expansion" {
     const fast = @import("builtin").mode == .fast;
     const n = if (fast) 4096 else 1;
     const warm = try derive(&c, &c, d, "Clone", origin, false, false);
-    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text.all, try c.intern("dup")) - 1);
+    try t.expectEqual(10, mem.countScalar(ids.Symbol, warm.text.all, try c.intern("dup")) - 1);
     // A type that is Copy is read in one piece. Its fields are only checked, as they are not const in a const impl.
     const whole = try derive(&c, &c, d, "Clone", origin, true, true);
-    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("dup")));
-    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("__is")));
+    try t.expectEqual(1, mem.countScalar(ids.Symbol, whole.text.all, try c.intern("dup")));
+    try t.expectEqual(11, mem.countScalar(ids.Symbol, whole.text.all, try c.intern("__is")));
     const start = now();
     for (0..n) |_| {
         const tokens = try derive(&c, &c, d, "Clone", origin, false, false);
-        std.mem.doNotOptimizeAway(tokens);
+        mem.doNotOptimizeAway(tokens);
     }
     if (fast) std.debug.print("ten fields: {d} ns per token expansion\n", .{(now() - start) / n});
 }
 
-pub const Helpers = struct { method: Def = Def.none, receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
+pub const Helpers = struct {
+    method: Def = Def.none,
+    receiver: Def = Def.none,
+    result: Def = Def.none,
+    record: Def = Def.none,
+    tuple: Def = Def.none,
+};
 
 pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
     const t = h.ast(p.buffer);
@@ -471,7 +604,8 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
     const q = t.as(.path, n);
     if (q.segments.len != 1 or q.qself != .none) return null;
     const sym = h.symbol(p, t.token(t.list(q.segments)[0]));
-    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, h.start(.{ .buffer = p.buffer, .node = n })) orelse return null;
+    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, h.start(.{ .buffer = p.buffer, .node = n })) orelse
+        return null;
     return if (r.res == .def and r.unresolved == 0) r.res.def else null;
 }
 
@@ -537,7 +671,7 @@ pub fn formatterHelpers(h: *const Crate, method: Def) !Helpers {
 test "rust.builtin foreign block derives wait for the outer attribute output" {
     const names = @import("../crate.zig");
     const fixture = struct {
-        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+        fn read(_: Allocator, _: Str) anyerror!Str {
             return
             \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
             \\#[rustc_builtin_macro(Clone)] pub macro CopyValue($t:item){}
@@ -546,13 +680,20 @@ test "rust.builtin foreign block derives wait for the outer attribute output" {
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    var options: names.Options = .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 };
+    var options: names.Options = .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    };
     var before = try names.build(a, options);
     try t.expectEqual(2, before.faults().len);
     try t.expectEqualStrings("Clone: awaiting outer attribute transform", before.faults()[1].text);
@@ -562,18 +703,18 @@ test "rust.builtin foreign block derives wait for the outer attribute output" {
     options.outputs = &.{.{ .call = call, .tokens = out.tokens }};
     const after = try names.build(a, options);
     try t.expectEqual(0, after.faults().len);
-    try t.expectEqual(1, std.mem.countScalar(@import("../defs.zig").Kind, after.rows.items(.kind), .impl));
+    try t.expectEqual(1, mem.countScalar(@import("../defs.zig").Kind, after.rows.items(.kind), .impl));
 }
 
 test "rust.builtin 3293 supplied derives allow intervening helpers without replacing the item" {
     const names = @import("../crate.zig");
     const fixture = struct {
-        fn read(_: std.mem.Allocator, source: Str) anyerror!Str {
+        fn read(_: Allocator, source: Str) anyerror!Str {
             return source;
         }
     };
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(tt.Symbols);
@@ -587,7 +728,14 @@ test "rust.builtin 3293 supplied derives allow intervening helpers without repla
         .{ "#[derive(a::First)] #[other] #[derive(b::Second)] pub struct S;", 1 },
         .{ "#[derive(a::First)] #[label] #[derive(b::Second)] pub struct S; #[label] struct T;", 1 },
     }) |case| {
-        var options: names.Options = .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2024 };
+        var options: names.Options = .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "sample",
+            .file = case[0],
+            .read = fixture.read,
+            .edition = .rust2024,
+        };
         const before = try names.build(a, options);
         const target = before.lookup(before.table.root, .types, try syms.intern("S")).?.def;
         const attrs = before.attrs(target);
@@ -597,17 +745,25 @@ test "rust.builtin 3293 supplied derives allow intervening helpers without repla
         };
         const after = try names.build(a, options);
         try t.expectEqual(case[1], after.faults().len);
-        for ([_]Str{ "Left", "S", "Right" }) |key| try t.expect(after.lookup(after.table.root, .types, try syms.intern(key)) != null);
+        for ([_]Str{ "Left", "S", "Right" }) |key| {
+            try t.expect(after.lookup(after.table.root, .types, try syms.intern(key)) != null);
+        }
     }
 }
 
 test "rust.builtin every derive keeps Rust method and pattern syntax on holders and values" {
     const fixture = struct {
-        /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two crates.
-        fn read(a: std.mem.Allocator, file: Str) !Str {
+        /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two
+        /// crates.
+        fn read(a: Allocator, file: Str) !Str {
             var out: Bytes = .empty;
-            if (std.mem.eql(u8, file, "macros.rs")) try out.appendSlice(a, "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;");
-            if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
+            if (mem.eql(u8, file, "macros.rs")) {
+                try out.appendSlice(
+                    a,
+                    "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;",
+                );
+            }
+            if (!mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
                 \\#[lang="sized"] pub trait Size {}
                 \\#[lang="unsize"] pub trait Widen<T:?Size> {}
                 \\#[lang="coerce_pointee_validated"] pub trait Validated {}
@@ -637,26 +793,38 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
                 \\    pub fn record(x:&Self,s:&str,n:&[&str],xs:&[&dyn Show])->Result {Result}
                 \\}
             );
-            if (!std.mem.eql(u8, file, "items.rs")) {
+            if (!mem.eql(u8, file, "items.rs")) {
                 inline for (comptime std.enums.values(Key)) |key| {
                     const name = @tagName(key);
-                    try out.print(a, "#[rustc_builtin_macro({s}{s})] pub macro D{s}($t:item){{}}", .{ name, if (key == .CoerceShared) ",attributes(coerce_shared)" else "", name });
+                    try out.print(a, "#[rustc_builtin_macro({s}{s})] pub macro D{s}($t:item){{}}", .{
+                        name,
+                        if (key == .CoerceShared) ",attributes(coerce_shared)" else "",
+                        name,
+                    });
                 }
             }
-            if (std.mem.eql(u8, file, "macros.rs")) return out.items;
-            const derives = "#[derive(DClone,DCopy,DPartialEq,DEq,DDefault,DOrd,DPartialOrd,DHash,DDebug,DConstParamTy,DFrom,DReborrow,DCoerceShared)] #[coerce_shared(Target<u8>)]";
-            if (std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a, "use core::*; ");
-            try out.appendSlice(a, "struct Target<T>(T);" ++ derives ++ "struct Value(u8);" ++ derives ++ "struct Holder(&str);" ++
-                \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ptr<T:?Size>(*const T);
-                \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ref<T:?Size>(&T);
-                \\#[derive(DClone)] enum Choice { Text { data: &str } }
+            if (mem.eql(u8, file, "macros.rs")) return out.items;
+            const derives =
+                "#[derive(DClone,DCopy,DPartialEq,DEq,DDefault,DOrd,DPartialOrd,DHash,DDebug,DConstParamTy,DFrom,DReborrow,DCoerceShared)] #[coerce_shared(Target<u8>)]";
+            if (mem.eql(u8, file, "items.rs")) try out.appendSlice(a, "use core::*; ");
+            try out.appendSlice(
+                a,
+                "struct Target<T>(T);" ++ derives ++ "struct Value(u8);" ++ derives ++ "struct Holder(&str);" ++
+                    \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ptr<T:?Size>(*const T);
+                    \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ref<T:?Size>(&T);
+                    \\#[derive(DClone)] enum Choice { Text { data: &str } }
+                ,
             );
-            return @import("../../syntax/spelled.zig").spelled(a, if (std.mem.eql(u8, file, "items.rs")) .blaze2027 else .rust2024, out.items);
+            return @import("../../syntax/spelled.zig").spelled(
+                a,
+                if (mem.eql(u8, file, "items.rs")) .blaze2027 else .rust2024,
+                out.items,
+            );
         }
     };
     const t = std.testing;
     for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |edition| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(tt.Symbols);
@@ -664,8 +832,24 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         defer syms.deinit();
         const build = @import("../crate.zig").build;
         const apart = edition == .blaze2027;
-        const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{}, .libraries = if (apart) &.{&macros} else &.{} });
+        const macros = try build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "core",
+            .file = "macros.rs",
+            .read = fixture.read,
+            .edition = .rust2024,
+        });
+        const c = try build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "sample",
+            .file = if (apart) "items.rs" else "lib.rs",
+            .read = fixture.read,
+            .edition = edition,
+            .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{},
+            .libraries = if (apart) &.{&macros} else &.{},
+        });
         for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;
@@ -677,7 +861,9 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
             const tokens = c.view(p.buffer).tokens;
             for (tokens.tags, 0..) |tag, i| {
                 if (tag == .kw_match) matched = true;
-                if (tag == .kw_impl or tag == .kw_fn or tag == .kw_match) try t.expectEqual(expected, tokens.editionAt(@intCast(i)));
+                if (tag == .kw_impl or tag == .kw_fn or tag == .kw_match) {
+                    try t.expectEqual(expected, tokens.editionAt(@intCast(i)));
+                }
             }
             const tr = c.ast(p.buffer);
             const impl = tr.as(.item_impl, p.node);

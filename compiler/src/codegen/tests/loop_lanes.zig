@@ -8,7 +8,9 @@ const loops = testing.random_loops;
 
 test "machine code does in lanes what random loops do turn by turn" {
     const x86 = builtin.cpu.arch == .x86_64;
-    if (!(if (x86) builtin.os.tag == .linux or builtin.os.tag.isDarwin() else @import("../jit.zig").arm_host)) return error.SkipZigTest;
+    if (!(if (x86) builtin.os.tag == .linux or builtin.os.tag.isDarwin() else @import("../jit.zig").arm_host)) {
+        return error.SkipZigTest;
+    }
     if (x86 and !@import("../x86_64.zig").VECTOR_VALUES) return error.SkipZigTest;
     const a = std.testing.allocator;
     const number = try ssa.testing.random.number("BLAZE_RANDOM_SEEDS") orelse 300;
@@ -24,7 +26,10 @@ test "machine code does in lanes what random loops do turn by turn" {
         made += 1;
         // Half of them as the emitter wrote them, and half as the other passes leave them.
         if (seed % 2 == 0) _ = try @import("../../ir/opt.zig").optimizeModule(a, &m);
-        var code = if (x86) try @import("../x86_64.zig").compileModule(a, &m, .native) else try @import("../aarch64.zig").compileModule(a, &m, .native, .native());
+        var code = if (x86)
+            try @import("../x86_64.zig").compileModule(a, &m, .native)
+        else
+            try @import("../aarch64.zig").compileModule(a, &m, .native, .native());
         defer code.deinit(a);
         var image = try JitArena.load(a, &code);
         defer image.deinit();

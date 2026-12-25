@@ -34,9 +34,9 @@ pub const Above = struct {
 
     pub fn keeps(above: Above, kind: query.Stored.Kind, from: *const anyopaque) bool {
         return above.bodies or switch (kind) {
-            .checked => @as(*const @import("../rust/body/stored.zig").Checked, @ptrCast(@alignCast(from))).* != .body,
+            .checked => @as(*const bodies.Checked, @ptrCast(@alignCast(from))).* != .body,
             .contracts => false,
-            .graph => @as(*const @import("../rust/flow/stored.zig").Graph, @ptrCast(@alignCast(from))).* != .family,
+            .graph => @as(*const graphs.Graph, @ptrCast(@alignCast(from))).* != .family,
         };
     }
 
@@ -48,13 +48,13 @@ pub const Above = struct {
     pub fn stored(_: Above, w: anytype, kind: query.Stored.Kind, from: *const anyopaque) !usize {
         return switch (kind) {
             inline else => |k| w.place(switch (k) {
-                .checked => @import("../rust/body/stored.zig").Checked,
+                .checked => bodies.Checked,
                 .contracts => @import("../rust/flow/contracts.zig").Answer,
-                .graph => @import("../rust/flow/stored.zig").Graph,
+                .graph => graphs.Graph,
             }, @as([*]const switch (k) {
-                .checked => @import("../rust/body/stored.zig").Checked,
+                .checked => bodies.Checked,
                 .contracts => @import("../rust/flow/contracts.zig").Answer,
-                .graph => @import("../rust/flow/stored.zig").Graph,
+                .graph => graphs.Graph,
             }, @ptrCast(@alignCast(from)))[0..1]),
         };
     }
@@ -63,7 +63,9 @@ pub const Above = struct {
 /// `Above` finds these behind `*anyopaque`, and they hold squeezed bytes.
 const bodies = @import("../rust/body/stored.zig");
 const graphs = @import("../rust/flow/stored.zig");
-pub const shaped: u64 = @import("../fast/shape.zig").all(&(bodies.Checked.Kept.squeezed ++ graphs.Family.squeezed ++ .{ Root, bodies.Checked, graphs.Graph, @import("../rust/mono/record.zig").Store }));
+pub const shaped: u64 = @import("../fast/shape.zig").all(&(bodies.Checked.Kept.squeezed ++
+    graphs.Family.squeezed ++
+    .{ Root, bodies.Checked, graphs.Graph, @import("../rust/mono/record.zig").Store }));
 
 /// Where the answers on `below` lie. They point into it, so its bytes are part of their key.
 pub fn placeOf(names_place: Place, below: library_names.Image) Place {
@@ -126,7 +128,11 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         \\pub static WORD: &str = "a word of the library";
         \\
     ;
-    const programs = [_]S{ "base::guarded(1)", "base::twice(&base::Square(base::STEP))", "{ let s = base::Square(3); let _w = base::WORD; base::Shape::area(&s) + base::guarded(5) }" };
+    const programs = [_]S{
+        "base::guarded(1)",
+        "base::twice(&base::Square(base::STEP))",
+        "{ let s = base::Square(3); let _w = base::WORD; base::Shape::area(&s) + base::guarded(5) }",
+    };
     const Run = struct { code: S, mapped: bool, bodies: u32, instances: usize, refused: ?anyerror };
     const run = struct {
         fn run(mem: A, root: S, lib: S, program: S) !Run {
@@ -134,28 +140,68 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const Maker = struct {
                 a: A,
                 lib: S,
+
                 pub fn read(m: @This(), memory: A) !library_names.Read {
                     var made = try @import("../rust/front.zig").Names.init(memory, &.{});
                     const before = files.enter(.{ .io = t.io, .roots = &.{m.lib} });
                     defer _ = files.enter(before);
-                    _ = try made.add(.{ .id = @fromBackingInt(0), .symbols = made.symbols, .edition = .rust2024, .name = "base", .file = try std.fs.path.join(memory, &.{ m.lib, "lib.rs" }), .read = files.Reader.read });
+                    _ = try made.add(.{
+                        .id = @fromBackingInt(0),
+                        .symbols = made.symbols,
+                        .edition = .rust2024,
+                        .name = "base",
+                        .file = try std.fs.path.join(memory, &.{ m.lib, "lib.rs" }),
+                        .read = files.Reader.read,
+                    });
                     return .{ .front = made, .plan = null };
                 }
+
                 pub fn current(_: @This(), _: @import("replay.zig").Uses) !bool {
                     return true;
                 }
             };
             var l: Library = try .on(mem, mem, place, Maker{ .a = mem, .lib = lib }, 1);
-            var out: Run = .{ .code = "", .mapped = l.image != null, .bodies = 0, .instances = 0, .refused = l.refused };
+            var out: Run = .{
+                .code = "",
+                .mapped = l.image != null,
+                .bodies = 0,
+                .instances = 0,
+                .refused = l.refused,
+            };
             defer l.close();
             var front = try l.program(mem, std.testing.allocator);
             defer front.lane.deinit();
-            var product: mono.Product = .{ .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention() };
+            var product: mono.Product = .{
+                .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention(),
+            };
             errdefer std.debug.print("{s}: {?s}\n", .{ program, product.fault });
-            const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });
-            try compile.onTop(mem, &front, text, null, &product, .rust2024, &.{.{ .name = "base", .crate = l.front.crates.items[0] }});
+            const text = try std.mem.concat(
+                mem,
+                u8,
+                &.{
+                    "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ",
+                    program,
+                    " }",
+                },
+            );
+            try compile.onTop(
+                mem,
+                &front,
+                text,
+                null,
+                &product,
+                .rust2024,
+                &.{.{ .name = "base", .crate = l.front.crates.items[0] }},
+            );
             var hits: usize = 0;
-            const made = try @import("../codegen/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
+            const made = try @import("../codegen/native.zig").compile(
+                mem,
+                t.io,
+                root,
+                .aarch64_macos,
+                &product.module,
+                &hits,
+            );
             const file = try std.fs.path.join(mem, &.{ root, "program" });
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);
@@ -181,54 +227,65 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         try t.expect(!c.mapped and c.bodies != 0 and c.instances != 0);
     }
     // The image of the last one lacks bodies that the others need. After each its image has them.
-    for (0..2) |round| for (programs, cold, 0..) |p, c, i| {
-        const again = try run(a, home, dir, p);
-        try t.expect(again.mapped);
-        if (round == 1 or i == 2) try t.expectEqual(0, again.instances);
-        if (round == 1 or i == 2) try t.expectEqual(0, again.bodies);
-        try t.expectEqualSlices(u8, c.code, again.code);
-    };
+    for (0..2) |round| {
+        for (programs, cold, 0..) |p, c, i| {
+            const again = try run(a, home, dir, p);
+            try t.expect(again.mapped);
+            if (round == 1 or i == 2) try t.expectEqual(0, again.instances);
+            if (round == 1 or i == 2) try t.expectEqual(0, again.bodies);
+            try t.expectEqualSlices(u8, c.code, again.code);
+        }
+    }
     // An image that is cut short or has a wrong byte is named, and the next one is whole.
     const place: Place = try .of(a, io, home, dir, .own, "");
-    for ([_]@FieldType(Place, "kind"){ .names, .library }) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
-        const store = try place.open();
-        defer store.close(io);
-        const lower = (try place.map(library_names.Image, a)).?;
-        const at = switch (kind) {
-            .names => place,
-            .library => placeOf(place, lower),
-            .below, .dependencies, .program => unreachable,
-        };
-        const lower_sum = lower.identity();
-        lower.close();
-        var buf: Place.Name = .{};
-        const name = at.name(&buf);
-        const whole = try store.readFileAlloc(io, name, a, .unlimited);
-        if (damage == .byte) whole[whole.len / 2] ^= 1;
-        try store.writeFile(io, .{ .sub_path = name, .data = whole[0..switch (damage) {
-            .half => whole.len / 2,
-            .page => whole.len - std.heap.page_size_max,
-            .byte => whole.len,
-        }] });
-        const torn = try run(a, home, dir, programs[0]);
-        try t.expectEqual(error.TornImage, torn.refused.?);
-        try t.expectEqualSlices(u8, cold[0].code, torn.code);
-        // Answers point into the file of names. They serve again if it was made again with the same bytes, and only then.
-        const other = kind == .library or lower_sum != blk: {
-            const now = (try place.map(library_names.Image, a)).?;
-            defer now.close();
-            break :blk now.identity();
-        };
-        try t.expectEqual(other, !torn.mapped);
-        try t.expect((try run(a, home, dir, programs[0])).mapped);
-    };
+    for ([_]@FieldType(Place, "kind"){ .names, .library }) |kind| {
+        for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
+            const store = try place.open();
+            defer store.close(io);
+            const lower = (try place.map(library_names.Image, a)).?;
+            const at = switch (kind) {
+                .names => place,
+                .library => placeOf(place, lower),
+                .below, .dependencies, .program => unreachable,
+            };
+            const lower_sum = lower.identity();
+            lower.close();
+            var buf: Place.Name = .{};
+            const name = at.name(&buf);
+            const whole = try store.readFileAlloc(io, name, a, .unlimited);
+            if (damage == .byte) whole[whole.len / 2] ^= 1;
+            try store.writeFile(io, .{ .sub_path = name, .data = whole[0..switch (damage) {
+                .half => whole.len / 2,
+                .page => whole.len - std.heap.page_size_max,
+                .byte => whole.len,
+            }] });
+            const torn = try run(a, home, dir, programs[0]);
+            try t.expectEqual(error.TornImage, torn.refused.?);
+            try t.expectEqualSlices(u8, cold[0].code, torn.code);
+            // Answers point into the file of names. They serve again if it was made again with the same bytes, and only
+            // then.
+            const other = kind == .library or lower_sum != blk: {
+                const now = (try place.map(library_names.Image, a)).?;
+                defer now.close();
+                break :blk now.identity();
+            };
+            try t.expectEqual(other, !torn.mapped);
+            try t.expect((try run(a, home, dir, programs[0])).mapped);
+        }
+    }
     // An item of the same length changes.
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/lib.rs", .data = try std.mem.replaceOwned(u8, a, source, "STEP: i32 = 2", "STEP: i32 = 3") });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/lib.rs",
+        .data = try std.mem.replaceOwned(u8, a, source, "STEP: i32 = 2", "STEP: i32 = 3"),
+    });
     const changed = try run(a, home, dir, programs[0]);
     try t.expect(!changed.mapped and changed.refused == null);
     try t.expect(!std.mem.eql(u8, cold[0].code, changed.code));
     // Only a name changes, and a program finds the new one.
-    try tmp.dir.writeFile(io, .{ .sub_path = "lib/lib.rs", .data = try std.mem.replaceOwned(u8, a, source, "guarded", "watched") });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib/lib.rs",
+        .data = try std.mem.replaceOwned(u8, a, source, "guarded", "watched"),
+    });
     const renamed = try run(a, home, dir, "base::watched(1)");
     try t.expect(!renamed.mapped and renamed.refused == null);
 }

@@ -1,12 +1,13 @@
-//! Whether a function whose lives were split still does the same. The check of the allocation compares the places with the
-//! function that is compiled, so it cannot see that a split gave a read the wrong name.
+//! Whether a function whose lives were split still does the same. The check of the allocation compares the places with
+//! the function that is compiled, so it cannot see that a split gave a read the wrong name.
 //!
-//! Every instruction must be the old one, once each name is replaced by the old value behind it. Every new instruction is
-//! a copy or a phi of one old value. And what is read is made on every way before.
+//! Every instruction must be the old one, once each name is replaced by the old value behind it. Every new instruction
+//! is a copy or a phi of one old value. And what is read is made on every way before.
 //!
-//! That is enough. Say a new name of `v` is made in block `b`, and read at `p`. `b` dominates `p`, and `v` is made before
-//! `b` on every way. Were there a way from the last time `v` is made to `p` that does not pass `b`, then so were there one
-//! from the entry, as the first time `v` is made lies before any `b`. So the name holds what `v` was made last.
+//! That is enough. Say a new name of `v` is made in block `b`, and read at `p`. `b` dominates `p`, and `v` is made
+//! before `b` on every way. Were there a way from the last time `v` is made to `p` that does not pass `b`, then so were
+//! there one from the entry, as the first time `v` is made lies before any `b`. So the name holds what `v` was made
+//! last.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
@@ -24,11 +25,17 @@ pub fn prove(a: Allocator, old: *const Function, new: *const Function, map: []co
     var fault: Fault = .{};
     run(a, old, new, map, &fault) catch |err| {
         if (err == error.WrongAllocation) {
-            std.debug.print("split of lives in {s}: {s}, at %{d} of {d}\n", .{ old.name, fault.what, @as(i64, @as(i32, @bitCast(fault.at))), new.insts.len });
+            std.debug.print("split of lives in {s}: {s}, at %{d} of {d}\n", .{
+                old.name,                               fault.what,
+                @as(i64, @as(i32, @bitCast(fault.at))), new.insts.len,
+            });
             const from = @min(fault.at, new.insts.len) -| 8;
             for (from..@min(from + 16, new.insts.len)) |i| {
                 const x = new.insts.get(i);
-                std.debug.print("  %{d} {t} {t} {d} {d} {d}\n", .{ i, x.op, x.ty, @as(i32, @bitCast(x.lhs)), @as(i32, @bitCast(x.rhs)), @as(i32, @bitCast(x.aux)) });
+                std.debug.print("  %{d} {t} {t} {d} {d} {d}\n", .{
+                    i,                         x.op,                      x.ty,
+                    @as(i32, @bitCast(x.lhs)), @as(i32, @bitCast(x.rhs)), @as(i32, @bitCast(x.aux)),
+                });
             }
         }
         return err;
@@ -37,7 +44,9 @@ pub fn prove(a: Allocator, old: *const Function, new: *const Function, map: []co
 
 /// The same without a word.
 pub fn run(a: Allocator, old: *const Function, new: *const Function, map: []const Id, fault: *Fault) Error!void {
-    if (map.len != old.insts.len or map.len > new.insts.len) return refuse(fault, "not every instruction has a place", NONE);
+    if (map.len != old.insts.len or map.len > new.insts.len) {
+        return refuse(fault, "not every instruction has a place", NONE);
+    }
     const origin = try a.alloc(Id, new.insts.len);
     @memset(origin, NONE);
     var next: u32 = 0;
@@ -75,7 +84,9 @@ fn defined(a: Allocator, f: *const Function, fault: *Fault) Error!void {
             const from = home[x.value];
             if (x.block == null and from == at) {
                 if (x.value >= i) return refuse(fault, "a read before it is made", @intCast(i));
-            } else if (!tree.dominates(from, at)) return refuse(fault, "a read that is not made on every way", @intCast(i));
+            } else if (!tree.dominates(from, at)) {
+                return refuse(fault, "a read that is not made on every way", @intCast(i));
+            }
         }
     }
 }
@@ -84,13 +95,17 @@ fn defined(a: Allocator, f: *const Function, fault: *Fault) Error!void {
 fn blocks(old: *const Function, new: *const Function, map: []const Id, fault: *Fault) Error!void {
     if (old.blocks.items.len != new.blocks.items.len) return refuse(fault, "another number of blocks", NONE);
     for (old.blocks.items, new.blocks.items, 0..) |x, y, b| {
-        if (x.inst_start == x.inst_end or map[x.inst_start] != y.inst_start or map[x.inst_end - 1] + 1 != y.inst_end) return refuse(fault, "a block with other ends", y.inst_start);
-        if (!std.mem.eql(u32, old.predsOf(@intCast(b)), new.predsOf(@intCast(b)))) return refuse(fault, "a block with other ways into it", y.inst_start);
+        if (x.inst_start == x.inst_end or map[x.inst_start] != y.inst_start or map[x.inst_end - 1] + 1 != y.inst_end) {
+            return refuse(fault, "a block with other ends", y.inst_start);
+        }
+        if (!std.mem.eql(u32, old.predsOf(@intCast(b)), new.predsOf(@intCast(b)))) {
+            return refuse(fault, "a block with other ways into it", y.inst_start);
+        }
     }
 }
 
-/// Follows each new name to its old value. A phi may read one that stands behind it, so this goes on until none is left.
-/// Each turn finds one or is the last.
+/// Follows each new name to its old value. A phi may read one that stands behind it, so this goes on until none is
+/// left. Each turn finds one or is the last.
 fn added(new: *const Function, origin: []Id, fault: *Fault) Error!void {
     const ops = new.insts.items(.op);
     var found = true;
@@ -98,7 +113,9 @@ fn added(new: *const Function, origin: []Id, fault: *Fault) Error!void {
         found = false;
         for (origin, 0..) |*from, i| {
             if (from.* != NONE) continue;
-            if (ops[i] != .copy and ops[i] != .phi) return refuse(fault, "a new instruction that is no copy or phi", @intCast(i));
+            if (ops[i] != .copy and ops[i] != .phi) {
+                return refuse(fault, "a new instruction that is no copy or phi", @intCast(i));
+            }
             var inputs = new.operands(i);
             while (inputs.next()) |x| {
                 if (x.value >= origin.len) return refuse(fault, "a new name of nothing", @intCast(i));
@@ -119,7 +136,9 @@ fn agree(new: *const Function, origin: []const Id, map: []const Id, fault: *Faul
         if (map[from] == i) continue;
         if (tys[i] != tys[map[from]]) return refuse(fault, "a new name of another type", @intCast(i));
         var inputs = new.operands(i);
-        while (inputs.next()) |x| if (origin[x.value] != from) return refuse(fault, "a new name of two values", @intCast(i));
+        while (inputs.next()) |x| {
+            if (origin[x.value] != from) return refuse(fault, "a new name of two values", @intCast(i));
+        }
     }
 }
 
@@ -136,7 +155,9 @@ fn same(old: *const Function, new: *const Function, origin: []const Id, i: Id, t
     if (!std.meta.eql(was, is)) return refuse(fault, "another instruction or another value read", to);
     if (was.op == .phi) {
         for (old.phiArgsOf(i), new.phiArgsOf(to)) |x, y| {
-            if (x.block != y.block or y.value >= origin.len or origin[y.value] != x.value) return refuse(fault, "another value brought to a phi", to);
+            if (x.block != y.block or y.value >= origin.len or origin[y.value] != x.value) {
+                return refuse(fault, "another value brought to a phi", to);
+            }
         }
     } else switch (was.op.operands()) {
         .arguments, .indirect => for (old.callArgsOf(i), new.callArgsOf(to)) |x, y| {

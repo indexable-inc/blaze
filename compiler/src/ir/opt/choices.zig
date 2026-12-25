@@ -7,11 +7,14 @@
 //!     asleep FUNCTION
 //!     rule (add (sub x y) y) => x
 //!
-//! Every choice leaves a valid program that does the same, if its rules are right (`tried.zig`). Functions are numbers here: the names are the front end's.
-//! A build that keeps optimized code must not have choices, since they are in no key.
+//! Every choice leaves a valid program that does the same, if its rules are right (`tried.zig`). Functions are numbers
+//! here: the names are the front end's. A build that keeps optimized code must not have choices, since they are in no
+//! key.
 const std = @import("std");
 const tried = @import("tried.zig");
 const A = std.mem.Allocator;
+const mem = std.mem;
+const meta = std.meta;
 
 pub const Limits = struct {
     /// The most instructions of a body with branches or calls that a call may bring in.
@@ -31,9 +34,9 @@ pub const Limits = struct {
     reach: u32 = 6,
     /// How much of a block a way may copy (`flow.zig`).
     thread: u32 = 8,
-    /// How much the second question of `a && b` may compute, besides its comparison, to be asked together with the first.
-    /// Asked together it computes this also where the first answer was enough. Any more than 0 costs as much in some whole
-    /// programs as it saves in others.
+    /// How much the second question of `a && b` may compute, besides its comparison, to be asked together with the
+    /// first. Asked together it computes this also where the first answer was enough. Any more than 0 costs as much in
+    /// some whole programs as it saves in others.
     joined: u8 = 0,
 };
 /// The most that `Limits.graph` can be.
@@ -57,23 +60,29 @@ pub fn sleeps(function: usize) bool {
 
 /// Before the first function is optimized. `bad` gets the line that is no choice.
 pub fn read(a: A, text: []const u8, bad: *[]const u8) !void {
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    var lines = mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
         bad.* = line;
-        var words = std.mem.tokenizeAny(u8, line[0 .. std.mem.findScalar(u8, line, '#') orelse line.len], " \t");
-        const kind = std.meta.stringToEnum(enum { limit, call, asleep, rule }, words.next() orelse continue) orelse return error.NoChoice;
+        var words = mem.tokenizeAny(u8, line[0 .. mem.findScalar(u8, line, '#') orelse line.len], " \t");
+        const kind = meta.stringToEnum(enum { limit, call, asleep, rule }, words.next() orelse continue) orelse
+            return error.NoChoice;
         switch (kind) {
             .limit => {
                 const name = words.next() orelse return error.NoChoice;
                 const value = words.next() orelse return error.NoChoice;
-                switch (std.meta.stringToEnum(std.meta.FieldEnum(Limits), name) orelse return error.NoChoice) {
-                    inline else => |field| @field(limits, @tagName(field)) = std.fmt.parseInt(@FieldType(Limits, @tagName(field)), value, 10) catch return error.NoChoice,
+                switch (meta.stringToEnum(meta.FieldEnum(Limits), name) orelse return error.NoChoice) {
+                    inline else => |field| @field(limits, @tagName(field)) = std.fmt.parseInt(
+                        @FieldType(Limits, @tagName(field)),
+                        value,
+                        10,
+                    ) catch return error.NoChoice,
                 }
                 if (limits.graph > most or limits.caller > most * 4) return error.NoChoice;
             },
             .call => {
                 const pair = [2]u32{ try number(&words), try number(&words) };
-                const answer = std.meta.stringToEnum(enum { no, yes }, words.next() orelse return error.NoChoice) orelse return error.NoChoice;
+                const answer = meta.stringToEnum(enum { no, yes }, words.next() orelse return error.NoChoice) orelse
+                    return error.NoChoice;
                 try calls.put(a, pair, answer == .yes);
             },
             .asleep => try asleep.put(a, try number(&words), {}),
@@ -87,7 +96,7 @@ pub fn read(a: A, text: []const u8, bad: *[]const u8) !void {
     }
 }
 
-fn number(words: *std.mem.TokenIterator(u8, .any)) !u32 {
+fn number(words: *mem.TokenIterator(u8, .any)) !u32 {
     return std.fmt.parseInt(u32, words.next() orelse return error.NoChoice, 10) catch error.NoChoice;
 }
 
@@ -115,7 +124,10 @@ test "choices are read by line, and a line that is none is named" {
     try t.expectEqual(false, call(3, 5));
     try t.expectEqual(null, call(4, 3));
     try t.expect(sleeps(9) and !sleeps(3));
-    for ([_][]const u8{ "limit graph", "limit graph 5000", "limit nothing 3", "call 3 4", "call 3 4 maybe", "asleep x", "wake 3", "asleep 3 4" }) |line| {
+    for ([_][]const u8{
+        "limit graph", "limit graph 5000", "limit nothing 3", "call 3 4", "call 3 4 maybe",
+        "asleep x",    "wake 3",           "asleep 3 4",
+    }) |line| {
         try t.expectError(error.NoChoice, read(t.allocator, line, &bad));
         try t.expectEqualStrings(line, bad);
     }

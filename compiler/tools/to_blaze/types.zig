@@ -10,29 +10,40 @@ const Ast = prog.Ast;
 const Node = Ast.Node;
 const File = prog.File;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const fmt = std.fmt;
+const fs = std.fs;
+const math = std.math;
+const mem = std.mem;
 
 pub const Int = struct {
     signed: bool,
     /// 0 is pointer sized.
     bits: u16,
     pub const usize_: Int = .{ .signed = false, .bits = 0 };
+
     pub fn eql(l: Int, r: Int) bool {
         return l.signed == r.signed and l.bits == r.bits;
     }
+
     pub fn width(self: Int) u16 {
         return if (self.bits == 0) 64 else self.bits;
     }
+
     pub fn holds(self: Int, value: i128) bool {
         const bits = self.width() - @intFromBool(self.signed);
         if (value < 0) return self.signed and (bits >= 127 or value >= -(@as(i128, 1) << @intCast(bits)));
         return bits >= 127 or value < @as(i128, 1) << @intCast(bits);
     }
+
     /// The least and greatest value; the greatest of `u128` is cut to what `i128` holds.
     pub fn range(self: Int) [2]i128 {
         const bits: u7 = @intCast(@min(self.width() - @intFromBool(self.signed), 127));
-        const high = @as(i128, std.math.maxInt(i128)) >> (127 - bits);
+        const high = @as(i128, math.maxInt(i128)) >> (127 - bits);
         return .{ if (self.signed) -high - 1 else 0, high };
     }
+
     /// Whether every value of `self` is a value of `to`.
     pub fn fits(self: Int, to: Int) bool {
         if (self.signed and !to.signed) return false;
@@ -86,15 +97,18 @@ pub const Ty = union(enum) {
     pub fn known(self: Ty) bool {
         return self != .unknown;
     }
+
     /// The pointee of a one-item pointer, else the type itself.
     pub fn place(self: Ty) Ty {
         return if (self == .ptr and self.ptr.size == .one) self.ptr.child.* else self;
     }
+
     /// The type whose members a generic value has.
     pub fn shape(self: Ty) Ty {
         const t = self.place();
         return if (t == .param and t.param.like != null) t.param.like.?.place() else t;
     }
+
     /// The element of a slice, array, vector, or of a pointer to one.
     pub fn element(self: Ty) Ty {
         const t = self.place();
@@ -198,13 +212,13 @@ pub const Found = union(enum) { local: *Local, member: struct { inst: *Inst, nod
 pub const Types = struct {
     a: A,
     program: *prog.Program,
-    roots: std.AutoHashMapUnmanaged(*File, *Inst) = .empty,
-    decls: std.AutoHashMapUnmanaged(struct { *File, Node.Index }, *Decl) = .empty,
+    roots: AutoHashMapUnmanaged(*File, *Inst) = .empty,
+    decls: AutoHashMapUnmanaged(struct { *File, Node.Index }, *Decl) = .empty,
     insts: std.StringHashMapUnmanaged(*Inst) = .empty,
-    member_types: std.AutoHashMapUnmanaged(struct { *Inst, Node.Index }, Ty) = .empty,
+    member_types: AutoHashMapUnmanaged(struct { *Inst, Node.Index }, Ty) = .empty,
     depth: u32 = 0,
     /// The first type each type parameter is given, by function and place.
-    given: std.AutoHashMapUnmanaged(struct { *File, u32 }, Ty) = .empty,
+    given: AutoHashMapUnmanaged(struct { *File, u32 }, Ty) = .empty,
 
     pub const Error = A.Error;
 
@@ -213,6 +227,7 @@ pub const Types = struct {
         p.* = value;
         return p;
     }
+
     pub fn scopeIn(self: *Types, parent: *Scope) Error!*Scope {
         const s = try self.a.create(Scope);
         s.* = .{ .parent = parent, .file = parent.file, .func = parent.func };
@@ -224,8 +239,16 @@ pub const Types = struct {
         const inst = try self.a.create(Inst);
         const scope = try self.a.create(Scope);
         scope.* = .{ .parent = null, .file = file, .inst = inst };
-        const base = std.fs.path.stem(file.path);
-        const decl = try self.declare(file, .root, if (std.mem.eql(u8, base, "mod") or std.mem.eql(u8, base, "main")) std.fs.path.basename(std.fs.path.dirname(file.path) orelse base) else base, null);
+        const base = fs.path.stem(file.path);
+        const decl = try self.declare(
+            file,
+            .root,
+            if (mem.eql(u8, base, "mod") or mem.eql(u8, base, "main"))
+                fs.path.basename(fs.path.dirname(file.path) orelse base)
+            else
+                base,
+            null,
+        );
         inst.* = .{ .decl = decl, .scope = scope };
         try self.roots.put(self.a, file, inst);
         return inst;
@@ -259,16 +282,24 @@ pub const Types = struct {
                 .keyword_union => .@"union",
                 else => .@"opaque",
             };
-            d.tagged = d.kind == .@"enum" or (d.kind == .@"union" and (full.ast.enum_token != null or (d.arg != null and !d.@"packed")));
+            d.tagged = d.kind == .@"enum" or
+                (d.kind == .@"union" and (full.ast.enum_token != null or (d.arg != null and !d.@"packed")));
         }
         for (members) |member| {
             if (tree.fullContainerField(member)) |field| {
                 const field_name = file.token(field.ast.main_token);
-                if (d.kind == .@"enum" and std.mem.eql(u8, field_name, "_")) {
+                if (d.kind == .@"enum" and mem.eql(u8, field_name, "_")) {
                     d.open = true;
                     continue;
                 }
-                try d.fields.put(self.a, if (field.ast.tuple_like and d.kind == .@"struct") try std.fmt.allocPrint(self.a, "{d}", .{d.fields.count()}) else field_name, member);
+                try d.fields.put(
+                    self.a,
+                    if (field.ast.tuple_like and d.kind == .@"struct")
+                        try fmt.allocPrint(self.a, "{d}", .{d.fields.count()})
+                    else
+                        field_name,
+                    member,
+                );
             } else if (memberName(file, member)) |member_name| {
                 try d.members.put(self.a, member_name, member);
             }
@@ -289,7 +320,9 @@ pub const Types = struct {
         var at: ?*Scope = scope;
         while (at) |s| : (at = s.parent) {
             if (s.names.getPtr(name)) |local| return .{ .local = local };
-            if (s.inst) |inst| if (inst.decl.members.get(name)) |node| return .{ .member = .{ .inst = inst, .node = node } };
+            if (s.inst) |inst| {
+                if (inst.decl.members.get(name)) |node| return .{ .member = .{ .inst = inst, .node = node } };
+            }
         }
         return .none;
     }
@@ -312,7 +345,13 @@ pub const Types = struct {
             ty = try self.varType(inst.scope, v, inst.decl);
         } else {
             const f = try self.a.create(Func);
-            f.* = .{ .file = file, .node = node, .scope = inst.scope, .name = memberName(file, node) orelse "", .inst = if (inst.decl.node == .root and inst.decl.fields.count() == 0) null else inst };
+            f.* = .{
+                .file = file,
+                .node = node,
+                .scope = inst.scope,
+                .name = memberName(file, node) orelse "",
+                .inst = if (inst.decl.node == .root and inst.decl.fields.count() == 0) null else inst,
+            };
             ty = .{ .func = f };
         }
         try self.member_types.put(self.a, .{ inst, node }, ty);
@@ -322,10 +361,12 @@ pub const Types = struct {
     pub fn varType(self: *Types, scope: *Scope, v: Ast.full.VarDecl, parent: ?*Decl) Error!Ty {
         if (v.ast.type_node.unwrap()) |t| {
             const ty = try self.eval(scope, t);
-            if (ty == .array and ty.array.len == null) if (v.ast.init_node.unwrap()) |init| {
-                const value = try self.of(scope, init);
-                if (value == .array) return value;
-            };
+            if (ty == .array and ty.array.len == null) {
+                if (v.ast.init_node.unwrap()) |init| {
+                    const value = try self.of(scope, init);
+                    if (value == .array) return value;
+                }
+            }
             return ty;
         }
         const init = v.ast.init_node.unwrap() orelse return .unknown;
@@ -334,10 +375,19 @@ pub const Types = struct {
         var buffer: [2]Node.Index = undefined;
         if (tree.fullContainerDecl(&buffer, init) != null) _ = try self.declare(scope.file, init, name, parent);
         const ty = try self.of(scope, init);
-        if (!ty.known() and std.ascii.isUpper(name[0]) and std.mem.indexOf(u8, scope.file.text(init), "@Enum(") != null) {
+        if (!ty.known() and std.ascii.isUpper(name[0]) and mem.indexOf(u8, scope.file.text(init), "@Enum(") != null) {
             const inst = try self.a.create(Inst);
             const d = try self.a.create(Decl);
-            d.* = .{ .file = scope.file, .node = init, .kind = .@"enum", .name = name, .parent = parent, .tagged = true, .computed = true, .emitted = true };
+            d.* = .{
+                .file = scope.file,
+                .node = init,
+                .kind = .@"enum",
+                .name = name,
+                .parent = parent,
+                .tagged = true,
+                .computed = true,
+                .emitted = true,
+            };
             inst.* = .{ .decl = d, .scope = scope };
             return self.metaOf(.{ .inst = inst });
         }
@@ -363,27 +413,38 @@ pub const Types = struct {
 
     pub fn primitive(self: *Types, name: []const u8) Error!?Ty {
         const plain = std.StaticStringMap(Ty).initComptime(.{
-            .{ "bool", Ty.bool },                                           .{ "void", Ty.void },
-            .{ "noreturn", Ty.noreturn },                                   .{ "usize", Ty.usize_ },
-            .{ "isize", Ty{ .int = .{ .signed = true, .bits = 0 } } },      .{ "comptime_int", Ty.comptime_int },
-            .{ "comptime_float", Ty.comptime_float },                       .{ "anyopaque", Ty.anyopaque },
-            .{ "f16", Ty{ .float = 16 } },                                  .{ "f32", Ty{ .float = 32 } },
-            .{ "f64", Ty{ .float = 64 } },                                  .{ "f128", Ty{ .float = 128 } },
-            .{ "type", Ty.unknown },                                        .{ "anyerror", Ty{ .err = null } },
-            .{ "c_int", Ty{ .int = .{ .signed = true, .bits = 32 } } },     .{ "c_uint", Ty{ .int = .{ .signed = false, .bits = 32 } } },
-            .{ "c_long", Ty{ .int = .{ .signed = true, .bits = 64 } } },    .{ "c_ulong", Ty{ .int = .{ .signed = false, .bits = 64 } } },
-            .{ "c_char", Ty{ .int = .{ .signed = true, .bits = 8 } } },     .{ "c_short", Ty{ .int = .{ .signed = true, .bits = 16 } } },
-            .{ "c_ushort", Ty{ .int = .{ .signed = false, .bits = 16 } } }, .{ "c_longlong", Ty{ .int = .{ .signed = true, .bits = 64 } } },
+            .{ "bool", Ty.bool },
+            .{ "void", Ty.void },
+            .{ "noreturn", Ty.noreturn },
+            .{ "usize", Ty.usize_ },
+            .{ "isize", Ty{ .int = .{ .signed = true, .bits = 0 } } },
+            .{ "comptime_int", Ty.comptime_int },
+            .{ "comptime_float", Ty.comptime_float },
+            .{ "anyopaque", Ty.anyopaque },
+            .{ "f16", Ty{ .float = 16 } },
+            .{ "f32", Ty{ .float = 32 } },
+            .{ "f64", Ty{ .float = 64 } },
+            .{ "f128", Ty{ .float = 128 } },
+            .{ "type", Ty.unknown },
+            .{ "anyerror", Ty{ .err = null } },
+            .{ "c_int", Ty{ .int = .{ .signed = true, .bits = 32 } } },
+            .{ "c_uint", Ty{ .int = .{ .signed = false, .bits = 32 } } },
+            .{ "c_long", Ty{ .int = .{ .signed = true, .bits = 64 } } },
+            .{ "c_ulong", Ty{ .int = .{ .signed = false, .bits = 64 } } },
+            .{ "c_char", Ty{ .int = .{ .signed = true, .bits = 8 } } },
+            .{ "c_short", Ty{ .int = .{ .signed = true, .bits = 16 } } },
+            .{ "c_ushort", Ty{ .int = .{ .signed = false, .bits = 16 } } },
+            .{ "c_longlong", Ty{ .int = .{ .signed = true, .bits = 64 } } },
         });
         if (plain.get(name)) |t| return try self.metaOf(t);
         if (name.len > 1 and (name[0] == 'u' or name[0] == 'i')) {
-            if (std.fmt.parseInt(u16, name[1..], 10)) |bits| {
+            if (fmt.parseInt(u16, name[1..], 10)) |bits| {
                 return try self.metaOf(.{ .int = .{ .signed = name[0] == 'i', .bits = bits } });
             } else |_| {}
         }
-        if (std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "false")) return .bool;
-        if (std.mem.eql(u8, name, "null")) return .null;
-        if (std.mem.eql(u8, name, "undefined")) return .undefined;
+        if (mem.eql(u8, name, "true") or mem.eql(u8, name, "false")) return .bool;
+        if (mem.eql(u8, name, "null")) return .null;
+        if (mem.eql(u8, name, "undefined")) return .undefined;
         return null;
     }
 
@@ -391,7 +452,7 @@ pub const Types = struct {
         const parent = thisInst(scope);
         const d = try self.declare(scope.file, node, name, if (parent) |p| p.decl else null);
         // One per scope that can hold arguments; `scope` is stable for a container's members.
-        const key = try std.fmt.allocPrint(self.a, "{x}:{x}", .{ @intFromPtr(d), @intFromPtr(scope) });
+        const key = try fmt.allocPrint(self.a, "{x}:{x}", .{ @intFromPtr(d), @intFromPtr(scope) });
         const slot = try self.insts.getOrPut(self.a, key);
         if (slot.found_existing) return slot.value_ptr.*;
         const inst = try self.a.create(Inst);
@@ -425,7 +486,11 @@ pub const Types = struct {
             },
             .char_literal => return .comptime_int,
             .enum_literal => return .enum_literal,
-            .string_literal, .multiline_string_literal => return .{ .ptr = .{ .size = .one, .is_const = true, .child = try self.new(.{ .array = .{ .child = &Ty.u8_, .len = null, .text = "str" } }) } },
+            .string_literal, .multiline_string_literal => return .{ .ptr = .{
+                .size = .one,
+                .is_const = true,
+                .child = try self.new(.{ .array = .{ .child = &Ty.u8_, .len = null, .text = "str" } }),
+            } },
             .unreachable_literal => return .noreturn,
             .grouped_expression => return self.of(scope, data.node_and_token[0]),
             .@"comptime", .@"nosuspend" => return self.of(scope, data.node),
@@ -438,7 +503,9 @@ pub const Types = struct {
             },
             .deref => {
                 const t = try self.of(scope, data.node);
-                if (t == .param and t.param.like != null and t.param.like.?.* == .ptr) return t.param.like.?.ptr.child.*;
+                if (t == .param and t.param.like != null and t.param.like.?.* == .ptr) {
+                    return t.param.like.?.ptr.child.*;
+                }
                 return if (t == .ptr) t.ptr.child.* else .unknown;
             },
             .array_access => {
@@ -454,10 +521,26 @@ pub const Types = struct {
             .address_of => {
                 const t = try self.of(scope, data.node);
                 if (!t.known() or t == .meta) return .unknown;
-                return .{ .ptr = .{ .child = try self.new(t), .size = .one, .is_const = !(try self.isMutable(scope, data.node)) } };
+                return .{ .ptr = .{
+                    .child = try self.new(t),
+                    .size = .one,
+                    .is_const = !(try self.isMutable(scope, data.node)),
+                } };
             },
-            .bool_and, .bool_or, .bool_not, .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => {
-                if (tree.nodeTag(node) != .bool_not and tree.nodeTag(node) != .bool_and and tree.nodeTag(node) != .bool_or) {
+            .bool_and,
+            .bool_or,
+            .bool_not,
+            .equal_equal,
+            .bang_equal,
+            .less_than,
+            .greater_than,
+            .less_or_equal,
+            .greater_or_equal,
+            => {
+                if (tree.nodeTag(node) != .bool_not and
+                    tree.nodeTag(node) != .bool_and and
+                    tree.nodeTag(node) != .bool_or)
+                {
                     const l = try self.of(scope, data.node_and_node[0]);
                     if (l == .vector) return .{ .vector = .{ .child = &Ty.bool_, .len = l.vector.len } };
                 }
@@ -468,7 +551,21 @@ pub const Types = struct {
                 const t = try self.of(scope, data.node);
                 return if (t == .result) t.result.ok.* else .unknown;
             },
-            .add, .sub, .mul, .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .bit_xor => {
+            .add,
+            .sub,
+            .mul,
+            .div,
+            .mod,
+            .add_wrap,
+            .sub_wrap,
+            .mul_wrap,
+            .add_sat,
+            .sub_sat,
+            .mul_sat,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            => {
                 const l = try self.of(scope, data.node_and_node[0]);
                 const r = try self.of(scope, data.node_and_node[1]);
                 // Many-item pointer arithmetic keeps the pointer.
@@ -488,42 +585,78 @@ pub const Types = struct {
             },
             .@"return", .@"break", .@"continue" => return .noreturn,
             .optional_type => return self.metaOf(.{ .optional = try self.new(try self.eval(scope, data.node)) }),
-            .error_union => return self.metaOf(.{ .result = .{ .set = try self.new(try self.eval(scope, data.node_and_node[0])), .ok = try self.new(try self.eval(scope, data.node_and_node[1])) } }),
+            .error_union => return self.metaOf(.{ .result = .{
+                .set = try self.new(try self.eval(scope, data.node_and_node[0])),
+                .ok = try self.new(try self.eval(scope, data.node_and_node[1])),
+            } }),
             .array_type, .array_type_sentinel => {
                 const t = tree.fullArrayType(node).?;
-                const inferred = std.mem.eql(u8, file.text(t.ast.elem_count), "_");
-                return self.metaOf(.{ .array = .{ .child = try self.new(try self.eval(scope, t.ast.elem_type)), .len = if (inferred) null else .{ .scope = scope, .node = t.ast.elem_count } } });
+                const inferred = mem.eql(u8, file.text(t.ast.elem_count), "_");
+                return self.metaOf(.{ .array = .{
+                    .child = try self.new(try self.eval(scope, t.ast.elem_type)),
+                    .len = if (inferred) null else .{ .scope = scope, .node = t.ast.elem_count },
+                } });
             },
             .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
                 const t = tree.fullPtrType(node).?;
                 const child = try self.eval(scope, t.ast.child_type);
-                return self.metaOf(.{ .ptr = .{ .child = try self.new(child), .is_const = t.const_token != null, .sentinel = t.ast.sentinel != .none, .size = switch (t.size) {
-                    .one => .one,
-                    .many => .many,
-                    .slice => .slice,
-                    .c => .c,
-                } } });
+                return self.metaOf(.{ .ptr = .{
+                    .child = try self.new(child),
+                    .is_const = t.const_token != null,
+                    .sentinel = t.ast.sentinel != .none,
+                    .size = switch (t.size) {
+                        .one => .one,
+                        .many => .many,
+                        .slice => .slice,
+                        .c => .c,
+                    },
+                } });
             },
-            .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => return self.metaOf(.{ .fn_ptr = .{ .scope = scope, .node = node } }),
-            .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing, .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing, .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => {
+            .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => return self.metaOf(.{ .fn_ptr = .{
+                .scope = scope,
+                .node = node,
+            } }),
+            .container_decl,
+            .container_decl_trailing,
+            .container_decl_two,
+            .container_decl_two_trailing,
+            .container_decl_arg,
+            .container_decl_arg_trailing,
+            .tagged_union,
+            .tagged_union_trailing,
+            .tagged_union_two,
+            .tagged_union_two_trailing,
+            .tagged_union_enum_tag,
+            .tagged_union_enum_tag_trailing,
+            => {
                 const inst = try self.instantiate(scope, node, "");
                 // `struct { A, B }` with nothing else is Blaze's tuple.
                 const d = inst.decl;
-                if (d.kind == .@"struct" and !d.@"packed" and !d.@"extern" and d.fields.count() != 0 and d.members.count() == 0 and std.ascii.isDigit(d.fields.keys()[0][0])) {
+                if (d.kind == .@"struct" and
+                    !d.@"packed" and
+                    !d.@"extern" and
+                    d.fields.count() != 0 and
+                    d.members.count() == 0 and
+                    std.ascii.isDigit(d.fields.keys()[0][0]))
+                {
                     const items = try self.a.alloc(Ty, d.fields.count());
                     for (items, d.fields.keys()) |*to, name| to.* = (try self.fieldType(inst, name)) orelse .unknown;
                     return self.metaOf(.{ .tuple = items });
                 }
                 return self.metaOf(.{ .inst = inst });
             },
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return self.builtinOf(scope, node),
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return self.builtinOf(
+                scope,
+                node,
+            ),
             .call, .call_comma, .call_one, .call_one_comma => {
                 var buffer: [1]Node.Index = undefined;
                 const call = tree.fullCall(&buffer, node).?;
                 const callee = try self.of(scope, call.ast.fn_expr);
                 if (callee == .fn_ptr) {
                     var b: [1]Node.Index = undefined;
-                    const proto = callee.fn_ptr.scope.file.tree.fullFnProto(&b, callee.fn_ptr.node) orelse return .unknown;
+                    const proto = callee.fn_ptr.scope.file.tree.fullFnProto(&b, callee.fn_ptr.node) orelse
+                        return .unknown;
                     return self.eval(callee.fn_ptr.scope, proto.ast.return_type.unwrap() orelse return .unknown);
                 }
                 if (callee == .ptr and callee.ptr.child.* == .fn_ptr) {
@@ -538,13 +671,18 @@ pub const Types = struct {
             },
             .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma => {
                 var buffer: [2]Node.Index = undefined;
-                return self.eval(scope, tree.fullStructInit(&buffer, node).?.ast.type_expr.unwrap() orelse return .unknown);
+                return self.eval(
+                    scope,
+                    tree.fullStructInit(&buffer, node).?.ast.type_expr.unwrap() orelse return .unknown,
+                );
             },
             .array_init, .array_init_comma, .array_init_one, .array_init_one_comma => {
                 var buffer: [2]Node.Index = undefined;
                 const full = tree.fullArrayInit(&buffer, node).?;
                 var t = try self.eval(scope, full.ast.type_expr.unwrap() orelse return .unknown);
-                if (t == .array and t.array.len == null) t.array.text = try std.fmt.allocPrint(self.a, "{d}", .{full.ast.elements.len});
+                if (t == .array and t.array.len == null) {
+                    t.array.text = try fmt.allocPrint(self.a, "{d}", .{full.ast.elements.len});
+                }
                 return t;
             },
             .if_simple, .@"if" => {
@@ -574,7 +712,11 @@ pub const Types = struct {
                 return if (ty == .noreturn) .unknown else ty;
             },
             // A labelled block's type needs every `break` below it, with their locals: see `Converter.probe`.
-            .block, .block_semicolon, .block_two, .block_two_semicolon => return if (tree.tokenTag(tree.firstToken(node)) == .identifier) .unknown else .void,
+            .block,
+            .block_semicolon,
+            .block_two,
+            .block_two_semicolon,
+            => return if (tree.tokenTag(tree.firstToken(node)) == .identifier) .unknown else .void,
             else => return .unknown,
         }
     }
@@ -583,19 +725,32 @@ pub const Types = struct {
     pub fn tagsOf(self: *Types, inst: *Inst) Error!?Ty {
         const d = inst.decl;
         if (d.kind != .@"union" or !d.tagged) return null;
-        if (d.arg) |arg| if (!std.mem.eql(u8, d.file.text(arg), "enum")) {
-            const t = try self.eval(inst.scope, arg);
-            if (t == .inst) return t;
-        };
+        if (d.arg) |arg| {
+            if (!mem.eql(u8, d.file.text(arg), "enum")) {
+                const t = try self.eval(inst.scope, arg);
+                if (t == .inst) return t;
+            }
+        }
         if (d.tags == null) {
             const tags = try self.a.create(Decl);
-            tags.* = .{ .file = d.file, .node = d.node, .kind = .@"enum", .name = try std.fmt.allocPrint(self.a, "{s}Tag", .{d.name}), .parent = d.parent, .fields = d.fields, .tagged = true, .emitted = true, .of_union = inst };
+            tags.* = .{
+                .file = d.file,
+                .node = d.node,
+                .kind = .@"enum",
+                .name = try fmt.allocPrint(self.a, "{s}Tag", .{d.name}),
+                .parent = d.parent,
+                .fields = d.fields,
+                .tagged = true,
+                .emitted = true,
+                .of_union = inst,
+            };
             const made = try self.a.create(Inst);
             made.* = .{ .decl = tags, .scope = inst.scope };
             d.tags = made;
         }
         return .{ .inst = d.tags.? };
     }
+
     /// The innermost part of an expression whose type is unknown, as a name to count by.
     pub fn cause(self: *Types, scope: *Scope, node: Node.Index) Error![]const u8 {
         const file = scope.file;
@@ -610,7 +765,21 @@ pub const Types = struct {
                 var buffer: [1]Node.Index = undefined;
                 break :blk tree.fullCall(&buffer, node).?.ast.fn_expr;
             },
-            .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor => blk: {
+            .equal_equal,
+            .bang_equal,
+            .less_than,
+            .greater_than,
+            .less_or_equal,
+            .greater_or_equal,
+            .add,
+            .sub,
+            .mul,
+            .div,
+            .mod,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            => blk: {
                 const l, const r = data.node_and_node;
                 break :blk if ((try self.of(scope, l)).known()) r else l;
             },
@@ -620,19 +789,36 @@ pub const Types = struct {
             const t = try self.of(scope, b);
             if (!t.known()) return self.cause(scope, b);
             switch (tree.nodeTag(node)) {
-                .call, .call_comma, .call_one, .call_one_comma => if (t == .func) return std.fmt.allocPrint(self.a, "result of {s}{s}", .{ if (t.func.file.ours) "" else "std ", t.func.name }),
+                .call, .call_comma, .call_one, .call_one_comma => if (t == .func)
+                    return fmt.allocPrint(self.a, "result of {s}{s}", .{
+                        if (t.func.file.ours) "" else "std ",
+                        t.func.name,
+                    }),
                 .field_access => {
                     const name = file.token(data.node_and_token[1]);
                     const p = if (t == .meta) t.meta.* else t.place();
-                    if (p == .inst) return std.fmt.allocPrint(self.a, "{s}{s}.{s}", .{ if (p.inst.decl.file.ours) "" else "std ", if (p.inst.decl.name.len == 0) "struct" else p.inst.decl.name, name });
-                    return std.fmt.allocPrint(self.a, "field of {s}", .{@tagName(p)});
+                    if (p == .inst) {
+                        return fmt.allocPrint(self.a, "{s}{s}.{s}", .{
+                            if (p.inst.decl.file.ours) "" else "std ",
+                            if (p.inst.decl.name.len == 0) "struct" else p.inst.decl.name,
+                            name,
+                        });
+                    }
+                    return fmt.allocPrint(self.a, "field of {s}", .{@tagName(p)});
                 },
                 else => {},
             }
-            return std.fmt.allocPrint(self.a, "{s} on {s}", .{ @tagName(tree.nodeTag(node)), @tagName(t) });
+            return fmt.allocPrint(self.a, "{s} on {s}", .{ @tagName(tree.nodeTag(node)), @tagName(t) });
         }
         if (tree.nodeTag(node) == .identifier) switch (try self.lookup(scope, file.token(tree.nodeMainToken(node)))) {
-            .local => |l| return if (l.why.len != 0) l.why else if (l.ty.known()) "place of unknown type" else if (l.is_param) "parameter" else "capture",
+            .local => |l| return if (l.why.len != 0)
+                l.why
+            else if (l.ty.known())
+                "place of unknown type"
+            else if (l.is_param)
+                "parameter"
+            else
+                "capture",
             .member => |m| {
                 const v = m.inst.decl.file.tree.fullVarDecl(m.node) orelse return "declaration";
                 const init = v.ast.init_node.unwrap() orelse return "extern variable";
@@ -644,14 +830,23 @@ pub const Types = struct {
             .none => return "undeclared name",
         };
         return switch (tree.nodeTag(node)) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => if (std.mem.startsWith(u8, file.text(node), "@import(\"")) std.fmt.allocPrint(self.a, "{s}", .{std.mem.trimEnd(u8, file.text(node), " ")}) else file.token(tree.nodeMainToken(node)),
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => if (mem.startsWith(
+                u8,
+                file.text(node),
+                "@import(\"",
+            )) fmt.allocPrint(
+                self.a,
+                "{s}",
+                .{mem.trimEnd(u8, file.text(node), " ")},
+            ) else file.token(tree.nodeMainToken(node)),
             else => |tag| @tagName(tag),
         };
     }
+
     /// Library functions whose result comes from `@typeInfo`, which this pass does not run.
     fn reflected(self: *Types, f: *Func, scope: *Scope, call: Ast.full.Call.Components) Error!?Ty {
-        const file = std.fs.path.basename(f.file.path);
-        const eql = std.mem.eql;
+        const file = fs.path.basename(f.file.path);
+        const eql = mem.eql;
         if (eql(u8, file, "meta.zig") and call.params.len == 1) {
             if (eql(u8, f.name, "Tag")) {
                 const t = try self.eval(scope, call.params[0]);
@@ -674,7 +869,7 @@ pub const Types = struct {
                 .local => |l| l.ty,
                 else => return null,
             };
-            const name = std.mem.trimStart(u8, scope.file.text(call.params[0]), ".");
+            const name = mem.trimStart(u8, scope.file.text(call.params[0]), ".");
             if (row != .meta or row.meta.* != .inst) return null;
             const t = (try self.fieldType(row.meta.inst, name)) orelse return null;
             return .{ .ptr = .{ .child = try self.new(t), .size = .slice, .is_const = false } };
@@ -689,7 +884,10 @@ pub const Types = struct {
         switch (tree.nodeTag(node)) {
             .identifier => return switch (try self.lookup(scope, scope.file.token(tree.nodeMainToken(node)))) {
                 .local => |l| l.mutable,
-                .member => |m| if (m.inst.decl.file.tree.fullVarDecl(m.node)) |v| m.inst.decl.file.tree.tokenTag(v.ast.mut_token) == .keyword_var else false,
+                .member => |m| if (m.inst.decl.file.tree.fullVarDecl(m.node)) |v|
+                    m.inst.decl.file.tree.tokenTag(v.ast.mut_token) == .keyword_var
+                else
+                    false,
                 .none => false,
             },
             .field_access, .array_access, .unwrap_optional => {
@@ -744,9 +942,23 @@ pub const Types = struct {
         const end = full.ast.end.unwrap();
         // `s[a..][0..n]` with a constant `n` is a pointer to an array.
         const is_const = if (t == .ptr) t.ptr.is_const else !(try self.isMutable(scope, full.ast.sliced));
-        if (end) |e| if ((try self.int(scope, e))) |stop| if (try self.int(scope, full.ast.start)) |start| {
-            if (stop >= start) return .{ .ptr = .{ .size = .one, .is_const = is_const, .child = try self.new(.{ .array = .{ .child = try self.new(child), .len = null, .text = try std.fmt.allocPrint(self.a, "{d}", .{stop - start}) } }) } };
-        };
+        if (end) |e| {
+            if (try self.int(scope, e)) |stop| {
+                if (try self.int(scope, full.ast.start)) |start| {
+                    if (stop >= start) {
+                        return .{ .ptr = .{
+                            .size = .one,
+                            .is_const = is_const,
+                            .child = try self.new(.{ .array = .{
+                                .child = try self.new(child),
+                                .len = null,
+                                .text = try fmt.allocPrint(self.a, "{d}", .{stop - start}),
+                            } }),
+                        } };
+                    }
+                }
+            }
+        }
         return .{ .ptr = .{ .child = try self.new(child), .size = .slice, .is_const = is_const } };
     }
 
@@ -760,7 +972,7 @@ pub const Types = struct {
         var buffer: [2]Node.Index = undefined;
         if (tree.fullContainerDecl(&buffer, t) != null) {
             var own = try @import("names.zig").pascal(self.a, name);
-            own = try std.mem.concat(self.a, u8, &.{ inst.decl.name, own });
+            own = try mem.concat(self.a, u8, &.{ inst.decl.name, own });
             return .{ .inst = try self.instantiate(inst.scope, t, own) };
         }
         return try self.eval(inst.scope, t);
@@ -789,16 +1001,18 @@ pub const Types = struct {
                 bound.bound = true;
                 return .{ .func = bound };
             },
-            .array => return if (std.mem.eql(u8, name, "len")) Ty.usize_ else .unknown,
+            .array => return if (mem.eql(u8, name, "len")) Ty.usize_ else .unknown,
             .ptr => |q| {
                 if (q.size != .slice) return .unknown;
-                if (std.mem.eql(u8, name, "len")) return Ty.usize_;
-                if (std.mem.eql(u8, name, "ptr")) return .{ .ptr = .{ .child = q.child, .size = .many, .is_const = q.is_const } };
+                if (mem.eql(u8, name, "len")) return Ty.usize_;
+                if (mem.eql(u8, name, "ptr")) {
+                    return .{ .ptr = .{ .child = q.child, .size = .many, .is_const = q.is_const } };
+                }
                 return .unknown;
             },
             .tuple => |items| {
-                if (std.mem.eql(u8, name, "len")) return Ty.usize_;
-                const i = std.fmt.parseInt(usize, name, 10) catch return .unknown;
+                if (mem.eql(u8, name, "len")) return Ty.usize_;
+                const i = fmt.parseInt(usize, name, 10) catch return .unknown;
                 return if (i < items.len) items[i] else .unknown;
             },
             else => return .unknown,
@@ -810,7 +1024,58 @@ pub const Types = struct {
         var buffer: [2]Node.Index = undefined;
         const args = tree.builtinCallParams(&buffer, node).?;
         const name = scope.file.token(tree.nodeMainToken(node))[1..];
-        const Tag = enum { import, This, as, TypeOf, sizeOf, alignOf, bitSizeOf, offsetOf, intFromPtr, frameAddress, returnAddress, min, max, tagName, errorName, typeName, intFromBool, ctz, clz, popCount, FieldType, field, Vector, backingInt, hasField, hasDecl, divTrunc, divFloor, divExact, rem, mod, abs, sqrt, embedFile, Int, byteSwap, bitReverse, addWithOverflow, subWithOverflow, mulWithOverflow, atomicLoad, compileError, panic, memset, memcpy, memmove, reduce, constCast, alignCast, call };
+        const Tag = enum {
+            import,
+            This,
+            as,
+            TypeOf,
+            sizeOf,
+            alignOf,
+            bitSizeOf,
+            offsetOf,
+            intFromPtr,
+            frameAddress,
+            returnAddress,
+            min,
+            max,
+            tagName,
+            errorName,
+            typeName,
+            intFromBool,
+            ctz,
+            clz,
+            popCount,
+            FieldType,
+            field,
+            Vector,
+            backingInt,
+            hasField,
+            hasDecl,
+            divTrunc,
+            divFloor,
+            divExact,
+            rem,
+            mod,
+            abs,
+            sqrt,
+            embedFile,
+            Int,
+            byteSwap,
+            bitReverse,
+            addWithOverflow,
+            subWithOverflow,
+            mulWithOverflow,
+            atomicLoad,
+            compileError,
+            panic,
+            memset,
+            memcpy,
+            memmove,
+            reduce,
+            constCast,
+            alignCast,
+            call,
+        };
         switch (std.meta.stringToEnum(Tag, name) orelse return .unknown) {
             .import => {
                 const text = scope.file.text(args[0]);
@@ -826,17 +1091,27 @@ pub const Types = struct {
             },
             .sizeOf, .alignOf, .bitSizeOf, .offsetOf => return .comptime_int,
             .intFromPtr, .frameAddress, .returnAddress => return Ty.usize_,
-            .min, .max, .divTrunc, .divFloor, .divExact, .rem, .mod => return peer(try self.of(scope, args[0]), try self.of(scope, args[1])),
+            .min, .max, .divTrunc, .divFloor, .divExact, .rem, .mod => return peer(
+                try self.of(scope, args[0]),
+                try self.of(scope, args[1]),
+            ),
             .abs, .sqrt, .byteSwap, .bitReverse, .constCast, .alignCast => return self.of(scope, args[0]),
-            .tagName, .errorName, .typeName, .embedFile => return .{ .ptr = .{ .child = &Ty.u8_, .size = .slice, .is_const = true } },
+            .tagName, .errorName, .typeName, .embedFile => return .{ .ptr = .{
+                .child = &Ty.u8_,
+                .size = .slice,
+                .is_const = true,
+            } },
             .intFromBool => return .{ .int = .{ .signed = false, .bits = 1 } },
             .ctz, .clz, .popCount => {
                 const t = try self.of(scope, args[0]);
                 if (t != .int) return .unknown;
-                return .{ .int = .{ .signed = false, .bits = std.math.log2_int(u16, t.int.width()) + 1 } };
+                return .{ .int = .{ .signed = false, .bits = math.log2_int(u16, t.int.width()) + 1 } };
             },
             .hasField, .hasDecl => return .bool,
-            .Vector => return self.metaOf(.{ .vector = .{ .child = try self.new(try self.eval(scope, args[1])), .len = .{ .scope = scope, .node = args[0] } } }),
+            .Vector => return self.metaOf(.{ .vector = .{
+                .child = try self.new(try self.eval(scope, args[1])),
+                .len = .{ .scope = scope, .node = args[0] },
+            } }),
             .backingInt => {
                 const t = (try self.of(scope, args[0])).place();
                 if (t != .inst) return .unknown;
@@ -867,7 +1142,7 @@ pub const Types = struct {
         const arg = d.arg orelse {
             if (d.kind != .@"enum") return .unknown;
             const n = d.fields.count();
-            return .{ .int = .{ .signed = false, .bits = if (n <= 1) 0 else std.math.log2_int_ceil(usize, n) } };
+            return .{ .int = .{ .signed = false, .bits = if (n <= 1) 0 else math.log2_int_ceil(usize, n) } };
         };
         const outer = if (d.node == .root) scope else scope.parent orelse scope;
         const t = try self.eval(outer, arg);
@@ -876,19 +1151,26 @@ pub const Types = struct {
         return t;
     }
 
-    pub const Param = struct { name: []const u8, node: ?Node.Index, is_comptime: bool, is_type: bool, is_any: bool, token: ?Ast.TokenIndex };
+    pub const Param = struct {
+        name: []const u8,
+        node: ?Node.Index,
+        is_comptime: bool,
+        is_type: bool,
+        is_any: bool,
+        token: ?Ast.TokenIndex,
+    };
 
     pub fn params(self: *Types, file: *File, node: Node.Index) Error![]const Param {
         const tree = &file.tree;
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, node) orelse return &.{};
-        var list: std.ArrayList(Param) = .empty;
+        var list: ArrayList(Param) = .empty;
         var it = proto.iterate(tree);
         while (it.next()) |p| try list.append(self.a, .{
             .name = if (p.name_token) |t| file.token(t) else "",
             .node = p.type_expr,
             .is_comptime = if (p.comptime_noalias) |t| tree.tokenTag(t) == .keyword_comptime else false,
-            .is_type = if (p.type_expr) |t| std.mem.eql(u8, file.text(t), "type") else false,
+            .is_type = if (p.type_expr) |t| mem.eql(u8, file.text(t), "type") else false,
             .is_any = p.anytype_ellipsis3 != null and tree.tokenTag(p.anytype_ellipsis3.?) == .keyword_anytype,
             .token = p.name_token,
         });
@@ -912,9 +1194,11 @@ pub const Types = struct {
                 local.ty = if (arg) |x| try self.of(caller, x) else .unknown;
             } else if (p.node) |t| {
                 local.ty = try self.eval(inner, t);
-                if (p.is_comptime) if (arg) |x| {
-                    local.value = .{ .scope = caller, .node = x };
-                };
+                if (p.is_comptime) {
+                    if (arg) |x| {
+                        local.value = .{ .scope = caller, .node = x };
+                    }
+                }
             }
             if (p.name.len != 0) try inner.names.put(self.a, p.name, local);
         }
@@ -926,9 +1210,11 @@ pub const Types = struct {
         const slot = try self.given.getOrPut(self.a, place(f, index));
         if (!slot.found_existing) slot.value_ptr.* = t;
     }
+
     pub fn place(f: *const Func, index: usize) struct { *File, u32 } {
         return .{ f.file, @backingInt(f.node) * 32 + @as(u32, @intCast(index)) };
     }
+
     /// A name computed at compile time: `"x"`, or `@tagName` of a tag given by the caller.
     fn nameOf(self: *Types, scope: *Scope, node: Node.Index) Error!?[]const u8 {
         const tree = &scope.file.tree;
@@ -946,7 +1232,10 @@ pub const Types = struct {
             .builtin_call_two, .builtin_call_two_comma => {
                 var buffer: [2]Node.Index = undefined;
                 const args = tree.builtinCallParams(&buffer, node).?;
-                return if (args.len == 1 and std.mem.eql(u8, scope.file.token(tree.nodeMainToken(node)), "@tagName")) self.nameOf(scope, args[0]) else null;
+                return if (args.len == 1 and mem.eql(u8, scope.file.token(tree.nodeMainToken(node)), "@tagName"))
+                    self.nameOf(scope, args[0])
+                else
+                    null;
             },
             else => return null,
         }
@@ -958,10 +1247,12 @@ pub const Types = struct {
         const proto = tree.fullFnProto(&buffer, f.node) orelse return .unknown;
         const node = proto.ast.return_type.unwrap() orelse return .unknown;
         const inner = try self.callScope(f, caller, args);
-        if (std.mem.eql(u8, f.file.text(node), "type")) return self.typeReturned(f, inner);
+        if (mem.eql(u8, f.file.text(node), "type")) return self.typeReturned(f, inner);
         const ok = try self.eval(inner, node);
         // `!T` puts the bang before the type and outside its node.
-        if (tree.tokenTag(tree.firstToken(node) - 1) == .bang) return .{ .result = .{ .set = &Ty{ .err = null }, .ok = try self.new(ok) } };
+        if (tree.tokenTag(tree.firstToken(node) - 1) == .bang) {
+            return .{ .result = .{ .set = &Ty{ .err = null }, .ok = try self.new(ok) } };
+        }
         return ok;
     }
 
@@ -969,15 +1260,19 @@ pub const Types = struct {
         const tree = &f.file.tree;
         if (tree.nodeTag(f.node) != .fn_decl) return .unknown;
         const body = tree.nodeData(f.node).node_and_node[1];
-        var key: std.ArrayList(u8) = .empty;
+        var key: ArrayList(u8) = .empty;
         try key.print(self.a, "{x}:{d}", .{ @intFromPtr(f.file), @backingInt(f.node) });
-        var args: std.ArrayList(Ty) = .empty;
+        var args: ArrayList(Ty) = .empty;
         for (inner.names.values(), 0..) |l, i| {
             const t: Ty = if (l.ty == .meta) l.ty.meta.* else .unknown;
             try self.give(f, i, t);
             try args.append(self.a, t);
             try key.append(self.a, ',');
-            if (l.value) |v| try key.print(self.a, "{x}:{d}", .{ @intFromPtr(v.scope), @backingInt(v.node) }) else try self.write(&key, t);
+            if (l.value) |v| {
+                try key.print(self.a, "{x}:{d}", .{ @intFromPtr(v.scope), @backingInt(v.node) });
+            } else {
+                try self.write(&key, t);
+            }
         }
         if (self.insts.get(key.items)) |inst| return self.metaOf(.{ .inst = inst });
         var buffer: [2]Node.Index = undefined;
@@ -1004,7 +1299,7 @@ pub const Types = struct {
     }
 
     /// A text equal for equal types, for keys.
-    fn write(self: *Types, out: *std.ArrayList(u8), t: Ty) Error!void {
+    fn write(self: *Types, out: *ArrayList(u8), t: Ty) Error!void {
         const a = self.a;
         try out.appendSlice(a, @tagName(t));
         switch (t) {
@@ -1018,7 +1313,11 @@ pub const Types = struct {
                 try self.write(out, p.child.*);
             },
             .array => |x| {
-                if (x.len) |l| try out.print(a, "{x}:{d}", .{ @intFromPtr(l.scope), @backingInt(l.node) }) else try out.appendSlice(a, x.text);
+                if (x.len) |l| {
+                    try out.print(a, "{x}:{d}", .{ @intFromPtr(l.scope), @backingInt(l.node) });
+                } else {
+                    try out.appendSlice(a, x.text);
+                }
                 try self.write(out, x.child.*);
             },
             .vector => |x| try self.write(out, x.child.*),
@@ -1029,11 +1328,11 @@ pub const Types = struct {
     }
 
     pub fn same(self: *Types, l: Ty, r: Ty) Error!bool {
-        var x: std.ArrayList(u8) = .empty;
-        var y: std.ArrayList(u8) = .empty;
+        var x: ArrayList(u8) = .empty;
+        var y: ArrayList(u8) = .empty;
         try self.write(&x, l);
         try self.write(&y, r);
-        return std.mem.eql(u8, x.items, y.items);
+        return mem.eql(u8, x.items, y.items);
     }
 
     /// The value of a constant integer expression, when it is plain.
@@ -1076,7 +1375,7 @@ pub const Types = struct {
                 const args = tree.builtinCallParams(&buffer, node).?;
                 const name = file.token(tree.nodeMainToken(node));
                 if (args.len != 2) return null;
-                if (std.mem.eql(u8, name, "@as")) return self.int(scope, args[1]);
+                if (mem.eql(u8, name, "@as")) return self.int(scope, args[1]);
                 const Op = enum { @"@divTrunc", @"@divFloor", @"@rem", @"@mod", @"@min", @"@max" };
                 const op = std.meta.stringToEnum(Op, name) orelse return null;
                 const l = (try self.int(scope, args[0])) orelse return null;
@@ -1099,20 +1398,20 @@ pub const Types = struct {
                 const t = try self.eval(scope, arg);
                 if (t != .int or t.int.width() > 126) return null;
                 const bits: u7 = @intCast(t.int.width() - @intFromBool(t.int.signed));
-                if (std.mem.eql(u8, callee.func.name, "maxInt")) return (@as(i128, 1) << bits) - 1;
-                if (std.mem.eql(u8, callee.func.name, "minInt")) return if (t.int.signed) -(@as(i128, 1) << bits) else 0;
+                if (mem.eql(u8, callee.func.name, "maxInt")) return (@as(i128, 1) << bits) - 1;
+                if (mem.eql(u8, callee.func.name, "minInt")) return if (t.int.signed) -(@as(i128, 1) << bits) else 0;
                 return null;
             },
             .add, .sub, .mul, .div, .shl, .shr, .mod, .bit_or, .bit_and => |tag| {
                 const l = (try self.int(scope, data.node_and_node[0])) orelse return null;
                 const r = (try self.int(scope, data.node_and_node[1])) orelse return null;
                 return switch (tag) {
-                    .add => std.math.add(i128, l, r) catch null,
-                    .sub => std.math.sub(i128, l, r) catch null,
-                    .mul => std.math.mul(i128, l, r) catch null,
+                    .add => math.add(i128, l, r) catch null,
+                    .sub => math.sub(i128, l, r) catch null,
+                    .mul => math.mul(i128, l, r) catch null,
                     .div => if (r == 0) null else @divTrunc(l, r),
                     .mod => if (r <= 0) null else @mod(l, r),
-                    .shl => if (r < 0 or r > 126) null else std.math.shlExact(i128, l, @intCast(r)) catch null,
+                    .shl => if (r < 0 or r > 126) null else math.shlExact(i128, l, @intCast(r)) catch null,
                     .shr => if (r < 0 or r > 126) null else l >> @intCast(r),
                     .bit_or => l | r,
                     .bit_and => l & r,

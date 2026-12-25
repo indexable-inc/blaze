@@ -19,6 +19,7 @@ fn changing(sink: anytype, op: g.Operand) error{OutOfMemory}!bool {
     if (comptime @TypeOf(sink) == @TypeOf(null)) return true;
     return !try all(sink, try sink.unwritten(op.constant.value.static) orelse return true, .still);
 }
+
 fn anyChanging(sink: anytype, b: *const g.Body, r: g.Range) error{OutOfMemory}!bool {
     for (b.operands[r.start..][0..r.len]) |op| if (try changing(sink, op)) return true;
     return false;
@@ -30,9 +31,11 @@ fn anyChanging(sink: anytype, b: *const g.Body, r: g.Range) error{OutOfMemory}!b
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 /// New bits for a value that holds no address lead nowhere: `AtomicBool::new` makes its cell from a `bool`.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
-    const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
+    const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse
+        return false;
     return try shows(sink, value, try sink.whole(c.ty) orelse return false);
 }
+
 pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) error{OutOfMemory}!bool {
     const ts = sink.ts();
     const from = pointee(sink, value) orelse return try addressless(sink, value) and try addressless(sink, made);
@@ -46,6 +49,7 @@ pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) error{OutOfMemory}!bool {
     if (reading and to.ty == ty.Ty.unit and ts.tag(value) == .ptr and ts.tag(made) == .ptr) return true;
     return try plain(sink, a, reading) and try plain(sink, b, reading);
 }
+
 /// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
 fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
     const ts = sink.ts();
@@ -55,10 +59,13 @@ fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
         else => null,
     };
 }
+
 fn addressless(sink: anytype, whole: ty.Ty) error{OutOfMemory}!bool {
     return all(sink, whole, .addressless);
 }
+
 const types_max = 512;
+
 /// Whether no value of the type holds a pointer, a reference or a function (`addressless`), or whether nothing can be
 /// written through a shared reference to one, however deep (`still`). False where nobody can say.
 fn all(sink: anytype, whole: ty.Ty, comptime what: enum { addressless, still }) error{OutOfMemory}!bool {
@@ -82,18 +89,21 @@ fn all(sink: anytype, whole: ty.Ty, comptime what: enum { addressless, still }) 
     }
     return true;
 }
+
 fn unwrapped(sink: anytype, t: ty.Ty) ty.Ty {
     const ts = sink.ts();
     var x = t;
     while (ts.tag(x) == .adt and sink.isWrapper(ts.get(x).adt.def)) x = ts.items(ts.get(x).adt.args)[0].term();
     return x;
 }
+
 fn element(ts: ty.Types, t: ty.Ty) ty.Ty {
     return switch (ts.get(t)) {
         inline .slice, .array => |x| x.elem,
         else => t,
     };
 }
+
 /// A borrowed view must lead only to plain data. A cell can have the
 /// same layout as its field and still permit writes through a shared view.
 fn plain(sink: anytype, t: ty.Ty, reading: bool) error{OutOfMemory}!bool {
@@ -121,7 +131,10 @@ pub fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
             .use => |op| try changing(sink, op),
             .cast => |c| try changing(sink, c.value) or switch (c.kind) {
                 .with_exposed_provenance => true,
-                .transmute, .ptr_to_ptr => if (comptime @TypeOf(sink) == @TypeOf(null)) true else !try harmless(sink, b, c),
+                .transmute, .ptr_to_ptr => if (comptime @TypeOf(sink) == @TypeOf(null))
+                    true
+                else
+                    !try harmless(sink, b, c),
                 .unsize => if (comptime @TypeOf(sink) == @TypeOf(null)) true else try sink.rebuilds(c.ty),
                 else => false,
             },
@@ -148,6 +161,7 @@ fn constant(sink: anytype, op: g.Operand) !void {
 pub fn conjures(ts: ty.Types, from: ty.Ty, to: ty.Ty) bool {
     return hides(ts, to, false) and !hides(ts, from, true);
 }
+
 fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
     return switch (ts.get(t)) {
         .fn_ptr, .dynamic => true,
@@ -177,7 +191,8 @@ fn visit(b: *const g.Body, id: usize, sink: anytype, filter: ?Filter) !?g.Block 
             switch (st.assign.value) {
                 .use => |op| try constant(sink, op),
                 inline .repeat, .cast, .unary => |v| try constant(sink, v.value),
-                inline .binary, .checked, .unchecked => |v| for ([_]g.Operand{ v.lhs, v.rhs }) |op| try constant(sink, op),
+                inline .binary, .checked, .unchecked => |v| for ([_]g.Operand{ v.lhs, v.rhs }) |op|
+                    try constant(sink, op),
                 .aggregate => |v| for (b.operands[v.fields.start..][0..v.fields.len]) |op| try constant(sink, op),
                 .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
             }
@@ -229,7 +244,12 @@ fn successor(b: *const g.Body, t: g.Terminator, i: usize) ?g.Block {
             x.otherwise
         else
             null,
-        .call => |c| if (i == 0 and c.target != null) c.target else if (i == @intFromBool(c.target != null)) cleanup(c.unwind) else null,
+        .call => |c| if (i == 0 and c.target != null)
+            c.target
+        else if (i == @intFromBool(c.target != null))
+            cleanup(c.unwind)
+        else
+            null,
         inline .assert, .drop => |x| switch (i) {
             0 => x.target,
             1 => cleanup(x.unwind),
@@ -265,7 +285,10 @@ pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filte
             color[id] = .active;
             top.on = try visit(b, id, sink, filter);
         }
-        const dest = (if (top.on) |on| if (top.edge == 0) on else null else successor(b, info.terminator, top.edge)) orelse {
+        const dest = (if (top.on) |on|
+            if (top.edge == 0) on else null
+        else
+            successor(b, info.terminator, top.edge)) orelse {
             color[id] = .done;
             depth -= 1;
             continue;
@@ -277,7 +300,9 @@ pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filte
                 depth += 1;
             },
             .active => {
-                if (filter) |f| if (!f.contains(info.origin) and !f.contains(b.blocks[@backingInt(dest)].origin)) continue;
+                if (filter) |f| {
+                    if (!f.contains(info.origin) and !f.contains(b.blocks[@backingInt(dest)].origin)) continue;
+                }
                 sink.seed(.diverge);
                 sink.seed(.unbounded);
             },

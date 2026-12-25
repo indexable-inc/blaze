@@ -33,6 +33,7 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     try s.rawValue(e, temp);
     return temp;
 }
+
 /// The temporary that a `let` started for `e`, or in a constant one that never ends.
 fn kept(s: anytype, started: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
     if (started.get(e)) |l| return .of(l);
@@ -42,6 +43,7 @@ fn kept(s: anytype, started: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
     try s.emit(.{ .storage_live = l }, o);
     return .of(l);
 }
+
 /// How many adjustments of `e` come up to the last that makes a new value. The rest go on from
 /// that value's place.
 fn makes(s: anytype, e: h.Expr) usize {
@@ -50,6 +52,7 @@ fn makes(s: anytype, e: h.Expr) usize {
     while (n != 0 and steps[n - 1].kind == .deref) n -= 1;
     return n;
 }
+
 /// The expression names a place, so it needs no temporary.
 pub fn named(s: anytype, e: h.Expr) bool {
     const i = @backingInt(e);
@@ -60,15 +63,18 @@ pub fn named(s: anytype, e: h.Expr) bool {
         else => false,
     };
 }
+
 pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     const r = s.t.resolution[@backingInt(e)];
     return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
 }
+
 /// A static whose address is one constant. Each thread has its own copy of the others.
 pub fn shared(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     const def = static(s, e) orelse return null;
     return if (s.facts.statics.get(def).?.thread) null else def;
 }
+
 pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
@@ -76,7 +82,11 @@ pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     const info = s.facts.statics.get(def).?;
     if (info.thread) {
         // A reference, also to a `static mut`: borrows through a raw pointer could outlive the thread.
-        const ref = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = s.t.expr_ty[i], .mutability = info.mutability } });
+        const ref = try s.ts.make(.{ .ref = .{
+            .region = .re_erased,
+            .ty = s.t.expr_ty[i],
+            .mutability = info.mutability,
+        } });
         const tmp = try s.temp(ref, o);
         try s.assign(tmp, .{ .thread_local = def }, o);
         return s.project(tmp, .deref);
@@ -86,6 +96,7 @@ pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
     return s.project(tmp, .deref);
 }
+
 fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin) anyerror!g.Place {
     const mut = adj.kind.deref orelse return s.project(p, .deref);
     const def = s.facts.deref[@backingInt(mut)] orelse return error.GapDerefMethod;
@@ -93,7 +104,15 @@ fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin)
     const receiver = try s.ts.make(.{ .ref = .{ .ty = t, .region = .re_erased, .mutability = mut } });
     const input = try s.temp(receiver, o);
     s.region += 1;
-    try s.assign(input, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (mut == .mut) .mutable else .shared } }, o);
+    try s.assign(
+        input,
+        .{ .ref = .{
+            .place = p,
+            .region = @fromBackingInt(s.region),
+            .kind = if (mut == .mut) .mutable else .shared,
+        } },
+        o,
+    );
     const output = try s.ts.make(.{ .ref = .{ .ty = adj.target, .region = .re_erased, .mutability = mut } });
     const dest = try s.temp(output, o);
     const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
@@ -119,9 +138,11 @@ pub fn place(s: anytype, e: h.Expr, steps: []const typed.Adjust) anyerror!g.Plac
     }
     return p;
 }
+
 pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) anyerror!void {
     return applyTo(s, e, try initial(s, e), d, steps);
 }
+
 /// `from` holds the value of `e` before its adjustments.
 fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const typed.Adjust) anyerror!void {
     const i = @backingInt(e);
@@ -138,7 +159,15 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
         switch (adj.kind) {
             .borrow => |b| {
                 s.region += 1;
-                try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
+                try s.assign(
+                    dst,
+                    .{ .ref = .{
+                        .place = p,
+                        .region = @fromBackingInt(s.region),
+                        .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared,
+                    } },
+                    o,
+                );
             },
             .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
             .convert => |def| {
@@ -159,7 +188,16 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                     .mut_to_const_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };
-                try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target, .coerced = k == .mut_to_const_ptr } }, o);
+                try s.assign(
+                    dst,
+                    .{ .cast = .{
+                        .kind = cast_kind,
+                        .value = try s.read(t, p),
+                        .ty = adj.target,
+                        .coerced = k == .mut_to_const_ptr,
+                    } },
+                    o,
+                );
             },
         }
         if (j + 1 == steps.len) return;
@@ -177,8 +215,18 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         const tag = try s.temp(int, o);
         // In `enum E { A = 1, B = E::A as isize }` a value of `E` needs a layout, which needs the value of `B`.
         if (declared(s, value)) |ctor| {
-            const start: g.Operand = if (ctor.value) |def| .{ .constant = .{ .ty = int, .value = .{ .item = .{ .def = def, .args = .no_args } } } } else try s.integer(int, 0);
-            try s.assign(tag, if (ctor.after == 0) .{ .use = start } else .{ .binary = .{ .op = .add, .lhs = start, .rhs = try s.integer(int, ctor.after) } }, o);
+            const start: g.Operand = if (ctor.value) |def|
+                .{ .constant = .{ .ty = int, .value = .{ .item = .{ .def = def, .args = .no_args } } } }
+            else
+                try s.integer(int, 0);
+            try s.assign(
+                tag,
+                if (ctor.after == 0)
+                    .{ .use = start }
+                else
+                    .{ .binary = .{ .op = .add, .lhs = start, .rhs = try s.integer(int, ctor.after) } },
+                o,
+            );
             return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
         }
         const whole = try s.temp(s.result(value), o);
@@ -192,7 +240,15 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     const lent = s.ts.tag(s.t.expr_ty[@backingInt(value)]) == .ref;
     if ((lent or from != .ptr) and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
         // `r as &mut T` borrows from `r` again and does not move it. An adjusted `r` is new already.
-        if (makes(s, value) == 0 and from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
+        if (makes(s, value) == 0 and from == .ref and from.ref.mutability == .mut) {
+            return borrow(
+                s,
+                .{ .raw = false, .mutability = from.ref.mutability },
+                try s.project(try s.place(value), .deref),
+                d,
+                o,
+            );
+        }
         return s.assign(d, .{ .use = try s.operand(value) }, o);
     }
     // Between two function pointers `as` only coerces, and the checker made the coercion. What can still tell them
@@ -204,12 +260,18 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         .prim, .arbitrary_int => .with_exposed_provenance,
         else => return error.GapPointerCast,
     } else if ((to == .prim or to == .arbitrary_int) and (from == .ptr or from == .fn_ptr)) .expose_address else blk: {
-        if ((from != .prim and from != .arbitrary_int) or (to != .prim and to != .arbitrary_int)) return error.GapPointerCast;
+        if ((from != .prim and from != .arbitrary_int) or (to != .prim and to != .arbitrary_int)) {
+            return error.GapPointerCast;
+        }
         const ff = from == .prim and @backingInt(from.prim) >= @backingInt(ty.Prim.f16);
         const ft = to == .prim and @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
         break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
     };
-    try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value), .coerced = lent and to == .ptr } }, o);
+    try s.assign(
+        d,
+        .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value), .coerced = lent and to == .ptr } },
+        o,
+    );
 }
 
 /// The variant that `e` names, where it is no more than that name.
@@ -226,7 +288,17 @@ pub fn placeRoot(s: anytype, expr: h.Expr) !h.Origin {
     for (0..nesting.limit) |_| {
         const i = @backingInt(e);
         const node = s.h.exprs[i];
-        if (node == .field) e = node.field.value else if (node == .index) e = node.index.value else if (node == .downcast) e = node.downcast.value else if (node == .unary and node.unary.op == .deref) e = node.unary.value else return s.h.expr_origins[i];
+        if (node == .field) {
+            e = node.field.value;
+        } else if (node == .index) {
+            e = node.index.value;
+        } else if (node == .downcast) {
+            e = node.downcast.value;
+        } else if (node == .unary and node.unary.op == .deref) {
+            e = node.unary.value;
+        } else {
+            return s.h.expr_origins[i];
+        }
     }
     return error.GapExpressionDepth;
 }
@@ -244,6 +316,7 @@ pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.O
     mark.* = s.active.items.len;
     return taken(s, pat, e);
 }
+
 /// What the pattern of a `let` takes.
 pub fn taken(s: anytype, pat: h.Pat, e: h.Expr) anyerror!g.Operand {
     const j = @backingInt(pat);
@@ -259,6 +332,7 @@ pub fn extends(s: anytype, pat: h.Pat, e: h.Expr) !void {
     try extend(s, e, 0);
     if (try lends(s, pat, 0)) try hold(s, e, 0);
 }
+
 /// The pattern says `ref` itself. A binding that borrows by its default mode does not count.
 fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
     if (depth >= nesting.limit) return error.GapPatternDepth;
@@ -276,6 +350,7 @@ fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
     for (s.h.list(list)) |x| if (try lends(s, x, depth + 1)) return true;
     return false;
 }
+
 /// Starts the temporary of each value that the place `e` is in, the innermost first: what
 /// borrows from another ends before it.
 fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
@@ -290,7 +365,11 @@ fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
     if (!named(s, e) and !s.facts.promoted.base.contains(e) and !s.extended.contains(e))
         try s.extended.put(s.a, e, (try s.temp(s.t.expr_ty[i], s.h.expr_origins[i])).local);
     if (n != 0 and !s.coerced.contains(e))
-        try s.coerced.put(s.a, e, (try s.temp(s.t.adjusts[s.t.adjust_at[i] + n - 1].target, s.h.expr_origins[i])).local);
+        try s.coerced.put(
+            s.a,
+            e,
+            (try s.temp(s.t.adjusts[s.t.adjust_at[i] + n - 1].target, s.h.expr_origins[i])).local,
+        );
 }
 
 /// The initializer of a `super let`.
@@ -307,19 +386,21 @@ pub fn super(s: anytype, l: @FieldType(h.Stmt, "let")) ?h.Expr {
 /// are written: what their initializers borrow is a temporary of the same scope, and ends after them.
 pub fn outer(s: anytype, stmts: []const h.Stmt, ahead: bool) !void {
     var first = true;
-    for (stmts) |st| if (st == .let) {
-        if (super(s, st.let) == null) {
-            first = false;
-            continue;
+    for (stmts) |st| {
+        if (st == .let) {
+            if (super(s, st.let) == null) {
+                first = false;
+                continue;
+            }
+            const p = st.let.pat;
+            const pat = s.h.pats[@backingInt(p)];
+            if (pat != .bind or pat.bind.sub != .none or st.let.else_ != .none) return error.GapSuperLet;
+            // The enclosing `let` started them already.
+            if (s.map.contains(pat.bind.local) or first and !ahead) continue;
+            try s.declare(p, s.h.pat_origins[@backingInt(p)]);
+            try extends(s, p, super(s, st.let).?);
         }
-        const p = st.let.pat;
-        const pat = s.h.pats[@backingInt(p)];
-        if (pat != .bind or pat.bind.sub != .none or st.let.else_ != .none) return error.GapSuperLet;
-        // The enclosing `let` started them already.
-        if (s.map.contains(pat.bind.local) or first and !ahead) continue;
-        try s.declare(p, s.h.pat_origins[@backingInt(p)]);
-        try extends(s, p, super(s, st.let).?);
-    };
+    }
 }
 
 /// Where a borrowed temporary would live as long as the `let` does, so does a `super let`.
@@ -348,7 +429,8 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
             return s.arrays.put(s.a, e, (try s.temp(plan.array, s.h.expr_origins[@backingInt(e)])).local);
         },
         .array, .tuple => |r| s.h.list(r),
-        .call => |c| if (s.t.resolution[@backingInt(c.callee)] == .item and s.facts.constructors.contains(s.t.resolution[@backingInt(c.callee)].item.def)) s.h.list(c.args) else return,
+        .call => |c| if (s.t.resolution[@backingInt(c.callee)] == .item and
+            s.facts.constructors.contains(s.t.resolution[@backingInt(c.callee)].item.def)) s.h.list(c.args) else return,
         .struct_ => |x| {
             for (s.h.list(x.fields)) |f| try extend(s, f.value, depth + 1);
             return;
@@ -370,7 +452,15 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
 pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void {
     if (b.raw) return s.assign(d, .{ .raw_ref = .{ .mutability = b.mutability, .place = p } }, o);
     s.region += 1;
-    try s.assign(d, .{ .ref = .{ .kind = if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
+    try s.assign(
+        d,
+        .{ .ref = .{
+            .kind = if (b.mutability == .mut) .mutable else .shared,
+            .place = p,
+            .region = @fromBackingInt(s.region),
+        } },
+        o,
+    );
 }
 
 pub const Annotations = struct {
@@ -383,7 +473,12 @@ pub const Annotations = struct {
     written: @import("std").ArrayList(g.Written) = .empty,
     items: IdMap(h.Expr, g.WrittenRange) = .empty,
 
-    pub fn collect(self: *Annotations, a: @import("std").mem.Allocator, body: *const h.Body, t: *const typed.Typed) !void {
+    pub fn collect(
+        self: *Annotations,
+        a: @import("std").mem.Allocator,
+        body: *const h.Body,
+        t: *const typed.Typed,
+    ) !void {
         for (t.annotations) |ann| {
             switch (ann.on) {
                 .pat => |p| {

@@ -1,10 +1,11 @@
 //! Each trial starts in a fresh child. A failed setup or teardown discards the child.
 const std = @import("std");
+const os_fast = @import("../fast/os_fast.zig");
 const mac = @import("builtin").os.tag == .macos;
 const c = std.c;
 const p = std.posix;
 const linux = std.os.linux;
-const counters = @import("../fast/os_fast.zig").counters;
+const counters = os_fast.counters;
 
 // PROC_PIDTASKINFO in sys/proc_info.h.
 const Task = extern struct {
@@ -54,12 +55,13 @@ pub fn memoryUsed() !u64 {
 // ITIMER_PROF counts user and kernel time. ITIMER_REAL also catches blocked
 // calls. Both timers belong to the trial process alone.
 const Timer = enum(c_int) { real = 0, prof = 2 };
+
 fn arm(which: Timer, ms: u32) !void {
-    const timer: @import("../fast/os_fast.zig").CellTimer = .{
+    const timer: os_fast.CellTimer = .{
         .interval = .{ .sec = 0, .usec = 0 },
         .value = .{ .sec = @intCast(ms / 1000), .usec = @intCast(ms % 1000 * 1000) },
     };
-    if (@import("../fast/os_fast.zig").setitimer(@backingInt(which), &timer, null) != 0) return error.CellTimer;
+    if (os_fast.setitimer(@backingInt(which), &timer, null) != 0) return error.CellTimer;
 }
 
 var budget: u64 = 0;

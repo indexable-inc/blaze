@@ -3,6 +3,8 @@
 const std = @import("std");
 const scan = @import("../syntax/lex_scan.zig");
 const tt = @import("../names/tt.zig");
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 const Index = scan.Scanner(.index);
 const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
@@ -29,10 +31,11 @@ pub fn literal(src: S, span: b.Span) !Literal {
         },
         .char_lit, .byte_lit, .str_lit, .c_str_lit, .byte_str_lit, .raw_str_lit, .raw_c_str_lit, .raw_byte_str_lit => {
             const quote: u8 = if (t.tag == .char_lit or t.tag == .byte_lit) '\'' else '"';
-            start = (std.mem.findScalar(u8, src, quote) orelse return error.InvalidMacroText) + 1;
-            end = std.mem.findScalarLast(u8, src, quote) orelse return error.InvalidMacroText;
+            start = (mem.findScalar(u8, src, quote) orelse return error.InvalidMacroText) + 1;
+            end = mem.findScalarLast(u8, src, quote) orelse return error.InvalidMacroText;
             if (end < start) return error.InvalidMacroText;
-            const hashes = std.math.cast(u8, std.mem.countScalar(u8, src[0..start], '#')) orelse return error.InvalidMacroText;
+            const hashes = std.math.cast(u8, mem.countScalar(u8, src[0..start], '#')) orelse
+                return error.InvalidMacroText;
             tail = end + 1 + hashes;
             if (tail > src.len) return error.InvalidMacroText;
             kind = switch (t.tag) {
@@ -49,7 +52,12 @@ pub fn literal(src: S, span: b.Span) !Literal {
         },
         else => return error.InvalidMacroText,
     }
-    return .{ .kind = kind, .symbol = src[start..end], .suffix = if (tail == src.len) null else src[tail..], .span = span };
+    return .{
+        .kind = kind,
+        .symbol = src[start..end],
+        .suffix = if (tail == src.len) null else src[tail..],
+        .span = span,
+    };
 }
 
 pub fn parseLiteral(w: *b.Writer, src: S, span: b.Span) !void {
@@ -68,7 +76,10 @@ fn rejected(w: *b.Writer) !void {
 }
 
 fn punct(s: S) bool {
-    return s.len != 0 and std.mem.findScalar(u8, "=<>!~+-*/%^&|@.,;:#$?", s[0]) != null and !std.mem.startsWith(u8, s, "//") and !std.mem.startsWith(u8, s, "/*");
+    return s.len != 0 and
+        mem.findScalar(u8, "=<>!~+-*/%^&|@.,;:#$?", s[0]) != null and
+        !mem.startsWith(u8, s, "//") and
+        !mem.startsWith(u8, s, "/*");
 }
 
 const Parser = struct {
@@ -88,21 +99,34 @@ const Parser = struct {
                 p.rest = src[n..];
                 continue;
             }
-            if (std.mem.startsWith(u8, src, "//")) {
-                if (std.mem.startsWith(u8, src, "//!") or (std.mem.startsWith(u8, src, "///") and !std.mem.startsWith(u8, src, "////"))) return;
-                p.rest = src[std.mem.findScalar(u8, src, '\n') orelse src.len ..];
-            } else if (std.mem.startsWith(u8, src, "/*")) {
-                if (std.mem.startsWith(u8, src, "/*!") or (std.mem.startsWith(u8, src, "/**") and !std.mem.startsWith(u8, src, "/***") and !std.mem.startsWith(u8, src, "/**/"))) return;
+            if (mem.startsWith(u8, src, "//")) {
+                if (mem.startsWith(u8, src, "//!") or
+                    (mem.startsWith(u8, src, "///") and !mem.startsWith(u8, src, "////")))
+                {
+                    return;
+                }
+                p.rest = src[mem.findScalar(u8, src, '\n') orelse src.len ..];
+            } else if (mem.startsWith(u8, src, "/*")) {
+                if (mem.startsWith(u8, src, "/*!") or
+                    (mem.startsWith(u8, src, "/**") and
+                        !mem.startsWith(u8, src, "/***") and
+                        !mem.startsWith(u8, src, "/**/")))
+                {
+                    return;
+                }
                 p.rest = src[scan.blockEnd(false, src, 2) orelse return error.InvalidMacroText ..];
             } else break;
         }
     }
 
     /// A doc comment is an attribute to a macro.
-    fn doc(p: *Parser, list: *std.ArrayList(b.Tree)) !void {
+    fn doc(p: *Parser, list: *ArrayList(b.Tree)) !void {
         const src = p.rest;
         const line = src[1] == '/';
-        const end = if (line) std.mem.findScalar(u8, src, '\n') orelse src.len else scan.blockEnd(false, src, 2) orelse return error.InvalidMacroText;
+        const end = if (line)
+            mem.findScalar(u8, src, '\n') orelse src.len
+        else
+            scan.blockEnd(false, src, 2) orelse return error.InvalidMacroText;
         p.rest = src[end..];
         const s = p.s;
         try s.charge(6);
@@ -115,12 +139,18 @@ const Parser = struct {
         const index = try s.resolve(try s.store(.fromOwnedSlice(inside)), true);
         try list.append(s.lists, .{ .punct = .{ .ch = '#', .joint = false, .span = p.span } });
         if (src[2] == '!') try list.append(s.lists, .{ .punct = .{ .ch = '!', .joint = false, .span = p.span } });
-        try list.append(s.lists, .{ .group = .{ .delimiter = .bracket, .stream = @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
+        try list.append(s.lists, .{ .group = .{
+            .delimiter = .bracket,
+            .stream = @fromBackingInt(index),
+            .open = p.span,
+            .close = p.span,
+            .entire = p.span,
+        } });
     }
 
     fn sequence(p: *Parser, close: u8, depth: usize) anyerror!b.Stream {
         if (depth > max_depth) return error.MacroGroupDepth;
-        var list: std.ArrayList(b.Tree) = .empty;
+        var list: ArrayList(b.Tree) = .empty;
         const s = p.s;
         while (true) {
             try p.trivia();
@@ -129,7 +159,7 @@ const Parser = struct {
                 if (close != 0) return error.InvalidMacroText;
                 break;
             }
-            if (std.mem.startsWith(u8, src, "//") or std.mem.startsWith(u8, src, "/*")) {
+            if (mem.startsWith(u8, src, "//") or mem.startsWith(u8, src, "/*")) {
                 try p.doc(&list);
                 continue;
             }
@@ -137,12 +167,18 @@ const Parser = struct {
             p.rest = src[1..];
             if (ch == close and close != 0) break;
             try s.charge(1);
-            if (std.mem.findScalar(u8, "({[", ch)) |i| {
+            if (mem.findScalar(u8, "({[", ch)) |i| {
                 const inner = try p.sequence(")}]"[i], depth + 1);
                 const index = try s.resolve(inner, true);
                 const empty = s.streams.items[index].items.len == 0;
                 if (empty) try s.release(index);
-                try list.append(s.lists, .{ .group = .{ .delimiter = @fromBackingInt(@as(u8, @intCast(i))), .stream = if (empty) null else @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
+                try list.append(s.lists, .{ .group = .{
+                    .delimiter = @fromBackingInt(@as(u8, @intCast(i))),
+                    .stream = if (empty) null else @fromBackingInt(index),
+                    .open = p.span,
+                    .close = p.span,
+                    .entire = p.span,
+                } });
                 continue;
             }
             if (punct(src)) {
@@ -159,11 +195,19 @@ const Parser = struct {
                     try list.append(s.lists, .{ .punct = .{ .ch = '\'', .joint = true, .span = p.span } });
                     word = word[1..];
                 }
-                const raw = std.mem.startsWith(u8, word, "r#");
+                const raw = mem.startsWith(u8, word, "r#");
                 if (raw) word = word[2..];
                 if (!try @import("../syntax/nfc.zig").plain(word)) return error.UnsupportedMacroIdentifierNormalization;
-                if (raw) for ([_]S{ "_", "self", "Self", "super", "crate" }) |bad| if (std.mem.eql(u8, word, bad)) return error.InvalidMacroText;
-                try list.append(s.lists, .{ .ident = .{ .symbol = word, .prefix = if (raw) .raw else .normal, .span = p.span } });
+                if (raw) {
+                    for ([_]S{ "_", "self", "Self", "super", "crate" }) |bad| {
+                        if (mem.eql(u8, word, bad)) return error.InvalidMacroText;
+                    }
+                }
+                try list.append(s.lists, .{ .ident = .{
+                    .symbol = word,
+                    .prefix = if (raw) .raw else .normal,
+                    .span = p.span,
+                } });
             } else {
                 try list.append(s.lists, .{ .literal = try literal(word, p.span) });
             }
@@ -184,8 +228,8 @@ pub fn parse(s: *Server, w: *b.Writer, src: S, span: b.Span) !void {
 
 const Printer = struct {
     s: *Server,
-    out: std.ArrayList(u8) = .empty,
-    scratch: std.ArrayList(u8) = .empty,
+    out: ArrayList(u8) = .empty,
+    scratch: ArrayList(u8) = .empty,
     left: usize = 2_000_000,
     limit: usize,
 
@@ -223,7 +267,10 @@ const Printer = struct {
                 },
                 .group => |g| {
                     const left, const right = switch (g.delimiter) {
-                        .brace => .{ @as(S, if (g.stream == null) "{" else "{ "), @as(S, if (g.stream == null) "}" else " }") },
+                        .brace => .{
+                            @as(S, if (g.stream == null) "{" else "{ "),
+                            @as(S, if (g.stream == null) "}" else " }"),
+                        },
                         .paren => .{ @as(S, "("), @as(S, ")") },
                         .bracket => .{ @as(S, "["), @as(S, "]") },
                         .none, .fragment => .{ @as(S, ""), @as(S, "") },
@@ -249,7 +296,22 @@ test "rust.host parsed streams own text and preserve groups, joint punctuation a
     defer arena.deinit();
     const a = arena.allocator();
     const site: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = a, .lists = a, .spans = &.{.{ .start = 0, .end = 1, .file = "test", .local = null, .parent = null, .source = site, .line = 1, .column = 1, .context = 0 }}, .call_site = site };
+    var s = Server{
+        .a = a,
+        .lists = a,
+        .spans = &.{.{
+            .start = 0,
+            .end = 1,
+            .file = "test",
+            .local = null,
+            .parent = null,
+            .source = site,
+            .line = 1,
+            .column = 1,
+            .context = 0,
+        }},
+        .call_site = site,
+    };
     const cases = [_]struct { S, ?S }{
         .{ "", "" },
         .{ "(r#match::item('a, [1.0e-3f64,0x1_au32]))", "(r#match :: item ('a , [1.0e-3f64 , 0x1_au32]))" },

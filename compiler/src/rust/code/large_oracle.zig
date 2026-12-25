@@ -12,6 +12,7 @@ const ids = @import("../ids.zig");
 const Origin = @import("../body/hir.zig").Origin;
 const Table = lower.calls.records_api.Table;
 const A = std.mem.Allocator;
+const testing = std.testing;
 const word = ty.Ty.prim(.u64);
 const c_symbol: ids.Symbol = @fromBackingInt(1);
 
@@ -33,7 +34,11 @@ const Fixture = struct {
         @memset(field_types, word);
         const info = try a.alloc(layout.Layout, fields);
         @memset(info, layout.primitive(.u64, 8));
-        try table.put(a, record, .{ .fields = field_types, .info = try layout.held(a, try layout.record(a, info, .{ .c = true })), .c = true });
+        try table.put(a, record, .{
+            .fields = field_types,
+            .info = try layout.held(a, try layout.record(a, info, .{ .c = true })),
+            .c = true,
+        });
 
         const types = try a.alloc(ty.Arg, n + 3);
         @memset(types, .of(.ty, word));
@@ -60,7 +65,13 @@ const Fixture = struct {
         const origins = try a.alloc(Origin, statements.len);
         @memset(origins, locals[0].origin);
         body.statement_origins = origins;
-        statements[0] = .{ .assign = .{ .place = .of(@fromBackingInt(4)), .value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = def, .variant = 0, .args = .no_args } }, .fields = .{ .len = fields } } } } };
+        statements[0] = .{ .assign = .{
+            .place = .of(@fromBackingInt(4)),
+            .value = .{ .aggregate = .{
+                .kind = .{ .adt = .{ .def = def, .variant = 0, .args = .no_args } },
+                .fields = .{ .len = fields },
+            } },
+        } };
         const projections = try a.alloc(g.Projection, fields);
         body.projections = projections;
         const prime = try ts.make(.{ .ct_int = .{ .ty = ty.Ty.prim(.u64), .w0 = 31, .w1 = 0, .w2 = 0, .w3 = 0 } });
@@ -73,33 +84,61 @@ const Fixture = struct {
                 statements[1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .use = field } } };
                 continue;
             }
-            statements[2 * i] = .{ .assign = .{ .place = .of(.ret), .value = .{ .binary = .{ .op = .mul, .lhs = operand(0), .rhs = .{ .constant = .{ .ty = word, .value = .{ .term = prime } } } } } } };
-            statements[2 * i + 1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .binary = .{ .op = .add, .lhs = operand(0), .rhs = field } } } };
+            statements[2 * i] = .{ .assign = .{
+                .place = .of(.ret),
+                .value = .{ .binary = .{
+                    .op = .mul,
+                    .lhs = operand(0),
+                    .rhs = .{ .constant = .{ .ty = word, .value = .{ .term = prime } } },
+                } },
+            } };
+            statements[2 * i + 1] = .{ .assign = .{
+                .place = .of(.ret),
+                .value = .{ .binary = .{ .op = .add, .lhs = operand(0), .rhs = field } },
+            } };
         }
         if (convention == .empty) {
             // A by-value parameter must not alias the caller's copy.
             var original = operand(4);
             original.copy.path = .{ .start = fields - 1, .len = 1 };
-            statements[count - 1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .binary = .{ .op = .sub, .lhs = operand(0), .rhs = original } } } };
+            statements[count - 1] = .{ .assign = .{
+                .place = .of(.ret),
+                .value = .{ .binary = .{ .op = .sub, .lhs = operand(0), .rhs = original } },
+            } };
         }
         const blocks = try a.dupe(g.BlockInfo, body.blocks);
         body.blocks = blocks;
         blocks[0].statements = .{ .len = 1 };
-        const callee: g.Operand = if (convention != .empty) operand(1) else .{ .constant = .{ .ty = try ts.make(.{ .fn_def = .{ .def = .fromRaw(9), .args = .no_args } }), .value = .zero_sized } };
-        blocks[0].terminator = .{ .call = .{ .callee = callee, .args = .{ .start = fields, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
+        const callee: g.Operand = if (convention != .empty)
+            operand(1)
+        else
+            .{ .constant = .{
+                .ty = try ts.make(.{ .fn_def = .{ .def = .fromRaw(9), .args = .no_args } }),
+                .value = .zero_sized,
+            } };
+        blocks[0].terminator = .{ .call = .{
+            .callee = callee,
+            .args = .{ .start = fields, .len = n + 2 },
+            .dest = .of(@fromBackingInt(5)),
+            .target = @fromBackingInt(1),
+            .unwind = .unreachable_,
+        } };
         blocks[1].statements = .{ .start = 1, .len = count - 1 };
         return .{ .body = body, .signature = sig, .record = record };
     }
 };
 
 pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: u32, fields: u32) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var table: Table = .{};
     const caller = try Fixture.init(a, ts, &table, n, fields, c_symbol);
     var module: ssa.Module = .{};
-    const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .c_abi = .only(c_symbol, "C"), .target = abi }));
+    const entry = try module.addFunction(
+        a,
+        try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .c_abi = .only(c_symbol, "C"), .target = abi }),
+    );
     var code = try calling.publishAbi(a, &module, abi);
     defer code.deinit();
     const cc = comptime calling.callerConvention(abi);
@@ -109,7 +148,13 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
     for (0..2048) |_| {
         const x = rng.int(u64);
         const y = rng.int(u64);
-        errdefer std.debug.print("large record {s} fields={d} prefix={d} x={x} y={x}\n", .{ @tagName(abi), fields, n, x, y });
+        errdefer std.debug.print("large record {s} fields={d} prefix={d} x={x} y={x}\n", .{
+            @tagName(abi),
+            fields,
+            n,
+            x,
+            y,
+        });
         var total: u64 = 1;
         for (0..n) |_| total = total *% 31 +% x;
         var expected: u64 = 0;
@@ -117,12 +162,12 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
             const input = if (i % 2 == 0) x else y;
             expected = expected *% 31 +% (input *% (i + 1) +% total +% y);
         }
-        try std.testing.expectEqual(expected, run(address, x, y));
+        try testing.expectEqual(expected, run(address, x, y));
     }
 }
 
 test "rust.code large records pass by value and return through memory" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -150,13 +195,16 @@ test "rust.code large records pass by value and return through memory" {
         const id = try module.addFunction(a, try lower.lowerWith(a, ts, &callee, .{ .records = &table }));
         var instances: lower.calls.Instances = .{};
         try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, caller.signature) });
-        const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .instances = &instances }));
+        const entry = try module.addFunction(
+            a,
+            try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .instances = &instances }),
+        );
         var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64, u64) callconv(.c) u64, entry);
         var bodies: lower.evaluator.Bodies = .{};
         try bodies.put(a, item, &callee);
-        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
         defer scratch.deinit();
         for (0..2048) |_| {
             defer _ = scratch.reset(.retain_capacity);
@@ -169,9 +217,17 @@ test "rust.code large records pass by value and return through memory" {
                 expected = expected *% 31 +% v;
             }
             expected -%= if (fields % 2 == 0) y else x;
-            const interpreted = try lower.evaluator.program(scratch.allocator(), ts, &caller.body, &.{ 0, x, y }, &bodies, 1024, .{ .table = &table });
-            try std.testing.expectEqual(@as(u128, expected), interpreted);
-            try std.testing.expectEqual(expected, run(0, x, y));
+            const interpreted = try lower.evaluator.program(
+                scratch.allocator(),
+                ts,
+                &caller.body,
+                &.{ 0, x, y },
+                &bodies,
+                1024,
+                .{ .table = &table },
+            );
+            try testing.expectEqual(@as(u128, expected), interpreted);
+            try testing.expectEqual(expected, run(0, x, y));
         }
     }
 }

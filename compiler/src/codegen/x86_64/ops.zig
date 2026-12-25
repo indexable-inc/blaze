@@ -20,7 +20,10 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             return switch (fence.kind) {
                 .compiler => {},
                 .full => b.appendSlice(a, (ssa.Barrier{ .kind = .mfence }).x86_64().?),
-                .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => b.appendSlice(a, fence.x86_64() orelse return error.UnsupportedOp),
+                .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => b.appendSlice(
+                    a,
+                    fence.x86_64() orelse return error.UnsupportedOp,
+                ),
             };
         },
         else => {},
@@ -33,7 +36,11 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     const rex: u8 = if (wide) 0x49 else 0x41;
     // TSO provides acquire/release on naturally aligned loads/stores.
     if (x.op == .atomic_load or x.op == .atomic_rmw_and or x.op == .atomic_rmw_or or x.op == .atomic_rmw_xor) {
-        if (byte or word) try b.appendSlice(a, &.{ rex, 0x0f, if (word) 0xb7 else 0xb6, 0x02 }) else try b.appendSlice(a, &.{ rex, 0x8b, 0x02 });
+        if (byte or word) {
+            try b.appendSlice(a, &.{ rex, 0x0f, if (word) 0xb7 else 0xb6, 0x02 });
+        } else {
+            try b.appendSlice(a, &.{ rex, 0x8b, 0x02 });
+        }
         if (x.op == .atomic_load) return;
         try c.read(x.rhs, .r11);
         // Failed cmpxchg refreshes the expected value in RAX.
@@ -79,6 +86,7 @@ fn cmpxchg(c: anytype, rex: u8, byte: bool, word: bool) !void {
 fn back(c: anytype, start: usize) i8 {
     return -@as(i8, @intCast(c.b.items.len + 2 - start));
 }
+
 const forward = enc.forward;
 const bind = enc.bind;
 

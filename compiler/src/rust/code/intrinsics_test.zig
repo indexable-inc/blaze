@@ -8,6 +8,8 @@ const calling = @import("../../codegen/tests/calling.zig");
 const lower = @import("lower.zig");
 const intrin = @import("intrinsics.zig");
 const Target = @import("abi.zig").Target;
+const heap = std.heap;
+const testing = std.testing;
 
 // Exhaust GP registers while XMM registers still have room. The shared
 // overflow area must then advance through i32, f64, i32 and f64 in order.
@@ -34,20 +36,21 @@ test "rust.code C variadic definitions cross both register limits" {
 }
 
 const CCaller = *const fn (usize, u64, [*]const i32, [*]const f64) callconv(.c) u64;
+
 pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     try checkOrder(target, gp_first, oracle);
 }
 
 fn checkOrder(comptime target: Target, comptime kinds: []const u8, oracle: ?CCaller) !void {
     const floats_first = comptime std.mem.eql(u8, kinds, fp_first);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
     try global.init(a);
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    var intrinsics: @import("intrinsics.zig").Table = .{};
+    var intrinsics: intrin.Table = .{};
     const int_item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
     const fp_item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(2), .args = .no_args } });
     try intrinsics.put(a, int_item, .va_arg);
@@ -102,13 +105,20 @@ fn checkOrder(comptime target: Target, comptime kinds: []const u8, oracle: ?CCal
         .unwind = .unreachable_,
     } };
     const abi: @import("../ids.zig").Symbol = @fromBackingInt(1);
-    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, .prim(.u64)), .of(.ty, .prim(.u64)) }), .flags = .{ .variadic = true }, .abi = abi } });
+    const sig = try ts.make(.{ .sig = .{
+        .tys = try ts.list(&.{ .of(.ty, .prim(.u64)), .of(.ty, .prim(.u64)) }),
+        .flags = .{ .variadic = true },
+        .abi = abi,
+    } });
     var instances: @import("abi.zig").Instances = .{};
     try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
     var bodies: lower.evaluator.Bodies = .{};
     try bodies.put(a, item, &body);
-    const wrap = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .target = target, .c_abi = .only(abi, "C") }));
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const wrap = try module.addFunction(
+        a,
+        try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .target = target, .c_abi = .only(abi, "C") }),
+    );
+    var scratch = heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     var code = try calling.publishAbi(a, &module, target);
     defer code.deinit();
@@ -117,7 +127,26 @@ fn checkOrder(comptime target: Target, comptime kinds: []const u8, oracle: ?CCal
     // integers fit in x0..7 and the only stack arguments are two doubles,
     // so a fixed prototype gives exactly the AAPCS argument locations.
     const Caller = if (target == .aapcs64 and host.os.tag.isDarwin())
-        *const fn (u64, i32, f64, i32, f64, i32, f64, i32, f64, i32, f64, i32, f64, f64, f64, f64, i32, f64) callconv(.c) u64
+        *const fn (
+            u64,
+            i32,
+            f64,
+            i32,
+            f64,
+            i32,
+            f64,
+            i32,
+            f64,
+            i32,
+            f64,
+            i32,
+            f64,
+            f64,
+            f64,
+            f64,
+            i32,
+            f64,
+        ) callconv(.c) u64
     else
         *const fn (u64, ...) callconv(convention) u64;
     const run = try code.getFn(Caller, id);
@@ -149,21 +178,73 @@ fn checkOrder(comptime target: Target, comptime kinds: []const u8, oracle: ?CCal
                 defer gp += 1;
                 break :blk @bitCast(@as(i64, i[gp]));
             };
-            v.* = .{ .t = if (kind == 'd') .prim(.f64) else .prim(.i32), .bits = if (kind == 'd') word else @as(u32, @truncate(word)) };
+            v.* = .{
+                .t = if (kind == 'd') .prim(.f64) else .prim(.i32),
+                .bits = if (kind == 'd') word else @as(u32, @truncate(word)),
+            };
             expected = expected *% seed +% word;
         }
-        const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{seed}, &.{}, 512, .{ .intrinsics = &intrinsics, .varargs = &values });
-        try std.testing.expectEqual(@as(u128, expected), result);
+        const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{seed}, &.{}, 512, .{
+            .intrinsics = &intrinsics,
+            .varargs = &values,
+        });
+        try testing.expectEqual(@as(u128, expected), result);
         const int: u32 = @bitCast(i[0]);
         const double_bits: u64 = @bitCast(d[0]);
-        const through = try lower.evaluator.program(scratch.allocator(), ts, &caller, &.{ seed, int, double_bits }, &bodies, 512, .{ .intrinsics = &intrinsics, .instances = &instances });
-        try std.testing.expectEqual(through, @as(u128, nested(seed, int, double_bits)));
-        if (oracle) |invoke| try std.testing.expectEqual(expected, invoke(@intFromPtr(run), seed, &i, &d));
+        const through = try lower.evaluator.program(
+            scratch.allocator(),
+            ts,
+            &caller,
+            &.{ seed, int, double_bits },
+            &bodies,
+            512,
+            .{ .intrinsics = &intrinsics, .instances = &instances },
+        );
+        try testing.expectEqual(through, @as(u128, nested(seed, int, double_bits)));
+        if (oracle) |invoke| try testing.expectEqual(expected, invoke(@intFromPtr(run), seed, &i, &d));
         const direct = if (floats_first)
-            run(seed, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], i[0], i[1], i[2], i[3], i[4], i[5], d[9], i[6])
+            run(
+                seed,
+                d[0],
+                d[1],
+                d[2],
+                d[3],
+                d[4],
+                d[5],
+                d[6],
+                d[7],
+                d[8],
+                i[0],
+                i[1],
+                i[2],
+                i[3],
+                i[4],
+                i[5],
+                d[9],
+                i[6],
+            )
         else
-            run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]);
-        try std.testing.expectEqual(expected, direct);
+            run(
+                seed,
+                i[0],
+                d[0],
+                i[1],
+                d[1],
+                i[2],
+                d[2],
+                i[3],
+                d[3],
+                i[4],
+                d[4],
+                i[5],
+                d[5],
+                d[6],
+                d[7],
+                d[8],
+                i[6],
+                d[9],
+            );
+        try testing.expectEqual(expected, direct);
     }
 }
 
@@ -172,7 +253,10 @@ fn rotateGraph(a: std.mem.Allocator, ts: ty.Types, item: ty.Ty, high: bool) !g.B
         "2 u64 u128 u32 u128; goto 1; 3 shr 3 2; 0 cast 3; ret"
     else
         "2 u64 u128 u32 u128; goto 1; 0 cast 3; ret");
-    body.operands = try a.dupe(g.Operand, &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } });
+    body.operands = try a.dupe(
+        g.Operand,
+        &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } },
+    );
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
     blocks[0].terminator = .{ .call = .{
         .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } },
@@ -192,7 +276,7 @@ fn rotateGraph(a: std.mem.Allocator, ts: ty.Types, item: ty.Ty, high: bool) !g.B
 }
 
 test "rust.code u128 rotate intrinsics preserve both limbs across the word boundary" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -200,7 +284,7 @@ test "rust.code u128 rotate intrinsics preserve both limbs across the word bound
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
     const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var scratch = heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     for ([_]intrin.Op{ .rotate_left, .rotate_right }) |op| {
         var table: intrin.Table = .{};
@@ -222,9 +306,11 @@ test "rust.code u128 rotate intrinsics preserve both limbs across the word bound
                 const doubled = (@as(u256, x) << 128) | x;
                 const start: u8 = @truncate((if (op == .rotate_left) 0 -% count else count) & 127);
                 const expected: u64 = @truncate(doubled >> (start + @as(u8, if (high) 64 else 0)));
-                const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{ x, count }, &.{}, 32, .{ .intrinsics = &table });
-                try std.testing.expectEqual(@as(u128, expected), result);
-                try std.testing.expectEqual(expected, run(@truncate(x), @truncate(x >> 64), count));
+                const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{ x, count }, &.{}, 32, .{
+                    .intrinsics = &table,
+                });
+                try testing.expectEqual(@as(u128, expected), result);
+                try testing.expectEqual(expected, run(@truncate(x), @truncate(x >> 64), count));
             }
         }
     }
@@ -291,7 +377,7 @@ fn digits(comptime shift: u5) [32]u2 {
 }
 
 test "rust.code byte lane widening pair sums and 32 byte sign masks" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const global = try a.create(ty.Global);
@@ -299,7 +385,7 @@ test "rust.code byte lane widening pair sums and 32 byte sign masks" {
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
     const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var scratch = heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const rows = comptime [_]Row{
         .{ .op = .widen_add_pairs, .lanes = &.{ 0, 1, 2, 3, 0, 2, 1, 3, 0, 3, 2, 1, 0, 0, 3, 3 } },
@@ -327,9 +413,17 @@ test "rust.code byte lane widening pair sums and 32 byte sign masks" {
             if (i < 16) @memset(&bytes, if (i < 8) 255 else 0);
             const index = i % 8;
             const expected = reference(row, bytes, index);
-            const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{ bytes[0], bytes[1], bytes[2], bytes[3], index }, &.{}, 512, .{ .intrinsics = &table });
-            try std.testing.expectEqual(@as(u128, expected), result);
-            try std.testing.expectEqual(@as(u64, expected), run(bytes[0], bytes[1], bytes[2], bytes[3], index));
+            const result = try lower.evaluator.program(
+                scratch.allocator(),
+                ts,
+                &body,
+                &.{ bytes[0], bytes[1], bytes[2], bytes[3], index },
+                &.{},
+                512,
+                .{ .intrinsics = &table },
+            );
+            try testing.expectEqual(@as(u128, expected), result);
+            try testing.expectEqual(@as(u64, expected), run(bytes[0], bytes[1], bytes[2], bytes[3], index));
         }
     }
 }

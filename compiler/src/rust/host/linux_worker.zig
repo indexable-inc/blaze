@@ -1,14 +1,19 @@
-//! Runs one build script, macro program or C compiler, confined and within limits. The arguments and the status are those of
-//! worker.c, which does this on macOS. It is alone in its process and calls the system without a libc.
+//! Runs one build script, macro program or C compiler, confined and within limits. The arguments and the status are
+//! those of worker.c, which does this on macOS. It is alone in its process and calls the system without a libc.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const answers = @import("linux_answers.zig");
-const Tree = @import("linux_tree.zig").Tree;
-const read = @import("linux_tree.zig").read;
+const Tree = linux_tree.Tree;
+const read = linux_tree.read;
 const A = std.mem.Allocator;
 const S = []const u8;
+const linux_tree = @import("linux_tree.zig");
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
 
@@ -49,8 +54,8 @@ pub const Job = struct {
     cwd: Z,
     /// Whether it may start others.
     forks: bool,
-    /// Bytes that each process of the run has from the one that it is a copy of, where that is large, as a test program is.
-    /// They do not count. The worker itself is small.
+    /// Bytes that each process of the run has from the one that it is a copy of, where that is large, as a test program
+    /// is. They do not count. The worker itself is small.
     copied: u64 = 0,
     /// The pinned C compiler rather than a guest that called for it.
     tool: bool = false,
@@ -64,7 +69,7 @@ pub const Job = struct {
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena = heap.ArenaAllocator.init(heap.page_allocator);
     const a = arena.allocator();
     const args = init.args.toSlice(a) catch return @backingInt(Status.preparation);
     const job = parse(a, args) catch |err| {
@@ -96,26 +101,40 @@ fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
     var numbers: [5]u64 = undefined;
-    var it = std.mem.splitScalar(u8, args[1], ',');
-    for (&numbers) |*n| n.* = std.fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
+    var it = mem.splitScalar(u8, args[1], ',');
+    for (&numbers) |*n| {
+        n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
+    }
     if (it.next() != null) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
-    var grants: std.ArrayList(rules.Grant) = .empty;
-    var env: std.ArrayList(?[*:0]const u8) = .empty;
+    var grants: ArrayList(rules.Grant) = .empty;
+    var env: ArrayList(?[*:0]const u8) = .empty;
     var rest = args[5..];
     var job: Job = .{
-        .limits = .{ .cpu = numbers[0], .file = numbers[1], .wall = numbers[2], .all = numbers[3], .memory = numbers[4] },
+        .limits = .{
+            .cpu = numbers[0],
+            .file = numbers[1],
+            .wall = numbers[2],
+            .all = numbers[3],
+            .memory = numbers[4],
+        },
         .grants = undefined,
         .known = undefined,
         .cwd = source,
         .forks = false,
         .start = undefined,
     };
-    var known: std.ArrayList(S) = .empty;
+    var known: ArrayList(S) = .empty;
     try known.appendSlice(a, &.{ source, out });
     var own = rules.Rights.own;
     const runs: rules.Rights = .{ .read_file = true, .read_dir = true, .execute = true };
-    try grants.appendSlice(a, &.{ .{ .path = image, .rights = runs, .required = true }, .{ .path = source, .rights = .read, .required = true } });
+    try grants.appendSlice(
+        a,
+        &.{
+            .{ .path = image, .rights = runs, .required = true },
+            .{ .path = source, .rights = .read, .required = true },
+        },
+    );
     var tools: ?Z = null;
     var shims: ?Z = null;
     if (rest.len > 2 and is(rest[0], "+tool")) {
@@ -137,18 +156,29 @@ fn parse(a: A, args: []const Z) !Job {
             // What the guest compiled there.
             own.execute = true;
             shims, tools = .{ rest[1], rest[2] };
-            job.ask = try std.fmt.allocPrintSentinel(a, "{s}/ask", .{rest[2]}, 0);
+            job.ask = try fmt.allocPrintSentinel(a, "{s}/ask", .{rest[2]}, 0);
             try grants.appendSlice(a, &.{
                 .{ .path = rest[1], .rights = runs, .required = true },
                 .{ .path = rest[2], .rights = .read, .required = true },
-                .{ .path = job.ask.?, .rights = .{ .read_file = true, .read_dir = true, .write_file = true, .make_reg = true, .remove_file = true, .truncate = true }, .required = true },
+                .{
+                    .path = job.ask.?,
+                    .rights = .{
+                        .read_file = true,
+                        .read_dir = true,
+                        .write_file = true,
+                        .make_reg = true,
+                        .remove_file = true,
+                        .truncate = true,
+                    },
+                    .required = true,
+                },
             });
             rest = rest[3..];
         }
     } else return error.HostLibrary;
     try grants.append(a, .{ .path = out, .rights = own, .required = true });
-    // A script knows by name what it may read, as a `build-reads` path or the directory of a dependency, so the directories
-    // above it are there for it: `realpath` asks of each whether it is a link.
+    // A script knows by name what it may read, as a `build-reads` path or the directory of a dependency, so the
+    // directories above it are there for it: `realpath` asks of each whether it is a link.
     while (rest.len != 0 and rest[0].len != 0 and rest[0][0] == '/') : (rest = rest[1..]) {
         try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
         try known.append(a, rest[0]);
@@ -160,23 +190,40 @@ fn parse(a: A, args: []const Z) !Job {
         try grants.append(a, .{ .path = path, .rights = .{ .read_file = true, .execute = true } });
         try grants.append(a, .{ .path = "/etc/ld.so.cache", .rights = .{ .read_file = true } });
         const beside = std.fs.path.dirname(path).?;
-        const places = [_]S{ beside, "/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu", "/lib64", "/usr/lib64", "/lib", "/usr/lib" };
-        for (libraries) |name| for (places) |place| if (try real(a, try std.fs.path.joinZ(a, &.{ place, name }))) |file| {
-            try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
+        const places = [_]S{
+            beside,
+            "/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
+            "/lib64",
+            "/usr/lib64",
+            "/lib",
+            "/usr/lib",
         };
+        for (libraries) |name| {
+            for (places) |place| {
+                if (try real(a, try std.fs.path.joinZ(a, &.{ place, name }))) |file| {
+                    try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
+                }
+            }
+        }
     }
     while (rest.len != 0 and !(job.tool and is(rest[0], "--"))) : (rest = rest[1..]) try set(a, &env, rest[0]);
-    if (!job.tool) for ([_]S{ "CARGO_MANIFEST_DIR", "OUT_DIR" }, [_]Z{ source, out }) |name, value| {
-        try set(a, &env, try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ name, value }, 0));
-    };
+    if (!job.tool) {
+        for ([_]S{ "CARGO_MANIFEST_DIR", "OUT_DIR" }, [_]Z{ source, out }) |name, value| {
+            try set(a, &env, try fmt.allocPrintSentinel(a, "{s}={s}", .{ name, value }, 0));
+        }
+    }
     // After the variables of the script, of which none may be the loader's.
-    if (shims) |path| try env.append(a, (try std.fmt.allocPrintSentinel(a, "LD_PRELOAD={s}/libblaze-host-parents.so", .{path}, 0)).ptr);
-    if (tools) |path| try set(a, &env, try std.fmt.allocPrintSentinel(a, "BLAZE_TOOLS={s}", .{path}, 0));
+    if (shims) |path| {
+        try env.append(a, (try fmt.allocPrintSentinel(a, "LD_PRELOAD={s}/libblaze-host-parents.so", .{path}, 0)).ptr);
+    }
+    if (tools) |path| try set(a, &env, try fmt.allocPrintSentinel(a, "BLAZE_TOOLS={s}", .{path}, 0));
     if (job.tool and rest.len == 0) return error.HostArguments;
     const words = try a.allocSentinel(?[*:0]const u8, @max(1, rest.len), null);
-    if (job.tool) for (words, rest) |*to, word| {
-        to.* = word.ptr;
-    };
+    if (job.tool) {
+        for (words, rest) |*to, word| {
+            to.* = word.ptr;
+        }
+    }
     words[0] = image.ptr;
     job.grants = grants.items;
     job.known = known.items;
@@ -185,19 +232,21 @@ fn parse(a: A, args: []const Z) !Job {
 }
 
 fn is(word: S, option: S) bool {
-    return std.mem.eql(u8, word, option);
+    return mem.eql(u8, word, option);
 }
 
 /// The last value of a name counts.
-fn set(a: A, env: *std.ArrayList(?[*:0]const u8), pair: Z) !void {
-    const end = std.mem.findScalar(u8, pair, '=') orelse return error.HostVariable;
+fn set(a: A, env: *ArrayList(?[*:0]const u8), pair: Z) !void {
+    const end = mem.findScalar(u8, pair, '=') orelse return error.HostVariable;
     const name = pair[0 .. end + 1];
     // The loader reads these.
-    if (std.mem.startsWith(u8, name, "LD_") or is(name, "GLIBC_TUNABLES=")) return error.HostVariable;
-    for (env.items) |*old| if (std.mem.startsWith(u8, std.mem.span(old.*.?), name)) {
-        old.* = pair.ptr;
-        return;
-    };
+    if (mem.startsWith(u8, name, "LD_") or is(name, "GLIBC_TUNABLES=")) return error.HostVariable;
+    for (env.items) |*old| {
+        if (mem.startsWith(u8, mem.span(old.*.?), name)) {
+            old.* = pair.ptr;
+            return;
+        }
+    }
     try env.append(a, pair.ptr);
 }
 
@@ -208,12 +257,17 @@ fn real(a: A, path: Z) error{OutOfMemory}!?Z {
     defer _ = linux.close(@intCast(opened));
     var link: [32]u8 = undefined;
     var buffer: [4096]u8 = undefined;
-    const n = linux.readlink(std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{opened}, 0) catch unreachable, &buffer, buffer.len);
+    const n = linux.readlink(
+        fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{opened}, 0) catch unreachable,
+        &buffer,
+        buffer.len,
+    );
     if (linux.errno(n) != .SUCCESS or n == buffer.len) return null;
     return try a.dupeSentinel(u8, buffer[0..n], 0);
 }
 
 var stopped: std.atomic.Value(bool) = .init(false);
+
 fn stop(_: linux.SIG) callconv(.c) void {
     stopped.store(true, .monotonic);
 }
@@ -225,7 +279,9 @@ pub fn run(a: A, job: Job) !Status {
     const subreaper = 36;
     if (linux.errno(linux.prctl(subreaper, 1, 0, 0, 0)) != .SUCCESS) return error.HostConfinement;
     const act: linux.Sigaction = .{ .handler = .{ .handler = stop }, .mask = linux.sigemptyset(), .flags = 0 };
-    for ([_]linux.SIG{ .TERM, .INT, .HUP }) |signal| if (linux.errno(linux.sigaction(signal, &act, null)) != .SUCCESS) return error.HostSignals;
+    for ([_]linux.SIG{ .TERM, .INT, .HUP }) |signal| {
+        if (linux.errno(linux.sigaction(signal, &act, null)) != .SUCCESS) return error.HostSignals;
+    }
     const program = try rules.guest(a, job.forks);
     const up = try pipe();
     defer _ = linux.close(up[0]);
@@ -248,7 +304,12 @@ pub fn run(a: A, job: Job) !Status {
             return @fromBackingInt(@as(u8, @intCast(why)));
         },
     };
-    const result = watch(job, .{ .grants = job.grants, .known = job.known, .listener = listener, .tree = &tree }, pid, parent);
+    const result = watch(
+        job,
+        .{ .grants = job.grants, .known = job.known, .listener = listener, .tree = &tree },
+        pid,
+        parent,
+    );
     // A guest that still waits for an answer waits no longer.
     _ = linux.close(listener);
     try tree.clear();
@@ -273,17 +334,19 @@ fn room(memory: u64) !void {
     }
     return error.HostBusy;
 }
+
 /// Bytes of this process that are in memory.
 pub fn resident() !u64 {
     var text: [256]u8 = undefined;
-    var words = std.mem.tokenizeScalar(u8, read("/proc/self/statm", &text) orelse return error.HostMemoryUnknown, ' ');
+    var words = mem.tokenizeScalar(u8, read("/proc/self/statm", &text) orelse return error.HostMemoryUnknown, ' ');
     _ = words.next();
-    return try std.fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) * std.heap.pageSize();
+    return try fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) * heap.pageSize();
 }
+
 fn number(text: S, name: S) ?u64 {
-    const at = std.mem.find(u8, text, name) orelse return null;
-    var words = std.mem.tokenizeAny(u8, text[at + name.len ..], " \n");
-    return (std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) * 1024;
+    const at = mem.find(u8, text, name) orelse return null;
+    var words = mem.tokenizeAny(u8, text[at + name.len ..], " \n");
+    return (fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) * 1024;
 }
 
 pub fn pipe() error{HostPipe}![2]Fd {
@@ -306,17 +369,29 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         }
     }.ok;
     // A supervisor that ended lets nothing run on.
-    if (!ok(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0)) or !ok(linux.syscall0(.setsid))) fail(ends.tell, .preparation);
+    if (!ok(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0)) or
+        !ok(linux.syscall0(.setsid)))
+    {
+        fail(ends.tell, .preparation);
+    }
     const files: u64 = if (job.tool) 1024 else 64;
-    // The supervisor counts the time of all of them, and names the limit. It reads whole ticks, so one that the kernel ended at
-    // the limit itself would stay just below it and look like a run that waits. The kernel's own limit is therefore a second later.
-    for ([_]linux.rlimit_resource{ .CORE, .CPU, .FSIZE, .NOFILE }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
+    // The supervisor counts the time of all of them, and names the limit. It reads whole ticks, so one that the kernel
+    // ended at the limit itself would stay just below it and look like a run that waits. The kernel's own limit is
+    // therefore a second later.
+    for ([_]linux.rlimit_resource{
+        .CORE,
+        .CPU,
+        .FSIZE,
+        .NOFILE,
+    }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
     const nothing = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
     if (!ok(nothing) or !ok(linux.dup2(@intCast(nothing), 0))) fail(ends.tell, .preparation);
     // The program itself gets none of the driver's files.
-    if (!ok(linux.close_range(3, std.math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) fail(ends.tell, .preparation);
+    if (!ok(linux.close_range(3, std.math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) {
+        fail(ends.tell, .preparation);
+    }
     if (!ok(linux.chdir(job.cwd))) fail(ends.tell, .directory);
     if (answers.enter(job.grants, program, ends) != null) fail(ends.tell, .confinement);
     switch (job.start) {
@@ -344,8 +419,8 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
     defer _ = linux.close(@intCast(ended));
     const start = now();
-    // A second in which the guest used less than a hundredth of a processor, and no tool ran, is one that it waited. The clock
-    // alone would also end a script that a loaded machine keeps from running.
+    // A second in which the guest used less than a hundredth of a processor, and no tool ran, is one that it waited.
+    // The clock alone would also end a script that a loaded machine keeps from running.
     var second = start;
     var looked = start;
     var used: u64 = 0;
@@ -353,7 +428,10 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
     var tools = false;
     const look_each = 50 * std.time.ns_per_ms;
     while (true) {
-        var ready = [_]linux.pollfd{ .{ .fd = s.listener, .events = linux.POLL.IN, .revents = 0 }, .{ .fd = @intCast(ended), .events = linux.POLL.IN, .revents = 0 } };
+        var ready = [_]linux.pollfd{
+            .{ .fd = s.listener, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = @intCast(ended), .events = linux.POLL.IN, .revents = 0 },
+        };
         const n = linux.poll(&ready, ready.len, 50);
         if (linux.errno(n) != .SUCCESS and linux.errno(n) != .INTR) return error.HostSupervisor;
         if (stopped.load(.monotonic) or linux.getppid() != parent) return .supervisor;
@@ -367,7 +445,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         if (time - looked < look_each) continue;
         looked = time;
         const sum = try s.tree.?.look();
-        if (sum.count > @import("linux_tree.zig").most) return .processes;
+        if (sum.count > linux_tree.most) return .processes;
         if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
@@ -407,8 +485,8 @@ fn asking(path: Z) !bool {
         if (n == 0) return false;
         var at: usize = 0;
         while (at < n) {
-            const size = std.mem.readInt(u16, buffer[at + 16 ..][0..2], .native);
-            if (std.mem.endsWith(u8, std.mem.sliceTo(buffer[at + 19 .. at + size], 0), ".json")) return true;
+            const size = mem.readInt(u16, buffer[at + 16 ..][0..2], .native);
+            if (mem.endsWith(u8, mem.sliceTo(buffer[at + 19 .. at + size], 0), ".json")) return true;
             at += size;
         }
     }
@@ -420,12 +498,15 @@ test {
 
 test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const job = try parse(arena.allocator(), &.{ "worker", "1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" });
+    const job = try parse(
+        arena.allocator(),
+        &.{ "worker", "1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
+    );
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
-            if (std.mem.eql(u8, known, path)) break;
+            if (mem.eql(u8, known, path)) break;
         } else return error.TestExpectedEqual;
     }
 }

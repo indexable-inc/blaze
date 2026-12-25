@@ -83,6 +83,12 @@ pub const Row = struct {
     }
 
     pub fn key(row: Row) Key {
-        return .{ .definition = row.definition, .place = row.place, .kind = row.kind(), .context = row.context, .ordinal = row.ordinal };
+        return .{
+            .definition = row.definition,
+            .place = row.place,
+            .kind = row.kind(),
+            .context = row.context,
+            .ordinal = row.ordinal,
+        };
     }
 };

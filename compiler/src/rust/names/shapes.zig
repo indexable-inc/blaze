@@ -6,6 +6,9 @@ const Range = @import("cfg.zig").Range;
 const Str = []const u8;
 const Code = @import("defs.zig").Code;
 const eq = std.mem.eql;
+const mem = std.mem;
+
+const feature = "feature";
 
 const Value = union(enum) {
     none,
@@ -20,12 +23,14 @@ const Value = union(enum) {
     predicate,
 };
 const Key = struct { Str, Value };
+
 fn words(comptime names: []const Str) []const Key {
     comptime var out: [names.len]Key = undefined;
     for (names, &out) |n, *k| k.* = .{ n, .none };
     const done = out;
     return &done;
 }
+
 /// What stands without a list: nothing, or `= ".."`. `rustc` only warns about a value that `ignored` allows.
 const Bare = struct { word: bool = false, value: enum { none, text, ignored } = .none };
 
@@ -33,9 +38,21 @@ const Shape = union(enum) {
     word,
     text: struct { word: bool = false, of: ?[]const Str = null },
     /// One argument in parentheses.
-    one: struct { bare: Bare = .{}, keys: []const Key = &.{}, number: bool = false, extra: Code = .malformed_attribute },
+    one: struct {
+        bare: Bare = .{},
+        keys: []const Key = &.{},
+        number: bool = false,
+        extra: Code = .malformed_attribute,
+    },
     /// Any number of arguments. Without `keys` each is a name. `needs` says what is wrong without the first ones.
-    list: struct { bare: Bare = .{}, keys: ?[]const Key = null, least: usize = 0, again: bool = false, needs: []const Code = &.{}, extra: Code = .attribute_arguments },
+    list: struct {
+        bare: Bare = .{},
+        keys: ?[]const Key = null,
+        least: usize = 0,
+        again: bool = false,
+        needs: []const Code = &.{},
+        extra: Code = .attribute_arguments,
+    },
     numbers,
     /// `arm::a32`
     instruction_set,
@@ -48,15 +65,25 @@ const Shape = union(enum) {
 };
 
 const kinds = [_]Str{ "dylib", "static", "framework", "raw-dylib", "link-arg" };
-const repr = words(&.{ "C", "Rust", "transparent", "simd", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize" }) ++
+const repr = words(&.{
+    "C",    "Rust",  "transparent", "simd", "i8",  "i16", "i32",
+    "i64",  "i128",  "isize",       "u8",   "u16", "u32", "u64",
+    "u128", "usize",
+}) ++
     [_]Key{ .{ "align", .{ .alignment = .required } }, .{ "packed", .{ .alignment = .optional } } };
 const link = [_]Key{
-    .{ "name", .text },               .{ "kind", .{ .of = &kinds } },
-    .{ "cfg", .predicate },           .{ "modifiers", .{ .modifiers = &.{ "bundle", "verbatim", "whole-archive", "as-needed", "export-symbols" } } },
-    .{ "wasm_import_module", .text }, .{ "import_name_type", .text },
+    .{ "name", .text },
+    .{ "kind", .{ .of = &kinds } },
+    .{ "cfg", .predicate },
+    .{ "modifiers", .{ .modifiers = &.{ "bundle", "verbatim", "whole-archive", "as-needed", "export-symbols" } } },
+    .{ "wasm_import_module", .text },
+    .{ "import_name_type", .text },
 };
-const stable = [_]Key{ .{ "feature", .text }, .{ "since", .text } };
-const unstable = [_]Key{ .{ "feature", .text }, .{ "issue", .text }, .{ "reason", .text }, .{ "implied_by", .text }, .{ "old_name", .text } };
+const stable = [_]Key{ .{ feature, .text }, .{ "since", .text } };
+const unstable = [_]Key{
+    .{ feature, .text },    .{ "issue", .text }, .{ "reason", .text }, .{ "implied_by", .text },
+    .{ "old_name", .text },
+};
 
 const shapes = std.StaticStringMap(Shape).initComptime(blk: {
     @setEvalBranchQuota(20_000);
@@ -65,27 +92,72 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
         .{ "must_not_suspend", .{ .text = .{ .word = true } } },
         .{ "rustc_macro_transparency", .{ .text = .{ .of = &.{ "transparent", "semiopaque", "opaque" } } } },
         .{ "windows_subsystem", .{ .text = .{ .of = &.{ "windows", "console" } } } },
-        .{ "linkage", .{ .text = .{ .of = &.{ "weak", "weak_odr", "extern_weak", "available_externally", "linkonce", "linkonce_odr" } } } },
-        .{ "inline", .{ .one = .{ .bare = .{ .word = true, .value = .ignored }, .keys = words(&.{ "always", "never" }) } } },
-        .{ "used", .{ .one = .{ .bare = .{ .word = true, .value = .ignored }, .keys = words(&.{ "compiler", "linker" }) } } },
+        .{
+            "linkage",
+            .{ .text = .{ .of = &.{
+                "weak",     "weak_odr",     "extern_weak", "available_externally",
+                "linkonce", "linkonce_odr",
+            } } },
+        },
+        .{
+            "inline",
+            .{ .one = .{ .bare = .{ .word = true, .value = .ignored }, .keys = words(&.{ "always", "never" }) } },
+        },
+        .{
+            "used",
+            .{ .one = .{ .bare = .{ .word = true, .value = .ignored }, .keys = words(&.{ "compiler", "linker" }) } },
+        },
         .{ "coverage", .{ .one = .{ .keys = words(&.{ "on", "off" }) } } },
         .{ "optimize", .{ .one = .{ .keys = words(&.{ "size", "speed", "none" }) } } },
-        .{ "collapse_debuginfo", .{ .one = .{ .keys = words(&.{ "yes", "no", "external" }), .extra = .attribute_arguments } } },
-        .{ "should_panic", .{ .one = .{ .bare = .{ .word = true, .value = .text }, .keys = &.{.{ "expected", .text }} } } },
-        .{ "debugger_visualizer", .{ .one = .{ .keys = &.{ .{ "natvis_file", .text }, .{ "gdb_script_file", .text } } } } },
+        .{
+            "collapse_debuginfo",
+            .{ .one = .{ .keys = words(&.{ "yes", "no", "external" }), .extra = .attribute_arguments } },
+        },
+        .{
+            "should_panic",
+            .{ .one = .{ .bare = .{ .word = true, .value = .text }, .keys = &.{.{ "expected", .text }} } },
+        },
+        .{
+            "debugger_visualizer",
+            .{ .one = .{ .keys = &.{ .{ "natvis_file", .text }, .{ "gdb_script_file", .text } } } },
+        },
         .{ "link_ordinal", .{ .one = .{ .number = true } } },
-        .{ "rustc_unroll", .{ .one = .{ .bare = .{ .word = true }, .keys = words(&.{ "full", "never" }), .number = true } } },
-        .{ "rustc_assert_variance", .{ .one = .{ .keys = words(&.{ "bivariant", "covariant", "contravariant", "invariant" }) } } },
+        .{
+            "rustc_unroll",
+            .{ .one = .{ .bare = .{ .word = true }, .keys = words(&.{ "full", "never" }), .number = true } },
+        },
+        .{
+            "rustc_assert_variance",
+            .{ .one = .{ .keys = words(&.{ "bivariant", "covariant", "contravariant", "invariant" }) } },
+        },
         .{ "rustc_deprecated_safe_2024", .{ .one = .{ .keys = &.{.{ "audit_that", .text }} } } },
         .{ "instruction_set", .instruction_set },
         .{ "repr", .{ .list = .{ .keys = repr } } },
         .{ "link", .{ .list = .{ .keys = &link } } },
-        .{ "deprecated", .{ .list = .{ .bare = .{ .word = true, .value = .text }, .keys = &.{ .{ "since", .text }, .{ "note", .text }, .{ "suggestion", .text } } } } },
-        .{ "target_feature", .{ .list = .{ .keys = &.{.{ "enable", .text }}, .again = true, .extra = .malformed_attribute } } },
-        .{ "unstable_removed", .{ .list = .{ .keys = &.{ .{ "feature", .text }, .{ "reason", .text }, .{ "link", .text }, .{ "since", .text } }, .least = 4 } } },
-        .{ "rustc_skip_during_method_dispatch", .{ .list = .{ .keys = words(&.{ "array", "boxed_slice" }), .least = 1 } } },
+        .{
+            "deprecated",
+            .{ .list = .{
+                .bare = .{ .word = true, .value = .text },
+                .keys = &.{ .{ "since", .text }, .{ "note", .text }, .{ "suggestion", .text } },
+            } },
+        },
+        .{
+            "target_feature",
+            .{ .list = .{ .keys = &.{.{ "enable", .text }}, .again = true, .extra = .malformed_attribute } },
+        },
+        .{
+            "unstable_removed",
+            .{ .list = .{
+                .keys = &.{ .{ feature, .text }, .{ "reason", .text }, .{ "link", .text }, .{ "since", .text } },
+                .least = 4,
+            } },
+        },
+        .{
+            "rustc_skip_during_method_dispatch",
+            .{ .list = .{ .keys = words(&.{ "array", "boxed_slice" }), .least = 1 } },
+        },
         .{ "rustc_must_implement_one_of", .{ .list = .{ .least = 2, .extra = .malformed_attribute } } },
-        .{ "feature", .{ .list = .{} } },
+        .{ feature, .{ .list = .{} } },
         .{ "register_tool", .{ .list = .{} } },
         .{ "macro_use", .{ .list = .{ .bare = .{ .word = true } } } },
         .{ "macro_export", .loose },
@@ -94,24 +166,37 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
         .{ "rustc_legacy_const_generics", .numbers },
         .{ "doc", .doc },
     };
-    for (.{ "stable", "rustc_const_stable" }) |n| out = out ++ .{.{ n, Shape{ .list = .{ .keys = &stable, .needs = &.{ .attribute_feature, .attribute_since } } } }};
-    for (.{ "unstable", "rustc_const_unstable" }) |n| out = out ++ .{.{ n, Shape{ .list = .{ .keys = &unstable, .needs = &.{.attribute_feature} } } }};
-    for (.{ "rustc_align", "rustc_align_static" }) |n| out = out ++ .{.{ n, Shape{ .one = .{ .number = true, .extra = .attribute_alignment } } }};
+    for (.{ "stable", "rustc_const_stable" }) |n| {
+        out = out ++
+            .{.{ n, Shape{ .list = .{ .keys = &stable, .needs = &.{ .attribute_feature, .attribute_since } } } }};
+    }
+    for (.{ "unstable", "rustc_const_unstable" }) |n| {
+        out = out ++ .{.{ n, Shape{ .list = .{ .keys = &unstable, .needs = &.{.attribute_feature} } } }};
+    }
+    for (.{ "rustc_align", "rustc_align_static" }) |n| {
+        out = out ++ .{.{ n, Shape{ .one = .{ .number = true, .extra = .attribute_alignment } } }};
+    }
     for (.{ "allow", "warn", "deny", "forbid", "expect" }) |n| out = out ++ .{.{ n, Shape.lints }};
     for (.{
-        "cfi_encoding",    "link_name",         "link_section",             "export_name", "crate_type",            "crate_name",
-        "recursion_limit", "type_length_limit", "pattern_complexity_limit", "lang",        "rustc_diagnostic_item", "rustc_doc_primitive",
+        "cfi_encoding",             "link_name",  "link_section",          "export_name",
+        "crate_type",               "crate_name", "recursion_limit",       "type_length_limit",
+        "pattern_complexity_limit", "lang",       "rustc_diagnostic_item", "rustc_doc_primitive",
         "move_size_limit",
     }) |n| out = out ++ .{.{ n, Shape{ .text = .{} } }};
     for (.{
-        "cold",                       "track_caller",              "non_exhaustive",    "no_mangle",                  "thread_local",
-        "naked",                      "automatically_derived",     "fundamental",       "marker",                     "allow_internal_unsafe",
-        "ffi_pure",                   "ffi_const",                 "no_link",           "no_implicit_prelude",        "no_std",
-        "no_core",                    "no_main",                   "no_builtins",       "may_dangle",                 "needs_allocator",
-        "panic_runtime",              "needs_panic_runtime",       "compiler_builtins", "default_lib_allocator",      "coroutine",
-        "proc_macro",                 "rustc_splat",               "rustc_paren_sugar", "rustc_specialization_trait", "rustc_inherit_overflow_checks",
-        "rustc_no_implicit_autorefs", "rustc_pass_by_value",       "rustc_nounwind",    "rustc_intrinsic",            "rustc_coherence_is_core",
-        "rustc_allocator",            "rustc_std_internal_symbol", "rustc_main",
+        "cold",                       "track_caller",               "non_exhaustive",
+        "no_mangle",                  "thread_local",               "naked",
+        "automatically_derived",      "fundamental",                "marker",
+        "allow_internal_unsafe",      "ffi_pure",                   "ffi_const",
+        "no_link",                    "no_implicit_prelude",        "no_std",
+        "no_core",                    "no_main",                    "no_builtins",
+        "may_dangle",                 "needs_allocator",            "panic_runtime",
+        "needs_panic_runtime",        "compiler_builtins",          "default_lib_allocator",
+        "coroutine",                  "proc_macro",                 "rustc_splat",
+        "rustc_paren_sugar",          "rustc_specialization_trait", "rustc_inherit_overflow_checks",
+        "rustc_no_implicit_autorefs", "rustc_pass_by_value",        "rustc_nounwind",
+        "rustc_intrinsic",            "rustc_coherence_is_core",    "rustc_allocator",
+        "rustc_std_internal_symbol",  "rustc_main",
     }) |n| out = out ++ .{.{ n, Shape.word }};
     break :blk out[0..out.len].*;
 });
@@ -130,16 +215,23 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool
     const r: Reader = .{ .v = v, .all = .{ .start = start, .end = end } };
     return switch (shape) {
         .word => if (start == end) null else .attribute_arguments,
-        .text => |x| if (start == end) (if (x.word) null else .malformed_attribute) else if (r.value(r.all)) |value| r.text(value, x.of) else .malformed_attribute,
+        .text => |x| if (start == end)
+            (if (x.word) null else .malformed_attribute)
+        else if (r.value(r.all)) |value|
+            r.text(value, x.of)
+        else
+            .malformed_attribute,
         .one => |x| {
             var items = r.list(r.all) orelse return r.alone(x.bare);
             const item = items.next() orelse return .attribute_count;
             if (items.next() != null) return .attribute_count;
-            if (r.single(item)) |tag| if (x.number and (tag == .int_lit or tag == .float_lit)) {
-                if (x.extra == .attribute_alignment) return r.alignment(item);
-                const scaled = scale.parse(v.word(item.start)) catch return .malformed_attribute;
-                return if (tag == .int_lit or scaled != null) null else .malformed_attribute;
-            };
+            if (r.single(item)) |tag| {
+                if (x.number and (tag == .int_lit or tag == .float_lit)) {
+                    if (x.extra == .attribute_alignment) return r.alignment(item);
+                    const scaled = scale.parse(v.word(item.start)) catch return .malformed_attribute;
+                    return if (tag == .int_lit or scaled != null) null else .malformed_attribute;
+                }
+            }
             return r.key(item, x.keys, x.extra);
         },
         .list => |x| {
@@ -174,7 +266,9 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool
             var items = r.list(r.all) orelse return .malformed_attribute;
             const item = items.next() orelse return .attribute_count;
             if (items.next() != null) return .attribute_count;
-            return if (item.end - item.start == 3 and eq(u8, v.word(item.start), "arm") and v.tokens.tags[item.start + 1] == .colon_colon) null else .malformed_attribute;
+            return if (item.end - item.start == 3 and
+                eq(u8, v.word(item.start), "arm") and
+                v.tokens.tags[item.start + 1] == .colon_colon) null else .malformed_attribute;
         },
         .derive => |bare| {
             var items = r.list(r.all) orelse return r.alone(bare);
@@ -183,14 +277,18 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool
             const second = items.next() orelse return null;
             if (!eq(u8, v.word(second.start), "attributes")) return .malformed_attribute;
             var helpers = r.list(.{ .start = second.start + 1, .end = second.end }) orelse return .malformed_attribute;
-            while (helpers.next()) |helper| if (!tt.ident(r.single(helper) orelse return .attribute_arguments)) return .attribute_arguments;
+            while (helpers.next()) |helper| {
+                if (!tt.ident(r.single(helper) orelse return .attribute_arguments)) return .attribute_arguments;
+            }
             return if (items.next() == null) null else .attribute_arguments;
         },
         .lints => {
             var items = r.list(r.all) orelse return .malformed_attribute;
             while (items.next()) |item| {
                 if (r.single(item)) |tag| {
-                    if (tt.ident(tag) and @import("../package/model.zig").uncheckedLint(v.word(item.start), name)) unchecked_lints.* = true;
+                    if (tt.ident(tag) and @import("../package/model.zig").uncheckedLint(v.word(item.start), name)) {
+                        unchecked_lints.* = true;
+                    }
                     continue;
                 }
                 const value = r.value(.{ .start = item.start + 1, .end = item.end }) orelse continue;
@@ -245,17 +343,21 @@ const Reader = struct {
             else => null,
         };
     }
+
     fn value(r: Reader, at: Range) ?Range {
         if (at.start >= at.end or r.v.tokens.tags[at.start] != .eq) return null;
         return (Range{ .start = at.start + 1, .end = at.end }).ungroup(r.v);
     }
+
     fn single(r: Reader, at: Range) ?@import("../syntax/tokens.zig").Tag {
         return if (at.end == at.start + 1) r.v.tokens.tags[at.start] else null;
     }
+
     /// A macro may still give the text: `= concat!(..)`.
     fn text(r: Reader, at: Range, of: ?[]const Str) ?Code {
         const tag = r.single(at) orelse {
-            const literal = at.start == at.end or !tt.ident(r.v.tokens.tags[at.start]) and r.v.tokens.tags[at.start] != .colon_colon;
+            const literal = at.start == at.end or
+                !tt.ident(r.v.tokens.tags[at.start]) and r.v.tokens.tags[at.start] != .colon_colon;
             return if (literal) .malformed_attribute else null;
         };
         if (tag != .str_lit and tag != .raw_str_lit) return .malformed_attribute;
@@ -264,6 +366,7 @@ const Reader = struct {
         for (known) |x| if (eq(u8, x, said)) return null;
         return .malformed_attribute;
     }
+
     fn alone(r: Reader, bare: Bare) ?Code {
         const given = r.value(r.all) orelse return if (bare.word) null else .malformed_attribute;
         return switch (bare.value) {
@@ -272,14 +375,16 @@ const Reader = struct {
             .text => r.text(given, null),
         };
     }
+
     fn find(r: Reader, at: Range, keys: []const Key) ?usize {
         if (at.start >= at.end) return null;
         const said = r.v.word(at.start);
-        const name = if (std.mem.startsWith(u8, said, "r#")) said[2..] else said;
+        const name = if (mem.startsWith(u8, said, "r#")) said[2..] else said;
         return for (keys, 0..) |k, i| {
             if (eq(u8, k[0], name)) break i;
         } else null;
     }
+
     fn key(r: Reader, at: Range, keys: []const Key, extra: Code) ?Code {
         if (at.start >= at.end) return .malformed_attribute;
         if (!tt.ident(r.v.tokens.tags[at.start])) return extra;
@@ -294,7 +399,7 @@ const Reader = struct {
                 const given = r.value(rest) orelse return .malformed_attribute;
                 if (r.text(given, null)) |wrong| return wrong;
                 if (r.single(given) == null) return null;
-                var each = std.mem.splitScalar(u8, inside(r.v.word(given.start)), ',');
+                var each = mem.splitScalar(u8, inside(r.v.word(given.start)), ',');
                 while (each.next()) |one| {
                     if (one.len == 0 or one[0] != '+' and one[0] != '-') return .malformed_attribute;
                     for (all) |x| {
@@ -318,6 +423,7 @@ const Reader = struct {
             },
         }
     }
+
     fn alignment(r: Reader, at: Range) ?Code {
         const tag = r.single(at) orelse return .attribute_alignment;
         if (tag != .int_lit and tag != .float_lit) return .attribute_alignment;
@@ -328,9 +434,10 @@ const Reader = struct {
 
 /// What stands between the quotes, with its escapes.
 fn inside(literal: Str) Str {
-    const first = std.mem.findScalar(u8, literal, '"') orelse return literal;
-    return literal[first + 1 .. std.mem.findScalarLast(u8, literal, '"').?];
+    const first = mem.findScalar(u8, literal, '"') orelse return literal;
+    return literal[first + 1 .. mem.findScalarLast(u8, literal, '"').?];
 }
+
 const scale = @import("../syntax/scale.zig");
 
 fn digits(literal: Str) bool {

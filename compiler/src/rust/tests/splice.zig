@@ -3,8 +3,10 @@ const std = @import("std");
 const mono = @import("../mono/mod.zig");
 const compile = @import("../compile.zig");
 const programs = @import("programs.zig");
+const mem = std.mem;
+const testing = std.testing;
 
-const header = mono.closure_fixture[0..std.mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+const header = mono.closure_fixture[0..mem.find(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\impl Duplicable for bool {}
     \\impl Duplicable for f64 {}
     \\#[lang="drop"] trait Dispose {}
@@ -106,21 +108,21 @@ test "rust.code splice charges panic to its function, and the closure and even u
         \\    use_plan(&|| unsafe(ffi) { read() }, word)
         \\}
     ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var out: mono.Product = .{};
     errdefer std.debug.print("fault {?s}\n", .{out.fault});
     try compile.singleEdition(arena.allocator(), source, null, &out, .blaze);
-    try std.testing.expectEqual(effect.bit(.io) | effect.bit(.block) | effect.bit(.panic), out.effects[out.entry]);
+    try testing.expectEqual(effect.bit(.io) | effect.bit(.block) | effect.bit(.panic), out.effects[out.entry]);
 }
 
 // A bar marks the byte in TEXT where the splice must fail.
 fn reject(marked: []const u8, result: []const u8, words: []const u8) !void {
-    const pos = std.mem.findScalar(u8, marked, '|').?;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const pos = mem.findScalar(u8, marked, '|').?;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const source = try std.mem.concat(a, u8, &.{
+    const source = try mem.concat(a, u8, &.{
         header,
         \\struct Row { size: i32 }
         \\fn id(x: i32) -> i32 { x }
@@ -150,7 +152,7 @@ fn reject(marked: []const u8, result: []const u8, words: []const u8) !void {
     const got = if (compile.single(a, source, null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
     const expected = try std.fmt.allocPrint(a, "bad_code at byte {d}: ", .{pos});
     errdefer std.debug.print("{s}: expected {s}reason, got {s}\n", .{ marked, expected, got });
-    try std.testing.expect(std.mem.startsWith(u8, got, expected) and got.len > expected.len);
+    try testing.expect(mem.startsWith(u8, got, expected) and got.len > expected.len);
 }
 
 test "rust.code splice refuses invalid text and forged identities at their byte" {
@@ -160,7 +162,10 @@ test "rust.code splice refuses invalid text and forged identities at their byte"
         "(code 2 |2 (int 3 i32))",
         "(code 2 1 (int 3 i32))|x",
         "(code 2 1 (int 3 i32)|",
-        "(code 2 1 " ++ @as([1005]u8, @bitCast(@as([201][5]u8, @splat("(neg ".*)))) ++ "|(int 0 i32)" ++ @as([202]u8, @splat(')')),
+        "(code 2 1 " ++
+            @as([1005]u8, @bitCast(@as([201][5]u8, @splat("(neg ".*)))) ++
+            "|(int 0 i32)" ++
+            @as([202]u8, @splat(')')),
         "(code 2 1 |(opaque \"statements\" (panic)))",
         "(code 2 1 |(deref (arg 0)))",
         "(code 2 1 |(unknown 3))",

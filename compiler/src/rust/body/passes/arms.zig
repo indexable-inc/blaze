@@ -1,6 +1,5 @@
 //! A catch-all arm hides variants added later. In the blaze edition a match on
 //! a finite enum names every variant; payloads such as `Some(_)` are free.
-const ids = @import("../../ids.zig");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");

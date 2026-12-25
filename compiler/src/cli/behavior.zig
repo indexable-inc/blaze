@@ -4,14 +4,26 @@ const ev = @import("../project/events.zig");
 const check = @import("../rust/check.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 const Mode = enum { auto, ask, off, on };
 const Spec = struct { name: S, default: Mode, help: S, producer: ?@FieldType(check.Fix, "producer") };
 const table = [_]Spec{
     .{ .name = "imports", .default = .auto, .help = "Use the only item with the missing name", .producer = .imports },
-    .{ .name = "question", .default = .auto, .help = "Add ? to use the value of a Result or Option", .producer = .question },
+    .{
+        .name = "question",
+        .default = .auto,
+        .help = "Add ? to use the value of a Result or Option",
+        .producer = .question,
+    },
     .{ .name = "wrap", .default = .auto, .help = "Wrap the last value in Ok or Some", .producer = .wrap },
     .{ .name = "borrow", .default = .auto, .help = "Use the only argument mode that fits", .producer = .borrow },
-    .{ .name = "clone", .default = .auto, .help = "Copy a moved or borrowed value and report its size", .producer = .clone },
+    .{
+        .name = "clone",
+        .default = .auto,
+        .help = "Copy a moved or borrowed value and report its size",
+        .producer = .clone,
+    },
     .{ .name = "fix", .default = .ask, .help = "Choose among items or other tried fixes", .producer = .other },
     .{ .name = "say", .default = .on, .help = "Print the did line", .producer = null },
 };
@@ -20,13 +32,16 @@ pub const usage = blk: {
     for (table) |entry| names = names ++ " " ++ entry.name;
     break :blk names ++ ". Values: auto, ask, off (say: on, off)";
 };
+
 fn eq(x: S, y: S) bool {
-    return std.mem.eql(u8, x, y);
+    return mem.eql(u8, x, y);
 }
+
 fn index(name: S) ?usize {
     for (table, 0..) |entry, i| if (eq(entry.name, name)) return i;
     return null;
 }
+
 const Settings = [table.len]Mode;
 const defaults = blk: {
     var modes: Settings = undefined;
@@ -46,18 +61,20 @@ pub const Record = struct {
     repaired: []const Choice = &.{},
 
     pub fn load(a: A, bytes: S) !Record {
-        if (!std.mem.startsWith(u8, bytes, "{")) return .{ .declarations = bytes };
+        if (!mem.startsWith(u8, bytes, "{")) return .{ .declarations = bytes };
         return std.json.parseFromSliceLeaky(Record, a, bytes, .{});
     }
+
     pub fn save(self: Record, a: A) !S {
         const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
         if (bytes.len > 64 << 20) return error.SessionTooLarge;
         return bytes;
     }
+
     pub fn set(self: *Record, spec: S) bool {
-        const pos = std.mem.indexOfScalar(u8, spec, '=') orelse return false;
-        const i = index(std.mem.trim(u8, spec[0..pos], " \t")) orelse return false;
-        const value = std.mem.trim(u8, spec[pos + 1 ..], " \t");
+        const pos = mem.indexOfScalar(u8, spec, '=') orelse return false;
+        const i = index(mem.trim(u8, spec[0..pos], " \t")) orelse return false;
+        const value = mem.trim(u8, spec[pos + 1 ..], " \t");
         for ([_]Mode{ .auto, .ask, .off, .on }) |mode| {
             if (!eq(value, @tagName(mode))) continue;
             if (mode != .off and (table[i].producer == null) != (mode == .on)) return false;
@@ -66,15 +83,17 @@ pub const Record = struct {
         }
         return false;
     }
+
     fn select(self: *Record, text: S) !?[]const Spec {
         var only: ?usize = null;
-        if (std.mem.cutPrefix(u8, text, "behavior.")) |spec| {
-            const end = std.mem.indexOfScalar(u8, spec, '=') orelse spec.len;
-            only = index(std.mem.trim(u8, spec[0..end], " \t")) orelse return error.InvalidBehavior;
+        if (mem.cutPrefix(u8, text, "behavior.")) |spec| {
+            const end = mem.indexOfScalar(u8, spec, '=') orelse spec.len;
+            only = index(mem.trim(u8, spec[0..end], " \t")) orelse return error.InvalidBehavior;
             if (end != spec.len and !self.set(spec)) return error.InvalidBehavior;
         } else if (!eq(text, "behavior")) return null;
         return if (only) |i| table[i..][0..1] else &table;
     }
+
     pub fn show(self: *Record, a: A, text: S) !?S {
         const entries = try self.select(text) orelse return null;
         var out = std.Io.Writer.Allocating.init(a);
@@ -84,17 +103,23 @@ pub const Record = struct {
         }
         return out.written();
     }
+
     pub fn sample(self: *Record, a: A, text: S) !?ev.Sample {
         const entries = try self.select(text) orelse return null;
         const items = try a.alloc(ev.Sample, entries.len);
         for (entries, items) |entry, *item| {
             const fields = try a.alloc(ev.Field, 3);
-            for ([_]S{ "name", "mode", "help" }, [_]S{ entry.name, @tagName(self.modes[index(entry.name).?]), entry.help }, fields) |name, value, *field|
+            for ([_]S{ "name", "mode", "help" }, [_]S{
+                entry.name,
+                @tagName(self.modes[index(entry.name).?]),
+                entry.help,
+            }, fields) |name, value, *field|
                 field.* = .{ .name = name, .value = .{ .Text = .{ .start = value, .len = value.len } } };
             item.* = .{ .Record = .{ .name = "Behavior", .fields = fields } };
         }
         return .{ .List = .{ .items = items, .len = items.len } };
     }
+
     pub fn enabled(self: Record) @import("../project/rows.zig").Enabled {
         var mask: @import("../project/rows.zig").Enabled = undefined;
         for (std.enums.values(@FieldType(check.Fix, "producer"))) |p| {
@@ -104,9 +129,11 @@ pub const Record = struct {
         }
         return mask;
     }
+
     pub fn say(self: Record) bool {
         return self.modes[index("say").?] == .on;
     }
+
     pub fn take(self: *Record, text: S) ?Choice {
         const pending = self.pending;
         self.pending = &.{};
@@ -115,6 +142,7 @@ pub const Record = struct {
         return pending[text[0] - 'a'];
     }
 };
+
 pub fn valid(spec: S) bool {
     var r: Record = .{};
     return r.set(spec);
@@ -132,7 +160,13 @@ test "behavior settings and pending edits survive a session" {
             const spec = try std.fmt.allocPrint(a, "{s} = {s}", .{ entry.name, mode });
             const allowed = eq(mode, "off") or (eq(mode, "on") == (entry.producer == null));
             try t.expectEqual(allowed, valid(spec));
-            if (allowed) try t.expect(std.mem.startsWith(u8, (try r.show(a, try std.mem.concat(a, u8, &.{ "behavior.", spec }))).?, spec));
+            if (allowed) {
+                try t.expect(mem.startsWith(
+                    u8,
+                    (try r.show(a, try mem.concat(a, u8, &.{ "behavior.", spec }))).?,
+                    spec,
+                ));
+            }
         }
     }
     try t.expect(!valid("other=off") and !valid("imports=foo"));
@@ -172,7 +206,7 @@ fn policy(producer: @FieldType(check.Fix, "producer"), kind: @FieldType(check.Fi
 
 fn describe(a: A, name: S, fix: check.Fix) !Did {
     return .{ .name = name, .edit = switch (fix.producer) {
-        .imports => try std.mem.concat(a, u8, &.{ "use ", fix.name }),
+        .imports => try mem.concat(a, u8, &.{ "use ", fix.name }),
         .wrap => fix.edits[0].text,
         .borrow, .question, .clone, .other => fix.name,
     } };
@@ -180,7 +214,7 @@ fn describe(a: A, name: S, fix: check.Fix) !Did {
 
 fn quote(w: *std.Io.Writer, text: S) !void {
     try w.writeAll(" '");
-    var parts = std.mem.splitScalar(u8, text, '\'');
+    var parts = mem.splitScalar(u8, text, '\'');
     try w.writeAll(parts.next().?);
     while (parts.next()) |part| {
         try w.writeAll("'\\''");
@@ -194,7 +228,7 @@ pub const Plan = struct {
     body: S,
     start: usize,
     skip: usize = 0,
-    did: std.ArrayList(Did) = .empty,
+    did: ArrayList(Did) = .empty,
     live: bool = false,
     offered: []const check.Fix = &.{},
     tried: std.Io.Writer.Allocating,
@@ -208,7 +242,12 @@ pub const Plan = struct {
         const edits = try self.a.dupe(check.Edit, fix.edits);
         for (edits) |*e| {
             const stop = self.start + (self.body.len - self.skip);
-            if (!eq(e.file, "src/main.bl") or stop > e.original.len or !eq(e.original[self.start..stop], self.body[self.skip..])) return null;
+            if (!eq(e.file, "src/main.bl") or
+                stop > e.original.len or
+                !eq(e.original[self.start..stop], self.body[self.skip..]))
+            {
+                return null;
+            }
             // A trait import at the opening brace precedes the wrapper newline.
             if (self.skip == 0 and fix.producer == .imports and e.start == e.end and e.start + 1 == self.start) {
                 e.start = self.start;
@@ -224,9 +263,9 @@ pub const Plan = struct {
 
     pub fn advance(self: *Plan, r: *Record, rows: []const Row, flags: ?[]const S) !bool {
         const a = self.a;
-        var batch: std.ArrayList(check.Edit) = .empty;
-        var asks: std.ArrayList(check.Fix) = .empty;
-        var notes: std.ArrayList(Did) = .empty;
+        var batch: ArrayList(check.Edit) = .empty;
+        var asks: ArrayList(check.Fix) = .empty;
+        var notes: ArrayList(Did) = .empty;
         const log = &self.tried.writer;
         for (rows) |row| {
             var candidates: usize = 0;
@@ -240,7 +279,14 @@ pub const Plan = struct {
                 const edits = try self.local(fix) orelse continue;
                 var note = try describe(a, table[i].name, fix);
                 const changes = try a.alloc(Change, edits.len);
-                for (edits, changes) |e, *change| change.* = .{ .start = @intCast(e.start), .end = @intCast(e.end), .line = @intCast(1 + std.mem.countScalar(u8, self.body[0..e.start], '\n')), .new = e.text };
+                for (edits, changes) |e, *change| {
+                    change.* = .{
+                        .start = @intCast(e.start),
+                        .end = @intCast(e.end),
+                        .line = @intCast(1 + mem.countScalar(u8, self.body[0..e.start], '\n')),
+                        .new = e.text,
+                    };
+                }
                 note.changes = changes;
                 if (!eligible(fix, row.fixes)) {
                     if (!self.live) try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
@@ -264,27 +310,40 @@ pub const Plan = struct {
             return true;
         }
         self.offered = asks.items;
-        var choices: std.ArrayList(Choice) = .empty;
+        var choices: ArrayList(Choice) = .empty;
         for (asks.items, notes.items, 0..) |fix, note, i| {
             const text = try apply(a, self.body, fix.edits);
-            if (!self.live) try log.print("  {c}  {s}  {t} {s}\n", .{ @as(u8, @intCast('a' + i)), note.edit, fix.outcome, fix.first });
+            if (!self.live) {
+                try log.print("  {c}  {s}  {t} {s}\n", .{
+                    @as(u8, @intCast('a' + i)), note.edit, fix.outcome,
+                    fix.first,
+                });
+            }
             if (flags) |args| {
                 try log.writeAll("blaze eval");
                 for (args) |arg| try quote(log, arg);
                 try quote(log, text);
                 try log.writeByte('\n');
-            } else try choices.append(a, .{ .text = text, .did = try std.mem.concat(a, Did, &.{ self.did.items, &.{note} }) });
+            } else try choices.append(a, .{
+                .text = text,
+                .did = try mem.concat(a, Did, &.{ self.did.items, &.{note} }),
+            });
         }
         if (choices.items.len != 0) {
             r.pending = choices.items;
-            if (!self.live) try log.writeAll(if (choices.items.len == 1) "accept: yes or a\n" else "accept: enter a letter\n");
+            if (!self.live) {
+                try log.writeAll(if (choices.items.len == 1) "accept: yes or a\n" else "accept: enter a letter\n");
+            }
         }
         return false;
     }
+
     fn conflicts(old: []const check.Edit, edits: []const check.Edit) bool {
-        for (old) |x| for (edits) |y| {
-            if (x.start == y.start or (x.start < y.end and y.start < x.end)) return true;
-        };
+        for (old) |x| {
+            for (edits) |y| {
+                if (x.start == y.start or (x.start < y.end and y.start < x.end)) return true;
+            }
+        }
         return false;
     }
 };
@@ -297,7 +356,13 @@ test "each behavior auto, ask and off uses only tried fixes" {
     const edit = check.Edit{ .file = "src/main.bl", .original = "x", .start = 0, .end = 1, .text = "changed" };
     for (table, 0..) |entry, i| {
         const producer = entry.producer orelse continue;
-        const fix = check.Fix{ .name = if (producer == .clone) "clone x (24 bytes inline)" else "change", .producer = producer, .kind = if (producer == .question) .choice else .sure, .edits = &.{edit}, .outcome = .checks };
+        const fix = check.Fix{
+            .name = if (producer == .clone) "clone x (24 bytes inline)" else "change",
+            .producer = producer,
+            .kind = if (producer == .question) .choice else .sure,
+            .edits = &.{edit},
+            .outcome = .checks,
+        };
         var other = fix;
         other.outcome = .unchanged;
         const fixes = [_]check.Fix{ fix, other };
@@ -311,7 +376,7 @@ test "each behavior auto, ask and off uses only tried fixes" {
             if (mode == .auto) {
                 try t.expectEqualStrings("changed", plan.body);
                 try t.expectEqualStrings(entry.name, plan.did.items[0].name);
-                if (producer == .clone) try t.expect(std.mem.indexOf(u8, plan.did.items[0].edit, "24 bytes") != null);
+                if (producer == .clone) try t.expect(mem.indexOf(u8, plan.did.items[0].edit, "24 bytes") != null);
             } else if (mode == .ask) {
                 try t.expectEqualStrings("x", plan.body);
                 try t.expectEqualStrings("changed", record.take("a").?.text);

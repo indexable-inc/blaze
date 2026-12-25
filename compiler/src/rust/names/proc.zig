@@ -16,6 +16,9 @@ const Symbol = ids.Symbol;
 const Str = []const u8;
 const A = std.mem.Allocator;
 const Map = @import("../map.zig").Map;
+const fmt = std.fmt;
+const mem = std.mem;
+const meta = std.meta;
 
 /// What `proc_macro`, `proc_macro_attribute` and `proc_macro_derive(name, attributes(helpers))` say.
 pub const Macro = union(enum) {
@@ -23,7 +26,7 @@ pub const Macro = union(enum) {
     attribute,
     derive: struct { name: Symbol, helpers: []const Symbol },
 };
-pub const Kind = std.meta.Tag(Macro);
+pub const Kind = meta.Tag(Macro);
 
 /// Tokens `first..last` of `view`.
 pub const Input = struct { view: tt.View, first: u32, last: u32 };
@@ -161,7 +164,15 @@ fn outerSite(c: *Crate, call: Call, tokens: Tokens) !Tokens {
 }
 
 pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
-    return called(c, macro, at, c.view(at.buffer), @backingInt(c.ast(at.buffer).token(at.node)), @backingInt(args.start), @backingInt(args.end));
+    return called(
+        c,
+        macro,
+        at,
+        c.view(at.buffer),
+        @backingInt(c.ast(at.buffer).token(at.node)),
+        @backingInt(args.start),
+        @backingInt(args.end),
+    );
 }
 
 fn called(c: *Crate, macro: Def, at: Place, v: tt.View, name: u32, start: u32, end: u32) !Call {
@@ -207,8 +218,10 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
     }
     var before = true;
     for (places) |own| {
-        if (std.meta.eql(own, at)) before = false;
-        if (std.meta.eql(own, at) or inside(t, own.node) or word(c, own) == known("cfg") or (before and expanded(c, own))) continue;
+        if (meta.eql(own, at)) before = false;
+        if (meta.eql(own, at) or inside(t, own.node) or word(c, own) == known("cfg") or (before and expanded(c, own))) {
+            continue;
+        }
         try w.attribute(own.node);
     }
     w.at = head.last;
@@ -256,9 +269,13 @@ pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
     const name = c.text(if (macro == .derive) macro.derive.name else c.column(call.macro, .name));
     switch (answer) {
         .tokens => |tokens| return try outerSite(c, call, tokens),
-        .panicked => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s} panicked: {s}", .{ name, why })),
-        .reported => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
-        .gap => |why| try c.fault(call.at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
+        .panicked => |why| try c.fault(
+            call.at,
+            .compile_error,
+            try fmt.allocPrint(c.a, "{s} panicked: {s}", .{ name, why }),
+        ),
+        .reported => |why| try c.fault(call.at, .compile_error, try fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
+        .gap => |why| try c.fault(call.at, .gap, try fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
     }
     return null;
 }
@@ -271,7 +288,11 @@ pub fn deriveInput(c: *Crate, item: Def, at: Place) !Input {
     const t = c.ast(place.buffer);
     var w: Writer = .{ .c = c, .t = t, .v = c.view(place.buffer), .buffer = place.buffer };
     const x: struct { attrs: tree.List, generics: tree.Index, parts: tree.List } = switch (t.get(place.node)) {
-        inline .item_struct, .item_union => |y| .{ .attrs = y.attrs, .generics = y.generics, .parts = fields(t, y.data) },
+        inline .item_struct, .item_union => |y| .{
+            .attrs = y.attrs,
+            .generics = y.generics,
+            .parts = fields(t, y.data),
+        },
         .item_enum => |y| .{ .attrs = y.attrs, .generics = y.generics, .parts = y.variants },
         else => return error.InvalidDeriveTarget,
     };
@@ -280,7 +301,7 @@ pub fn deriveInput(c: *Crate, item: Def, at: Place) !Input {
     w.at = head.first;
     var before = true;
     for (c.attrs(item)) |own| {
-        if (std.meta.eql(own, at)) {
+        if (meta.eql(own, at)) {
             before = false;
             continue;
         }
@@ -408,7 +429,11 @@ const Writer = struct {
     }
 
     /// Generic parameters, variants or fields. `closed`: a delimiter ends the list.
-    fn parts(w: *Writer, list: tree.List, closed: bool) error{ OutOfMemory, MacroInputOrder, MacroInputAttribute, UndecidedMacroInput, UnsupportedMacroInputCfg }!void {
+    fn parts(
+        w: *Writer,
+        list: tree.List,
+        closed: bool,
+    ) error{ OutOfMemory, MacroInputOrder, MacroInputAttribute, UndecidedMacroInput, UnsupportedMacroInputCfg }!void {
         for (0..list.len) |i| {
             const n = w.t.list(list)[i];
             const p: Place = .{ .buffer = w.buffer, .node = n };
@@ -421,7 +446,12 @@ const Writer = struct {
             if (!w.c.active(p)) {
                 const first = w.outside(marks.?.first);
                 try w.upto(first);
-                w.at = if (i + 1 < list.len) try w.start(w.t.list(list)[i + 1]) else if (closed) w.v.mate(try w.start(w.t.list(list)[0]) - 1) else return error.UnsupportedMacroInputCfg;
+                w.at = if (i + 1 < list.len)
+                    try w.start(w.t.list(list)[i + 1])
+                else if (closed)
+                    w.v.mate(try w.start(w.t.list(list)[0]) - 1)
+                else
+                    return error.UnsupportedMacroInputCfg;
                 continue;
             }
             if (marks) |m| {
@@ -456,7 +486,17 @@ const Writer = struct {
         const n: u32 = @intCast(w.rows.len);
         try w.rows.append(a, .{ .tag = .eof, .text = .empty, .origin = w.v.origin(end) });
         const s = w.rows.slice();
-        const v = try tt.index(a, w.v.symbols, .{ .tags = s.items(.tag), .text = .{ .all = s.items(.text) }, .origin = .{ .loose = s.items(.origin) }, .edition = w.v.tokens.edition }, w.buffer);
+        const v = try tt.index(
+            a,
+            w.v.symbols,
+            .{
+                .tags = s.items(.tag),
+                .text = .{ .all = s.items(.text) },
+                .origin = .{ .loose = s.items(.origin) },
+                .edition = w.v.tokens.edition,
+            },
+            w.buffer,
+        );
         const input = try tt.macroInput(a, v, 0, n, .str);
         return .{ .view = input.view, .first = input.start, .last = input.end };
     }
@@ -481,9 +521,11 @@ pub const Fake = struct {
         \\#[proc_macro_derive(Call)] pub fn derive_call(i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
+
     pub fn read(_: A, source: Str) anyerror!Str {
         return source;
     }
+
     /// Answers `build!(..)` with its input, `again!(..)` with itself, and a derive with one module.
     pub fn run(context: *anyopaque, c: *Crate, calls: []const Call, answers: []Answer) anyerror!void {
         const f: *Fake = @ptrCast(@alignCast(context));
@@ -499,20 +541,28 @@ pub const Fake = struct {
             }
             try f.inputs.append(f.a, text.items);
             const name = c.text(c.column(call.macro, .name));
-            const out = if (std.mem.eql(u8, name, "derive_call"))
+            const out = if (mem.eql(u8, name, "derive_call"))
                 "macro_rules! given { () => { 7 } }"
             else if (call.kind == .derive)
-                try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }} macro_rules! made {{ () => {{ 7 }} }}", .{f.inputs.items.len})
-            else if (std.mem.eql(u8, name, "again"))
+                try fmt.allocPrint(
+                    f.a,
+                    "mod derived{d} {{ pub struct Out; }} macro_rules! made {{ () => {{ 7 }} }}",
+                    .{f.inputs.items.len},
+                )
+            else if (mem.eql(u8, name, "again"))
                 "m::again!{}"
-            else if (std.mem.eql(u8, name, "bind"))
-                try std.fmt.allocPrint(f.a, "#[derive(::m::Bound)] #[bind()] {s}", .{text.items[std.mem.find(u8, text.items, "=>").? + 2 ..]})
-            else if (std.mem.eql(u8, name, "broken")) {
+            else if (mem.eql(u8, name, "bind"))
+                try fmt.allocPrint(
+                    f.a,
+                    "#[derive(::m::Bound)] #[bind()] {s}",
+                    .{text.items[mem.find(u8, text.items, "=>").? + 2 ..]},
+                )
+            else if (mem.eql(u8, name, "broken")) {
                 answer.* = .{ .panicked = "no" };
                 continue;
-            } else text.items[if (std.mem.find(u8, text.items, "=>")) |i| i + 2 else 0..];
+            } else text.items[if (mem.find(u8, text.items, "=>")) |i| i + 2 else 0..];
             var tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens;
-            if (std.mem.eql(u8, name, "placed") or std.mem.eql(u8, name, "derive_call")) {
+            if (mem.eql(u8, name, "placed") or mem.eql(u8, name, "derive_call")) {
                 const origin = try f.a.alloc(Tokens.Origin, tokens.tags.len);
                 @memset(origin, call.site);
                 tokens.origin = .{ .loose = origin };
@@ -527,43 +577,155 @@ test "rust.names procedural macros run in batches, and see their input after cfg
     const front = @import("crate.zig");
     for ([_]struct { Str, u32, []const Str, []const Str }{
         .{ "use m::Show; #[derive(Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
-        .{ "#[derive(m::Show, m::Show)] #[show(x)] struct A { #[show] a: u8, #[cfg(no)] b: u8 }", 1, &.{ "# [ show ( x ) ] struct A { # [ show ] a : u8 , }", "# [ show ( x ) ] struct A { # [ show ] a : u8 , }" }, &.{} },
-        .{ "#[cfg_attr(all(), derive(m::Show), show = \"y\")] pub enum E { #[default] A, #[cfg(no)] B { x: u8 }, C(#[cfg(no)] u8, #[cfg(all())] u8) }", 1, &.{"# [ show = \"y\" ] pub enum E { # [ default ] A , C ( # [ cfg ( all ( ) ) ] u8 ) }"}, &.{} },
-        .{ "/// Text\n#[derive(m::Show)] struct A<#[show] T: m::S>(T);", 1, &.{"# [ doc = \" Text\" ] struct A < # [ show ] T : m :: S > ( T ) ;"}, &.{} },
+        .{
+            "#[derive(m::Show, m::Show)] #[show(x)] struct A { #[show] a: u8, #[cfg(no)] b: u8 }",
+            1,
+            &.{
+                "# [ show ( x ) ] struct A { # [ show ] a : u8 , }",
+                "# [ show ( x ) ] struct A { # [ show ] a : u8 , }",
+            },
+            &.{},
+        },
+        .{
+            "#[cfg_attr(all(), derive(m::Show), show = \"y\")] pub enum E { #[default] A, #[cfg(no)] B { x: u8 }, C(#[cfg(no)] u8, #[cfg(all())] u8) }",
+            1,
+            &.{"# [ show = \"y\" ] pub enum E { # [ default ] A , C ( # [ cfg ( all ( ) ) ] u8 ) }"},
+            &.{},
+        },
+        .{
+            "/// Text\n#[derive(m::Show)] struct A<#[show] T: m::S>(T);",
+            1,
+            &.{"# [ doc = \" Text\" ] struct A < # [ show ] T : m :: S > ( T ) ;"},
+            &.{},
+        },
         // Both calls share a batch. What they declare is resolved before a derive runs.
-        .{ "use names::Show; m::build!{ mod names { pub use m::Show; } } m::build!{ struct B; } #[derive(Show)] struct A;", 2, &.{ "mod names { pub use m :: Show ; }", "struct B ;", "struct A ;" }, &.{} },
-        .{ "m::build!{ #[derive(m::Show)] struct B; }", 2, &.{ "# [ derive ( m :: Show ) ] struct B ;", "struct B ;" }, &.{} },
+        .{
+            "use names::Show; m::build!{ mod names { pub use m::Show; } } m::build!{ struct B; } #[derive(Show)] struct A;",
+            2,
+            &.{ "mod names { pub use m :: Show ; }", "struct B ;", "struct A ;" },
+            &.{},
+        },
+        .{
+            "m::build!{ #[derive(m::Show)] struct B; }",
+            2,
+            &.{ "# [ derive ( m :: Show ) ] struct B ;", "struct B ;" },
+            &.{},
+        },
         .{ "fn f() -> u8 { m::build!(7) }", 1, &.{"7"}, &.{} },
         // A call does not see a macro for attributes, and an attribute does not see one for calls.
         .{ "use m::build as go; fn f() -> u8 { use m::wrap as go; go!(7) }", 1, &.{"7"}, &.{} },
         .{ "use m::wrap as go; fn f() { use m::build as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
-        .{ "use m::wrap as go; fn f() { macro_rules! made { () => {} } use made as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
+        .{
+            "use m::wrap as go; fn f() { macro_rules! made { () => {} } use made as go; #[go] struct B; }",
+            1,
+            &.{"=> struct B ;"},
+            &.{},
+        },
         // A derive or an attribute in a body can give the macro that a later statement calls (proc-macro-hack).
-        .{ "macro_rules! date { () => {{ #[derive(::m::Call)] enum E { A } given!() }} } static S: u8 = date!(); fn f() -> u8 { date!() }", 2, &.{ "enum E { A }", "enum E { A }" }, &.{} },
-        .{ "fn f() -> u8 { #[m::wrap] macro_rules! given { () => { 7 } } given!() }", 1, &.{"=> macro_rules ! given { ( ) => { 7 } }"}, &.{} },
-        .{ "fn f() -> u8 { #[m::wrap] #[derive(m::Call)] enum E { A } given!() }", 2, &.{ "=> # [ derive ( m :: Call ) ] enum E { A }", "enum E { A }" }, &.{} },
+        .{
+            "macro_rules! date { () => {{ #[derive(::m::Call)] enum E { A } given!() }} } static S: u8 = date!(); fn f() -> u8 { date!() }",
+            2,
+            &.{ "enum E { A }", "enum E { A }" },
+            &.{},
+        },
+        .{
+            "fn f() -> u8 { #[m::wrap] macro_rules! given { () => { 7 } } given!() }",
+            1,
+            &.{"=> macro_rules ! given { ( ) => { 7 } }"},
+            &.{},
+        },
+        .{
+            "fn f() -> u8 { #[m::wrap] #[derive(m::Call)] enum E { A } given!() }",
+            2,
+            &.{ "=> # [ derive ( m :: Call ) ] enum E { A }", "enum E { A }" },
+            &.{},
+        },
         .{ "fn f() -> u8 { given!(); #[derive(m::Call)] enum E { A } 7 }", 1, &.{"enum E { A }"}, &.{"given"} },
         // A builtin reads the text that the macro gives.
-        .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));", 2, &.{ "\"c\"", "\"b\"" }, &.{ "c", "ab" } },
-        .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));", 1, &.{"1"}, &.{"broken panicked: no"} },
+        .{
+            "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));",
+            2,
+            &.{ "\"c\"", "\"b\"" },
+            &.{ "c", "ab" },
+        },
+        .{
+            "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));",
+            1,
+            &.{"1"},
+            &.{"broken panicked: no"},
+        },
         .{ "fn f() { #[derive(m::Show)] struct Inner; let _: derived1::Out; }", 1, &.{"struct Inner ;"}, &.{} },
         // As proc_macro_hack has it: the derive of an item writes the macro that the next line calls.
         .{ "fn f() -> u8 { #[derive(m::Show)] enum I {} made!() }", 1, &.{"enum I { }"}, &.{} },
         .{ "static X: u8 = { #[derive(m::Show)] enum I {} made!() };", 1, &.{"enum I { }"}, &.{} },
-        .{ "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } fn f() -> u8 { date!() }", 1, &.{"enum I { }"}, &.{} },
-        .{ "fn f() -> u8 { #[cfg_attr(all(), derive(m::Show))] #[m::wrap] enum I {} { made!() } }", 2, &.{ "=> enum I { }", "# [ m :: wrap ] enum I { }" }, &.{} },
+        .{
+            "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } fn f() -> u8 { date!() }",
+            1,
+            &.{"enum I { }"},
+            &.{},
+        },
+        .{
+            "fn f() -> u8 { #[cfg_attr(all(), derive(m::Show))] #[m::wrap] enum I {} { made!() } }",
+            2,
+            &.{ "=> enum I { }", "# [ m :: wrap ] enum I { }" },
+            &.{},
+        },
         .{ "fn f() -> u8 { let x = made!(); #[derive(m::Show)] enum I {} x }", 1, &.{"enum I { }"}, &.{"made"} },
-        .{ "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } static X: u8 = date!();", 1, &.{"enum I { }"}, &.{} },
-        .{ "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }", 1, &.{"struct A { # [ other ] a : u8 }"}, &.{ "other", "show" } },
+        .{
+            "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } static X: u8 = date!();",
+            1,
+            &.{"enum I { }"},
+            &.{},
+        },
+        .{
+            "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }",
+            1,
+            &.{"struct A { # [ other ] a : u8 }"},
+            &.{ "other", "show" },
+        },
         // The answer replaces the item, whose later attributes act on it. A cfg acts first.
-        .{ "use m::wrap; #[wrap(a, b)] #[inline] /// Text\npub fn f() {}", 1, &.{"a , b => # [ inline ] # [ doc = \" Text\" ] pub fn f ( ) { }"}, &.{} },
-        .{ "#[m::wrap] #[cfg_attr(all(), m::wrap(2))] #[cfg(all())] #[derive(m::Show)] struct A;", 3, &.{ "=> # [ m :: wrap ( 2 ) ] # [ derive ( m :: Show ) ] struct A ;", "2 => # [ derive ( m :: Show ) ] struct A ;", "struct A ;" }, &.{} },
-        .{ "#[m::wrap] #[cfg(any())] struct A; #[m::wrap] mod n { #![allow(x)] fn g() {} }", 1, &.{"=> mod n { # ! [ allow ( x ) ] fn g ( ) { } }"}, &.{} },
-        .{ "struct A; impl A { #[m::wrap] fn f(&self) {} } trait T { #[m::wrap] fn g(&mut self, x: u8); } extern \"C\" { #[m::wrap] fn h(); }", 1, &.{ "=> fn f ( & self ) { }", "=> fn g ( & mut self , x : u8 ) ;", "=> fn h ( ) ;" }, &.{} },
+        .{
+            "use m::wrap; #[wrap(a, b)] #[inline] /// Text\npub fn f() {}",
+            1,
+            &.{"a , b => # [ inline ] # [ doc = \" Text\" ] pub fn f ( ) { }"},
+            &.{},
+        },
+        .{
+            "#[m::wrap] #[cfg_attr(all(), m::wrap(2))] #[cfg(all())] #[derive(m::Show)] struct A;",
+            3,
+            &.{
+                "=> # [ m :: wrap ( 2 ) ] # [ derive ( m :: Show ) ] struct A ;",
+                "2 => # [ derive ( m :: Show ) ] struct A ;",
+                "struct A ;",
+            },
+            &.{},
+        },
+        .{
+            "#[m::wrap] #[cfg(any())] struct A; #[m::wrap] mod n { #![allow(x)] fn g() {} }",
+            1,
+            &.{"=> mod n { # ! [ allow ( x ) ] fn g ( ) { } }"},
+            &.{},
+        },
+        .{
+            "struct A; impl A { #[m::wrap] fn f(&self) {} } trait T { #[m::wrap] fn g(&mut self, x: u8); } extern \"C\" { #[m::wrap] fn h(); }",
+            1,
+            &.{ "=> fn f ( & self ) { }", "=> fn g ( & mut self , x : u8 ) ;", "=> fn h ( ) ;" },
+            &.{},
+        },
         .{ "fn f() { #[m::wrap] fn g() {} g() }", 1, &.{"=> fn g ( ) { }"}, &.{} },
         // A call brings the name of an attribute. A name that nothing brings is a helper or an error.
-        .{ "#[late] struct A; m::build!{ use m::wrap as late; }", 2, &.{ "use m :: wrap as late ;", "=> struct A ;" }, &.{} },
-        .{ "#[derive(m::Show)] #[show] struct A; #[other] struct B; #[other] fn f() {}", 1, &.{"# [ show ] struct A ;"}, &.{ "other", "other" } },
+        .{
+            "#[late] struct A; m::build!{ use m::wrap as late; }",
+            2,
+            &.{ "use m :: wrap as late ;", "=> struct A ;" },
+            &.{},
+        },
+        .{
+            "#[derive(m::Show)] #[show] struct A; #[other] struct B; #[other] fn f() {}",
+            1,
+            &.{"# [ show ] struct A ;"},
+            &.{ "other", "other" },
+        },
         // A derive reads the item as it stands in front of an attribute macro, which gets it without that derive.
         .{
             "#[allow(x)] #[derive(m::Show)] #[m::wrap(1)] #[show(x)] #[derive(m::Show)] #[m::wrap(2)] struct S<T> { #[cfg(any())] gone: u8, #[show] a: T }",
@@ -576,27 +738,90 @@ test "rust.names procedural macros run in batches, and see their input after cfg
             },
             &.{},
         },
-        .{ "fn f() { #[derive(m::Show)] #[m::wrap] enum E { #[show] A, #[default] B } }", 2, &.{ "=> enum E { # [ show ] A , # [ default ] B }", "# [ m :: wrap ] enum E { # [ show ] A , # [ default ] B }" }, &.{} },
+        .{
+            "fn f() { #[derive(m::Show)] #[m::wrap] enum E { #[show] A, #[default] B } }",
+            2,
+            &.{
+                "=> enum E { # [ show ] A , # [ default ] B }",
+                "# [ m :: wrap ] enum E { # [ show ] A , # [ default ] B }",
+            },
+            &.{},
+        },
         .{ "#[m::wrap] struct A { #[show] a: u8 }", 1, &.{"=> struct A { # [ show ] a : u8 }"}, &.{"show"} },
         // A name in scope comes before the compiler's own `derive`.
         .{ "use m::derive; #[derive(B!, Copy)] struct A;", 1, &.{"B ! , Copy => struct A ;"}, &.{} },
-        .{ "#[derive(Clone, X!)] struct A; #[cfg(no)] mod n {} use m::derive; mod k { #[derive()] struct B; }", 1, &.{"Clone , X ! => struct A ;"}, &.{} },
+        .{
+            "#[derive(Clone, X!)] struct A; #[cfg(no)] mod n {} use m::derive; mod k { #[derive()] struct B; }",
+            1,
+            &.{"Clone , X ! => struct A ;"},
+            &.{},
+        },
         .{ "#[cfg(no)] use m::derive; #[derive(m::Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
-        .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
-        .{ "mod n { pub use ::m::derive; } use n::*; mod k { use super::*; #[derive(B!)] struct A; }", 1, &.{"B ! => struct A ;"}, &.{} },
-        .{ "use m::*; #[derive(B!)] struct A; mod k { #[derive(::m::Show)] struct A; }", 2, &.{ "B ! => struct A ;", "struct A ;" }, &.{} },
+        .{
+            "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }",
+            2,
+            &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" },
+            &.{},
+        },
+        .{
+            "mod n { pub use ::m::derive; } use n::*; mod k { use super::*; #[derive(B!)] struct A; }",
+            1,
+            &.{"B ! => struct A ;"},
+            &.{},
+        },
+        .{
+            "use m::*; #[derive(B!)] struct A; mod k { #[derive(::m::Show)] struct A; }",
+            2,
+            &.{ "B ! => struct A ;", "struct A ;" },
+            &.{},
+        },
         .{ "mod k { #[derive(B!)] struct A; } #[macro_use] extern crate m;", 1, &.{"B ! => struct A ;"}, &.{} },
         .{ "mod k { #[derive(::m::Show)] struct A; } extern crate m;", 1, &.{"struct A ;"}, &.{} },
         // A helper of a derive before it comes before a macro in scope, but not behind it.
         .{ "use m::wrap as show; #[derive(m::Show)] #[show(x)] struct A;", 1, &.{"# [ show ( x ) ] struct A ;"}, &.{} },
-        .{ "use m::wrap as show; #[show(x)] #[derive(m::Show)] #[show(y)] struct A;", 2, &.{ "x => # [ derive ( m :: Show ) ] # [ show ( y ) ] struct A ;", "# [ show ( y ) ] struct A ;" }, &.{} },
-        .{ "use m::wrap as show; #[derive(Late)] #[show] struct A; m::build!{ use m::Show as Late; }", 2, &.{ "use m :: Show as Late ;", "# [ show ] struct A ;" }, &.{} },
-        .{ "use m::{wrap as show, wrap as visited}; #[derive(m::Show)] #[show(x)] #[visited] struct A;", 2, &.{ "=> # [ show ( x ) ] struct A ;", "# [ show ( x ) ] # [ visited ] struct A ;" }, &.{} },
+        .{
+            "use m::wrap as show; #[show(x)] #[derive(m::Show)] #[show(y)] struct A;",
+            2,
+            &.{ "x => # [ derive ( m :: Show ) ] # [ show ( y ) ] struct A ;", "# [ show ( y ) ] struct A ;" },
+            &.{},
+        },
+        .{
+            "use m::wrap as show; #[derive(Late)] #[show] struct A; m::build!{ use m::Show as Late; }",
+            2,
+            &.{ "use m :: Show as Late ;", "# [ show ] struct A ;" },
+            &.{},
+        },
+        .{
+            "use m::{wrap as show, wrap as visited}; #[derive(m::Show)] #[show(x)] #[visited] struct A;",
+            2,
+            &.{ "=> # [ show ( x ) ] struct A ;", "# [ show ( x ) ] # [ visited ] struct A ;" },
+            &.{},
+        },
         // An attribute macro that hands its item on to a derive with a helper of its own name.
-        .{ "use m::bind; #[bind(private)] struct A;", 2, &.{ "private => struct A ;", "# [ bind ( ) ] struct A ;" }, &.{} },
-        .{ "#[m::bind] struct A; mod n { use m::bind; #[bind] #[inline] pub(crate) struct B { b: u8 } }", 2, &.{ "=> struct A ;", "=> # [ inline ] pub ( crate ) struct B { b : u8 }", "# [ bind ( ) ] # [ inline ] pub ( crate ) struct B { b : u8 }", "# [ bind ( ) ] struct A ;" }, &.{} },
+        .{
+            "use m::bind; #[bind(private)] struct A;",
+            2,
+            &.{ "private => struct A ;", "# [ bind ( ) ] struct A ;" },
+            &.{},
+        },
+        .{
+            "#[m::bind] struct A; mod n { use m::bind; #[bind] #[inline] pub(crate) struct B { b: u8 } }",
+            2,
+            &.{
+                "=> struct A ;",
+                "=> # [ inline ] pub ( crate ) struct B { b : u8 }",
+                "# [ bind ( ) ] # [ inline ] pub ( crate ) struct B { b : u8 }",
+                "# [ bind ( ) ] struct A ;",
+            },
+            &.{},
+        },
         // `$crate::word` would find nothing: the answer's `word!` is not of the template.
-        .{ "macro_rules! word {()=>{struct W;}} #[macro_export(local_inner_macros)] macro_rules! outer {()=>{m::placed!{word!{}}}} outer!{} type T = W;", 1, &.{"word ! { }"}, &.{} },
+        .{
+            "macro_rules! word {()=>{struct W;}} #[macro_export(local_inner_macros)] macro_rules! outer {()=>{m::placed!{word!{}}}} outer!{} type T = W;",
+            1,
+            &.{"word ! { }"},
+            &.{},
+        },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
     }) |case| {
@@ -608,17 +833,33 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         try syms.init(a);
         defer syms.deinit();
         const m = try a.create(Crate);
-        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = Fake.macros, .read = Fake.read, .edition = .rust2021 });
+        m.* = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "m",
+            .file = Fake.macros,
+            .read = Fake.read,
+            .edition = .rust2021,
+        });
         try t.expectEqual(0, m.faults().len);
         var fake: Fake = .{ .a = a };
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = case[0], .read = Fake.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = m }}, .expander = .{ .context = &fake, .run = Fake.run } });
+        const c = try front.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "sample",
+            .file = case[0],
+            .read = Fake.read,
+            .edition = .rust2021,
+            .deps = &.{.{ .name = "m", .crate = m }},
+            .expander = .{ .context = &fake, .run = Fake.run },
+        });
         errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
         errdefer for (fake.inputs.items) |x| std.debug.print("input {s}\n", .{x});
         try t.expectEqual(case[3].len, c.faults().len);
         for (case[3], c.faults()) |want, got| try t.expectEqualStrings(want, got.text);
         try t.expectEqual(case[1], fake.batches);
         // What a macro replaced is not left to a walk over the body around it.
-        if (std.mem.startsWith(u8, case[0], "fn f() { #[m::wrap]")) {
+        if (mem.startsWith(u8, case[0], "fn f() { #[m::wrap]")) {
             var gone: u32 = 0;
             for (c.inactive.settled.?.words) |bits| gone += @popCount(bits);
             try t.expectEqual(1, gone);

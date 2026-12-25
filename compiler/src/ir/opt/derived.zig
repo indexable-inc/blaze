@@ -29,7 +29,30 @@ pub fn library(module: ?*const ssa.Module, f: *const ssa.Function, i: usize) ?Li
 /// Whether the result of `op` may be an address if an operand is, and nothing else happens to that.
 pub fn forwards(op: ssa.Op) bool {
     return switch (op) {
-        .phi, .copy, .reinterpret, .select, .gep, .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32, .udiv, .sdiv, .urem => true,
+        .phi,
+        .copy,
+        .reinterpret,
+        .select,
+        .gep,
+        .add,
+        .sub,
+        .mul,
+        .umulh,
+        .smulh,
+        .adds_c,
+        .subs_b,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl,
+        .lsr,
+        .asr,
+        .ror,
+        .ror32,
+        .udiv,
+        .sdiv,
+        .urem,
+        => true,
         else => false,
     };
 }
@@ -58,10 +81,12 @@ pub fn spread(f: *const ssa.Function, module: ?*const ssa.Module, from: []Mask) 
             if (forwards(op)) {
                 var inputs = f.operands(i);
                 while (inputs.next()) |input| mask |= from[input.value];
-            } else if (op == .call_indirect) if (library(module, f, i)) |kind| {
-                // The others give back the first address.
-                if (kind != .memcmp) mask |= from[f.callArgsOf(i)[0]];
-            };
+            } else if (op == .call_indirect) {
+                if (library(module, f, i)) |kind| {
+                    // The others give back the first address.
+                    if (kind != .memcmp) mask |= from[f.callArgsOf(i)[0]];
+                }
+            }
             changed = changed or mask != from[i];
             from[i] = mask;
         }

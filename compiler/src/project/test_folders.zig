@@ -9,6 +9,7 @@ const units = @import("../rust/package/units.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const fs = std.fs;
 
 /// Each variable and the folder below the program's private one. `FOLDERS` of library/std/src/sys/world.rs has the same
 /// for a test with a world of its own.
@@ -33,15 +34,15 @@ pub fn prepare(a: A, io: Io, env: *std.process.Environ.Map, temp: S) !void {
 }
 
 fn make(a: A, io: Io, temp: S, name: S) !S {
-    const dir = try std.fs.path.join(a, &.{ temp, name });
+    const dir = try fs.path.join(a, &.{ temp, name });
     try Io.Dir.cwd().createDir(io, dir, private);
     return dir;
 }
 
 const private: Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
 
-/// CARGO_TARGET_TMPDIR of one test program. It lies in the package, where an earlier test may have put a link in the place
-/// of `target`. This process is not confined, so what it empties it reaches from the package's own folder without
+/// CARGO_TARGET_TMPDIR of one test program. It lies in the package, where an earlier test may have put a link in the
+/// place of `target`. This process is not confined, so what it empties it reaches from the package's own folder without
 /// following a link: otherwise a test chooses what is deleted.
 pub const Target = struct {
     parent: Io.Dir,
@@ -50,7 +51,9 @@ pub const Target = struct {
 
     pub fn open(a: A, io: Io, package: S, name: S) !Target {
         // A manifest gives the name.
-        if (name.len == 0 or name[0] == '.' or std.mem.findAny(u8, name, "/\\:\x00") != null) return error.InvalidTestName;
+        if (name.len == 0 or name[0] == '.' or std.mem.findAny(u8, name, "/\\:\x00") != null) {
+            return error.InvalidTestName;
+        }
         const real = try Io.Dir.cwd().realPathFileAlloc(io, package, a);
         var at = try Io.Dir.cwd().openDir(io, real, .{});
         errdefer at.close(io);
@@ -62,7 +65,11 @@ pub const Target = struct {
         }
         try at.deleteTree(io, name);
         try at.createDir(io, name, private);
-        return .{ .parent = at, .name = name, .path = try std.fs.path.join(a, &(.{real} ++ units.target_temp_in ++ .{name})) };
+        return .{
+            .parent = at,
+            .name = name,
+            .path = try fs.path.join(a, &(.{real} ++ units.target_temp_in ++ .{name})),
+        };
     }
 
     pub fn close(t: *Target, io: Io) void {
@@ -81,8 +88,10 @@ test "a test program has one empty folder for each purpose, whatever the variabl
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var env: std.process.Environ.Map = .init(a);
     try prepare(a, t.io, &env, root);
-    for (@import("confined.zig").temps) |name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "tmp" }), env.get(name).?);
-    for (folders) |f| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, f[1] }), env.get(f[0]).?);
+    for (@import("confined.zig").temps) |name| {
+        try t.expectEqualStrings(try fs.path.join(a, &.{ root, "tmp" }), env.get(name).?);
+    }
+    for (folders) |f| try t.expectEqualStrings(try fs.path.join(a, &.{ root, f[1] }), env.get(f[0]).?);
     var made: usize = 0;
     var it = tmp.dir.iterate();
     while (try it.next(t.io)) |_| made += 1;
@@ -100,7 +109,9 @@ test "the folder of a test's CARGO_TARGET_TMPDIR is emptied, and nothing that a 
     try tmp.dir.createDirPath(t.io, "p/target/blaze/tmp/cli");
     try tmp.dir.createDirPath(t.io, "others/blaze/tmp/cli");
     try tmp.dir.createDirPath(t.io, "others/cli");
-    for ([_]S{ "p/target/blaze/tmp/cli/left", "others/blaze/tmp/cli/kept", "others/cli/kept" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    for ([_]S{ "p/target/blaze/tmp/cli/left", "others/blaze/tmp/cli/kept", "others/cli/kept" }) |file| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    }
     const package = try tmp.dir.realPathFileAlloc(t.io, "p", a);
     var made: Target = try .open(a, t.io, package, "cli");
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "p/target/blaze/tmp/cli/left", .{}));
@@ -123,5 +134,7 @@ test "the folder of a test's CARGO_TARGET_TMPDIR is emptied, and nothing that a 
     made = try .open(a, t.io, package, "cli");
     made.close(t.io);
     try tmp.dir.access(t.io, "others/cli/kept", .{});
-    for ([_]S{ "", "..", "../cli", "a/b" }) |name| try t.expectError(error.InvalidTestName, Target.open(a, t.io, package, name));
+    for ([_]S{ "", "..", "../cli", "a/b" }) |name| {
+        try t.expectError(error.InvalidTestName, Target.open(a, t.io, package, name));
+    }
 }

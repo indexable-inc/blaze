@@ -49,9 +49,17 @@ pub fn addSub(f: *const ssa.Function, x: ssa.Inst, lhs: ?u64, rhs: ?u64, ceiling
         const a = pair[1];
         if (operands(f, pair[0], .add, mask)) |sum| {
             const b = if (sum.lhs == a) sum.rhs else if (sum.rhs == a) sum.lhs else continue;
-            if (pairs(other, pair[0], b)) return .{ .of = .{ .op = .add, .a = a, .b = b, .result = pair[0] }, .truth = truth, .sign = sign };
+            if (pairs(other, pair[0], b)) {
+                return .{ .of = .{ .op = .add, .a = a, .b = b, .result = pair[0] }, .truth = truth, .sign = sign };
+            }
         } else if (operands(f, pair[0], .sub, mask)) |rest| {
-            if (rest.lhs == a and pairs(other, a, rest.rhs)) return .{ .of = .{ .op = .sub, .a = a, .b = rest.rhs, .result = pair[0] }, .truth = truth, .sign = sign };
+            if (rest.lhs == a and pairs(other, a, rest.rhs)) {
+                return .{
+                    .of = .{ .op = .sub, .a = a, .b = rest.rhs, .result = pair[0] },
+                    .truth = truth,
+                    .sign = sign,
+                };
+            }
         }
     }
     return null;

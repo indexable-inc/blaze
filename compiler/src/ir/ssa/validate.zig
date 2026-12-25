@@ -12,6 +12,8 @@ const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const DomInfo = @import("dom.zig").DomInfo;
 const computeDominators = @import("dom.zig").computeDominators;
+const mem = std.mem;
+const testing = std.testing;
 
 pub const ValidateError = error{
     EmptyFunction,
@@ -75,7 +77,8 @@ const Uses = struct {
     fn phi(self: *const Uses, i: ValueId, block: BlockId, seen: []u32, live_preds: usize) ValidateError!void {
         const func = self.func;
         const tys = func.insts.items(.ty);
-        const end = std.math.add(u32, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]) catch return error.OperandOutOfBounds;
+        const end = std.math.add(u32, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]) catch
+            return error.OperandOutOfBounds;
         if (end > func.phi_incomings.items.len) return error.OperandOutOfBounds;
         const reachable = self.dom.rpo_num[block] != NONE;
         var covered: usize = 0;
@@ -101,7 +104,9 @@ const Uses = struct {
     inline fn result(self: *const Uses, val: ValueId, use_blk: BlockId) ValidateError!void {
         if (!self.func.unwinds(val)) return;
         const d_blk = self.def_block[val];
-        if (!self.returned.get(d_blk) or !self.dom.dominates(self.func.terminator(d_blk).aux, use_blk)) return error.ResultOfUnwoundCall;
+        if (!self.returned.get(d_blk) or !self.dom.dominates(self.func.terminator(d_blk).aux, use_blk)) {
+            return error.ResultOfUnwoundCall;
+        }
     }
 };
 
@@ -121,7 +126,9 @@ fn checkEdges(func: *const Function, seen: []u32) ValidateError!void {
         const end = std.math.add(u32, blk.preds_start, blk.preds_len) catch return error.InvalidBlockTarget;
         if (end > func.block_preds.items.len) return error.InvalidBlockTarget;
         for (func.predsOf(@intCast(b))) |p| {
-            if (p >= seen.len or seen[p] == blk.inst_start or !hasEdge(func, p, @intCast(b))) return error.InvalidBlockTarget;
+            if (p >= seen.len or seen[p] == blk.inst_start or !hasEdge(func, p, @intCast(b))) {
+                return error.InvalidBlockTarget;
+            }
             seen[p] = blk.inst_start;
         }
         incoming += blk.preds_len;
@@ -182,14 +189,20 @@ fn isPacket(ty: IrType) bool {
     return ty.isVector() and ty.byteWidth() == 16;
 }
 
-pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
+pub fn validateFuncWithScratch(
+    scratch: Allocator,
+    func: *const Function,
+    module_opt: ?*const Module,
+) ValidateError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     if (func.machine) |m| {
         if (n_blocks != 0 or n_insts != 0 or m.code.len == 0) return error.EmptyFunction;
         for (m.refs) |*r| {
             if (@as(usize, r.at) + 4 > m.code.len) return error.OperandOutOfBounds;
-            if (module_opt) |module| if (r.target()) |id| if (id.* >= module.functions.items.len) return error.InvalidCallTarget;
+            if (module_opt) |module| {
+                if (r.target()) |id| if (id.* >= module.functions.items.len) return error.InvalidCallTarget;
+            }
         }
         return;
     }
@@ -281,7 +294,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     try uses.check(i, b_idx, value);
                     if (result.isPair()) {
                         if (!func.pairSlot(value, result)) return error.TypeMismatch;
-                    } else if (tys[value] != result and !(tys[value].isIntOrPtr() and result.isIntOrPtr())) return error.TypeMismatch;
+                    } else if (tys[value] != result and !(tys[value].isIntOrPtr() and result.isIntOrPtr())) {
+                        return error.TypeMismatch;
+                    }
                 },
                 .phi => try uses.phi(i, b_idx, seen, live_preds),
                 .add,
@@ -343,18 +358,35 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (op == .select and !tys[lhss[i]].isInt()) return error.TypeMismatch;
                     }
                 },
-                .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
+                .atomic_load,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .atomic_cas,
+                => {
                     if (ty.atomicWidth() == null) return error.TypeMismatch;
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
                         if (op != .atomic_load) {
                             try uses.check(i, b_idx, rhss[i]);
-                            if (!tys[rhss[i]].isInt() and !(ty == .u64 and tys[rhss[i]] == .ptr and (op == .atomic_store or op == .atomic_cas or op == .atomic_rmw_xchg))) return error.TypeMismatch;
+                            if (!tys[rhss[i]].isInt() and
+                                !(ty == .u64 and
+                                    tys[rhss[i]] == .ptr and
+                                    (op == .atomic_store or op == .atomic_cas or op == .atomic_rmw_xchg)))
+                            {
+                                return error.TypeMismatch;
+                            }
                         }
                         if (op == .atomic_cas) {
                             try uses.check(i, b_idx, auxs[i]);
-                            if (!tys[auxs[i]].isInt() and !(ty == .u64 and tys[auxs[i]] == .ptr)) return error.TypeMismatch;
+                            if (!tys[auxs[i]].isInt() and !(ty == .u64 and tys[auxs[i]] == .ptr)) {
+                                return error.TypeMismatch;
+                            }
                         }
                     }
                 },
@@ -372,7 +404,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .store8, .store16, .store32, .store64 => {
                     if (reachable) {
                         try uses.operands(i, b_idx);
-                        if (!tys[lhss[i]].isIntOrPtr() or (!tys[rhss[i]].isIntOrPtr() and !tys[rhss[i]].isFloat())) return error.TypeMismatch;
+                        if (!tys[lhss[i]].isIntOrPtr() or (!tys[rhss[i]].isIntOrPtr() and !tys[rhss[i]].isFloat())) {
+                            return error.TypeMismatch;
+                        }
                     }
                 },
                 .gep, .sfi_store8, .sfi_store64 => {
@@ -401,9 +435,18 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
                         if (m.functions.items[callee].convention != .system) return error.InvalidCallTarget;
-                        const free = m.functions.items[callee].machine != null and m.functions.items[callee].param_count == 0 and m.functions.items[callee].ret_type == .void;
-                        if (!free and (pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
-                        if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
+                        const free = m.functions.items[callee].machine != null and
+                            m.functions.items[callee].param_count == 0 and
+                            m.functions.items[callee].ret_type == .void;
+                        if (!free and
+                            (pair or m.functions.items[callee].ret_type.isPair()) and
+                            ty != m.functions.items[callee].ret_type)
+                        {
+                            return error.TypeMismatch;
+                        }
+                        if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) {
+                            return error.CallArgCountMismatch;
+                        }
                     }
                     try uses.operands(i, b_idx);
                 },
@@ -433,7 +476,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .syscall, .vector => {
                     const start = lhss[i];
                     const argc = rhss[i];
-                    if (argc > 6 or @as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (argc > 6 or @as(usize, start) + argc > func.call_args.items.len) {
+                        return error.OperandOutOfBounds;
+                    }
                     if (ssa.VectorOp.decode(auxs[i])) |vector| {
                         if (argc != vector.arity()) return error.CallArgCountMismatch;
                         if (ty != vector.resultType()) return error.TypeMismatch;
@@ -459,10 +504,14 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
 pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError!void {
     for (module.vtable_entries.items) |entry| {
         if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
-        if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
+        if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) {
+            return error.OperandOutOfBounds;
+        }
     }
     if (module.personality) |id| if (id >= module.functions.items.len) return error.InvalidCallTarget;
-    for (module.data_pointers.items) |p| if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
+    for (module.data_pointers.items) |p| {
+        if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
+    }
     const order = try allocator.alloc(usize, module.functions.items.len);
     defer allocator.free(order);
     for (order, 0..) |*id, i| id.* = i;
@@ -481,7 +530,8 @@ const Batch = struct {
 
     fn run(self: *Batch, i: usize, lane: usize, scratch: *jobs.Scratch) void {
         if (self.failed.skips(i)) return;
-        validateFuncWithScratch(scratch.allocator(), &self.module.functions.items[i], self.module) catch |err| self.failed.put(lane, i, err);
+        validateFuncWithScratch(scratch.allocator(), &self.module.functions.items[i], self.module) catch |err|
+            self.failed.put(lane, i, err);
     }
 };
 
@@ -501,20 +551,20 @@ fn checkQuads(tys: []const IrType, args: []const ValueId) ValidateError!void {
     if (open or (quads and floats > 8)) return error.TypeMismatch;
 }
 
-/// A copy can say how much room its destination has, which is no argument of the library's function: one more word, behind
-/// the length of `memcpy`. No other function of its kind has one.
+/// A copy can say how much room its destination has, which is no argument of the library's function: one more word,
+/// behind the length of `memcpy`. No other function of its kind has one.
 fn checkRoom(m: *const ssa.Module, f: *const Function, callee: ValueId, args: []const ValueId) !void {
     if (args.len < 4 or callee >= f.insts.len or f.insts.items(.op)[callee] != .extern_addr) return;
     const name = m.extern_syms.items[f.insts.items(.lhs)[callee]];
     for ([_][]const u8{ "memcpy", "memmove", "memset", "memcmp" }, 0..) |known, k| {
-        if (!std.mem.eql(u8, name, known)) continue;
+        if (!mem.eql(u8, name, known)) continue;
         if (k != 0 or args.len != 4) return error.CallArgCountMismatch;
         if (f.insts.items(.ty)[args[3]] != .u64) return error.TypeMismatch;
     }
 }
 
 test "only a copy says how much room there is, once, as a word" {
-    const t = std.testing;
+    const t = testing;
     const Case = struct { name: []const u8, room: []const enum { word, pointer, half }, want: anyerror!void };
     for ([_]Case{
         .{ .name = "memcpy", .room = &.{}, .want = {} },
@@ -541,20 +591,28 @@ test "only a copy says how much room there is, once, as a word" {
             .pointer => args[1],
             .half => try b.reinterpret(try b.param(3), .u32),
         };
-        _ = try b.callIndirect(try b.externAddr(try m.internExternSym(t.allocator, case.name)), .void, args[0 .. 3 + case.room.len]);
+        _ = try b.callIndirect(
+            try b.externAddr(try m.internExternSym(t.allocator, case.name)),
+            .void,
+            args[0 .. 3 + case.room.len],
+        );
         try b.ret(null);
         var f = try b.finish();
         defer f.deinit(t.allocator);
-        if (case.want) |_| try validateFunc(t.allocator, &f, &m) else |want| try t.expectError(want, validateFunc(t.allocator, &f, &m));
+        if (case.want) |_| {
+            try validateFunc(t.allocator, &f, &m);
+        } else |want| {
+            try t.expectError(want, validateFunc(t.allocator, &f, &m));
+        }
     }
 }
 
 test "call argument bounds precede quad type lookup" {
-    try std.testing.expectError(error.OperandOutOfBounds, checkQuads(&.{.u64}, &.{ 0, 1 }));
+    try testing.expectError(error.OperandOutOfBounds, checkQuads(&.{.u64}, &.{ 0, 1 }));
 }
 
 test "phi coverage follows distinct reachable predecessors in any order" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "diamond", &.{.u64}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -584,22 +642,22 @@ test "phi coverage follows distinct reachable predecessors in any order" {
     const phi = f.blocks.items[join].inst_start + 1;
     const count = &f.insts.items(.rhs)[phi];
     const inc = f.phi_incomings.items;
-    try std.testing.expectEqual(3, count.*);
-    try std.testing.expectEqual(dead, inc[2].block);
+    try testing.expectEqual(3, count.*);
+    try testing.expectEqual(dead, inc[2].block);
     count.* = 2; // The dead edge needs no value.
-    std.mem.swap(ssa.PhiIncoming, &inc[0], &inc[1]);
+    mem.swap(ssa.PhiIncoming, &inc[0], &inc[1]);
     try validateFunc(a, &f, null);
     count.* = 1;
-    try std.testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
+    try testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
     count.* = 2;
     inc[1].block = inc[0].block;
-    try std.testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
+    try testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
     inc[1].block = entry;
-    try std.testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
+    try testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
 }
 
 test "phi coverage validates both CFG directions before dominance" {
-    const a = std.testing.allocator;
+    const a = testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "edge", &.{}, .void);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -613,16 +671,16 @@ test "phi coverage validates both CFG directions before dominance" {
     try validateFunc(a, &f, null);
     const target = &f.insts.items(.aux)[f.blocks.items[entry].inst_end - 1];
     target.* = NONE;
-    try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
+    try testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
     target.* = exit;
     f.block_preds.items[0] = exit;
-    try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
+    try testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
     f.blocks.items[exit].preds_len = 0;
-    try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
+    try testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
 }
 
 test "float SSA rejects word arithmetic, mixed widths and untyped conversions" {
-    const t = std.testing;
+    const t = testing;
     const a = t.allocator;
     var b = try ssa.SsaBuilder.init(a, "typed", &.{.u64}, .u64);
     defer b.deinit();
@@ -640,12 +698,12 @@ test "float SSA rejects word arithmetic, mixed widths and untyped conversions" {
     const ops = f.insts.items(.op);
     const ids = f.insts.items(.lhs);
     const types = f.insts.items(.ty);
-    const cast = std.mem.findScalar(Op, ops, .f64_to_i64).?;
+    const cast = mem.findScalar(Op, ops, .f64_to_i64).?;
     try t.expectEqual(Op.float_resize, ops[ids[cast]]);
     const single = ids[ids[cast]];
-    const param = std.mem.findScalar(Op, ops, .param).?;
+    const param = mem.findScalar(Op, ops, .param).?;
     for ([_]Op{ .u64_to_f64, .fneg, .fadd, .fcmp_lt, .float_resize, .f64_to_i64 }) |op| {
-        const i = std.mem.findScalar(Op, ops, op).?;
+        const i = mem.findScalar(Op, ops, op).?;
         const orig = f.insts.get(i);
         types[i] = if (orig.ty == .u64) .f64 else .u64;
         try t.expectError(error.TypeMismatch, validateFunc(a, &f, null));

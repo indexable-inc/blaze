@@ -2,6 +2,7 @@ const std = @import("std");
 const Symbols = @import("../../symbols.zig").Symbols;
 const print = @import("../../syntax/printer.zig").print;
 const roundTrip = @import("../../syntax/printer.zig").roundTrip;
+const testing = std.testing;
 
 fn before(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
@@ -10,11 +11,11 @@ fn before(_: void, lhs: []const u8, rhs: []const u8) bool {
 // BLAZE_SYNTAX_CORPUS points at the directory of unpacked packages.
 test "rust.syntax print corpus library roots" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const path = std.testing.environ.getPosix("BLAZE_SYNTAX_CORPUS") orelse return error.SkipZigTest;
-    const io = std.testing.io;
+    const path = testing.environ.getPosix("BLAZE_SYNTAX_CORPUS") orelse return error.SkipZigTest;
+    const io = testing.io;
     const root = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer root.close(io);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(Symbols);
@@ -28,7 +29,7 @@ test "rust.syntax print corpus library roots" {
     std.mem.sort([]const u8, names.items, {}, before);
     var count: usize = 0;
     for (names.items) |name| {
-        var file = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var file = std.heap.ArenaAllocator.init(testing.allocator);
         defer file.deinit();
         const tmp = file.allocator();
         const dir = try root.openDir(io, name, .{});

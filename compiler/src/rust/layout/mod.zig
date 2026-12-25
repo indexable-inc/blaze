@@ -5,11 +5,15 @@ const Repr = @import("../types/query.zig").Adt.Repr;
 const A = std.mem.Allocator;
 pub const Cache = @import("query.zig").Cache;
 pub const Frame = @import("query.zig").Frame;
+const math = std.math;
+const mem = std.mem;
 pub const Metadata = enum { none, length, vtable, foreign };
 pub const Class = enum { scalar, pair, aggregate, vector };
+
 pub fn mask(width: u8) u128 {
-    return @as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, width) * 8);
+    return @as(u128, math.maxInt(u128)) >> @intCast(128 - @as(u32, width) * 8);
 }
+
 /// A scalar inside the value and its valid range, which may wrap. The values
 /// outside it are free. Width zero means there is no such scalar.
 pub const Niche = struct {
@@ -85,12 +89,14 @@ pub const Extent = struct {
         return .{ .size = try bounded(@as(u128, elem.size) * len), .alignment = elem.alignment };
     }
 };
+
 /// For records that a test writes itself, which no cache holds.
-pub fn held(a: std.mem.Allocator, l: Layout) !*const Layout {
+pub fn held(a: A, l: Layout) !*const Layout {
     const own = try a.create(Layout);
     own.* = l;
     return own;
 }
+
 /// Primitives have no entry in a cache, but a layout that others can point at. `word` is `Types.word`.
 pub fn known(p: ty.Prim, word: u8) *const Layout {
     const all = comptime blk: {
@@ -101,15 +107,22 @@ pub fn known(p: ty.Prim, word: u8) *const Layout {
     };
     return &all[@backingInt(p.fixed(word))];
 }
+
 fn scalar(width: u8) Layout {
     return .{ .size = width, .alignment = width, .class = .scalar };
 }
+
 pub fn primitive(p: ty.Prim, word: u8) Layout {
     return switch (p) {
         .never => .{ .uninhabited = true },
         .str => .{ .metadata = .length },
         .bool => .{ .size = 1, .class = .scalar, .niche = .{ .width = 1, .start = 0, .end = 1 } },
-        .char => .{ .size = 4, .alignment = 4, .class = .scalar, .niche = .{ .width = 4, .start = 0, .end = 0x10ffff } },
+        .char => .{
+            .size = 4,
+            .alignment = 4,
+            .class = .scalar,
+            .niche = .{ .width = 4, .start = 0, .end = 0x10ffff },
+        },
         .u8, .i8 => scalar(1),
         .u16, .i16, .f16 => scalar(2),
         .u32, .i32, .f32 => scalar(4),
@@ -118,37 +131,56 @@ pub fn primitive(p: ty.Prim, word: u8) Layout {
         .u128, .i128, .f128 => scalar(16),
     };
 }
+
 pub fn pointer(nonnull: bool, metadata: Metadata, word: u8) Layout {
     std.debug.assert(word == 4 or word == 8);
     const wide = metadata == .length or metadata == .vtable;
-    var out: Layout = if (wide) .{ .size = 2 * word, .alignment = word, .class = .pair, .offsets = if (word == 8) &.{ 0, 8 } else &.{ 0, 4 } } else scalar(word);
-    if (nonnull or metadata == .vtable) out.niche = .{ .offset = if (nonnull) 0 else word, .width = word, .start = 1, .end = mask(word) };
+    var out: Layout = if (wide)
+        .{ .size = 2 * word, .alignment = word, .class = .pair, .offsets = if (word == 8) &.{ 0, 8 } else &.{ 0, 4 } }
+    else
+        scalar(word);
+    if (nonnull or metadata == .vtable) {
+        out.niche = .{ .offset = if (nonnull) 0 else word, .width = word, .start = 1, .end = mask(word) };
+    }
     return out;
 }
+
 fn bounded(n: u128) !u64 {
-    if (n > std.math.maxInt(i64)) return error.LayoutTooLarge;
+    if (n > math.maxInt(i64)) return error.LayoutTooLarge;
     return @intCast(n);
 }
+
 pub fn round(n: u64, alignment: u32) !u64 {
-    return bounded(std.mem.alignForward(u64, n, alignment));
+    return bounded(mem.alignForward(u64, n, alignment));
 }
+
 pub fn array(elem: Layout, len: u64) !Layout {
     const all = try elem.extent().times(len);
-    return .{ .size = all.size, .alignment = all.alignment, .niche = if (len == 0) .{} else elem.niche, .uninhabited = len != 0 and elem.uninhabited };
+    return .{
+        .size = all.size,
+        .alignment = all.alignment,
+        .niche = if (len == 0) .{} else elem.niche,
+        .uninhabited = len != 0 and elem.uninhabited,
+    };
 }
+
 /// The size rounds up to a power of two, which is also the alignment.
 /// `packed` keeps the size of the array when its length is no power of two.
 pub fn vector(elem: Layout, len: u64, is_packed: bool) !Layout {
     const size = (try array(elem, len)).size;
     if (elem.class != .scalar or size == 0 or len > 1 << 15) return error.UnsupportedVector;
-    if (is_packed and !std.math.isPowerOfTwo(len)) return .{ .size = size, .alignment = elem.alignment, .class = .vector };
-    const whole = std.math.ceilPowerOfTwoAssert(u64, size);
+    if (is_packed and !math.isPowerOfTwo(len)) return .{ .size = size, .alignment = elem.alignment, .class = .vector };
+    const whole = math.ceilPowerOfTwoAssert(u64, size);
     return .{ .size = whole, .alignment = @intCast(whole), .class = .vector };
 }
+
 pub fn validate(r: Repr) !void {
     if (r.scalable or r.simd) return error.UnsupportedVector;
-    for ([_]u32{ r.pack orelse 1, r.alignment orelse 1 }) |v| if (!std.math.isPowerOfTwo(v) or v > 1 << 29) return error.InvalidAlignment;
+    for ([_]u32{ r.pack orelse 1, r.alignment orelse 1 }) |v| {
+        if (!math.isPowerOfTwo(v) or v > 1 << 29) return error.InvalidAlignment;
+    }
 }
+
 const Order = struct {
     fields: []const Layout,
     pack: ?u32,
@@ -159,6 +191,7 @@ const Order = struct {
     prefix: bool = false,
 
     const small = 16;
+
     fn rank(o: Order, f: Layout) usize {
         if (o.pack) |p| return @ctz(@min(p, f.alignment));
         const effective = @ctz(@max(f.size, @as(u64, f.alignment)));
@@ -166,16 +199,19 @@ const Order = struct {
         if (!o.end) return @min(effective, @ctz(o.strongest));
         return if (f.niche.count() == o.largest) @ctz(f.alignment) else effective;
     }
+
     fn ordered(o: Order, n: usize) bool {
         if (n < 2) return true;
         for (1..n) |i| if (o.before(i, i - 1)) return false;
         return true;
     }
+
     fn arrange(o: Order, order: []usize) void {
         if (order.len > small and o.largest == 0) return o.byRank(order);
         for (order, 0..) |*i, k| i.* = k;
-        std.mem.sort(usize, order, o, Order.before);
+        mem.sort(usize, order, o, Order.before);
     }
+
     // Without niches the rank is the entire key. Scatter in source order to
     // keep the same offsets as a stable comparison sort, including ties.
     fn byRank(o: Order, order: []usize) void {
@@ -193,10 +229,12 @@ const Order = struct {
             at.* += 1;
         }
     }
+
     fn bucket(o: Order, f: Layout) usize {
         const slot = o.rank(f);
         return if (o.prefix) slot else 63 - slot;
     }
+
     fn before(o: Order, i: usize, j: usize) bool {
         const x = o.fields[i];
         const y = o.fields[j];
@@ -230,6 +268,7 @@ pub fn prefixed(a: A, fields: []const Layout, r: Repr, size: u64, alignment: u32
 }
 
 const Kind = union(enum) { sized, unsizable, prefixed: struct { size: u64, alignment: u32 } };
+
 fn arrange(a: A, fields: []const Layout, r: Repr, kind: Kind) !Layout {
     try validate(r);
     var by = Order{ .fields = fields, .pack = r.pack, .prefix = kind == .prefixed };
@@ -298,10 +337,24 @@ fn place(a: A, by: Order, r: Repr, kind: Kind) !Layout {
     }
     out.size = try round(out.size, out.alignment);
     if (tail or kind == .prefixed) return out;
-    if (live == 1 and out.size == first.size and out.alignment == first.alignment and (!r.c or r.transparent or first.class == .pair)) out.class = first.class;
-    if (live == 2 and first.class == .scalar and second.class == .scalar and out.alignment == @max(first.alignment, second.alignment) and (r.pack orelse out.alignment) >= out.alignment) out.class = .pair;
+    if (live == 1 and
+        out.size == first.size and
+        out.alignment == first.alignment and
+        (!r.c or r.transparent or first.class == .pair))
+    {
+        out.class = first.class;
+    }
+    if (live == 2 and
+        first.class == .scalar and
+        second.class == .scalar and
+        out.alignment == @max(first.alignment, second.alignment) and
+        (r.pack orelse out.alignment) >= out.alignment)
+    {
+        out.class = .pair;
+    }
     return out;
 }
+
 pub fn unionLayout(fields: []const Layout, r: Repr) !Layout {
     try validate(r);
     var out: Layout = .{ .alignment = r.alignment orelse 1 };
@@ -313,6 +366,7 @@ pub fn unionLayout(fields: []const Layout, r: Repr) !Layout {
     out.size = try round(out.size, out.alignment);
     return out;
 }
+
 /// The first byte of a struct or union that some field leaves unset, given
 /// that no field has such a byte inside itself.
 pub fn gap(a: A, whole: Layout, fields: []const Layout, is_union: bool) !?u64 {
@@ -325,7 +379,7 @@ pub fn gap(a: A, whole: Layout, fields: []const Layout, is_union: bool) !?u64 {
     const order = try a.alloc(usize, fields.len);
     defer a.free(order);
     for (order, 0..) |*i, k| i.* = k;
-    std.mem.sortUnstable(usize, order, whole.offsets, struct {
+    mem.sortUnstable(usize, order, whole.offsets, struct {
         fn before(offsets: []const u64, x: usize, y: usize) bool {
             return offsets[x] < offsets[y];
         }
@@ -338,17 +392,21 @@ pub fn gap(a: A, whole: Layout, fields: []const Layout, is_union: bool) !?u64 {
     }
     return if (end == whole.size) null else end;
 }
+
 test "rust.layout rank groups keep source order and need no scratch when ordered" {
     const t = std.testing;
     var fields: [72]Layout = undefined;
-    const set = [_]Layout{ primitive(.u8, 8), primitive(.u64, 8), primitive(.u16, 8), try array(primitive(.u8, 8), 16), .{}, primitive(.u32, 8) };
+    const set = [_]Layout{
+        primitive(.u8, 8),                primitive(.u64, 8), primitive(.u16, 8),
+        try array(primitive(.u8, 8), 16), .{},                primitive(.u32, 8),
+    };
     for (&fields, 0..) |*f, i| f.* = set[i % set.len];
     for ([_]?u32{ null, 1, 2, 4, 8 }) |pack| {
         for ([_]bool{ false, true }) |prefix| {
             const by: Order = .{ .fields = &fields, .pack = pack, .prefix = prefix };
             var expected: [fields.len]usize = undefined;
             for (&expected, 0..) |*slot, i| slot.* = i;
-            std.mem.sort(usize, &expected, by, Order.before);
+            mem.sort(usize, &expected, by, Order.before);
             var actual: [fields.len]usize = undefined;
             by.arrange(&actual);
             try t.expectEqualSlices(usize, &expected, &actual);
@@ -415,8 +473,18 @@ test "rust.layout oracle A through S and overflow" {
         .{ .fields = &.{ byte, word, flag, half, byte }, .offsets = &.{ 7, 0, 6, 4, 8 }, .size = 12, .alignment = 4 },
         .{ .fields = &.{ byte, word }, .offsets = &.{ 0, 4 }, .size = 8, .alignment = 4 },
         .{ .fields = &.{ byte, flag }, .offsets = &.{ 0, 1 }, .size = 2, .alignment = 1 },
-        .{ .fields = &.{ flag, byte, address, word, flag }, .offsets = &.{ 12, 13, 0, 8, 14 }, .size = 16, .alignment = 8 },
-        .{ .fields = &.{ flag, byte, address, word, primitive(.u128, 8) }, .offsets = &.{ 12, 13, 0, 8, 16 }, .size = 32, .alignment = 16 },
+        .{
+            .fields = &.{ flag, byte, address, word, flag },
+            .offsets = &.{ 12, 13, 0, 8, 14 },
+            .size = 16,
+            .alignment = 8,
+        },
+        .{
+            .fields = &.{ flag, byte, address, word, primitive(.u128, 8) },
+            .offsets = &.{ 12, 13, 0, 8, 16 },
+            .size = 32,
+            .alignment = 16,
+        },
     }) |example| {
         const result = try unsizable(a, example.fields, .{});
         try t.expectEqualSlices(u64, example.offsets, result.offsets);
@@ -425,6 +493,7 @@ test "rust.layout oracle A through S and overflow" {
     }
     try t.expectError(error.LayoutTooLarge, array(wide, 1 << 60));
 }
+
 test {
     _ = shapes;
     _ = @import("query.zig");

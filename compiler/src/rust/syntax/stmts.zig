@@ -33,7 +33,13 @@ fn contents(p: *P, at: t.Token, kind: t.BlockKind, label: t.OptToken, braces: bo
     const m = p.mark();
     while (p.tag() != .eof and p.tag() != .r_brace) try p.push(try statement(p, .listed));
     if (braces) _ = try p.expect(.r_brace);
-    return p.add(at, .{ .block = .{ .kind = kind, .label = label, .grant = grant, .attrs = inner, .stmts = try p.finish(m) } });
+    return p.add(at, .{ .block = .{
+        .kind = kind,
+        .label = label,
+        .grant = grant,
+        .attrs = inner,
+        .stmts = try p.finish(m),
+    } });
 }
 
 pub fn stmt(p: *P) E!I {
@@ -79,14 +85,20 @@ fn statement(p: *P, place: Place) E!I {
     if (items.starts(p)) return items.item(p, outer);
     const value = try expr.stmtExpr(p);
     const semi = !fragment and p.eat(.semi);
-    if (!semi and !fragment and p.tag() != .r_brace and p.tag() != .eof and !expr.withBlock(p, value)) return p.fail("expected semicolon after expression");
+    if (!semi and !fragment and p.tag() != .r_brace and p.tag() != .eof and !expr.withBlock(p, value)) {
+        return p.fail("expected semicolon after expression");
+    }
     // `$e;` with a call captured as `$e:expr` is a statement call. A call without braces before the
     // end of a block gives an expression, `m!() }`, and not statements.
     var called = value;
-    if (semi) while (p.tree.tag(called) == .expr_paren and p.tokens.tags[@backingInt(p.tree.token(called))] == .open_none) {
-        called = p.tree.as(.expr_paren, called).value;
-    };
-    if (p.tree.tag(called) == .expr_macro and (place == .fragment or semi or (place == .listed and p.tag() != .r_brace) or expr.withBlock(p, called))) {
+    if (semi) {
+        while (p.tree.tag(called) == .expr_paren and p.tokens.tags[@backingInt(p.tree.token(called))] == .open_none) {
+            called = p.tree.as(.expr_paren, called).value;
+        }
+    }
+    if (p.tree.tag(called) == .expr_macro and
+        (place == .fragment or semi or (place == .listed and p.tag() != .r_brace) or expr.withBlock(p, called)))
+    {
         const call = p.tree.as(.expr_macro, called);
         return p.add(at, .{ .stmt_macro = .{
             .attrs = outer,

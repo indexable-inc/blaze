@@ -2,14 +2,17 @@
 //! the observed word again as part of enqueueing, closing the wake-before-
 //! sleep race. All waits tolerate spurious returns.
 const std = @import("std");
-const parking = std.Io.Threaded.global_single_threaded.io();
+const Io = std.Io;
+const atomic = std.atomic;
+const testing = std.testing;
+const parking = Io.Threaded.global_single_threaded.io();
 const spins = 400;
 
 /// unlocked -> locked_once on the fast path. After bounded read-only
 /// polling, Io.Mutex marks contention before sleeping. A contended unlock
 /// wakes one successor, which preserves contention for any queued peers.
 pub const Lock = struct {
-    mutex: std.Io.Mutex = .init,
+    mutex: Io.Mutex = .init,
 
     pub fn lock(self: *Lock) void {
         if (self.mutex.tryLock()) {
@@ -17,7 +20,7 @@ pub const Lock = struct {
             return;
         }
         for (0..spins) |_| {
-            std.atomic.spinLoopHint();
+            atomic.spinLoopHint();
             if (self.mutex.state.load(.monotonic) == .unlocked and self.mutex.tryLock()) return;
         }
         self.mutex.lockUncancelable(parking);
@@ -33,7 +36,7 @@ pub const Lock = struct {
 pub fn Once(comptime T: type) type {
     return struct {
         mutex: Lock = .{},
-        ready: std.atomic.Value(bool) = .init(false),
+        ready: atomic.Value(bool) = .init(false),
         value: T = undefined,
 
         pub fn get(self: *@This(), comptime init: anytype) !*const T {
@@ -62,7 +65,7 @@ pub fn Once(comptime T: type) type {
 pub const Completion = struct {
     const waiting: u32 = 1 << 31;
     const count_mask = waiting - 1;
-    word: std.atomic.Value(u32) = .init(0),
+    word: atomic.Value(u32) = .init(0),
 
     pub fn reset(self: *Completion, workers: u32) void {
         std.debug.assert(workers <= count_mask);
@@ -75,7 +78,7 @@ pub const Completion = struct {
         return old == waiting + 1;
     }
 
-    pub fn finish(self: *Completion, io: std.Io) void {
+    pub fn finish(self: *Completion, io: Io) void {
         if (self.arrive()) io.futexWake(u32, &self.word.raw, 1);
     }
 
@@ -83,10 +86,10 @@ pub const Completion = struct {
         return self.word.fetchOr(waiting, .acquire) | waiting;
     }
 
-    pub fn wait(self: *Completion, io: std.Io) void {
+    pub fn wait(self: *Completion, io: Io) void {
         for (0..spins) |_| {
             if (self.word.load(.acquire) == 0) return;
-            std.atomic.spinLoopHint();
+            atomic.spinLoopHint();
         }
         var observed = self.register();
         while (observed != waiting) {
@@ -115,8 +118,8 @@ fn lostWakeups(comptime omit_wake: bool) usize {
 }
 
 test "completion closes wake-before-park and detects a missing final wake" {
-    try std.testing.expectEqual(0, lostWakeups(false));
-    try std.testing.expectEqual(1, lostWakeups(true));
+    try testing.expectEqual(0, lostWakeups(false));
+    try testing.expectEqual(1, lostWakeups(true));
 }
 
 test "once retries failed initialization and publishes only once" {
@@ -124,13 +127,14 @@ test "once retries failed initialization and publishes only once" {
         fn fail() error{Unavailable}!u32 {
             return error.Unavailable;
         }
+
         fn succeed() error{}!u32 {
             return 42;
         }
     };
     var cell: Once(u32) = .{};
-    try std.testing.expectError(error.Unavailable, cell.get(Init.fail));
+    try testing.expectError(error.Unavailable, cell.get(Init.fail));
     const value = try cell.get(Init.succeed);
-    try std.testing.expectEqual(42, value.*);
-    try std.testing.expect(value == try cell.get(Init.fail));
+    try testing.expectEqual(42, value.*);
+    try testing.expect(value == try cell.get(Init.fail));
 }

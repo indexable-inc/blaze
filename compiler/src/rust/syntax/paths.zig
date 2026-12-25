@@ -8,9 +8,11 @@ const expr = @import("expr.zig");
 const attrs = @import("attrs.zig").attrs;
 
 pub const Mode = enum { ty, expr, simple };
+
 fn lt(tag: Tag) bool {
     return tag == .lt or tag == .shl or tag == .l_arrow;
 }
+
 fn gt(tag: Tag) bool {
     return switch (tag) {
         .gt, .gt_eq, .shr, .shr_eq => true,
@@ -34,7 +36,12 @@ pub fn omitted(p: *P) E!t.Index {
         _ = try p.name();
         try p.push(try p.add(name, .{ .segment = .{ .args = .none } }));
     }
-    return p.add(at, .{ .path = .{ .global = .expected, .qself = .none, .trait_len = 0, .segments = try p.finish(mark) } });
+    return p.add(at, .{ .path = .{
+        .global = .expected,
+        .qself = .none,
+        .trait_len = 0,
+        .segments = try p.finish(mark),
+    } });
 }
 
 pub fn path(p: *P, mode: Mode) E!t.Index {
@@ -159,7 +166,9 @@ fn argument(p: *P) E!t.Index {
     // A generic associated binding and a path type share the whole prefix.
     if (p.tree.tag(value) != .ty_path) return p.fail("expected associated item name");
     const prefix = p.tree.as(.path, p.tree.as(.ty_path, value).path);
-    if (prefix.global == .yes or prefix.qself != .none or prefix.segments.len != 1) return p.fail("expected single associated item name");
+    if (prefix.global == .yes or prefix.qself != .none or prefix.segments.len != 1) {
+        return p.fail("expected single associated item name");
+    }
     const segment = p.tree.list(prefix.segments)[0];
     const args = p.tree.as(.segment, segment).args;
     // Arguments precede the segment. Discard only its enclosing
@@ -180,7 +189,13 @@ fn typeOrConst(p: *P) E!t.Index {
     var i: u32 = 0;
     while (p.peek(i) == .open_none) i += 1;
     if (types.countRange(p, i)) return types.ty(p);
-    if (p.peek(i) == .l_brace and p.tokens.editionAt(p.pos + i).isBlaze() and p.identAt(i + 1) and p.peek(i + 2) == .colon) return types.ty(p);
+    if (p.peek(i) == .l_brace and
+        p.tokens.editionAt(p.pos + i).isBlaze() and
+        p.identAt(i + 1) and
+        p.peek(i + 2) == .colon)
+    {
+        return types.ty(p);
+    }
     return switch (p.peek(i)) {
         .minus, .l_brace => constArgument(p),
         else => |tag| if (P.isLiteral(tag)) constArgument(p) else types.ty(p),
@@ -265,7 +280,19 @@ fn outlives(p: *P) E!t.List {
 
 fn endsBounds(p: *P) bool {
     return switch (p.tag()) {
-        .comma, .eq, .semi, .l_brace, .r_brace, .kw_where, .r_paren, .r_bracket, .eof, .fat_arrow, .pipe, .pipe_pipe => true,
+        .comma,
+        .eq,
+        .semi,
+        .l_brace,
+        .r_brace,
+        .kw_where,
+        .r_paren,
+        .r_bracket,
+        .eof,
+        .fat_arrow,
+        .pipe,
+        .pipe_pipe,
+        => true,
         else => gt(p.tag()),
     };
 }
@@ -328,13 +355,15 @@ pub const Clause = enum { never, may, requires, ensures };
 pub fn clauseAt(p: *const P, offset: u32) ?Clause {
     if (!@import("../edition.zig").enabled(.signature, p.tokens.editionAt(p.pos))) return null;
     const next = p.peek(offset + 1);
-    inline for (comptime @import("std").enums.values(Clause)) |clause| if (p.wordAt(offset, @tagName(clause))) return switch (clause) {
-        .never, .may => if (p.identAt(offset + 1) or next == .l_brace or next == .semi) clause else null,
-        .requires, .ensures => switch (next) {
-            .colon, .colon_colon, .lt, .plus, .eq, .comma => null,
-            else => clause,
-        },
-    };
+    inline for (comptime @import("std").enums.values(Clause)) |clause| {
+        if (p.wordAt(offset, @tagName(clause))) return switch (clause) {
+            .never, .may => if (p.identAt(offset + 1) or next == .l_brace or next == .semi) clause else null,
+            .requires, .ensures => switch (next) {
+                .colon, .colon_colon, .lt, .plus, .eq, .comma => null,
+                else => clause,
+            },
+        };
+    }
     return null;
 }
 
@@ -343,11 +372,24 @@ pub fn whereClause(p: *P, trailing: bool) E!t.List {
     const mark = p.mark();
     while (true) {
         const tag = p.tag();
-        if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p) or clauseAt(p, 0) != null or productFields(p)) break;
+        if (tag == .eq or
+            tag == .l_brace or
+            tag == .semi or
+            tag == .eof or
+            tag == .slash or
+            atUsing(p) or
+            clauseAt(p, 0) != null or
+            productFields(p))
+        {
+            break;
+        }
         // A tuple product can end with a trailing comma on its last bound.
         if (trailing and p.mark() != mark and
             (tag == .r_brace or tag == .doc_outer or tag == .pound or
-                (tag != .kw_const and !(tag == .kw_fn and p.peek(1) == .l_paren) and @import("items.zig").starts(p)))) break;
+                (tag != .kw_const and !(tag == .kw_fn and p.peek(1) == .l_paren) and @import("items.zig").starts(p))))
+        {
+            break;
+        }
         const at = p.at();
         if (tag == .kw_const and p.tokens.editionAt(p.pos).isBlaze()) {
             _ = p.bump();
@@ -357,14 +399,21 @@ pub fn whereClause(p: *P, trailing: bool) E!t.List {
             _ = try p.expect(.colon);
             try p.push(try p.add(at, .{ .where_outlives = .{ .lifetime = at, .bounds = try outlives(p) } }));
         } else {
-            const each = p.word("each") and p.tokens.editionAt(p.pos).isBlaze() and (p.identAt(1) or p.peek(1) == .kw_Self or p.peek(1) == .l_paren);
+            const each = p.word("each") and
+                p.tokens.editionAt(p.pos).isBlaze() and
+                (p.identAt(1) or p.peek(1) == .kw_Self or p.peek(1) == .l_paren);
             if (each) _ = p.bump();
             const bind: t.List = if (each) .{} else try binder(p);
             const ty = try types.ty(p);
             _ = try p.expect(.colon);
             const limits = try bounds(p);
             if (each and limits.len == 0) return p.fail("expected a trait bound for each field");
-            try p.push(try p.add(at, .{ .where_bound = .{ .binder = bind, .ty = ty, .bounds = limits, .each = if (each) .yes else .no } }));
+            try p.push(try p.add(at, .{ .where_bound = .{
+                .binder = bind,
+                .ty = ty,
+                .bounds = limits,
+                .each = if (each) .yes else .no,
+            } }));
         }
         if (!p.eat(.comma)) break;
     }
@@ -387,8 +436,16 @@ test "rust.syntax qualified paths preserve the trait boundary and associated arg
     };
     for ([_]Case{
         .{ .source = "<T>::F<X<Y>>", .trait_len = 0, .args = &.{.ty_path} },
-        .{ .source = "<<T as A>::B as c::D>::F<'a, -2, {N + 1}>", .trait_len = 2, .args = &.{ .lifetime, .arg_const, .arg_const } },
-        .{ .source = "<T as A>::F<Item<'a> = Q, K: for<'b> R<&'b T> + 'a>", .trait_len = 1, .args = &.{ .assoc_eq, .assoc_bound } },
+        .{
+            .source = "<<T as A>::B as c::D>::F<'a, -2, {N + 1}>",
+            .trait_len = 2,
+            .args = &.{ .lifetime, .arg_const, .arg_const },
+        },
+        .{
+            .source = "<T as A>::F<Item<'a> = Q, K: for<'b> R<&'b T> + 'a>",
+            .trait_len = 1,
+            .args = &.{ .assoc_eq, .assoc_bound },
+        },
     }) |case| {
         const tokens = try @import("source.zig").lex(a, syms, case.source, .rust2024);
         const result = try @import("parse.zig").parse(a, &tokens, .path, 0);

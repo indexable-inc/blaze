@@ -1,6 +1,6 @@
-//! What the layout of a type refuses in a body that is generic: a reference that may be unaligned, and a `transmute` whose
-//! two types may differ in size. Both rules are rustc's (`rustc_const_eval/src/util/alignment.rs` and
-//! `rustc_hir_typeck/src/intrinsicck.rs`), so a layout that depends on a parameter refuses.
+//! What the layout of a type refuses in a body that is generic: a reference that may be unaligned, and a `transmute`
+//! whose two types may differ in size. Both rules are rustc's (`rustc_const_eval/src/util/alignment.rs` and `rustc_hir_typeck/src/intrinsicck.rs`),
+//! so a layout that depends on a parameter refuses.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const types = @import("../../types/mod.zig");
@@ -10,10 +10,11 @@ const g = @import("../graph.zig");
 const intrinsic = @import("../../items/data.zig").intrinsic;
 const Fault = @import("../fault.zig").Fault;
 const T = ty.Term;
+const ids = @import("../../ids.zig");
 
 /// Record only facts that survive the local type arena. Failure of this
 /// optional query must leave the original diagnostic intact.
-pub fn copySize(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, owner: @import("../../ids.zig").Def, t: T) !?u64 {
+pub fn copySize(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, owner: ids.Def, t: T) !?u64 {
     const tr = q.lang(.clone) orelse return null;
     const l = try Layouts(@TypeOf(q)).of(a, ts, q, cache, owner);
     if ((try l.solver.require(tr, t)).status != .yes) return null;
@@ -30,7 +31,9 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve
         const pack = try packing(ts, q, b, r.place) orelse continue;
         const l = asked orelse try Layouts(@TypeOf(q)).of(a, ts, q, cache, b.owner);
         asked = l;
-        if (!try l.fits(try g.placeType(ts, b.locals, b.projections, r.place), pack)) return .{ .code = .unaligned, .origin = o };
+        if (!try l.fits(try g.placeType(ts, b.locals, b.projections, r.place), pack)) {
+            return .{ .code = .unaligned, .origin = o };
+        }
     }
     for (b.blocks) |block| {
         const callee = switch (block.terminator) {
@@ -71,7 +74,7 @@ fn Layouts(comptime Q: type) type {
         solver: types.solve.Solver(Q),
         of_type: layout.Cache(Q),
 
-        fn of(a: std.mem.Allocator, global: ty.Types, q: Q, cache: *types.solve.Cache, owner: @import("../../ids.zig").Def) !*S {
+        fn of(a: std.mem.Allocator, global: ty.Types, q: Q, cache: *types.solve.Cache, owner: ids.Def) !*S {
             var ts = global;
             if (ts.local == null) {
                 ts.local = try a.create(ty.Types.Local);
@@ -83,23 +86,40 @@ fn Layouts(comptime Q: type) type {
             s.table = .init(a, ts, owner.owner());
             s.table.erased = true;
             var ignored: @import("../build/facts.zig").Facts = .{};
-            s.solver = .init(q, &s.table, cache, try @import("../build/facts.zig").copyBounds(&ignored, a, ts, q, owner));
-            s.of_type = .{ .arena = a, .types = ts, .items = q, .normalizer = .{ .context = s, .run = normal, .sized = sized } };
+            s.solver = .init(
+                q,
+                &s.table,
+                cache,
+                try @import("../build/facts.zig").copyBounds(&ignored, a, ts, q, owner),
+            );
+            s.of_type = .{
+                .arena = a,
+                .types = ts,
+                .items = q,
+                .normalizer = .{ .context = s, .run = normal, .sized = sized },
+            };
             return s;
         }
+
         fn normal(context: *anyopaque, t: T) anyerror!T {
             const s: *S = @ptrCast(@alignCast(context));
             var out = t;
             return if ((try s.solver.normalize(&out)).status == .yes) out else error.GapUnnormalizedAlias;
         }
+
         fn sized(context: *anyopaque, t: T) anyerror!bool {
             const s: *S = @ptrCast(@alignCast(context));
             return (try s.solver.require(s.q.lang(.sized) orelse return error.MissingSized, t)).status == .yes;
         }
+
         /// Null when it depends on a parameter.
         fn get(s: *S, t: T) !?*const layout.Layout {
             return s.of_type.get(t) catch |err| switch (err) {
-                error.GapNonMonomorphicLayout, error.GapUnnormalizedAlias, error.GapUnknownMetadata, error.GapArrayLength => null,
+                error.GapNonMonomorphicLayout,
+                error.GapUnnormalizedAlias,
+                error.GapUnknownMetadata,
+                error.GapArrayLength,
+                => null,
                 else => err,
             };
         }
@@ -157,8 +177,9 @@ fn Layouts(comptime Q: type) type {
                 else => return .open,
             }
         }
+
         /// The size of the only field that has one. Zero when none has; null when two have, or one that is no pointer.
-        fn only(s: *S, fields: []const @import("../../ids.zig").Def, args: ty.List) !?Size {
+        fn only(s: *S, fields: []const ids.Def, args: ty.List) !?Size {
             var out: Size = .{ .known = 0 };
             for (fields) |f| {
                 const n = try s.size(try s.of_type.fieldType(f, args));
@@ -168,6 +189,7 @@ fn Layouts(comptime Q: type) type {
             }
             return out;
         }
+
         fn tail(s: *S, pointee: T) !T {
             var t = try normal(s, pointee);
             for (0..recursion.of(s.q) + 1) |_| {

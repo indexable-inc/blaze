@@ -124,7 +124,13 @@ test "linked PE32+ maps interleaved symbols to DLL-specific IAT slots and writab
     try d.take(&.{ 0x31, 0xc9 });
     try d.relative(&.{ 0xff, 0x15 }, info.iat_rva);
     for (0..exe.len) |end| try reject(exe[0..end]);
-    for ([_]usize{ opt + 120, sections + 116, rdata + directory + 36, rdata + directory + 40, rdata + (info.iat_rva - info.rdata_rva) + 24 }) |at| {
+    for ([_]usize{
+        opt + 120,
+        sections + 116,
+        rdata + directory + 36,
+        rdata + directory + 40,
+        rdata + (info.iat_rva - info.rdata_rva) + 24,
+    }) |at| {
         for (0..8) |bit| {
             const mask = @as(u8, 1) << @intCast(bit);
             exe[at] ^= mask;
@@ -145,7 +151,13 @@ test "linked PE32+ relocates the addresses in its data" {
         .{ .at = 4120, .target = .{ .global = globals.len } },
     };
     for ([_][]const []const u8{ &.{}, &.{ "ExitProcess", "puts" } }) |syms| {
-        const exe = try pe.emitLinkedPe(alloc, .{ .code = code, .rodata = message, .globals = &globals, .extern_syms = syms, .data_pointers = &pointers });
+        const exe = try pe.emitLinkedPe(alloc, .{
+            .code = code,
+            .rodata = message,
+            .globals = &globals,
+            .extern_syms = syms,
+            .data_pointers = &pointers,
+        });
         defer alloc.free(exe);
         const info = try pe.verifyPe32Plus(exe);
         try equal(4, read(u16, exe, 134));
@@ -163,9 +175,16 @@ test "linked PE32+ relocates the addresses in its data" {
         for ([_]u16{ 0xa000, 0xaff8 }, 0..) |entry, i| try equal(entry, read(u16, table, 8 + 2 * i));
         for ([_]u16{ 0xa000, 0xa008, 0xa018, 0 }, 0..) |entry, i| try equal(entry, read(u16, table, 20 + 2 * i));
         const data = read(u32, exe, sections + 100);
-        for (pointers, [_]u32{ info.text_rva + 2, info.rdata_rva + 6, info.data_rva + 8, info.rdata_rva, info.data_rva + @as(u32, globals.len) }) |p, rva|
+        for (pointers, [_]u32{
+            info.text_rva + 2,                     info.rdata_rva + 6,
+            info.data_rva + 8,                     info.rdata_rva,
+            info.data_rva + @as(u32, globals.len),
+        }) |p, rva|
             try equal(0x140000000 + @as(u64, rva), read(u64, exe, data + p.at));
-        for ([_]usize{ opt + 156, at + 8, at + 20, read(u32, exe, at + 20), read(u32, exe, at + 20) + 9, data + 4 }) |place| {
+        for ([_]usize{
+            opt + 156,               at + 8,                      at + 20,
+            read(u32, exe, at + 20), read(u32, exe, at + 20) + 9, data + 4,
+        }) |place| {
             exe[place] ^= 1;
             defer exe[place] ^= 1;
             try reject(exe);
@@ -177,13 +196,29 @@ test "linked PE32+ relocates the addresses in its data" {
         &.{.{ .at = globals.len - 7, .target = .{ .global = 0 } }},
         &.{.{ .at = 0, .target = .{ .image = code.len + message.len + 1 } }},
         &.{.{ .at = 0, .target = .{ .global = globals.len + 1 } }},
-    }) |wrong| try testing.expectError(error.InvalidPatch, pe.emitLinkedPe(alloc, .{ .code = code, .rodata = message, .globals = &globals, .data_pointers = wrong }));
+    }) |wrong| {
+        try testing.expectError(
+            error.InvalidPatch,
+            pe.emitLinkedPe(alloc, .{ .code = code, .rodata = message, .globals = &globals, .data_pointers = wrong }),
+        );
+    }
 }
 
 test "linked PE32+ refuses what the import table cannot say" {
     var globals: [8]u8 = @splat(0);
-    try testing.expectError(error.UnsupportedImportPointer, pe.emitLinkedPe(alloc, .{ .code = "\xc3", .globals = &globals, .extern_syms = &.{"abs"}, .data_pointers = &.{.{ .at = 0, .target = .{ .external = .{ .sym = 0 } } }} }));
-    try testing.expectError(error.UnsupportedWeakImport, pe.emitLinkedPe(alloc, .{ .code = "\xc3", .extern_syms = &.{"abs?"} }));
+    try testing.expectError(
+        error.UnsupportedImportPointer,
+        pe.emitLinkedPe(alloc, .{
+            .code = "\xc3",
+            .globals = &globals,
+            .extern_syms = &.{"abs"},
+            .data_pointers = &.{.{ .at = 0, .target = .{ .external = .{ .sym = 0 } } }},
+        }),
+    );
+    try testing.expectError(
+        error.UnsupportedWeakImport,
+        pe.emitLinkedPe(alloc, .{ .code = "\xc3", .extern_syms = &.{"abs?"} }),
+    );
 }
 
 test "linked PE32+ omits unused imports and rejects invalid patches" {
@@ -209,7 +244,11 @@ test "linked PE32+ omits unused imports and rejects invalid patches" {
 }
 
 test "linked PE32+ deferred Win64 import call" {
-    const b = try pe.emitLinkedPe(alloc, .{ .code = "\xff\x15\x00\x00\x00\x00", .extern_patches = &.{.{ .offset = 2, .target = 0 }}, .extern_syms = &.{"kernel32.dll!lstrlenA"} });
+    const b = try pe.emitLinkedPe(alloc, .{
+        .code = "\xff\x15\x00\x00\x00\x00",
+        .extern_patches = &.{.{ .offset = 2, .target = 0 }},
+        .extern_syms = &.{"kernel32.dll!lstrlenA"},
+    });
     defer alloc.free(b);
     const info = try pe.verifyPe32Plus(b);
     try equal(info.iat_rva, info.text_rva + 6 + read(u32, b, read(u32, b, sections + 20) + 2));
@@ -243,7 +282,10 @@ test "PE images start thread locals from their directory" {
     var input: pe.LinkInput = .{
         .code = c.asBytes(),
         .globals = m.globals.items,
-        .data_pointers = &.{ .{ .at = shared, .target = .{ .global = shared + 8 } }, .{ .at = block.at + 8, .target = .{ .global = shared } } },
+        .data_pointers = &.{
+            .{ .at = shared, .target = .{ .global = shared + 8 } },
+            .{ .at = block.at + 8, .target = .{ .global = shared } },
+        },
         .threads = block,
         .thread_patches = &patches,
         .extern_syms = &.{"exit"},
@@ -256,7 +298,9 @@ test "PE images start thread locals from their directory" {
     try equal(info.data_rva + block.at, rva);
     const directory = image[data + block.at ..];
     const start = pe.DEFAULT_IMAGE_BASE + rva + 64;
-    for ([_]u64{ start, start + 104, pe.DEFAULT_IMAGE_BASE + rva + 40, 0, 7 << 52 }, 0..) |want, k| try equal(want, read(u64, directory, 8 * k));
+    for ([_]u64{ start, start + 104, pe.DEFAULT_IMAGE_BASE + rva + 40, 0, 7 << 52 }, 0..) |want, k| {
+        try equal(want, read(u64, directory, 8 * k));
+    }
     try equal(pe.DEFAULT_IMAGE_BASE + info.data_rva + shared, read(u64, directory, 64 + 8));
     try equal(7, directory[64 + 16]);
     const text = read(u32, image, sections + 20);
@@ -265,7 +309,13 @@ test "PE images start thread locals from their directory" {
         try equal(rva + 40, info.text_rva + p.offset + 15 + read(u32, site, 11));
         try equal(offset, read(u32, site, 22));
     }
-    for ([_]usize{ opt + 184, data + block.at, data + block.at + 16, data + block.at + 24, data + block.at + 38 }) |at| {
+    for ([_]usize{
+        opt + 184,
+        data + block.at,
+        data + block.at + 16,
+        data + block.at + 24,
+        data + block.at + 38,
+    }) |at| {
         image[at] ^= 8;
         defer image[at] ^= 8;
         if (pe.verifyPe32Plus(image)) |_| return error.AcceptedCorruption else |_| {}

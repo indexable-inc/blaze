@@ -9,6 +9,7 @@ pub const Span = struct {
     pub fn has(s: Span, v: i130) bool {
         return v >= s.lo and v < s.end;
     }
+
     /// The number in the span of a type of integers that has the low bits of `v`.
     pub fn wrap(s: Span, v: i130) i130 {
         // The span of `usize` is a little more than its numbers.
@@ -39,10 +40,12 @@ pub const Integer = struct {
     pub fn fits(k: Integer, magnitude: u128, negated: bool) bool {
         return span(k.bits, k.signed).has(if (negated) -@as(i130, magnitude) else magnitude);
     }
+
     /// The number that is left of a written one in this many bits. The same for each that fits.
     pub fn wrapped(k: Integer, magnitude: u128, negated: bool) i130 {
         return span(k.bits, k.signed).wrap(if (negated) -@as(i130, magnitude) else magnitude);
     }
+
     /// Its bits, with the sign in all above them.
     pub fn stored(k: Integer, magnitude: u128, negated: bool) u128 {
         return @truncate(@as(u130, @bitCast(k.wrapped(magnitude, negated))));

@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const Module = ssa.Module;
 const Piece = Module.Piece;
 const none = ssa.NONE;
+const heap = std.heap;
 
 /// What an instruction's value is the address of: `offset` bytes into a piece.
 const Place = struct { piece: u32 = none, offset: u32 = 0 };
@@ -17,7 +18,7 @@ const Place = struct { piece: u32 = none, offset: u32 = 0 };
 /// Replaces loads by constants. Returns how many.
 pub fn run(m: *Module) !usize {
     if (m.entries == null or !@import("../passes.zig").runs(.settled)) return 0;
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const pieces = try a.dupe(Piece, m.pieces.items);
@@ -25,12 +26,16 @@ pub fn run(m: *Module) !usize {
     var s: Settled = .{ .m = m, .pieces = pieces, .written = try a.alloc(bool, pieces.len) };
     for (pieces, s.written) |p, *w| w.* = p.kept;
     // `find` gives the last of those that start at one place.
-    if (pieces.len != 0) for (pieces[1..], pieces[0 .. pieces.len - 1], s.written[1..], s.written[0 .. pieces.len - 1]) |p, q, *w, v| {
-        if (p.global == q.global and p.at == q.at) w.* = w.* or v;
-    };
-    for (m.data_pointers.items) |p| if (p.target == .global) {
-        if (p.object == none) s.expose(p.target.global) else s.write(p.object);
-    };
+    if (pieces.len != 0) {
+        for (pieces[1..], pieces[0 .. pieces.len - 1], s.written[1..], s.written[0 .. pieces.len - 1]) |p, q, *w, v| {
+            if (p.global == q.global and p.at == q.at) w.* = w.* or v;
+        }
+    }
+    for (m.data_pointers.items) |p| {
+        if (p.target == .global) {
+            if (p.object == none) s.expose(p.target.global) else s.write(p.object);
+        }
+    }
     for (m.definitions.items) |d| if (d.at == .global) s.expose(d.at.global);
     var longest: usize = 0;
     for (m.functions.items) |*f| {
@@ -101,7 +106,12 @@ const Settled = struct {
                 return .{ .piece = piece, .offset = v.lhs - s.pieces[piece].at };
             },
             .copy, .reinterpret => .{ v.lhs, 0 },
-            .add => if (constant(f, v.rhs)) |n| .{ v.lhs, n } else if (constant(f, v.lhs)) |n| .{ v.rhs, n } else return .{},
+            .add => if (constant(f, v.rhs)) |n|
+                .{ v.lhs, n }
+            else if (constant(f, v.lhs)) |n|
+                .{ v.rhs, n }
+            else
+                return .{},
             .gep => if (constant(f, v.rhs)) |n| .{ v.lhs, n *% v.aux } else return .{},
             else => return .{},
         };
@@ -221,15 +231,17 @@ fn testFlag(a: A, second: enum { nothing, write, pass }, reached: enum { call, a
     const n = try run(&m);
     const ops = m.functions.items[0].insts;
     var sum: u64 = 0;
-    for (ops.items(.op), 0..) |op, i| if (op == .const_u64) {
-        sum += m.functions.items[0].constValueAt(i);
-    };
+    for (ops.items(.op), 0..) |op, i| {
+        if (op == .const_u64) {
+            sum += m.functions.items[0].constValueAt(i);
+        }
+    }
     if (n != 0) try testing.expectEqual(16, sum);
     return n;
 }
 
 test "settled: a static is a constant once nothing in the program can write it" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqual(2, try testFlag(a, .nothing, .call));
@@ -240,7 +252,7 @@ test "settled: a static is a constant once nothing in the program can write it" 
 
 test "settled: a static that is written only through its end is no constant, and stays" {
     for ([_]bool{ true, false }) |said| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var m: Module = .{};
@@ -290,7 +302,7 @@ test "settled: a static that is written only through its end is no constant, and
 }
 
 test "settled: addresses that the image fills in are not read as numbers" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: Module = .{};
@@ -304,7 +316,14 @@ test "settled: addresses that the image fills in are not read as numbers" {
     const constants = try b.strPtr(table, 12);
     const globals = try b.globalAddr(slot);
     var sum = try b.load64(constants, 0);
-    for ([_]ssa.ValueId{ try b.load64(globals, 8), try b.load64(globals, 0), try b.load64(constants, 4), try b.load64(globals, 12) }) |v| sum = try b.add(sum, v);
+    for ([_]ssa.ValueId{
+        try b.load64(globals, 8),
+        try b.load64(globals, 0),
+        try b.load64(constants, 4),
+        try b.load64(globals, 12),
+    }) |v| {
+        sum = try b.add(sum, v);
+    }
     try b.ret(sum);
     _ = try m.addFunction(a, try b.finish());
     m.entries = &.{0};

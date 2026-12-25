@@ -284,7 +284,18 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
             return enc.addReg64(b, a, .rax, .r10);
         },
         .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmul_u32x4, .vmul_u8x16, .vmla_u32x4, .vmla_f64x2, .vpick128 => {
+        .vadd_u64x2,
+        .vadd_u32x4,
+        .vadd_f64x2,
+        .vand128,
+        .vxor128,
+        .vmul_u64x2,
+        .vmul_u32x4,
+        .vmul_u8x16,
+        .vmla_u32x4,
+        .vmla_f64x2,
+        .vpick128,
+        => {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             try b.appendSlice(a, "\xf3\x0f\x6f\x08");
@@ -298,7 +309,8 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
                 .vadd_f64x2 => "\x66\x0f\x58\xc1",
                 .vand128 => "\x66\x0f\xdb\xc1",
                 .vxor128 => "\x66\x0f\xef\xc1",
-                .vpick128 => "\x66\x0f\xdb\xc3\x66\x0f\xdf\xd9\x66\x0f\xeb\xc3", // pand xmm0,xmm3; pandn xmm3,xmm1; por xmm0,xmm3
+                // pand xmm0,xmm3; pandn xmm3,xmm1; por xmm0,xmm3
+                .vpick128 => "\x66\x0f\xdb\xc3\x66\x0f\xdf\xd9\x66\x0f\xeb\xc3",
                 // VFMADD213PD xmm0,xmm1,xmm3. Explicit fused ops require
                 // FMA3; splitting the multiply would round twice.
                 .vmla_f64x2 => "\xc4\xe2\xf1\xa8\xc3",
@@ -327,7 +339,14 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             // The end of the first moves down, the start of the second up: psrldq xmm0; pslldq xmm1; por.
-            try b.appendSlice(a, "\xf3\x0f\x6f\x08\x66\x0f\x73\xd8" ++ [_]u8{by} ++ "\x66\x0f\x73\xf9" ++ [_]u8{16 - by} ++ "\x66\x0f\xeb\xc1");
+            try b.appendSlice(
+                a,
+                "\xf3\x0f\x6f\x08\x66\x0f\x73\xd8" ++
+                    [_]u8{by} ++
+                    "\x66\x0f\x73\xf9" ++
+                    [_]u8{16 - by} ++
+                    "\x66\x0f\xeb\xc1",
+            );
         },
         else => {
             if (!op.lanewise()) return error.UnsupportedOp;

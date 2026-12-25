@@ -2,19 +2,20 @@
 //!
 //! A hash keeps its state in a struct beside a buffer, and a parser its position in a struct that the caller lent it.
 //! The object as a whole has to stay in memory: something writes the buffer at a place that only the running program
-//! knows, or the caller reads the position in the end. But most loops do nothing of that kind. Here such a field is read
-//! once in front of the loop, and written back on the ways out if the loop writes it. In between it has a slot of its
-//! own, of which `mem2reg` makes a value.
+//! knows, or the caller reads the position in the end. But most loops do nothing of that kind. Here such a field is
+//! read once in front of the loop, and written back on the ways out if the loop writes it. In between it has a slot of
+//! its own, of which `mem2reg` makes a value.
 //!
 //! Why the program does the same: nobody keeps an address of the object (`derived.zig`), so only instructions of this
-//! function that use an address made from it can reach its bytes. In the loop those are all known accesses of this field
-//! or of bytes beside it. So between the way in and the ways out nobody sees what memory has there. The object is there
-//! whether the loop runs or not, because it is a local or the type of an input says so. Writing back what was read
-//! changes nothing, and no other thread can have the address. A panic of a callee can leave the function without a way
-//! out in its graph, and the caller of an input would find the old bytes. So a loop with such a call writes to none.
+//! function that use an address made from it can reach its bytes. In the loop those are all known accesses of this
+//! field or of bytes beside it. So between the way in and the ways out nobody sees what memory has there. The object is
+//! there whether the loop runs or not, because it is a local or the type of an input says so. Writing back what was
+//! read changes nothing, and no other thread can have the address. A panic of a callee can leave the function without a
+//! way out in its graph, and the caller of an input would find the old bytes. So a loop with such a call writes to
+//! none.
 //!
-//! It is worth it when the accesses in the loop run more often than those around it. No access is left in the loop, so a
-//! second run finds nothing.
+//! It is worth it when the accesses in the loop run more often than those around it. No access is left in the loop, so
+//! a second run finds nothing.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const derived = @import("derived.zig");
@@ -30,6 +31,8 @@ const Id = ssa.ValueId;
 const Block = ssa.BlockId;
 const Mask = derived.Mask;
 const NONE = ssa.NONE;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const mem = std.mem;
 
 const Object = struct { at: Id, outlives: bool };
 const Use = struct {
@@ -44,6 +47,7 @@ const Use = struct {
         if (a.width != b.width) return a.width < b.width;
         return a.at < b.at;
     }
+
     fn same(a: Use, b: Use) bool {
         return a.object == b.object and a.offset == b.offset and a.width == b.width;
     }
@@ -68,10 +72,10 @@ const Loops = struct {
     inside: Bitset,
     members: []Block,
     count: usize = 0,
-    exits: std.ArrayListUnmanaged(Edge) = .empty,
-    uses: std.ArrayListUnmanaged(Use) = .empty,
-    fields: std.ArrayListUnmanaged(Field) = .empty,
-    moves: std.ArrayListUnmanaged(Move) = .empty,
+    exits: ArrayListUnmanaged(Edge) = .empty,
+    uses: ArrayListUnmanaged(Use) = .empty,
+    fields: ArrayListUnmanaged(Field) = .empty,
+    moves: ArrayListUnmanaged(Move) = .empty,
     /// By instruction: the field that it reads or writes.
     field_of: []u32,
     callees: ssa.CalleeFacts,
@@ -88,15 +92,19 @@ const Loops = struct {
         for (l.f.predsOf(h)) |p| {
             if (l.tree.dominates(h, p)) l.add(p) else if (in != NONE or l.tree.idom[p] == NONE) return null else in = p;
         }
-        if (in == NONE or (l.count == 1 and std.mem.findScalar(Block, l.f.predsOf(h), h) == null)) return null;
+        if (in == NONE or (l.count == 1 and mem.findScalar(Block, l.f.predsOf(h), h) == null)) return null;
         var k: usize = 1;
-        while (k < l.count) : (k += 1) for (l.f.predsOf(l.members[k])) |p| {
-            if (l.tree.idom[p] != NONE) l.add(p);
-        };
+        while (k < l.count) : (k += 1) {
+            for (l.f.predsOf(l.members[k])) |p| {
+                if (l.tree.idom[p] != NONE) l.add(p);
+            }
+        }
         l.exits.clearRetainingCapacity();
-        for (l.members[0..l.count]) |b| for (l.f.terminator(b).edges()) |to| {
-            if (to != NONE and !l.inside.get(to)) try l.exits.append(l.a, .{ .from = b, .to = to });
-        };
+        for (l.members[0..l.count]) |b| {
+            for (l.f.terminator(b).edges()) |to| {
+                if (to != NONE and !l.inside.get(to)) try l.exits.append(l.a, .{ .from = b, .to = to });
+            }
+        }
         return .{ .from = in, .to = h };
     }
 
@@ -112,23 +120,26 @@ const Loops = struct {
         l.uses.clearRetainingCapacity();
         l.leaves = false;
         var other: Mask = ~l.ours;
-        for (l.members[0..l.count]) |b| for (l.f.blocks.items[b].inst_start + 1..l.f.blocks.items[b].inst_end) |i| {
-            const op = ops[i];
-            l.leaves = l.leaves or switch (op) {
-                .call => !l.f.unwinds(i) and !(l.f.insts.items(.aux)[i] < l.callees.len and l.callees[l.f.insts.items(.aux)[i]].nounwind),
-                .call_indirect => !l.f.unwinds(i),
-                else => false,
-            };
-            if (derived.forwards(op) or derived.compares(op)) continue;
-            if (!derived.accesses(op)) {
-                var inputs = l.f.operands(i);
-                while (inputs.next()) |input| other |= l.from[input.value];
-                continue;
+        for (l.members[0..l.count]) |b| {
+            for (l.f.blocks.items[b].inst_start + 1..l.f.blocks.items[b].inst_end) |i| {
+                const op = ops[i];
+                l.leaves = l.leaves or switch (op) {
+                    .call => !l.f.unwinds(i) and
+                        !(l.f.insts.items(.aux)[i] < l.callees.len and l.callees[l.f.insts.items(.aux)[i]].nounwind),
+                    .call_indirect => !l.f.unwinds(i),
+                    else => false,
+                };
+                if (derived.forwards(op) or derived.compares(op)) continue;
+                if (!derived.accesses(op)) {
+                    var inputs = l.f.operands(i);
+                    while (inputs.next()) |input| other |= l.from[input.value];
+                    continue;
+                }
+                const base = l.f.insts.items(.lhs)[i];
+                if (l.from[base] == 0 or l.field_of[i] != NONE) continue;
+                if (l.placed(i)) |use| try l.uses.append(l.a, use) else other |= l.from[base];
             }
-            const base = l.f.insts.items(.lhs)[i];
-            if (l.from[base] == 0 or l.field_of[i] != NONE) continue;
-            if (l.placed(i)) |use| try l.uses.append(l.a, use) else other |= l.from[base];
-        };
+        }
         var kept: usize = 0;
         for (l.uses.items) |use| {
             if (other >> @intCast(use.object) & 1 != 0) continue;
@@ -136,7 +147,7 @@ const Loops = struct {
             kept += 1;
         }
         l.uses.shrinkRetainingCapacity(kept);
-        std.mem.sortUnstable(Use, l.uses.items, {}, Use.before);
+        mem.sortUnstable(Use, l.uses.items, {}, Use.before);
     }
 
     fn placed(l: *const Loops, i: usize) ?Use {
@@ -155,14 +166,16 @@ const Loops = struct {
     fn choose(l: *Loops, in: Edge) !void {
         const uses = l.uses.items;
         var first: usize = 0;
-        // The end of all that came before in the same object. A field that another one overlaps stays, and so does that.
+        // The end of all that came before in the same object. A field that another one overlaps stays, and so does
+        // that.
         var end_before: u32 = 0;
         while (first < uses.len) {
             const x = uses[first];
             var end = first + 1;
             while (end < uses.len and uses[end].same(x)) end += 1;
             if (first == 0 or uses[first - 1].object != x.object) end_before = 0;
-            const overlaps = x.offset < end_before or (end < uses.len and uses[end].object == x.object and uses[end].offset < x.offset + x.width);
+            const overlaps = x.offset < end_before or
+                (end < uses.len and uses[end].object == x.object and uses[end].offset < x.offset + x.width);
             end_before = @max(end_before, x.offset + x.width);
             if (!overlaps) try l.consider(in, uses[first..end]);
             first = end;
@@ -184,19 +197,26 @@ const Loops = struct {
         const mark = l.moves.items.len;
         const field: u32 = @intCast(l.fields.items.len);
         var cost = l.passes(in);
-        try l.moves.append(l.a, .{ .field = field, .edge = in, .way = .in, .split = l.f.terminator(in.from).op != .jump });
-        if (written) for (l.exits.items, 0..) |exit, k| {
-            if (!object.outlives and l.later[exit.to] >> @intCast(uses[0].object) & 1 == 0) continue;
-            const whole = for (l.f.predsOf(exit.to)) |p| {
-                if (!l.inside.get(p)) break false;
-            } else true;
-            // One place for all edges that end there.
-            if (whole and for (l.exits.items[0..k]) |e| {
-                if (e.to == exit.to) break true;
-            } else false) continue;
-            cost += if (whole) l.often[exit.to] else l.passes(exit);
-            try l.moves.append(l.a, .{ .field = field, .edge = exit, .way = .back, .split = !whole });
-        };
+        try l.moves.append(l.a, .{
+            .field = field,
+            .edge = in,
+            .way = .in,
+            .split = l.f.terminator(in.from).op != .jump,
+        });
+        if (written) {
+            for (l.exits.items, 0..) |exit, k| {
+                if (!object.outlives and l.later[exit.to] >> @intCast(uses[0].object) & 1 == 0) continue;
+                const whole = for (l.f.predsOf(exit.to)) |p| {
+                    if (!l.inside.get(p)) break false;
+                } else true;
+                // One place for all edges that end there.
+                if (whole and for (l.exits.items[0..k]) |e| {
+                    if (e.to == exit.to) break true;
+                } else false) continue;
+                cost += if (whole) l.often[exit.to] else l.passes(exit);
+                try l.moves.append(l.a, .{ .field = field, .edge = exit, .way = .back, .split = !whole });
+            }
+        }
         const possible = for (l.moves.items[mark..]) |m| {
             if (m.split and !cfg.splits(l.f, m.edge)) break false;
         } else true;
@@ -262,12 +282,16 @@ test "a loop carries a whole double even when the loads read bits" {
         try ssa.validateFunc(a, &f, null);
         _ = try @import("sroa.zig").runSroa(a, &f);
         try ssa.validateFunc(a, &f, null);
-        for (f.insts.items(.op)[f.blocks.items[body].inst_start..f.blocks.items[body].inst_end]) |op| try t.expectEqual(0, op.accessWidth());
-        for ([_]u64{ 0x8000000000000000, 0x7ff0000000000102 }) |value| for (0..4) |n| {
-            var interp = ssa.Interp.init(a, &m, .{});
-            const result = try interp.run(&f, &.{ .{ .word = value }, .{ .word = n } });
-            try t.expectEqual(value ^ (n & 1), try result.bits());
-        };
+        for (f.insts.items(.op)[f.blocks.items[body].inst_start..f.blocks.items[body].inst_end]) |op| {
+            try t.expectEqual(0, op.accessWidth());
+        }
+        for ([_]u64{ 0x8000000000000000, 0x7ff0000000000102 }) |value| {
+            for (0..4) |n| {
+                var interp = ssa.Interp.init(a, &m, .{});
+                const result = try interp.run(&f, &.{ .{ .word = value }, .{ .word = n } });
+                try t.expectEqual(value ^ (n & 1), try result.bits());
+            }
+        }
     }
 }
 
@@ -290,12 +314,20 @@ fn wordOf(f: *const ssa.Function, uses: []const Use) ?ssa.IrType {
     return stored orelse word;
 }
 
-pub fn run(a: Allocator, f: *ssa.Function, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: Allocator) !bool {
+pub fn run(
+    a: Allocator,
+    f: *ssa.Function,
+    callees: ssa.CalleeFacts,
+    module: ?*const ssa.Module,
+    scratch: Allocator,
+) !bool {
     if (f.machine != null or f.blocks.items.len < 2) return false;
     var looped = false;
-    for (f.blocks.items, 0..) |_, b| for (f.predsOf(@intCast(b))) |p| {
-        looped = looped or p >= b;
-    };
+    for (f.blocks.items, 0..) |_, b| {
+        for (f.predsOf(@intCast(b))) |p| {
+            looped = looped or p >= b;
+        }
+    }
     if (!looped) return false;
     const n = f.insts.len;
     const from = try scratch.alloc(Mask, n);
@@ -337,7 +369,7 @@ pub fn run(a: Allocator, f: *ssa.Function, callees: ssa.CalleeFacts, module: ?*c
 
 /// The objects that some store names at a known place, with their bits in `from`.
 fn named(a: Allocator, f: *const ssa.Function, from: []Mask) ![]const Object {
-    var objects: std.ArrayListUnmanaged(Object) = .empty;
+    var objects: ArrayListUnmanaged(Object) = .empty;
     for (f.insts.items(.op), 0..) |op, i| {
         if (!derived.accesses(op) or objects.items.len == @bitSizeOf(Mask)) continue;
         const v = Place.of(f, f.insts.items(.lhs)[i], true).from;
@@ -374,10 +406,12 @@ fn usedLater(f: *const ssa.Function, from: []const Mask, objects: []const Object
         var b = later.len;
         while (b != 0) {
             b -= 1;
-            for (f.terminator(@intCast(b)).edges()) |to| if (to != NONE and later[to] & ~later[b] != 0) {
-                later[b] |= later[to];
-                changed = true;
-            };
+            for (f.terminator(@intCast(b)).edges()) |to| {
+                if (to != NONE and later[to] & ~later[b] != 0) {
+                    later[b] |= later[to];
+                    changed = true;
+                }
+            }
         }
     }
     return other;
@@ -396,7 +430,7 @@ fn rewrite(a: Allocator, l: *Loops) !void {
             move.at = f.blocks.items[move.edge.from].inst_end - 1;
         } else move.at = f.bodyOf(move.edge.to);
     }
-    std.mem.sort(Move, l.moves.items, {}, struct {
+    mem.sort(Move, l.moves.items, {}, struct {
         // One loop may end where the next begins, and that one reads what this one leaves.
         fn before(_: void, x: Move, y: Move) bool {
             return if (x.at != y.at) x.at < y.at else x.way == .back and y.way == .in;
@@ -408,15 +442,28 @@ fn rewrite(a: Allocator, l: *Loops) !void {
     for (0..f.insts.len) |i| {
         const at: Id = @intCast(i);
         const start = plan.code.items.len;
-        if (at == top) for (l.fields.items) |*field| {
-            field.own = try plan.emit(.{ .op = .stack_alloc, .ty = .ptr, .lhs = 8, .rhs = 8 });
-        };
+        if (at == top) {
+            for (l.fields.items) |*field| {
+                field.own = try plan.emit(.{ .op = .stack_alloc, .ty = .ptr, .lhs = 8, .rhs = 8 });
+            }
+        }
         while (next < l.moves.items.len and l.moves.items[next].at == at) : (next += 1) {
             const move = l.moves.items[next];
             const field = l.fields.items[move.field];
             const back = move.way == .back;
-            const word = try plan.emit(.{ .op = mem2reg.loadOp(field.width), .ty = field.ty, .lhs = if (back) field.own else field.object, .rhs = if (back) 0 else field.offset });
-            _ = try plan.emit(.{ .op = mem2reg.storeOp(field.width), .ty = .void, .lhs = if (back) field.object else field.own, .rhs = word, .aux = if (back) field.offset else 0 });
+            const word = try plan.emit(.{
+                .op = mem2reg.loadOp(field.width),
+                .ty = field.ty,
+                .lhs = if (back) field.own else field.object,
+                .rhs = if (back) 0 else field.offset,
+            });
+            _ = try plan.emit(.{
+                .op = mem2reg.storeOp(field.width),
+                .ty = .void,
+                .lhs = if (back) field.object else field.own,
+                .rhs = word,
+                .aux = if (back) field.offset else 0,
+            });
         }
         if (plan.code.items.len != start) try plan.stage(at, .insert);
         if (i >= n or l.field_of[i] == NONE) continue;
@@ -437,7 +484,24 @@ test "a field that a loop changes is a value there and in its place behind it, i
     const a = arena.allocator();
     var module: ssa.Module = .{};
     const memcpy = try module.internExternSym(a, "memcpy");
-    const Case = enum { local, input, shared, short, unread, elsewhere, both_ways, index, lent, kept, stored, overlap, returned, thrown, quiet, fresh };
+    const Case = enum {
+        local,
+        input,
+        shared,
+        short,
+        unread,
+        elsewhere,
+        both_ways,
+        index,
+        lent,
+        kept,
+        stored,
+        overlap,
+        returned,
+        thrown,
+        quiet,
+        fresh,
+    };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         // A hash with a buffer at 0 and its state at 36, which takes in the words of `bytes`.
@@ -448,7 +512,11 @@ test "a field that a loop changes is a value there and in its place behind it, i
         const exit = try b.createBlock();
         b.switchToBlock(entry);
         const given = try b.param(0);
-        b.insts.items(.rhs)[given] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8, .bytes = if (case == .short) 39 else 56 });
+        b.insts.items(.rhs)[given] = @bitCast(ssa.Borrow{
+            .input = 0,
+            .alignment = 8,
+            .bytes = if (case == .short) 39 else 56,
+        });
         const bytes = try b.param(1);
         const count = try b.param(2);
         const one = try b.constU64(1);
@@ -509,10 +577,13 @@ test "a field that a loop changes is a value there and in its place behind it, i
         _ = try @import("sroa.zig").runSroa(a, &f);
         try ssa.validateFunc(a, &f, null);
         const loop = f.insts.items(.op)[f.blocks.items[body].inst_start..f.blocks.items[body].inst_end];
-        try t.expectEqual(1, std.mem.countScalar(ssa.Op, loop, .load32));
-        try t.expectEqual(0, std.mem.countScalar(ssa.Op, loop, .store32));
+        try t.expectEqual(1, mem.countScalar(ssa.Op, loop, .load32));
+        try t.expectEqual(0, mem.countScalar(ssa.Op, loop, .store32));
         // In front of the loop, and behind it for whoever reads it there.
-        try t.expectEqual(@as(usize, if (case == .unread) 1 else 2), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store32));
+        try t.expectEqual(
+            @as(usize, if (case == .unread) 1 else 2),
+            mem.countScalar(ssa.Op, f.insts.items(.op), .store32),
+        );
         // The way past the loop has nothing to read or write back, so both edges of the loop get a block.
         try t.expectEqual(@as(usize, if (case == .both_ways) 6 else 4), f.blocks.items.len);
     }

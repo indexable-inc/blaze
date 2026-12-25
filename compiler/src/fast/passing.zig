@@ -125,6 +125,7 @@ test "fast passing gives a chunk back with its last piece, from any thread" {
                 failed.* = true;
             };
         }
+
         fn work(on: Allocator, seed: u8) !void {
             var random = std.Random.DefaultPrng.init(seed);
             var held: [64][]u32 = @splat(&.{});
@@ -133,7 +134,10 @@ test "fast passing gives a chunk back with its last piece, from any thread" {
                 if (!std.mem.allEqual(u32, slot.*, seed)) return error.Overlap;
                 on.free(slot.*);
                 slot.* = &.{};
-                const n = random.random().uintLessThan(usize, if (random.random().uintLessThan(u8, 50) == 0) size / 4 else 300);
+                const n = random.random().uintLessThan(
+                    usize,
+                    if (random.random().uintLessThan(u8, 50) == 0) size / 4 else 300,
+                );
                 slot.* = try on.alloc(u32, n);
                 @memset(slot.*, seed);
             }
@@ -142,7 +146,9 @@ test "fast passing gives a chunk back with its last piece, from any thread" {
     };
     var failed: [4]bool = @splat(false);
     var threads: [4]std.Thread = undefined;
-    for (&threads, &failed, 1..) |*thread, *bad, seed| thread.* = try std.Thread.spawn(.{}, Lane.run, .{ a, @as(u8, @intCast(seed)), bad });
+    for (&threads, &failed, 1..) |*thread, *bad, seed| {
+        thread.* = try std.Thread.spawn(.{}, Lane.run, .{ a, @as(u8, @intCast(seed)), bad });
+    }
     for (threads) |thread| thread.join();
     for (failed) |bad| try t.expect(!bad);
     try t.expect(budget.used() <= size);

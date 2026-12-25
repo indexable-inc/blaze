@@ -24,7 +24,8 @@ pub fn check(q: anytype, b: *const hir.Body) !?Fault {
     if (!naked) return null;
     for (b.params) |p| switch (b.pats[@backingInt(p)]) {
         .wild => {},
-        .bind => |x| if (x.sub != .none or x.mode != @TypeOf(x.mode){}) return .{ .code = .naked_parameter, .origin = b.pat_origins[@backingInt(p)] },
+        .bind => |x| if (x.sub != .none or x.mode != @TypeOf(x.mode){})
+            return .{ .code = .naked_parameter, .origin = b.pat_origins[@backingInt(p)] },
         else => return .{ .code = .naked_parameter, .origin = b.pat_origins[@backingInt(p)] },
     };
     if (only == null) return .{ .code = .naked_body, .origin = b.expr_origins[@backingInt(b.value)] };

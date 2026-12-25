@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Function = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const mem = std.mem;
 
 const Field = struct { slot: Id, offset: u32 };
 const Fields = std.array_hash_map.Auto(Field, bool);
@@ -64,13 +65,23 @@ pub fn widen(a: Allocator, f: *Function, tracked: Bits, scratch: Allocator) !boo
                 continue;
             }
             const from = lhs[load];
-            if (!tracked.get(slot) or !tracked.get(from) or ops[slot] != .stack_alloc or ops[from] != .stack_alloc) continue;
+            if (!tracked.get(slot) or !tracked.get(from) or ops[slot] != .stack_alloc or ops[from] != .stack_alloc) {
+                continue;
+            }
             const to_offset = offsetOf(f, i);
             const from_offset = offsetOf(f, load);
-            for ([_]Field{ .{ .slot = from, .offset = from_offset }, .{ .slot = slot, .offset = to_offset } }, [_]Field{ .{ .slot = slot, .offset = to_offset }, .{ .slot = from, .offset = from_offset } }) |known, other| {
+            for ([_]Field{
+                .{ .slot = from, .offset = from_offset },
+                .{ .slot = slot, .offset = to_offset },
+            }, [_]Field{
+                .{ .slot = slot, .offset = to_offset },
+                .{ .slot = from, .offset = from_offset },
+            }) |known, other| {
                 const at = around(&fields, known.slot, known.offset) orelse continue;
                 const half = known.offset - fields.keys()[at].offset;
-                if (other.offset >= half) try add(&fields, scratch, f, .{ .slot = other.slot, .offset = other.offset - half });
+                if (other.offset >= half) {
+                    try add(&fields, scratch, f, .{ .slot = other.slot, .offset = other.offset - half });
+                }
             }
         }
         grew = fields.count() != before;
@@ -97,10 +108,12 @@ pub fn widen(a: Allocator, f: *Function, tracked: Bits, scratch: Allocator) !boo
     // A field that only words touch may lie over one that a vector does.
     for (fields.keys(), 0..) |key, k| {
         var at = key.offset -| 15;
-        while (at < key.offset) : (at += 1) if (fields.getIndex(.{ .slot = key.slot, .offset = at })) |other| {
-            fields.values()[k] = false;
-            fields.values()[other] = false;
-        };
+        while (at < key.offset) : (at += 1) {
+            if (fields.getIndex(.{ .slot = key.slot, .offset = at })) |other| {
+                fields.values()[k] = false;
+                fields.values()[other] = false;
+            }
+        }
     }
     var plan: Plan = .{ .a = scratch, .base = ops.len };
     defer plan.deinit();
@@ -163,67 +176,82 @@ pub fn join(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const lhs = f.insts.items(.lhs);
     const rhs = f.insts.items(.rhs);
     const aux = f.insts.items(.aux);
-    if (std.mem.findScalar(ssa.Op, ops, .v128) == null) return false;
+    if (mem.findScalar(ssa.Op, ops, .v128) == null) return false;
     var plan: Plan = .{ .a = scratch, .base = ops.len };
     defer plan.deinit();
     var joined: Id = NONE;
-    for (f.blocks.items) |block| for (block.inst_start + 1..block.inst_end) |at| {
-        const i: Id = @intCast(at);
-        if (ops[i] == .fadd and f.insts.items(.ty)[i] == .f64) {
-            const x = lhs[i];
-            const y = rhs[i];
-            if (ops[x] != .reinterpret or ops[y] != .reinterpret) continue;
-            const pair = halfOf(f, lhs[x], .vword0) orelse continue;
-            if (halfOf(f, lhs[y], .vword1) != pair) continue;
-            _ = try unary(&plan, .vsum_f64x2, pair);
-            try plan.stage(i, .replace);
-        } else if (ops[i] == .v128 and aux[i] == ssa.VectorOp.vwords.encode()) {
-            const low = lhs[i];
-            const high = rhs[i];
-            if (ops[low] != .load64 or ops[high] != .load64 or lhs[low] != lhs[high]) continue;
-            if (@as(u64, rhs[low]) + 8 != rhs[high] or f.insts.items(.ty)[low] != .u64 or f.insts.items(.ty)[high] != .u64) continue;
-            // The later of the two has the pointer and sees the same memory as the other.
-            const last = @max(low, high);
-            if (!quiet(ops[@min(low, high) + 1 .. last])) continue;
-            const whole = try plan.emit(.{ .op = .load128, .ty = .u8x16, .lhs = lhs[low], .rhs = rhs[low] });
-            try plan.stage(last, .insert);
-            try plan.replace(i, whole);
-        } else if (ops[i] == .store64) {
-            // Look back for the other half.
-            var j = i;
-            var fuel: usize = 16;
-            while (fuel != 0 and j > block.inst_start + 1) : (fuel -= 1) {
-                j -= 1;
-                if (ops[j] == .store64) break;
-                if (!quiet(ops[j .. j + 1]) or ops[j].accessWidth() != 0) {
-                    fuel = 0;
-                    break;
+    for (f.blocks.items) |block| {
+        for (block.inst_start + 1..block.inst_end) |at| {
+            const i: Id = @intCast(at);
+            if (ops[i] == .fadd and f.insts.items(.ty)[i] == .f64) {
+                const x = lhs[i];
+                const y = rhs[i];
+                if (ops[x] != .reinterpret or ops[y] != .reinterpret) continue;
+                const pair = halfOf(f, lhs[x], .vword0) orelse continue;
+                if (halfOf(f, lhs[y], .vword1) != pair) continue;
+                _ = try unary(&plan, .vsum_f64x2, pair);
+                try plan.stage(i, .replace);
+            } else if (ops[i] == .v128 and aux[i] == ssa.VectorOp.vwords.encode()) {
+                const low = lhs[i];
+                const high = rhs[i];
+                if (ops[low] != .load64 or ops[high] != .load64 or lhs[low] != lhs[high]) continue;
+                if (@as(u64, rhs[low]) + 8 != rhs[high] or
+                    f.insts.items(.ty)[low] != .u64 or
+                    f.insts.items(.ty)[high] != .u64)
+                {
+                    continue;
                 }
-            } else fuel = 0;
-            if (fuel == 0 or j == joined or lhs[i] != lhs[j]) continue;
-            const low = if (aux[i] > aux[j]) j else i;
-            const high = i + j - low;
-            if (@as(u64, aux[low]) + 8 != aux[high]) continue;
-            const v = whole: {
-                if (halfOf(f, rhs[low], .vword0)) |v| if (v == halfOf(f, rhs[high], .vword1)) break :whole v;
-                // Words that go from place to place. As a vector they are the one that another read of the place gives.
-                const from = [2]Id{ rhs[low], rhs[high] };
-                if (ops[from[0]] != .load64 or ops[from[1]] != .load64 or lhs[from[0]] != lhs[from[1]]) continue;
-                if (@as(u64, rhs[from[0]]) + 8 != rhs[from[1]] or !readWhole(f, lhs[from[0]], rhs[from[0]])) continue;
-                const last = @max(from[0], from[1]);
-                const first = @min(from[0], from[1]);
-                if (first <= block.inst_start or !quiet(ops[first + 1 .. last])) continue;
-                const v = try plan.emit(.{ .op = .load128, .ty = .u8x16, .lhs = lhs[from[0]], .rhs = rhs[from[0]] });
+                // The later of the two has the pointer and sees the same memory as the other.
+                const last = @max(low, high);
+                if (!quiet(ops[@min(low, high) + 1 .. last])) continue;
+                const whole = try plan.emit(.{ .op = .load128, .ty = .u8x16, .lhs = lhs[low], .rhs = rhs[low] });
                 try plan.stage(last, .insert);
-                break :whole v;
-            };
-            _ = try plan.emit(.{ .op = .store128, .ty = .void, .lhs = lhs[i], .rhs = v, .aux = aux[low] });
-            try plan.stage(i, .replace);
-            _ = try plan.emit(.{ .op = .nop, .ty = .void });
-            try plan.stage(j, .replace);
-            joined = i;
+                try plan.replace(i, whole);
+            } else if (ops[i] == .store64) {
+                // Look back for the other half.
+                var j = i;
+                var fuel: usize = 16;
+                while (fuel != 0 and j > block.inst_start + 1) : (fuel -= 1) {
+                    j -= 1;
+                    if (ops[j] == .store64) break;
+                    if (!quiet(ops[j .. j + 1]) or ops[j].accessWidth() != 0) {
+                        fuel = 0;
+                        break;
+                    }
+                } else fuel = 0;
+                if (fuel == 0 or j == joined or lhs[i] != lhs[j]) continue;
+                const low = if (aux[i] > aux[j]) j else i;
+                const high = i + j - low;
+                if (@as(u64, aux[low]) + 8 != aux[high]) continue;
+                const v = whole: {
+                    if (halfOf(f, rhs[low], .vword0)) |v| if (v == halfOf(f, rhs[high], .vword1)) break :whole v;
+                    // Words that go from place to place. As a vector they are the one that another read of the place
+                    // gives.
+                    const from = [2]Id{ rhs[low], rhs[high] };
+                    if (ops[from[0]] != .load64 or ops[from[1]] != .load64 or lhs[from[0]] != lhs[from[1]]) continue;
+                    if (@as(u64, rhs[from[0]]) + 8 != rhs[from[1]] or !readWhole(f, lhs[from[0]], rhs[from[0]])) {
+                        continue;
+                    }
+                    const last = @max(from[0], from[1]);
+                    const first = @min(from[0], from[1]);
+                    if (first <= block.inst_start or !quiet(ops[first + 1 .. last])) continue;
+                    const v = try plan.emit(.{
+                        .op = .load128,
+                        .ty = .u8x16,
+                        .lhs = lhs[from[0]],
+                        .rhs = rhs[from[0]],
+                    });
+                    try plan.stage(last, .insert);
+                    break :whole v;
+                };
+                _ = try plan.emit(.{ .op = .store128, .ty = .void, .lhs = lhs[i], .rhs = v, .aux = aux[low] });
+                try plan.stage(i, .replace);
+                _ = try plan.emit(.{ .op = .nop, .ty = .void });
+                try plan.stage(j, .replace);
+                joined = i;
+            }
         }
-    };
+    }
     if (plan.edits.items.len == 0) return false;
     _ = try plan.commit(a, f);
     return true;
@@ -304,8 +332,8 @@ test "two words from memory are one vector load, except across a store" {
         try t.expect(try join(a, &f, arena.allocator()));
         try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        try t.expectEqual(@intFromBool(!between), std.mem.countScalar(ssa.Op, ops, .load128));
-        const store = std.mem.findScalar(ssa.Op, ops, .store128).?;
+        try t.expectEqual(@intFromBool(!between), mem.countScalar(ssa.Op, ops, .load128));
+        const store = mem.findScalar(ssa.Op, ops, .store128).?;
         try t.expectEqual(32, f.insts.items(.aux)[store]);
         try t.expectEqual(ssa.VectorOp.vadd_u8x16.encode(), f.insts.items(.aux)[f.insts.items(.rhs)[store]]);
     }
@@ -326,32 +354,34 @@ test "add the two double lanes in their original order" {
         var f = try b.finish();
         try t.expectEqual(!reverse, try join(a, &f, a));
         try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(@intFromBool(reverse), std.mem.countScalar(ssa.Op, f.insts.items(.op), .fadd));
+        try t.expectEqual(@intFromBool(reverse), mem.countScalar(ssa.Op, f.insts.items(.op), .fadd));
     }
 }
 
 test "words that are copied go as the vector that is read from the same place" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ true, false }) |read| for ([_]bool{ false, true }) |between| {
-        var b = try ssa.SsaBuilder.init(a, "copied", &.{ .ptr, .ptr }, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const p = try b.param(0);
-        const q = try b.param(1);
-        const low = try b.load64(p, 8);
-        if (between) try b.store64(p, low, 16);
-        const high = try b.load64(p, 16);
-        try b.store64(q, low, 0);
-        try b.store64(q, high, 8);
-        const v = try b.load128(.u8x16, if (read) p else q, 8);
-        try b.ret(try b.v128(.sum, v, NONE));
-        var f = try b.finish();
-        defer f.deinit(a);
-        var arena: std.heap.ArenaAllocator = .init(a);
-        defer arena.deinit();
-        try t.expectEqual(read and !between, try join(a, &f, arena.allocator()));
-        try ssa.validateFunc(a, &f, null);
-        try t.expectEqual(@intFromBool(read and !between), std.mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
-    };
+    for ([_]bool{ true, false }) |read| {
+        for ([_]bool{ false, true }) |between| {
+            var b = try ssa.SsaBuilder.init(a, "copied", &.{ .ptr, .ptr }, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            const q = try b.param(1);
+            const low = try b.load64(p, 8);
+            if (between) try b.store64(p, low, 16);
+            const high = try b.load64(p, 16);
+            try b.store64(q, low, 0);
+            try b.store64(q, high, 8);
+            const v = try b.load128(.u8x16, if (read) p else q, 8);
+            try b.ret(try b.v128(.sum, v, NONE));
+            var f = try b.finish();
+            defer f.deinit(a);
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            try t.expectEqual(read and !between, try join(a, &f, arena.allocator()));
+            try ssa.validateFunc(a, &f, null);
+            try t.expectEqual(@intFromBool(read and !between), mem.countScalar(ssa.Op, f.insts.items(.op), .store128));
+        }
+    }
 }

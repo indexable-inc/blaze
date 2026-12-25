@@ -1,4 +1,5 @@
-//! What each item of a crate names: which other items its head and its body use, and which written word means which item.
+//! What each item of a crate names: which other items its head and its body use, and which written word means which
+//! item.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
@@ -50,9 +51,13 @@ pub const Uses = struct {
             @memset(to.*, Mark.unknown);
         }
         var u: Uses = .{ .a = a, .o = o, .marks = marks };
-        for (o.definitions) |x| if (x.def != Def.none) if (x.extent.name.unwrap()) |name| {
-            try u.word(x.place.buffer, @backingInt(name), x.def);
-        };
+        for (o.definitions) |x| {
+            if (x.def != Def.none) {
+                if (x.extent.name.unwrap()) |name| {
+                    try u.word(x.place.buffer, @backingInt(name), x.def);
+                }
+            }
+        }
         for (o.off.items) |x| @memset(marks[x.file][x.extent.first..x.extent.end], Mark.off);
         const gone = try u.turnedOff();
         for (gone, 0..) |list, i| try u.buffer(@fromBackingInt(@as(u32, @intCast(i))), list);
@@ -87,10 +92,12 @@ pub const Uses = struct {
                 }
             }.before);
             var n: usize = 0;
-            for (list.items) |x| if (n == 0 or list.items[n - 1].end < x.end) {
-                list.items[n] = x;
-                n += 1;
-            };
+            for (list.items) |x| {
+                if (n == 0 or list.items[n - 1].end < x.end) {
+                    list.items[n] = x;
+                    n += 1;
+                }
+            }
             to.* = list.items[0..n];
         }
         return all;
@@ -110,7 +117,9 @@ pub const Uses = struct {
             alive = alive or file != home;
             const slot = u.marks[home][at.token];
             if (slot == Mark.off) return;
-            if (tokens.isIdentLike(u.o.c.view(at.buffer).tokens.tags[at.token])) alive = alive or (slot != Mark.unknown and slot != Mark.dead);
+            if (tokens.isIdentLike(u.o.c.view(at.buffer).tokens.tags[at.token])) {
+                alive = alive or (slot != Mark.unknown and slot != Mark.dead);
+            }
             first = @min(first, at.token);
             end = @max(end, at.token + 1);
             count += 1;
@@ -120,12 +129,19 @@ pub const Uses = struct {
             @memset(u.marks[file][first..end], Mark.off);
             const from_ = u.o.files[file].buffer;
             const v = u.o.c.view(from_);
-            return u.o.unread.append(u.o.a, .{ .id = try id.text(u.o.a, v, first, @min(end, first + 12)), .why = "cfg off", .file = file, .span = u.o.span(from_, .{ .first = first, .end = end, .body = end }) });
+            return u.o.unread.append(u.o.a, .{
+                .id = try id.text(u.o.a, v, first, @min(end, first + 12)),
+                .why = "cfg off",
+                .file = file,
+                .span = u.o.span(from_, .{ .first = first, .end = end, .body = end }),
+            });
         }
         for (x.first..x.end) |i| {
             const at = u.source(b, @intCast(i)) orelse continue;
             const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
-            if (slot.* == Mark.unknown and tokens.isIdentLike(u.o.c.view(at.buffer).tokens.tags[at.token])) slot.* = Mark.dead;
+            if (slot.* == Mark.unknown and tokens.isIdentLike(u.o.c.view(at.buffer).tokens.tags[at.token])) {
+                slot.* = Mark.dead;
+            }
         }
     }
 
@@ -151,12 +167,19 @@ pub const Uses = struct {
                     if (r != null and r.?.res == .def) try u.means(b, name, r.?) else try u.word(b, name, null);
                 },
                 .expr_method => u.later(b, @backingInt(t.as(.expr_method, p.node).name)),
-                .field => if (t.as(.field, p.node).name.unwrap()) |name| try u.word(b, @backingInt(name), c.owners.get(p)),
+                .field => if (t.as(.field, p.node).name.unwrap()) |name|
+                    try u.word(b, @backingInt(name), c.owners.get(p)),
                 inline .variant, .param_type, .param_const, .assoc_eq, .assoc_bound => |tag| {
                     const x = t.as(tag, p.node);
                     const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
                     // An associated type is found by the bounds.
-                    if (name) |n| if (tag == .assoc_eq or tag == .assoc_bound) u.later(b, @backingInt(n)) else try u.word(b, @backingInt(n), null);
+                    if (name) |n| {
+                        if (tag == .assoc_eq or tag == .assoc_bound) {
+                            u.later(b, @backingInt(n));
+                        } else {
+                            try u.word(b, @backingInt(n), null);
+                        }
+                    }
                 },
                 .item_extern_crate => if (c.owners.get(p)) |d| {
                     const x = t.as(.item_extern_crate, p.node);
@@ -178,7 +201,9 @@ pub const Uses = struct {
         const r = c.path(p) orelse return;
         const segments = t.list(t.as(.path, p.node).segments);
         if (segments.len == 0) return;
-        for (segments[segments.len - @min(r.unresolved, segments.len) ..]) |n| u.later(p.buffer, @backingInt(t.token(n)));
+        for (segments[segments.len - @min(r.unresolved, segments.len) ..]) |n| {
+            u.later(p.buffer, @backingInt(t.token(n)));
+        }
         if (r.unresolved >= segments.len) return;
         const known = segments.len - r.unresolved;
         try u.means(p.buffer, @backingInt(t.token(segments[known - 1])), r);
@@ -187,9 +212,13 @@ pub const Uses = struct {
         const names = try u.a.alloc(Symbol, segments.len);
         defer u.a.free(names);
         for (segments, names) |n, *to| to.* = c.symbol(p, t.token(n));
-        for (1..known) |n| if (c.table.resolve(scope, .types, names[0..n], c.start(p))) |x| {
-            if (x.unresolved == 0 and x.res == .def) try u.word(p.buffer, @backingInt(t.token(segments[n - 1])), x.res.def);
-        };
+        for (1..known) |n| {
+            if (c.table.resolve(scope, .types, names[0..n], c.start(p))) |x| {
+                if (x.unresolved == 0 and x.res == .def) {
+                    try u.word(p.buffer, @backingInt(t.token(segments[n - 1])), x.res.def);
+                }
+            }
+        }
     }
 
     fn useTree(u: *Uses, scope: Def, p: Place, prefix: *[128]Symbol, above: usize, begin: imports.Start) !void {
@@ -215,8 +244,14 @@ pub const Uses = struct {
                 // `use hex::hex;` brings a name that its own first word would find.
                 const own = !last and len == 1 and start == .scope and r != null and std.meta.eql(r.?, found);
                 if (own) {
-                    if (c.table.@"extern"(prefix[0]) catch unreachable) |root| try u.word(p.buffer, @backingInt(token), root);
-                } else if (found.res == .def) try u.word(p.buffer, @backingInt(token), found.res.def) else try u.word(p.buffer, @backingInt(token), null);
+                    if (c.table.@"extern"(prefix[0]) catch unreachable) |root| {
+                        try u.word(p.buffer, @backingInt(token), root);
+                    }
+                } else if (found.res == .def) {
+                    try u.word(p.buffer, @backingInt(token), found.res.def);
+                } else {
+                    try u.word(p.buffer, @backingInt(token), null);
+                }
             }
         }
         for (t.list(x.children)) |n| try u.useTree(scope, .{ .buffer = p.buffer, .node = n }, prefix, len, start);
@@ -230,7 +265,19 @@ pub const Uses = struct {
                 try u.word(b, token, d);
             },
             .self_type, .self_constructor => |d| try u.target(b, token, d),
-            .arbitrary_int, .prim, .local, .label, .tool, .static_lifetime, .inferred_lifetime, .bound_lifetime => try u.word(b, token, null),
+            .arbitrary_int,
+            .prim,
+            .local,
+            .label,
+            .tool,
+            .static_lifetime,
+            .inferred_lifetime,
+            .bound_lifetime,
+            => try u.word(
+                b,
+                token,
+                null,
+            ),
             .qualified, .err => {},
         }
     }
@@ -261,7 +308,10 @@ pub const Uses = struct {
             if (slot.* == Mark.nothing) slot.* = Mark.unknown;
             try u.shorthand.put(u.a, at, {});
         }
-        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == Mark.dead or slot.* == says) says else Mark.several;
+        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == Mark.dead or slot.* == says)
+            says
+        else
+            Mark.several;
     }
 
     fn later(u: *Uses, b: ids.Buffer, token: u32) void {
@@ -300,7 +350,11 @@ pub const Uses = struct {
         while (!u.o.isSource(at.buffer)) {
             const o = c.view(at.buffer).origin(at.token);
             // The buffers of another crate have numbers of their own.
-            if (o.context != .root and !(macros and c.contexts.items[@backingInt(o.context) - 1].macro.owner() == c.options.id)) return null;
+            if (o.context != .root and
+                !(macros and c.contexts.items[@backingInt(o.context) - 1].macro.owner() == c.options.id))
+            {
+                return null;
+            }
             if (@backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
             at = o.span;
         }
@@ -310,7 +364,11 @@ pub const Uses = struct {
     }
 
     /// What the word at a token of a file means. `unknown` where nothing said.
-    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, typed, nothing, off, dead, item: Def } {
+    pub fn meaning(
+        u: *const Uses,
+        file: u32,
+        token: u32,
+    ) union(enum) { unknown, several, typed, nothing, off, dead, item: Def } {
         return switch (u.marks[file][token]) {
             Mark.unknown => .unknown,
             Mark.several => .several,

@@ -26,7 +26,15 @@ pub fn convert(c: anytype, e: hir.Expr, expected: ?T, form: Form) anyerror!?T {
     const def = try c.q.literal(c.ts.get(target).adt.def, form) orelse return null;
     const parent = c.q.parent(def) orelse return error.LiteralImplMissing;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    const m = try assoc.attempt(c, &s, e, target, .{ .parent = parent, .item = def, .is_trait = false }, false, true) orelse return null;
+    const m = try assoc.attempt(
+        c,
+        &s,
+        e,
+        target,
+        .{ .parent = parent, .item = def, .is_trait = false },
+        false,
+        true,
+    ) orelse return null;
     const constant = (try c.q.signature(def)).constness == .const_;
     if (!constant and c.const_context != .not) return c.fault(e, .not_const, target, .err);
     const tys = c.ts.items(c.ts.field(try calls.signature(c, def, m.args), .sig, .tys));
@@ -37,7 +45,9 @@ pub fn convert(c: anytype, e: hir.Expr, expected: ?T, form: Form) anyerror!?T {
         .number => blk: {
             const negative = node == .unary;
             const x = if (negative) c.b.exprs[@backingInt(node.unary.value)].lit.int else node.lit.int;
-            if (!(numbers.integer(c.ts, input) orelse return error.InvalidLiteralSignature).fits(x.value, negative)) return c.fault(e, .integer_out_of_range, input, .err);
+            if (!(numbers.integer(c.ts, input) orelse return error.InvalidLiteralSignature).fits(x.value, negative)) {
+                return c.fault(e, .integer_out_of_range, input, .err);
+            }
             if (negative) _ = try c.expr(node.unary.value, input);
             break :blk .{ .number = if (negative) 0 -% x.value else x.value };
         },

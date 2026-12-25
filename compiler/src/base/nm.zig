@@ -4,6 +4,7 @@ const object = @import("object.zig");
 const tool = @import("tool.zig");
 const macho = std.macho;
 const S = tool.S;
+const mem = std.mem;
 
 const Symbol = struct { name: S, value: u64, kind: u8, defined: bool };
 
@@ -48,9 +49,9 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
         }
         if (names.len > 1) try t.out.print(t.a, "\n{s}:\n", .{file});
         const symbols = try read(t, file, text, all, outer);
-        if (sorted) std.mem.sort(Symbol, symbols, {}, struct {
+        if (sorted) mem.sort(Symbol, symbols, {}, struct {
             fn less(_: void, x: Symbol, y: Symbol) bool {
-                return std.mem.lessThan(u8, x.name, y.name);
+                return mem.lessThan(u8, x.name, y.name);
             }
         }.less);
         for (symbols) |s| {
@@ -73,12 +74,14 @@ pub fn linker(t: *tool.Tool) tool.Error!u8 {
 }
 
 fn at(comptime T: type, t: *tool.Tool, file: S, text: S, i: usize) tool.Error!T {
-    if (i > text.len or text.len - i < @sizeOf(T)) return t.unsupported("the object {s}, which ends too early", .{file});
-    return std.mem.bytesToValue(T, text[i..][0..@sizeOf(T)]);
+    if (i > text.len or text.len - i < @sizeOf(T)) {
+        return t.unsupported("the object {s}, which ends too early", .{file});
+    }
+    return mem.bytesToValue(T, text[i..][0..@sizeOf(T)]);
 }
 
 fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Symbol {
-    if (std.mem.startsWith(u8, text, std.elf.MAGIC)) {
+    if (mem.startsWith(u8, text, std.elf.MAGIC)) {
         var fault: object.Fault = .{ .a = t.a };
         return readElf(.{ .a = t.a, .b = text, .fault = &fault }, all, outer) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -86,8 +89,13 @@ fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Sy
             else => t.unsupported("the object {s}, {s}", .{ file, fault.text }),
         };
     }
-    const head = if (text.len < 4) return t.unsupported("the file {s}, which is no object", .{file}) else try at(macho.mach_header_64, t, file, text, 0);
-    if (head.magic != macho.MH_MAGIC_64) return t.unsupported("the file {s}, which is no 64-bit Mach-O or ELF object", .{file});
+    const head = if (text.len < 4)
+        return t.unsupported("the file {s}, which is no object", .{file})
+    else
+        try at(macho.mach_header_64, t, file, text, 0);
+    if (head.magic != macho.MH_MAGIC_64) {
+        return t.unsupported("the file {s}, which is no 64-bit Mach-O or ELF object", .{file});
+    }
     var sections: std.ArrayList([2]S) = .empty;
     var out: std.ArrayList(Symbol) = .empty;
     var i: usize = @sizeOf(macho.mach_header_64);
@@ -99,7 +107,10 @@ fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Sy
             for (0..segment.nsects) |n| {
                 const from = i + @sizeOf(macho.segment_command_64) + n * @sizeOf(macho.section_64);
                 _ = try at(macho.section_64, t, file, text, from);
-                try sections.append(t.a, .{ std.mem.sliceTo(text[from..][0..16], 0), std.mem.sliceTo(text[from + 16 ..][0..16], 0) });
+                try sections.append(t.a, .{
+                    mem.sliceTo(text[from..][0..16], 0),
+                    mem.sliceTo(text[from + 16 ..][0..16], 0),
+                });
             }
         } else if (command.cmd == .SYMTAB) table = try at(macho.symtab_command, t, file, text, i);
         if (command.cmdsize < 8) return t.unsupported("the object {s}, whose commands have no size", .{file});
@@ -112,7 +123,7 @@ fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Sy
         const kind: u8 = @bitCast(s.n_type);
         const start = @as(usize, tab.stroff) + s.n_strx;
         if (start > text.len) return t.unsupported("the object {s}, which ends too early", .{file});
-        const name = std.mem.sliceTo(text[start..], 0);
+        const name = mem.sliceTo(text[start..], 0);
         if (kind & 0xe0 != 0) {
             if (all) return t.unsupported("the debug symbols of {s}", .{file});
             continue;
@@ -124,10 +135,19 @@ fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Sy
             0x2 => 'A',
             0xa => 'I',
             0xe => blk: {
-                if (s.n_sect == 0 or s.n_sect > sections.items.len) return t.unsupported("the object {s}, which names no section", .{file});
+                if (s.n_sect == 0 or s.n_sect > sections.items.len) {
+                    return t.unsupported("the object {s}, which names no section", .{file});
+                }
                 const where = sections.items[s.n_sect - 1];
                 if (!tool.eql(where[1], "__TEXT") and !tool.eql(where[1], "__DATA")) break :blk 'S';
-                break :blk if (tool.eql(where[0], "__text")) 'T' else if (tool.eql(where[0], "__data")) 'D' else if (tool.eql(where[0], "__bss")) 'B' else 'S';
+                break :blk if (tool.eql(where[0], "__text"))
+                    'T'
+                else if (tool.eql(where[0], "__data"))
+                    'D'
+                else if (tool.eql(where[0], "__bss"))
+                    'B'
+                else
+                    'S';
             },
             else => '?',
         };

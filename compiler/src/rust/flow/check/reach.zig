@@ -51,7 +51,12 @@ pub fn consumesFields(q: anytype, def: Def) !bool {
     const header = try q.impl(d);
     const self = q.types.get(header.self);
     if (self != .adt or self.adt.def != def or header.trait.?.polarity != .positive) return false;
-    if (header.items.len != 1 or q.kind(header.items[0]) != .assoc_fn or !(try q.marks(header.items[0])).contains(.consumes)) return false;
+    if (header.items.len != 1 or
+        q.kind(header.items[0]) != .assoc_fn or
+        !(try q.marks(header.items[0])).contains(.consumes))
+    {
+        return false;
+    }
     // Drop can have other methods. Glue calls the one taking &mut Self.
     const sig = try q.signature(header.items[0]);
     if (!sig.has_self or sig.suspends()) return false;
@@ -79,6 +84,7 @@ pub fn endless(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, t: T) !bool 
     try w.ends(t, 0);
     return w.found;
 }
+
 fn Endless(comptime Q: type) type {
     return struct {
         const S = @This();
@@ -93,12 +99,15 @@ fn Endless(comptime Q: type) type {
             s.found = s.found or got & unbounded != 0;
             return got;
         }
+
         fn ends(s: *S, t: T, depth: usize) anyerror!void {
             if (!s.found) try walk(s, s.ts, t, depth);
         }
+
         fn both(s: *S, t: T, depth: usize) !void {
             try s.ends(t, depth);
         }
+
         fn param(_: *S, _: u32) void {}
         fn used(_: *S, _: T) !void {}
         fn alias(_: *S, _: T) !void {}
@@ -117,22 +126,28 @@ fn Local(comptime C: type) type {
         fn alias(s: *S, t: T) !void {
             return s.used(t);
         }
+
         fn fields(s: *S, t: T, depth: usize) !void {
             if ((try s.read.getOrPut(s.c.a, t)).found_existing) return;
             const v = s.c.ts.get(t).adt;
             for ((try s.c.q.adt(v.def)).variants) |variant| for (variant.fields) |f|
                 try s.ends(try s.c.land(try fold.subst(s.c.ts, try s.c.q.typeOf(f), v.args), .unknown), depth);
         }
+
         fn used(s: *S, t: T) !void {
             if (!try s.c.quiet(t)) try s.list.append(s.c.a, t);
         }
+
         fn param(_: *S, _: u32) void {}
+
         fn both(s: *S, t: T, _: usize) !void {
             try s.used(t);
         }
+
         fn bits(s: *S, v: anytype) !u64 {
             return of(s.c.a, s.c.ts, s.c.q, s.c.cache, v.def);
         }
+
         fn ends(s: *S, t: T, depth: usize) anyerror!void {
             if (try s.c.quiet(t)) return;
             switch (s.c.ts.get(t)) {
@@ -208,53 +223,65 @@ fn Fixpoint(comptime Q: type) type {
         fn mark(s: *S, i: u32, use: Use) void {
             if (i < counted) s.set(@as(u64, @backingInt(use)) << @intCast(2 * i));
         }
+
         fn alias(s: *S, t: T) !void {
             if (s.ts.flags(t).has_param) s.set(aliased);
         }
+
         fn fields(s: *S, t: T, _: usize) !void {
             try s.alias(t);
         }
+
         fn set(s: *S, more: u64) void {
             const slot = &s.open.values()[s.owner];
             const next = slot.* | more;
             s.changed = s.changed or next != slot.*;
             slot.* = next;
         }
+
         fn param(s: *S, i: u32) void {
             s.mark(i, .ends);
         }
+
         fn used(s: *S, t: T) !void {
             _ = try s.visit(t);
         }
+
         pub fn visit(s: *S, t: T) anyerror!T {
             if (!s.ts.flags(t).has_param or (try s.seen.getOrPut(s.a, t)).found_existing) return t;
             switch (s.ts.get(t)) {
                 inline .param, .re_param, .ct_param => |p| s.mark(p.index, .used),
                 // `impl Tr + 'a` lasts for all of `'a`, whatever it captures.
                 .alias => |v| {
-                    if (v.kind != .free) if (try s.lasts(t, v.def, try query.front(s.q, s.ts, v.def, v.args))) |region| {
-                        _ = try s.visit(region);
-                        return t;
-                    };
+                    if (v.kind != .free) {
+                        if (try s.lasts(t, v.def, try query.front(s.q, s.ts, v.def, v.args))) |region| {
+                            _ = try s.visit(region);
+                            return t;
+                        }
+                    }
                     _ = try fold.mapChildren(s.ts, t, s);
                 },
                 else => _ = try fold.mapChildren(s.ts, t, s),
             }
             return t;
         }
+
         /// The one lifetime that `alias` outlives by its own declaration.
         fn lasts(s: *S, t: T, def: Def, args: T) !?T {
             var one: ?T = null;
             var several = false;
-            for (try s.q.itemBounds(def)) |bound| if (s.ts.tag(bound) == .outlives_ty) {
-                const p = s.ts.get(try fold.subst(s.ts, bound, args)).outlives_ty;
-                if (p.ty != t) continue;
-                if (p.region == T.re_static) return p.region;
-                several = several or one != null and one.? != p.region;
-                one = p.region;
-            };
+            for (try s.q.itemBounds(def)) |bound| {
+                if (s.ts.tag(bound) == .outlives_ty) {
+                    const p = s.ts.get(try fold.subst(s.ts, bound, args)).outlives_ty;
+                    if (p.ty != t) continue;
+                    if (p.region == T.re_static) return p.region;
+                    several = several or one != null and one.? != p.region;
+                    one = p.region;
+                }
+            }
             return if (several) null else one;
         }
+
         fn bits(s: *S, v: anytype) !u64 {
             if (s.cache.reach.get(v.def.raw())) |known| {
                 s.cache.met(s.q, .reach, solve.Variance.at(v.def.raw()));
@@ -269,31 +296,44 @@ fn Fixpoint(comptime Q: type) type {
             const known = slot.value_ptr.*;
             s.set(known & unbounded);
             for (s.ts.items(v.args), 0..) |arg, i| {
-                var names: Names = .{ .s = s, .of = arg.term(), .to = .{ .def = @intCast(slot.index), .param = @intCast(i) } };
+                var names: Names = .{
+                    .s = s,
+                    .of = arg.term(),
+                    .to = .{ .def = @intCast(slot.index), .param = @intCast(i) },
+                };
                 _ = try names.visit(arg.term());
             }
             return known;
         }
+
         /// The parameters that an argument names. What an alias of them is can be smaller.
         const Names = struct {
             s: *S,
             of: T,
             to: growth.Node,
+
             pub fn visit(n: *Names, t: T) anyerror!T {
                 const ts = n.s.ts;
                 if (!ts.flags(t).has_param) return t;
                 switch (ts.get(t)) {
-                    inline .param, .re_param, .ct_param => |p| try n.s.edges.add(n.s.a, .{ .def = @intCast(n.s.owner), .param = p.index }, n.to, t != n.of),
+                    inline .param, .re_param, .ct_param => |p| try n.s.edges.add(
+                        n.s.a,
+                        .{ .def = @intCast(n.s.owner), .param = p.index },
+                        n.to,
+                        t != n.of,
+                    ),
                     .alias, .ct_unevaluated => {},
                     else => _ = try fold.mapChildren(ts, t, n),
                 }
                 return t;
             }
         };
+
         fn both(s: *S, t: T, depth: usize) !void {
             try s.used(t);
             try s.ends(t, depth);
         }
+
         fn ends(s: *S, t: T, depth: usize) anyerror!void {
             try walk(s, s.ts, t, depth);
         }
@@ -336,7 +376,10 @@ fn walk(w: anytype, ts: ty.Types, t: T, above: usize) anyerror!void {
         .adt => |v| {
             const bits = try w.bits(v);
             for (ts.items(v.args), 0..) |arg, i| {
-                const use: Use = if (i < counted) @fromBackingInt(@as(u2, @truncate(bits >> @intCast(2 * i)))) else .used;
+                const use: Use = if (i < counted)
+                    @fromBackingInt(@as(u2, @truncate(bits >> @intCast(2 * i))))
+                else
+                    .used;
                 switch (use) {
                     .none => {},
                     .ends => if (arg.sort == .ty) try w.ends(arg.term(), depth),

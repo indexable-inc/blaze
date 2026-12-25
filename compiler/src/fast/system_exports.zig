@@ -6,6 +6,7 @@ const os = @import("os_fast.zig");
 const macho = std.macho;
 const A = std.mem.Allocator;
 const S = []const u8;
+const mem = std.mem;
 
 pub const Exports = struct {
     a: A,
@@ -30,13 +31,13 @@ pub const Exports = struct {
             const place = std.math.sub(u64, try word(u64, head, at), first) catch return error.UnknownSharedCache;
             const text = try word(u32, head, at + 24);
             if (place >= size or text >= size) return error.UnknownSharedCache;
-            const path = std.mem.sliceTo(head[text..], 0);
+            const path = mem.sliceTo(head[text..], 0);
             const image: *const macho.mach_header_64 = @ptrCast(@alignCast(base + place));
             if (image.magic != macho.MH_MAGIC_64) return error.UnknownSharedCache;
             x.images.putAssumeCapacity(path, image);
             const versions = "/Versions/";
-            if (std.mem.find(u8, path, versions)) |v| if (std.mem.findScalarPos(u8, path, v + versions.len, '/')) |end|
-                x.images.putAssumeCapacity(try std.mem.concat(a, u8, &.{ path[0..v], path[end..] }), image);
+            if (mem.find(u8, path, versions)) |v| if (mem.findScalarPos(u8, path, v + versions.len, '/')) |end|
+                x.images.putAssumeCapacity(try mem.concat(a, u8, &.{ path[0..v], path[end..] }), image);
         }
         return x;
     }
@@ -52,7 +53,12 @@ pub const Exports = struct {
         return x.search(path, symbol, &seen);
     }
 
-    fn search(x: *const Exports, path: S, symbol: S, seen: *std.AutoHashMapUnmanaged(*const macho.mach_header_64, void)) !bool {
+    fn search(
+        x: *const Exports,
+        path: S,
+        symbol: S,
+        seen: *std.AutoHashMapUnmanaged(*const macho.mach_header_64, void),
+    ) !bool {
         const image = x.images.get(path) orelse return false;
         if ((try seen.getOrPut(x.a, image)).found_existing) return false;
         const base: [*]const u8 = @ptrCast(image);
@@ -70,17 +76,17 @@ pub const Exports = struct {
                 at += size;
                 switch (@as(macho.LC, @fromBackingInt(kind))) {
                     .SEGMENT_64 => if (pass == 0) {
-                        const s = std.mem.bytesToValue(macho.segment_command_64, c[0..@sizeOf(macho.segment_command_64)]);
-                        const name = std.mem.sliceTo(&s.segname, 0);
-                        if (std.mem.eql(u8, name, "__TEXT")) text = s.vmaddr;
-                        if (std.mem.eql(u8, name, "__LINKEDIT")) linkedit = s;
+                        const s = mem.bytesToValue(macho.segment_command_64, c[0..@sizeOf(macho.segment_command_64)]);
+                        const name = mem.sliceTo(&s.segname, 0);
+                        if (mem.eql(u8, name, "__TEXT")) text = s.vmaddr;
+                        if (mem.eql(u8, name, "__LINKEDIT")) linkedit = s;
                     },
                     .DYLD_EXPORTS_TRIE => trie = .{ try word(u32, c, 8), try word(u32, c, 12) },
                     .DYLD_INFO, .DYLD_INFO_ONLY => trie = .{ try word(u32, c, 40), try word(u32, c, 44) },
                     .REEXPORT_DYLIB => if (pass == 1) {
                         const name = try word(u32, c, 8);
                         if (name >= c.len) return error.UnknownSharedCache;
-                        if (try x.search(std.mem.sliceTo(c[name..], 0), symbol, seen)) return true;
+                        if (try x.search(mem.sliceTo(c[name..], 0), symbol, seen)) return true;
                     },
                     else => {},
                 }
@@ -89,20 +95,22 @@ pub const Exports = struct {
             const place = trie orelse continue;
             const data = linkedit orelse return error.UnknownSharedCache;
             if (place[1] == 0) continue;
-            const from = std.math.sub(u64, data.vmaddr + place[0], data.fileoff + text) catch return error.UnknownSharedCache;
+            const from = std.math.sub(u64, data.vmaddr + place[0], data.fileoff + text) catch
+                return error.UnknownSharedCache;
             if (try inTrie(base[from..][0..place[1]], symbol)) return true;
         }
         return false;
     }
 };
 
-fn word(comptime T: type, bytes: []const u8, at: usize) error{UnknownSharedCache}!T {
+fn word(comptime T: type, bytes: S, at: usize) error{UnknownSharedCache}!T {
     if (at > bytes.len or bytes.len - at < @sizeOf(T)) return error.UnknownSharedCache;
-    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+    return mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
 }
 
-/// Each node: the size of what it says of the name that ends there, that, the number of edges, then for each its text and its node.
-fn inTrie(trie: []const u8, symbol: S) error{InvalidExports}!bool {
+/// Each node: the size of what it says of the name that ends there, that, the number of edges, then for each its text
+/// and its node.
+fn inTrie(trie: S, symbol: S) error{InvalidExports}!bool {
     var at: usize = 0;
     var rest = symbol;
     // Each step but the first takes at least one byte of the name.
@@ -114,12 +122,12 @@ fn inTrie(trie: []const u8, symbol: S) error{InvalidExports}!bool {
         const edges = trie[at];
         at += 1;
         for (0..edges) |_| {
-            const end = std.mem.findScalarPos(u8, trie, at, 0) orelse return error.InvalidExports;
+            const end = mem.findScalarPos(u8, trie, at, 0) orelse return error.InvalidExports;
             const text = trie[at..end];
             at = end + 1;
             const node = try number(trie, &at);
             if (text.len == 0) return error.InvalidExports;
-            if (!std.mem.startsWith(u8, rest, text)) continue;
+            if (!mem.startsWith(u8, rest, text)) continue;
             rest = rest[text.len..];
             at = node;
             continue :next;
@@ -129,7 +137,7 @@ fn inTrie(trie: []const u8, symbol: S) error{InvalidExports}!bool {
     return false;
 }
 
-fn number(bytes: []const u8, at: *usize) error{InvalidExports}!usize {
+fn number(bytes: S, at: *usize) error{InvalidExports}!usize {
     var value: usize = 0;
     for (0..5) |i| {
         if (at.* >= bytes.len) return error.InvalidExports;
@@ -159,6 +167,6 @@ test "fast.system_exports finds a name in its library, in what that hands on, an
         errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
         try std.testing.expectEqual(case[2], try x.exports(case[0], case[1]));
     }
-    for ([_][]const u8{ "", "\x00", "\x00\x01a", "\x00\x01a\x00", "\x00\x01\x00\x00", "\x05", "\x80\x80\x80\x80\x80\x80" }) |bad|
+    for ([_]S{ "", "\x00", "\x00\x01a", "\x00\x01a\x00", "\x00\x01\x00\x00", "\x05", "\x80\x80\x80\x80\x80\x80" }) |bad|
         try std.testing.expectError(error.InvalidExports, inTrie(bad, "ab"));
 }

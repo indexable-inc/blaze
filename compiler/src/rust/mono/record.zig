@@ -33,6 +33,9 @@ const S = []const u8;
 const T = ty.Term;
 const Queue = mono.Queue;
 const End = code.unwind.End;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const meta = std.meta;
 
 const Table = struct { source: T, interface: T };
 /// As `Locations.at` takes them.
@@ -229,9 +232,11 @@ pub const Source = struct {
             own.obligations = base.obligations;
             if (try Store.open(db, base, own)) |v| out[layer] = .{ .variant = v };
         }
-        if (!clash) if (try Common.open(db, options)) |v| {
-            out[db.types.global.own - 1] = .{ .variant = v };
-        };
+        if (!clash) {
+            if (try Common.open(db, options)) |v| {
+                out[db.types.global.own - 1] = .{ .variant = v };
+            }
+        }
         return out;
     }
 
@@ -291,7 +296,8 @@ pub const Keeper = struct {
 };
 
 /// Makes the instances that a program waits for on many threads, those of its own crates too, before the program
-/// numbers them one by one. It asks nobody else for them: what fails here, or is the program's to answer, it makes itself.
+/// numbers them one by one. It asks nobody else for them: what fails here, or is the program's to answer, it makes
+/// itself.
 pub const Ahead = struct {
     pool: *work.WorkPool,
     queue: *Queue,
@@ -314,10 +320,26 @@ pub const Ahead = struct {
         const db = queue.q.db;
         if (db.passing) |p| if (p.until == .readers) return null;
         const threads = try queue.a.alloc(Source.All, pool.threadCount());
-        for (threads) |*to| for (to, queue.shared) |*own, shared| {
-            own.* = if (shared) |s| .{ .variant = s.variant } else null;
+        for (threads) |*to| {
+            for (to, queue.shared) |*own, shared| {
+                own.* = if (shared) |s| .{ .variant = s.variant } else null;
+            }
+        }
+        return .{
+            .pool = pool,
+            .queue = queue,
+            .threads = threads,
+            .own = .{
+                .a = queue.a,
+                .db = null,
+                .options = .{
+                    .panic = queue.panic,
+                    .target = queue.out.target,
+                    .code = true,
+                    .obligations = db.obligations,
+                },
+            },
         };
-        return .{ .pool = pool, .queue = queue, .threads = threads, .own = .{ .a = queue.a, .db = null, .options = .{ .panic = queue.panic, .target = queue.out.target, .code = true, .obligations = db.obligations } } };
     }
 
     pub fn close(h: *Ahead) void {
@@ -328,10 +350,12 @@ pub const Ahead = struct {
     pub fn make(h: *Ahead, first: usize) !void {
         const queue = h.queue;
         const own = queue.ts.global.own;
-        for (h.threads, 0..) |*all, i| if (all[own] == null) {
-            all[own] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
-        };
-        var keys: std.ArrayList(T) = .empty;
+        for (h.threads, 0..) |*all, i| {
+            if (all[own] == null) {
+                all[own] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
+            }
+        }
+        var keys: ArrayList(T) = .empty;
         defer keys.deinit(queue.scratch);
         for (queue.jobs.items[first..]) |job| {
             if (job.made != .source) continue;
@@ -359,10 +383,12 @@ pub const Ahead = struct {
             const queue = w.ahead.queue;
             const kept = if (ty.layerOf(key) == queue.ts.global.own) queue.out.kept else null;
             // The program meets the same reason when it makes this one.
-            if (kept) |k| if (k.take(k.of, worker.worker_id, key) catch return) |x| {
-                w.found[i] = .{ .record = x.record, .from = x.from };
-                return;
-            };
+            if (kept) |k| {
+                if (k.take(k.of, worker.worker_id, key) catch return) |x| {
+                    w.found[i] = .{ .record = x.record, .from = x.from };
+                    return;
+                }
+            }
             const lane = source.open(queue) catch return;
             const k = kept orelse {
                 w.found[i] = .{ .record = lane.make(key) catch return };
@@ -373,7 +399,10 @@ pub const Ahead = struct {
             k.begin(k.of, worker.worker_id, key);
             const made = lane.make(key);
             const from = r.close();
-            w.found[i] = .{ .record = made catch return, .from = .{ .made = .{ .lane = k.first_lane + worker.worker_id, .ref = from } } };
+            w.found[i] = .{
+                .record = made catch return,
+                .from = .{ .made = .{ .lane = k.first_lane + worker.worker_id, .ref = from } },
+            };
         }
     };
 };
@@ -388,7 +417,7 @@ fn hasLangs(db: *const DB, base: *const DB) bool {
 pub const Store = struct {
     pub const unsaved = .{"lock"};
     lock: Lock = .{},
-    variants: std.ArrayList(*Variant) = .empty,
+    variants: ArrayList(*Variant) = .empty,
 
     fn open(db: *const DB, base: *DB, options: Options) !?*Variant {
         if (hasLangs(db, base)) return null;
@@ -407,7 +436,7 @@ pub const Store = struct {
     fn variant(self: *Store, db: ?*DB, common: ?*Common, a: A, options: Options) !*Variant {
         self.lock.lock();
         defer self.lock.unlock();
-        for (self.variants.items) |v| if (std.meta.eql(v.options, options)) return v;
+        for (self.variants.items) |v| if (meta.eql(v.options, options)) return v;
         const v = try a.create(Variant);
         v.* = .{ .a = a, .db = db, .common = common, .options = options };
         try self.variants.append(a, v);
@@ -439,7 +468,7 @@ pub const Variant = struct {
     common: ?*Common = null,
     options: Options,
     lock: Lock = .{},
-    idle: std.ArrayList(*Lane) = .empty,
+    idle: ArrayList(*Lane) = .empty,
     /// The records that this process made.
     fresh: std.atomic.Value(u32) = .init(0),
     shards: [64]Shard = @splat(.{}),
@@ -482,7 +511,11 @@ pub const Variant = struct {
             }
             break :new slot.value_ptr.*;
         };
-        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or (deep(known.needs, record.needs) and deep(known.result, record.result)));
+        if (std.debug.runtime_safety) {
+            std.debug.assert(known.result == .private or
+                record.result == .private or
+                (deep(known.needs, record.needs) and deep(known.result, record.result)));
+        }
         return known;
     }
 
@@ -543,10 +576,23 @@ pub const Lane = struct {
         const a = l.arena.allocator();
         try l.local.init(a);
         l.asks = .{ .a = a };
-        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = l.worker.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
-        if (l.worker.reads != null) for ([_]*Cache{ &l.queue.solve_cache, &l.queue.proof_cache }) |c| {
-            c.sources = try .create(a, .small);
+        l.queue = .{
+            .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker },
+            .a = a,
+            .scratch = l.scratch.allocator(),
+            .q = &l.worker,
+            .out = &l.out,
+            .c = try .init(&l.worker, .symbol),
+            .tupled = try l.worker.symbol("rust-call"),
+            .ts = .{ .global = l.worker.types.global, .local = &l.local },
+            .pool = .{ .allocator = a, .module = &l.out.module, .traced = true },
+            .panic = v.options.panic,
         };
+        if (l.worker.reads != null) {
+            for ([_]*Cache{ &l.queue.solve_cache, &l.queue.proof_cache }) |c| {
+                c.sources = try .create(a, .small);
+            }
+        }
         l.queue.attach();
         // One that no assembler reads defines nothing. What it would have defined is then `demanded` in another form.
         try l.queue.assemblies(null, true);
@@ -593,7 +639,15 @@ pub const Lane = struct {
             queue.prepare(id) catch |err| break :blk err;
             if (queue.outside) break :blk null;
             made = .{ .id = id, .function = queue.lower(id, l.scratch.allocator()) catch |err| break :blk err };
-            if (queue.forms) |all| all.note(l.scratch.allocator(), queue.ts, &queue.records, queue.workOf(id).body, &made.?.function) catch |err| break :blk err;
+            if (queue.forms) |all| {
+                all.note(
+                    l.scratch.allocator(),
+                    queue.ts,
+                    &queue.records,
+                    queue.workOf(id).body,
+                    &made.?.function,
+                ) catch |err| break :blk err;
+            }
             break :blk null;
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -611,15 +665,18 @@ pub const Lane = struct {
             } } };
             const done = made.?;
             if (!l.variant.options.code) break :blk .{ .needs = w.needs.items, .result = .{ .code = null } };
-            const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
+            const written = w.code(done.id, done.function) catch |err|
+                if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
         record.deepest = q.deepest;
         // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
         // the next one lacks, and nothing in the record names it.
-        const own = l.variant.db == null and (record.result == .failed or (l.variant.common != null and !reaches(l.queue.ts.global, record)));
+        const own = l.variant.db == null and
+            (record.result == .failed or (l.variant.common != null and !reaches(l.queue.ts.global, record)));
         return l.variant.publish(key, if (own) &private else &record, l.keep);
     }
+
     const private: Record = .{ .needs = &.{}, .result = .private };
 };
 
@@ -627,17 +684,17 @@ pub const Lane = struct {
 const Writer = struct {
     a: A,
     queue: *Queue,
-    needs: std.ArrayList(Need) = .empty,
+    needs: ArrayList(Need) = .empty,
     /// The need behind each number that the lane gave out.
     functions: IdMap(u32, u32) = .empty,
     foreign: IdMap(u32, u32) = .empty,
     keys: IdMap(T, void) = .empty,
     addresses: IdMap(T, void) = .empty,
-    pure_constants: std.ArrayList(T) = .empty,
+    pure_constants: ArrayList(T) = .empty,
     tables: IdMap(u32, u32) = .empty,
     /// Images that have a name of their own.
     named: IdMap(constants.ImageId, u32) = .empty,
-    data: std.ArrayList(Datum) = .empty,
+    data: ArrayList(Datum) = .empty,
     known: IdMap(constants.ImageId, u32) = .empty,
 
     fn need(w: *Writer, n: Need) !u32 {
@@ -659,7 +716,11 @@ const Writer = struct {
                 const m = queue.howOf(queue.jobs.items[instance.id]).machine.?;
                 // Its references are numbers of the lane.
                 if (m.refs.len != 0) return error.OutsideRecord;
-                try w.functions.put(w.a, instance.id, try w.need(.{ .machine = .{ .code = m.*, .signature = instance.signature } }));
+                try w.functions.put(
+                    w.a,
+                    instance.id,
+                    try w.need(.{ .machine = .{ .code = m.*, .signature = instance.signature } }),
+                );
             },
             .table => |t| try w.table(t),
             .routine => |name| {
@@ -712,19 +773,32 @@ const Writer = struct {
         const chosen = try declared(queue, key);
         const plain = instance.symbol() == null and !chosen and queue.jobs.items[instance.id].made == .source;
         if (!plain) {
-            const at = try w.need(.{ .demanded = .{ .callee = .{ .key = key, .signature = instance.signature, .location = instance.location() }, .symbol = instance.symbol() != null } });
+            const at = try w.need(.{ .demanded = .{
+                .callee = .{ .key = key, .signature = instance.signature, .location = instance.location() },
+                .symbol = instance.symbol() != null,
+            } });
             return (if (instance.symbol() != null) &w.foreign else &w.functions).put(w.a, instance.id, at);
         }
         const own = queue.jobs.items[instance.id].key;
         if (own != key and (try w.keys.getOrPut(w.a, own)).found_existing) return;
-        try w.functions.put(w.a, instance.id, try w.need(.{ .function = .{ .key = own, .signature = instance.signature, .location = instance.location() } }));
+        try w.functions.put(
+            w.a,
+            instance.id,
+            try w.need(.{ .function = .{
+                .key = own,
+                .signature = instance.signature,
+                .location = instance.location(),
+            } }),
+        );
     }
 
     fn address(w: *Writer, key: T) !void {
         const queue = w.queue;
         const instance = queue.ids.get(key) orelse return;
         if (instance.symbol() != null) return;
-        const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or queue.jobs.items[instance.id].made != .source;
+        const chosen = queue.dispatch.vtables.methods.contains(key) or
+            try declared(queue, key) or
+            queue.jobs.items[instance.id].made != .source;
         const own = if (chosen) key else queue.jobs.items[instance.id].key;
         if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;
         const at = try w.need(.{ .address = .{ .key = own, .demanded = chosen } });
@@ -733,7 +807,8 @@ const Writer = struct {
     }
 
     fn table(w: *Writer, t: Table) !void {
-        const found = w.queue.dispatch.vtables.tables.get(.{ .source = t.source, .interface = t.interface }) orelse return;
+        const found = w.queue.dispatch.vtables.tables.get(.{ .source = t.source, .interface = t.interface }) orelse
+            return;
         const slot = try w.tables.getOrPut(w.a, found.offset - found.before);
         if (!slot.found_existing) slot.value_ptr.* = try w.need(.{ .table = t });
     }
@@ -766,7 +841,12 @@ const Writer = struct {
         const links = try w.a.alloc(Datum.Link, image.pointers.len);
         for (image.pointers, links) |p, *to| to.* = .{ .offset = p.offset, .to = try w.target(p.target) };
         const at: u32 = @intCast(w.data.items.len);
-        try w.data.append(w.a, .{ .bytes = image.bytes, .alignment = image.alignment, .undef = image.undef, .links = links });
+        try w.data.append(w.a, .{
+            .bytes = image.bytes,
+            .alignment = image.alignment,
+            .undef = image.undef,
+            .links = links,
+        });
         try w.known.put(w.a, id, at);
         return at;
     }
@@ -774,7 +854,12 @@ const Writer = struct {
     fn target(w: *Writer, id: constants.ImageId) !Datum.Target {
         const image = w.queue.pool.image(id);
         if (image.function()) |key| return .{ .function = key };
-        if (w.queue.pool.view(image)) |view| return .{ .table = .{ .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord, .before = view.before } };
+        if (w.queue.pool.view(image)) |view| {
+            return .{ .table = .{
+                .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord,
+                .before = view.before,
+            } };
+        }
         if (w.named.get(id)) |at| return .{ .need = at };
         return .{ .datum = try w.datum(id) };
     }
@@ -782,7 +867,9 @@ const Writer = struct {
     fn targets(w: *Writer, indices: []const u32) ![]const u32 {
         const edges = try w.a.alloc(u32, indices.len);
         const jobs: u32 = @intCast(w.queue.jobs.items.len);
-        for (indices, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
+        for (indices, edges) |e, *to| {
+            to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
+        }
         return edges;
     }
 
@@ -791,7 +878,7 @@ const Writer = struct {
         var f = made;
         try mono.retain(w.a, &f);
         const symbols = queue.out.module.extern_syms.items;
-        var sites: std.ArrayList(Site) = .empty;
+        var sites: ArrayList(Site) = .empty;
         for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux), 0..) |op, *lhs, *aux, i| {
             const operand = switch (op) {
                 .call, .fn_ptr => aux,
@@ -804,9 +891,19 @@ const Writer = struct {
                 .call, .fn_ptr => .{ .need = w.functions.get(n) orelse return error.InvalidRecord },
                 .extern_addr => .{ .symbol = symbols[n] },
                 .thread_addr => .{ .need = for (w.needs.items, 0..) |x, at| {
-                    if (x == .static and x.static.form == .thread and queue.pool.threads.get(x.static.def).?.number == n) break @intCast(at);
+                    if (x == .static and
+                        x.static.form == .thread and
+                        queue.pool.threads.get(x.static.def).?.number == n)
+                    {
+                        break @intCast(at);
+                    }
                 } else return error.InvalidRecord },
-                .str_ptr, .global_addr => if (op == .str_ptr and w.tables.contains(n)) .{ .need = w.tables.get(n).? } else switch (try w.target(queue.pool.homes.get(.{ .offset = n, .global = @intFromBool(op == .global_addr) }) orelse return error.InvalidRecord)) {
+                .str_ptr, .global_addr => if (op == .str_ptr and w.tables.contains(n))
+                    .{ .need = w.tables.get(n).? }
+                else switch (try w.target(queue.pool.homes.get(.{
+                    .offset = n,
+                    .global = @intFromBool(op == .global_addr),
+                }) orelse return error.InvalidRecord)) {
                     .datum => |at| .{ .datum = at },
                     .need => |at| .{ .need = at },
                     .function, .table => return error.InvalidRecord,
@@ -820,7 +917,18 @@ const Writer = struct {
             way.calls = try w.targets(way.calls);
             way.passes = try w.a.dupe(choice.Pass, way.passes);
         }
-        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = try w.targets(own.edges), .pure = try w.targets(own.pure), .passes = try w.a.dupe(choice.Pass, own.function.passes), .ways = ways, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
+        return .{
+            .needs = w.needs.items,
+            .function = f,
+            .sites = sites.items,
+            .data = w.data.items,
+            .calls = try w.targets(own.edges),
+            .pure = try w.targets(own.pure),
+            .passes = try w.a.dupe(choice.Pass, own.function.passes),
+            .ways = ways,
+            .effects = own.bits,
+            .made = queue.made.contains(queue.jobs.items[id].key),
+        };
     }
 };
 
@@ -841,7 +949,9 @@ fn reaches(global: *const ty.Global, x: anytype) bool {
             inline else => |y| return reaches(global, y),
         },
         .@"struct" => |s| {
-            if (s.layout != .@"packed") inline for (comptime std.meta.fieldNames(V)) |name| if (!reaches(global, @field(x, name))) return false;
+            if (s.layout != .@"packed") {
+                inline for (comptime meta.fieldNames(V)) |name| if (!reaches(global, @field(x, name))) return false;
+            }
             return true;
         },
         .array => {
@@ -875,14 +985,23 @@ pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
 pub fn deep(x: anytype, y: @TypeOf(x)) bool {
     const V = @TypeOf(x);
     if (V == ssa.Function) {
-        inline for (comptime std.meta.fieldNames(V)) |name| if (comptime !std.mem.eql(u8, name, "insts") and !std.mem.eql(u8, name, "blocks") and !std.mem.eql(u8, name, "block_preds") and !std.mem.eql(u8, name, "phi_incomings") and !std.mem.eql(u8, name, "call_args")) {
-            if (!deep(@field(x, name), @field(y, name))) return false;
-        } else if (comptime !std.mem.eql(u8, name, "insts")) {
-            if (!deep(@field(x, name).items, @field(y, name).items)) return false;
-        };
+        inline for (comptime meta.fieldNames(V)) |name| {
+            if (comptime !mem.eql(u8, name, "insts") and
+                !mem.eql(u8, name, "blocks") and
+                !mem.eql(u8, name, "block_preds") and
+                !mem.eql(u8, name, "phi_incomings") and
+                !mem.eql(u8, name, "call_args"))
+            {
+                if (!deep(@field(x, name), @field(y, name))) return false;
+            } else if (comptime !mem.eql(u8, name, "insts")) {
+                if (!deep(@field(x, name).items, @field(y, name).items)) return false;
+            }
+        }
         const p = x.insts.slice();
         const q = y.insts.slice();
-        inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| if (!std.mem.eql(@FieldType(ssa.Inst, @tagName(field)), p.items(field), q.items(field))) return false;
+        inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| {
+            if (!mem.eql(@FieldType(ssa.Inst, @tagName(field)), p.items(field), q.items(field))) return false;
+        }
         return true;
     }
     switch (@typeInfo(V)) {
@@ -893,14 +1012,14 @@ pub fn deep(x: anytype, y: @TypeOf(x)) bool {
         } else return x == y or deep(x.*, y.*),
         .optional => return if (x) |m| if (y) |n| deep(m, n) else false else y == null,
         .@"union" => {
-            if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+            if (meta.activeTag(x) != meta.activeTag(y)) return false;
             switch (x) {
                 inline else => |m, tag| return deep(m, @field(y, @tagName(tag))),
             }
         },
         .@"struct" => |s| {
             if (s.layout == .@"packed") return x == y;
-            inline for (comptime std.meta.fieldNames(V)) |name| if (!deep(@field(x, name), @field(y, name))) return false;
+            inline for (comptime meta.fieldNames(V)) |name| if (!deep(@field(x, name), @field(y, name))) return false;
             return true;
         },
         .array => {
@@ -937,9 +1056,11 @@ fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
         .@"struct" => |s| {
             if (s.layout == .@"packed") return x;
             var own: V = x;
-            inline for (comptime std.meta.fieldNames(V)) |name| if (comptime @typeInfo(@FieldType(V, name)) != .error_set) {
-                @field(own, name) = try copy(a, @field(x, name));
-            };
+            inline for (comptime meta.fieldNames(V)) |name| {
+                if (comptime @typeInfo(@FieldType(V, name)) != .error_set) {
+                    @field(own, name) = try copy(a, @field(x, name));
+                }
+            }
             return own;
         },
         .array => {

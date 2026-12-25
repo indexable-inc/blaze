@@ -6,8 +6,25 @@ const check = @import("regalloc_check.zig");
 const x86 = @import("x86_64.zig");
 const arm = @import("aarch64.zig");
 const Step = check.Step;
+const regalloc_decode = @import("aarch64/regalloc_decode.zig");
+const debug = std.debug;
+const enums = std.enums;
+const heap = std.heap;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
 
-const Plant = enum { drop_move, drop_reload, drop_spill, exchange_operands, exchange_sources, reuse_slot, forget_clobber, unsaved_register, wrong_edge, wrong_landing };
+const Plant = enum {
+    drop_move,
+    drop_reload,
+    drop_spill,
+    exchange_operands,
+    exchange_sources,
+    reuse_slot,
+    forget_clobber,
+    unsaved_register,
+    wrong_edge,
+    wrong_landing,
+};
 
 /// The decoded function with one fault in it.
 fn Faulty(comptime Isa: type) type {
@@ -33,21 +50,29 @@ fn Faulty(comptime Isa: type) type {
 
         fn changed(self: Self, pos: u32, step: Step) Step {
             var s = step;
-            if (std.mem.findScalar(u32, self.dropped, pos) != null) return .{ .kind = .nop, .next = s.next };
-            if (self.exchanged == pos) std.mem.swap(u8, &s.a, &s.b);
-            if (self.crossed) |pair| if (pos == pair[0] or pos == pair[1]) {
-                const other = self.isa.decode(if (pos == pair[0]) pair[1] else pair[0]).?;
-                s.kind = other.kind;
-                s.a = other.a;
-                s.base = other.base;
-                s.disp = other.disp;
-            };
-            if (self.sp_slots) |k| if (s.base == check.SP and s.disp == k[0]) {
-                s.disp = k[1];
-            };
-            if (self.rename) |r| if (pos >= self.from) inline for (.{ "rd", "rd2", "a", "b", "c", "base", "index" }) |name| {
-                if (@field(s, name) == r[0]) @field(s, name) = r[1];
-            };
+            if (mem.findScalar(u32, self.dropped, pos) != null) return .{ .kind = .nop, .next = s.next };
+            if (self.exchanged == pos) mem.swap(u8, &s.a, &s.b);
+            if (self.crossed) |pair| {
+                if (pos == pair[0] or pos == pair[1]) {
+                    const other = self.isa.decode(if (pos == pair[0]) pair[1] else pair[0]).?;
+                    s.kind = other.kind;
+                    s.a = other.a;
+                    s.base = other.base;
+                    s.disp = other.disp;
+                }
+            }
+            if (self.sp_slots) |k| {
+                if (s.base == check.SP and s.disp == k[0]) {
+                    s.disp = k[1];
+                }
+            }
+            if (self.rename) |r| {
+                if (pos >= self.from) {
+                    inline for (.{ "rd", "rd2", "a", "b", "c", "base", "index" }) |name| {
+                        if (@field(s, name) == r[0]) @field(s, name) = r[1];
+                    }
+                }
+            }
             return s;
         }
     };
@@ -56,7 +81,7 @@ fn Faulty(comptime Isa: type) type {
 /// Ten arguments, a pair result, a loop that exchanges two values and more
 /// live values than either ISA has registers. Only subtraction joins them,
 /// so exchanged operands always matter.
-fn busy(a: std.mem.Allocator) !ssa.Module {
+fn busy(a: Allocator) !ssa.Module {
     var m = ssa.Module{};
     errdefer m.deinit(a);
     const types: [10]ssa.IrType = @splat(.u64);
@@ -104,7 +129,7 @@ fn busy(a: std.mem.Allocator) !ssa.Module {
 /// A call of itself with a landing pad. All but the result is live only into the pad, more of it
 /// than there are callee-saved registers. Both blocks compute with what they receive: a value that
 /// is only copied stays in two registers, and a fault that reads the other one is no fault.
-fn cleanup(a: std.mem.Allocator) !ssa.Module {
+fn cleanup(a: Allocator) !ssa.Module {
     var m = ssa.Module{};
     errdefer m.deinit(a);
     const types: [10]ssa.IrType = @splat(.u64);
@@ -138,13 +163,13 @@ fn Planter(comptime decode: type) type {
         const Self = @This();
         const Isa = decode.Decoder;
         witness: decode.Witness = .{ .see = see },
-        a: std.mem.Allocator,
-        tried: std.enums.EnumArray(Plant, u32) = .initFill(0),
+        a: Allocator,
+        tried: enums.EnumArray(Plant, u32) = .initFill(0),
         missed: u32 = 0,
 
         fn see(w: *decode.Witness, in: check.Input, isa: Isa) void {
             const self: *Self = @fieldParentPtr("witness", w);
-            self.all(in, isa) catch |err| std.debug.panic("planting failed: {t}", .{err});
+            self.all(in, isa) catch |err| debug.panic("planting failed: {t}", .{err});
         }
 
         fn framed(in: check.Input, s: Step) bool {
@@ -156,7 +181,14 @@ fn Planter(comptime decode: type) type {
             var fault: check.Fault = .{};
             if (check.For(Faulty(Isa)).run(self.a, in, isa, &fault)) |_| {
                 self.missed += 1;
-                std.debug.print("missed {t}: {any} {any} {any} {any} {any}\n", .{ kind, isa.dropped, isa.exchanged, isa.crossed, isa.sp_slots, isa.rename });
+                debug.print("missed {t}: {any} {any} {any} {any} {any}\n", .{
+                    kind,
+                    isa.dropped,
+                    isa.exchanged,
+                    isa.crossed,
+                    isa.sp_slots,
+                    isa.rename,
+                });
             } else |err| if (err != error.WrongAllocation) return err;
         }
 
@@ -181,12 +213,18 @@ fn Planter(comptime decode: type) type {
                 if (s.kind == .op and (s.order == .arith or s.order == .compare) and s.b != check.NO and s.a != s.b)
                     try self.plant(.exchange_operands, in, .{ .isa = isa, .exchanged = pos });
                 if (s.kind == .move or (s.kind == .load and s.rd2 == check.NO and frame)) {
-                    if (last) |l| if (l[0] >= in.starts[0]) try self.plant(.exchange_sources, in, .{ .isa = isa, .crossed = .{ l[0], pos } });
+                    if (last) |l| {
+                        if (l[0] >= in.starts[0]) {
+                            try self.plant(.exchange_sources, in, .{ .isa = isa, .crossed = .{ l[0], pos } });
+                        }
+                    }
                     last = .{ pos, s };
                 } else last = null;
-                if (s.kind == .store and pos < in.starts[0]) for ([_]u8{ s.a, s.b }) |r| {
-                    if (r < 64 and in.abi.preserved >> @intCast(r) & 1 != 0) try saves.put(a, r, {});
-                };
+                if (s.kind == .store and pos < in.starts[0]) {
+                    for ([_]u8{ s.a, s.b }) |r| {
+                        if (r < 64 and in.abi.preserved >> @intCast(r) & 1 != 0) try saves.put(a, r, {});
+                    }
+                }
                 pos = s.next;
             }
             for (saves.keys()) |r| {
@@ -194,7 +232,8 @@ fn Planter(comptime decode: type) type {
                 pos = 0;
                 while (pos < in.end) {
                     const s = isa.decode(pos).?;
-                    if (framed(in, s) and (if (pos < in.starts[0]) s.a == r or s.b == r else s.rd == r or s.rd2 == r) and
+                    if (framed(in, s) and
+                        (if (pos < in.starts[0]) s.a == r or s.b == r else s.rd == r or s.rd2 == r) and
                         (pos < in.starts[0] or pos >= in.marks[in.marks.len - 1].pos)) try dropped.append(a, pos);
                     pos = s.next;
                 }
@@ -206,27 +245,35 @@ fn Planter(comptime decode: type) type {
             var clobbered: u8 = 9;
             while (lost >> @intCast(clobbered) & 1 == 0) clobbered += 1;
             var homes: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
-            for (in.locs) |loc| if (loc.tag == .reg and in.abi.preserved >> @intCast(loc.val) & 1 != 0) try homes.put(a, loc.val, {});
+            for (in.locs) |loc| {
+                if (loc.tag == .reg and in.abi.preserved >> @intCast(loc.val) & 1 != 0) try homes.put(a, loc.val, {});
+            }
             for (homes.keys()) |r| {
                 const locs = try a.dupe(@TypeOf(in.locs[0]), in.locs);
-                for (locs) |*loc| if (loc.tag == .reg and loc.val == r) {
-                    loc.val = clobbered;
-                };
+                for (locs) |*loc| {
+                    if (loc.tag == .reg and loc.val == r) {
+                        loc.val = clobbered;
+                    }
+                }
                 var bad = in;
                 bad.locs = locs;
                 try self.plant(.forget_clobber, bad, .{ .isa = isa, .rename = .{ @intCast(r), clobbered } });
             }
             var spills: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
             for (in.locs) |loc| if (loc.tag == .spill) try spills.put(a, loc.val, {});
-            if (spills.count() != 0) for (spills.keys()[1..], spills.keys()[0 .. spills.count() - 1]) |x, y| {
-                const locs = try a.dupe(@TypeOf(in.locs[0]), in.locs);
-                for (locs) |*loc| if (loc.tag == .spill and loc.val == x) {
-                    loc.val = y;
-                };
-                var bad = in;
-                bad.locs = locs;
-                try self.plant(.reuse_slot, bad, .{ .isa = isa, .sp_slots = .{ x, y } });
-            };
+            if (spills.count() != 0) {
+                for (spills.keys()[1..], spills.keys()[0 .. spills.count() - 1]) |x, y| {
+                    const locs = try a.dupe(@TypeOf(in.locs[0]), in.locs);
+                    for (locs) |*loc| {
+                        if (loc.tag == .spill and loc.val == x) {
+                            loc.val = y;
+                        }
+                    }
+                    var bad = in;
+                    bad.locs = locs;
+                    try self.plant(.reuse_slot, bad, .{ .isa = isa, .sp_slots = .{ x, y } });
+                }
+            }
             for (in.jumps, 0..) |j, k| {
                 const jumps = try a.dupe(check.Jump, in.jumps);
                 jumps[k].target = (j.target + 1) % @as(u32, @intCast(in.starts.len));
@@ -238,7 +285,10 @@ fn Planter(comptime decode: type) type {
                 var bad = in;
                 bad.landings = in.landings[0..k];
                 try self.plant(.wrong_landing, bad, plain);
-                for ([_]check.Landing{ .{ .returns = isa.decode(l.returns).?.next, .pad = l.pad, .catches = l.catches }, .{ .returns = l.returns, .pad = in.starts[0], .catches = l.catches } }) |wrong| {
+                for ([_]check.Landing{
+                    .{ .returns = isa.decode(l.returns).?.next, .pad = l.pad, .catches = l.catches },
+                    .{ .returns = l.returns, .pad = in.starts[0], .catches = l.catches },
+                }) |wrong| {
                     const landings = try a.dupe(check.Landing, in.landings);
                     landings[k] = wrong;
                     bad.landings = landings;
@@ -283,7 +333,7 @@ test "a call that leaves an argument or takes a result in another register than 
 }
 
 test "planted allocation faults are all refused" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]bool{ false, true }) |pad| {
@@ -294,7 +344,7 @@ test "planted allocation faults are all refused" {
 }
 
 /// A loop over more vectors than calls leave registers for. Then it returns, or gives its place to itself with `become`.
-fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
+fn wide(a: Allocator, become: bool) !ssa.Module {
     // Keep all saved registers busy even when the exit shares the backedge values.
     const count = 32;
     var m = ssa.Module{};
@@ -329,10 +379,10 @@ fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
 }
 
 test "a vector register that the caller wants back and does not get is refused, at a return and at a tail call" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const decode = @import("aarch64/regalloc_decode.zig");
+    const decode = regalloc_decode;
     for ([_]bool{ false, true }) |become| {
         const m = try wide(a, become);
         var planter = Planter(decode){ .a = a };
@@ -346,9 +396,12 @@ test "a vector register that the caller wants back and does not get is refused, 
     }
 }
 
-fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
-    inline for (.{ @import("aarch64/regalloc_decode.zig"), @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
-        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_windows };
+fn plantAll(a: Allocator, m: *const ssa.Module, pad: bool) !void {
+    inline for (.{ regalloc_decode, @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
+        const modes = if (isa == 0)
+            .{arm.CodegenMode.native}
+        else
+            .{ x86.CodegenMode.native, x86.CodegenMode.native_windows };
         inline for (modes) |mode| {
             var planter = Planter(decode){ .a = a };
             decode.witness = &planter.witness;
@@ -358,9 +411,9 @@ fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
                 var out = try compiled;
                 out.deinit(a);
             }
-            for (std.enums.values(Plant)) |kind| {
+            for (enums.values(Plant)) |kind| {
                 if (kind == @as(Plant, if (pad) .wrong_edge else .wrong_landing)) continue;
-                errdefer std.debug.print("{t} {t}: nothing planted\n", .{ mode, kind });
+                errdefer debug.print("{t} {t}: nothing planted\n", .{ mode, kind });
                 try testing.expect(planter.tried.get(kind) != 0);
             }
             try testing.expectEqual(0, planter.missed);
@@ -372,43 +425,52 @@ fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
 const Flipper = struct {
     const proof = @import("aarch64/peephole_check.zig");
     witness: proof.Witness = .{ .see = see },
-    a: std.mem.Allocator,
+    a: Allocator,
     tried: u32 = 0,
     passed: u32 = 0,
     landings: u32 = 0,
 
     fn see(w: *proof.Witness, in: proof.Input) void {
         const self: *Flipper = @fieldParentPtr("witness", w);
-        self.all(in) catch |err| std.debug.panic("flipping failed: {t}", .{err});
+        self.all(in) catch |err| debug.panic("flipping failed: {t}", .{err});
     }
+
     fn all(self: *Flipper, in: proof.Input) !void {
         const words = try self.a.dupe(u32, in.new.words);
         var bad = in;
         bad.new.words = words;
-        for (words, 0..) |word, k| for (0..32) |bit| {
-            words[k] = word ^ @as(u32, 1) << @intCast(bit);
-            defer words[k] = word;
-            self.tried += 1;
-            var fault: proof.Fault = .{};
-            if (proof.run(self.a, bad, &fault)) |_| {
-                if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
-                self.passed += 1;
-                std.debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
-            } else |err| if (err != error.WrongPeephole) return err;
-        };
-        for (in.new.landings, 0..) |l, k| for ([_]check.Landing{ .{ .returns = l.returns + 1, .pad = l.pad, .catches = l.catches }, .{ .returns = l.returns, .pad = l.pad + 1, .catches = l.catches }, .{ .returns = l.returns, .pad = l.pad, .catches = !l.catches } }) |wrong| {
-            const landings = try self.a.dupe(check.Landing, in.new.landings);
-            landings[k] = wrong;
-            bad.new.landings = landings;
-            var fault: proof.Fault = .{};
-            try testing.expectError(error.WrongPeephole, proof.run(self.a, bad, &fault));
-            self.landings += 1;
-        };
+        for (words, 0..) |word, k| {
+            for (0..32) |bit| {
+                words[k] = word ^ @as(u32, 1) << @intCast(bit);
+                defer words[k] = word;
+                self.tried += 1;
+                var fault: proof.Fault = .{};
+                if (proof.run(self.a, bad, &fault)) |_| {
+                    if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
+                    self.passed += 1;
+                    debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
+                } else |err| if (err != error.WrongPeephole) return err;
+            }
+        }
+        for (in.new.landings, 0..) |l, k| {
+            for ([_]check.Landing{
+                .{ .returns = l.returns + 1, .pad = l.pad, .catches = l.catches },
+                .{ .returns = l.returns, .pad = l.pad + 1, .catches = l.catches },
+                .{ .returns = l.returns, .pad = l.pad, .catches = !l.catches },
+            }) |wrong| {
+                const landings = try self.a.dupe(check.Landing, in.new.landings);
+                landings[k] = wrong;
+                bad.new.landings = landings;
+                var fault: proof.Fault = .{};
+                try testing.expectError(error.WrongPeephole, proof.run(self.a, bad, &fault));
+                self.landings += 1;
+            }
+        }
     }
 };
 
 test "every flipped bit after the aarch64 peephole is refused in a busy module" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var m = try busy(testing.allocator);
     defer m.deinit(testing.allocator);
@@ -449,7 +511,7 @@ fn Caller(comptime decode: type) type {
     return struct {
         const Self = @This();
         witness: decode.Witness = .{ .see = see },
-        a: std.mem.Allocator,
+        a: Allocator,
         code: []const u8 = &.{},
         landings: usize = 0,
         lost: u64 = 0,
@@ -457,8 +519,8 @@ fn Caller(comptime decode: type) type {
 
         fn see(w: *decode.Witness, in: check.Input, isa: decode.Decoder) void {
             const self: *Self = @fieldParentPtr("witness", w);
-            const call: u32 = @intCast(std.mem.findScalar(ssa.Op, in.f.insts.items(.op), .call) orelse return);
-            const bytes = if (@hasField(decode.Decoder, "words")) std.mem.sliceAsBytes(isa.words) else isa.code;
+            const call: u32 = @intCast(mem.findScalar(ssa.Op, in.f.insts.items(.op), .call) orelse return);
+            const bytes = if (@hasField(decode.Decoder, "words")) mem.sliceAsBytes(isa.words) else isa.code;
             self.code = self.a.dupe(u8, bytes) catch @panic("out of memory");
             self.landings = in.landings.len;
             self.lost = in.lost(call);
@@ -468,16 +530,16 @@ fn Caller(comptime decode: type) type {
 }
 
 test "a landing pad costs a returning call nothing, and the proof takes every volatile register for lost there" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     // Only a leaf has a summary of the registers it writes, which a call with a pad may not use.
     for ([_]ssa.FnId{ 0, 1 }) |callee| try callForms(arena.allocator(), callee);
 }
 
-fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
+fn callForms(a: Allocator, callee: ssa.FnId) !void {
     const Form = enum { plain, idle_pad, busy_pad };
     var modules: [3]ssa.Module = undefined;
-    for (&modules, std.enums.values(Form)) |*m, form| {
+    for (&modules, enums.values(Form)) |*m, form| {
         m.* = .{};
         var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
         b.switchToBlock(try b.createBlock());
@@ -507,24 +569,34 @@ fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
         try leaf.ret(try leaf.sub(try leaf.param(0), try leaf.param(1)));
         _ = try m.addFunction(a, try leaf.finish());
     }
-    try testing.expectEqualSlices(ssa.Op, &.{ .block, .param, .param, .call, .sub, .ret }, modules[0].functions.items[0].insts.items(.op));
+    try testing.expectEqualSlices(
+        ssa.Op,
+        &.{ .block, .param, .param, .call, .sub, .ret },
+        modules[0].functions.items[0].insts.items(.op),
+    );
 
-    inline for (.{ @import("aarch64/regalloc_decode.zig"), @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
-        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_windows };
+    inline for (.{ regalloc_decode, @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
+        const modes = if (isa == 0)
+            .{arm.CodegenMode.native}
+        else
+            .{ x86.CodegenMode.native, x86.CodegenMode.native_windows };
         inline for (modes) |mode| {
             var seen: [3]Caller(decode) = @splat(.{ .a = a });
-            for (&modules, &seen, std.enums.values(Form)) |*m, *caller, form| {
-                errdefer std.debug.print("{t} {t}\n", .{ mode, form });
+            for (&modules, &seen, enums.values(Form)) |*m, *caller, form| {
+                errdefer debug.print("{t} {t}\n", .{ mode, form });
                 decode.witness = &caller.witness;
                 defer decode.witness = null;
-                const compiled = if (isa == 0) arm.compileModule(a, m, mode, .native()) else x86.compileModule(a, m, mode);
+                const compiled = if (isa == 0)
+                    arm.compileModule(a, m, mode, .native())
+                else
+                    x86.compileModule(a, m, mode);
                 if (form == .plain) _ = try compiled else try testing.expectError(error.NoUnwindTables, compiled);
                 try testing.expectEqual(@intFromBool(form != .plain), caller.landings);
                 if (form != .plain) try testing.expectEqual(caller.volatiles, caller.lost);
             }
             if (isa == 0 and callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
             try testing.expect(seen[0].code.len != 0);
-            if (callee == 0) try testing.expect(std.mem.startsWith(u8, seen[1].code, seen[0].code));
+            if (callee == 0) try testing.expect(mem.startsWith(u8, seen[1].code, seen[0].code));
         }
     }
 }
@@ -548,8 +620,8 @@ test "a reused floating divisor is still the same constant" {
             try b.ret(try b.fsub(left, right));
             _ = try m.addFunction(a, try b.finish());
             // A denominator in the bank must still be refused in the numerator's place.
-            const decode = @import("aarch64/regalloc_decode.zig");
-            var scratch = std.heap.ArenaAllocator.init(a);
+            const decode = regalloc_decode;
+            var scratch = heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             var planter = Planter(decode){ .a = scratch.allocator() };
             decode.witness = &planter.witness;
@@ -633,11 +705,13 @@ test "a phi that nothing reads takes no register from the phis beside it" {
         _ = try m.addFunction(a, try b.finish());
         const f = &m.functions.items[0];
         var unread: usize = 0;
-        for (f.insts.items(.op), 0..) |op, i| if (op == .phi) {
-            for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |user, l, r| {
-                if (user == .sub and (l == i or r == i)) break;
-            } else unread += 1;
-        };
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .phi) {
+                for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |user, l, r| {
+                    if (user == .sub and (l == i or r == i)) break;
+                } else unread += 1;
+            }
+        }
         try testing.expectEqual(3, unread);
         for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
             var out = try x86.compileModule(a, &m, mode);
@@ -679,48 +753,58 @@ test "a word whose halves change places is accepted with and without the pass fo
     const before = passes.left_out;
     defer passes.left_out = before;
     // Without the pass the back end sees two shifts and what joins them.
-    for ([_]bool{ false, true }) |turned| for ([_]u64{ 32, 8 }) |up| for ([_]bool{ false, true }) |left_first| for ([_]bool{ false, true }) |stored| {
-        passes.left_out = before;
-        if (!turned) passes.left_out.insert(.rotations);
-        var m = ssa.Module{};
-        defer m.deinit(a);
-        var b = try ssa.SsaBuilder.init(a, "turned", &.{ .u64, .ptr }, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        try b.sealBlock(0);
-        // The word is of use to nobody else, so its register is free for the result.
-        const x = try b.mul(try b.param(0), try b.constU64(0x0123_4567_89ab_cdef));
-        const counts = [2]u32{ try b.constU64(up), try b.constU64(64 - up) };
-        const first = if (left_first) try b.shl(x, counts[0]) else try b.lsr(x, counts[1]);
-        const second = if (left_first) try b.lsr(x, counts[1]) else try b.shl(x, counts[0]);
-        const whole = try b.bitOr(first, second);
-        if (stored) try b.store64(try b.param(1), whole, 0);
-        try b.ret(if (stored) try b.constU64(0) else try b.reinterpret(try b.fneg(try b.reinterpret(whole, .f64)), .u64));
-        _ = try m.addFunction(a, try b.finish());
+    for ([_]bool{ false, true }) |turned| {
+        for ([_]u64{ 32, 8 }) |up| {
+            for ([_]bool{ false, true }) |left_first| {
+                for ([_]bool{ false, true }) |stored| {
+                    passes.left_out = before;
+                    if (!turned) passes.left_out.insert(.rotations);
+                    var m = ssa.Module{};
+                    defer m.deinit(a);
+                    var b = try ssa.SsaBuilder.init(a, "turned", &.{ .u64, .ptr }, .u64);
+                    defer b.deinit();
+                    b.switchToBlock(try b.createBlock());
+                    try b.sealBlock(0);
+                    // The word is of use to nobody else, so its register is free for the result.
+                    const x = try b.mul(try b.param(0), try b.constU64(0x0123_4567_89ab_cdef));
+                    const counts = [2]u32{ try b.constU64(up), try b.constU64(64 - up) };
+                    const first = if (left_first) try b.shl(x, counts[0]) else try b.lsr(x, counts[1]);
+                    const second = if (left_first) try b.lsr(x, counts[1]) else try b.shl(x, counts[0]);
+                    const whole = try b.bitOr(first, second);
+                    if (stored) try b.store64(try b.param(1), whole, 0);
+                    try b.ret(if (stored)
+                        try b.constU64(0)
+                    else
+                        try b.reinterpret(try b.fneg(try b.reinterpret(whole, .f64)), .u64));
+                    _ = try m.addFunction(a, try b.finish());
 
-        for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
-            var out = try x86.compileModule(a, &m, mode);
-            out.deinit(a);
+                    for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+                        var out = try x86.compileModule(a, &m, mode);
+                        out.deinit(a);
+                    }
+                    var out = try arm.compileModule(a, &m, .native, .native());
+                    out.deinit(a);
+
+                    var code = @import("tests/calling.zig").publish(a, &m) catch |e|
+                        if (e == error.SkipZigTest) continue else return e;
+                    defer code.deinit();
+                    const run = try code.getFn(*const fn (u64, *u64) callconv(.c) u64, 0);
+                    var place: u64 = 0;
+                    const input: u64 = 0x8000_0000_7000_0001;
+                    const want = std.math.rotl(u64, input *% 0x0123_4567_89ab_cdef, up);
+                    const got = run(input, &place);
+                    try testing.expectEqual(if (stored) 0 else want ^ (1 << 63), got);
+                    try testing.expectEqual(if (stored) want else 0, place);
+                }
+            }
         }
-        var out = try arm.compileModule(a, &m, .native, .native());
-        out.deinit(a);
-
-        var code = @import("tests/calling.zig").publish(a, &m) catch |e| if (e == error.SkipZigTest) continue else return e;
-        defer code.deinit();
-        const run = try code.getFn(*const fn (u64, *u64) callconv(.c) u64, 0);
-        var place: u64 = 0;
-        const input: u64 = 0x8000_0000_7000_0001;
-        const want = std.math.rotl(u64, input *% 0x0123_4567_89ab_cdef, up);
-        const got = run(input, &place);
-        try testing.expectEqual(if (stored) 0 else want ^ (1 << 63), got);
-        try testing.expectEqual(if (stored) want else 0, place);
-    };
+    }
 }
 
-/// Hands the check one `extr` of two words, and then a function that turns one word, for which the machine wrote only the
-/// shift. The shift and the whole share a home there and depend on the same word.
+/// Hands the check one `extr` of two words, and then a function that turns one word, for which the machine wrote only
+/// the shift. The shift and the whole share a home there and depend on the same word.
 const Forgotten = struct {
-    const machine = @import("aarch64/regalloc_decode.zig");
+    const machine = regalloc_decode;
     const Shifted = struct {
         isa: machine.Decoder,
         at: u32,
@@ -732,19 +816,19 @@ const Forgotten = struct {
         }
     };
     witness: machine.Witness = .{ .see = see },
-    a: std.mem.Allocator,
+    a: Allocator,
     seen: bool = false,
 
     fn see(w: *machine.Witness, in: check.Input, isa: machine.Decoder) void {
         const self: *Forgotten = @fieldParentPtr("witness", w);
-        self.plant(in, isa) catch |err| std.debug.panic("planting failed: {t}", .{err});
+        self.plant(in, isa) catch |err| debug.panic("planting failed: {t}", .{err});
     }
 
     fn plant(self: *Forgotten, in: check.Input, isa: machine.Decoder) !void {
         const ops = in.f.insts.items(.op);
         const row = struct {
             fn of(all: []const ssa.Op, op: ssa.Op) !u32 {
-                return @intCast(std.mem.findScalar(ssa.Op, all, op) orelse return error.NoSuchRow);
+                return @intCast(mem.findScalar(ssa.Op, all, op) orelse return error.NoSuchRow);
             }
         }.of;
         const shift = try row(ops, .shl);
@@ -768,7 +852,10 @@ const Forgotten = struct {
         var bad = in;
         bad.f = &f;
         bad.locs = locs;
-        try testing.expectError(error.WrongAllocation, check.For(Shifted).run(self.a, bad, .{ .isa = isa, .at = at }, &fault));
+        try testing.expectError(
+            error.WrongAllocation,
+            check.For(Shifted).run(self.a, bad, .{ .isa = isa, .at = at }, &fault),
+        );
         try testing.expect(fault.have.tag == .id);
         try testing.expectEqual(shift, fault.have.val);
         self.seen = true;
@@ -776,31 +863,34 @@ const Forgotten = struct {
 };
 
 test "an indexed stack load from an adjacent field is refused" {
-    const machine = @import("aarch64/regalloc_decode.zig");
+    const machine = regalloc_decode;
     const Probe = struct {
         witness: machine.Witness = .{ .see = see },
-        a: std.mem.Allocator,
+        a: Allocator,
         seen: bool = false,
 
         fn see(w: *machine.Witness, in: check.Input, isa: machine.Decoder) void {
             const self: *@This() = @fieldParentPtr("witness", w);
-            self.plant(in, isa) catch |err| std.debug.panic("checking stack displacement: {t}", .{err});
+            self.plant(in, isa) catch |err| debug.panic("checking stack displacement: {t}", .{err});
         }
 
         fn plant(self: *@This(), in: check.Input, isa: machine.Decoder) !void {
             var fault = check.Fault{};
             try check.For(machine.Decoder).run(self.a, in, isa, &fault);
             var f = try in.f.clone(self.a);
-            const load = std.mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+            const load = mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
             f.insts.items(.rhs)[load] = 8;
             var changed = in;
             changed.f = &f;
-            try testing.expectError(error.WrongAllocation, check.For(machine.Decoder).run(self.a, changed, isa, &fault));
+            try testing.expectError(
+                error.WrongAllocation,
+                check.For(machine.Decoder).run(self.a, changed, isa, &fault),
+            );
             try testing.expect(fault.have.tag == .addr);
             self.seen = true;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m = ssa.Module{};
@@ -820,7 +910,7 @@ test "an indexed stack load from an adjacent field is refused" {
 }
 
 test "a shift that stands where the whole word should be is refused, though both depend on one word" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m = ssa.Module{};
