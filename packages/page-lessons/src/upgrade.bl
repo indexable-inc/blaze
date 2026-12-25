@@ -40,32 +40,59 @@ fn span(text: &str, ch: char) -> usize {
 // The longest version is the initial one. Only its non-space tokens count.
 const FIRST: usize = 58;
 
-/// Keep the longest common subsequence, just as the moving token example
-/// does. Only its length is needed, so one row of scores is enough.
-fn removed(from: usize, to: usize) -> Result<usize, core::fmt::Error> {
-    let mut old = AGES.get(from).ok_or(core::fmt::Error)?.1.trim_start();
-    let new = AGES.get(to).ok_or(core::fmt::Error)?.1.trim_start();
-    let mut scores = [0usize; FIRST];
+/// The position of every surviving token in the previous source. Trace the
+/// longest common subsequence from the start. When both directions work,
+/// discard the earlier old token so repeated punctuation stays deterministic.
+type Match(from: [Option<usize>; FIRST], kept: [bool; FIRST], before: usize, after: usize)
+
+fn split(source: &'static str, words: &mut [&'static str]) -> Result<usize, core::fmt::Error> {
+    let mut text = source.trim_start();
     let mut count = 0;
-    let mut kept = 0;
-    while let Some(ch) = old.chars().next() {
-        let (word, rest) = old.split_at(span(old, ch));
+    while let Some(ch) = text.chars().next() {
+        let (word, rest) = text.split_at(span(text, ch));
+        *words.get_mut(count).ok_or(core::fmt::Error)? = word;
         count += 1;
-        let mut tail = new;
-        let mut diagonal = 0;
-        kept = 0;
-        for score in &mut scores {
-            let Some(c) = tail.chars().next() else { break; };
-            let (candidate, more) = tail.split_at(span(tail, c));
-            kept = if word == candidate { diagonal + 1 } else { kept.max(*score) };
-            diagonal = *score;
-            *score = kept;
-            tail = more.trim_start();
-        }
-        if !tail.is_empty() { return Err(core::fmt::Error); }
-        old = rest.trim_start();
+        text = rest.trim_start();
     }
-    Ok(count - kept)
+    Ok(count)
+}
+
+fn align(old: &'static str, new: &'static str) -> Result<Match, core::fmt::Error> {
+    let mut a = [""; FIRST];
+    let mut b = [""; FIRST];
+    let before = split(old, mut a)?;
+    let after = split(new, mut b)?;
+    let mut length = [[0u8; FIRST + 1]; FIRST + 1];
+    for (i, left) in a.iter().take(before).enumerate().rev() {
+        let (rows, below) = length.split_at_mut(i + 1);
+        let row = rows.last_mut().ok_or(core::fmt::Error)?;
+        let next = below.first().ok_or(core::fmt::Error)?;
+        let mut right = 0;
+        for (j, token) in b.iter().take(after).enumerate().rev() {
+            right = if left == token { next.get(j + 1).ok_or(core::fmt::Error)? + 1 }
+                else { right.max(*next.get(j).ok_or(core::fmt::Error)?) };
+            *row.get_mut(j).ok_or(core::fmt::Error)? = right;
+        }
+    }
+    let mut result = Match { from: [None; FIRST], kept: [false; FIRST], before, after };
+    let (mut i, mut j) = (0, 0);
+    while i < before && j < after && i < FIRST && j < FIRST {
+        if a[i] == b[j] {
+            result.from[j] = Some(i);
+            result.kept[i] = true;
+            i += 1;
+            j += 1;
+        } else if length[i + 1][j] >= length[i][j + 1] { i += 1; }
+        else { j += 1; }
+    }
+    Ok(result)
+}
+
+fn removed(from: usize, to: usize) -> Result<usize, core::fmt::Error> {
+    let old = AGES.get(from).ok_or(core::fmt::Error)?.1;
+    let new = AGES.get(to).ok_or(core::fmt::Error)?.1;
+    let matches = align(old, new)?;
+    Ok(matches.kept.iter().take(matches.before).filter(|&&saved| !saved).count())
 }
 
 fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<usize, core::fmt::Error> {
