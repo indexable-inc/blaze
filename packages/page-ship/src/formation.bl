@@ -356,9 +356,26 @@ fn dismissed_sailors_release_their_jobs_and_walk_to_the_hatch() {
     // Waiting for space at the ratlines leaves thirteen sailors in transit.
     assert_eq!(crew.hands[4..].iter().filter(|q| !q.away).count(),13);
     assert_eq!(frame.count,325);
-    for _ in 151..600 { crew.step(dt,4,18.0,gale,0.0,0.0); }
+    let mut approach = [[None;5];40];
+    for tick in 151..600 {
+        crew.step(dt,4,18.0,gale,0.0,0.0);
+        if tick>=479 && tick%30==29 {
+            for (log,q) in approach.iter_mut().zip(crew.hands.iter()) {
+                if let Some(entry) = log.get_mut((tick-479)/30) {
+                    *entry = Some((q.path.n,q.path.left,q.path.at,q.offset,q.path.speed,q.queued));
+                }
+            }
+        }
+    }
     frame.update(crew,dt,0.0,up,1.32);
-    assert_eq!(frame.count,78);
+    let mut visible = [None;40];
+    for ((row,q),log) in visible.iter_mut().zip(crew.hands.iter()).zip(approach) {
+        if !q.hidden && !q.away {
+            let next = q.path.next().map(|leg| (leg.mode,leg.n,leg.point()));
+            *row = Some((q.slot,next,log));
+        }
+    }
+    assert_eq!(frame.count,78,"visible by index (job,next,final five one-second samples of node,legs,at,offset,speed,wait) {visible:?}");
     assert!(frame.station(4).is_none());
     crew.step(dt,24,18.0,gale,0.0,0.0);
     frame.update(crew,dt,0.0,up,1.32);
