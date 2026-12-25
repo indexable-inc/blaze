@@ -186,7 +186,9 @@ fn fall(spot:usize) -> Line {
     // Project the free fall from its own yard lead through the reach
     // of the crew to a waist-high pin. A common deck offset lets the
     // steepest diagonal cut through the next sailor's shoulder.
-    let free = centre+front*0.016-outside*0.044;
+    // Keep the top of the pin outside the forward thigh. A small
+    // diagonal take-up keeps even the far palm within reach.
+    let free = centre+front*0.008-outside*0.008;
     let tail = free+(free-yard)*(0.40/(yard.z-free.z));
     Line { socket:cleat(spot), tail, low, high:yard }
 }
