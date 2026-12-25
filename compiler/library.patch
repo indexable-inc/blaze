@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9501df951cb6641daa29feb6ea3bff3547419ce5
+index 0000000000000000000000000000000000000000..f0380747ed978f3fca28d6886cbca21c479a5114
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+35be270475a2dbdc4c90799717f603f0e251d550915299afd10058f21904c353
++235e0a0e68bf8ac9d2f488e29e52b43fcdbd7bcb994e1dbbd300d0bdc4fbf055
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -4053,10 +4053,10 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
-index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..e18d3c6f303f10cef8a0eca0b442af9a5c70f558 100644
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..37791cd5b24a6a283eb845f243256d8bdd92f09a 100644
 --- a/core/src/str/validations.rs
 +++ b/core/src/str/validations.rs
-@@ -119,28 +119,136 @@ const fn contains_nonascii(x: usize) -> bool {
+@@ -119,28 +119,135 @@ const fn contains_nonascii(x: usize) -> bool {
      (x & NONASCII_MASK) != 0
  }
  
@@ -4126,7 +4126,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..e18d3c6f303f10cef8a0eca0b442af9a
 +    }
 +
 +    let (blocks, _) = v.as_chunks::<64>();
-+    let mut run = 0;
++    let mut mixed_start = 0;
 +    let mut pending = Block::splat(0);
 +    let mut before = Block::splat(0);
 +    let mut at = 0;
@@ -4138,7 +4138,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..e18d3c6f303f10cef8a0eca0b442af9a
 +        if (a | b | c | d | before.saturating_sub(LIMIT)).reduce_max() < 0x80 {
 +            before = Block::splat(0);
 +            at += 1;
-+            run = 0;
++            mixed_start = at;
 +            pending = Block::splat(0);
 +            continue;
 +        }
@@ -4146,10 +4146,9 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..e18d3c6f303f10cef8a0eca0b442af9a
 +        // After eight consecutive mixed blocks, check another 2 KiB in pairs before
 +        // reducing the error bits. The caller resumes at the start of a bad group
 +        // to find the first invalid character. Sparse text keeps the ASCII shortcut.
-+        run += 1;
 +        let mut end = at + 1;
 +        let mut bad = check([a, b, c, d], &mut before, &mut pending);
-+        if run >= 8 && let Some(group) = blocks[end..].first_chunk::<32>() {
++        if end - mixed_start >= 8 && let Some(group) = blocks[end..].first_chunk::<32>() {
 +            for [x, y] in group.as_chunks::<2>().0 {
 +                bad |= check(lanes(x), &mut before, &mut pending);
 +                bad |= check(lanes(y), &mut before, &mut pending);
@@ -4206,7 +4205,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..e18d3c6f303f10cef8a0eca0b442af9a
  
      while index < len {
          let old_offset = index;
-@@ -216,32 +324,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+@@ -216,32 +323,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
              }
              index += 1;
          } else {
