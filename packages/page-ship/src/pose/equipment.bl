@@ -12,11 +12,12 @@ const CONTACT:f64 = 0.59;
 const STROKE:f64 = 0.45;
 
 // Seat a removable belaying stake in the deck fitting while hauling.
-// The socket sits outboard of the forward knee and boot.
+// The bent trailing knee advances during the pull. Lead the socket
+// forward of it and outboard of the other shin, leaving the top fixed.
 fn cleat(spot:usize) -> Vec3 {
     let [x,y,_] = deck::station(spot);
-    let x = x-0.30*y.signum();
-    let y = y+0.24*y.signum();
+    let x = x-0.40*y.signum();
+    let y = y+0.30*y.signum();
     Vec3::new(x,y,crate::planks::waist(x,y)+0.048)
 }
 
@@ -145,7 +146,7 @@ test a_hauler_can_grasp_the_free_fall_and_pull_it_clear_of_both_legs {
                             let (_,_,leg,post) = math::closest_points_segment_segment(
                                 world(part.a),world(part.b),rope.socket,rope.tail);
                             assert!((leg-post).length()>part.r.max(part.s)+0.045,
-                                "post at {spot}, height {height}, phase {phase}");
+                                "post at {spot}, height {height}, phase {phase}, leg {leg:?}, stake {post:?}");
                         }
                     });
                     let lead = rope.pulled(held);
