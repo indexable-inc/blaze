@@ -1,10 +1,165 @@
-//! A fresh copy that only lends out its bytes until it is freed can lend the original bytes instead.
+//! A copy between locals with disjoint lives can use one slot throughout.
+//! A fresh heap copy that only lends out its bytes until it is freed can lend the original bytes instead.
 //! Both heap operations must come from the default allocator. Take no extra stack space, change no
 //! cleanup order and never pass the old address to a call. A recoverable allocation failure stays.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const F = ssa.Function;
 const Id = ssa.ValueId;
+const Block = ssa.BlockId;
+const loops = @import("loop_form.zig");
+const derived = @import("derived.zig");
+
+/// A whole transfer of one stack slot to another. Both addresses start
+/// at zero offset and advance one access width at a time. The unsigned
+/// test is on the next offset. The exact size fits in u32, so it cannot
+/// wrap the u64 counter. The last turn writes the last word and leaves.
+pub const Move = struct {
+    head: Block,
+    exit: Block,
+    source: Id,
+    dest: Id,
+
+    fn slot(f: *const F, access: loops.Access) ?Id {
+        const p = access.place;
+        if (p.len != 1 or p.parts[0].times != 1 or p.at != 0) return null;
+        if (p.turn.by != null or p.turn.at != access.width) return null;
+        const v = p.parts[0].value;
+        const x = f.insts.get(v);
+        if (x.op != .stack_alloc or x.aux != ssa.NONE or x.lhs == 0 or x.lhs % access.width != 0) return null;
+        return v;
+    }
+
+    pub fn whole(f: *const F, form: *const loops.Form) ?Move {
+        if (form.refused != null or form.blocks.len != 1 or form.exits.len != 1 or form.accesses.len != 2) return null;
+        const read = form.accesses[0];
+        const write = form.accesses[1];
+        if (read.write or !write.write or write.width != read.width or f.insts.items(.rhs)[write.inst] != read.inst) return null;
+        const src = slot(f, read) orelse return null;
+        const dst = slot(f, write) orelse return null;
+        const size = f.insts.items(.lhs)[src];
+        if (src == dst or size != f.insts.items(.lhs)[dst] or f.insts.items(.rhs)[src] != f.insts.items(.rhs)[dst]) return null;
+        const exit = form.exits[0];
+        const cmp = f.insts.get(exit.cond);
+        if (!exit.stays or !exit.asks.onlyCount() or cmp.op != .cmp_ult) return null;
+        const next = form.sums.get(cmp.lhs) orelse return null;
+        if (next.len != 0 or next.at != read.width or next.turn.by != null or next.turn.at != read.width) return null;
+        const limit = f.insts.get(cmp.rhs);
+        if (limit.op != .const_u64 or limit.constVal() != size) return null;
+        const block = f.blocks.items[form.head];
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end]) |op| switch (op) {
+            .phi, .copy, .const_u64, .reinterpret, .add, .gep, .cmp_ult, .branch => {},
+            else => if (!derived.accesses(op)) return null,
+        };
+        return .{ .head = form.head, .exit = exit.to, .source = src, .dest = dst };
+    }
+
+    const Life = struct {
+        after: bool = false,
+        source: bool = false,
+        dest: bool = false,
+    };
+
+    // Only the destination may be passed to a call, and only after the
+    // move. Nothing outside the loop can use a value made inside it.
+    fn uses(m: Move, f: *const F, r: *const loops.Reader, from: []const derived.Mask, life: []Life) bool {
+        for (f.blocks.items, 0..) |block, b| {
+            if (b == m.head) continue;
+            for (block.inst_start + 1..block.inst_end) |i| {
+                const x = f.insts.get(i);
+                var mask: derived.Mask = 0;
+                var inputs = f.operands(i);
+                while (inputs.next()) |input| {
+                    if (r.store.home[input.value] == m.head) return false;
+                    mask |= from[input.value];
+                }
+                if (mask == 0) continue;
+                switch (x.op) {
+                    .copy, .reinterpret => continue,
+                    .add, .gep => if (from[x.rhs] == 0) continue,
+                    else => {},
+                }
+                if (mask == 3) return false;
+                if (x.op == .call) {
+                    if (mask == 1 or !r.tree.dominates(m.head, @intCast(b))) return false;
+                } else {
+                    if (!derived.accesses(x.op)) return false;
+                    if (x.op.isStore() and from[x.rhs] != 0) return false;
+                }
+                if (mask == 1) life[b].source = true else life[b].dest = true;
+            }
+        }
+        return true;
+    }
+
+    // No source access or return to the copy is reachable from its exit.
+    // Going backwards from each destination use as far as the copy, there
+    // must be no source access even on a path that bypasses it altogether.
+    fn apart(m: Move, f: *const F, life: []Life, work: []Block) bool {
+        std.debug.assert(work.len == life.len);
+        std.debug.assert(m.exit != m.head);
+        var n: usize = 1;
+        work[0] = m.exit;
+        life[m.exit].after = true;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const b = work[i];
+            if (b == m.head or life[b].source) return false;
+            for (f.terminator(b).edges()) |next| {
+                if (next == ssa.NONE or life[next].after) continue;
+                life[next].after = true;
+                work[n] = next;
+                n += 1;
+            }
+        }
+        n = 0;
+        for (life, 0..) |l, b| if (l.dest) {
+            work[n] = @intCast(b);
+            n += 1;
+        };
+        i = 0;
+        while (i < n) : (i += 1) {
+            const b = work[i];
+            if (life[b].source) return false;
+            for (f.predsOf(b)) |prev| {
+                if (prev == m.head or life[prev].dest) continue;
+                life[prev].dest = true;
+                work[n] = prev;
+                n += 1;
+            }
+        }
+        return true;
+    }
+
+    // Recompute aliases after each success, including the newly shared
+    // slot. Dropping a self edge changes neither dominance nor block homes.
+    pub fn apply(a: std.mem.Allocator, f: *F, r: *const loops.Reader, moves: []const Move) !bool {
+        const from = try a.alloc(derived.Mask, f.insts.len);
+        const life = try a.alloc(Life, f.blocks.items.len);
+        const work = try a.alloc(Block, f.blocks.items.len);
+        var changed = false;
+        for (moves) |m| {
+            if (f.insts.items(.op)[m.source] != .stack_alloc or f.insts.items(.op)[m.dest] != .stack_alloc) continue;
+            @memset(from, 0);
+            from[m.source] = 1;
+            from[m.dest] = 2;
+            derived.spread(f, null, from);
+            @memset(life, .{});
+            if (!m.uses(f, r, from, life) or !m.apart(f, life, work)) continue;
+            const first = @min(m.source, m.dest);
+            const second = @max(m.source, m.dest);
+            if (!r.tree.dominates(r.store.home[first], r.store.home[second])) continue;
+            std.debug.assert(first < second);
+            std.debug.assert(from[first] != from[second]);
+            f.insts.set(second, .{ .op = .copy, .ty = .ptr, .lhs = first });
+            const block = f.blocks.items[m.head];
+            for (block.inst_start + 1..block.inst_end - 1) |i| f.insts.set(i, .{ .op = .nop, .ty = .void });
+            f.insts.set(block.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = m.exit });
+            changed = true;
+        }
+        return changed;
+    }
+};
 
 fn heap(f: *const F, i: Id, role: ssa.SystemHeap) bool {
     const x = f.insts.get(i);

@@ -100,17 +100,29 @@ pub fn candidate(f: *const F) bool {
 /// The code is for a CPU with vector registers.
 pub fn run(a: A, f: *F, scratch: A) !bool {
     if (!candidate(f)) return false;
+    const result = try arrange(a, f, scratch, runs(.temporary));
+    // A stack address may have changed. Read the remaining loops afresh
+    // before relying on any previously distinct addresses being apart.
+    if (result == .moved) _ = try arrange(a, f, scratch, false);
+    return result != .same;
+}
+
+const Result = enum { same, moved, grouped };
+
+fn arrange(a: A, f: *F, scratch: A, move: bool) !Result {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const s = arena.allocator();
     // What the values are is asked last, as it costs the most.
-    const r = try Reader.look(s, f, &.{}) orelse return false;
+    const r = try Reader.look(s, f, &.{}) orelse return .same;
     const heads = try r.heads();
     var learned = false;
     var drafts: std.ArrayList(*Draft) = .empty;
     var words: std.ArrayList(Word) = .empty;
     const Fields = @import("field_pairs.zig").Draft;
     var fields: std.ArrayList(Fields) = .empty;
+    const Move = @import("temporary.zig").Move;
+    var moves: std.ArrayList(Move) = .empty;
     for (heads) |head| {
         if (!r.plain(head)) {
             if (runs(.loop_lanes)) {
@@ -124,6 +136,9 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         }
         const form = try s.create(Form);
         form.* = try r.form(head);
+        if (move and moves.items.len < cost.stack_moves) {
+            if (Move.whole(f, form)) |item| try moves.append(s, item);
+        }
         const d = draft(s, r, form) catch |err| switch (err) {
             error.No => {
                 if (runs(.loop_lanes)) {
@@ -138,6 +153,10 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         try drafts.append(s, d);
     }
     // Only now, as each draft was written about the function as it is.
+    if (moves.items.len != 0 and try Move.apply(s, f, r, moves.items)) {
+        try @import("cfg.zig").rebuildPreds(a, f);
+        return .moved;
+    }
     for (drafts.items) |d| try d.commit(a, f);
     if (drafts.items.len != 0) try @import("cfg.zig").rebuildPreds(a, f);
     if (words.items.len != 0 or fields.items.len != 0) {
@@ -146,7 +165,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         for (fields.items) |p| try p.carry(a, f, &plan);
         _ = try plan.commit(a, f);
     }
-    return drafts.items.len != 0 or words.items.len != 0 or fields.items.len != 0;
+    return if (drafts.items.len != 0 or words.items.len != 0 or fields.items.len != 0) .grouped else .same;
 }
 
 const Rewrite = @import("rewrite.zig");
