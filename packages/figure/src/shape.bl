@@ -361,7 +361,7 @@ impl<F:FnMut(Part)> Model<F> {
         let (sn,cs) = math::sin_cos(z.lean);
         let spine = |d:f64| Vec3::new(sn*d,0.0,z.hip+cs*d);
         let front = Vec3::new(cs,0.0,-sn);
-        let sh = spine(0.44);
+        let sh = spine(crate::SHOULDER_HEIGHT);
         let neck = spine(0.50);
         let [head,look,ear,crown] = z.skull(neck);
         let nape = head-look*0.019-crown*0.045;

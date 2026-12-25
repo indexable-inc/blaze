@@ -16,6 +16,8 @@ pub use hair::{Groom,HairPose};
 pub type Color = [f64;3];
 /// Standing height in metres of the reference skeleton without a hat.
 pub const HEIGHT: f64 = 1.66;
+/// Distance from the pelvis to the shoulder line along the reference spine.
+pub const SHOULDER_HEIGHT: f64 = 0.44;
 pub const BASE: usize = 19;
 // Basic body, coat, close-up parts, the fullest hairstyle and tailoring.
 pub const MAX_PARTS: usize = BASE+2+28+hair::MAX+shape::TAILORING;
@@ -33,6 +35,9 @@ impl Default for Proportions {
 impl Proportions {
     /// Half the distance between shoulder pivots in reference metres.
     pub fn shoulder(self) -> f64 { 0.203*self.shoulders }
+
+    /// Longest shoulder-to-palm reach in reference metres with the elbow bent.
+    pub fn reach(self) -> f64 { 0.633*self.arms }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]
