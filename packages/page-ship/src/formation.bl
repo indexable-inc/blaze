@@ -6,18 +6,25 @@ use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 mod clearance;
 
 #[derive(Clone,Copy)]
-type Station(at:[f32;3], palms:[math::Vec3;2], loaded:[bool;2], first:usize, end:usize)
+type Station(at:[f32;3], palms:[[f32;3];2], loaded:[bool;2], first:usize, end:usize)
 
 impl Station {
+    // Store exactly the anchors sent to the GPU. Solve the next reach
+    // in double precision after reading them back.
+    fn anchors(self) -> [math::Vec3;2] {
+        self.palms.map(|p|math::Vec3::from_array(p.map(|v|v as f64)))
+    }
+
     // The sailor may have turned or stepped sideways since the last
     // solve. Start each reach at the actual palm in the new body frame.
     fn reach(self, mut pose:Pose, rig:Rig, q:crate::watch::Sailor, dt:f64) {
         if dt<=0.0 { return; }
         if q.path.left==0 && (matches!(q.slot,0|13|crate::watch::PUMP) || q.responding) { return; }
         let travel = 5.0*dt/rig.size;
+        let palms = self.anchors();
         for j in 0..2 {
             if self.loaded[j] && pose.held>0.0 && pose.frame.tangent[j]!=math::Vec3::ZERO { continue; }
-            let from = rig.local_offset(self.palms[j]-rig.origin);
+            let from = rig.local_offset(palms[j]-rig.origin);
             let step = pose.frame.hands[j]-from;
             let distance = step.length();
             if distance>travel {
@@ -144,7 +151,7 @@ impl Formation {
     /// Water leaves the assigned sailor's two hands, in ship coordinates.
     pub fn nozzle(self, index:usize) -> Option<[f32;3]> {
         let station = self.station(index)?;
-        let [a,b] = station.palms;
+        let [a,b] = station.anchors();
         Some(((a+b)*0.5).to_array().map(|v|v as f32))
     }
 
@@ -223,7 +230,8 @@ impl Formation {
                     hair = lock.move_with(pose,rig,self.motion,self.air,dt);
                 }
             }
-            let palms = rig.draw(mut self.instances[first..],hand,pose,hair);
+            let solved = rig.draw(mut self.instances[first..],hand,pose,hair);
+            let palms = solved.map(|p|p.to_array().map(|v|v as f32));
             let loaded = pose.tangent.map(|t|t!=math::Vec3::ZERO);
             self.count += rig.count;
             let at = rig.origin.to_array().map(|v| v as f32);
@@ -254,8 +262,10 @@ fn turning_into_and_out_of_deck_work_starts_at_the_last_solved_palm() {
         frame.update(crew,dt,0.0,up,if walking { 1.0 } else { 1.32 });
         let Some(last) = old else { continue; };
         let now = frame.station(0).unwrap();
+        let after = now.anchors();
+        let before = last.anchors();
         for j in 0..2 {
-            let step = (now.palms[j]-last.palms[j]).length();
+            let step = (after[j]-before[j]).length();
             assert!(step<0.40,"tick {tick}, hand {j}, step {step}");
         }
     }
@@ -389,7 +399,8 @@ fn close_view_keeps_its_subject_and_bounds_the_instance_buffer() {
         assert!(frame.stations.iter().flatten().filter(|p|p.end-p.first>SHORT).count() <= NEAR);
         assert!(frame.count<=MAX);
     }
-    assert!(core::mem::size_of::<Formation>()<128*1024);
+    let bytes = core::mem::size_of::<Formation>();
+    assert!(bytes<128*1024,"Formation needs {bytes} bytes");
 }
 
 #[test]
