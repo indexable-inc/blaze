@@ -322,12 +322,44 @@ pub(crate) fn checked_sccs<'s>(
     Some(LinearGuard::new(order, move |order: SccOrder| order.drop_with(scratch)))
 }
 
-/// Internal `Bodies` overlay that serves the module's latest optimized `Func`s for intra-module
-/// callees while transitively resolving `ImportedRef`s added in earlier SCC passes and forwarding
-/// external bodies, targets, data, and source positions to `external`.
-struct ModuleBodies<'a, A: Allocator> {
+/// The bodies of one module by index, as they are now, with the refs that inlining added to each.
+trait LocalBodies {
+    fn view(&self, idx: usize) -> Option<View<'_>>;
+    fn imports(&self, idx: usize) -> Option<&[ImportedRef]>;
+}
+
+/// A module while its SCCs are optimized: the imports of a body stand beside it.
+struct ModuleTable<'a, A: Allocator> {
     bodies: &'a [ModuleBody<A>],
     imports: &'a [Vec<ImportedRef, A>],
+}
+
+impl<A: Allocator> LocalBodies for ModuleTable<'_, A> {
+    fn view(&self, idx: usize) -> Option<View<'_>> {
+        self.bodies.get(idx).map(|body| body.func.view())
+    }
+
+    fn imports(&self, idx: usize) -> Option<&[ImportedRef]> {
+        self.imports.get(idx).map(|imports| imports.as_slice())
+    }
+}
+
+/// An optimized module, so that a pass after inlining (like [`eliminate_self_tail_calls`])
+/// resolves the self-calls that inlining exposed.
+impl<A: Allocator> LocalBodies for &[OptimizedBody<A>] {
+    fn view(&self, idx: usize) -> Option<View<'_>> {
+        self.get(idx).map(|body| body.func.view())
+    }
+
+    fn imports(&self, idx: usize) -> Option<&[ImportedRef]> {
+        self.get(idx).map(|body| body.imported_refs.as_slice())
+    }
+}
+
+/// `Bodies` that serves a module's latest `Func`s for the callees inside it, follows the
+/// `ImportedRef`s that earlier passes added, and asks `external` for everything else.
+struct Overlay<'a, L, A: Allocator> {
+    local: L,
     id_to_index: &'a Map<BodyId, usize, FixedState, A>,
     external: &'a dyn Bodies,
 }
@@ -339,7 +371,11 @@ fn lookup_import(imports: &[ImportedRef], reference: RefId) -> Option<&ImportedR
     }
 }
 
-impl<A: Allocator> ModuleBodies<'_, A> {
+impl<L: LocalBodies, A: Allocator> Overlay<'_, L, A> {
+    fn local(&self, id: BodyId) -> Option<View<'_>> {
+        self.local.view(*self.id_to_index.get(&id)?)
+    }
+
     fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
         for _ in 0..32 {
             if reference == ImportedRef::DIRECT_BODY_REF {
@@ -348,7 +384,7 @@ impl<A: Allocator> ModuleBodies<'_, A> {
             let Some(&idx) = self.id_to_index.get(&from) else {
                 break;
             };
-            let Some(body_imports) = self.imports.get(idx) else {
+            let Some(body_imports) = self.local.imports(idx) else {
                 break;
             };
             let Some(imp) = lookup_import(body_imports, reference) else {
@@ -361,26 +397,19 @@ impl<A: Allocator> ModuleBodies<'_, A> {
     }
 }
 
-impl<A: Allocator> Bodies for ModuleBodies<'_, A> {
+impl<L: LocalBodies, A: Allocator> Bodies for Overlay<'_, L, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         if orig_ref == ImportedRef::DIRECT_BODY_REF {
-            if let Some(body) = self.id_to_index.get(&orig_from).and_then(|&idx| self.bodies.get(idx)) {
-                return Some((orig_from, body.func.view()));
-            }
-            return self.external.body(orig_from).map(|v| (orig_from, v));
+            return self.body(orig_from).map(|view| (orig_from, view));
         }
         if let Some((callee_id, ext_view)) = self.external.callee(orig_from, orig_ref) {
-            if let Some(body) = self.id_to_index.get(&callee_id).and_then(|&idx| self.bodies.get(idx)) {
-                return Some((callee_id, body.func.view()));
-            }
-            return Some((callee_id, ext_view));
+            return Some((callee_id, self.local(callee_id).unwrap_or(ext_view)));
         }
         let Target::Func(callee_id) = self.external.target(orig_from, orig_ref)? else {
             return None;
         };
-        let &idx = self.id_to_index.get(&callee_id)?;
-        Some((callee_id, self.bodies.get(idx)?.func.view()))
+        Some((callee_id, self.local(callee_id)?))
     }
 
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
@@ -396,10 +425,7 @@ impl<A: Allocator> Bodies for ModuleBodies<'_, A> {
     }
 
     fn body(&self, id: BodyId) -> Option<View<'_>> {
-        if let Some(&idx) = self.id_to_index.get(&id) {
-            return self.bodies.get(idx).map(|b| b.func.view());
-        }
-        self.external.body(id)
+        self.local(id).or_else(|| self.external.body(id))
     }
 
     fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
@@ -1131,9 +1157,8 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                     } else {
                         policy
                     };
-                    let overlay = ModuleBodies {
-                        bodies: module,
-                        imports: &imports,
+                    let overlay = Overlay {
+                        local: ModuleTable { bodies: module, imports: &imports },
                         id_to_index: &id_to_index,
                         external,
                     };
@@ -1183,9 +1208,8 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             }
 
             let tce = if let Some(mb) = module.get(idx).filter(|mb| has_call_or_tailcall(mb.func.view())) {
-                let overlay = ModuleBodies {
-                    bodies: module,
-                    imports: &imports,
+                let overlay = Overlay {
+                    local: ModuleTable { bodies: module, imports: &imports },
                     id_to_index: &id_to_index,
                     external,
                 };
@@ -1219,9 +1243,8 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 };
                 if final_summary.escape_mask != 0 && has_direct_call_like(final_view) {
                     let my_scc = node_scc.get(idx).copied().unwrap_or(0);
-                    let overlay = ModuleBodies {
-                        bodies: module,
-                        imports: &imports,
+                    let overlay = Overlay {
+                        local: ModuleTable { bodies: module, imports: &imports },
                         id_to_index: &id_to_index,
                         external,
                     };
@@ -1310,9 +1333,8 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                     capacity: None,
                 });
                 let inlined = {
-                    let overlay = ModuleBodies {
-                        bodies: module,
-                        imports: &imports,
+                    let overlay = Overlay {
+                        local: ModuleTable { bodies: module, imports: &imports },
                         id_to_index: &id_to_index,
                         external,
                     };
@@ -3522,83 +3544,6 @@ pub fn eliminate_self_tail_calls<A: Allocator + Copy>(
     }
 }
 
-/// Internal `Bodies` overlay over [`OptimizedBody`]s that resolves transitive `ImportedRef` chains
-/// created during bottom-up inlining so post-inline passes (like [`eliminate_self_tail_calls`])
-/// resolve self-calls exposed by inlining.
-struct OptimizedBodies<'a, A: Allocator> {
-    bodies: &'a [OptimizedBody<A>],
-    id_to_index: &'a Map<BodyId, usize, FixedState, A>,
-    external: &'a dyn Bodies,
-}
-
-impl<A: Allocator> OptimizedBodies<'_, A> {
-    fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
-        for _ in 0..32 {
-            if reference == ImportedRef::DIRECT_BODY_REF {
-                break;
-            }
-            let Some(&idx) = self.id_to_index.get(&from) else {
-                break;
-            };
-            let Some(ob) = self.bodies.get(idx) else {
-                break;
-            };
-            let Some(imp) = lookup_import(&ob.imported_refs, reference) else {
-                break;
-            };
-            from = imp.source_body;
-            reference = imp.source_ref;
-        }
-        (from, reference)
-    }
-}
-
-impl<A: Allocator> Bodies for OptimizedBodies<'_, A> {
-    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-        let (orig_from, orig_ref) = self.resolve_origin(from, reference);
-        if orig_ref == ImportedRef::DIRECT_BODY_REF {
-            if let Some(body) = self.id_to_index.get(&orig_from).and_then(|&idx| self.bodies.get(idx)) {
-                return Some((orig_from, body.func.view()));
-            }
-            return self.external.body(orig_from).map(|v| (orig_from, v));
-        }
-        if let Some((callee_id, ext_view)) = self.external.callee(orig_from, orig_ref) {
-            if let Some(body) = self.id_to_index.get(&callee_id).and_then(|&idx| self.bodies.get(idx)) {
-                return Some((callee_id, body.func.view()));
-            }
-            return Some((callee_id, ext_view));
-        }
-        let Target::Func(callee_id) = self.external.target(orig_from, orig_ref)? else {
-            return None;
-        };
-        let &idx = self.id_to_index.get(&callee_id)?;
-        Some((callee_id, self.bodies.get(idx)?.func.view()))
-    }
-
-    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
-        let (orig_from, orig_ref) = self.resolve_origin(from, reference);
-        if orig_ref == ImportedRef::DIRECT_BODY_REF {
-            return Some(Target::Func(orig_from));
-        }
-        self.external.target(orig_from, orig_ref)
-    }
-
-    fn datum(&self, id: DatumId) -> Option<Datum<'_>> {
-        self.external.datum(id)
-    }
-
-    fn body(&self, id: BodyId) -> Option<View<'_>> {
-        if let Some(&idx) = self.id_to_index.get(&id) {
-            return self.bodies.get(idx).map(|b| b.func.view());
-        }
-        self.external.body(id)
-    }
-
-    fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
-        self.external.position(item, site)
-    }
-}
-
 /// `Bodies` overlay that resolves `ImportedRef` entries synthesized by whole-program CHA / PIC
 /// devirtualization before delegating to `external`.
 struct ChaBodiesOverlay<'a, A: Allocator> {
@@ -4554,8 +4499,8 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                     ob.func = def.0;
                 }
                 let inlined = {
-                    let overlay = OptimizedBodies {
-                        bodies: &lto.bodies,
+                    let overlay = Overlay {
+                        local: lto.bodies.as_slice(),
                         id_to_index: &id_to_index,
                         external,
                     };
@@ -4618,8 +4563,8 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         let body_id = body.id;
         let mut cloned = body.func.view().to_func_in(alloc);
         let stamped = {
-            let overlay = OptimizedBodies {
-                bodies: &lto.bodies,
+            let overlay = Overlay {
+                local: lto.bodies.as_slice(),
                 id_to_index: &id_to_index,
                 external,
             };
@@ -4636,8 +4581,8 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     for idx in 0..lto.bodies.len() {
         let promoted = if let Some(ob) = lto.bodies.get(idx) {
             let body_id = ob.id;
-            let overlay = OptimizedBodies {
-                bodies: &lto.bodies,
+            let overlay = Overlay {
+                local: lto.bodies.as_slice(),
                 id_to_index: &id_to_index,
                 external,
             };
@@ -4673,8 +4618,8 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         }
 
         let pre_tce = if let Some(ob) = lto.bodies.get(idx) {
-            let overlay = OptimizedBodies {
-                bodies: &lto.bodies,
+            let overlay = Overlay {
+                local: lto.bodies.as_slice(),
                 id_to_index: &id_to_index,
                 external,
             };
@@ -4690,8 +4635,8 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         }
 
         let post_tce = if let Some(ob) = lto.bodies.get(idx) {
-            let overlay = OptimizedBodies {
-                bodies: &lto.bodies,
+            let overlay = Overlay {
+                local: lto.bodies.as_slice(),
                 id_to_index: &id_to_index,
                 external,
             };
@@ -4780,7 +4725,7 @@ mod tests {
     use super::{
         Alloc, AllocRole, Bodies, BodyId, DagOutputs, DagReadyHeap, FixedState, FnAttrs, FnSummary,
         Func, HeapFwdCallRole, HeapSymbol, IndirectSiteEntry, InlinePolicy, LtoRunner, Map, MapOpts,
-        ModuleBody, NoIndirectProfiles, NoopLtoNodeWatch, Op, OptLtoOpts, OptimizedBodies, OwnVec,
+        ModuleBody, NoIndirectProfiles, NoopLtoNodeWatch, Op, OptLtoOpts, Overlay, OwnVec,
         PgoSiteTable, RefId, RegBudget, SequentialDagOutputs, SequentialLtoRunner, SharedAlloc,
         SimplifyError, SiteWeights, Target, View, cap, eliminate_self_tail_calls, for_eval,
         guard_vec, lto_optimize_module, lto_optimize_module_opt,
@@ -5026,7 +4971,7 @@ mod tests {
             assert_eq!(body.summary.summary_hash, FnSummary::compute(body.func.view(), &alloc).summary_hash);
             let _previous = index.insert(body.id, i);
         }
-        let overlay = OptimizedBodies { bodies: &lto.bodies, id_to_index: &index, external: &bank };
+        let overlay = Overlay { local: lto.bodies.as_slice(), id_to_index: &index, external: &bank };
         assert_eq!(overlay.target(id, edge.slow_ref), Some(Target::Func(edge.slow_id)));
         assert!(lto.bodies[0].summary_changed);
         let fast = lto.bodies[0].func.view();
