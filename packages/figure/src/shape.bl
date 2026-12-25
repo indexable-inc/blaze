@@ -328,9 +328,9 @@ impl<F:FnMut(Part)> Model<F> {
         self.limb(head-crown*0.032,head+crown*0.027,HEAD*0.075,HEAD*0.088,body.skin,look,1.14,Material::Face);
         // Start beneath the forehead and let the bridge broaden as it
         // slopes out of the face. Both views share the same rounded tip.
-        let tip = head+look*0.098-crown*0.012;
-        self.limb(head+look*0.084+crown*0.024,tip,
-            HEAD*0.009,HEAD*0.012,body.skin,ear,0.85,Material::Skin);
+        let tip = head+look*0.096-crown*0.0105;
+        self.limb(head+look*0.083+crown*0.023,tip,
+            HEAD*0.009,HEAD*0.012,body.skin,ear,0.92,Material::Nose);
         if o.coat {
             self.limb(spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
                 0.149,0.198,o.shirt,front,0.80,Material::Fold);
@@ -402,9 +402,9 @@ impl<F:FnMut(Part)> Model<F> {
             let dark = [0.027,0.016,0.010];
             // Set each wing into the cheek and bury its inner end in the tip.
             for side in [-1.0,1.0] {
-                let cheek = head+ear*(side*0.009)+look*0.080-crown*0.016;
-                let wing = tip+ear*(side*0.005)-look*0.008-crown*0.003;
-                self.limb(cheek,wing,HEAD*0.005,HEAD*0.008,body.skin,crown,0.78,Material::Skin);
+                let wing = tip+ear*(side*0.008)-look*0.006-crown*0.004;
+                let cheek = wing-look*0.012;
+                self.limb(cheek,wing,HEAD*0.005,HEAD*0.008,body.skin,crown,0.72,Material::NasalWing);
             }
             self.hair(body,o.hat,head,look,ear,crown,hair);
             if o.hat!=Hat::None {
@@ -485,6 +485,30 @@ test the_yoke_covers_the_back_of_the_scarf_and_binds_each_sleeve {
         assert!(roll.r>0.0 && yoke.r>0.0);
         assert!(roll.a.x-roll.r*roll.flat>yoke.a.x-yoke.r*0.90);
         assert!(roll.a.x+roll.r*roll.flat>yoke.a.x+yoke.r*yoke.flat);
+    }
+}
+
+test both_wings_of_the_nose_share_the_head_frame {
+    for yaw in [-0.9,0.0,1.2] {
+        let pose = Pose { yaw, lean:0.57, ..Pose::default() };
+        let [head,front,left,up] = pose.head_frame();
+        let mut bridge = 0;
+        let mut wings = 0;
+        parts(Body::default(),Clothing::default(),pose,true,|p| {
+            if p.kind==Material::Nose {
+                assert_eq!(p.instance()[15],-3.0625);
+                assert!(p.side.dot(left)>0.0 && (p.b-p.a).dot(up)<0.0);
+                assert!((p.b-p.a).dot(front)>0.0 && (p.b-head).dot(left).abs()<1e-8);
+                bridge += 1;
+            }
+            if p.kind==Material::NasalWing {
+                assert_eq!(p.instance()[15],-3.09375);
+                assert!((p.b-p.a).dot(front)>0.0 && (p.b-p.a).cross(front).length()<1e-8);
+                assert!(p.side.dot(up)>0.0 && (p.b-head).dot(up)<0.0);
+                wings += 1;
+            }
+        });
+        assert_eq!((bridge,wings),(1,2));
     }
 }
 

@@ -665,6 +665,22 @@ fn placeMan(limb: LimbVertex) -> Model {
             r.n = u.body*normalize(n+d*(axial*axial*taper+slope*radial));
         }
     }
+    if kind == -3.0625 {
+        // Nose. The bridge lies partly inside the face. Turn its
+        // shading normal towards the cheek at the root and both seams.
+        let forward = normalize(e-.388*d);
+        let proud = smoothstep(.08,.85,c.y*radial+.61*max(0.,axial));
+        let shape = (s*c.x/limb.side.w+e*c.y)*radial+d*axial;
+        r.n = u.body*normalize(mix(forward,shape,.28+.72*proud));
+        r.x.x = max(0.,axial);
+    }
+    if kind == -3.09375 {
+        // Nasal wing. Its local side runs from nostril to upper rim.
+        let rim = (s*c.x/limb.side.w+e*c.y)*radial+d*axial;
+        r.n = u.body*normalize(mix(d,rim,.32+.68*max(0.,axial)));
+        r.x.x = -c.x*radial;
+        r.furl = axial;
+    }
     if kind<=-3.125 && kind>=-4. {
         let ring = u32(round(c.z*2.546479)+4.+c.w);
         if kind == -3.125 { earShape(limb,ring,d,s,e,len,&r); }
@@ -718,6 +734,11 @@ fn placeMan(limb: LimbVertex) -> Model {
             let depth = .07*jaw+.18*jaw*jaw-.07*smoothstep(.23,.9,latitude);
             r.l += radius*(s*depth+e*(c.y*radial)*(.073*cheek-.047*jaw));
             r.w = u.body*r.l+vec3f(0,0,u.lift);
+            // A vertical iris stays vertical as the skull widens above
+            // the cheek. Measure its lateral distance in head radii.
+            if c.x>=0. {
+                r.x.x = dot(r.l-point,e)*2./(limb.a.w+limb.b.w);
+            }
             // The fractional face code carries the sailor's clock. Hide
             // the longitude seam on the back of the head.
             r.furl = select(-1.,(-2.-kind)*16.,c.x>=0.);
