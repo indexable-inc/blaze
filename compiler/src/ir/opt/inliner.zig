@@ -359,6 +359,9 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
     const selections = try scratch.alloc([]const u16, jobs.len);
+    const Sites = struct { caller: u32 = ssa.NONE, count: u16 = 0 };
+    const sites = try scratch.alloc(Sites, n_fns);
+    @memset(sites, .{});
     var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
     for (0..n_fns) |rank| {
@@ -374,6 +377,14 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
         var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
+        var count = edges;
+        while (count.next(false)) |i| {
+            const target = insts.items(.aux)[i];
+            if (target >= n_fns) continue;
+            const entry = &sites[target];
+            if (entry.caller != id) entry.* = .{ .caller = @intCast(id) };
+            entry.count += 1;
+        }
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
             if (refusal(id, module.functions.items, i, eligible, graphs)) |why| {
@@ -411,6 +422,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 .callee = &module.functions.items[target],
                 .site = i,
                 .uses = order.uses[target],
+                .sites = sites[target].count,
                 .limit = if (eligible.get(target)) max_insts else choices.limits.graph,
                 .available = available,
                 .program = budget,
@@ -765,6 +777,8 @@ pub const Call = struct {
     site: usize,
     callee: *const ssa.Function,
     uses: u32,
+    /// Direct calls to this body in this caller in the current round.
+    sites: u16 = 1,
     limit: usize,
     /// What this caller may still take in.
     available: usize,
@@ -903,6 +917,10 @@ fn decide(c: Call, asked: Inlining) Decision {
     if (c.room -| c.raw < choices.limits.leaf and !small_once and asked == .auto and d.callee_samples == 0 and !specializes)
         d.limit = @min(d.limit, native_size);
     if (asked == .hint) d.limit *|= 2;
+    // Expanding the same graph at every site multiplies its branches and loops. Share the
+    // allowance unless this site simplifies the graph or samples say the callee is hot.
+    if (c.sites > 1 and f.blocks.items.len > 1 and !specializes and d.callee_samples == 0)
+        d.limit = @max(native_size, d.limit / c.sites);
     if (asked == .always) d.limit = std.math.maxInt(usize);
     if (asked == .never) {
         d.refused = .never;
@@ -1501,6 +1519,42 @@ test "a cold caller takes in what is hardly longer than its call" {
         try t.expectEqual(@as(u32, if (cold and length != 1) 0 else 2), try inlineSmallFunctions(a, &m, 155));
         try ssa.validateModule(a, &m);
     };
+}
+
+test "inliner accounts for repeated copies in one caller separately from unrelated callers" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "mix", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const input = try b.param(0);
+    var x = input;
+    for (0..64) |_| x = try b.mul(x, try b.add(x, input));
+    try b.branch(try b.cmp(.cmp_ult, x, input), left, right);
+    b.switchToBlock(left);
+    try b.ret(x);
+    b.switchToBlock(right);
+    try b.ret(input);
+    const target = try m.addFunction(a, try b.finish());
+    for ([_]usize{ 8, 1 }) |copies| {
+        var c = try ssa.SsaBuilder.init(a, "series", &.{.u64}, .u64);
+        defer c.deinit();
+        c.switchToBlock(try c.createBlock());
+        var next = try c.param(0);
+        for (0..copies) |_| next = try c.call(target, .u64, &.{next});
+        try c.ret(next);
+        _ = try m.addFunction(a, try c.finish());
+    }
+    try t.expectEqual(1, try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
+    // The eight remaining calls fit the caller budget when the source requires them.
+    m.functions.items[target].attrs.inlining = .always;
+    try t.expectEqual(8, try inlineSmallFunctions(a, &m, choices.limits.leaf));
+    try ssa.validateModule(a, &m);
 }
 
 test "inliner saves scarce caller space for small or specialized calls" {
