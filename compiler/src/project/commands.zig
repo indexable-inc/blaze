@@ -4259,7 +4259,8 @@ test "rust.check a confined program changes a file by its path only where it may
         \\        if pthread_create(&mut id, null, swap, args) != 0 { return 14; }
         \\        let mut changed = 0;
         \\        let mut i = 0;
-        \\        while i < 3000 { if chmod(a.link, 511) == 0 { changed += 1; } i += 1; }
+        \\        // On a busy machine the other thread can start late.
+        \\        while i < 3000 || changed == 0 && i < 3000000 { if chmod(a.link, 511) == 0 { changed += 1; } i += 1; }
         \\        if changed == 0 { return 15; }
         \\        42
         \\    }
