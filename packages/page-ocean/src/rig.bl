@@ -162,9 +162,15 @@ fn squareSail(i: u32, uv: vec2f) -> Model {
     // the free edges ripple while the span softens. No airflow, no flutter.
     let drive = min(1.,fill+abs(side));
     let luff = (1.-fill)*min(1.,2.4*abs(side));
-    let draft = height*(.046+.307*fill);
-    let curve = sin(2.83*v);
-    let twist = 1.+.43*side*s;
+    // A free foot can carry the belly farther down than a bent course.
+    // Skew the draft with the crosswind, strongest at the loose edge.
+    let free = i==0u || i==4u || i==8u;
+    let reach = select(.38,.65,free)+.11*fill;
+    let draft = height*(.048+.25*fill);
+    let curve = reach*v+(.93-.42*reach)*bow;
+    let bias = side/(.24+abs(side));
+    let skew = bias*(.28+.53*v);
+    let twist = 1.+skew*s;
     // The middle holds pressure while the two leeches pull aft.
     let belly = span*(1.+.36*s*s);
     let billow = draft*curve*belly*twist;
@@ -180,8 +186,8 @@ fn squareSail(i: u32, uv: vec2f) -> Model {
     let tuck = takeup*width*s*bow;
     // The foot sweeps up between the two loaded clews, exposing
     // the mast and stays. Both corners remain on their sheet pins.
-    let rise = height*(.149+.107*fill);
-    let arch = rise*span*v*v;
+    let rise = height*(.11+.079*fill)*select(1.,.72,free);
+    let arch = rise*span*v*v*(1.-.57*bias*s);
     let top = bundle(a,s,0.);
     let foot = a.foot+spar*(s*a.width);
     let full = mix(top,foot,v)+ahead*(billow+flutter)-spar*tuck+vertical*arch;
@@ -190,12 +196,14 @@ fn squareSail(i: u32, uv: vec2f) -> Model {
     // Differentiate the load and the long edge wave. Keep the smaller
     // ripples out of the normals to avoid sparkle at a distance.
     let slope = motion*edge*cos(wave);
-    let ds = draft*curve*(.43*side*belly-2.*s*(.64+.72*s*s)*twist)
+    let ds = draft*curve*(skew*belly-2.*s*(.64+.72*s*s)*twist)
         +2.*s*motion*(bow-v*v*v*v)*fold+5.*slope;
-    let dv = draft*2.83*cos(2.83*v)*belly*twist
+    let slopeV = reach+4.*(.93-.42*reach)*(1.-2.*v);
+    let dv = draft*belly*(slopeV*twist+curve*.53*bias*s)
         +4.*motion*(span*v*v*v+s*s*(1.-2.*v))*fold-8.*slope;
-    let along = spar*(width*(1.-takeup*bow))+ahead*ds-vertical*(2.*rise*s*v*v);
-    let down = foot-top+ahead*dv+vertical*(2.*rise*span*v)
+    let archS = rise*v*v*(-2.*s-.57*bias*(1.-3.*s*s));
+    let along = spar*(width*(1.-takeup*bow))+ahead*ds+vertical*archS;
+    let down = foot-top+ahead*dv+vertical*(2.*rise*span*v*(1.-.57*bias*s))
         -spar*(takeup*s*((a.width-head)*bow+4.*width*(1.-2.*v)));
     r.n = normalize(mix(-ahead,normalize(cross(along,down)),a.open));
     r.tint = vec3f(head+a.width,height,fill);
@@ -297,20 +305,23 @@ fn headsail(uv: vec2f, z: f32, fill: f32, pulse: f32) -> Model {
     let v = uv.y;
     var i = 1u;
     var tack = vec3f(22.2,0.,7.2);
-    var clew = vec3f(11.6,1.4,6.6);
+    var clew = vec3f(19.1,.62,6.8);
     if abs(z-mix(mix(10.6,8.2,s),26.,v))<.001 {
         i = 3u;
         tack = vec3f(28.8,0.,10.4);
-        clew = vec3f(14.5,1.4,8.2);
+        clew = vec3f(24.3,1.26,10.);
     } else if abs(z-mix(mix(8.6,7.4,s),21.5,v))<.001 {
         i = 2u;
         tack = vec3f(26.,0.,9.);
-        clew = vec3f(12.6,1.4,7.4);
+        clew = vec3f(22.3,.91,8.55);
     }
     let top = stay(i);
-    let rise = 1.4 + 1.8*fill;
-    let rake = (.26+.18*fill)*(tack.x-clew.x);
-    let depth = .26+fill+v*pulse;
+    // Cut the feet close to the bowsprit. The leading seam (s=0)
+    // lies on the entire stay and pressure moves none of the corners.
+    let spread = tack.x-clew.x;
+    let rise = spread*(.27+.19*fill);
+    let rake = spread*(.19+.14*fill);
+    let depth = spread*(.037+.093*fill)+v*pulse;
     let base = mix(tack,clew,s);
     var jib: Model;
     jib.l = mix(base,top,v)+s*(1.-v)*vec3f(v*rake,4.*(1.-s+v)*depth,(1.-s)*rise);

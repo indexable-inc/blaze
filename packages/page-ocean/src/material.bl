@@ -321,57 +321,63 @@ fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
     let uv = i.x * size;
     let px = pixel.uv * size;
     let hem = min(uv, size - uv);
-    let panels = max(floor(size.x / .72 + .5), 1.);
+    // The dimensions stay fixed as a sail fills. Give each cut its own
+    // weight of linen and a different starting point in the cloth.
+    let cut = round(size*12.);
+    let weight = rnd(cut);
+    let panels = max(round(size.x / (1.08 + .34*weight)), 1.);
     let panel = i.x.x * panels;
     let dp = pixel.uv.x * panels;
-    let bolt = rnd(vec2f(floor(panel), panels));
-    let linen = val(uv * vec2f(.84, .46) + size);
-    let slub = val(uv * vec2f(3.4, 1.7) + linen);
+    let bolt = rnd(vec2f(floor(panel), cut.y));
+    let linen = val(uv * vec2f(.84, .46) + cut);
+    let slub = val(uv * vec2f(3.4, 1.7) + linen + cut.yx);
 
     // Draft is already in the mesh. Finer folds radiate from the clews,
     // lose tension toward the middle and flatten as pressure increases.
-    let tension = min(i.x, 1. - i.x);
-    let pull = exp(-tension.x * 8.) + exp(-tension.y * 11.);
-    let crease = val(vec2f(uv.x * 1.38, uv.y * .32) + linen);
-    let gather = 41. * hem.x / (.67 + hem.x + hem.y) + 3. * linen + 1.3 * slub;
+    let pull = exp(-.54*hem.x-.42*hem.y);
+    let crease = val(uv * vec2f(.48,.21) + .55 * linen + cut.yx);
+    let gather = hem.x / (.35 + hem.x + hem.y);
+    let fan = val(vec2f(12. * gather + .55 * linen, .37 * hem.y) + cut);
     let resolved = 1. - smoothstep(.10, .32, max(px.x, px.y));
-    // A bolt bellies between its two stiff lap seams. Keep that
-    // change of slope on the same UV as the stitching while reefing.
-    let panelPhase = 6.283185 * panel;
     let bolts = 1. - smoothstep(.15, .55, dp);
-    let flute = sin(panelPhase) * (.080 + .065 * pressure) * bolts;
-    let roll = flute + (.49 * (crease - .5) + sin(gather) * pull * (.23 - .12 * pressure)) * resolved;
+    let draw = sign(.5-i.x.x) * (fan-.5) * pull * (.86-.38*pressure);
+    let roll = (.16 * (crease-.5) + draw) * resolved;
     let folded = select(-pixel.normal, pixel.normal, dot(pixel.normal, *n) >= 0.);
     let open = normalize(*n + pixel.weft * roll);
     *n = normalize(mix(open, folded, smoothstep(.02, .5, i.furl) * .72));
 
     // Reinforced hems, lap seams and reef bands block more of the sun.
-    let seam = repeating_stripe(panel, .025, dp);
+    let seam = repeating_stripe(panel, .017, dp);
     let reefY = min(abs(i.x.y - .26), abs(i.x.y - .42)) * size.y;
-    let reef = stripe(reefY, .032, px.y);
-    let border = max(stripe(hem.x, .069, px.x), stripe(hem.y, .089, px.y));
+    let reef = stripe(reefY, .023, px.y);
+    let border = max(stripe(hem.x, .046, px.x), stripe(hem.y, .062, px.y));
     let corner = 1. - smoothstep(.69, .72, hem.x + .78*hem.y);
     let doubler = max(max(border, corner), max(seam, reef));
-    let needle = stripe(repeatDist(panel) - .025, .003, dp);
+    let needle = stripe(repeatDist(panel) - .017, .002, dp);
     let stitch = needle * repeating_stripe(uv.y * 43., .32, px.y * 43.);
     let span = size.x / panels;
     let hole = length(vec2f(repeatDist(panel) * span, reefY));
     let width = max(px.x, px.y);
-    let eyelet = disc_coverage(hole, .020, width);
-    let rim = disc_coverage(hole, .031, width) - eyelet;
-    let lining = disc_coverage(hole, .073, width);
-    let creaseShadow = pow(.5 + .5 * cos(gather), 3.) * min(1., pull) * resolved;
-    let weather = exp(-hem.y * 3.5) + .72 * exp(-hem.x * 2.1);
-    let wear = .11 + .10 * slub;
-    var canvas = .81 + .34 * (linen - .5) + .21 * (bolt - .5) * bolts + .19 * (slub - .5) * resolved;
-    canvas *= 1. + woven(uv, px) - .22 * doubler - .26 * stitch - .14 * lining;
-    canvas = mix(canvas, .14, eyelet) + rim * .16;
-    canvas *= 1. - weather * wear - .23 * creaseShadow - .30 * (crease - .5) * resolved;
+    let eyelet = disc_coverage(hole, .043, width);
+    let rim = disc_coverage(hole, .055, width) - eyelet;
+    let lining = disc_coverage(hole, .097, width);
+    let creaseShadow = pull * smoothstep(.52,.91,fan) * resolved;
+    // Salt gathers at the foot and along the second thickness of a lap.
+    let weather = exp(-hem.y * 1.4) + .56 * exp(-hem.x * 1.9) + .34*seam;
+    let grain = mix(val(uv * vec2f(11.,7.) + cut), .5, smoothstep(.044,.13,width));
+    let stain = smoothstep(.46,.81,.41*linen + .34*slub + .25*grain);
+    let wear = (.051+.106*weight) * (.46 + 1.4*stain);
+    var canvas = .94 + .23 * (linen - .5) + .14 * (bolt - .5) * bolts + .18 * (slub - .5) * resolved;
+    canvas *= 1. + woven(uv, px) - .29 * doubler - .26 * stitch - .19 * lining;
+    canvas = mix(canvas, .093, eyelet) + rim * .17;
+    canvas *= 1. - weather * wear - .26 * creaseShadow - .19 * (crease - .5) - .24*stain*resolved;
     // Sunlight crossing the linen is warmer than the skylight on its
     // reverse. Seams, reef bands and bundled cloth admit less light.
-    var f = surface(mix(vec3f(.86,.91,.99),vec3f(.80,.75,.62),weather*.29) * canvas, .022);
-    f.transmission = (1. - .94 * i.furl) * (1. - .5 * doubler) * (1. - .35 * creaseShadow);
-    f.scatter = .075 + .42 * f.transmission;
+    let linenColor = mix(vec3f(.76,.89,1.),vec3f(.75,.69,.65),weather*.23);
+    var f = surface(linenColor * max(.03,canvas), .012);
+    let thin = .54 - .30*weight + .18*(bolt-.5)*bolts;
+    f.transmission = thin * (1. - .94 * i.furl) * (1. - .58 * doubler) * (1. - .35 * creaseShadow);
+    f.scatter = .13 + .18 * f.transmission;
     return f;
 }
 
