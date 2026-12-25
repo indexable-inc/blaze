@@ -2044,6 +2044,22 @@ fn mesher_follows_curved_edges() {
     assert!(worst < 0.1, "a triangle's middle is {worst} mm off at a tolerance of 0.1 mm");
 }
 
+/// Every collapse on a flat face is free. Taken by vertex number, one vertex swallowed its
+/// neighbours in turn and each map read the whole star it had grown.
+#[test]
+fn simplify_coarsens_flat_faces_evenly() {
+    use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, compile};
+    use blaze_units::Length;
+    let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+    let plate = ok(g.cuboid(BoxOpts { size: [Length::mm(17.0), Length::mm(15.0), Length::mm(3.0)], .. }), "plate");
+    let t = ok(compile(&g, plate.id(), CompileOpts { alloc: heap(), .. }), "plate tape");
+    let made = ok(mesh(&t, MeshOpts { feature: Length::nm(1 << 19), ..contour_opts(0.2) }), "plate mesh");
+    let out = ok(simplified(made.verified(), Target::Error(Length::mm(0.05)), NoPlant), "decimate");
+    let (corners, maps) = (out.stats.corners, out.stats.maps);
+    assert!(out.mesh.view().triangle_count() <= 24, "{} triangles left", out.mesh.view().triangle_count());
+    assert!(corners <= 200 * maps, "{corners} corners read by {maps} maps");
+}
+
 #[test]
 fn mesher_plants_are_caught() {
     // The adaptive case first: it ignores the key plant and catches the uniform walk.

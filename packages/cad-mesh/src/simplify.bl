@@ -90,6 +90,11 @@
 //! property bounds the corners read per input triangle by that form, its control
 //! `MeasuresEverything` (every map scanning every live piece: `O(T²)`).
 //!
+//! ORDER ON FLAT FACES. There every collapse costs nothing, and by the edges' ids one vertex would
+//! swallow its neighbours in turn until its star held `MAX_REGION` triangles, each map reading all
+//! of it. So an edge's length counts a little (`SHORT_FIRST`): short edges go first, the face
+//! coarsens evenly and stars stay small.
+//!
 //! DETERMINISM. Ties between equal costs are broken by the edge's vertex ids, and vertex ids are
 //! position classes numbered in position order (a total order on the positions, zeros made
 //! positive); quadrics are summed in the canonical triangle order, and every per-triangle float
@@ -269,6 +274,15 @@ const FREEZE: u32 = 192;
 /// Repeated clipping can grow even one polygon without increasing piece count.
 /// Allow an average of sixteen corners per piece before freezing the owner.
 const FREEZE_CORNERS: u32 = FREEZE * 16;
+/// A triangle owning this many pieces is frozen too when its error is at most this share of the
+/// target. A flat face, which has used nothing, is one piece again after each collapse, and its
+/// maps stay the size of the region. A curved one keeps its map until it is long.
+const FREEZE_AT: [(u32, f64); 3] = [(2, 0.001), (12, 0.05), (48, 0.25)];
+/// What an edge's length adds to its cost, times its fourth power (a quadric is an area times a
+/// squared distance): as much as an error of 3e-5 of the length. On a flat face, where every
+/// collapse is free, short edges then go first and the face coarsens evenly. By vertex number, one
+/// vertex would swallow its neighbours in turn, and each map would read a star of dozens.
+const SHORT_FIRST: f64 = 1e-9;
 /// The most triangles a collapse's region may hold (both ends' stars): a larger one is refused. A
 /// vertex of a contoured surface has six neighbours or so, and the prototypes' largest region was
 /// 38; the cap bounds a map's pieces, not the result.
@@ -1297,7 +1311,8 @@ fn evaluate_stars(
     if !cost.is_finite() {
         return None;
     }
-    let mut cost = if cost > 0.0 { cost } else { 0.0 };
+    let edge = sub(pb, pa);
+    let mut cost = cost.max(0.0) + SHORT_FIRST * dot(edge, edge) * dot(edge, edge);
     if w.has_zones() {
         let weight = w.edge_max(a, b, w.zone_weight.as_slice(), 1.0);
         if weight > 1.0 {
@@ -2218,17 +2233,12 @@ fn place<'s>(
             }
             j = k;
         }
-        // Adaptive slack-gated freezing (sound by the triangle inequality):
-        // - Near-flat / beveled faces carrying `<= 5%` of `freeze_ref` freeze at 12 pieces so
-        //   large architectural walls, frames, and cleats stay O(1) pieces per triangle even under
-        //   tight sub-millimetre tolerances or Phase-2 budget reduction.
-        // - Gently curved faces carrying `<= 25%` of `freeze_ref` freeze at 48 pieces, retaining
-        //   >= 75% headroom for curved cylinders/rounds while eliminating piece-list blowups.
-        // - High-error curved triangles keep full per-source merging up to `FREEZE`.
-        let low_tol = (w.allowance * 1000.0).max(if freeze_ref.is_finite() { freeze_ref * 0.05 } else { 0.0 });
-        let mid_tol = if freeze_ref.is_finite() { freeze_ref * 0.25 } else { 0.0 };
-        let flat_freeze = (count >= 12 && most <= low_tol) || (count >= 48 && mid_tol > 0.0 && most <= mid_tol);
-        if count > FREEZE || corners > FREEZE_CORNERS || flat_freeze {
+        // Sound by the triangle inequality: a frozen triangle is one piece whose `base` is its error
+        // so far, and every later error starts from there. So one that has used little goes early.
+        let used = if freeze_ref.is_finite() { most / freeze_ref } else { f64::INFINITY };
+        let flat = FREEZE_AT.iter().any(|&(pieces, share)| count >= pieces && used <= share)
+            || (count >= 12 && most <= w.allowance * 1000.0);
+        if count > FREEZE || corners > FREEZE_CORNERS || flat {
             w.pieces.truncate(at(first));
             w.corr.truncate(corr_start);
             let start = corner_start(w.corr.len(), 3)?;
