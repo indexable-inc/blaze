@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0380747ed978f3fca28d6886cbca21c479a5114
+index 0000000000000000000000000000000000000000..276bc9c633e4f3651881f68c7364daa092913de1
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+235e0a0e68bf8ac9d2f488e29e52b43fcdbd7bcb994e1dbbd300d0bdc4fbf055
++780b49787a4b18426077f54f9e7b2a2af174f4f466c2cb063ec3b706aae9ccc9
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -798,10 +798,19 @@ index bb70e59f960ede226def487fd4b4c8c7da8cacf0..0f26f7294bc794e950e2e36d828f6dbf
                  }
              }
 diff --git a/core/src/fmt/mod.rs b/core/src/fmt/mod.rs
-index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b095020f964 100644
+index a9af7e00b1d5ff47c59220bab2039c573779c7a4..7c9ea0a8f1e36c5038263ea03a0b95978eaba4ab 100644
 --- a/core/src/fmt/mod.rs
 +++ b/core/src/fmt/mod.rs
-@@ -1050,6 +1050,7 @@ impl Display for Arguments<'_> {
+@@ -16,6 +16,8 @@ mod builders;
+ mod float;
+ #[cfg(no_fp_fmt_parse)]
+ mod nofloat;
++#[cfg(not(no_fp_fmt_parse))]
++pub(crate) use self::num::write_eight;
+ mod num;
+ mod num_buffer;
+ mod rt;
+@@ -1050,6 +1052,7 @@ impl Display for Arguments<'_> {
  #[doc(alias = "{:?}")]
  #[rustc_diagnostic_item = "Debug"]
  #[rustc_trivial_field_reads]
@@ -810,7 +819,7 @@ index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b09
      #[doc = include_str!("fmt_trait_method_doc.md")]
      ///
 diff --git a/core/src/fmt/num.rs b/core/src/fmt/num.rs
-index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..a6e91ecd2d89ba2abaffb17458bb13ceff0ac143 100644
+index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..d29f1c4acd068e4036b97b30ffb7589559f736bf 100644
 --- a/core/src/fmt/num.rs
 +++ b/core/src/fmt/num.rs
 @@ -181,75 +181,13 @@ macro_rules! impl_Display {
@@ -1143,7 +1152,7 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..a6e91ecd2d89ba2abaffb17458bb13ce
 +}
 +
 +#[inline(always)]
-+fn write_eight(buf: &mut [MaybeUninit<u8>], offset: usize, n: u64) {
++pub(crate) fn write_eight(buf: &mut [MaybeUninit<u8>], offset: usize, n: u64) {
 +    write_six(buf, offset + 8, n % 1_000_000);
 +    write_pair(buf, offset, (n / 1_000_000) as usize);
 +}
@@ -3050,7 +3059,7 @@ index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a6
 +    u120 u128 15; i120 i128 15;
 +}
 diff --git a/core/src/num/imp/flt2dec/strategy/grisu.rs b/core/src/num/imp/flt2dec/strategy/grisu.rs
-index f7ee46582934056598da2616cde2be49bcd9091d..9ea171f8db0b714d4be8d9bcc20ea63cba844da9 100644
+index f7ee46582934056598da2616cde2be49bcd9091d..87c9345fef773c57994b88456e6765911f01e206 100644
 --- a/core/src/num/imp/flt2dec/strategy/grisu.rs
 +++ b/core/src/num/imp/flt2dec/strategy/grisu.rs
 @@ -235,12 +235,18 @@ pub fn format_shortest_opt<'a>(
@@ -3116,15 +3125,33 @@ index f7ee46582934056598da2616cde2be49bcd9091d..9ea171f8db0b714d4be8d9bcc20ea63c
          ten_kappa /= 10;
          remainder = r;
      }
-@@ -302,7 +296,7 @@ pub fn format_shortest_opt<'a>(
+@@ -302,8 +296,25 @@ pub fn format_shortest_opt<'a>(
      // render fractional parts, while checking for the accuracy at each step.
      // this time we rely on repeated multiplications, as division will lose the precision.
      let mut remainder = plus1frac;
 -    let mut threshold = delta1frac;
 +    let mut threshold = delta1; // delta1 <= plus1frac < 2^e
      let mut ulp = 1;
++    // A remainder below the threshold stays below it. Each step multiplies
++    // both by ten, then removes whole units from the remainder. If the eighth
++    // step still needs more digits, none of the first eight could have stopped.
++    const SCALE: u64 = 100_000_000;
++    let scaled = (remainder as u128) * (SCALE as u128);
++    let r = (scaled as u64) & ((1 << e) - 1);
++    // Divide before comparing so the scaled threshold cannot overflow.
++    if i <= MAX_SIG_DIGITS - 9 && r / SCALE >= threshold {
++        // 32 <= e <= 60 and scaled < 2^(e+27). After shifting by 32 the
++        // remaining bits fit in a word. The quotient is below SCALE.
++        let block = ((scaled >> 32) as u64) >> (e - 32);
++        crate::fmt::write_eight(&mut buf[i..i + 8], 0, block);
++        i += 8;
++        remainder = r;
++        threshold *= SCALE;
++        ulp = SCALE;
++    }
      loop {
          // the next digit should be significant as we've tested that before breaking out
+         // invariants, where `m = max_kappa + 1` (# of digits in the integral part):
 diff --git a/core/src/num/mod.rs b/core/src/num/mod.rs
 index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4eb5139063 100644
 --- a/core/src/num/mod.rs
@@ -4273,10 +4300,10 @@ index f25781ea8ce5aef2c332b19246c1b5c7e041b2c6..459e193a9aad2601f00d86a47acc8314
              const fn precondition_check($($name:$ty),*) {
                  if !$e {
 diff --git a/coretests/tests/fmt/float.rs b/coretests/tests/fmt/float.rs
-index 4f7357761744bc53e594b02e7a9a92a52da0ab72..bb375656673052adaf4d7b61b1f7a0cf1fdbc12c 100644
+index 4f7357761744bc53e594b02e7a9a92a52da0ab72..a3355e778d0f2c23efbb72b14e991d0855be3b98 100644
 --- a/coretests/tests/fmt/float.rs
 +++ b/coretests/tests/fmt/float.rs
-@@ -1,5 +1,20 @@
+@@ -1,5 +1,29 @@
  use core::fmt::{self, Write};
  
 +#[test]
@@ -4292,6 +4319,15 @@ index 4f7357761744bc53e594b02e7a9a92a52da0ab72..bb375656673052adaf4d7b61b1f7a0cf
 +    // decimal can differ from the exact value of the binary float.
 +    assert_eq!(100_000_008f32.to_string(), "100000010");
 +    assert_eq!(1_000_000_000_000_000_128f64.to_string(), "1000000000000000100");
++}
++
++#[test]
++fn shortest_fractional_digits() {
++    assert_eq!(f64::from_bits(1.0f64.to_bits() + 1).to_string(), "1.0000000000000002");
++    assert_eq!(format!("{:e}", f64::from_bits(1)), "5e-324");
++    assert_eq!(format!("{:e}", f64::MIN_POSITIVE), "2.2250738585072014e-308");
++    // The two closest shortest decimals are equally far from this value.
++    assert_eq!(1.00000762939453125f64.to_string(), "1.0000076293945313");
 +}
 +
  #[test]
