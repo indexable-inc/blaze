@@ -8,6 +8,7 @@ pub mod walk;
 pub mod cabin;
 pub mod helm;
 pub mod gunnery;
+pub mod planks;
 pub mod standing;
 pub mod fire;
 mod watch;
