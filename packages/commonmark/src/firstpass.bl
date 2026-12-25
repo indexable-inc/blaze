@@ -1,5 +1,5 @@
-//! The first pass resolves all block structure, generating an AST. Within a block, items
-//! are in a linear chain with potential inline markup identified.
+//! The first pass resolves block structure and reference definitions. Paragraphs
+//! can keep just their line starts until the iterator needs the inline items.
 
 use std::cmp::max;
 use std::ops::Range;
@@ -24,11 +24,17 @@ use crate::parse::ListFlag;
 
 /// Runs the first pass, which resolves the block structure of the document,
 /// and returns the resulting tree.
-pub(crate) fn run_first_pass(text: &str, options: Options) -> (Tree<Item>, Allocations<'_>) {
-    // This is a very naive heuristic for the number of nodes
-    // we'll need.
-    let start_capacity = max(128, text.len() / 32);
-    let lookup_table = &create_lut(&options);
+pub(crate) fn run_first_pass(
+    text: &str,
+    options: Options,
+) -> (Tree<Item>, Allocations<'_>, LookupTable) {
+    // A long plain paragraph can produce only two nodes, regardless of byte length.
+    let start_capacity = if can_defer(options) {
+        (text.len() / 64).clamp(128, 8192)
+    } else {
+        max(128, text.len() / 32)
+    };
+    let lookup_table = create_lut(&options);
     let first_pass = FirstPass {
         text,
         tree: Tree::with_capacity(start_capacity),
@@ -36,11 +42,19 @@ pub(crate) fn run_first_pass(text: &str, options: Options) -> (Tree<Item>, Alloc
         last_line_blank: false,
         allocs: Allocations::new(),
         options,
-        lookup_table,
+        lookup_table: &lookup_table,
         brace_context_next: 0,
         brace_context_stack: Vec::new(),
     };
-    first_pass.run()
+    let (tree, allocs) = first_pass.run();
+    (tree, allocs, lookup_table)
+}
+
+// Table recognition and heading attributes inspect or edit the inline chain
+// during block discovery.
+fn can_defer(options: Options) -> bool {
+    !options.contains(Extension::ENABLE_TABLES)
+        && !options.contains(Extension::ENABLE_HEADING_ATTRIBUTES)
 }
 
 // Each level of brace nesting adds another entry to a hash table.
@@ -615,6 +629,8 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         });
         self.tree.push();
 
+        // A task marker is already the paragraph's first inline item.
+        let defer_lines = tasklist_marker.is_none() && can_defer(self.options);
         if let Some(item) = tasklist_marker {
             self.tree.append(item);
         }
@@ -627,7 +643,17 @@ impl<'a, 'b> FirstPass<'a, 'b> {
             } else {
                 TableParseMode::Disabled
             };
-            let (next_ix, brk) = self.parse_line(ix, None, scan_mode);
+            let (next_ix, brk) = if defer_lines {
+                // Record the actual content start after prefixes and lazy continuation rules.
+                let end = match blaze_memchr::memchr2(b'\n', b'\r', &bytes[ix..]) {
+                    Some(n) => ix + n + scan_eol(&bytes[ix + n..]).unwrap(),
+                    None => bytes.len(),
+                };
+                self.tree.append(Item { start: ix, end, body: ItemBody::DeferredLine });
+                (end, None)
+            } else {
+                self.parse_line(ix, None, scan_mode)
+            };
 
             // break out when we find a table
             if let Some(Item {
@@ -2372,9 +2398,47 @@ enum LoopInstruction<T> {
     BreakAtWith(usize, T),
 }
 
-struct LookupTable {
+pub(crate) struct LookupTable {
     bytes: [bool; 256],
     vector: blaze_memchr::simd::AsciiSet,
+}
+
+impl LookupTable {
+    /// Reuse the block scanner's tokenization, including brace state across lines.
+    pub(crate) fn expand<'a>(
+        &self,
+        text: &'a str,
+        options: Options,
+        tree: &mut Tree<Item>,
+        allocs: &mut Allocations<'a>,
+        mut ix: TreeIndex,
+    ) {
+        let mut braces = Vec::new();
+        let mut line = LineParser {
+            text,
+            options,
+            tree,
+            allocs,
+            lookup_table: self,
+            brace_context_stack: &mut braces,
+            brace_context_next: 0,
+        };
+        loop {
+            let start = line.tree[ix].item.start;
+            let (_, brk) = line.parse(start, None, TableParseMode::Disabled);
+            let Some(next) = line.tree[ix].next else {
+                // A backslash before a block boundary is literal, not a hard break.
+                if let Some(Item { start, body: ItemBody::HardBreak(true), .. }) = brk {
+                    line.tree.append_text(start, start + 1, false);
+                }
+                break;
+            };
+            if let Some(item) = brk {
+                line.tree.append(item);
+            }
+            ix = next;
+        }
+    }
 }
 
 /// This function walks the byte slices from the given index and
