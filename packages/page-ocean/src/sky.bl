@@ -183,13 +183,18 @@ fn leader(h: f32, seed: f32) -> vec2f {
     let b = fract((key+k+1.)*.1031);
     let l = select(fract(a*(a+33.33)*31.71),vec4f(.5),k==vec4f(0.));
     let r = fract(b*(b+33.33)*31.71);
-    let gain = vec4f(.194,.095,.036,.014);
+    let gain = vec4f(.26,.132,.047,.016);
     return vec2f(dot(gain,mix(l,r,fract(step))-.5), dot(gain*rates,r-l));
 }
 
-fn leaderLight(dx: f32, slope: f32, radius: f32) -> f32 {
-    let t = dx*dx/(radius*radius*(1.+slope*slope));
-    return 1./(1.+t);
+fn leaderDistance(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let v = b-a;
+    let diff = p-a-v*saturate(dot(p-a,v)/dot(v,v));
+    return dot(diff,diff);
+}
+
+fn leaderPoint(y: f32, seed: f32, lean: f32) -> vec2f {
+    return vec2f(leader(y,seed).x+lean*y,y);
 }
 
 // Final additive pass. The camera basis matches Deck.pointer, including
@@ -202,36 +207,46 @@ fn leaderLight(dx: f32, slope: f32, radius: f32) -> f32 {
     let unit = 2./max(1.,u.view.y);
     let seed = 71.*rnd(floor(bolt.xy*200.)+bolt.z);
     let lean = .23*(rnd(vec2f(seed,9.))-.5);
-    let h = max(p.y,0.);
-    let stem = leader(h,seed)+lean*vec2f(h,1.);
-    let dx = p.x-stem.x;
+    // Measure distance to finite segments, including either neighbour.
+    // Extending the tangent at each kink would draw horizontal streaks.
+    let gap = 1./128.;
+    let h = max(0.,floor(p.y/gap)-1.)*gap;
+    var a = leaderPoint(h,seed,lean);
+    var d2 = dot(p,p);
+    for(var j=1; j<=3; j++) {
+        let b = leaderPoint(h+gap*f32(j),seed,lean);
+        d2 = min(d2,leaderDistance(p,a,b));
+        a = b;
+    }
     let width = max(.0025,unit*.82);
-    let main = leaderLight(dx,stem.y,width)*(1.-smoothstep(0.,width,-p.y));
+    let main = 1./(1.+d2/(width*width));
     // One steady, faint marker for reduced motion. No pulse or flare.
     if bolt.z<=0. { return vec4f(vec3f(.18,.23,.32)*main*bolt.w,0.); }
-    let glow = leaderLight(dx,stem.y,.016)*(1.-smoothstep(0.,.02,-p.y));
+    let glow = exp(-sqrt(d2)*64.);
     var twigs = 0.;
     for(var i=0; i<6; i++) {
         let j = f32(i);
         let u0 = rnd(vec2f(seed+2.,j));
-        let join = (.16+.138*j+.076*u0)*(1.-bolt.y);
-        let lengthY = min(.13+.29*u0,join*.89);
+        let join = max(gap,round((.16+.138*j+.076*u0)*(1.-bolt.y)/gap)*gap);
+        let lengthY = min(.19+.33*u0,join*.89);
         let down = join-p.y;
         if down<0. || down>lengthY { continue; }
         let root = leader(join,seed).x+lean*join;
-        let slope = select(-1.,1.,i%2==0)*(.43+.56*rnd(vec2f(seed,j+7.)));
+        let slope = select(-1.,1.,i%2==0)*(.73+.63*rnd(vec2f(seed,j+7.)));
         let d = p.x-root-down*slope;
         if abs(d)>.16 { continue; }
         let curve = leader(2.*down,seed+13.71+7.53*j);
-        let fade = 1.-smoothstep(.18,1.,down/lengthY);
-        twigs += fade*leaderLight(d-.46*curve.x,slope+.92*curve.y,.57*width);
+        let fade = 1.-smoothstep(.28,1.,down/lengthY);
+        let tilt = clamp(slope+.92*curve.y,-1.9,1.9);
+        let r = (d-.46*curve.x)/(.65*width);
+        twigs += fade/(1.+r*r/(1.+tilt*tilt));
     }
     // A short-lived ionized core and a wider, slower-decaying corona.
     // Geometry is frozen across the discharge, including during a pause.
     let hot = bolt.w*bolt.w;
     let touch = exp(-dot(p,p)/.004);
-    let core = vec3f(1.55,1.73,1.95)*(main+.48*twigs)*bolt.w;
-    let aura = vec3f(.38,.56,1.)*(glow*.41+touch*.86)*hot;
+    let core = vec3f(1.55,1.73,1.95)*(main+.55*twigs)*bolt.w;
+    let aura = vec3f(.38,.56,1.)*(glow*.58+touch*.78)*hot;
     return vec4f(core+aura,0.);
 }
 "#;
