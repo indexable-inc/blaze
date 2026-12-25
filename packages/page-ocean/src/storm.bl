@@ -305,9 +305,13 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     assert!(fire[3]>0.0 && fire[4]>0.0);
     out.clear();
     render(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
-    assert_eq!(ship.fire.site(0),fire);
-    assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
+    // The reduced-motion rig can change the sail's trim. Fire remains
+    // glued to that contact without consuming fuel or cooling down.
     let [x,y,z] = ship.strike_at().unwrap();
+    let held = ship.fire.site(0);
+    assert_eq!(held[..3],[x,y,z]);
+    assert_eq!(held[3..],fire[3..]);
+    assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
     assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[x,y,z,1.0])));
     assert!(out.contains(r#""bolt_count":3,"#));
     assert!(out.contains(r#""flash":0,"#));
