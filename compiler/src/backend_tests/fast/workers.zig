@@ -151,6 +151,28 @@ test "chase_lev: scratch reset reuses slab and retains overflow capacity" {
     try t.expectEqual(calls, backing.allocations);
 }
 
+test "chase_lev: scratch takes back what it gave last and lets it grow" {
+    var scratch: wp.CoreScratch = undefined;
+    scratch.init(a);
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
+    for ([_]usize{ 1024, 1 << 20 }) |size| {
+        var list: std.ArrayList(u8) = try .initCapacity(alloc, size);
+        const at = list.items.ptr;
+        try list.ensureTotalCapacityPrecise(alloc, size + 512);
+        try t.expectEqual(at, list.items.ptr);
+        // Too large for the buffer where the list is, so that it stands behind the list there too.
+        const second = try alloc.alloc(u8, size / 4);
+        try t.expect(!alloc.resize(list.allocatedSlice(), size + 1024));
+        try t.expectEqual(null, alloc.remap(list.allocatedSlice(), size + 1024));
+        alloc.free(second);
+        list.deinit(alloc);
+        const again = try alloc.alloc(u8, size);
+        try t.expectEqual(at, again.ptr);
+        scratch.reset();
+    }
+}
+
 test "chase_lev: 18 workers execute each dynamic DAG node once across five rounds" {
     const Counter = std.atomic.Value(u32);
     const Tree = struct {

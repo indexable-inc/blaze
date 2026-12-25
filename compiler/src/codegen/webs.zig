@@ -9,6 +9,8 @@ const alive_ = @import("alive.zig");
 const Alive = alive_.Alive;
 const Span = alive_.Span;
 const NONE = ssa.NONE;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 pub const Web = struct {
     spans: []const Span,
@@ -55,6 +57,20 @@ pub const Webs = struct {
         }
         return x;
     }
+
+    /// Makes one web of `x` and `y`, in the list of the one that has more room. A web of one value has no list yet, as
+    /// its spans are `alive`'s and may not change.
+    fn unite(self: Webs, a: Allocator, lists: []ArrayList(Span), x: u32, y: u32) !void {
+        // The smaller number stands for both, whatever the order of the moves.
+        const root = @min(x, y);
+        const host, const guest = if (lists[x].capacity >= lists[y].capacity) .{ x, y } else .{ y, x };
+        var all = lists[host];
+        if (all.capacity == 0) try all.appendSlice(a, self.web[host].spans);
+        try alive_.join(a, &all, self.web[guest].spans);
+        lists[root] = all;
+        self.web[root].spans = all.items;
+        self.of[@max(x, y)] = root;
+    }
 };
 
 /// Adds to `wishes` the moves that stay. A value that is `alone` is made anew where it is read or lost, so it joins
@@ -66,11 +82,13 @@ pub fn build(
     often: []const u32,
     alone: []const bool,
     given: []const Given,
-    wishes: *std.ArrayListUnmanaged(Wish),
+    wishes: *ArrayList(Wish),
 ) !Webs {
     const ops = f.insts.items(.op);
     const webs: Webs = .{ .of = try a.alloc(u32, ops.len), .web = try a.alloc(Web, ops.len) };
-    var moves: std.ArrayListUnmanaged(Wish) = .empty;
+    const lists = try a.alloc(ArrayList(Span), ops.len);
+    @memset(lists, .empty);
+    var moves: ArrayList(Wish) = .empty;
     for (ops, 0..) |op, i| {
         const v: u32 = @intCast(i);
         webs.of[i] = v;
@@ -103,7 +121,7 @@ pub fn build(
             else => {},
         }
     }
-    std.mem.sort(Wish, moves.items, {}, Wish.before);
+    mem.sort(Wish, moves.items, {}, Wish.before);
     for (moves.items) |m| {
         const x = webs.find(m.value);
         const y = webs.find(m.other);
@@ -113,10 +131,7 @@ pub fn build(
             try wishes.append(a, m);
             continue;
         }
-        // The smaller number stands for both, whatever the order of the moves.
-        const root = @min(x, y);
-        webs.web[root].spans = try alive_.join(a, webs.web[x].spans, webs.web[y].spans);
-        webs.of[@max(x, y)] = root;
+        try webs.unite(a, lists, x, y);
     }
     return webs;
 }
@@ -150,7 +165,7 @@ test "a loop's counter is one web with its next value, unless the old one is rea
         const alive = try Alive.init(a, &f);
         const alone = try a.alloc(bool, f.insts.len);
         @memset(alone, false);
-        var wishes: std.ArrayListUnmanaged(Wish) = .empty;
+        var wishes: ArrayList(Wish) = .empty;
         const webs = try build(
             a,
             &f,
@@ -161,8 +176,30 @@ test "a loop's counter is one web with its next value, unless the old one is rea
             &wishes,
         );
         const ops = f.insts.items(.op);
-        const phi: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .phi).?);
-        const step: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .sub).?);
+        const phi: u32 = @intCast(mem.findScalar(ssa.Op, ops, .phi).?);
+        const step: u32 = @intCast(mem.findScalar(ssa.Op, ops, .sub).?);
         try t.expectEqual(!later, webs.find(phi) == webs.find(step));
     }
+}
+
+test "a web of a thousand values needs little memory" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // With so many stores the spans of one round are not those of another.
+    const f = try @import("splits_test.zig").rounds(a, .{ .count = 1000, .variables = 1, .stores = 32 });
+    const alive = try Alive.init(a, &f);
+    const alone = try a.alloc(bool, f.insts.len);
+    @memset(alone, false);
+    const often = try a.alloc(u32, f.blocks.items.len);
+    @memset(often, 1);
+    const bytes = try t.allocator.alloc(u8, 4 << 20);
+    defer t.allocator.free(bytes);
+    var small = std.heap.FixedBufferAllocator.init(bytes);
+    var wishes: ArrayList(Wish) = .empty;
+    const webs = try build(small.allocator(), &f, &alive, often, alone, &.{}, &wishes);
+    try t.expectEqual(0, wishes.items.len);
+    const phi: u32 = @intCast(mem.findScalar(ssa.Op, f.insts.items(.op), .phi).?);
+    try t.expect(webs.web[webs.find(phi)].spans.len >= 1000);
 }
