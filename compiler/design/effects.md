@@ -76,9 +76,11 @@ skips a call must take `given` for anything. The value behind the pointer can
 change between two calls, and the row of its maker is somewhere else.
 
 A constant or a static that holds a function counts for whoever uses it, since
-the compiler made it. A pointer made of plain bits by `transmute` counts as
-anything there. A cast of the memory around a pointer is not seen, and has
-`state` only. A call through a `pure fn` has no effect.
+the compiler made it. In a generic definition the body of the constant says
+which functions those are, so what the caller's type puts in a table stays the
+caller's. A pointer made of plain bits by `transmute` counts as anything there.
+A cast of the memory around a pointer is not seen, and has `state` only. A call
+through a `pure fn` has no effect.
 
 Each instance keeps one row of all that it does, which its callers see. Read
 the [definition](/compiler/src/rust/mono/effects/own.zig) only where that row goes
