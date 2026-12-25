@@ -40,19 +40,66 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
          * (1. - .64 * max(caulk, joint * .85) + .36 * lip);
 }
 
-// Cabin windows and deck lights have the same inset frame and muntins.
-fn glazing(uv: vec2f, px: vec2f, lamp: vec3f, reflected: vec3f) -> vec3f {
-    let d = abs(uv - .5);
-    let rim = max(d.x, d.y);
-    let p = max(px.x, px.y);
-    let bar = max(stripe(d.x, .032, px.x), stripe(d.y, .032, px.y));
-    let pane = (1. - stripe(.5 - rim, .096, p)) * (1. - bar * .91);
-    let bevel = stripe(rim - .462, .022, p);
-    let glint = stripe(fract(uv.x * 2.) - .46 * fract(uv.y * 2.) - .19, .092, p * 2.);
-    let bright = (1.4 - .84 * uv.y - .50 * d.x) * (1. - .45 * smoothstep(.24, .46, rim));
-    let frame = vec3f(.031, .013, .005) + vec3f(.72, .34, .068) * bevel * (.25 + uv.y);
-    let glass = lamp * bright + reflected * (.14 + .74 * glint);
-    return mix(frame, glass, pane);
+// Apertures are measured in the hull's own coordinates. Cut through the
+// backing planks as well as the outer skin, including the coaming under
+// the skylight. The whole quarter gallery looks into one furnished room.
+fn backing(i: Model) -> bool {
+    let p = i.l;
+    if p.x > -14.8 || i.m > 8.5 { return false; }
+    if p.z>4.40 && p.z<5.15 {
+        if abs(i.m-1.)<.5 && abs(p.x+15.90)<.84 && abs(p.y)<.74 { return true; }
+        if abs(i.m-7.)<.5 && abs(abs(p.x+15.90)-.4)<.29 && abs(p.y)<.54 { return true; }
+    }
+    if abs(p.y)<3.20 || p.z<2.2 || p.z>4.05 { return false; }
+    if i.m<.5 || (abs(i.m-7.)<.5 && abs(i.tint.r-.075)<.003) {
+        let b = (p.x+18.15+1.37635*pow((p.z+.4)/6.6,1.15))/1.45;
+        let angle = abs(asin(clamp(b,-1.,1.)));
+        let dz = min(abs(p.z-2.54),abs(p.z-3.70));
+        return min(angle,abs(angle-.8)) < .235 && dz < .275;
+    }
+    return false;
+}
+
+fn panes(i: Model, px: vec2f, view: vec3f) -> vec4f {
+    var uv = i.x;
+    var pixel = px;
+    if abs(i.m-6.)<.5 {
+        let cell = vec2f(uv.x*7.,(uv.y-.505)/.155);
+        if cell.y<=0. || cell.y>=2. { return vec4f(0); }
+        uv = (fract(cell)-.15)/.7;
+        pixel *= vec2f(7.,1./.155)/.7;
+    } else if abs(i.m-9.)>.5 || i.tint.r>3.4 { return vec4f(0); }
+    let d = abs(uv-.5);
+    if max(d.x,d.y)>.5 { return vec4f(0); }
+    let edgeWidth = max(pixel.x,pixel.y);
+    let frame = max(stripe(.5-max(d.x,d.y),.083,edgeWidth),
+                    max(stripe(d.x,.022,pixel.x),stripe(d.y,.024,pixel.y)));
+    let normal = normalize(i.n);
+    let fresnel = .065+.68*pow(1.-saturate(abs(dot(normal,view))),5.);
+    let reflection = reflect(-view,normal);
+    let skyLight = edge(reflection.xy+1e-4) * (.25+.55*saturate(reflection.z+.5));
+    let brass = vec3f(.15,.065,.017) + stripe(.5-max(d.x,d.y)-.047,.017,edgeWidth)*vec3f(.44,.19,.035);
+    return vec4f(mix(skyLight*fresnel,brass,frame),mix(fresnel,1.,frame));
+}
+
+fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
+    let toLight = light-p;
+    let r2 = dot(toLight,toLight);
+    return (.22+.78*max(dot(n,normalize(toLight)),0.))/(.18+r2);
+}
+
+fn cabinLight(i: Model, view: vec3f) -> vec3f {
+    if i.tint.r>2. { return i.tint; }
+    let p = i.l;
+    let n = u.hull*(i.n*sign(dot(view,i.n)));
+    let warmth = lantern(p,n,vec3f(-18.44,0.,3.38))*2.7
+        + lantern(p,n,vec3f(-17.29,2.25,3.5))*1.8
+        + lantern(p,n,vec3f(-17.29,-2.25,3.5))*1.8;
+    let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
+    let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
+    let boards = timber(grain,vec2f(.016,.06));
+    let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
+    return i.tint*boards*(vec3f(.14,.12,.105)+glow);
 }
 
 fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale: f32) -> Finish {
@@ -95,7 +142,7 @@ fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale
     return f;
 }
 
-fn transom(x: vec2f, dx: vec2f, reflected: vec3f) -> Finish {
+fn transom(x: vec2f, dx: vec2f) -> Finish {
     let boards = vec2f(2., 28.);
     var f = surface(vec3f(.075, .032, .017) * timber(x * boards, dx * boards), .16);
     // Two rows follow the slope of the stern, three brass rails frame them.
@@ -109,11 +156,6 @@ fn transom(x: vec2f, dx: vec2f, reflected: vec3f) -> Finish {
     }
     if row > 0. && row < 2. {
         f.metal = max(f.metal, stripe(dist - .375, .029, max(px.x, px.y)));
-        if dist < .35 {
-            f.albedo *= .09;
-            let lamp = vec3f(2.65, .87, .124) * (.73 + .45 * rnd(floor(uv)));
-            f.emission = glazing((fract(uv) - .15) / .7, px / .7, lamp, reflected);
-        }
     }
     f.albedo = mix(f.albedo, vec3f(.63, .33, .076), f.metal);
     return f;
@@ -208,7 +250,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
         return surface(vec3f(.024, .019, .014), .05);
     }
     if m < 6.5 {
-        return transom(x, px, reflected);
+        return transom(x, px);
     }
     if m < 8.5 {
         let brass = smoothstep(.55, .6, tint.r) * (1. - smoothstep(.13, .18, tint.b));
@@ -224,7 +266,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
             let rib = stripe(repeatDist(x.x * 4.), .067, px.x * 4.);
             light.emission = tint * (1. - .68 * rib) * (.73 + .45 * sin(x.y * 3.1416));
         } else {
-            light.emission = glazing(x, px, tint * vec3f(1.28, .83, .47), reflected);
+            light.albedo = vec3f(.18, .075, .017);
         }
         return light;
     }
@@ -255,6 +297,7 @@ fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
 }
 
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f) -> vec3f {
+    if i.m>10.5 { return cabinLight(i, view); }
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
     let reflected = edge(reflect(-view, n).xy + 1e-4);
@@ -286,7 +329,11 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f) ->
     let pixel = footprint(i, i.w);
     let coord = vec2f(i.pos.x, u.view.y - i.pos.y);
     if slash((coord / u.view * 2. - 1.) * vec2f(u.A, 1.)) > u.over { discard; }
-    let c = shadeShip(i, facing, i.w, pixel, normalize(u.eye - i.w));
+    if backing(i) { discard; }
+    let view = normalize(u.eye-i.w);
+    let pane = panes(i,pixel.uv,view);
+    if pane.a>0. { return pane; }
+    let c = shadeShip(i, facing, i.w, pixel, view);
     return vec4f(tone(c), 1.);
 }
 
@@ -296,6 +343,9 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f) ->
     let pixel = footprint(i, p);
     if i.w.z > .4 { discard; }
     let view = normalize(u.eye * mirrorSign - p);
+    if backing(i) { discard; }
+    let pane = panes(i,pixel.uv,view);
+    if pane.a>0. { return pane; }
     return vec4f(shadeShip(i, facing, p, pixel, view), 1.);
 }
 "#;

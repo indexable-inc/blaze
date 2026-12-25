@@ -16,13 +16,16 @@ fn resized(out: &mut impl core::fmt::Write, width: u32, height: u32) -> core::fm
 fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let solid = page_ship::SOLID;
     let all = page_ship::COUNT;
+    let inside = page_ship::cabin::VERTICES;
     let limb = page_ship::capsule().len()/core::mem::size_of::<[f32;4]>();
     write!(out, r#"{{"buffers":{{
   "ship":[{all},[3,3,2,2,4]],
+  "cabin":[{inside},[3,3,2,2,4]],
   "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
 }},
 "ranges":{{
   "solid":["ship",0,{solid}],
+  "room":["cabin",0,{inside}],
   "rope":["ship",{solid},{},"line-list"],
   "crew":["capsule",0,{limb}],
   "grid":[null,0,"strip","triangle-strip"],
@@ -100,13 +103,15 @@ const SETUP: &str = r#"
   "dome":["full","dome",[0]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
-  "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw"}],
+  "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
+  "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
   "mirrorman":["downMan","glass",[0,16,17],"crew",{"face":"cw"}],
   "heaven":["flatScreen","heaven",[0]],
   "water":["grid","water",[0,6,7,8,9,10,11,12,13,14],"grid"],
   "cut":["flatScreen","paper",[0,6,15],null,{"blend":["zero","one-minus-src-alpha"],"depth":false}],
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
-  "frontship":["lookShip","front",[0,16,17],"solid"],
+  "room":["lookShip","front",[0,16,17],"room"],
+  "frontship":["lookShip","front",[0,16,17],"solid",{"blend":["one","one-minus-src-alpha"]}],
   "rope":["lookShip","front",[0,16,17],"rope"],
   "frontman":["lookMan","front",[0,16,17],"crew"],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
@@ -138,9 +143,9 @@ const PASSES: &str = r#"],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
   ["draw","dark",[["shadeship"],["shademan"]]],
-  ["draw","mirror",[["mirrorship"],["mirrorman"]]],
+  ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
-    ["frontship"],["rope"],["frontman"],["spray"]]],
+    ["room"],["frontship"],["rope"],["frontman"],["spray"]]],
   ["swap","past","disp"],
   ["swap","trail","wake"]
 ]
