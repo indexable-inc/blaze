@@ -47,7 +47,7 @@ fn sweep(start:Vec3,delta:Vec2,radius:f64) -> Option<math::Sweep> {
         let size = Vec3::new(b.half-b.margin,b.beam-b.margin,0.0);
         let shape = math::Aabb3::new(center-size,center+size);
         if let Some(hit) = shape.sweep_disc(origin,delta,radius.min(b.margin)) {
-            if hit.normal.dot(delta)<0.0 && first.is_none_or(|prior:math::Sweep| hit.time<prior.time) {
+            if (delta==Vec2::ZERO || hit.normal.dot(delta)<0.0) && first.is_none_or(|prior:math::Sweep| hit.time<prior.time) {
                 first = Some(hit);
             }
         }
@@ -70,8 +70,9 @@ fn unobstructed(a:deck::Point,b:deck::Point) -> bool {
 fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
     if x.abs()>6.5 && x.abs()<9.0 && z<3.0 {
         let ([low,lane,_],[high,_,_]) = walk::flight(x);
-        if (x-low)*(high-x)>0.0 && (y.abs()-lane).abs()<0.64 {
-            return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:0.64,margin:RADIUS));
+        let beam = walk::stairs(x).outer(crate::watch::CORE*0.5);
+        if (x-low)*(high-x)>0.0 && (y.abs()-lane).abs()<beam {
+            return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:beam,margin:RADIUS));
         }
     }
     block(x,y)
@@ -91,9 +92,9 @@ fn support(at:deck::Point, candidate:[f64;2]) -> [f64;2] {
         let ([low,lane,_],[high,_,_]) = walk::flight(u);
         let span = high-low;
         let t = (u-low)/span;
-        let edge = if z<3.0 { t.min(0.70) }
-            else if (v.abs()-lane).abs()<=0.34 { t.max(1.0) }
-            else { t.max(1.14) };
+        let edge = if z<3.0 { t.min(walk::LIP) }
+            else if (v.abs()-lane).abs()<=walk::stairs(u).throat(crate::watch::CORE*0.5) { t.max(1.0) }
+            else { t.max(walk::SILL) };
         u = low+edge*span;
     }
     let limit = deck::rail(u);

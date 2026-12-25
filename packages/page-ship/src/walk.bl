@@ -9,6 +9,17 @@ use math::{Aabb3,Sweep,Vec2,Vec3};
 const STEPS:usize = 7;
 type Stairs(first:Vec3, pitch:Vec3, half:Vec3, sill:Vec3, landing:Vec3)
 
+// Newel centres and the widest piece of the post, its brass cap.
+// The mesh, crew and camera all measure from the same tread.
+const CAP:f64 = 0.056;
+impl Stairs {
+    fn post(self) -> f64 { self.half.y+0.019 }
+    fn toe(self) -> f64 { self.first.x-self.first.x.signum()*0.04 }
+    fn head(self) -> f64 { self.sill.x+self.first.x.signum()*0.06 }
+    fn throat(self,radius:f64) -> f64 { self.post()-CAP-radius }
+    fn outer(self,radius:f64) -> f64 { self.post()+CAP+radius }
+}
+
 fn stairs(x:f64) -> Stairs {
     let (step,cap) = if x<0.0 { (43356,42744) } else { (44556,43944) };
     let center = |i| (planks::corner(i)+planks::corner(i+4))*0.5;
@@ -42,8 +53,6 @@ fn flight(x:f64) -> (deck::Point,deck::Point) {
     (deck::node(first),deck::node(first+1))
 }
 
-const THROAT:f64 = 0.34;
-const OUTER:f64 = 0.64;
 const LIP:f64 = 0.70;
 const SILL:f64 = 1.14;
 const PASSAGE:f64 = 0.56;
@@ -61,25 +70,32 @@ fn first(best:Option<Sweep>, hit:Option<Sweep>, delta:Vec2) -> Option<Sweep> {
     best
 }
 
-// The stringers and the solid ledge beside the landing already include
-// shoulder clearance. Keep the centre opening free on each gangway.
+// Sweep the real radius around the newels. The rounded approach matters
+// where the forward gun leaves little room at the bottom of the stairs.
 fn gangway(start:Vec2, delta:Vec2) -> Option<Sweep> {
     let mut best = None;
     let end = start+delta;
+    let radius = obstacles::RADIUS;
     for sign in [-1.0,1.0] {
-        let ([low,lane,_],[high,_,_]) = flight(sign);
-        let a = low+LIP*(high-low);
-        let b = low+SILL*(high-low);
-        if start.x.max(end.x)<low.min(b) || start.x.min(end.x)>low.max(b) { continue; }
-        let inner = lane-THROAT;
-        let outer = lane+THROAT;
+        let ([low,_,_],[high,_,_]) = flight(sign);
+        let span = high-low;
+        let a = low+LIP*span+sign*radius;
+        let b = low+SILL*span-sign*radius;
+        if start.x.max(end.x)<low.min(b)-radius || start.x.min(end.x)>low.max(b)+radius { continue; }
+        let s = stairs(sign);
+        let lane = s.first.y;
+        let toe = s.toe()-sign*CAP;
+        let head = s.head()+sign*CAP;
+        let inner = lane-s.throat(0.0);
+        let outer = lane+s.throat(0.0);
+        let width = s.outer(0.0);
         for (x0,x1,y0,y1) in [
-            (low,high,lane-OUTER,inner),(low,high,outer,lane+OUTER),
-            (low,high,-inner,OUTER-lane),(low,high,-lane-OUTER,-outer),
+            (toe,head,lane-width,inner),(toe,head,outer,lane+width),
+            (toe,head,-inner,width-lane),(toe,head,-lane-width,-outer),
             (a,b,-inner,inner),(a,b,outer,6.0),(a,b,-6.0,-outer),
         ] {
             let bounds = Aabb3::new(Vec3::new(x0.min(x1),y0,0.0),Vec3::new(x0.max(x1),y1,0.0));
-            best = first(best,bounds.sweep_disc(start,delta,0.0),delta);
+            best = first(best,bounds.sweep_disc(start,delta,radius),delta);
         }
     }
     best
@@ -90,22 +106,19 @@ fn gangway(start:Vec2, delta:Vec2) -> Option<Sweep> {
 pub fn floor(x:f64, y:f64) -> Option<f64> {
     let beam = y.abs();
     if !(-18.2..16.0).contains(&x) || !y.is_finite() || beam > deck::rail(x) { return None; }
+    if gangway(Vec2::new(x,y),Vec2::ZERO).is_some() { return None; }
 
     // Follow a continuous ramp between the actual planks under both
     // landings. Feet use individual treads, the camera need not bob.
     let ([low,lane,_],[high,_,_]) = flight(x);
     let along = (x-low)/(high-low);
     let across = (beam-lane).abs();
-    if along >= 0.0 && along <= 1.0 && across <= THROAT {
+    if along >= 0.0 && along <= 1.0 && across <= stairs(x).post() {
         let bottom = planks::height(low,y)?;
         let top = planks::height(high,y)?;
         return Some(bottom+(top-bottom)*along);
     }
-    if along > LIP && along < SILL && across > THROAT
-        || along > 0.0 && along < 1.0 && across < OUTER {
-        return None;
-    }
-    if !obstacles::clear(x,y) { return None; }
+    if obstacles::sweep(Vec3::new(x,y,0.0),Vec2::ZERO,obstacles::RADIUS).is_some() { return None; }
     planks::height(x,y)
 }
 
@@ -317,7 +330,8 @@ fn a_clear_destination_does_not_allow_crossing_the_chart_or_stringers() {
         let delta = Vec2::new(0.0,side*1.6);
         let hit = gangway(start,delta).unwrap();
         let stop = start+delta*hit.time;
-        assert!((stop.y.abs()-1.56).abs()<0.001);
+        let s = stairs(start.x);
+        assert!((stop.y.abs()+s.outer(obstacles::RADIUS)-s.first.y).abs()<1e-6);
         assert_eq!(hit.slide(delta),Vec2::ZERO);
     }
 }
@@ -394,16 +408,16 @@ fn a_clear_walk_can_cross_both_gangways_and_return() {
     let crew = Watch::default();
     let mut w = Walker::default();
     assert_eq!(Some(w.z),floor(w.x,w.y));
-    let mut low = w.z;
+    let mut low = w.eye();
     let mut last = w.eye()[2];
     for _ in 0..900 {
         w.advance(1.0/60.0,1.0,0.0,0.0,crew,mut room).unwrap();
         let z = w.eye()[2];
-        low = low.min(w.z);
+        if z<low[2] { low = w.eye(); }
         assert!((z-last).abs()<0.031,"at {} from {last} to {z}",w.x);
         last = z;
     }
-    assert!((low-planks::height(6.7,1.9).unwrap()).abs()<0.001);
+    assert!((low[2]-1.62-planks::height(6.7,low[1]).unwrap()).abs()<0.001);
     assert!(w.x>11.0 && w.z>3.6);
     for _ in 0..220 { w.advance(0.1,-1.0,0.0,0.0,crew,mut room).unwrap(); }
     assert!(w.x< -18.1 && w.x>= -18.2);
