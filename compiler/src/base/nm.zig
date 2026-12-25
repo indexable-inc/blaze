@@ -1,5 +1,6 @@
-//! `nm` of a Mach-O object of 64 bits, the only kind that the C compiler here writes for the host.
+//! `nm` for the 64-bit Mach-O and ELF objects the host C compiler writes.
 const std = @import("std");
+const object = @import("object.zig");
 const tool = @import("tool.zig");
 const macho = std.macho;
 const S = tool.S;
@@ -77,8 +78,16 @@ fn at(comptime T: type, t: *tool.Tool, file: S, text: S, i: usize) tool.Error!T 
 }
 
 fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Symbol {
+    if (std.mem.startsWith(u8, text, std.elf.MAGIC)) {
+        var fault: object.Fault = .{ .a = t.a };
+        return readElf(.{ .a = t.a, .b = text, .fault = &fault }, all, outer) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidObject => t.unsupported("the malformed ELF object {s}", .{file}),
+            else => t.unsupported("the object {s}, {s}", .{ file, fault.text }),
+        };
+    }
     const head = if (text.len < 4) return t.unsupported("the file {s}, which is no object", .{file}) else try at(macho.mach_header_64, t, file, text, 0);
-    if (head.magic != macho.MH_MAGIC_64) return t.unsupported("the file {s}, which is no Mach-O object of 64 bits", .{file});
+    if (head.magic != macho.MH_MAGIC_64) return t.unsupported("the file {s}, which is no 64-bit Mach-O or ELF object", .{file});
     var sections: std.ArrayList([2]S) = .empty;
     var out: std.ArrayList(Symbol) = .empty;
     var i: usize = @sizeOf(macho.mach_header_64);
@@ -127,4 +136,58 @@ fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Sy
         try out.append(t.a, .{ .name = name, .value = s.n_value, .kind = letter, .defined = defined });
     }
     return out.items;
+}
+
+fn readElf(r: object.Reader, all: bool, outer: bool) object.Error![]Symbol {
+    const elf = try object.elf(r);
+    defer r.a.free(elf.heads);
+    var out: std.ArrayList(Symbol) = .empty;
+    for (0..elf.count) |i| {
+        const s = try elf.symbol(r, i);
+        const local = s.info.bind == .LOCAL;
+        if (outer and local) continue;
+        if (!all and (s.info.type == .FILE or s.info.type == .SECTION or mapping(elf.machine, s))) continue;
+        var name = s.name;
+        if (s.info.type == .SECTION and name.len == 0) {
+            if (s.home >= elf.heads.len) return error.InvalidObject;
+            name = try r.text(elf.names, elf.heads[s.home].name);
+        }
+        if (name.len == 0) continue;
+        const kind = elfKind(&elf, s);
+        try out.append(r.a, .{
+            .name = name,
+            .kind = if (local) std.ascii.toLower(kind) else kind,
+            .value = if (s.home == std.elf.SHN_COMMON) s.size else s.value,
+            .defined = s.home != std.elf.SHN_UNDEF,
+        });
+    }
+    return out.items;
+}
+
+/// The AArch64 ABI marks code and data ranges with local labels, exposed only by -a.
+fn mapping(machine: object.Machine, s: object.Elf.Symbol) bool {
+    if (machine != .aarch64 or s.info.type != .NOTYPE or s.info.bind != .LOCAL or s.size != 0) return false;
+    const n = s.name;
+    return n.len >= 2 and n[0] == '$' and (n[1] == 'x' or n[1] == 'd') and (n.len == 2 or n[2] == '.');
+}
+
+fn elfKind(elf: *const object.Elf, s: object.Elf.Symbol) u8 {
+    if (s.info.bind == .WEAK) {
+        const kind: u8 = if (s.info.type == .OBJECT) 'V' else 'W';
+        return if (s.home == std.elf.SHN_UNDEF) std.ascii.toLower(kind) else kind;
+    }
+    if (s.info.bind == std.elf.STB.GNU_UNIQUE) return 'u';
+    if (s.info.type == std.elf.STT.GNU_IFUNC) return 'i';
+    switch (s.home) {
+        std.elf.SHN_UNDEF => return 'U',
+        std.elf.SHN_ABS => return 'A',
+        std.elf.SHN_COMMON => return 'C',
+        else => {},
+    }
+    std.debug.assert(s.home < elf.heads.len);
+    const h = elf.heads[s.home];
+    if (h.flags & 2 == 0) return 'N';
+    if (h.flags & 4 != 0) return 'T';
+    if (h.kind == std.elf.SHT_NOBITS) return 'B';
+    return if (h.flags & 1 != 0) 'D' else 'R';
 }
