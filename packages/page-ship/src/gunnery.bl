@@ -105,10 +105,13 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
     // surfaces face inward. Leave the inboard and outboard ends open.
     let at = port(breech,direction);
     let [left,right,_,_,sill,lintel] = math::Aabb3::new(at-PORT,at+PORT).faces();
+    let timber = mesh.material;
+    mesh.material = 7.25; // Only the inside of a lining board is exposed.
     for (face,n) in [(left,X),(right,-X),(sill,Z),(lintel,-Z)] {
         let [a,b,c,d] = face;
         for p in [a,d,c,a,c,b] { mesh.emit(p,n,[0.091,0.033,0.014]); }
     }
+    mesh.material = timber;
 }
 
 fn insert(mut mesh: Mesh<'_>, base: usize) {
@@ -145,6 +148,7 @@ fn all_guns_have_lips_bores_and_closed_wheels() {
             assert!(y.abs()<1e-6 && x.abs()+z.abs()>0.1);
             assert!(normal.dot(breech-position(a))>0.0);
             for p in [a,b,c] {
+                assert_eq!(p[8],7.25);
                 let d = position(p)-breech;
                 assert!((1.5..2.1).contains(&d.y.abs()));
                 assert!(d.x.abs()>0.3 && (d.z-0.065).abs()>0.24);
