@@ -481,9 +481,10 @@ test neckerchief_turns_with_the_chest_and_tucks_under_the_knot {
                 if p.color==clothes.scarf {
                     assert_eq!(p.kind,Material::Fold);
                     let part = Part { a:local(p.a),b:local(p.b),..p };
-                    if lean==0.0 { rest[count]=part; }
-                    assert!((part.a-rest[count].a).length()<1e-8);
-                    assert!((part.b-rest[count].b).length()<1e-8);
+                    let expected = rest.get_mut(count).unwrap();
+                    if lean==0.0 { *expected=part; }
+                    assert!((part.a-expected.a).length()<1e-8);
+                    assert!((part.b-expected.b).length()<1e-8);
                     count += 1;
                 }
             });
