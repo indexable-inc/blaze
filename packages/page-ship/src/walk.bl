@@ -2,7 +2,7 @@
 use crate::{Watch,cabin,deck,obstacles,planks};
 #[cfg(test)]
 use crate::gunnery;
-use math::Vec3;
+use math::{Aabb3,Sweep,Vec2,Vec3};
 
 // The upper face of each original plank starts a 36-vertex solid.
 // The last step meets the wider sill at the head of the ladder.
@@ -42,6 +42,49 @@ fn flight(x:f64) -> (deck::Point,deck::Point) {
     (deck::node(first),deck::node(first+1))
 }
 
+const THROAT:f64 = 0.34;
+const OUTER:f64 = 0.64;
+const LIP:f64 = 0.70;
+const SILL:f64 = 1.14;
+const PASSAGE:f64 = 0.56;
+
+fn first(best:Option<Sweep>, hit:Option<Sweep>, delta:Vec2) -> Option<Sweep> {
+    if let Some(h) = hit {
+        // At rest recover from the deepest overlap. In motion leave a
+        // way out of it, even if another sailor has walked into us.
+        if delta==Vec2::ZERO {
+            if h.depth>0.0 && best.is_none_or(|old| h.depth>old.depth) { return Some(h); }
+        } else if h.normal.dot(delta)<0.0 && best.is_none_or(|old| h.time<old.time) {
+            return Some(h);
+        }
+    }
+    best
+}
+
+// The stringers and the solid ledge beside the landing already include
+// shoulder clearance. Keep the centre opening free on each gangway.
+fn gangway(start:Vec2, delta:Vec2) -> Option<Sweep> {
+    let mut best = None;
+    let end = start+delta;
+    for sign in [-1.0,1.0] {
+        let ([low,lane,_],[high,_,_]) = flight(sign);
+        let a = low+LIP*(high-low);
+        let b = low+SILL*(high-low);
+        if start.x.max(end.x)<low.min(b) || start.x.min(end.x)>low.max(b) { continue; }
+        let inner = lane-THROAT;
+        let outer = lane+THROAT;
+        for (x0,x1,y0,y1) in [
+            (low,high,lane-OUTER,inner),(low,high,outer,lane+OUTER),
+            (low,high,-inner,OUTER-lane),(low,high,-lane-OUTER,-outer),
+            (a,b,-inner,inner),(a,b,outer,6.0),(a,b,-6.0,-outer),
+        ] {
+            let bounds = Aabb3::new(Vec3::new(x0.min(x1),y0,0.0),Vec3::new(x0.max(x1),y1,0.0));
+            best = first(best,bounds.sweep_disc(start,delta,0.0),delta);
+        }
+    }
+    best
+}
+
 /// Height of the planking at the walker's feet. A missing surface marks
 /// the rail, a bulkhead or the shoulder clearance around a fitting.
 pub fn floor(x:f64, y:f64) -> Option<f64> {
@@ -53,13 +96,13 @@ pub fn floor(x:f64, y:f64) -> Option<f64> {
     let ([low,lane,_],[high,_,_]) = flight(x);
     let along = (x-low)/(high-low);
     let across = (beam-lane).abs();
-    if along >= 0.0 && along <= 1.0 && across <= 0.34 {
+    if along >= 0.0 && along <= 1.0 && across <= THROAT {
         let bottom = planks::height(low,y)?;
         let top = planks::height(high,y)?;
         return Some(bottom+(top-bottom)*along);
     }
-    if along > 0.70 && along < 1.14 && across > 0.34
-        || along > 0.0 && along < 1.0 && across < 0.64 {
+    if along > LIP && along < SILL && across > THROAT
+        || along > 0.0 && along < 1.0 && across < OUTER {
         return None;
     }
     if !obstacles::clear(x,y) { return None; }
@@ -98,6 +141,10 @@ impl Walker {
         if dt<=0.0 || !dt.is_finite() || !forward.is_finite() || !side.is_finite() || !turn.is_finite() {
             return Ok(());
         }
+        if let Some(hit) = self.sailors(Vec2::ZERO,crew) {
+            let escape = hit.normal*hit.depth.min(0.5*dt).min(0.019);
+            self.slide(escape,crew,mut *room)?;
+        }
         if forward==0.0 && side==0.0 && turn==0.0
             && self.vx.abs()+self.vy.abs()+self.spin.abs()<1e-6 { return Ok(()); }
         // A resumed tab cannot leap a rail. Substep even at low frame
@@ -119,31 +166,69 @@ impl Walker {
         Ok(())
     }
 
-    fn stride(mut self, forward:f64, side:f64, crew:Watch,room:&mut cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
-        let mut dx = forward;
-        let mut dy = side;
-        if dx.abs()+dy.abs()<1e-8 { return Ok(()); }
-        // Remove only the component into a passing sailor. There is
-        // always a way back out if the sailor steps onto our position.
-        if !self.inside && crew.n>0 {
-            for hand in crew.hands.iter() {
-                if hand.away || hand.hidden { continue; }
-                let [x,y,z] = hand.path.at;
-                if (z-self.z).abs()>1.25 { continue; }
-                let a = self.x-x-hand.offset[0];
-                let b = self.y-y-hand.offset[1];
-                let d = a*a+b*b;
-                let approach = dx*a+dy*b;
-                if d<0.56*0.56 && d>0.0 && approach<0.0 {
-                    dx -= a*approach/d;
-                    dy -= b*approach/d;
-                }
-            }
+    fn sailors(self, delta:Vec2, crew:Watch) -> Option<Sweep> {
+        if self.inside || crew.n==0 { return None; }
+        let start = Vec2::new(self.x,self.y);
+        let mut best = None;
+        for hand in crew.hands.iter() {
+            if hand.away || hand.hidden { continue; }
+            let [x,y,z] = hand.path.at;
+            let p = Vec3::new(x+hand.offset[0],y+hand.offset[1],z);
+            if (z-self.z).abs()>1.25 || (self.x-p.x).abs()>PASSAGE+delta.x.abs()
+                || (self.y-p.y).abs()>PASSAGE+delta.y.abs() { continue; }
+            best = first(best,Aabb3::new(p,p).sweep_disc(start,delta,PASSAGE),delta);
         }
-        // Retain tangential movement along a wall or gun carriage.
-        if self.try_step(dx,dy,mut *room)? { return Ok(()); }
-        if dx!=0.0 && self.try_step(dx,0.0,mut *room)? { return Ok(()); }
-        if dy!=0.0 { self.try_step(0.0,dy,mut *room)?; }
+        best
+    }
+
+    fn contact(self, delta:Vec2, crew:Watch, room:&mut cabin::Interior<'_>) -> Result<Option<Sweep>,ecs::EcsError> {
+        let start = Vec2::new(self.x,self.y);
+        let mut best = self.sailors(delta,crew);
+        if self.inside {
+            // Same live, already padded footprints as Interior::walkable.
+            let floor = room.floor;
+            room.objects.0.each_with_entity::<(&scene_physics::Body,&scene_physics::Collider)>(|id,(body,shape)| {
+                if id!=floor && (body.center.z-self.z).abs()<=shape.half.z {
+                    let bounds = Aabb3::new(body.center-shape.half,body.center+shape.half);
+                    best = first(best,bounds.sweep_disc(start,delta,0.0),delta);
+                }
+            })?;
+        } else {
+            let foot = Vec3::new(self.x,self.y,self.z);
+            best = first(best,obstacles::sweep(foot,delta,obstacles::RADIUS),delta);
+            best = first(best,gangway(start,delta),delta);
+        }
+        Ok(best)
+    }
+
+    fn slide(mut self, displacement:Vec2, crew:Watch,room:&mut cabin::Interior<'_>) -> Result<bool,ecs::EcsError> {
+        let mut delta = displacement;
+        let mut moved = false;
+        for _ in 0..4 {
+            let distance = delta.length();
+            if distance<1e-8 { return Ok(true); }
+            let Some(hit) = self.contact(delta,crew,mut *room)? else {
+                return Ok(self.try_step(delta.x,delta.y,mut *room)? || moved);
+            };
+            // Stop just short of the inclusive cabin footprints. Recast
+            // the tangent to avoid crossing a second object at a corner.
+            let step = delta*(hit.time-1e-6/distance).max(0.0);
+            if step!=Vec2::ZERO {
+                if !self.try_step(step.x,step.y,mut *room)? { return Ok(moved); }
+                moved = true;
+            }
+            delta = hit.slide(delta);
+        }
+        Ok(moved)
+    }
+
+    fn stride(mut self, dx:f64, dy:f64, crew:Watch,room:&mut cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
+        if self.slide(Vec2::new(dx,dy),crew,mut *room)? { return Ok(()); }
+        // Curved hull and unsupported planking still reject the endpoint.
+        // Sweep each alternative too, never bypassing a sailor or fitting.
+        if dx!=0.0 && dy!=0.0 && !self.slide(Vec2::new(dx,0.0),crew,mut *room)? {
+            self.slide(Vec2::new(0.0,dy),crew,mut *room)?;
+        }
         Ok(())
     }
 
@@ -201,6 +286,40 @@ fn cabin_passages_reach_both_sides_of_the_chart_table() {
 #[cfg(test)]
 fn test_room() -> cabin::Interior<'static> {
     with alloc = own::testing::heap().alloc() { cabin::Interior::new().unwrap() }
+}
+
+#[test]
+fn long_steps_stop_at_a_sailor_and_an_idle_walker_yields_gradually() {
+    let mut room = test_room();
+    let mut crew = Watch::default();
+    let mut w = Walker::default();
+    crew.n = 1;
+    let x = w.x+0.8;
+    crew.hands[0].path.at = [x,w.y,w.z];
+    w.stride(1.7,0.0,crew,mut room).unwrap();
+    assert!(w.x<=x-PASSAGE && w.x>x-PASSAGE-0.01);
+    let stopped = w.x;
+    crew.hands[0].path.at[0] = stopped+0.5;
+    w.advance(0.05,0.0,0.0,0.0,crew,mut room).unwrap();
+    assert!(w.x<stopped && w.x>=stopped-0.02);
+}
+
+#[test]
+fn a_clear_destination_does_not_allow_crossing_the_chart_or_stringers() {
+    let mut room = test_room();
+    let crew = Watch::default();
+    let mut w = Walker::cabin();
+    assert!(room.walkable(w.x-2.0,1.65).unwrap());
+    w.stride(-2.0,1.65,crew,mut room).unwrap();
+    assert!((w.x+17.32).abs()<0.0001 && (w.y-1.65).abs()<0.0001);
+    for side in [-1.0,1.0] {
+        let start = Vec2::new(-7.35,side*1.4);
+        let delta = Vec2::new(0.0,side*1.6);
+        let hit = gangway(start,delta).unwrap();
+        let stop = start+delta*hit.time;
+        assert!((stop.y.abs()-1.56).abs()<0.001);
+        assert_eq!(hit.slide(delta),Vec2::ZERO);
+    }
 }
 
 #[test]
