@@ -60,7 +60,7 @@ mod tests;
 use core::fmt;
 
 use blaze_own::cap::{BrandedVec, Vec as CapVec};
-use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, String, Vec, replace_linear, take_option};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, String, Vec, replace_linear};
 use edition::{NoEdition, PackageEdition};
 
 use raw::{Raw, RawBuild, RawDep, RawEdition, RawMeta, RawPackage, RawTarget, RawVersion, RawWorkspace};
@@ -499,7 +499,7 @@ pub struct Layout<'a> {
     /// Path to its index in `manifests`.
     by_path: BTreeMap<Text<'a>, u32, Alloc<'a>>,
     /// Directory to its entries, sorted by name (`None`: no such directory).
-    listings: BTreeMap<Text<'a>, Option<CapVec<(Text<'a>, bool)>>, Alloc<'a>>,
+    listings: BTreeMap<Text<'a>, Option<Vec<(Text<'a>, bool), Alloc<'a>>>, Alloc<'a>>,
     /// Listing answers are infallible. Report malformed entries on the next pass.
     invalid_listing: bool,
     /// Whether the members' integration tests, examples and benches are read
@@ -514,13 +514,7 @@ pub struct Layout<'a> {
 impl Drop for Layout<'_> {
     #[blaze::consumes]
     fn drop(&mut self) {
-        let alloc = self.alloc;
-        replace_linear(&mut self.manifests, CapVec::new()).drop_with(alloc);
-        with alloc = alloc {
-            for entries in self.listings.values_mut() {
-                take_option(entries).drop_with(alloc);
-            }
-        }
+        replace_linear(&mut self.manifests, CapVec::new()).drop_with(self.alloc);
     }
 }
 
@@ -598,34 +592,27 @@ impl<'a> Layout<'a> {
             self.invalid_listing = true;
             return;
         };
-        let alloc = self.alloc;
-        with alloc = alloc {
-            let slot = self.listings.entry(dir).or_insert(None);
-            let Some(entries) = entries else {
-                take_option(slot).drop_with(alloc);
-                return;
-            };
-            let mut out = LinearGuard::new(
-                CapVec::with_capacity(entries.len().min(crate::MAX_INITIAL_CAPACITY)),
-                |rows: CapVec<(Text<'a>, bool)>| rows.drop_with(alloc),
-            );
-            for entry in entries {
-                // Every inferred target and glob appends a name as one component.
-                if matches!(entry.name, "" | "." | "..") || entry.name.contains('/') || !relative_path(entry.name) {
-                    self.invalid_listing = true;
-                    break;
-                }
-                out.push((String::from_str_in(entry.name, self.alloc), entry.is_dir));
-            }
-            // glob reads a directory's entries in name order; so do members and binaries here.
-            out.as_mut_slice().sort_unstable();
-            // Repeated entries must not multiply the frontier at every glob component.
-            out.dedup_with(drop);
-            if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+        let Some(entries) = entries else {
+            self.listings.insert(dir, None);
+            return;
+        };
+        let mut out = Vec::with_capacity_in(entries.len().min(crate::MAX_INITIAL_CAPACITY), self.alloc);
+        for entry in entries {
+            // Every inferred target and glob appends a name as one component.
+            if matches!(entry.name, "" | "." | "..") || entry.name.contains('/') || !relative_path(entry.name) {
                 self.invalid_listing = true;
+                break;
             }
-            replace_linear(slot, Some(LinearGuard::dismiss(out))).drop_with(alloc);
+            out.push((String::from_str_in(entry.name, self.alloc), entry.is_dir));
         }
+        // glob reads a directory's entries in name order; so do members and binaries here.
+        out.sort_unstable();
+        // Repeated entries must not multiply the frontier at every glob component.
+        out.dedup();
+        if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+            self.invalid_listing = true;
+        }
+        self.listings.insert(dir, Some(out));
     }
 
     fn answer(&self, id: ManifestId) -> Option<&Answer<'a>> {
