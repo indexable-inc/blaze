@@ -13,15 +13,33 @@ pub struct AsciiSet {
 }
 
 impl AsciiSet {
+    const fn insert(&mut self, ascii: usize) {
+        self.columns[ascii & 15] |= 1 << (ascii >> 4);
+    }
+
+    /// Select ASCII bytes whose entry in a byte classification table is nonzero.
+    /// Missing entries and entries at indices 128 and above never match.
+    pub const fn from_table(table: &[u8]) -> Self {
+        let mut set = Self { columns: [0; 16] };
+        let mut i = 0usize;
+        while i < 128 && i < table.len() {
+            if table[i] != 0 {
+                set.insert(i);
+            }
+            i += 1;
+        }
+        set
+    }
+
     /// Ask about each ASCII byte once, in order.
     pub fn new(mut includes: impl FnMut(u8) -> bool) -> Self {
-        let mut columns = [0u8; 16];
+        let mut set = Self { columns: [0; 16] };
         for byte in 0..128u8 {
             if includes(byte) {
-                columns[usize::from(byte & 15)] |= 1 << (byte >> 4);
+                set.insert(usize::from(byte));
             }
         }
-        Self { columns }
+        set
     }
 
     /// One bit for each matching lane. Bit zero is the first byte.
