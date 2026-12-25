@@ -1507,19 +1507,32 @@ pub const BuildOptions = struct {
     }
 
     // Only the executable depends on the goal. Retain the existing key for ordinary builds.
-    fn identity(o: BuildOptions, a: A, target: Target) !S {
+    /// `place` is where `output` is from any directory.
+    fn identity(o: BuildOptions, a: A, target: Target, place: ?S) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{
+        return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}{s}{s}", .{
             try o.withoutKey(a),                      if (o.sample_run) "sample-map " else "",
             prefix,                                   if (o.single_package) "package " else "",
             target,                                   o.tests,
             o.stored_macros,                          o.each,
             o.until orelse "",                        o.bin orelse "",
             if (o.module == null) "" else " module ", o.module orelse "",
+            if (place == null) "" else " output ",    place orelse "",
         });
+    }
+
+    /// `made` as a record names them.
+    fn named(o: BuildOptions, a: A, made: []const S, place: ?S) ![]const S {
+        const out = try a.dupe(S, made);
+        for (out) |*file| {
+            if (place != null and std.mem.eql(u8, file.*, o.output.?)) {
+                file.* = place.?;
+            }
+        }
+        return out;
     }
 };
 
@@ -2288,15 +2301,22 @@ pub fn make(
         }
         optimization.project_samples = optimization.counts != null;
     }
-    var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target)) };
+    // The next build can start in another directory.
+    const output: ?S = if (build_options.output) |file|
+        try fs.path.join(
+            a,
+            &.{ if (fs.path.isAbsolute(file)) "" else try Io.Dir.cwd().realPathFileAlloc(io, ".", a), file },
+        )
+    else
+        null;
+    var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target, output)) };
     if (build_options.script_inputs) |trace| trace.options = built.what;
-    // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
+    // The library of a caller has no record of what it used.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = build_options.result != null or
         build_options.limits.len != 0 or
         build_options.caps_default != null;
     const from: From = if (lib == null and
-        build_options.output == null and
         optimization.map == null and
         optimization.inventory == null and
         build_options.explain == null and
@@ -2313,14 +2333,16 @@ pub fn make(
         .until = build_options.until,
         .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
     }) catch |err| {
+        // `-o` names one file, and whoever gave it finds it by that name.
+        const asked: ?[]const S = if (build_options.output) |file| try a.dupe(S, &.{file}) else null;
         if (err == error.Unchanged) {
             return .{
                 .status = 0,
                 .dir = built.dir,
                 .alone = built.alone,
-                .programs = built.programs.made,
+                .programs = if (built.programs.made.len != 0) asked orelse built.programs.made else &.{},
                 .started = built.programs.started,
-                .modules = built.programs.modules,
+                .modules = if (built.programs.modules.len != 0) asked orelse built.programs.modules else &.{},
                 .plan = built.test_plan,
             };
         }
@@ -2666,9 +2688,9 @@ pub fn make(
     if (status == 0 and loaded_package.report.status() == 0 and build_options.result == null) {
         if (loaded_package.settling) |settlement| {
             settlement.record.keep(a, loaded_package.library.?.uses, settlement.witness, &.{}, .{
-                .made = made.items,
+                .made = try build_options.named(a, made.items, output),
                 .started = started.items,
-                .modules = modules.items,
+                .modules = try build_options.named(a, modules.items, output),
             }) catch |err| try messages.print(
                 "the next build makes all of this again, because its record is not written: {t}\n",
                 .{err},
@@ -3347,7 +3369,7 @@ test "native optimization goals select distinct executable records across build,
     const a = arena.allocator();
     const default = BuildOptions.parse(&.{}).?;
     try t.expectEqual(native.Goal.build, default.goal);
-    const key = try default.identity(a, .aarch64_linux);
+    const key = try default.identity(a, .aarch64_linux, null);
     var keys: std.EnumArray(native.Goal, S) = undefined;
     for (std.enums.values(native.Goal)) |goal| {
         const args = &.{ "--opt", @tagName(goal) };
@@ -3355,7 +3377,7 @@ test "native optimization goals select distinct executable records across build,
         try t.expectEqual(goal, build_opts.goal);
         try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
         try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
-        const id = try build_opts.identity(a, .aarch64_linux);
+        const id = try build_opts.identity(a, .aarch64_linux, null);
         try t.expectEqual(goal == .build, std.mem.eql(u8, key, id));
         keys.set(goal, id);
     }
