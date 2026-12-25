@@ -36,7 +36,17 @@ function patch(source, surface) {
   if (offset < 0) return;
   templates.innerHTML = source.slice(offset);
   for (const fragment of templates.content.children) {
-    const {target,attr,remove,history:action,zoom,from} = fragment.dataset;
+    const {target,attr,attrs,remove,history:action,zoom,from} = fragment.dataset;
+    if (attrs) {
+      for (const row of fragment.content.textContent.split('\n')) {
+        const end = row.indexOf(' ');
+        if (end < 1) continue;
+        const node = document.getElementById(row.slice(0,end));
+        const value = row.slice(end+1);
+        if (node.getAttribute(attrs) !== value) node.setAttribute(attrs,value);
+      }
+      continue;
+    }
     for (const node of document.querySelectorAll(target)) {
       if (action === 'push') history.pushState({fromGallery:true},'',node.hash);
       else if (action === 'replace') history.replaceState(history.state,'',node.hash);
@@ -46,10 +56,11 @@ function patch(source, surface) {
         const {left,top,width,height} = pick(from).getBoundingClientRect();
         const {radius,zoomMs,easing} = node.closest('[data-zoom-ms]').dataset;
         node.getAnimations().forEach(a => a.cancel());
-        node.animate([
+        const frames = [
           {left:left+'px',top:top+'px',width:width+'px',height:height+'px',borderRadius:radius},
           {left:'0',top:'0',width:'100%',height:'100%',borderRadius:'0'}
-        ], {duration:+zoomMs,easing,direction:zoom});
+        ];
+        node.animate(zoom === 'reverse' ? frames.reverse() : frames, {duration:+zoomMs,easing});
       } else if (fragment.hasAttribute('data-focus')) node.focus({preventScroll:true});
       else if (remove) node.removeAttribute(remove);
       else if (attr) {
@@ -141,11 +152,12 @@ async function start() {
   const watch = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const view = views.get(entry.target);
+      if (view.visible && !entry.isIntersecting) w.leave_surface(view.id);
       view.visible = entry.isIntersecting;
       view.entered = entry.isIntersecting;
       view.dirty = true;
     }
-  });
+  }, {rootMargin:document.body.dataset.margin});
   function hill(el,w,text,patch,invalidate) {
     let draw, last;
     mountHill(el.closest('section'),'hill.wasm').then(render => {
@@ -162,13 +174,15 @@ async function start() {
     const id = +el.dataset.surface;
     const {render,pointer} = el.dataset;
     const camera = el.parentElement.querySelector('canvas[data-camera]');
-    let last, film;
+    let last, film, lastFilm = -Infinity;
     const view = {dirty:true,last:0,visible:false,id,fps:+el.dataset.fps,link:el.closest('a'),paint(t) {
       const source = text(w.view(id,still.matches && camera ? 0 : t,el.clientWidth,el.clientHeight));
       if (source !== last) patch(last = source,el);
-      if (camera) {
+      if (camera && camera.checkVisibility({visibilityProperty:true}) &&
+          (still.matches || t-lastFilm >= 1/+camera.dataset.fps - .0005)) {
         film ??= ocean(camera,w,text,patch,() => { view.dirty = true; });
         film(t);
+        lastFilm = t;
       }
     }};
     if (render) view.paint = t => {
@@ -179,6 +193,12 @@ async function start() {
     watch.observe(el);
     if (pointer === 'none') continue;
     const box = pointer === 'parent' ? el.parentElement : el;
+    if (el.hasAttribute('data-hold')) box.addEventListener('touchstart',e => {
+      if (e.touches.length !== 1) return;
+      const p = e.touches[0], r = box.getBoundingClientRect();
+      if (w.hold_surface(id,p.clientX-r.left,p.clientY-r.top,r.width,r.height,
+          +!!e.target.closest('[data-pin]'))) e.preventDefault();
+    },{passive:false});
     for (const [name,kind] of [['pointermove',0],['pointerdown',1],['pointerup',2],['pointercancel',2],['pointerleave',3]]) {
       box.addEventListener(name,e => {
         if (!e.isPrimary || kind === 3 && !el.hasAttribute('data-leave')) return;
@@ -194,10 +214,13 @@ async function start() {
   function tick(ms) {
     for (const [el,v] of views) {
       if (!v.visible || el.closest('[inert]')) continue;
-      if (!v.dirty && (!v.fps || ms-v.last < 1000/v.fps || !w.animated(v.id,+still.matches,v.link?.matches(':hover')))) continue;
+      const period = 1000/v.fps;
+      // RAF timestamps are rounded. Keep the cadence across refresh rates,
+      // but never replay missed frames after a pause or force a dirty frame to wait.
+      if (!v.dirty && (!v.fps || ms+.5 < v.last+period || !w.animated(v.id,+still.matches,v.link?.matches(':hover'),ms/1000))) continue;
       try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
-      v.last = ms;
+      v.last = v.dirty || ms-v.last >= 2*period ? ms : v.last+period;
       v.dirty = false;
     }
     requestAnimationFrame(tick);

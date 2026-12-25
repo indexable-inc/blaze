@@ -13,8 +13,8 @@ fn paint(mut seed:u32)->Color {
 type Car(id: usize, to: usize, distance: f64, speed: f64, turn: f64, size: f64, paint: Color)
 
 const EMPTY: Car = Car {id:0,to:0,distance:0.0,speed:0.0,turn:0.0,size:0.0,paint:[0.0;3]};
-type Traffic(a:f64, seed:u32, time:f64, cars:[Car;72], len:usize, pins:[[f64;3];2])
-const NEW: Traffic = Traffic {a:0.0,seed:0,time:0.0,cars:[EMPTY;72],len:0,pins:[[0.0;3];2]};
+type Traffic(a:f64, seed:u32, cars:[Car;72], len:usize, pins:[[f64;3];2])
+const NEW: Traffic = Traffic {a:0.0,seed:0,cars:[EMPTY;72],len:0,pins:[[0.0;3];2]};
 
 fn heading(scene: Scene, id: usize, to: usize) -> (f64,f64) {
     let Some(road)=scene.plan.links.get(id) else {return (0.0,1.0);};
@@ -93,12 +93,12 @@ impl Town {
         let from=if street.a==car.to {street.b} else {street.a};
         if from>=N {return Err(core::fmt::Error);}
         let hot=&self.search.reached;
-        let hide=self.search.lit[id] || (car.to<N && hot[car.to] && length-car.distance<0.04)
+        let hide=scene.closed[id] || self.trail.edges[id].glow>0.01 || (car.to<N && hot[car.to] && length-car.distance<0.04)
             || (hot[from] && car.distance<0.03);
         let target=if hide {0.0} else {1.0};
-        car.size+=(target-car.size)*if still {1.0} else {1.0-math::exp(-dt*9.0)};
+        car.size+=(target-car.size)*if still {1.0} else {physics::response(9.0,dt)};
         let delta=angle-car.turn;
-        car.turn+=math::atan2(math::sin(delta),math::cos(delta))*(1.0-math::exp(-dt*7.0));
+        car.turn+=math::atan2(math::sin(delta),math::cos(delta))*physics::response(7.0,dt);
         self.traffic.cars[i]=car;
         if car.size<0.03 {return Ok(());}
         let Some(&destination)=scene.plan.world.get(car.to) else {return Err(core::fmt::Error);};
@@ -129,14 +129,12 @@ impl Town {
         Ok(())
     }
 
-    fn moving(mut self,scene: Scene,t: f64,still: bool) -> core::fmt::Result {
+    fn moving(mut self,scene: Scene,dt: f64,still: bool) -> core::fmt::Result {
         let first=self.traffic.a!=scene.plan.a;
         if first { self.traffic.new_map(scene); }
-        let dt=if still || first {0.0} else {(t-self.traffic.time).clamp(0.0,0.1)};
-        self.traffic.time=t;
         for i in 0..self.traffic.len { self.drive(scene,i,dt,still || first)?; }
         self.barricades(scene)?;
-        let k=if first || still {1.0} else {1.0-math::exp(-dt*22.0)};
+        let k=if first || still {1.0} else {physics::response(22.0,dt)};
         for i in 0..2 {
             let id=if i==0 { scene.from } else { scene.to };
             let held=scene.held==i as u32+1;
