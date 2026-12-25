@@ -694,18 +694,19 @@ impl Watch {
             for i in 0..40 {
                 if waiting & (1<<i)==0 { continue; }
                 let Some(old) = previous[i] else { continue; };
-                let mut foot = Footing::new(self.hands[i],Some(old.point()),limit);
+                let Some(hand) = self.hands.get(i) else { continue; };
+                let mut foot = Footing::new(*hand,Some(old.point()),limit);
                 foot.moving |= old.left>0;
                 if !foot.moving { continue; }
                 // On a tread only cross-beam room is available. On a
                 // ratline pass along the rope, never out over the sea.
                 let (s,c) = if foot.aloft { (1.0,0.0) }
                     else if foot.stair { (0.0,1.0) }
-                    else { math::sin_cos(self.hands[i].path.target) };
+                    else { math::sin_cos(hand.path.target) };
                 // Full sidesteps can both hit a fitting in a narrow lane.
                 // Once held, shorten the step and search the arc between
                 // those extremes, checking the same supports and sweeps.
-                let probes:usize = if self.hands[i].queued>0.5 { 11 } else { 3 };
+                let probes:usize = if hand.queued>0.5 { 11 } else { 3 };
                 for trial in 0..probes {
                     if trial<3 {
                         let side = match trial { 0 => 0.0, 1 => -limit, _ => limit };
