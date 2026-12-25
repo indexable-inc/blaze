@@ -1,0 +1,523 @@
+//! The frigate's surfaces in direct light and in the water. Panel UVs stay
+//! with the sail as it fills. Wood is measured in ship space as the hull rolls.
+pub const SOURCE: &str = r#"
+struct Finish {
+    albedo: vec3f,
+    emission: vec3f,
+    sheen: f32,
+    metal: f32,
+    transmission: f32,
+    scatter: f32,
+}
+
+fn surface(base: vec3f, sheen: f32) -> Finish {
+    return Finish(base, vec3f(0), sheen, 0., 0., 0.);
+}
+
+fn repeatDist(u: f32) -> f32 {
+    return abs(fract(u + .5) - .5);
+}
+
+// One board spans a unit square. Stagger the butts between courses and
+// bend the grain around each pin knot in the plane of its own board.
+fn timber(uv: vec2f, px: vec2f) -> f32 {
+    let course = floor(uv.y);
+    let run = uv.x + rnd(vec2f(course, 8.));
+    let index = vec2f(floor(run), course);
+    let cut = rnd(index);
+    let face = vec2f(fract(run), fract(uv.y));
+    let scale = max(15. * px.x, px.y);
+    let board = mix(.5, cut, 1. - smoothstep(.32, 1., px.y));
+    let caulk = repeating_stripe(uv.y, .016, px.y);
+    // Positive longitudinal curvature opens the plank ends at deck level.
+    let joint = repeating_stripe(run, .00165 + .0006 * clamp(u.strain.x,-1.,1.), px.x);
+    let bevel = repeating_stripe(uv.y - .031, .013, px.y);
+    let edge = repeating_stripe(uv.y, .059, px.y) - caulk;
+    var tone = (.82 + .36 * board) * (1. - .78 * max(caulk, joint) - .15 * edge + .32 * bevel);
+    if scale > .68 { return tone; }
+
+    let seed = vec2f(rnd(index + 17.), rnd(index + 30.));
+    let delta = (face - .18 - .64 * seed) * vec2f(25., 6.);
+    let ring = dot(delta, delta);
+    let pit = exp(-ring * 1.8) * smoothstep(.45, .88, cut);
+    let bend = val(uv * vec2f(2.1, 1.4)) * .25 + val(uv * vec2f(8., 2.)) * .042
+             - delta.y * exp(-ring * .46) * .18;
+    let fibre = uv.y + bend + 3. * cut;
+    let broad = val(vec2f(run * 3.3, fibre * 8.));
+    let fine = val(vec2f(run * 11., fibre * 34. + broad));
+    let pore = val(vec2f(run * 51., fibre * 111.));
+    let tree = .32 * (broad - .5) * (1. - smoothstep(.065, .23, px.y))
+             + .51 * (fine - .5) * (1. - smoothstep(.012, .07, px.y))
+             + .46 * (pore - .5) * (1. - smoothstep(.003, .024, px.y));
+    tone *= 1. + tree - .52 * pit * (1. - smoothstep(.09, .5, scale));
+
+    // Two plugged fasteners at each end. Their socket, head and bright
+    // upper rim merge to a single mark before they shrink out of view.
+    let seat = vec2f(15. * (repeatDist(run) - .021), abs(face.y - .5) - .25);
+    let socket = disc_coverage(length(seat), .068, scale);
+    let head = disc_coverage(length(seat), .044, scale);
+    let glint = disc_coverage(length(seat + vec2f(.016, .014)), .021, scale);
+    return tone * (1. - .77 * socket + .27 * head) + .56 * glint;
+}
+
+// Apertures are measured in the hull's own coordinates. Cut through the
+// backing planks as well as the outer skin, including the coaming under
+// the skylight. The whole quarter gallery looks into one furnished room.
+fn backing(i: Model) -> bool {
+    let p = i.l;
+    if p.x > -14.8 || i.m > 8.5 { return false; }
+    if p.z>4.40 && p.z<5.15 {
+        if abs(i.m-1.)<.5 && abs(p.x+15.90)<.84 && abs(p.y)<.74 { return true; }
+        if abs(i.m-7.)<.5 && abs(abs(p.x+15.90)-.4)<.29 && abs(p.y)<.54 { return true; }
+    }
+    if abs(p.y)<3.20 || p.z<2.2 || p.z>4.05 { return false; }
+    if i.m<.5 || (abs(i.m-7.)<.5 && abs(i.tint.r-.075)<.003) {
+        let b = (p.x+18.15+1.37635*pow((p.z+.4)/6.6,1.15))/1.45;
+        let angle = abs(asin(clamp(b,-1.,1.)));
+        let dz = min(abs(p.z-2.54),abs(p.z-3.70));
+        return min(angle,abs(angle-.8)) < .235 && dz < .275;
+    }
+    return false;
+}
+
+fn panes(i: Model, px: vec2f, view: vec3f) -> vec4f {
+    var uv = i.x;
+    var pixel = px;
+    if abs(i.m-6.)<.5 {
+        let cell = vec2f(uv.x*7.,(uv.y-.505)/.155);
+        if cell.y<=0. || cell.y>=2. { return vec4f(0); }
+        uv = (fract(cell)-.15)/.7;
+        pixel *= vec2f(7.,1./.155)/.7;
+    } else if abs(i.m-9.)>.5 || i.tint.r>3.4 { return vec4f(0); }
+    let d = abs(uv-.5);
+    if max(d.x,d.y)>.5 { return vec4f(0); }
+    let edgeWidth = max(pixel.x,pixel.y);
+    let frame = max(stripe(.5-max(d.x,d.y),.083,edgeWidth),
+                    max(stripe(d.x,.022,pixel.x),stripe(d.y,.024,pixel.y)));
+    let normal = normalize(i.n);
+    let fresnel = .065+.68*pow(1.-saturate(abs(dot(normal,view))),5.);
+    let reflection = reflect(-view,normal);
+    let skyLight = edge(reflection.xy+1e-4) * (.25+.55*saturate(reflection.z+.5));
+    let brass = vec3f(.15,.065,.017) + stripe(.5-max(d.x,d.y)-.047,.017,edgeWidth)*vec3f(.44,.19,.035);
+    return vec4f(mix(skyLight*fresnel,brass,frame),mix(fresnel,1.,frame));
+}
+
+fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
+    let toLight = light-p;
+    let r2 = dot(toLight,toLight);
+    return (.22+.78*max(dot(n,normalize(toLight)),0.))/(.18+r2);
+}
+
+fn cabinLight(i: Model, view: vec3f) -> vec3f {
+    if i.tint.r>2. { return i.tint; }
+    let p = i.l;
+    let n = u.hull*(i.n*sign(dot(view,i.n)));
+    let warmth = lantern(p,n,vec3f(-18.44,0.,3.38))*2.7
+        + lantern(p,n,vec3f(-17.29,2.25,3.5))*1.8
+        + lantern(p,n,vec3f(-17.29,-2.25,3.5))*1.8;
+    let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
+    let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
+    let boards = timber(grain,vec2f(.016,.06));
+    let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
+    return i.tint*boards*(vec3f(.14,.12,.105)+glow);
+}
+
+fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale: f32) -> Finish {
+    // The raised rail is a separate mesh with its own full range of v coordinates.
+    let r = uv.y;
+    var grain = timber(vec2f(uv.x * 8.6, select(r * 23., z * 4.1, rail)),
+                       vec2f(px.x * 8.6, select(px.y * 23., dz * 4.1, rail)));
+    var f = surface(vec3f(.058, .038, .029), .15 + .19 * gale);
+    let wear = val(vec2f(uv.x * 108., z * 1.9))
+             * (1. - smoothstep(.002, .011, px.x));
+    var moulding = r - .8;
+    if rail {
+        f.metal = stripe(moulding, .034, px.y);
+    } else {
+        let water = 1. - smoothstep(.21, .69, z);
+        f.albedo = mix(vec3f(.104, .051, .024), vec3f(.19, .064, .031), water);
+        let band = stripe(r - .668, .072, px.y);
+        f.albedo = mix(f.albedo, vec3f(.53, .24, .066), band);
+        moulding = select(r - .867, r - .981, r > .93);
+        f.metal = max(stripe(r - .981, .020, px.y), stripe(r - .867, .008, px.y));
+        f.metal = max(f.metal, stripe(abs(r - .668) - .076, .005, px.y));
+
+        // Thirteen recessed gun ports aligned with the barrels.
+        let bay = uv.x * 17.;
+        let port = vec2f(fract(bay) - .5, (r - .668) * 4.5);
+        let d = max(abs(port.x), abs(port.y));
+        let p = max(max(px.x * 17., px.y * 4.5), .0001);
+        if bay >= 2. && bay < 15. {
+            let soot = exp(-32. * max(0., d - .205)) * smoothstep(-.17, .17, port.y);
+            f.albedo *= 1. - soot * (.24 + .48 * wear);
+            let opening = 1. - smoothstep(.165 - .5 * p, .165 + .5 * p, d);
+            let recess = max(opening, stripe(d - .17, .06, p));
+            grain = mix(grain, 1., recess);
+            let pin = length(abs(port) - .203);
+            let stud = disc_coverage(pin, .012, p);
+            f.albedo = mix(f.albedo, vec3f(.019, .011, .008), recess);
+            f.metal = mix(f.metal, stripe(d - .204, .017, p) * (1. - .88 * stud), recess);
+            let lantern = .62 + .54 * rnd(vec2f(floor(bay), 2.));
+            let bounce = clamp(.18 - port.y * 3.6, .03, .79);
+            f.emission = vec3f(.45, .103, .019) * opening * lantern * bounce;
+        }
+    }
+    let bead = stripe(moulding - select(.005, .016, rail), select(.003, .011, rail), px.y);
+    let brass = vec3f(.71, .32, .071) * (.63 + .24 * grain + .78 * bead + .19 * wear);
+    let wet = 1. - smoothstep(0., 2.45, height - .46 * wear);
+    f.sheen += .22 * wet;
+    f.albedo *= .94 + .10 * wear;
+    f.albedo = mix(f.albedo * grain, brass, f.metal) * (1. - .24 * wet);
+    return f;
+}
+
+fn transom(x: vec2f, dx: vec2f) -> Finish {
+    let boards = vec2f(2., 28.);
+    var f = surface(vec3f(.075, .032, .017) * timber(x * boards, dx * boards), .16);
+    // Two rows follow the slope of the stern, three brass rails frame them.
+    let row = (x.y - .505) / .155;
+    let uv = vec2f(x.x * 7., row);
+    let px = dx * vec2f(7., 1. / .155);
+    let d = abs(fract(uv) - .5);
+    let dist = max(d.x, d.y);
+    if row > -.08 && row < 3.08 {
+        f.metal = stripe(repeatDist(row), .055, px.y);
+    }
+    if row > 0. && row < 2. {
+        f.metal = max(f.metal, stripe(dist - .375, .029, max(px.x, px.y)));
+    }
+    f.albedo = mix(f.albedo, vec3f(.63, .33, .076), f.metal);
+    return f;
+}
+
+struct Footprint {
+    uv: vec2f,
+    local: vec3f,
+    weft: vec3f,
+    normal: vec3f,
+}
+
+fn unitFibre(v: vec3f) -> vec3f {
+    return v * inverseSqrt(max(dot(v, v), 1e-16));
+}
+
+// Evaluate derivatives before clipping or selecting a material. Give the
+// reflected image the same world-space frame as the canvas on deck.
+fn footprint(i: Model, p: vec3f) -> Footprint {
+    let dx = dpdx(i.x);
+    let dy = dpdy(i.x);
+    let a = dpdx(p);
+    let b = dpdy(p);
+    let weft = unitFibre(a * dy.y - b * dx.y) * sign(dx.x * dy.y - dy.x * dx.y);
+    return Footprint(abs(dx) + abs(dy), fwidth(i.l), weft, unitFibre(cross(a, b)));
+}
+
+// The over-under pattern is anchored in the panel, not screen space.
+// Remove the mean of each filtered thread family so a distant sail does
+// not change colour when the weave becomes smaller than a pixel.
+fn woven(uv: vec2f, px: vec2f) -> f32 {
+    if min(px.x, px.y) >= .011 { return 0.; }
+    let fleck = val(uv * vec2f(53., 81.)) - .5;
+    let warp = repeating_stripe(uv.x * 188. + fleck * .24, .23, px.x * 188.) - .46;
+    let weft = repeating_stripe(uv.y * 156., .27, px.y * 156.) - .54;
+    return (.095 * warp - .08 * weft + .18 * warp * weft + .13 * fleck) * (1. - smoothstep(.006, .011, min(px.x, px.y)));
+}
+
+fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
+    let size = i.tint.xy;
+    let pressure = saturate(i.tint.z);
+    let uv = i.x * size;
+    let px = pixel.uv * size;
+    let hem = min(uv, size - uv);
+    let panels = max(floor(size.x / .89 + .5), 1.);
+    let panel = i.x.x * panels;
+    let dp = pixel.uv.x * panels;
+    let bolt = rnd(vec2f(floor(panel), panels));
+    let linen = val(uv * vec2f(.84, .46) + size);
+    let slub = val(uv * vec2f(3.4, 1.7) + linen);
+
+    // Draft is already in the mesh. Finer folds radiate from the clews,
+    // lose tension toward the middle and flatten as pressure increases.
+    let tension = min(i.x, 1. - i.x);
+    let pull = exp(-tension.x * 8.) + exp(-tension.y * 11.);
+    let crease = val(vec2f(uv.x * 1.38, uv.y * .32) + linen);
+    let gather = hem.x * 7.4 - hem.y * 3.9 + 3. * linen + 1.3 * slub;
+    let resolved = 1. - smoothstep(.10, .32, max(px.x, px.y));
+    let roll = (.45 * (crease - .5) + sin(gather) * pull * (.35 - .18 * pressure)) * resolved;
+    let folded = select(-pixel.normal, pixel.normal, dot(pixel.normal, *n) >= 0.);
+    let open = normalize(*n + pixel.weft * roll);
+    *n = normalize(mix(open, folded, smoothstep(.02, .5, i.furl) * .72));
+
+    // Reinforced hems, lap seams and reef bands block more of the sun.
+    let seam = repeating_stripe(panel, .033, dp);
+    let reefY = min(abs(i.x.y - .26), abs(i.x.y - .42)) * size.y;
+    let reef = stripe(reefY, .042, px.y);
+    let border = max(stripe(hem.x, .069, px.x), stripe(hem.y, .089, px.y));
+    let corner = 1. - smoothstep(.67, .85, length(hem));
+    let doubler = max(max(border, corner), max(seam, reef));
+    let needle = stripe(repeatDist(panel) - .025, .003, dp);
+    let stitch = needle * repeating_stripe(uv.y * 43., .32, px.y * 43.);
+    let span = size.x / panels;
+    let hole = length(vec2f(repeatDist(panel) * span, reefY));
+    let width = max(px.x, px.y);
+    let eyelet = disc_coverage(hole, .020, width);
+    let rim = disc_coverage(hole, .031, width) - eyelet;
+    let lining = disc_coverage(hole, .073, width);
+    let creaseShadow = pow(.5 + .5 * cos(gather), 3.) * min(1., pull) * resolved;
+    let weather = exp(-hem.y * 3.5) + .72 * exp(-hem.x * 2.1);
+    let wear = .19 + .15 * slub;
+    var canvas = .76 + .24 * (linen - .5) + .14 * (bolt - .5) + .10 * (slub - .5) * resolved;
+    canvas *= 1. + woven(uv, px) - .14 * doubler - .26 * stitch - .14 * lining;
+    canvas = mix(canvas, .14, eyelet) + rim * .16;
+    canvas *= 1. - weather * wear - .35 * creaseShadow - .20 * (crease - .5) * resolved;
+    var f = surface(vec3f(.88, .775, .605) * canvas, .022);
+    f.transmission = (1. - .90 * i.furl) * (1. - .42 * doubler) * (1. - .41 * creaseShadow);
+    f.scatter = .12 + .38 * f.transmission;
+    return f;
+}
+
+fn longGrain(uv: vec2f, pixel: vec2f) -> f32 {
+    let drift = val(uv * vec2f(6., 3.));
+    let broad = val(uv * vec2f(28., 7.) + drift);
+    let streak = val(vec2f(106. * uv.x + 7. * broad, 18. * uv.y));
+    return .95 + .29 * (drift - .5)
+         + .35 * (broad - .5) * (1. - smoothstep(.012, .046, pixel.x))
+         + .53 * (streak - .5) * (1. - smoothstep(.004, .015, pixel.x));
+}
+
+fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<function, vec3f>) -> Finish {
+    let x = i.x;
+    let l = i.l;
+    let tint = i.tint;
+    let px = pixel.uv;
+    let m = i.m;
+    if m < .5 {
+        return topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, u.gale);
+    }
+    if m < 1.5 {
+        let scale = vec2f(.28, 4.2);
+        let boards = l.xy * scale;
+        let plank = timber(boards, pixel.local.xy * scale);
+        // Rain darkens the low side and the seams before the ridges.
+        let wear = val(l.xy * vec2f(.59, 1.8));
+        let seam = repeating_stripe(boards.y, .067, pixel.local.y * scale.y);
+        let wet = u.gale * smoothstep(.05, .90, wear + .23 * seam);
+        let timberColor = mix(vec3f(.42, .246, .116), vec3f(.46, .34, .216), wear);
+        return surface(timberColor * plank * (1. - .46 * wet), .14 + .55 * wet);
+    }
+    if m < 2.5 {
+        // Spar grain runs lengthwise. Dark iron hoops reinforce the
+        // stepped ends without aliasing into stripes on distant yards.
+        let grain = longGrain(x, px);
+        let end = abs(x.y - .5);
+        let band = stripe(end - .458, .0025, px.y);
+        let hoop = max(band, stripe(end - .467, .0025, px.y));
+        var spar = surface(mix(vec3f(.19, .085, .036) * grain, vec3f(.037, .024, .019), hoop), .21);
+        spar.metal = hoop;
+        return spar;
+    }
+    if m < 3.5 {
+        return sailcloth(i, pixel, n);
+    }
+    if m < 4.5 {
+        var flag = surface(vec3f(1., .17, .009), .05);
+        flag.transmission = .85;
+        return flag;
+    }
+    if m < 5.5 {
+        return surface(vec3f(.024, .019, .014), .05);
+    }
+    if m < 6.5 {
+        return transom(x, px);
+    }
+    if m < 8.5 {
+        let brass = smoothstep(.55, .6, tint.r) * (1. - smoothstep(.13, .18, tint.b));
+        let iron = 1. - smoothstep(.028, .05, tint.r);
+        let ring = repeatDist(x.y);
+        let band = stripe(ring - .071, .023, px.y);
+        let lip = stripe(ring - .051, .006, px.y);
+        if iron > .5 {
+            let scale = val(x * vec2f(32., 11.)) * (1. - smoothstep(.008, .062, px.x));
+            var black = surface(tint * (.69 + .52 * scale + .89 * band + .65 * lip), .27);
+            black.metal = .83;
+            return black;
+        }
+        if brass > .5 {
+            let stain = val(l.xy * 14. + l.z * 12.);
+            let alloy = mix(tint, vec3f(.10, .12, .073), .45 * stain);
+            var fitting = surface(alloy * (.78 + .52 * band + .87 * lip), .31);
+            fitting.metal = .86;
+            return fitting;
+        }
+        // The helm has a cylindrical UV frame that turns with the wheel.
+        // Fixed furniture takes its grain from the face of the sawn block.
+        let face = abs(u.hull * (*n));
+        let board = select(l.zy, l.yx, face.z > .68);
+        let size = select(pixel.local.zy, pixel.local.yx, face.z > .68);
+        let scale = vec2f(1.9, .62);
+        let axis = select(board, l.zx, face.y > .68);
+        let footprint = select(size, pixel.local.zx, face.y > .68);
+        let grain = longGrain(select(axis * scale, x, m > 7.5), select(footprint * scale, px, m > 7.5));
+        return surface(tint * grain, .19);
+    }
+    if m < 9.5 {
+        var light = surface(vec3f(.018, .012, .008), .05);
+        if tint.r > 3. {
+            let rib = stripe(repeatDist(x.x * 4.), .067, px.x * 4.);
+            light.emission = tint * (1. - .68 * rib) * (.73 + .45 * sin(x.y * 3.1416));
+        } else {
+            light.albedo = vec3f(.18, .075, .017);
+        }
+        return light;
+    }
+    return dressed(i, pixel, n);
+}
+
+@group(0) @binding(16) var dark: texture_depth_2d;
+@group(0) @binding(17) var shadowSampler: sampler_comparison;
+
+fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
+    let towards = normal * sign(dot(normal, u.S));
+    let q = u.light * (p + towards * .075 - vec3f(0., 0., 14.));
+    let uv = q.xy / 68. + .5;
+    let depth = q.z / 100. + .5 - .0009;
+    let spread = mix(.00083, .00038, u.close);
+    var s = 0.;
+    for (var j = 0; j < 12; j++) {
+        let k = f32(j) * 2.4;
+        let offset = vec2f(cos(k), sin(k)) * (sqrt(f32(j) + .5) * spread);
+        s += textureSampleCompareLevel(dark, shadowSampler, uv + offset, depth);
+    }
+    return s / 12.;
+}
+
+// The page silhouette uses red. G and B form a small orthographic map
+// around the boarding lens, independent of roll and perspective. Each sole
+// contributes its coverage and coverage times elevation. The ratio lets a
+// raised foot leave the deck without darkening a lower deck or a hatch.
+struct Sole {
+    @builtin(position) pos: vec4f,
+    @location(0) offset: vec2f,
+    @location(1) base: f32,
+}
+
+fn deckMap(p: vec2f) -> vec2f {
+    let center = ship(u.eye + 6.2 * u.F);
+    return .5 + (p - center.xy) / vec2f(12., 10.);
+}
+
+@vertex fn soleVertex(limb: LimbVertex, @builtin(vertex_index) id: u32) -> Sole {
+    // Boot and sole share the SHOE swatch. Only the thin sole touches the deck.
+    if u.close == 0. || limb.color.w != -7. || limb.side.w > .3 || limb.a.z > 5. {
+        return Sole(vec4f(2,2,2,1), vec2f(0), 0.);
+    }
+    let center = .5 * (limb.a.xyz + limb.b.xyz);
+    let axis = unitFibre(vec3f(limb.b.xy - limb.a.xy, 0.)).xy;
+    let side = vec2f(-axis.y, axis.x);
+    let corner = quadCorners[id];
+    let p = center.xy + (axis * (7.8 * corner.x) + side * (6.4 * corner.y)) * limb.a.w;
+    let clip = (2. * deckMap(p) - 1.) * vec2f(1., -1.);
+    let height = center.z - limb.a.w * limb.side.w;
+    return Sole(vec4f(clip, 0., 1.), corner, (height - 1.7) / 3.5);
+}
+
+@fragment fn soleMask(input: Sole) -> @location(0) vec4f {
+    // A tight contact strip under the sole and soft falloff from the ankle.
+    let p = input.offset;
+    let d = vec2f(max(0., abs(p.x) - .18), p.y);
+    let weight = .34 * exp(-20. * dot(d,d)) + .17 * exp(-3.8 * dot(p,p));
+    return vec4f(0., weight, weight * input.base, 0.);
+}
+
+fn deckVisibility(p: vec3f) -> f32 {
+    let uv = deckMap(p.xy);
+    let sample = textureSampleLevel(ghost, smoothSampler, saturate(uv), 0.).gb;
+    // Compare weighted heights directly. Each channel can round by half
+    // a byte, so allow that much error even at the edge of a soft shadow.
+    let delta = abs(3.5 * sample.y - (p.z - 1.7) * sample.x);
+    let contact = 1. - smoothstep(.014 + .03 * sample.x, .015 + .225 * sample.x, delta);
+    let fade = 1. - smoothstep(.41, .50, max(abs(uv.x - .5), abs(uv.y - .5)));
+    let feet = min(.78, 1.48 * sample.x) * contact * fade;
+
+    // Distance to the quarterdeck bases in metres. The pedestal and
+    // binnacle seats follow page-ship/helm. The hatch edge meets the
+    // skylight aperture in backing(). The open deck still sees the sky.
+    var furniture = 0.;
+    if p.x < -10. && p.z > 4. {
+        let wheel = max(abs(p.xy + vec2f(12.77,0)) - vec2f(.164,.26), vec2f(0));
+        let compass = max(abs(p.xy + vec2f(12.25,0)) - vec2f(.239,.308), vec2f(0));
+        let hatch = max(abs(p.xy + vec2f(15.90,0)) - vec2f(.85,.75), vec2f(0));
+        let d = min(min(length(wheel),length(compass)),length(hatch));
+        furniture = .42 * exp(-17. * d) + .27 * exp(-3.7 * d);
+    }
+    let ambient = (1. - feet) * (1. - furniture);
+    return mix(1., ambient, smoothstep(.25, .92, u.close));
+}
+
+fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32) -> vec3f {
+    if i.m>10.5 { return cabinLight(i, view); }
+    var n = normalize(select(-i.n, i.n, facing));
+    if dot(n, view) < 0. { n = -n; }
+    let reflected = edge(reflect(-view, n).xy + 1e-4);
+    let f = coating(i, pixel, p.z, reflected, &n);
+    let s = visibleSun(p, n);
+    let k = dot(n, u.S);
+    let sun = sunColor();
+    let skyFacing = n.z * .5 + .5;
+    let ambient = mix(vec3f(.062, .108, .139), vec3f(.37, .45, .56), skyFacing)
+                * mix(1., .64, u.gale) + vec3f(.05, .039, .031) * u.close;
+    let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
+    let rim = pow(1. - clamp(dot(n, view), 0., 1.), 4.);
+    var c = f.albedo * (ambient * visibility + direct * s);
+    c += f.albedo * sun * (f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + rim * .08 * s);
+    let halfVector = normalize(u.S + view);
+    let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
+    let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
+    c += sun * spec * shine * s * (f.sheen + f.metal * .81);
+    let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
+    c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+    c += f.emission;
+    if i.m==10. {
+        // Cool fill from the sky, warm reflected light from the deck and
+        // a narrow edge light keep faces legible in the shadow of the sails.
+        let sky = smoothstep(-.35,.58,n.z);
+        let bounce = mix(vec3f(.23,.117,.071),vec3f(.22,.29,.39),sky);
+        let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
+        let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
+        let rimWeight = select(1.,.38,abs(i.x.y+5.)<.98);
+        c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
+    }
+    let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
+    c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
+    let haze = 1. - exp(-pow(length(u.eye - i.w) / mix(2050., 810., u.gale), 1.32));
+    return mix(c, edge(i.w.xy - u.eye.xy) * .86, haze);
+}
+
+@fragment fn front(i: Model, @builtin(front_facing) facing: bool) -> @location(0) vec4f {
+    let pixel = footprint(i, i.w);
+    let coord = vec2f(i.pos.x, u.view.y - i.pos.y);
+    if slash((coord / u.view * 2. - 1.) * vec2f(u.A, 1.)) > u.over { discard; }
+    if backing(i) { discard; }
+    let view = normalize(u.eye-i.w);
+    let pane = panes(i,pixel.uv,view);
+    if pane.a>0. { return pane; }
+    var visibility = 1.;
+    if u.close > .25 && i.m > .5 && i.m < 1.5 && i.l.z < 5. {
+        visibility = deckVisibility(i.l);
+    }
+    let c = shadeShip(i, facing, i.w, pixel, view, visibility);
+    return vec4f(tone(c), 1.);
+}
+
+@fragment fn glass(i: Model, @builtin(front_facing) facing: bool) -> @location(0) vec4f {
+    let mirrorSign = vec3f(1., 1., -1.);
+    let p = i.w * mirrorSign;
+    let pixel = footprint(i, p);
+    if i.w.z > .4 { discard; }
+    let view = normalize(u.eye * mirrorSign - p);
+    if backing(i) { discard; }
+    let pane = panes(i,pixel.uv,view);
+    if pane.a>0. { return pane; }
+    return vec4f(shadeShip(i, facing, p, pixel, view, 1.), 1.);
+}
+"#;

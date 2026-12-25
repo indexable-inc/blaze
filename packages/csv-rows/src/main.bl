@@ -144,7 +144,7 @@ fn work(matches: &tool::Matches<'_>, mut out: Out<'_>) -> Result<(), Stop> {
     let file = tool::open(name).map_err(|error| Stop::Said(format!("{}: {}", name.unwrap_or("-"), tool::why(&error))))?;
     let mut table = Rows::new(move file, dialect);
     table.skip_mark().map_err(Fault::Read)?;
-    let first = first(mut table)?;
+    let first = if command == "to-json" && !named { None } else { first(mut table)? };
     match command {
         "count" => {
             let rows = table.count()? + u64::from(!named && first.is_some());
@@ -335,9 +335,13 @@ fn slice(matches: &tool::Matches<'_>, mut table: Table, first: Option<&[Vec<u8>]
 
 /// Append a field as a JSON string.
 fn quote(field: &[u8], row: u64, mut out: own::String<std::alloc::Global>) -> Result<(), Stop> {
-    let text = str::from_utf8(field).map_err(|_| Stop::Said(format!("row {row} has a field that is not UTF-8")))?;
+    let text = str::from_utf8(field).map_err(|_| invalid_field(row))?;
     json::write_string(text, mut out);
     Ok(())
+}
+
+fn invalid_field(row: u64) -> Stop {
+    Stop::Said(format!("row {row} has a field that is not UTF-8"))
 }
 
 #[test]
@@ -357,41 +361,46 @@ fn quoted_fields_reuse_storage_and_match_json() {
 }
 
 fn objects(mut table: Table, first: Option<&[Vec<u8>]>, named: bool, mut out: Out<'_>) -> Result<(), Stop> {
-    let mut row_number = 0;
+    let mut row_number = u64::from(named);
     let mut names = Vec::new();
     if named {
         for name in first.unwrap_or_default() {
             let mut key = own::String::new_in(std::alloc::Global);
+            if !names.is_empty() {
+                key.push(',');
+            }
             quote(name, 1, mut key)?;
             key.push(':');
             names.push(move key);
         }
     }
     let mut line = own::String::new_in(std::alloc::Global);
-    all(mut table, first, |row: Row<'_>| {
+    table.each_text(|row: csv_rows::TextRow<'_>| {
         row_number += 1;
         // An empty line says nothing.
-        if named && row_number == 1 || row.is_empty() {
+        if row.is_empty() {
             return Ok(true);
         }
         line.clear();
         line.push(if named { '{' } else { '[' });
         for at in 0..row.len().max(names.len()) {
-            if at > 0 {
-                line.push(',');
-            }
-            if named {
-                match names.get(at) {
-                    Some(name) => line.push_str(name.as_str()),
+            if let Some(key) = names.get(at) {
+                line.push_str(key.as_str());
+            } else {
+                if at > 0 {
+                    line.push(',');
+                }
+                if named {
                     // The row has more fields than there are names.
-                    None => line.push_str(&format!("\"_extra_{}\":", at + 1 - names.len())),
+                    line.push_str(&format!("\"_extra_{}\":", at + 1 - names.len()));
                 }
             }
-            if let Err(error) = quote(&row.get(at).unwrap_or_default(), row_number, mut line) {
+            let Ok(field) = row.get(at) else {
                 // Keep the prefix the streaming command has already accepted.
                 out.put(line.as_str().as_bytes())?;
-                return Err(error);
-            }
+                return Err(invalid_field(row_number));
+            };
+            json::write_string(field.as_deref().unwrap_or(""), mut line);
         }
         line.push_str(if named { "}\n" } else { "]\n" });
         out.put(line.as_str().as_bytes())?;

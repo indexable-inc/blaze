@@ -1,0 +1,263 @@
+//! Solve each limb once and emit directly to the caller's sink.
+use crate::{Attachments,Body,Clothing,Color,Hat,Material,Part,Pose,HEAD};
+use math::Vec3;
+
+const LEFT: Vec3 = Vec3::new(0.0,1.0,0.0);
+const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
+const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
+const LEATHER: Color = [0.048,0.022,0.013];
+const BRASS: Color = [0.75,0.39,0.08];
+// Shirt front, two scarf tails, two collars, lapels, facings, buttons
+// and rolled cuffs. Only the outer garments need separate lapels.
+pub const TAILORING: usize = 3+2*7;
+
+fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
+
+/// The pole fixes which way a knee or elbow bends. Clamp the reach so
+/// that wrists and ankles stay attached even at full extension.
+fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,Vec3) {
+    let delta = target-root;
+    let reach = delta.length().max(0.05).min(upper+lower-0.005);
+    if reach<=0.0 { return (root,root); }
+    let axis = delta.normalized().unwrap_or(UP);
+    let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
+    let h = math::sqrt((upper*upper-along*along).max(0.0));
+    let across = unit(pole-axis*pole.dot(axis));
+    (root+(axis*along+across*h), root+axis*reach)
+}
+
+
+/// The palm, thumb and all four fingers share a frame. A tangent supplied by
+/// the pose runs along the object in hand. Otherwise let the arm hang loose.
+#[derive(Clone,Copy,Default)]
+type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, closed:bool)
+
+impl Hand {
+    // Keep the heel of the palm on the target while the knuckles rotate
+    // along the rail. The four fingers can then close beside a spoke.
+    fn knuckles(self, side:f64) -> Vec3 {
+        if self.closed { self.palm+self.fingers*0.031-self.span*(side*0.060) }
+        else { self.palm+self.fingers*0.033 }
+    }
+
+    fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64) -> Self {
+        let arm = unit(palm-elbow);
+        if let Some(span) = tangent.normalized() {
+            let fingers = AHEAD.cross(span).normalized().unwrap_or(UP);
+            let normal = span.cross(fingers);
+            Self { palm, arm, span, fingers, normal, closed:true }
+        } else {
+            let span = arm.cross(LEFT).normalized().unwrap_or(UP);
+            let normal = arm.cross(span)*side;
+            Self { palm, arm, span, fingers:arm, normal, closed:false }
+        }
+    }
+}
+
+
+/// Emit parts in local metres and return the anchors after solving reach.
+/// The detailed view adds hair, fingers, soles, cuffs and fastenings.
+/// Each call emits at most MAX_PARTS. No scratch allocation is required.
+pub fn parts(body:Body, clothing:Clothing, pose:Pose, detail:bool, move emit:impl FnMut(Part)) -> Attachments {
+    let mut model = Model { scale:body.scale(), close:detail, emit };
+    model.draw(body,clothing,pose)
+}
+
+type Model<F>(scale:f64, close:bool, emit:F)
+
+impl<F:FnMut(Part)> Model<F> {
+    fn limb(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color, side:Vec3, flat:f64, kind:Material) {
+        let k = self.scale;
+        (self.emit)(Part { a:a*k, b:b*k, r:r*k, s:s*k, color, side, flat, kind });
+    }
+
+    fn tube(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
+        self.limb(a,b,r,s,color,LEFT,1.0,Material::Plain);
+    }
+
+    fn flesh(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
+        self.limb(a,b,r,s,color,LEFT,1.0,Material::Skin);
+    }
+
+    fn fingers(mut self, hand:Hand, side:f64, skin:Color) {
+        let Hand { palm, span, fingers, normal, closed, .. } = hand;
+        let thumb = palm-span*(side*0.030)-fingers*0.008;
+        let tip = if closed {
+            palm-fingers*0.043+normal*0.029-span*(side*0.047)
+        } else {
+            thumb+fingers*0.053+normal*0.026-span*0.014
+        };
+        self.flesh(thumb,tip,0.021,0.015,skin);
+        let bend = hand.knuckles(side);
+        for digit in 0..4 {
+            let index = digit as f64-1.5;
+            let length = 0.076-0.006*index.abs();
+            let base = bend+span*(index*0.021);
+            let base = if closed { base+fingers*0.020-span*(side*0.010) }
+                else { base+fingers*0.009 };
+            let tip = if closed { base+normal*length-span*(side*0.011) }
+                else { base+fingers*(length-0.017)+normal*0.015 };
+            self.flesh(base,tip,0.012,0.010,skin);
+        }
+    }
+
+    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, elbows:[Vec3;2], hands:[Hand;2]) -> Vec3 {
+        let chest = |height:f64, depth:f64| waist+up*height+front*depth;
+        let jacket = o.vest.is_some() || o.coat;
+        let linen = if o.coat { [0.92,0.82,0.63] } else { o.shirt };
+        if jacket {
+            // The shirt front opens into a V just inside both lapels.
+            self.limb(chest(0.205,0.115),chest(0.444,0.119),
+                0.019,0.104,linen,front,0.29,Material::Fold);
+        }
+        let knot = chest(0.375,0.167);
+        let cloth = o.scarf;
+        self.limb(knot,knot-up*0.085+LEFT*0.025,0.023,0.014,cloth,front,0.47,Material::Fold);
+        self.limb(knot,knot-up*0.060-LEFT*0.035,0.022,0.010,cloth,front,0.48,Material::Fold);
+        for i in 0..2 {
+            let side = if i==0 {LEFT} else {LEFT*(-1.0)};
+            self.limb(chest(0.496,0.087)+side*0.088,chest(0.397,0.155)+side*0.081,
+                0.042,0.007,linen,front,0.42,Material::Fold);
+            let arm = hands[i].arm;
+            let cuff = elbows[i]+arm*0.039;
+            self.limb(cuff,cuff+arm*0.021,0.072,0.068,linen,LEFT,1.0,Material::Fold);
+            if jacket {
+                let cloth = o.vest.unwrap_or(o.shirt);
+                let face = cloth.map(|v|v*0.67);
+                let edge = if o.coat { BRASS } else { cloth.map(|v|v*1.34) };
+                let shoulder = chest(0.454,0.091)+side*0.132;
+                let hem = chest(0.173,0.115)+side*0.027;
+                self.limb(shoulder,hem,0.052,0.016,face,front,0.52,Material::Fold);
+                self.limb(shoulder+front*0.026,hem+front*0.010,0.006,0.003,edge,LEFT,1.0,Material::Plain);
+                self.limb(chest(0.47,0.0)+side*0.099,chest(0.430,0.040)+side*0.167,
+                    0.055,0.040,cloth,front,1.58,Material::Fold);
+                for j in 0..2 {
+                    let button = chest(0.192+0.062*j as f64,0.108)+side*(0.067+0.022*j as f64);
+                    self.limb(button,button+front*0.008,0.011,0.010,BRASS,LEFT,1.0,Material::Metal);
+                }
+            }
+        }
+        knot
+    }
+
+
+    fn draw(mut self, body:Body, o:Clothing, z:Pose) -> Attachments {
+        let p = body.proportions;
+        let (sn,cs) = math::sin_cos(z.lean);
+        let spine = |d:f64| Vec3::new(sn*d,0.0,z.hip+cs*d);
+        let front = Vec3::new(cs,0.0,-sn);
+        let sh = spine(0.44);
+        let neck = spine(0.50);
+        let (s,c) = math::sin_cos(z.yaw);
+        let (dip,rise) = math::sin_cos(z.lean*0.42);
+        let look = Vec3::new(c*rise,s*rise,-dip)*HEAD;
+        let ear = Vec3::new(-s,c,0.0)*HEAD;
+        let crown = Vec3::new(c*dip,s*dip,rise)*HEAD;
+        let head = neck+crown*0.137+look*0.022;
+        let nape = head-look*0.019-crown*0.045;
+        self.limb(spine(-0.010),spine(0.086),0.155,0.140,o.legs,front,0.75,Material::Fold);
+        let outer = o.vest.unwrap_or(o.shirt);
+        self.limb(spine(0.070),spine(0.393),0.145,0.208*p.shoulders,outer,front,0.66,Material::Shirt(o.pattern));
+        self.flesh(spine(0.406),nape,0.062,0.052,body.skin);
+        self.limb(head-crown*0.032,head+crown*0.027,HEAD*0.075,HEAD*0.088,body.skin,look,1.14,Material::Face);
+        // Bury the broad root in the brow and taper towards the tip. The
+        // sides of the nose meet the cheeks above the upper lip.
+        self.limb(head+look*0.091+crown*0.024,head+look*0.099-crown*0.011,
+            HEAD*0.014,HEAD*0.012,body.skin,ear,0.79,Material::Skin);
+        if o.coat {
+            self.limb(spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
+                0.149,0.198,o.shirt,front,0.80,Material::Fold);
+            self.limb(spine(0.16),spine(0.18),0.158,0.158,BRASS,front,0.78,Material::Band);
+        }
+        let cap = head+crown*0.054-look*0.007;
+        if o.hat == Hat::Bandana {
+            self.limb(cap,cap+crown*0.032-look*0.022,HEAD*0.097,HEAD*0.086,o.cap,look,1.08,Material::Fold);
+            self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,HEAD*0.026,HEAD*0.014,o.cap);
+        } else if o.hat == Hat::None {
+            // At a distance the scalp takes the silhouette of the locks.
+            // Up close it sits inside them, leaving the swept tips visible.
+            let (top,back,r,s) = if self.close { (0.058,0.008,0.078,0.059) }
+                else { (0.067,0.030,0.083,0.078) };
+            self.limb(head+crown*top,head+crown*0.083-look*back,
+                HEAD*r,HEAD*s,body.hair,look,1.12,Material::Hair);
+            self.limb(head-look*0.064+crown*0.025,nape-look*0.072,
+                HEAD*0.063,HEAD*0.035,body.hair,ear,1.18,Material::Hair);
+        } else {
+            let hat = o.cap;
+            let rim = HEAD*if o.hat == Hat::Tricorn { 0.16 } else { 0.185 };
+            self.limb(cap+crown*0.013,cap+crown*0.019,rim,rim,hat,look,1.10,
+                if o.hat == Hat::Tricorn { Material::Tricorn } else { Material::Band });
+            self.limb(cap+crown*0.021,cap+crown*0.085,HEAD*0.101,HEAD*0.085,hat,look,1.09,Material::Fold);
+        }
+        let mut hands = [Hand::default();2];
+        let mut elbows = [Vec3::ZERO;2];
+        let mut ankles = [Vec3::ZERO;2];
+        let mut knees = [Vec3::ZERO;2];
+        for i in 0..2 {
+            let sign = if i == 0 { 1.0 } else { -1.0 };
+            let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
+            let foot = z.feet[i]+UP*0.08;
+            let (knee,ankle) = bend(hip,foot,0.425*p.legs,0.42*p.legs,Vec3::new(1.0,sign*0.12,0.15));
+            let shoulder = sh+LEFT*(sign*p.shoulder());
+            let (elbow,palm) = bend(shoulder,z.hands[i],0.305*p.arms,0.333*p.arms,Vec3::new(-0.70,sign*0.55,-0.55));
+            let hand = Hand::new(palm,elbow,z.tangent[i],sign);
+            let wrist = palm-hand.arm*0.043;
+            self.limb(hip,knee,0.091,0.068,o.legs,AHEAD,1.10,Material::Trousers);
+            self.limb(knee,ankle,0.071,0.045,o.legs,AHEAD,1.05,Material::Trousers);
+            self.limb(ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
+                0.058,0.054,LEATHER,UP,0.59,Material::Shoe);
+            self.limb(shoulder,elbow,0.092,0.066,o.shirt,AHEAD,1.06,Material::Sleeve(o.pattern));
+            self.limb(elbow,wrist,0.061,0.040,if o.coat { o.shirt } else { body.skin },LEFT,0.97,
+                if o.coat { Material::Plain } else { Material::Skin });
+            self.limb(palm,hand.knuckles(sign),0.054,0.047,body.skin,hand.normal,0.62,Material::Skin);
+            hands[i] = hand;
+            elbows[i] = elbow;
+            knees[i] = knee;
+            ankles[i] = ankle;
+        }
+        if self.close {
+            // These parts do not affect the silhouette in the distant camera.
+            let scarf = o.scarf;
+            let dark = [0.027,0.016,0.010];
+            let nose = head+look*0.094-crown*0.015;
+            for side in [-1.0,1.0] {
+                self.limb(nose+ear*(side*0.012)-look*0.005,nose+ear*(side*0.007)+look*0.004,
+                    HEAD*0.009,HEAD*0.008,body.skin,crown,0.80,Material::Skin);
+            }
+            self.hair(body,o.hat,head,look,ear,crown);
+            if o.hat!=Hat::None {
+                let band = if o.hat==Hat::Bandana { cap } else { cap+crown*0.032 };
+                let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
+                self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
+            }
+            self.limb(sh-LEFT*(0.160*p.shoulders),sh+LEFT*(0.160*p.shoulders),0.079,0.079,outer,front,1.30,Material::Plain);
+            let knot = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),elbows,hands);
+            self.limb(spine(0.480),spine(0.51),0.094,0.078,scarf,front,1.04,Material::Fold);
+            self.tube(knot,knot-front*0.009-UP*0.019,0.030,0.022,scarf);
+            self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
+            let buckle = spine(0.099)+front*0.125;
+            self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
+            for i in 0..2 {
+                let side = if i == 0 { 1.0 } else { -1.0 };
+                let rim = head+ear*(0.083*side)-look*0.009;
+                self.limb(rim-crown*0.024,rim+crown*0.004,HEAD*0.012,HEAD*0.016,body.skin,look,1.03,Material::Skin);
+                self.limb(spine(0.492)+LEFT*(side*0.052)+front*0.116,knot+LEFT*(side*0.009),
+                    0.034,0.023,scarf,front,0.83,Material::Plain);
+                let ankle = ankles[i];
+                let shaft = unit(knees[i]-ankle);
+                self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,Material::Fold);
+                self.limb(ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
+                    0.059,0.056,dark,UP,0.22,Material::Shoe);
+                let elbow = elbows[i];
+                let reach = hands[i].arm;
+                self.limb(elbow-reach*0.017,elbow+reach*0.051,0.075,0.070,
+                    if o.coat { BRASS } else { o.shirt },LEFT,1.0,Material::Band);
+                self.fingers(hands[i],side,body.skin);
+            }
+        }
+
+        let k = self.scale;
+        Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
+            feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
+    }
+}

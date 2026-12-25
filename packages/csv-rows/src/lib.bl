@@ -100,31 +100,34 @@ impl<'a> Row<'a> {
     #[inline]
     pub fn get(self, at: usize) -> Option<Cow<'a, [u8]>> {
         match self.fields {
-            .Separators(bits) => {
-                let separators = bits.count_ones() as usize;
-                if at > separators || self.start == self.end { return None; }
-                if at == separators {
-                    let from = BLOCK - bits.leading_zeros() as usize;
-                    return self.piece.get(self.start + from..self.end).map(Cow::Borrowed);
-                }
-                let mut ends = bits;
-                let from = if at == 0 { 0 } else {
-                    for _ in 1..at {
-                        ends &= ends.wrapping_sub(1);
-                    }
-                    let start = ends.trailing_zeros() as usize + 1;
-                    ends &= ends.wrapping_sub(1);
-                    start
-                };
-                let to = ends.trailing_zeros() as usize;
-                self.piece.get(self.start + from..self.start + to).map(Cow::Borrowed)
-            },
+            .Separators(bits) => self.piece.get(self.span(bits, at)?).map(Cow::Borrowed),
             .Index(fields) => {
                 let field = *fields.get(at)?;
                 let text = &self.piece[field.start..field.end];
                 Some(if field.quotes == .Doubled { single(text, self.dialect.quote).into() } else { text.into() })
             },
         }
+    }
+
+    #[inline]
+    fn span(self, bits: u64, at: usize) -> Option<core::ops::Range<usize>> {
+        let separators = bits.count_ones() as usize;
+        if at > separators || self.start == self.end { return None; }
+        if at == separators {
+            let from = BLOCK - bits.leading_zeros() as usize;
+            return Some(self.start + from..self.end);
+        }
+        let mut ends = bits;
+        let from = if at == 0 { 0 } else {
+            for _ in 1..at {
+                ends &= ends.wrapping_sub(1);
+            }
+            let start = ends.trailing_zeros() as usize + 1;
+            ends &= ends.wrapping_sub(1);
+            start
+        };
+        let to = ends.trailing_zeros() as usize;
+        Some(self.start + from..self.start + to)
     }
 
     /// Writes the row in the dialect it was read in, without its end. Quotes are left only where they are needed.
@@ -141,6 +144,46 @@ impl<'a> Row<'a> {
     /// Writes the row in another dialect, without its end.
     pub fn put_as(self, dialect: Dialect, mut out: pieces::Gather<impl Write>) -> io::Result<()> {
         put_fields((0..self.len()).map(|at| self.get(at).unwrap_or_default()), dialect, mut out)
+    }
+}
+
+/// The UTF-8 fields of a row. A bad field does not hide the other fields.
+#[derive(Clone, Copy)]
+pub type TextRow<'a>(row: Row<'a>, text: &'a str)
+
+impl<'a> TextRow<'a> {
+    pub fn len(self) -> usize {
+        self.row.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.row.is_empty()
+    }
+
+    /// Lend the field unless doubled quotes need taking out.
+    #[inline]
+    pub fn get(self, at: usize) -> Result<Option<Cow<'a, str>>, core::str::Utf8Error> {
+        let span = match self.row.fields {
+            .Separators(bits) => {
+                let Some(span) = self.row.span(bits, at) else { return Ok(None) };
+                span
+            },
+            .Index(fields) => {
+                let Some(field) = fields.get(at) else { return Ok(None) };
+                if field.quotes == .Doubled {
+                    let bytes = single(&self.row.piece[field.start..field.end], self.row.dialect.quote);
+                    let text = String::from_utf8(move bytes).map_err(|error| error.utf8_error())?;
+                    return Ok(Some(Cow::Owned(move text)));
+                }
+                field.start..field.end
+            },
+        };
+        // A custom delimiter can cut a character, even in a valid buffer.
+        let text = match self.text.get(span.clone()) {
+            Some(text) => text,
+            None => str::from_utf8(&self.row.piece[span])?,
+        };
+        Ok(Some(Cow::Borrowed(text)))
     }
 }
 
@@ -224,10 +267,22 @@ impl<R: Read> Rows<R> {
 
     /// Gives every row that is left to `f`, until it says false. The next call goes on behind that row.
     pub fn each<E: From<Fault>>(mut self, move mut f: impl FnMut(Row<'_>) -> Result<bool, E>) -> Result<(), E> {
+        self.walk::<false, E>(|row: Row<'_>, _: &str| f(row))
+    }
+
+    /// Like `each`, lending strings and checking UTF-8 once per input buffer where possible.
+    pub fn each_text<E: From<Fault>>(mut self, move mut f: impl FnMut(TextRow<'_>) -> Result<bool, E>) -> Result<(), E> {
+        self.walk::<true, E>(|row: Row<'_>, text: &str| f(TextRow { row, text }))
+    }
+
+    fn walk<const TEXT: bool, E: From<Fault>>(mut self, move mut f: impl FnMut(Row<'_>, &str) -> Result<bool, E>) -> Result<(), E> {
         let dialect = self.dialect;
         let mut ended = false;
         loop {
             let piece = self.pieces.held();
+            // The buffer may end inside a character. On invalid input check the fields
+            // separately, so we still report the right row and ignore comments.
+            let checked = if TEXT { str::from_utf8(piece).unwrap_or("") } else { "" };
             let mut taken = 0;
             // A block can lend all its complete plain rows directly. Keep the
             // delimiter mask so a caller reading one column pays only for it.
@@ -251,7 +306,7 @@ impl<R: Read> Rows<R> {
                         let row = Row { piece, fields: Fields::Separators(fields), dialect, start: taken, end };
                         self.read += 1;
                         taken = end.wrapping_add(1);
-                        if !f(move row)? {
+                        if !f(move row, checked)? {
                             self.pieces.take(taken);
                             return Ok(());
                         }
@@ -266,7 +321,7 @@ impl<R: Read> Rows<R> {
                         let row = Row { piece, fields: Fields::Index(&self.fields), dialect, start: scan.start, end };
                         self.read += 1;
                         taken = scan.at;
-                        if !f(move row)? {
+                        if !f(move row, checked)? {
                             self.pieces.take(taken);
                             return Ok(());
                         }
