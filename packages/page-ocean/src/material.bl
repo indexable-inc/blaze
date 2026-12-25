@@ -164,71 +164,93 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     return base*.6+i.tint*(.18+gloss*3.+.45*saturate(reflected.z));
 }
 
-fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale: f32) -> Finish {
+const naval = vec3f(.012,.024,.035);
+const ivory = vec3f(.72,.696,.596);
+
+// Sight through the lower port to the inner face of the lining, 18 cm
+// behind the planks. More of the jamb and sill show at grazing angles.
+fn embrasure(port: vec2f, pixel: f32, view: vec3f) -> vec3f {
+    let ray = u.hull*view;
+    let inner = abs(port-vec2f(.085,.099)*ray.xz/max(.08,abs(ray.y)));
+    let lining = smoothstep(.165-.5*pixel,.165+.5*pixel,max(inner.x,inner.y));
+    let sill = smoothstep(.12,.17,-port.y);
+    let wood = vec3f(.064,.025,.012)*(.32+.55*sill);
+    return mix(vec3f(.002,.0026,.003),wood,lining);
+}
+
+fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, view: vec3f) -> Finish {
     // The raised rail is a separate mesh with its own full range of v coordinates.
     let r = uv.y;
-    var grain = timber(vec2f(uv.x * 8.6, select(r * 23., z * 4.1, rail)),
-                       vec2f(px.x * 8.6, select(px.y * 23., dz * 4.1, rail)));
-    var f = surface(vec3f(.058, .038, .029), .15 + .19 * gale);
-    let wear = val(vec2f(uv.x * 108., z * 1.9))
-             * (1. - smoothstep(.002, .011, px.x));
+    let planks = timber(vec2f(uv.x * 8.6, select(r * 23., z * 4.1, rail)),
+                        vec2f(px.x * 8.6, select(px.y * 23., dz * 4.1, rail)));
+    // Paint fills the pores but leaves the caulking and the bolt holes.
+    var grain = 1. + min(0.,planks-1.)*.67 + max(0.,planks-1.)*.35;
+    var f = surface(naval, .11 + .17 * u.gale);
+    let wear = mix(.5,val(vec2f(uv.x * 108., z * 1.9)),1. - smoothstep(.002, .011, px.x));
     var moulding = r - .8;
+    var aperture = 0.;
     if rail {
-        f.metal = stripe(moulding, .034, px.y);
+        f.metal = stripe(moulding, .026, px.y);
     } else {
-        let water = 1. - smoothstep(.21, .69, z);
-        f.albedo = mix(vec3f(.104, .051, .024), vec3f(.19, .064, .031), water);
-        let band = stripe(r - .668, .072, px.y);
-        f.albedo = mix(f.albedo, vec3f(.53, .24, .066), band);
-        moulding = select(r - .867, r - .981, r > .93);
-        f.metal = max(stripe(r - .981, .020, px.y), stripe(r - .867, .008, px.y));
-        f.metal = max(f.metal, stripe(abs(r - .668) - .076, .005, px.y));
+        let water = 1. - smoothstep(-.38, .08, z+.12*(.5-wear));
+        f.albedo = mix(naval, vec3f(.113, .034, .021), water);
+        let band = max(stripe(r - .668, .088, px.y), stripe(r - .913, .062, px.y));
+        f.albedo = mix(f.albedo,ivory,band);
+        moulding = select(r - .80, r - .987, r > .9);
+        f.metal = max(stripe(moulding, .006, px.y), stripe(r - .559, .003, px.y));
+        f.albedo *= 1.-.43*stripe(moulding+.011,.005,px.y);
 
-        // Thirteen recessed gun ports aligned with the barrels.
+        // The paint follows the sheer, but the lower barrels cross
+        // the hull at the same height on the level gun deck.
         let bay = uv.x * 17.;
-        let port = vec2f(fract(bay) - .5, (r - .668) * 4.5);
+        let port = vec2f(fract(bay) - .5, (z - 1.302) * .55);
         let d = max(abs(port.x), abs(port.y));
-        let p = max(max(px.x * 17., px.y * 4.5), .0001);
-        if bay >= 2. && bay < 15. {
+        let p = max(max(px.x * 17., dz * .55), .0001);
+        if bay >= 2. && bay < 15. && d < .37+p {
             let soot = exp(-32. * max(0., d - .205)) * smoothstep(-.17, .17, port.y);
             f.albedo *= 1. - soot * (.24 + .48 * wear);
-            let opening = 1. - smoothstep(.165 - .5 * p, .165 + .5 * p, d);
-            let recess = max(opening, stripe(d - .17, .06, p));
+            aperture = stripe(d,.165,p);
+            if aperture == 1. { return surface(embrasure(port,p,view),0.); }
+            let recess = stripe(d,.211,p);
             grain = mix(grain, 1., recess);
-            let pin = length(abs(port) - .203);
-            let stud = disc_coverage(pin, .012, p);
-            f.albedo = mix(f.albedo, vec3f(.019, .011, .008), recess);
-            f.metal = mix(f.metal, stripe(d - .204, .017, p) * (1. - .88 * stud), recess);
-            let lantern = .62 + .54 * rnd(vec2f(floor(bay), 2.));
-            let bounce = clamp(.18 - port.y * 3.6, .03, .79);
-            f.emission = vec3f(.45, .103, .019) * opening * lantern * bounce;
+            let stud = disc_coverage(length(abs(port)-.19),.009,p);
+            let rebate = stripe(d-.177,.004,p);
+            f.albedo = mix(f.albedo,naval*(.65+.43*wear-.42*rebate),recess);
+            f.metal = max(f.metal,max(stud,stripe(d-.203,.003,p)));
+            if aperture > 0. {
+                f.albedo = mix(f.albedo,embrasure(port,p,view),aperture);
+            }
         }
     }
     let bead = stripe(moulding - select(.005, .016, rail), select(.003, .011, rail), px.y);
-    let brass = vec3f(.71, .32, .071) * (.63 + .24 * grain + .78 * bead + .19 * wear);
+    let brass = bronze * (.24 + .19 * grain + .79 * bead + .32 * wear);
     let wet = 1. - smoothstep(0., 2.45, height - .46 * wear);
-    f.sheen += .22 * wet;
-    f.albedo *= .94 + .10 * wear;
+    f.sheen = (f.sheen + .22 * wet)*(1.-aperture);
+    let salt = smoothstep(.67,.96,wear) * wet * (1.-aperture);
+    f.albedo = f.albedo*(.88+.19*wear) + vec3f(.016,.021,.019)*salt;
     f.albedo = mix(f.albedo * grain, brass, f.metal) * (1. - .24 * wet);
     return f;
 }
 
 fn transom(x: vec2f, dx: vec2f) -> Finish {
     let boards = vec2f(2., 28.);
-    var f = surface(vec3f(.075, .032, .017) * timber(x * boards, dx * boards), .16);
+    var f = surface(naval * timber(x * boards, dx * boards), .16);
     // Two rows follow the slope of the stern, three brass rails frame them.
     let row = (x.y - .505) / .155;
     let uv = vec2f(x.x * 7., row);
     let px = dx * vec2f(7., 1. / .155);
     let d = abs(fract(uv) - .5);
     let dist = max(d.x, d.y);
+    let rail = repeatDist(row);
     if row > -.08 && row < 3.08 {
-        f.metal = stripe(repeatDist(row), .055, px.y);
+        f.metal = stripe(rail,.047,px.y);
     }
     if row > 0. && row < 2. {
-        f.metal = max(f.metal, stripe(dist - .375, .029, max(px.x, px.y)));
+        f.metal = max(f.metal, stripe(dist - .375, .016, max(px.x, px.y)));
     }
-    f.albedo = mix(f.albedo, vec3f(.63, .33, .076), f.metal);
+    let bead = stripe(rail-.023,.009,px.y);
+    let stain = val(x*vec2f(60.,18.));
+    f.albedo = mix(f.albedo,bronze*(.42+.68*bead+.32*stain),f.metal);
     return f;
 }
 
@@ -334,7 +356,7 @@ fn longGrain(uv: vec2f, pixel: vec2f) -> f32 {
          + .53 * (streak - .5) * (1. - smoothstep(.004, .015, pixel.x));
 }
 
-fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<function, vec3f>) -> Finish {
+fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function, vec3f>) -> Finish {
     let x = i.x;
     let l = i.l;
     let tint = i.tint;
@@ -347,14 +369,14 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
         let stud = disc_coverage(length(edge-.043),.014,width);
         let outer = stripe(distance-.073,.008,width);
         let rim = stripe(distance-.019,.008,width);
-        let oak = vec3f(.16,.054,.019) * (.65+.35*smoothstep(0.,.05,distance));
+        let oak = naval * (.65+.35*smoothstep(0.,.05,distance));
         var frame = surface(mix(oak,vec3f(.029,.023,.018),max(outer,rim)),.26);
-        frame.albedo = mix(frame.albedo,vec3f(.48,.23,.064),stud);
+        frame.albedo = mix(frame.albedo,bronze,stud);
         frame.metal = max(max(outer,rim),stud);
         return frame;
     }
     if m < .5 {
-        return topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, u.gale);
+        return topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, view);
     }
     if m < 1.5 {
         let scale = vec2f(.28, 4.2);
@@ -364,7 +386,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
         let wear = val(l.xy * vec2f(.59, 1.8));
         let seam = repeating_stripe(boards.y, .067, pixel.local.y * scale.y);
         let wet = u.gale * smoothstep(.05, .90, wear + .23 * seam);
-        let timberColor = mix(vec3f(.42, .246, .116), vec3f(.46, .34, .216), wear);
+        let timberColor = mix(vec3f(.35,.257,.165),vec3f(.485,.397,.278),wear);
         return surface(timberColor * plank * (1. - .46 * wet), .14 + .55 * wet);
     }
     if m < 2.5 {
@@ -398,6 +420,16 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
         let ring = repeatDist(x.y);
         let band = stripe(ring - .071, .023, px.y);
         let lip = stripe(ring - .051, .006, px.y);
+        if m==7.5 {
+            // Burnished iron picks up a cold reflection on the rim.
+            // The recessed bore is soot-black and reflects almost nothing.
+            if tint.r<.005 { return surface(tint,.012); }
+            let fleck = val((l.xy+l.z)*68.)-.5;
+            let scale = 1.-smoothstep(.003,.017,max(px.x,px.y));
+            var gun = surface(tint*(1.+.34*scale*fleck),.31);
+            gun.metal = .86;
+            return gun;
+        }
         if iron > .5 {
             let scale = val(x * vec2f(32., 11.)) * (1. - smoothstep(.008, .062, px.x));
             var black = surface(tint * (.69 + .52 * scale + .89 * band + .65 * lip), .27);
@@ -581,7 +613,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
     let reflected = edge(reflect(-view, n).xy + 1e-4);
-    let f = coating(i, pixel, p.z, reflected, &n);
+    let f = coating(i, pixel, p.z, view, &n);
     let s = visibleSun(p, n);
     let k = dot(n, u.S);
     let sun = sunColor();
