@@ -580,8 +580,9 @@ pub fn execute_scheduled_gemm(
     Ok(())
 }
 
-/// Deterministic `#![no_std]` CPU oracle executing any Futhark [`FlattenVersion`] reduction over an
-/// `outer × inner` row-major array of [`Monoid`] elements into `out[..outer]`.
+/// Reduce the rows of an `outer × inner` array into `out[..outer]`.
+/// A [`FlattenVersion`] can change grouping only when [`Monoid::ALLOW_REGROUPING`]
+/// permits it. Otherwise each row follows [`reduce_seq`], including the seed.
 pub fn execute_flattened_reduce<M: Monoid + Copy>(
     version: FlattenVersion,
     outer: usize,
@@ -605,6 +606,7 @@ pub fn execute_flattened_reduce<M: Monoid + Copy>(
         out.fill(M::identity());
         return Ok(());
     }
+    let version = version.for_reduction::<M>();
     for (row, dst) in input.chunks_exact(inner).zip(out) {
         *dst = match version {
             FlattenVersion::IntraGroupShared => reduce_tree(row),
