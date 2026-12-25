@@ -248,9 +248,10 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
     write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{},"#,gale,gale,
         ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,if bolt>0.0 { 3 } else { 0 })?;
-    let fire = ship.fire.uniform();
-    write!(out, r#""fire":{:?},"damage":{:?},"incident_count":{},"flood":{:?},"#,
-        &fire[..4],&fire[4..],crate::fire::count(fire),flood)?;
+    let strike = if bolt>0.0 { ship.strike_at() } else { None };
+    let hit = strike.map_or([0.0;4],|[x,y,z]| [x,y,z,1.0]);
+    write!(out,r#""flood":{:?},"strike":{:?},"#,flood,hit)?;
+    incidents(mut *out,still,|i| ship.fire.site(i))?;
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
     write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
@@ -263,6 +264,46 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }
 
+// Compact the visible sites into a single draw. Keep the simulation index
+// so a particle keeps its phase when an earlier fire goes out. Stains
+// remain in the lighting pass even when there are no particles to draw.
+fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[f64;8]) -> core::fmt::Result {
+    let mut active = 0;
+    let mut first = 0;
+    out.write_str(r#""fires":["#)?;
+    for i in 0..page_ship::fire::SITES {
+        let row = site(i);
+        let [x,y,z,heat,damage,smoke,repair,water] = row;
+        if heat+damage+smoke+repair+water<=0.0 { continue; }
+        let count = if still { crate::fire::still_count(row) } else { crate::fire::count(row) };
+        let end = first+count;
+        if active>0 { out.write_str(",")?; }
+        write!(out,"{x},{y},{z},{heat},{damage},{smoke},{repair},{water},{first},{end},{i},0")?;
+        active += 1;
+        first = end;
+    }
+    write!(out,r#"],"incidents":[{active},{first},{},0],"incident_count":{first},"#,still as u32)
+}
+
+#[test]
+fn only_live_sites_take_frame_space_and_only_particles_take_draw_space() {
+    let mut out = crate::std::string::String::new();
+    incidents(mut out,false,|_| [0.0;8]).unwrap();
+    assert_eq!(out,r#""fires":[],"incidents":[0,0,0,0],"incident_count":0,"#);
+    out.clear();
+    incidents(mut out,false,|i| match i {
+        1 => [1.0,0.0,2.0,1.0,1.0,0.0,0.0,0.0],
+        3 => [3.0,0.0,2.0,0.0,1.0,0.0,0.0,0.0],
+        7 => [7.0,0.0,2.0,0.0,0.0,1.0,0.0,0.0],
+        _ => [0.0;8],
+    }).unwrap();
+    assert!(out.contains("1,0,2,1,1,0,0,0,0,64,1,0,3,0,2,0,1,0,0,0,64,64,3,0,7,0,2,0,0,1,0,0,64,84,7,0"));
+    assert!(out.contains(r#""incidents":[3,84,0,0],"incident_count":84,"#));
+    out.clear();
+    incidents(mut out,false,|_| [1.0;8]).unwrap();
+    assert!(out.contains(r#""incidents":[8,1152,0,0],"incident_count":1152,"#));
+}
+
 #[test]
 fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     let mut ship = crate::test_voyage();
@@ -273,19 +314,22 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     ship.deck.pointer(1,-0.42,0.196,0.0,24,false);
     assert!(ship.deck.pointer(2,-0.42,0.196,0.0,24,false));
     ship.lightning();
-    let fire = ship.fire.uniform();
+    let fire = ship.fire.site(0);
     assert!(fire[3]>0.0 && fire[4]>0.0);
     out.clear();
     render(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
-    assert_eq!(ship.fire.uniform(),fire);
+    assert_eq!(ship.fire.site(0),fire);
     assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
+    let [x,y,z] = ship.strike_at().unwrap();
+    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[x,y,z,1.0])));
     assert!(out.contains(r#""bolt_count":3,"#));
     assert!(out.contains(r#""flash":0,"#));
-    assert!(out.contains(r#""incident_count":64,"#));
+    assert!(out.contains(r#""incidents":[1,36,1,0],"incident_count":36,"#));
     assert!(out.contains(r#""panel":1"#));
     out.clear();
     frame(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,0,0.0,0.0,false,0,Some(1)).unwrap();
     assert!(out.contains(r#""bolt_count":0,"#));
+    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[0.0;4])));
 }
 
 #[test]
@@ -304,6 +348,6 @@ fn losing_buoyancy_exits_the_cabin_and_reset_releases_the_emergency() {
     ship.reset_incidents();
     assert_eq!(ship.flood.uniform(),[0.0;4]);
     assert!(!ship.flood.ports_open);
-    assert_eq!(ship.fire.uniform(),[0.0;8]);
+    assert_eq!(ship.fire.summary(),[0.0;5]);
     assert_eq!(ship.watch.water,0.0);
 }
