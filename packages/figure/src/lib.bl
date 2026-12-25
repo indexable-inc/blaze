@@ -9,7 +9,7 @@ mod shape;
 mod hair;
 mod drape;
 pub use drape::Drape;
-pub use shape::parts;
+pub use shape::{parts,ANKLE,SHOE};
 pub use hair::{Groom,HairPose};
 
 /// Linear RGB.

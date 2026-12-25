@@ -6,7 +6,21 @@ const LEFT: Vec3 = Vec3::new(0.0,1.0,0.0);
 const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
 const LEATHER: Color = [0.048,0.022,0.013];
+const DARK: Color = [0.027,0.016,0.010];
 const BRASS: Color = [0.75,0.39,0.08];
+
+/// Height of the ankle above the sole target in reference metres.
+pub const ANKLE: f64 = 0.08;
+/// Upper and outsole relative to the solved ankle in reference metres.
+/// Scale endpoints and radii by Body::scale(). The distant view omits
+/// the outsole but contact uses both layers at every viewing distance.
+pub const SHOE: [Part;2] = [
+    Part { a:Vec3::new(-0.014,0.0,-0.026),b:Vec3::new(0.136,0.0,-0.042),
+        r:0.058,s:0.054,color:LEATHER,side:UP,flat:0.59,kind:Material::Shoe },
+    Part { a:Vec3::new(-0.023,0.0,-0.064),b:Vec3::new(0.137,0.0,-0.064),
+        r:0.059,s:0.056,color:DARK,side:UP,flat:0.22,kind:Material::Shoe },
+];
+
 // Shirt front, two scarf tails and the second half of the yoke.
 // Each side adds collar, elbow, knee, lapel, facing, armhole, buttons and cuff.
 pub const TAILORING: usize = 4+2*9;
@@ -195,6 +209,10 @@ impl<F:FnMut(Part)> Model<F> {
 
     fn tube(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
         self.limb(a,b,r,s,color,LEFT,1.0,Material::Plain);
+    }
+
+    fn shoe(mut self, ankle:Vec3, p:Part) {
+        self.limb(ankle+p.a,ankle+p.b,p.r,p.s,p.color,p.side,p.flat,p.kind);
     }
 
     fn join(mut self, joint:Seam, color:Color, kind:Material) {
@@ -390,7 +408,7 @@ impl<F:FnMut(Part)> Model<F> {
         for i in 0..2 {
             let sign = if i == 0 { 1.0 } else { -1.0 };
             let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
-            let foot = z.feet[i]+UP*0.08;
+            let foot = z.feet[i]+UP*ANKLE;
             let (knee,ankle) = leg(hip,foot,p.legs,sign);
             let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
             let broad = z.grip_radius[i]==0.0;
@@ -401,8 +419,7 @@ impl<F:FnMut(Part)> Model<F> {
             let leg = seam(hip,knee,ankle,self.close,KNEE,0.066,0.93);
             self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
             self.limb(leg.b,ankle,leg.s,0.046,o.legs,leg.side,leg.flat,Material::Trousers);
-            self.limb(ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
-                0.058,0.054,LEATHER,UP,0.59,Material::Shoe);
+            self.shoe(ankle,SHOE[0]);
             let sleeve = seam(armhole(sign),elbow,wrist,self.close,0.066,0.058,0.97);
             self.limb(armhole(sign),sleeve.a,0.092,sleeve.r,o.shirt,sleeve.side,sleeve.flat,Material::Sleeve(o.pattern));
             self.limb(sleeve.b,wrist,if o.coat {sleeve.s} else {0.053},if o.coat {0.039} else {0.038},
@@ -417,7 +434,6 @@ impl<F:FnMut(Part)> Model<F> {
         if self.close {
             // These parts do not affect the silhouette in the distant camera.
             let scarf = o.scarf;
-            let dark = [0.027,0.016,0.010];
             // Set each wing into the cheek and bury its inner end in the tip.
             for side in [-1.0,1.0] {
                 let wing = tip+ear*(side*0.008)-look*0.006-crown*0.004;
@@ -427,7 +443,7 @@ impl<F:FnMut(Part)> Model<F> {
             self.hair(body,o.hat,head,look,ear,crown,hair);
             if o.hat!=Hat::None {
                 let band = if o.hat==Hat::Bandana { cap } else { cap+crown*0.032 };
-                let trim = if o.hat==Hat::Bandana { o.cap } else { dark };
+                let trim = if o.hat==Hat::Bandana { o.cap } else { DARK };
                 self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
             }
             let (turn,knot) = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),p);
@@ -460,8 +476,7 @@ impl<F:FnMut(Part)> Model<F> {
                 let ankle = ankles[i];
                 let shaft = unit(knees[i].b-ankle);
                 self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.065,0.070,LEATHER,LEFT,1.0,Material::Fold);
-                self.limb(ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
-                    0.059,0.056,dark,UP,0.22,Material::Shoe);
+                self.shoe(ankle,SHOE[1]);
                 let elbow = elbows[i];
                 let reach = hands[i].arm;
                 if o.coat {
@@ -476,7 +491,38 @@ impl<F:FnMut(Part)> Model<F> {
 
         let k = self.scale;
         Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
-            feet:ankles.map(|ankle|(ankle-UP*0.08)*k) }
+            feet:ankles.map(|ankle|(ankle-UP*ANKLE)*k) }
+    }
+}
+
+test both_shoe_layers_follow_the_solved_ankle_at_every_scale {
+    let mut pose = Pose::default();
+    // Beyond reach, so using the requested contact would detach the boot.
+    pose.feet[1].x = 1.3;
+    for scale in [0.85,1.0,1.12] {
+        let body = Body { height:scale*crate::HEIGHT, ..Body::default() };
+        for detail in [false,true] {
+            let mut actual = [Part::default();4];
+            let mut n = 0;
+            let solved = parts(body,Clothing::default(),pose,detail,|p| {
+                if p.kind==Material::Shoe {
+                    actual[n] = p;
+                    n += 1;
+                }
+            });
+            assert_eq!(n,if detail { 4 } else { 2 });
+            assert!(solved.feet[1].x<pose.feet[1].x*scale);
+            for (i,p) in actual[..n].iter().enumerate() {
+                let layer = crate::SHOE[i/2];
+                let ankle = solved.feet[i%2]+UP*(crate::ANKLE*scale);
+                assert!((p.a-ankle-layer.a*scale).length()<1e-12);
+                assert!((p.b-ankle-layer.b*scale).length()<1e-12);
+                assert!((p.r-layer.r*scale).abs()+(p.s-layer.s*scale).abs()<1e-12);
+                assert_eq!(p.side,layer.side);
+                assert_eq!(p.flat,layer.flat);
+                assert_eq!(p.color,layer.color);
+            }
+        }
     }
 }
 
