@@ -183,8 +183,44 @@ fn hairLight(i: Model, pixel: Footprint, n: vec3f, h: vec3f, sun: vec3f, diffuse
     return diffuse*tone+(direct*reflection+glint)*light;
 }
 
+// Three right-laid strands around the same axis as the gripped cylinder.
+// The strand centres sit .46 radii off axis, each strand has radius .54.
+// Use the outer intersection to tilt the normal without widening the grip.
+fn hemp(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
+    let palm = min(abs(i.tint.x),abs(i.tint.y));
+    let contact = 1.-smoothstep(.68,1.48,palm);
+    let base = vec3f(.190,.116,.056)*select(1.,1.5,i.tint.z<0.);
+    var f = surface(base*(1.-.54*contact),.025);
+    let radial = vec2f(5.*(i.x.y+.5),i.furl);
+    let span = length(pixel.local)/abs(i.tint.z);
+    let width = 3.*(.159155*span+pixel.uv.x);
+    let resolve = (1.-smoothstep(.15,.48,width))*smoothstep(.3,.84,length(radial));
+    if resolve>0. {
+        let turn = atan2(radial.y,radial.x)*.159154943;
+        let phase = fract(3.*(turn-i.x.x)+.5)-.5;
+        let theta = phase*2.0943951;
+        let side = (.46/.54)*sin(theta);
+        let rise = sqrt(1.-side*side);
+        let height = .46*cos(theta)+.54*rise;
+        let across = cross(pixel.weft,*n)-pixel.weft*(.39269908*height);
+        // Soften both lips of the valley as their projected width shrinks.
+        let edge = .5-abs(phase);
+        let lip = smoothstep(0.,.015+.6*width,edge);
+        let groove = stripe(edge,.044,width);
+        // The finer yarn is spun against the lay. Integer angular counts
+        // meet across the rear seam, then fade before the fibres alias.
+        let grain = 1.-smoothstep(.12,.45,width*8.);
+        let yarn = 6.2831853*(24.*turn+13.*i.x.x);
+        let tilt = side*lip+.091*grain*sin(yarn);
+        *n = normalize(*n+across*(resolve*tilt/rise));
+        f.albedo *= 1.+resolve*(.39*(height-.91)-.46*groove+.092*grain*cos(yarn));
+    }
+    return f;
+}
+
 fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Finish {
     let kind = i.x.y;
+    if abs(kind+.5)<.24 { return hemp(i,pixel,n); }
     if kind < -1.02 && kind > -2.98 {
         if i.furl<0. { return complexion(i.tint,*n); }
         return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint,pixel.weft,i.furl,view,n);

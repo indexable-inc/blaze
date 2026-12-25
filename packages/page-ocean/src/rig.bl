@@ -842,6 +842,16 @@ fn placeMan(limb: LimbVertex) -> Model {
     }
     r.m = 10.;
     r.tint = limb.color.rgb*select(1.,1.5,highlighted);
+    if kind == -.5 {
+        // Cord retains the exact cylinder the pads close over. Interpolate
+        // a radial direction through the seam and distance in turns of the
+        // same sixteen-radius lay as the standing rigging.
+        let station = limb.color.z+r.x.x;
+        r.x = vec2f(station/(16.*radius),kind+.2*c.x*radial);
+        r.furl = c.y*radial;
+        let grips = (vec2f(station)-limb.color.xy)/limb.side.y;
+        r.tint = vec3f(grips,select(radius,-radius,highlighted));
+    }
     return r;
 }
 
