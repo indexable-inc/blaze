@@ -42,6 +42,21 @@ fn available(q:Sailor) -> bool {
     !q.away && !q.hidden && q.slot!=LEAD && q.slot!=HELM && !blocked(q)
 }
 
+// Estimate unobstructed travel at the same pace as the watch. Consume
+// the itinerary on a copy so each transfer sees its actual starting node.
+fn travel(path:deck::Path, index:usize) -> f64 {
+    let mut path = path;
+    let mut seconds = 0.0;
+    while let Some(leg) = path.next() {
+        let end = leg.point();
+        seconds += deck::distance(path.at,end)/path.cruise(leg,index,true);
+        path.at = end;
+        path.n = leg.n;
+        path.left -= 1;
+    }
+    seconds
+}
+
 impl Watch {
     // Validate both ends of every reservation after a strike, relocation,
     // change of watch, extinguishment or reset. Never clear a bilge job.
@@ -163,27 +178,35 @@ impl Watch {
         let spots = if job==PUMP { pumps.start..pumps.end }
             else { deck::spots(YARDS.start).start..deck::spots(MEND).end };
         let mut best = None;
-        let mut cost = f64::INFINITY;
+        let mut cost = (true,f64::INFINITY,f64::INFINITY);
         for spot in spots.start..spots.end {
             if job==MEND && pumps.contains(&spot) { continue; }
             let p = deck::station(spot);
             let gap = if job==PUMP { 0.0 } else { deck::distance(p,at) };
-            if gap>=cost || gap>REACH || !fire.safe(p) { continue; }
+            if gap>REACH || !fire.safe(p) { continue; }
+            // Every station within reach delivers water at the same rate.
+            // Break ties by throw length, but never spend time climbing
+            // past a safe throwing position. Retry a blockage only last.
+            let rank = |seconds:f64| (avoid==Some(spot),seconds,gap);
             for (i,q) in self.hands[..self.n].iter().enumerate() {
                 if i==0 || q.responding || q.slot==PUMP || !available(*q) { continue; }
-                // Keep the last obstructed station as a fallback when
-                // there is no other place within reach.
-                let delay = if avoid==Some(spot) { REACH } else { 0.0 };
-                let effort = gap+0.18*deck::distance(q.path.at,p)+delay;
-                if effort>=cost || !self.vacant(i,job,spot) { continue; }
+                // Skip pathfinding when even a straight sprint cannot win.
+                let start = q.course.unwrap_or(q.path.at);
+                if rank(deck::distance(start,p)/deck::run_speed(i))>=cost || !self.vacant(i,job,spot) { continue; }
                 if self.hands.iter().any(|o|o.responding && deck::distance(p,deck::station(o.spot))<0.63) { continue; }
-                cost = effort;
-                best = Some((i,spot));
+                let mut path = q.path;
+                path.at = start;
+                if path.route(spot).is_none() { continue; }
+                let arrival = rank(travel(path,i));
+                if arrival>=cost { continue; }
+                cost = arrival;
+                best = Some((i,spot,path));
             }
         }
-        let (i,spot) = best?;
+        let (i,spot,path) = best?;
         let q = self.hands.get_mut(i)?;
-        q.path.route(spot)?;
+        q.path.legs = path.legs;
+        q.path.left = path.left;
         q.slot = job;
         q.spot = spot;
         q.responding = true;
@@ -191,6 +214,44 @@ impl Watch {
         q.since = 0.0;
         Some(i)
     }
+}
+
+#[test]
+fn a_hand_in_range_does_not_climb_past_the_first_throw() {
+    let mut watch = Watch::default();
+    watch.n = 3;
+    let spot = deck::spots(MEND).end-1;
+    let q = &mut watch.hands[2];
+    q.slot = MEND;
+    q.spot = spot;
+    q.path.arrive(spot);
+    let at = [-11.0,0.0,21.0];
+    assert!(deck::distance(q.path.at,at)<REACH);
+    let mut fire = Fire::default();
+    fire.ignite(at,0.0);
+    assert_eq!(watch.reserve(fire,MEND,at,None),Some(2));
+    assert_eq!(watch.hands[2].spot,spot);
+    assert_eq!(travel(watch.hands[2].path,2),0.0);
+}
+
+#[test]
+fn the_party_takes_the_closer_ladder_even_when_the_lookout_is_nearer_by_air() {
+    let mut watch = Watch::default();
+    watch.step(0.0,4,18.0,0.6,0.0,0.0);
+    // The lookout must descend the mainmast first. A hand on the
+    // quarterdeck can start up the mizzen immediately.
+    for (i,slot,spot) in [(2,1,deck::spots(1).start),(3,15,deck::spots(15).start+4)] {
+        let q = watch.hands.get_mut(i).unwrap();
+        q.slot = slot;
+        q.spot = spot;
+        q.path.arrive(spot);
+    }
+    let at = [-11.0,0.0,21.0];
+    assert!(deck::distance(watch.hands[2].path.at,at)<deck::distance(watch.hands[3].path.at,at));
+    let mut fire = Fire::default();
+    fire.ignite(at,0.0);
+    assert_eq!(watch.reserve(fire,MEND,at,None),Some(3));
+    assert!(watch.hands[3].path.left>0);
 }
 
 #[test]

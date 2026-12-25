@@ -240,7 +240,10 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
         let held = fire.site(0);
         fire.advance(mut watch,0.0,0.0);
         assert_eq!(fire.site(0),held);
-        for _ in 0..1800 {
+        let dispatch = fire.responders(0).map(|id|id.and_then(|i|watch.hands.get(i)
+            .map(|q|(i,q.spot,q.path.n,q.path.left))));
+        let mut arrival = None;
+        for tick in 0..1800 {
             watch.step(dt,size,18.0,0.6,0.0,0.0);
             let burning = fire.site(0)[3]>0.0;
             fire.advance(mut watch,0.0,dt);
@@ -256,6 +259,7 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
             }
             if fire.site(0)[7]>0.0 {
                 assert!(watch.hands.iter().any(|q|q.responding && q.slot==MEND && q.path.left==0));
+                if !water { arrival = Some((tick,fire.site(0)[4],fire.responders(0))); }
                 water = true;
             }
             if fire.site(0)[6]>0.0 {
@@ -266,7 +270,8 @@ fn the_crew_walk_to_the_pump_and_the_strike_before_they_can_help() {
             peak = peak.max(fire.site(0)[4]);
             if fire.site(0)[4]==0.0 && fire.site(0)[5]==0.0 { break; }
         }
-        assert!(pumping && water && repaired && peak<1.0,"{at:?} peak {peak}");
+        assert!(pumping && water && repaired && peak<1.0,
+            "{at:?} peak {peak}, pumped {pumping}, repaired {repaired}, dispatch (hand, station, node, legs) {dispatch:?}, first water (tick, damage, crew) {arrival:?}");
         assert_eq!(fire.site(0)[3..],[0.0;5]);
         assert!(watch.hands.iter().all(|q|!q.responding));
     }

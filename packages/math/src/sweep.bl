@@ -1,0 +1,165 @@
+//! Continuous contact in the horizontal plane. A moving obstacle can
+//! be held still by subtracting its displacement from the disc's.
+use crate::{Aabb3,Vec2};
+
+/// First contact along a displacement, or the shortest escape from overlap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sweep {
+    /// Fraction of the displacement in [0, 1].
+    pub time: f64,
+    /// Unit vector pointing out of the obstacle.
+    pub normal: Vec2,
+    /// Distance to push along the normal before sliding. Zero on entry.
+    pub depth: f64,
+}
+
+impl Sweep {
+    /// Remaining displacement after moving to contact. Retain separating
+    /// motion and remove only the component directed into the surface.
+    pub fn slide(self, delta: Vec2) -> Vec2 {
+        (delta-self.normal*delta.dot(self.normal).min(0.0))*(1.0-self.time)
+    }
+}
+
+impl Aabb3 {
+    /// Sweep a disc from `start` to `start + delta` against this box's XY
+    /// projection. Check vertical overlap separately. A point box and the
+    /// sum of the radii give disc against disc. Radius zero sweeps a point.
+    /// Tangent travel is free. Existing penetration returns time zero even
+    /// at rest. Reject empty boxes and negative or nonfinite radii.
+    pub fn sweep_disc(&self, start: Vec2, delta: Vec2, radius: f64) -> Option<Sweep> {
+        let lo = self.lo;
+        let hi = self.hi;
+        let end = start+delta;
+        if self.is_empty() || !radius.is_finite() || radius<0.0 ||
+            !start.x.is_finite() || !start.y.is_finite() || !end.x.is_finite() || !end.y.is_finite() ||
+            start.x.max(end.x)<lo.x-radius || start.x.min(end.x)>hi.x+radius ||
+            start.y.max(end.y)<lo.y-radius || start.y.min(end.y)>hi.y+radius { return None; }
+
+        let x = Vec2::new(1.0,0.0);
+        let y = Vec2::new(0.0,1.0);
+        let nearest = Vec2::new(start.x.clamp(lo.x,hi.x),start.y.clamp(lo.y,hi.y));
+        let offset = start-nearest;
+        if offset==Vec2::ZERO {
+            // At equal depth, prefer the way the caller is already moving.
+            let mut depth = start.x-lo.x;
+            let mut normal = -x;
+            for (gap,n) in [(hi.x-start.x,x),(start.y-lo.y,-y),(hi.y-start.y,y)] {
+                if gap<depth || (gap==depth && n.dot(delta)>normal.dot(delta)) {
+                    depth = gap;
+                    normal = n;
+                }
+            }
+            depth += radius;
+            if depth.is_finite() && (depth>0.0 || normal.dot(delta)<0.0) {
+                return Some(Sweep { time:0.0, normal, depth });
+            }
+            return None;
+        }
+        let distance = offset.length();
+        // Subtracting world coordinates can leave the previous contact
+        // one or two ulps inside. Do not trap an outward or tangent step.
+        let slack = 4.0*f64::EPSILON*radius.max(start.x.abs()).max(start.y.abs());
+        if distance<=radius {
+            let normal = offset*(1.0/distance);
+            if radius-distance>slack || normal.dot(delta)<0.0 {
+                return Some(Sweep { time:0.0, normal, depth:radius-distance });
+            }
+            return None;
+        }
+        // The offset boundary consists of four finite faces and four
+        // quarter circles. Only an inward crossing can enter this convex set.
+        for (p,v,a,b,q,w,c,d,n) in [
+            (start.x,delta.x,lo.x,hi.x,start.y,delta.y,lo.y,hi.y,x),
+            (start.y,delta.y,lo.y,hi.y,start.x,delta.x,lo.x,hi.x,y),
+        ] {
+            if v==0.0 { continue; }
+            let (wall,normal) = if v>0.0 { (a-radius,-n) } else { (b+radius,n) };
+            let time = (wall-p)/v;
+            if time<0.0 || time>1.0 { continue; }
+            let along = q+w*time;
+            if (along>c && along<d) || (along==c && (radius>0.0 || w>0.0)) ||
+                (along==d && (radius>0.0 || w<0.0)) {
+                return Some(Sweep { time, normal, depth:0.0 });
+            }
+        }
+        if radius==0.0 { return None; }
+        let speed = delta.length();
+        if speed==0.0 { return None; }
+        let dir = delta*(1.0/speed);
+        for (a,sx) in [(lo.x,-1.0),(hi.x,1.0)] {
+            for (b,sy) in [(lo.y,-1.0),(hi.y,1.0)] {
+                let m = start-Vec2::new(a,b);
+                let along = -m.dot(dir);
+                let across = dir.cross(m);
+                if along<=0.0 || across.abs()>=radius { continue; }
+                // Resolve the near root in the ray frame. The conjugate
+                // form avoids subtracting two close lengths near contact.
+                let half = crate::sqrt((radius-across.abs())*(radius+across.abs()));
+                let time = (m.dot(m)-radius*radius).max(0.0)/(along+half)/speed;
+                if time>1.0 { continue; }
+                let outward = Vec2::new(-dir.y,dir.x)*across-dir*half;
+                if sx*outward.x>=0.0 && sy*outward.y>=0.0 {
+                    return Some(Sweep { time, normal:outward*(1.0/radius), depth:0.0 });
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Aabb3,Vec2,Vec3};
+
+    const BOX:Aabb3 = Aabb3::new(Vec3::ZERO,Vec3::new(2.0,2.0,0.0));
+
+    #[test]
+    fn a_fast_step_hits_the_near_face_and_keeps_its_tangent() {
+        let wall = Aabb3::new(Vec3::ZERO,Vec3::new(0.001,2.0,0.0));
+        let delta = Vec2::new(40.0,2.0);
+        let hit = wall.sweep_disc(Vec2::new(-5.25,1.0),delta,0.25).unwrap();
+        assert_eq!(hit.time,0.125);
+        assert_eq!(hit.depth,0.0);
+        assert_eq!(hit.normal,Vec2::new(-1.0,0.0));
+        assert_eq!(hit.slide(delta),Vec2::new(0.0,1.75));
+        let end = BOX.sweep_disc(Vec2::new(3.0,1.0),Vec2::new(-1.0,0.0),0.0).unwrap();
+        assert_eq!(end.time,1.0);
+        assert_eq!(end.normal,Vec2::new(1.0,0.0));
+    }
+
+    #[test]
+    fn a_corner_is_a_quarter_circle_and_grazing_is_free() {
+        let start = Vec2::new(-2.0,-0.6);
+        let hit = BOX.sweep_disc(start,Vec2::new(4.0,0.0),1.0).unwrap();
+        assert!((hit.time-0.3).abs()<1e-12);
+        assert!((hit.normal-Vec2::new(-0.8,-0.6)).length()<1e-12);
+        assert_eq!(BOX.sweep_disc(start,Vec2::new(1.1,0.0),1.0),None);
+        for r in [0.0,0.5] {
+            assert_eq!(BOX.sweep_disc(Vec2::new(-1.0,-r),Vec2::new(4.0,0.0),r),None);
+            assert_eq!(BOX.sweep_disc(Vec2::new(1.0,-r),Vec2::new(0.0,-1.0),r),None);
+            let inward = BOX.sweep_disc(Vec2::new(1.0,-r),Vec2::new(0.0,1.0),r).unwrap();
+            assert_eq!(inward.time,0.0);
+        }
+    }
+
+    #[test]
+    fn overlap_has_a_stable_exit_even_at_rest() {
+        let p = Vec2::new(1.0,0.125);
+        let hit = BOX.sweep_disc(p,Vec2::ZERO,0.25).unwrap();
+        assert_eq!(hit.depth,0.375);
+        assert_eq!(hit.normal,Vec2::new(0.0,-1.0));
+        assert_eq!(BOX.sweep_disc(p+hit.normal*hit.depth,Vec2::ZERO,0.25),None);
+        let other = Aabb3::new(Vec3::ZERO,Vec3::ZERO);
+        let center = other.sweep_disc(Vec2::ZERO,Vec2::ZERO,0.5).unwrap();
+        assert_eq!(center.normal,Vec2::new(-1.0,0.0));
+        assert_eq!(center.depth,0.5);
+        let away = Vec2::new(0.0,1.0);
+        let exit = other.sweep_disc(Vec2::new(0.0,0.25),away,0.5).unwrap();
+        assert_eq!(exit.slide(away),away);
+        assert_eq!(exit.depth,0.25);
+        let approach = other.sweep_disc(Vec2::new(0.0,-2.0),away*8.0,0.5).unwrap();
+        assert_eq!(approach.time,0.1875);
+        assert_eq!(Aabb3::EMPTY.sweep_disc(p,away,0.5),None);
+    }
+}

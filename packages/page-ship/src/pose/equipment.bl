@@ -10,6 +10,8 @@ const HANDLE:f64 = 0.023;
 const HAUL_RATE:f64 = 0.66;
 const CONTACT:f64 = 0.59;
 const STROKE:f64 = 0.45;
+const HAUL_HIP:f64 = 0.80;
+const HEAVE:f64 = 0.032;
 
 // Seat a removable belaying stake in the deck fitting while hauling.
 // The bent trailing knee advances during the pull. Lead the socket
@@ -49,7 +51,7 @@ impl Line {
     // The lowest closed hand takes the bend. When it releases, let
     // tension straighten the short section up to the other grip over
     // the first part of the return, without snapping between palms.
-    fn bend(self, time:f64, hands:[Vec3;2]) -> Vec3 {
+    fn bend(self, time:f64, hands:[Vec3;2], body:figure::Body) -> Vec3 {
         let mut z = f64::INFINITY;
         let [a,b] = hands;
         for (i,(p,next)) in [(a,b),(b,a)].into_iter().enumerate() {
@@ -57,7 +59,10 @@ impl Line {
             let release = ((phase-CONTACT)/0.065).clamp(0.0,1.0);
             z = z.min(p.z+(next.z-p.z)*crate::pose::ease(release));
         }
-        self.at(z-HEMP)
+        // Keep the lower segment's rounded end below the outer pad.
+        // The grip is measured along the loaded run, not vertically.
+        let axis = (self.high-self.low).normalized().unwrap_or(UP);
+        self.at(z-(body.grip_extent()+HEMP)*axis.z)
     }
 
     // Project the swept fan through head height. The return can reach
@@ -166,6 +171,125 @@ test a_hauler_can_grasp_the_free_fall_and_pull_it_clear_of_both_legs {
     }
 }
 
+test a_hauler_behind_the_mark_leans_into_the_stroke_without_moving_the_feet {
+    let spot = deck::spots(13).start+2;
+    let mut q = Sailor { slot:13,spot,..Sailor::default() };
+    q.path.arrive(spot);
+    q.offset = [-0.19,0.005];
+    q.body.height = figure::HEIGHT*1.024;
+    let rig = Rig::new(q,Vec3::new(-0.054,0.207,0.977),1.0);
+    let mut pose = Pose { ready:true,work:13,..Pose::default() };
+    let dt = 1.0/60.0;
+    let mark = Vec3::from_array(deck::station(spot));
+    for tick in 0..120 {
+        q.time += dt;
+        let before = pose.frame;
+        pose.advance(q,spot,0.0,dt,rig);
+        let frame = pose.frame;
+        assert!((frame.lean-before.lean).abs()<0.10);
+        if pose.held<0.24 { continue; }
+        assert_eq!(before.feet,frame.feet);
+        let joints = figure::parts(q.body,q.clothing,frame,false,|_|{});
+        let head = rig.origin+rig.direction(joints.head);
+        let normal = figure::Pose { lean:0.091,..frame };
+        assert!((head-mark).dot(rig.front)<=normal.head().x*rig.size);
+        let loaded = joints.hands.into_iter().enumerate().any(|(i,p)| frame.holds(i,p*(1.0/rig.size)));
+        assert!(loaded,"no solved grip at {tick}, lean {}",frame.lean);
+    }
+}
+
+test the_crossed_arm_takes_the_load_before_the_other_releases_on_a_roll {
+    let spot = deck::spots(13).start+2;
+    let mut q = Sailor { slot:13,spot,..Sailor::default() };
+    q.path.arrive(spot);
+    q.offset = [-0.19,0.005];
+    q.body.height = figure::HEIGHT*1.024;
+    let motion = physics::platform::Frame {
+        up:Vec3::new(-0.0544,0.207,0.9768)*9.81,..physics::platform::Frame::default()
+    };
+    let mut pose = Pose::default();
+    // Advance with balance and torso filtering, sampling immediately
+    // on either side of the end of the right hand's loaded stroke.
+    let release = (0.5+CONTACT)/HAUL_RATE;
+    let dt = 1.0/30.0;
+    for tick in 0..=45 {
+        q.time = release+0.001-(45-tick) as f64*dt;
+        let rig = pose.footing.follow(q,motion,dt,1.0);
+        pose.advance(q,spot,0.0,dt,rig);
+        let frame = pose.frame;
+        let hands = figure::parts(q.body,q.clothing,frame,false,|_|{}).hands;
+        let held = |i:usize| frame.holds(i,*hands.get(i).unwrap()*(1.0/rig.size));
+        assert!(held(0) || held(1),"lost the load at {tick}");
+        if tick==45 { assert!(held(0) && !held(1)); }
+    }
+}
+
+// Inspect the submitted two runs and all four curled pads per hand.
+// Straddle the release and catch of each palm, including the initial
+// free fall, first contact, partial take-up and the settled stroke.
+test a_fall_stays_straight_through_the_last_pad_during_each_handoff {
+    use crate::pose::tests::end;
+    for spot in deck::spots(13) {
+        let mut q = Sailor { slot:13,activity:13,spot,..Sailor::default() };
+        q.path.arrive(spot);
+        let rope = line(q);
+        for height in [1.0,1.145] {
+            q.body.height = figure::HEIGHT*height;
+            let mut seen = [false;4];
+            let release = CONTACT-0.5;
+            for phase in [0.0,0.5] {
+                for delta in [-0.001,0.001,release-0.001,release+0.001,release+0.03,release+0.066] {
+                    q.time = (1.0+phase+delta)/HAUL_RATE;
+                    for held in [0.23,0.24,0.36,0.48] {
+                        let mut rig = Rig::new(q,UP,1.0);
+                        let mut pose = Pose { work:13,ready:true,held,..Pose::default() };
+                        pose.advance(q,spot,0.0,0.0,rig);
+                        let mut buf = [[0.0;16];crate::body::LIMIT];
+                        let hands = rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+                        let lower = *buf.get(rig.count-2).unwrap();
+                        let upper = *buf.get(rig.count-1).unwrap();
+                        let start = end(lower,0);
+                        let bend = end(upper,0);
+                        let axis = (end(upper,4)-bend).normalized().unwrap();
+                        assert!((start-rope.tail).length()<1e-5);
+                        assert!((end(lower,4)-bend).length()<1e-5);
+                        assert!((bend-start).dot(axis)>0.0);
+                        // Both runs must stay inside the obstacle swept by
+                        // the crowd solver, even at a partial take-up.
+                        for point in [(start+bend)*0.5,bend+axis*0.12] {
+                            let at = Vec3::new(point.x,point.y,start.z);
+                            assert!(rope.crossing(at,at,0.001).is_some());
+                        }
+                        let mut mask = 0usize;
+                        for i in 0..2 {
+                            let palm = hands[i];
+                            let local = rig.local_offset(palm-rig.origin);
+                            if !pose.frame.holds(i,local) { continue; }
+                            mask |= 1<<i;
+                            assert!((palm-bend).cross(axis).length()<1e-5);
+                            // The two ten-part hand groups precede the post
+                            // and two runs. Each ends with four curled pads.
+                            let first = rig.count-3-14+10*i;
+                            for digit in buf.get(first..first+4).unwrap() {
+                                assert_eq!(digit[15],-4.0);
+                                let pad = digit[3].max(digit[7]) as f64;
+                                for offset in [0,4] {
+                                    let below = (end(*digit,offset)-bend).dot(axis);
+                                    assert!(below+1e-5>=pad+HEMP,
+                                        "spot {spot}, height {height}, time {}, held {held}, hand {i}",q.time);
+                                }
+                            }
+                        }
+                        assert_eq!(mask==0,held<0.24);
+                        *seen.get_mut(mask).unwrap() = true;
+                    }
+                }
+            }
+            assert_eq!(seen,[true;4]);
+        }
+    }
+}
+
 fn line(q:Sailor) -> Line { fall(q.spot) }
 
 fn fall(spot:usize) -> Line {
@@ -227,6 +351,34 @@ impl Pose {
         self.frame.tangent = [bar.normalized().unwrap_or(Vec3::new(0.0,1.0,0.0));2];
     }
 
+    // The farthest point of a straight loaded stroke is an endpoint.
+    // Fit both before closing a hand so a handoff never has to jerk the
+    // torso forward. The ordinary pose filter still governs the lean.
+    fn take_up(mut self, p:figure::Proportions, behind:f64, centre:Vec3, along:Vec3) {
+        if behind<=0.0 { return; }
+        let seat = HAUL_HIP-self.footing.crouch(false);
+        let spine = figure::SHOULDER_HEIGHT;
+        let reach = p.reach()*0.98; // Leave room for the filtered torso to follow.
+        // Keep the head within the usual working envelope at the mark.
+        // Its forward travel is under 60 cm per radian of torso rotation.
+        let limit = (self.frame.lean+behind/0.60).min(0.36);
+        let end = along*(STROKE*CONTACT*0.5);
+        // A rising pelvis must not take the lean out of the crossed
+        // arm just as the other hand releases. Fit the full hip travel.
+        for hip in [seat-HEAVE,seat+HEAVE] {
+            for hand in [centre-end,centre+end] {
+                // Use the farther shoulder. Its arc intersects the sphere
+                // about the target at x*sin(lean)+z*cos(lean) = projection.
+                let d = Vec3::new(hand.x,hand.y.abs()+p.shoulder(),hand.z-hip);
+                let projection = (d.dot(d)+spine*spine-reach*reach)/(2.0*spine);
+                if d.x<=0.0 || d.z>=projection { continue; }
+                let side = math::sqrt((d.x*d.x+d.z*d.z-projection*projection).max(0.0));
+                let angle = math::atan2(d.x,d.z)-math::atan2(side,projection);
+                self.frame.lean = self.frame.lean.max(angle.min(limit));
+            }
+        }
+    }
+
     fn haul(mut self, q:Sailor, rig:Rig) {
         let line = line(q).pulled(self.held);
         let along = (line.high-line.low).normalized().unwrap_or(UP);
@@ -234,7 +386,7 @@ impl Pose {
         let across = Vec3::new(-s,c,0.0);
         let phase = q.time*HAUL_RATE;
         let pull = sin(phase*4.0*core::f64::consts::PI);
-        self.frame.hip = 0.80+pull*0.032;
+        self.frame.hip = HAUL_HIP+pull*HEAVE;
         self.frame.lean = 0.050+pull*0.041;
         self.frame.feet[0].x = 0.20;
         self.frame.feet[1].x = -0.23;
@@ -242,6 +394,8 @@ impl Pose {
         // bring it around the planted one on its own side of the line.
         let base = Vec3::from_array(deck::station(q.spot));
         let middle = line.at(base.z+1.245*rig.size);
+        self.take_up(q.body.proportions,rig.local_offset(base-rig.origin).x,
+            rig.local_offset(middle-rig.origin),rig.local_axis(along));
         for i in 0..2 {
             let (stroke,release) = step(phase+0.5*i as f64,STROKE,CONTACT);
             let hand = middle+(along*stroke+across*(sign(i)*release*0.19))*rig.size;
