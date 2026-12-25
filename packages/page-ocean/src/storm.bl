@@ -55,31 +55,6 @@ fn ramp(lo: f64, hi: f64, x: f64) -> f64 {
     a*a*(3.0-2.0*a)
 }
 
-impl crate::Voyage<'_> {
-    // Rain wets the portion of the deck not already awash.
-    fn wetness(self) -> f64 {
-        let exposed = 1.0 - self.flood.uniform()[0];
-        let gale = self.gale();
-        1.0 - exposed*(1.0-gale*gale)
-    }
-
-    /// Consume the contact once per click, independently of frame cadence.
-    pub fn lightning(mut self) {
-        if let Some(at) = self.deck.strike() {
-            let wet = self.wetness();
-            self.fire.ignite(at,wet);
-            self.deck.dirty = true;
-        }
-    }
-
-    pub fn reset_incidents(mut self) {
-        self.reset_flood();
-        self.fire.reset(mut self.watch);
-        self.watch.water = 0.0;
-        self.deck.dirty = true;
-    }
-}
-
 /// A negative clock requests the static render graph. Thereafter the browser
 /// reads the uniforms and returns completed height samples from the GPU.
 fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32, steer: f64,
@@ -101,6 +76,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let repeated = ship.started && ship.last == t;
     let saved = (ship.pan,ship.tilt,ship.board);
     let still = display & 2 != 0;
+    let crewed = mask & 4 == 0;
+    if !crewed { ship.flood.pumps = 0; }
     let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,still).map_err(|_|core::fmt::Error)?;
     let flood = ship.flood.uniform();
     let sinking = flood[3] > 0.0;
@@ -118,19 +95,26 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let flash = if still { 0.0 } else { flash };
     let pose = ship.pose;
     let gale = ship.gale();
-    let seconds = if mask & 4 == 0 { dt } else { 0.0 };
+    let seconds = if crewed { dt } else { 0.0 };
     let mut turn = ship.turn_demand(steer)
         .max(ship.watch.turn*math::exp(-seconds/5.0));
     if turn < 0.05 { turn = 0.0; }
-    if !repeated || ship.watch.n != crew as usize || ship.watch.wind != wind {
+    if (crewed && !repeated) || ship.watch.n != crew as usize || ship.watch.wind != wind {
         // Actual shipped water raises the watch's ordinary weather demand.
         ship.watch.water = ship.watch.water.max(flood[0]).max(flood[2]);
         ship.watch.step(seconds,crew,wind,gale,turn,flash);
-        let wet = ship.wetness();
-        ship.fire.advance(mut ship.watch,wet,seconds);
-        // A sailor fighting the fire cannot also work a bilge pump.
-        ship.flood.pumps = ship.watch.workers(page_ship::watch::PUMP) as u32;
     }
+    let trim = ship.trim(dt,still);
+    let set = if still { page_ship::sails(0.0,ship.wind as f32).map(|x| x as f64) } else { ship.watch.set };
+    let axes = ship.axes();
+    let winch = ship.mooring.length/page_ship::helm::WINDING_RADIUS;
+    let sheets = crate::lightning::Canvas(trim:trim,set:set,time:(ship.seconds+46.3) as f32,
+        gale:gale as f32,wheel:ship.wheel as f32,winch:winch as f32,
+        card:[axes.rows[1][0] as f32,axes.rows[1][1] as f32]);
+    // Pointer release belongs to the last main lens, even when a small
+    // portrait has since drawn the same voyage through a different camera.
+    if !photo { ship.deck.sheets = sheets; }
+    ship.incidents(sheets,dt,crewed);
     if !photo && ship.status != ship.ship_status() { ship.deck.dirty = true; }
     let walking = print.is_none() && ship.deck.walk.is_some();
     if walking { ship.deck.follow(dt,ship.watch,mut ship.cabin).map_err(|_|core::fmt::Error)?; }
@@ -139,8 +123,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
     ship.deck.actors.focus_at = if walking { ship.deck.walk.as_ref().map(|w| w.eye()) } else { None };
     ship.deck.actors.motion = ship.motion;
-    let (s,c) = math::sin_cos(-2.35-crate::voyage::COURSE-ship.heading);
-    ship.deck.actors.air = math::Vec3::new(c*ship.wind-ship.speed,s*ship.wind-ship.leeway,0.0);
+    ship.deck.actors.air = ship.air();
     ship.deck.actors.animate(ship.watch,seconds,ship.wheel,scale);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
@@ -169,7 +152,6 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
-    let axes = ship.axes();
     let hull = axes.rows.as_flattened();
     let columns = axes.transpose();
     let [a,b,c] = columns.rows;
@@ -225,16 +207,17 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
     let q = unit(f[1],-f[0],0.0);
     let up = cross(q,f);
-    if !photo { ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall }; }
+    if !photo {
+        ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall };
+        if sinking { ship.deck.pointing = false; }
+        ship.deck.refresh_hover();
+    }
     let mut hot = [0,0];
     if !photo && !aboard && ship.deck.hover > 0 {
         if let Some(p) = ship.deck.actors.station(ship.deck.hover-1) {
             hot = [p.first,p.end];
         }
     }
-    let trim = ship.trim(dt,still);
-    let set = if still { page_ship::sails(0.0,wind as f32).map(|x| x as f64) } else { ship.watch.set };
-    if !photo { ship.deck.canvas(trim,set); }
     let grid = if w < 800.0 { [300,186] } else { [620,384] };
     let strip = (2*grid[0]+4)*grid[1];
     let by = ship.displacement(dt);
@@ -244,23 +227,101 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
     crate::graph::resized(mut *out, w as u32, h as u32)?;
     write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"probe":{},"#,body,hull,light,lift,ship.probe)?;
-    write!(out, r#""close":{},"bounce":{},"over":{},"lean":[{},{}],"night":{},"#,close,close>0.25,over,-3.0*pan,tilt-0.62,night)?;
+    write!(out, r#""close":{},"bounce":{},"over":{},"night":{},"#,close,close>0.25,over,night)?;
     write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
-    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{},"#,gale,gale,
-        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,if bolt>0.0 { 3 } else { 0 })?;
-    let fire = ship.fire.uniform();
-    write!(out, r#""fire":{:?},"damage":{:?},"incident_count":{},"flood":{:?},"#,
-        &fire[..4],&fire[4..],crate::fire::count(fire),flood)?;
+    let strike = if bolt>0.0 { ship.strike_at() } else { None };
+    // An empty-sky flash stays at the click. A struck triangle follows
+    // the moving rig and disappears behind the camera without reseeding.
+    let tip = match strike {
+        Some(at) => ship.deck.lens.point(at),
+        None => Some([ship.deck.bolt,ship.deck.bolt_y]),
+    };
+    let count = if bolt>0.0 && tip.is_some() { 3 } else { 0 };
+    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{count},"bolt_tip":{:?},"#,gale,gale,
+        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,tip.unwrap_or([0.0;2]))?;
+    let hit = strike.map_or([0.0;4],|[x,y,z]| [x,y,z,1.0]);
+    write!(out,r#""flood":{:?},"strike":{:?},"#,flood,hit)?;
+    incidents(mut *out,still,|i| ship.fire.site(i),
+        |i| ship.deck.actors.nozzle(ship.fire.responders(i)[0]?))?;
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
     write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
     ship.cable(mut *out,still)?;
     write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
         ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
-    write!(out,r#""lamps":{:?},"footprints":{},"#,ship.lights()?,if close>0.25 { 6 } else { 0 })?;
-    write!(out,r#""winch":{},"#,ship.mooring.length/page_ship::helm::WINDING_RADIUS)?;
+    // Overhang ends before the contact mask fades in. Share the target
+    // without drawing the distant silhouette or its blurred shadow aboard.
+    let footprints = if close>0.25 { 6 } else { 0 };
+    let page_shadow = if over>0.0 && footprints==0 { 3 } else { 0 };
+    write!(out,r#""lamps":{:?},"footprints":{footprints},"page_shadow":{page_shadow},"#,ship.lights()?)?;
+    write!(out,r#""winch":{winch},"#)?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
+}
+
+// Compact the visible sites into a single draw. Keep the simulation index
+// so a particle keeps its phase when an earlier fire goes out. Stains
+// remain in the lighting pass even when there are no particles to draw.
+fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[f64;8],
+    nozzle:impl Fn(usize)->Option<[f32;3]>) -> core::fmt::Result {
+    let mut active = 0;
+    let mut first = 0;
+    let mut nozzles = [[0.0f32;4];page_ship::fire::SITES];
+    out.write_str(r#""fires":["#)?;
+    for i in 0..page_ship::fire::SITES {
+        let row = site(i);
+        let [x,y,z,heat,damage,smoke,repair,water] = row;
+        if heat+damage+smoke+repair+water<=0.0 { continue; }
+        let count = if still { crate::fire::still_count(row) } else { crate::fire::count(row) };
+        let end = first+count;
+        if active>0 { out.write_str(",")?; }
+        write!(out,"{x},{y},{z},{heat},{damage},{smoke},{repair},{water},{first},{end},{i},0")?;
+        if water>0.0 {
+            if let Some([a,b,c]) = nozzle(i) {
+                *nozzles.get_mut(active).ok_or(core::fmt::Error)? = [a,b,c,1.0];
+            }
+        }
+        active += 1;
+        first = end;
+    }
+    write!(out,r#"],"incidents":[{active},{first},{},0],"incident_count":{first},"nozzles":{:?},"#,
+        still as u32,nozzles[..active].as_flattened())
+}
+
+#[test]
+fn only_live_sites_take_frame_space_and_only_particles_take_draw_space() {
+    let mut out = crate::std::string::String::new();
+    incidents(mut out,false,|_| [0.0;8],|_| None).unwrap();
+    assert_eq!(out,r#""fires":[],"incidents":[0,0,0,0],"incident_count":0,"nozzles":[],"#);
+    out.clear();
+    incidents(mut out,false,|i| match i {
+        1 => [1.0,0.0,2.0,1.0,1.0,0.0,0.0,0.0],
+        3 => [3.0,0.0,2.0,0.0,1.0,0.0,0.0,0.0],
+        7 => [7.0,0.0,2.0,0.0,0.0,1.0,0.0,0.0],
+        _ => [0.0;8],
+    },|_| None).unwrap();
+    assert!(out.contains("1,0,2,1,1,0,0,0,0,64,1,0,3,0,2,0,1,0,0,0,64,64,3,0,7,0,2,0,0,1,0,0,64,84,7,0"));
+    assert!(out.contains(r#""incidents":[3,84,0,0],"incident_count":84,"#));
+    out.clear();
+    incidents(mut out,false,|_| [1.0;8],|_| None).unwrap();
+    assert!(out.contains(r#""incidents":[8,1152,0,0],"incident_count":1152,"#));
+    out.clear();
+    incidents(mut out,false,|i| if i==2 || i==7 { [1.0;8] } else { [0.0;8] },
+        |i| if i==7 { Some([1.0,2.0,3.0]) } else { None }).unwrap();
+    let origins = [0.0f32,0.0,0.0,0.0,1.0,2.0,3.0,1.0];
+    assert!(out.contains(&crate::std::format!(r#""nozzles":{:?},"#,origins)));
+}
+
+#[test]
+fn page_and_contact_shadows_never_clear_each_other() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    for aboard in [false,true,false] {
+        out.clear();
+        render(mut out,mut ship,1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,aboard,0).unwrap();
+        assert_eq!(out.contains(r#""page_shadow":3,"#),!aboard);
+        assert_eq!(out.contains(r#""footprints":6,"#),aboard);
+    }
 }
 
 #[test]
@@ -273,19 +334,51 @@ fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     ship.deck.pointer(1,-0.42,0.196,0.0,24,false);
     assert!(ship.deck.pointer(2,-0.42,0.196,0.0,24,false));
     ship.lightning();
-    let fire = ship.fire.uniform();
+    let fire = ship.fire.site(0);
     assert!(fire[3]>0.0 && fire[4]>0.0);
     out.clear();
     render(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
-    assert_eq!(ship.fire.uniform(),fire);
+    // The reduced-motion rig can change the sail's trim. Fire remains
+    // glued to that contact without consuming fuel or cooling down.
+    let [x,y,z] = ship.strike_at().unwrap();
+    let held = ship.fire.site(0);
+    assert_eq!(held[..3],[x,y,z]);
+    assert_eq!(held[3..],fire[3..]);
     assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
+    let tip = ship.deck.lens.point([x,y,z]).unwrap();
+    assert!(out.contains(&crate::std::format!(r#""bolt_tip":{:?},"#,tip)));
+    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[x,y,z,1.0])));
     assert!(out.contains(r#""bolt_count":3,"#));
     assert!(out.contains(r#""flash":0,"#));
-    assert!(out.contains(r#""incident_count":64,"#));
+    assert!(out.contains(r#""incidents":[1,36,1,0],"incident_count":36,"#));
     assert!(out.contains(r#""panel":1"#));
     out.clear();
     frame(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,0,0.0,0.0,false,0,Some(1)).unwrap();
     assert!(out.contains(r#""bolt_count":0,"#));
+    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[0.0;4])));
+}
+
+#[test]
+fn fire_uses_the_voyage_clock_even_when_the_watch_is_stopped() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    ship.fire.ignite([3.0,1.9,2.2],0.0);
+    let before = ship.fire.site(0);
+    let pose = ship.pose;
+    out.clear();
+    render(mut out,mut ship,0.1,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,4).unwrap();
+    let burning = ship.fire.site(0);
+    assert!(burning[4]>before[4] && burning[5]>before[5]);
+    assert_eq!(ship.pose,pose);
+    assert_eq!(ship.fire.responders(0),[None;2]);
+    assert_eq!(ship.flood.pumps,0);
+    out.clear();
+    frame(mut out,mut ship,0.1,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,4,Some(1)).unwrap();
+    assert_eq!(ship.fire.site(0),burning);
+    out.clear();
+    render(mut out,mut ship,0.2,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,4).unwrap();
+    assert_eq!(ship.fire.site(0),burning);
 }
 
 #[test]
@@ -304,6 +397,6 @@ fn losing_buoyancy_exits_the_cabin_and_reset_releases_the_emergency() {
     ship.reset_incidents();
     assert_eq!(ship.flood.uniform(),[0.0;4]);
     assert!(!ship.flood.ports_open);
-    assert_eq!(ship.fire.uniform(),[0.0;8]);
+    assert_eq!(ship.fire.summary(),[0.0;5]);
     assert_eq!(ship.watch.water,0.0);
 }

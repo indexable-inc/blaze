@@ -1,0 +1,79 @@
+//! Closed rectangular panel with a rebated rim and a raised, bevelled field.
+//! Emit directly into a triangle stream for joinery, covers or access panels.
+use blaze_math::Vec3;
+use blaze_units::Length;
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum Surface { Back, Edge, Rim, Rebate, Bevel, Face }
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum Error { NonPositive, ThroughBack, NoField }
+
+/// Centred in XY, back at z=0. The outer rim and central face lie at
+/// z=thickness. From the inside edge of the rim, drop vertically by
+/// `rise`, then climb back to the face over a horizontal run of `slope`.
+#[derive(Clone,Copy)]
+pub struct Panel {
+    pub width: Length,
+    pub height: Length,
+    pub thickness: Length,
+    pub rim: Length,
+    pub slope: Length,
+    pub rise: Length,
+}
+
+fn corners(x:f64,y:f64,z:f64) -> [Vec3;4] {
+    [Vec3::new(-x,-y,z),Vec3::new(x,-y,z),Vec3::new(x,y,z),Vec3::new(-x,y,z)]
+}
+
+impl Panel {
+    /// Four sides for each of four bands and two flat caps.
+    pub const fn vertices(self) -> usize { (4*4+2)*6 }
+
+    /// Stream positions in metres with outward unit normals. Invalid
+    /// dimensions fail before any vertices reach the caller.
+    pub fn triangles(self, mut emit:impl FnMut(Vec3,Vec3,Surface)) -> Result<usize,Error> {
+        let x = self.width.as_m()*0.5;
+        let y = self.height.as_m()*0.5;
+        let z = self.thickness.as_m();
+        let rim = self.rim.as_m();
+        let run = self.slope.as_m();
+        let rise = self.rise.as_m();
+        if x<=0.0 || y<=0.0 || z<=0.0 || rim<=0.0 || run<=0.0 || rise<=0.0 {
+            return Err(Error::NonPositive);
+        }
+        let low = z-rise;
+        if low<=0.0 || low>=z { return Err(Error::ThroughBack); }
+        let (a,b) = (x-rim,y-rim);
+        let (c,d) = (a-run,b-run);
+        if a>=x || b>=y || c>=a || d>=b || c<=0.0 || d<=0.0 { return Err(Error::NoField); }
+
+        let back = corners(x,y,0.0);
+        let face = corners(c,d,z);
+        let up = Vec3::new(0.0,0.0,1.0);
+        let mut quad = |[p,q,r,s]:[Vec3;4], n:Vec3, surface:Surface| {
+            for v in [p,q,r,p,r,s] { emit(v,n,surface); }
+        };
+        let [p,q,r,s] = back;
+        quad([p,s,r,q],-up,Surface::Back);
+        let mut outer = back;
+        for (inner,surface) in [
+            (corners(x,y,z),Surface::Edge),
+            (corners(a,b,z),Surface::Rim),
+            (corners(a,b,low),Surface::Rebate),
+            (face,Surface::Bevel),
+        ] {
+            for i in 0..4 {
+                let j = (i+1)%4;
+                let n = (outer[j]-outer[i]).cross(inner[i]-outer[i]).normalized().ok_or(Error::NoField)?;
+                quad([outer[i],outer[j],inner[j],inner[i]],n,surface);
+            }
+            outer = inner;
+        }
+        quad(face,up,Surface::Face);
+        Ok(self.vertices())
+    }
+}
+
+#[cfg(test)]
+mod tests;

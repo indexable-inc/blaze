@@ -75,7 +75,7 @@ pub use defer::DeferGuard;
 pub use error::EcsError;
 pub use fetch::{FetchIds, QueryFetch, TypedQuery};
 pub use id::{
-    Builtins, ComponentId, Entity, Id, OnDeletePolicy, OnInstantiate, Parent, ParentDepth, TableId,
+    Builtins, ComponentId, Entity, Id, OnDeletePolicy, OnInstantiate, Parent, ParentDepth, Slots, TableId,
 };
 pub use observer::{
     DEFAULT_OBSERVER_CAP, Event, EventKind, MonitorId, ObserverId,

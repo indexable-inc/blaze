@@ -480,7 +480,7 @@ fn openQueries(
     given: S,
     target: Target,
     workers: *pool.WorkPool,
-    w: *Io.Writer,
+    messages: *Io.Writer,
     how: How,
 ) !Opened {
     const backing = scratchBacking();
@@ -493,8 +493,9 @@ fn openQueries(
     const dir = if (file != null) fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io, how.until);
     if (how.until == null) cache.configure_registry = project.configureRegistry;
-    errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
-    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+    errdefer if (cache.last_missing) |name|
+        messages.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    errdefer if (cache.clash.len != 0) messages.print("{s}\n", .{cache.clash}) catch {};
     const options: graph.Options = .{
         .host = graph.machine,
         .target = target.triple(),
@@ -504,11 +505,11 @@ fn openQueries(
         .all_features = how.all_features,
         .profile = how.profile,
     };
-    if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
+    if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), messages);
     var scripts: ?Scripts = if (builtin.is_test)
         null
     else
-        try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
+        try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, messages);
     defer if (scripts) |*s| s.close();
     if (scripts) |*s| {
         s.stored_macros = how.stored_macros;
@@ -519,8 +520,9 @@ fn openQueries(
     }
     var lib: ?*Library = null;
     // A script that ran has loaded it.
-    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
-    const o: project.Options = .{
+    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |loaded_library|
+        done(loaded_library, messages, false);
+    const project_options: project.Options = .{
         .dir = dir,
         .backing = backing,
         .file = file,
@@ -531,8 +533,8 @@ fn openQueries(
         .rust_version = how.rust_version,
     };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
-    const planned = project.Ready.of(a, &cache, from, o);
-    if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
+    const planned = project.Ready.of(a, &cache, from, project_options);
+    if (cache.note.len != 0) try messages.print("{s}\n", .{cache.note});
     var ready: project.Ready = planned catch |err| switch (err) {
         error.BuildScriptInBlaze2027 => {
             if (how.rows) |rows| {
@@ -553,10 +555,10 @@ fn openQueries(
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
             // A score asks for what was published by a day, and fetches nothing.
             if (builtin.is_test or how.until != null or cache.project_root != null) return err;
-            try project.fetchMissing(a, io, dir, options, w);
+            try project.fetchMissing(a, io, dir, options, messages);
             cache = try project.registry(a, io, null);
             cache.configure_registry = project.configureRegistry;
-            break :blk try .of(a, &cache, from, o);
+            break :blk try .of(a, &cache, from, project_options);
         },
         else => return err,
     };
@@ -608,7 +610,7 @@ fn openQueries(
                         how.from.built.programs = record.built;
                         if (how.tests) how.from.built.test_plan = ready.plan;
                     }
-                    if (how.from == .kept and record.unchecked_lints) try w.writeAll(lint_warning);
+                    if (how.from == .kept and record.unchecked_lints) try messages.writeAll(lint_warning);
                     return error.Unchanged;
                 },
                 .no => null,
@@ -639,11 +641,11 @@ fn openQueries(
             io,
             loaded,
             try ready.half(a, options.host, &.{}),
-            o,
+            project_options,
             cache.src_dir,
             dir,
             fs.path.stem(real),
-            w,
+            messages,
             how,
         );
         ready = try ready.half(a, options.target, own.faces);
@@ -654,17 +656,19 @@ fn openQueries(
             try x.library(a, io, options)
         else
             (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
-                const l = try a.create(Library);
-                l.* = try Library.load(a, backing, io, options, workers);
-                break :blk l;
+                const loaded_library = try a.create(Library);
+                loaded_library.* = try Library.load(a, backing, io, options, workers);
+                break :blk loaded_library;
             };
-        if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
+        if (lib.?.refused) |err| {
+            try messages.print("the library is read again, because its image is refused: {t}\n", .{err});
+        }
     }
     // The caller keeps what a shared one learns, and calls `leave` before `a` ends.
     const all = lib orelse shared;
-    var above = o;
-    if (all) |l| {
-        above.kept = .{ .library = l, .published = cache.src_dir };
+    var above = project_options;
+    if (all) |loaded_library| {
+        above.kept = .{ .library = loaded_library, .published = cache.src_dir };
         // The image holds one plan, and a mixed one is checked as two.
         if (how.from == .kept and !mixed) {
             if (settling) |s| {
@@ -675,25 +679,25 @@ fn openQueries(
         }
     }
     const reading = now();
-    var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
-    errdefer p.release();
-    if (p.plan.macros) |m| {
+    var opened_package = try ready.open(a, all, io, above, if (settling != null) witness else null);
+    errdefer opened_package.release();
+    if (opened_package.plan.macros) |m| {
         if (m.sawAll()) {
             settling = null;
         }
     }
-    if (all) |l| {
-        if (l.dependencies) |d| {
+    if (all) |loaded_library| {
+        if (loaded_library.dependencies) |d| {
             if (d.refused) |err| {
-                try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
+                try messages.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
             }
         }
     }
-    if (all) |l| {
-        if (l.dependencies) |d| {
+    if (all) |loaded_library| {
+        if (loaded_library.dependencies) |d| {
             for (d.db.crates.unkept, 0..) |c, i| {
                 if (d.bodies.refusal(i)) |err| {
-                    try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{
+                    try messages.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{
                         c.options.name,
                         err,
                     });
@@ -703,11 +707,13 @@ fn openQueries(
     }
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| {
-        if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
+        if (x.refused) |err| {
+            try messages.print("the package is read again, because its image is refused: {t}\n", .{err});
+        }
     }
     const db = mapped orelse blk: {
         const db = try a.create(session.Database);
-        db.* = try p.front.queries(@intCast(workers.threadCount()));
+        db.* = try opened_package.front.queries(@intCast(workers.threadCount()));
         break :blk db;
     };
     const built = now();
@@ -716,7 +722,7 @@ fn openQueries(
         .dir = dir,
         .name = fs.path.stem(real),
         .alone = file != null,
-        .package = p,
+        .package = opened_package,
         .db = db,
         .library = lib,
         .settling = settling,
@@ -2216,27 +2222,37 @@ pub fn store(o: BuildOptions) !S {
 }
 
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
-pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
-    const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    if (!target.programs() and (o.tests or o.module != null or o.explain != null)) {
-        try w.print(
+pub fn make(
+    a: A,
+    io: Io,
+    home: S,
+    lib: ?*Library,
+    build_options: BuildOptions,
+    workers: *pool.WorkPool,
+    messages: *Io.Writer,
+) !Made {
+    const target = build_options.target orelse Target.host orelse return error.GapNativeTarget;
+    if (!target.programs() and (build_options.tests or build_options.module != null or build_options.explain != null)) {
+        try messages.print(
             "{s} makes a library that its host calls, so --explain, --module and tests do not go with it\n",
             .{target.triple()},
         );
         return .{ .status = 1 };
     }
     var map: ?ProfileMap = null;
-    var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
-    var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
+    var inventory: native.Inventory = .{ .a = if (build_options.result) |result| result.a else a };
+    var explanation = native.Explanation{ .filter = build_options.explain_only orelse "" };
     var optimization = Optimization{
-        .explanation = if (o.explain != null) &explanation else null,
-        .freeze = o.freeze,
-        .function = if (o.result) |result| result.function else null,
-        .inventory = if (o.result != null) &inventory else o.inventory,
-        .goal = o.goal,
+        .explanation = if (build_options.explain != null) &explanation else null,
+        .freeze = build_options.freeze,
+        .function = if (build_options.result) |result| result.function else null,
+        .inventory = if (build_options.result != null) &inventory else build_options.inventory,
+        .goal = build_options.goal,
     };
-    if (o.profile) |profile| {
-        if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
+    if (build_options.profile) |profile| {
+        if (build_options.goal != .speed or build_options.module != null or build_options.tests) {
+            return error.InvalidProfileOptions;
+        }
         switch (profile) {
             .map => |file| {
                 map = .{ .file = file };
@@ -2246,12 +2262,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 null
             else
                 Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
-                    try notDone(a, w, read_word, file, err);
+                    try notDone(a, messages, read_word, file, err);
                     return .{ .status = 2 };
                 },
         }
-    } else if (o.goal == .speed and o.module == null and !o.tests) {
-        const file = try fs.path.join(a, &.{ o.dir, ".blaze-samples" });
+    } else if (build_options.goal == .speed and build_options.module == null and !build_options.tests) {
+        const file = try fs.path.join(a, &.{ build_options.dir, ".blaze-samples" });
         optimization.counts = Io.Dir.cwd().readFileAlloc(
             io,
             file,
@@ -2260,12 +2276,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         ) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => null,
             else => {
-                try notDone(a, w, read_word, file, err);
+                try notDone(a, messages, read_word, file, err);
                 return .{ .status = 2 };
             },
         };
         for ([_]S{ "live-samples", "test-samples", "run-samples" }) |name| {
-            const sample_file = try fs.path.join(a, &.{ o.dir, home_folder, name });
+            const sample_file = try fs.path.join(a, &.{ build_options.dir, home_folder, name });
             const window = Io.Dir.cwd().readFileAlloc(io, sample_file, a, .limited(samples.max_bytes)) catch continue;
             optimization.counts = if (optimization.counts) |manual|
                 try std.mem.concat(a, u8, &.{ manual, "\n", window })
@@ -2274,28 +2290,30 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         }
         optimization.project_samples = optimization.counts != null;
     }
-    var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
-    if (o.script_inputs) |trace| trace.options = built.what;
+    var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target)) };
+    if (build_options.script_inputs) |trace| trace.options = built.what;
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
-    const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
+    const audit_caps = build_options.result != null or
+        build_options.limits.len != 0 or
+        build_options.caps_default != null;
     const from: From = if (lib == null and
-        o.output == null and
+        build_options.output == null and
         optimization.map == null and
         optimization.inventory == null and
-        o.explain == null and
+        build_options.explain == null and
         !audit_caps) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{
-        .select = o.select,
-        .script_inputs = o.script_inputs,
-        .rows = o.rows,
+    const loaded_package = load(a, io, lib, build_options.dir, target, workers, messages, .{
+        .select = build_options.select,
+        .script_inputs = build_options.script_inputs,
+        .rows = build_options.rows,
         .from = from,
         .depth = .graph,
-        .single_package = o.single_package,
-        .tests = o.tests,
-        .stored_macros = o.stored_macros,
-        .until = o.until,
-        .profile = if (o.goal == .build or o.tests) .dev else .optimized,
+        .single_package = build_options.single_package,
+        .tests = build_options.tests,
+        .stored_macros = build_options.stored_macros,
+        .until = build_options.until,
+        .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
     }) catch |err| {
         if (err == error.Unchanged) {
             return .{
@@ -2308,191 +2326,248 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 .plan = built.test_plan,
             };
         }
-        return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
+        return .{ .status = try loadFailure(a, messages, build_options.rows, "built", build_options.dir, err) };
     };
-    errdefer if (l.library) |x| done(x, w, false);
-    try report.diagnose(a, w, l.dir, l.name, l.report, o.rows, l.db);
+    errdefer if (loaded_package.library) |x| done(x, messages, false);
+    try report.diagnose(
+        a,
+        messages,
+        loaded_package.dir,
+        loaded_package.name,
+        loaded_package.report,
+        build_options.rows,
+        loaded_package.db,
+    );
     // Also after an error: whoever waits for a module tries again when one of these files changes.
-    if (o.module) |name| {
-        if (l.settling) |s| {
-            for (l.package.roots) |i| {
-                const u = l.package.plan.units[i];
-                if (ownLibrary(&u, l.dir)) {
+    if (build_options.module) |name| {
+        if (loaded_package.settling) |settlement| {
+            for (loaded_package.package.roots) |unit_index| {
+                const unit = loaded_package.package.plan.units[unit_index];
+                if (ownLibrary(&unit, loaded_package.dir)) {
                     try writeInputs(
                         a,
                         io,
                         try placeFor(
                             a,
                             io,
-                            l.dir,
-                            try fmt.allocPrint(a, "{s}/target/blaze/{s}.{s}.inputs", .{ l.dir, u.crate_name, name }),
+                            loaded_package.dir,
+                            try fmt.allocPrint(a, "{s}/target/blaze/{s}.{s}.inputs", .{
+                                loaded_package.dir,
+                                unit.crate_name,
+                                name,
+                            }),
                         ),
-                        s.witness,
+                        settlement.witness,
                     );
                 }
             }
         }
     }
-    if (l.own.status != 0) {
-        return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
-    }
-    if (!l.report.starts() and !o.each) {
+    if (loaded_package.own.status != 0) {
         return .{
-            .status = l.report.status(),
-            .stopped = try report.places(a, l.report),
-            .plan = l.package.plan,
-            .library = l.library,
+            .status = loaded_package.own.status,
+            .stopped = loaded_package.own.stopped,
+            .plan = loaded_package.package.plan,
+            .library = loaded_package.library,
         };
     }
-    const clean = try cleanUnits(a, &l.package.plan, l.report.runs);
+    if (!loaded_package.report.starts() and !build_options.each) {
+        return .{
+            .status = loaded_package.report.status(),
+            .stopped = try report.places(a, loaded_package.report),
+            .plan = loaded_package.package.plan,
+            .library = loaded_package.library,
+        };
+    }
+    const clean = try cleanUnits(a, &loaded_package.package.plan, loaded_package.report.runs);
     var bins: ArrayList(usize) = .empty;
     var starts = false;
-    for (l.package.plan.units, 0..) |u, i| {
-        if (o.result != null) {
-            if (ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) try bins.append(a, i);
-            continue;
-        }
-        if (!target.programs()) {
-            if (o.bin == null and ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) {
-                try bins.append(a, i);
+    for (loaded_package.package.plan.units, 0..) |unit, unit_index| {
+        if (build_options.result != null) {
+            if (ownLibrary(&unit, loaded_package.dir) and std.mem.eql(u8, unit.package.dir, loaded_package.dir)) {
+                try bins.append(a, unit_index);
             }
             continue;
         }
-        if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
-        if (!matchesTarget(o.bin, u.target.name)) continue;
-        starts = starts or u.target.kind == .@"test";
-        try bins.append(a, i);
+        if (!target.programs()) {
+            if (build_options.bin == null and
+                ownLibrary(&unit, loaded_package.dir) and
+                std.mem.eql(u8, unit.package.dir, loaded_package.dir))
+            {
+                try bins.append(a, unit_index);
+            }
+            continue;
+        }
+        if (build_options.module != null or
+            unit.harness != build_options.tests or
+            (unit.target.kind != .bin and !build_options.tests))
+        {
+            continue;
+        }
+        if (!matchesTarget(build_options.bin, unit.target.name)) continue;
+        starts = starts or unit.target.kind == .@"test";
+        try bins.append(a, unit_index);
     }
-    var entries: []const Def = if (o.result != null or o.tests or o.bin != null or !target.programs())
+    var entries: []const Def = if (build_options.result != null or
+        build_options.tests or
+        build_options.bin != null or
+        !target.programs())
         &.{}
     else
-        try moduleEntries(a, l.db, &l.package, l.dir, o.module);
+        try moduleEntries(a, loaded_package.db, &loaded_package.package, loaded_package.dir, build_options.module);
     if (bins.items.len == 0 and entries.len == 0) {
-        if (o.module) |name| {
-            try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir });
-        } else if (o.bin) |name| {
-            try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir });
+        if (build_options.module) |name| {
+            try messages.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, loaded_package.dir });
+        } else if (build_options.bin) |name| {
+            try messages.print("there is no program `{s}` in {s}\n", .{ name, loaded_package.dir });
         } else {
-            try w.print("{s} has no {s} to build\n", .{
-                l.dir,
-                if (o.tests) "tests" else if (target.programs()) "program" else "library",
+            try messages.print("{s} has no {s} to build\n", .{
+                loaded_package.dir,
+                if (build_options.tests) "tests" else if (target.programs()) "program" else "library",
             });
         }
         // As for cargo, a package without tests has passed them.
-        const none = o.tests and o.bin == null;
+        const none = build_options.tests and build_options.bin == null;
         if (!none) {
-            if (o.rows) |result| {
+            if (build_options.rows) |result| {
                 try result.add(.{
-                    .crate = o.bin orelse l.name,
-                    .file = l.dir,
+                    .crate = build_options.bin orelse loaded_package.name,
+                    .file = loaded_package.dir,
                     .code = "missing_target",
                     .message = "no matching program to build",
                 });
             }
         }
-        return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
+        return .{
+            .status = if (none) loaded_package.report.status() else 1,
+            .plan = loaded_package.package.plan,
+            .library = loaded_package.library,
+        };
     }
     const asked = bins.items.len;
-    if (starts) for (l.package.plan.units, 0..) |u, i| if (u.target.kind == .bin and !u.harness) try bins.append(a, i);
+    if (starts) {
+        for (loaded_package.package.plan.units, 0..) |unit, unit_index| {
+            if (unit.target.kind == .bin and !unit.harness) try bins.append(a, unit_index);
+        }
+    }
     if (entries.len != 0 and !executable.loads(target)) {
-        try w.print("not built: `{s}`: a module can be built for {s} only\n", .{
-            l.db.crates.unkept[entries[0].crate].text(l.db.crates.unkept[entries[0].crate].row(entries[0]).name),
+        try messages.print("not built: `{s}`: a module can be built for {s} only\n", .{
+            loaded_package.db.crates.unkept[entries[0].crate].text(
+                loaded_package.db.crates.unkept[entries[0].crate].row(entries[0]).name,
+            ),
             Target.aarch64_macos.triple(),
         });
         // Its programs do not need it: they load the module while they run.
-        if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
+        if (asked == 0) return .{ .status = 2, .plan = loaded_package.package.plan, .library = loaded_package.library };
         entries = &.{};
     }
-    if (o.profile != null and (asked != 1 or entries.len != 0)) {
-        try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
-        return .{ .status = 1, .library = l.library };
+    if (build_options.profile != null and (asked != 1 or entries.len != 0)) {
+        try messages.writeAll("A profile describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = loaded_package.library };
     }
-    if (o.result != null and
-        (asked != 1 or entries.len != 0 or o.tests or o.goal == .size or o.profile != null or o.output != null))
+    if (build_options.result != null and
+        (asked != 1 or
+            entries.len != 0 or
+            build_options.tests or
+            build_options.goal == .size or
+            build_options.profile != null or
+            build_options.output != null))
     {
         return error.InvalidTarget;
     }
-    if (o.explain != null and (asked != 1 or entries.len != 0)) {
-        try w.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
-        return .{ .status = 1, .library = l.library };
+    if (build_options.explain != null and (asked != 1 or entries.len != 0)) {
+        try messages.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = loaded_package.library };
     }
-    if (o.output != null and asked + entries.len != 1) {
-        try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
-        return .{ .status = 1, .library = l.library };
+    if (build_options.output != null and asked + entries.len != 1) {
+        try messages.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
+        return .{ .status = 1, .library = loaded_package.library };
     }
-    if (l.library) |x| {
+    if (loaded_package.library) |x| {
         if (x.dependencies) |*d| {
-            d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
+            d.settle(general) catch |err|
+                try messages.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
         }
     }
     var made: ArrayList(S) = .empty;
     var started: ArrayList(S) = .empty;
-    var times = l.times;
-    var status = if (l.report.starts()) 0 else l.report.status();
+    var times = loaded_package.times;
+    var status = if (loaded_package.report.starts()) 0 else loaded_package.report.status();
     var stopped: ArrayList(report.Where) = .empty;
     var linked = false;
-    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
-    for (bins.items, 0..) |i, at| {
-        if (o.each and !clean[i]) continue;
-        const own = l.package.plan.units[i].target;
-        const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
+    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = loaded_package.judged };
+    for (bins.items, 0..) |unit_index, bin_index| {
+        if (build_options.each and !clean[unit_index]) continue;
+        const own = loaded_package.package.plan.units[unit_index].target;
+        const name = if (loaded_package.package.plan.units[unit_index].harness) try testsOf(a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps)
-            .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i }
+            .{
+                .limits = build_options.limits,
+                .default = build_options.caps_default,
+                .plan = &loaded_package.package.plan,
+                .root = unit_index,
+            }
         else
             null;
-        const out = if (o.result != null) "" else (if (at < asked) o.output else null) orelse blk: {
-            // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
-            const place = if (l.package.plan.units[i].harness) try fs.path.join(a, &.{ "deps", name }) else name;
-            break :blk try placeFor(
-                a,
-                io,
-                l.dir,
-                try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()),
-            );
-        };
+        const out = if (build_options.result != null)
+            ""
+        else
+            (if (bin_index < asked) build_options.output else null) orelse blk: {
+                // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
+                const place = if (loaded_package.package.plan.units[unit_index].harness)
+                    try fs.path.join(a, &.{ "deps", name })
+                else
+                    name;
+                break :blk try placeFor(
+                    a,
+                    io,
+                    loaded_package.dir,
+                    try @import("../rust/package/units.zig").program(a, loaded_package.dir, place, target.triple()),
+                );
+            };
         var dest: TestOutput = .{
             .file = out,
             .name = name,
-            .goal = o.goal,
-            .select = if (built.unread) null else o.select,
+            .goal = build_options.goal,
+            .select = if (built.unread) null else build_options.select,
         };
         var settings = optimization;
-        const collect = (o.tests or o.sample_run) and
+        const collect = (build_options.tests or build_options.sample_run) and
             target == .aarch64_macos and
-            o.goal != .size and
-            !l.alone and
-            at < asked and
-            o.output == null;
+            build_options.goal != .size and
+            !loaded_package.alone and
+            bin_index < asked and
+            build_options.output == null;
         if (collect) settings.map = &dest.sampler_map;
         settings.opportunistic = collect;
-        const p = try checkedProgram(
+        const checked_program = try checkedProgram(
             a,
             io,
             home,
             target,
-            l.db,
-            l.package.plan.built[i].?,
+            loaded_package.db,
+            loaded_package.package.plan.built[unit_index].?,
             workers,
-            w,
+            messages,
             &stopped,
             &shelf,
             policy,
-            at >= asked,
+            bin_index >= asked,
             settings,
             null,
-            if (o.tests and at < asked and o.output == null) &dest else null,
+            if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
         ) orelse {
             status = 2;
             continue;
         };
-        linked = linked or p.linked;
-        times.lower += p.lower_ns;
-        times.native += p.native_ns;
-        if (timing()) debug.print("us native {d}\n", .{p.native_ns / 1000});
+        linked = linked or checked_program.linked;
+        times.lower += checked_program.lower_ns;
+        times.native += checked_program.native_ns;
+        if (timing()) debug.print("us native {d}\n", .{checked_program.native_ns / 1000});
         const start = now();
-        if (p.image) |compiled| {
-            if (o.result) |result| {
-                result.program = try Artifact.link(inventory, &compiled, &p.product, name);
+        if (checked_program.image) |compiled| {
+            if (build_options.result) |result| {
+                result.program = try Artifact.link(inventory, &compiled, &checked_program.product, name);
                 continue;
             }
             var copy = compiled;
@@ -2502,76 +2577,101 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
                 .aarch64_macos, .aarch64_linux, .wasm32 => {},
             }
-            dest.owners = p.product.module.functions.items.len;
+            dest.owners = checked_program.product.module.functions.items.len;
             if (map) |profile| {
                 // Use the bytes just installed. Another build may replace the file.
-                const bytes = try image.install(a, io, out, p.product.entry, name);
+                const bytes = try image.install(a, io, out, checked_program.product.entry, name);
                 defer a.free(bytes);
                 const data = if (image.* == .aarch64_macos)
                     try machMap(a, profile.template, image, bytes, dest.owners)
                 else
                     profile.template;
                 writeSideFile(io, profile.file, data) catch |err| {
-                    try notDone(a, w, "write", profile.file, err);
-                    return .{ .status = 2, .library = l.library };
+                    try notDone(a, messages, "write", profile.file, err);
+                    return .{ .status = 2, .library = loaded_package.library };
                 };
-            } else dest.write(a, io, image, p.product.entry) catch |err| {
+            } else dest.write(a, io, image, checked_program.product.entry) catch |err| {
                 const origin = failed orelse return err;
-                try w.print("not built: `{s}`: {t} {s}: {s}\n", .{ name, err, origin.member, origin.relocation });
+                try messages.print("not built: `{s}`: {t} {s}: {s}\n", .{
+                    name,
+                    err,
+                    origin.member,
+                    origin.relocation,
+                });
                 status = 2;
                 continue;
             };
         }
-        if (o.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
-            try notDone(a, w, "write", file, err);
-            return .{ .status = 2, .library = l.library };
+        if (build_options.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
+            try notDone(a, messages, "write", file, err);
+            return .{ .status = 2, .library = loaded_package.library };
         };
-        if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null);
+        if (build_options.tests) {
+            try passed.note(
+                a,
+                io,
+                out,
+                checked_program.tests,
+                if (bin_index < asked) loaded_package.package.plan.built[unit_index].?.cases else null,
+            );
+        }
         times.write += now() - start;
-        try (if (at < asked) &made else &started).append(a, out);
+        try (if (bin_index < asked) &made else &started).append(a, out);
     }
     var modules: ArrayList(S) = .empty;
     for (entries) |d| {
-        const root = l.db.crates.unkept[d.crate];
+        const root = loaded_package.db.crates.unkept[d.crate];
         const name = try fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
-        const p = try checkedProgram(
+        const checked_program = try checkedProgram(
             a,
             io,
             home,
             target,
-            l.db,
+            loaded_package.db,
             root,
             workers,
-            w,
+            messages,
             &stopped,
             &shelf,
             null,
             false,
-            .{ .goal = o.goal, .inventory = o.inventory },
+            .{ .goal = build_options.goal, .inventory = build_options.inventory },
             d,
             null,
         ) orelse {
             status = 2;
             continue;
         };
-        times.lower += p.lower_ns;
-        times.native += p.native_ns;
+        times.lower += checked_program.lower_ns;
+        times.native += checked_program.native_ns;
         const start = now();
-        const out = o.output orelse
-            try placeFor(a, io, l.dir, try fmt.allocPrint(a, "{s}/target/blaze/{s}.dylib", .{ l.dir, name }));
-        try p.image.?.writeLibrary(a, io, out, p.product.loads.?.functions, &mono.loaded.given, name);
+        const out = build_options.output orelse
+            try placeFor(
+                a,
+                io,
+                loaded_package.dir,
+                try fmt.allocPrint(a, "{s}/target/blaze/{s}.dylib", .{ loaded_package.dir, name }),
+            );
+        try checked_program.image.?.writeLibrary(
+            a,
+            io,
+            out,
+            checked_program.product.loads.?.functions,
+            &mono.loaded.given,
+            name,
+        );
         times.write += now() - start;
         try modules.append(a, out);
     }
     // Nobody notes the archives and the system's libraries that a script asked for.
     // An open condition is told at each build, so this one is not remembered as done.
-    if (status == 0 and l.report.status() == 0 and !linked and o.result == null) {
-        if (l.settling) |s| {
-            s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{
+    if (status == 0 and loaded_package.report.status() == 0 and !linked and build_options.result == null) {
+        if (loaded_package.settling) |settlement| {
+            settlement.record.keep(a, loaded_package.library.?.uses, settlement.witness, &.{}, .{
                 .made = made.items,
                 .started = started.items,
                 .modules = modules.items,
-            }) catch |err| try w.print(
+            }) catch |err| try messages.print(
                 "the next build makes all of this again, because its record is not written: {t}\n",
                 .{err},
             );
@@ -2580,14 +2680,14 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     return .{
         .status = status,
         .stopped = stopped.items,
-        .dir = l.dir,
-        .alone = l.alone,
+        .dir = loaded_package.dir,
+        .alone = loaded_package.alone,
         .programs = made.items,
         .started = started.items,
         .modules = modules.items,
-        .plan = l.package.plan,
+        .plan = loaded_package.package.plan,
         .times = times,
-        .library = l.library,
+        .library = loaded_package.library,
     };
 }
 
@@ -2763,7 +2863,7 @@ fn checkedProgram(
     db: *session.Database,
     root: *const names.Crate,
     workers: ?*pool.WorkPool,
-    w: *Io.Writer,
+    diagnostics: *Io.Writer,
     stopped: ?*ArrayList(report.Where),
     shelf: ?*instances.Shelf,
     policy: ?caps.Policy,
@@ -2774,7 +2874,7 @@ fn checkedProgram(
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
-        try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{
+        try diagnostics.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{
             root.options.name,
             lacks[0].crate,
             lacks[0].library,
@@ -2796,22 +2896,22 @@ fn checkedProgram(
     };
     if (absent) |x| {
         if (x.static) {
-            try w.print(
+            try diagnostics.print(
                 "not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n",
                 .{ root.options.name, x.crate, x.library },
             );
-        } else try w.print(
+        } else try diagnostics.print(
             "not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n",
             .{ root.options.name, x.crate, x.library },
         );
         return null;
     }
-    var q = db.worker(a, 0);
+    var queries = db.worker(a, 0);
     if (target != .x86_64_windows) {
         for (linked.crates) |c| {
             try @import("../rust/mono/linked.zig").named(
                 a,
-                &q,
+                &queries,
                 @backingInt(c.options.id),
                 target.convention(),
                 linked.libraries,
@@ -2857,37 +2957,37 @@ fn checkedProgram(
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| {
         instances.Shelf.close(p, a, refused == null) catch |err|
-            try w.print(
+            try diagnostics.print(
                 "the next build makes the functions of `{s}` again, because their file is not written: {t}\n",
                 .{ root.options.name, err },
             );
     }
     if (refused) |err| {
         if (entry != null or optimization.function != null) {
-            try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
+            try diagnostics.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
             if (product.at != Def.none and !product.at.isMade()) {
                 if (try db.crates.unkept[product.at.crate].find(
                     db.crates.unkept[product.at.crate].row(product.at).place,
                     null,
                 )) |at| {
                     if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
-                    try w.print(" --> {s}:{d}\n", .{ at.file, at.line() });
+                    try diagnostics.print(" --> {s}:{d}\n", .{ at.file, at.line() });
                 }
             }
             return null;
         }
-        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
+        try missing(a, target, db, root, workers, diagnostics, product.fault orelse @errorName(err), stopped);
         return null;
     }
     if (policy) |limits| {
         if (linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0) {
-            try w.writeAll("--caps cannot check linked native libraries. No program was run.\n");
+            try diagnostics.writeAll("--caps cannot check linked native libraries. No program was run.\n");
             return null;
         }
-        if (!try limits.check(a, &product, w)) return null;
+        if (!try limits.check(a, &product, diagnostics)) return null;
     }
     if (try archives.unresolved(a, io, &product.module, linked, target.convention())) |import| {
-        try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{
+        try diagnostics.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{
             root.options.name,
             import.name,
             import.library.?,
@@ -2900,7 +3000,7 @@ fn checkedProgram(
     else
         try mono.footprint.of(
             a,
-            &q,
+            &queries,
             root,
             &product.module,
             product.owners,
@@ -2920,7 +3020,7 @@ fn checkedProgram(
     const measured: samples.Program = if (goal == .size)
         .{ .module = &product.module, .target = target.triple(), .symbols = &.{} }
     else
-        try sampleProgram(a, &q, &product, target);
+        try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module);
@@ -2956,7 +3056,7 @@ fn checkedProgram(
     const input = if (optimization.counts) |counts|
         (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try w.print(
+            try diagnostics.print(
                 "Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n",
                 .{err},
             );
@@ -2964,20 +3064,28 @@ fn checkedProgram(
         }
     else
         product.module;
-    if (optimization.explanation) |ex| {
-        ex.symbols = try @import("../rust/mono/symbols.zig").expanded(
+    if (optimization.explanation) |build_explanation| {
+        build_explanation.symbols = try @import("../rust/mono/symbols.zig").expanded(
             a,
             if (goal == .size)
-                try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len)
+                try @import("../rust/mono/symbols.zig").of(
+                    a,
+                    &queries,
+                    product.owners,
+                    product.module.functions.items.len,
+                )
             else
                 symbols,
             product.module.functions.items.len + native.extra_symbols,
         );
-        ex.entry = product.entry;
-        ex.libraries = linked.libraries.keys();
-        const spans = try a.alloc(native.Explanation.Span, ex.spans.len + product.spans.len + product.threads.len);
-        @memcpy(spans[0..ex.spans.len], ex.spans);
-        var index = ex.spans.len;
+        build_explanation.entry = product.entry;
+        build_explanation.libraries = linked.libraries.keys();
+        const spans = try a.alloc(
+            native.Explanation.Span,
+            build_explanation.spans.len + product.spans.len + product.threads.len,
+        );
+        @memcpy(spans[0..build_explanation.spans.len], build_explanation.spans);
+        var index = build_explanation.spans.len;
         for ([_][]const mono.footprint.Span{ product.spans, product.threads }) |list| {
             for (list) |s| {
                 spans[index] = .{
@@ -2987,12 +3095,12 @@ fn checkedProgram(
                     .alignment = s.alignment,
                     .kind = @fromBackingInt(@backingInt(s.kind)),
                     .thread_writable = s.thread_writable,
-                    .def = if (s.def.isMade()) "" else q.text(q.name(s.def)),
+                    .def = if (s.def.isMade()) "" else queries.text(queries.name(s.def)),
                 };
                 index += 1;
             }
         }
-        ex.spans = spans;
+        build_explanation.spans = spans;
     }
     if (optimization.freeze) |file| {
         try @import("../codegen/frozen.zig").write(
@@ -3009,7 +3117,7 @@ fn checkedProgram(
             },
         );
     }
-    var image = if (optimization.explanation) |ex|
+    var image = if (optimization.explanation) |build_explanation|
         try native.buildExplained(
             a,
             io,
@@ -3018,7 +3126,7 @@ fn checkedProgram(
             &input,
             &hits,
             .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name },
-            ex,
+            build_explanation,
         )
     else
         native.measured(
@@ -3033,13 +3141,18 @@ fn checkedProgram(
         ) catch |err| {
             if (err != error.UnresolvedWasmExternal) return err;
             // The host has no names to give, so all code has to be in the module.
-            try w.print("not built: `{s}` needs these functions, and {s} has no library that they could be from:\n", .{
-                root.options.name,
-                target.triple(),
-            });
+            try diagnostics.print(
+                "not built: `{s}` needs these functions, and {s} has no library that they could be from:\n",
+                .{
+                    root.options.name,
+                    target.triple(),
+                },
+            );
             for (input.extern_syms.items) |text| {
                 const import = try @import("../ir/ssa/mod.zig").Import.parse(text);
-                if (@import("../codegen/wasm.zig").Routine.of(import) == null) try w.print("  {s}\n", .{import.name});
+                if (@import("../codegen/wasm.zig").Routine.of(import) == null) {
+                    try diagnostics.print("  {s}\n", .{import.name});
+                }
             }
             return null;
         };
@@ -3064,11 +3177,14 @@ fn checkedProgram(
         if (builtin.os.tag == .macos) {
             if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
                 if (x.name) |name| {
-                    try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{
+                    try diagnostics.print("not built: `{s}`: `{s}` is in no library that it links\n", .{
                         root.options.name,
                         name,
                     });
-                } else try w.print("not built: `{s}`: this system has no {s}\n", .{ root.options.name, x.library });
+                } else try diagnostics.print("not built: `{s}`: this system has no {s}\n", .{
+                    root.options.name,
+                    x.library,
+                });
                 return null;
             }
         }

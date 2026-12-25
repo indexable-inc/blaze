@@ -377,13 +377,13 @@ impl<A: Allocator + Copy> Frontier<A> {
                 }
             }
         }
-        let (vf, vb) = (self.forward.as_mut_slice(), self.backward.as_mut_slice());
+        let (vf, backward_reach) = (self.forward.as_mut_slice(), self.backward.as_mut_slice());
 
         if let Ok(init_idx) = usize::try_from(offset + 1) {
             if let Some(slot) = vf.get_mut(init_idx) {
                 *slot = 0;
             }
-            if let Some(slot) = vb.get_mut(init_idx) {
+            if let Some(slot) = backward_reach.get_mut(init_idx) {
                 *slot = 0;
             }
         }
@@ -394,10 +394,10 @@ impl<A: Allocator + Copy> Frontier<A> {
             while k <= d {
                 steps.spend(1)?;
 
-                let ki = usize::try_from(k + offset)
+                let forward_index = usize::try_from(k + offset)
                     .map_err(|_| steps.over())?;
-                let prev_f = vf.get(ki.saturating_sub(1)).copied().unwrap_or(0);
-                let next_f = vf.get(ki.saturating_add(1)).copied().unwrap_or(0);
+                let prev_f = vf.get(forward_index.saturating_sub(1)).copied().unwrap_or(0);
+                let next_f = vf.get(forward_index.saturating_add(1)).copied().unwrap_or(0);
                 let mut x =
                     if k == -d || (k != d && prev_f < next_f) { next_f } else { prev_f + 1 };
                 let mut y = x - k;
@@ -413,7 +413,7 @@ impl<A: Allocator + Copy> Frontier<A> {
                         break;
                     }
                 }
-                if let Some(slot) = vf.get_mut(ki) {
+                if let Some(slot) = vf.get_mut(forward_index) {
                     *slot = x;
                 }
 
@@ -421,8 +421,8 @@ impl<A: Allocator + Copy> Frontier<A> {
                     let rk = delta - k;
                     if rk >= -(d - 1) && rk <= d - 1 {
                         if let Ok(rki) = usize::try_from(rk + offset) {
-                            let rx = vb.get(rki).copied().unwrap_or(0);
-                            if x + rx >= n {
+                            let backward_x = backward_reach.get(rki).copied().unwrap_or(0);
+                            if x + backward_x >= n {
                                 return Ok(Middle::Found(MiddleSnake {
                                     x0: usize::try_from(x0).unwrap_or(0),
                                     y0: usize::try_from(y0).unwrap_or(0),
@@ -443,36 +443,36 @@ impl<A: Allocator + Copy> Frontier<A> {
 
                 let rki = usize::try_from(rk + offset)
                     .map_err(|_| steps.over())?;
-                let prev_b = vb.get(rki.saturating_sub(1)).copied().unwrap_or(0);
-                let next_b = vb.get(rki.saturating_add(1)).copied().unwrap_or(0);
-                let mut rx =
+                let prev_b = backward_reach.get(rki.saturating_sub(1)).copied().unwrap_or(0);
+                let next_b = backward_reach.get(rki.saturating_add(1)).copied().unwrap_or(0);
+                let mut backward_x =
                     if rk == -d || (rk != d && prev_b < next_b) { next_b } else { prev_b + 1 };
-                let mut ry = rx - rk;
-                let rx0 = rx;
-                let ry0 = ry;
-                while rx < n && ry < m {
-                    let Ok(ox) = usize::try_from(n - 1 - rx) else { break };
-                    let Ok(ny) = usize::try_from(m - 1 - ry) else { break };
+                let mut backward_y = backward_x - rk;
+                let rx0 = backward_x;
+                let ry0 = backward_y;
+                while backward_x < n && backward_y < m {
+                    let Ok(ox) = usize::try_from(n - 1 - backward_x) else { break };
+                    let Ok(ny) = usize::try_from(m - 1 - backward_y) else { break };
                     if old.get(ox) == new.get(ny) {
-                        rx += 1;
-                        ry += 1;
+                        backward_x += 1;
+                        backward_y += 1;
                     } else {
                         break;
                     }
                 }
-                if let Some(slot) = vb.get_mut(rki) {
-                    *slot = rx;
+                if let Some(slot) = backward_reach.get_mut(rki) {
+                    *slot = backward_x;
                 }
 
                 if !odd {
                     let k = delta - rk;
                     if k >= -d && k <= d {
-                        if let Ok(ki) = usize::try_from(k + offset) {
-                            let fx = vf.get(ki).copied().unwrap_or(0);
-                            if fx + rx >= n {
+                        if let Ok(forward_index) = usize::try_from(k + offset) {
+                            let fx = vf.get(forward_index).copied().unwrap_or(0);
+                            if fx + backward_x >= n {
                                 return Ok(Middle::Found(MiddleSnake {
-                                    x0: usize::try_from(n - rx).unwrap_or(0),
-                                    y0: usize::try_from(m - ry).unwrap_or(0),
+                                    x0: usize::try_from(n - backward_x).unwrap_or(0),
+                                    y0: usize::try_from(m - backward_y).unwrap_or(0),
                                     x1: usize::try_from(n - rx0).unwrap_or(0),
                                     y1: usize::try_from(m - ry0).unwrap_or(0),
                                 }));

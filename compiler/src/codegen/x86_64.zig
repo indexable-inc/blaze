@@ -773,120 +773,140 @@ const Lower = struct {
         try c.hop(to);
     }
 
-    fn run(c: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
-        const whole = c.f;
-        try c.plan();
-        if (trace) |t| if (t.enabled and c.f != whole) try t.lower(c.f);
-        const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
-        try BitCount.prune(c.tmp, c.f, c.counts, c.use_count);
-        const b = c.b;
-        const a = c.a;
-        if (!c.strict) {
-            try enc.pushReg(b, a, .rbp);
-            try enc.movReg64(b, a, .rbp, .rsp);
+    fn run(lowering: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
+        const whole = lowering.f;
+        try lowering.plan();
+        if (trace) |t| if (t.enabled and lowering.f != whole) try t.lower(lowering.f);
+        const machine: mir.MFunc = if (lowering.strict) .{} else try selectScalar(lowering.tmp, lowering.f);
+        try BitCount.prune(lowering.tmp, lowering.f, lowering.counts, lowering.use_count);
+        const machine_code = lowering.b;
+        const a = lowering.a;
+        if (!lowering.strict) {
+            try enc.pushReg(machine_code, a, .rbp);
+            try enc.movReg64(machine_code, a, .rbp, .rsp);
         }
         // Grow the Win64 stack one guard page at a time without __chkstk.
-        var remaining = c.frame;
-        if (c.mode == .native_windows) {
+        var remaining = lowering.frame;
+        if (lowering.mode == .native_windows) {
             while (remaining >= 4096) : (remaining -= 4096) {
-                try enc.subImm64(b, a, .rsp, 4096);
-                try enc.loadRsp64(b, a, .r11, 0);
+                try enc.subImm64(machine_code, a, .rsp, 4096);
+                try enc.loadRsp64(machine_code, a, .r11, 0);
             }
         }
-        if (remaining != 0) try enc.subImm64(b, a, .rsp, remaining);
-        if (c.alignment > 16) {
-            if (c.mode == .native_windows and remaining != 0) try enc.loadRsp64(b, a, .r11, 0);
-            try enc.andImm64(b, a, .rsp, -@as(i32, @intCast(c.alignment)));
+        if (remaining != 0) try enc.subImm64(machine_code, a, .rsp, remaining);
+        if (lowering.alignment > 16) {
+            if (lowering.mode == .native_windows and remaining != 0) try enc.loadRsp64(machine_code, a, .r11, 0);
+            try enc.andImm64(machine_code, a, .rsp, -@as(i32, @intCast(lowering.alignment)));
         }
-        for (c.saves, 0..) |r, j| try enc.storeBase64(b, a, @fromBackingInt(@intCast(r)), .rbp, c.saved(j));
-        try c.vectors(enc.storeRspXmm);
+        for (lowering.saves, 0..) |r, j| {
+            try enc.storeBase64(machine_code, a, @fromBackingInt(@intCast(r)), .rbp, lowering.saved(j));
+        }
+        try lowering.vectors(enc.storeRspXmm);
         // Parameter moves can overwrite unnamed arguments before va_start.
-        if (c.register_save) |i| {
-            const slot = c.loc[i];
-            if (slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + c.f.insts.items(.lhs)[i] > c.frame) {
+        if (lowering.register_save) |inst_index| {
+            const slot = lowering.loc[inst_index];
+            if (slot.tag != .stack_obj or
+                slot.val % 16 != 0 or
+                slot.val + lowering.f.insts.items(.lhs)[inst_index] > lowering.frame)
+            {
                 return error.UnsupportedOp;
             }
-            for (c.row().gp, 0..) |r, j| {
-                try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
+            for (lowering.row().gp, 0..) |r, j| {
+                try enc.storeRsp64(machine_code, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
             }
-            if (!c.row().positional) {
-                for (c.row().fp, 0..) |r, j| {
-                    try enc.storeRspXmm(b, a, @intCast(r), @intCast(slot.val + c.row().savedGp() + j * 16));
+            if (!lowering.row().positional) {
+                for (lowering.row().fp, 0..) |r, j| {
+                    try enc.storeRspXmm(
+                        machine_code,
+                        a,
+                        @intCast(r),
+                        @intCast(slot.val + lowering.row().savedGp() + j * 16),
+                    );
                 }
             }
         }
-        try scalar.parameters(c, c.row());
-        if (c.f.ret_type.isVector() or (c.strict and c.f.ret_type.isFloat())) return error.UnsupportedOp;
-        const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
+        try scalar.parameters(lowering, lowering.row());
+        if (lowering.f.ret_type.isVector() or (lowering.strict and lowering.f.ret_type.isFloat())) {
+            return error.UnsupportedOp;
+        }
+        const starts = try lowering.tmp.alloc(usize, lowering.f.blocks.items.len);
         var marks: ArrayListUnmanaged(check.Mark) = .empty;
-        for (c.f.blocks.items, 0..) |blk, id| {
-            starts[id] = b.items.len;
+        for (lowering.f.blocks.items, 0..) |blk, block_id| {
+            starts[block_id] = machine_code.items.len;
             var fused: ?Cond = null;
-            for (blk.inst_start..blk.inst_end) |i| {
-                const x = c.f.insts.get(i);
+            for (blk.inst_start..blk.inst_end) |inst_index| {
+                const ssa_inst = lowering.f.insts.get(inst_index);
                 // The `ret` of a tail call is the jump of its call, and the check reads both as one.
-                if (check.on and fused == null and x.op != .block and !(x.op == .ret and x.rhs == ssa.TAIL)) {
-                    try marks.append(c.tmp, .{
-                        .inst = @intCast(i),
-                        .pos = @intCast(b.items.len),
-                        .own = c.ownConstant(i),
+                if (check.on and
+                    fused == null and
+                    ssa_inst.op != .block and
+                    !(ssa_inst.op == .ret and ssa_inst.rhs == ssa.TAIL))
+                {
+                    try marks.append(lowering.tmp, .{
+                        .inst = @intCast(inst_index),
+                        .pos = @intCast(machine_code.items.len),
+                        .own = lowering.ownConstant(inst_index),
                     });
                 }
-                if (c.counts.len != 0) switch (c.counts[i]) {
+                if (lowering.counts.len != 0) switch (lowering.counts[inst_index]) {
                     .ordinary => {},
                     .dead => continue,
                     .count => |scan| {
-                        try emitCount(c, scan);
-                        try c.emitMove(c.loc[i], register(.rax));
+                        try emitCount(lowering, scan);
+                        try lowering.emitMove(lowering.loc[inst_index], register(.rax));
                         continue;
                     },
                     .swap => |word| {
-                        try c.read(word.src, .rax);
-                        try b.appendSlice(a, if (word.wide) "\x48\x0f\xc8" else "\x0f\xc8"); // bswap
-                        try c.emitMove(c.loc[i], register(.rax));
+                        try lowering.read(word.src, .rax);
+                        try machine_code.appendSlice(a, if (word.wide) "\x48\x0f\xc8" else "\x0f\xc8"); // bswap
+                        try lowering.emitMove(lowering.loc[inst_index], register(.rax));
                         continue;
                     },
                 };
-                if (x.ty.isVector() or (c.strict and (x.ty == .u16 or x.ty.isFloat()))) return error.UnsupportedOp;
-                if (!c.strict and
-                    c.use_count[i] == 1 and
-                    i + 1 < blk.inst_end and
-                    c.f.insts.items(.op)[i + 1] == .branch and
-                    c.f.insts.items(.lhs)[i + 1] == i)
+                if (ssa_inst.ty.isVector() or (lowering.strict and (ssa_inst.ty == .u16 or ssa_inst.ty.isFloat()))) {
+                    return error.UnsupportedOp;
+                }
+                if (!lowering.strict and
+                    lowering.use_count[inst_index] == 1 and
+                    inst_index + 1 < blk.inst_end and
+                    lowering.f.insts.items(.op)[inst_index + 1] == .branch and
+                    lowering.f.insts.items(.lhs)[inst_index + 1] == inst_index)
                 {
-                    fused = condition(x.op);
+                    fused = condition(ssa_inst.op);
                     if (fused != null) {
-                        try c.read(x.lhs, .rax);
-                        try c.read(x.rhs, .r10);
-                        try scalar.signed(c, x);
-                        try enc.cmpReg64(b, a, .rax, .r10);
+                        try lowering.read(ssa_inst.lhs, .rax);
+                        try lowering.read(ssa_inst.rhs, .r10);
+                        try scalar.signed(lowering, ssa_inst);
+                        try enc.cmpReg64(machine_code, a, .rax, .r10);
                         continue;
                     }
-                    fused = try floats.compare(c, x);
+                    fused = try floats.compare(lowering, ssa_inst);
                     if (fused != null) continue;
                 }
                 // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
-                if (x.op == .copy and x.ty != .u16) {
-                    if (c.loc[i].tag != .none) try c.emitMove(c.loc[i], c.loc[x.lhs]);
+                if (ssa_inst.op == .copy and ssa_inst.ty != .u16) {
+                    if (lowering.loc[inst_index].tag != .none) {
+                        try lowering.emitMove(lowering.loc[inst_index], lowering.loc[ssa_inst.lhs]);
+                    }
                     continue;
                 }
-                const selected = if (c.strict)
-                    arithmetic(c.f, @intCast(i)) orelse mir.Inst{ .op = .expand }
+                const selected = if (lowering.strict)
+                    arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
                 else
-                    machine.get(@intCast(i));
+                    machine.get(@intCast(inst_index));
                 if (selected.op == .fp) {
-                    if (c.strict) return error.UnsupportedOp;
-                    try floats.arithmetic(c, selected);
+                    if (lowering.strict) return error.UnsupportedOp;
+                    try floats.arithmetic(lowering, selected);
                 } else if (selected.op != .expand) {
-                    try emitAlu(c, selected);
-                } else switch (x.op) {
+                    try emitAlu(lowering, selected);
+                } else switch (ssa_inst.op) {
                     .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
-                    .jump => try c.edge(id, x.aux),
+                    .jump => try lowering.edge(block_id, ssa_inst.aux),
                     .unwind => {
-                        if (c.strict) return error.UnsupportedOp;
-                        try c.carry(id, x.aux);
+                        if (lowering.strict) return error.UnsupportedOp;
+                        try lowering.carry(block_id, ssa_inst.aux);
                         // A landing pad costs a returning call nothing.
-                        if (x.aux != id + 1) try c.hop(x.aux);
+                        if (ssa_inst.aux != block_id + 1) try lowering.hop(ssa_inst.aux);
                     },
                     // The unwinder put it in rax, where a result is stored from below.
                     .caught => {},
@@ -895,54 +915,57 @@ const Lower = struct {
                         if (fused) |cc| {
                             // UCOMISD sets parity on unordered. NaN != x
                             // skips JE, while NaN == x takes the false edge.
-                            switch (c.f.insts.items(.op)[x.lhs]) {
+                            switch (lowering.f.insts.items(.op)[ssa_inst.lhs]) {
                                 .fcmp_eq => {
-                                    try enc.jccRel32(b, a, .p, 0);
-                                    unordered_false = b.items.len;
+                                    try enc.jccRel32(machine_code, a, .p, 0);
+                                    unordered_false = machine_code.items.len;
                                 },
-                                .fcmp_ne => try enc.jccRel8(b, a, .p, 6),
+                                .fcmp_ne => try enc.jccRel8(machine_code, a, .p, 6),
                                 else => {},
                             }
-                            try enc.jccRel32(b, a, @fromBackingInt(@backingInt(cc) ^ 1), 0);
+                            try enc.jccRel32(machine_code, a, @fromBackingInt(@backingInt(cc) ^ 1), 0);
                             fused = null;
                         } else {
-                            try c.read(x.lhs, .rax);
-                            try enc.testReg64(b, a, .rax, .rax);
-                            try enc.jccRel32(b, a, .e, 0);
+                            try lowering.read(ssa_inst.lhs, .rax);
+                            try enc.testReg64(machine_code, a, .rax, .rax);
+                            try enc.jccRel32(machine_code, a, .e, 0);
                         }
-                        const end = b.items.len;
-                        try c.edge(id, x.rhs);
-                        try patch(b, end, b.items.len);
-                        if (unordered_false) |site| try patch(b, site, b.items.len);
-                        try c.edge(id, x.aux);
+                        const end = machine_code.items.len;
+                        try lowering.edge(block_id, ssa_inst.rhs);
+                        try patch(machine_code, end, machine_code.items.len);
+                        if (unordered_false) |site| try patch(machine_code, site, machine_code.items.len);
+                        try lowering.edge(block_id, ssa_inst.aux);
                     },
-                    .trap => try b.appendSlice(a, "\x0f\x0b"),
+                    .trap => try machine_code.appendSlice(a, "\x0f\x0b"),
                     .ret => {
                         // Its call jumped already. Without the call right before it, the frame would grow.
-                        if (x.rhs == ssa.TAIL) {
-                            if (i == 0 or !c.f.tailCall(i - 1)) return error.TailCallLost;
+                        if (ssa_inst.rhs == ssa.TAIL) {
+                            if (inst_index == 0 or !lowering.f.tailCall(inst_index - 1)) return error.TailCallLost;
                             continue;
                         }
-                        if (c.f.ret_type.isPair()) {
-                            if (c.strict or c.f.ret_type.parts() != 2 or !c.f.pairSlot(x.lhs, c.f.ret_type)) {
+                        if (lowering.f.ret_type.isPair()) {
+                            if (lowering.strict or
+                                lowering.f.ret_type.parts() != 2 or
+                                !lowering.f.pairSlot(ssa_inst.lhs, lowering.f.ret_type))
+                            {
                                 return error.UnsupportedOp;
                             }
-                            const slot = c.loc[x.lhs];
+                            const slot = lowering.loc[ssa_inst.lhs];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
-                            if (c.f.ret_type != .pair64) {
-                                if (c.row().records == .integer) return error.UnsupportedOp;
-                                try scalar.returnPair(c, c.f.ret_type, slot.val);
+                            if (lowering.f.ret_type != .pair64) {
+                                if (lowering.row().records == .integer) return error.UnsupportedOp;
+                                try scalar.returnPair(lowering, lowering.f.ret_type, slot.val);
                             } else {
-                                try enc.loadRsp64(b, a, .rax, @intCast(slot.val));
-                                try enc.loadRsp64(b, a, .rdx, @intCast(slot.val + 8));
-                                if (c.row().wide_result == .vector) {
-                                    try scalar.toXmm(c, 0, .f64);
-                                    try b.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
+                                try enc.loadRsp64(machine_code, a, .rax, @intCast(slot.val));
+                                try enc.loadRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
+                                if (lowering.row().wide_result == .vector) {
+                                    try scalar.toXmm(lowering, 0, .f64);
+                                    try machine_code.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
                                 }
                             }
-                        } else if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
-                        if (c.f.ret_type.isFloat()) try scalar.toXmm(c, 0, c.f.ret_type);
-                        try c.finish();
+                        } else if (ssa_inst.lhs != ssa.NONE) try lowering.read(ssa_inst.lhs, .rax);
+                        if (lowering.f.ret_type.isFloat()) try scalar.toXmm(lowering, 0, lowering.f.ret_type);
+                        try lowering.finish();
                     },
                     .load8,
                     .load16,
@@ -956,7 +979,7 @@ const Lower = struct {
                     .sfi_load64,
                     .sfi_store8,
                     .sfi_store64,
-                    => try memoryOp(c, x),
+                    => try memoryOp(lowering, ssa_inst),
                     .fcmp_eq,
                     .fcmp_ne,
                     .fcmp_lt,
@@ -967,8 +990,11 @@ const Lower = struct {
                     .i64_to_f64,
                     .f64_to_u64,
                     .f64_to_i64,
-                    => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
-                    .adds_c, .subs_b, .atomic_fence => if (c.strict) return error.UnsupportedOp else try ops.emit(c, x),
+                    => if (lowering.strict) return error.UnsupportedOp else try floats.emit(lowering, ssa_inst),
+                    .adds_c, .subs_b, .atomic_fence => if (lowering.strict)
+                        return error.UnsupportedOp
+                    else
+                        try ops.emit(lowering, ssa_inst),
                     .atomic_load,
                     .atomic_store,
                     .atomic_rmw_add,
@@ -979,158 +1005,190 @@ const Lower = struct {
                     .atomic_rmw_xor,
                     .atomic_cas,
                     .memchr,
-                    => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
+                    => if (lowering.strict)
+                        return error.UnconfinedMemForbiddenInSfi
+                    else
+                        try ops.emit(lowering, ssa_inst),
                     .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
-                        if (c.strict) return error.UnsupportedOp;
+                        if (lowering.strict) return error.UnsupportedOp;
                         // The address of an import is in a slot that the loader or the JIT fills.
-                        if (x.op == .extern_addr) {
-                            try enc.loadRipRel32(b, a, .rax, 0);
+                        if (ssa_inst.op == .extern_addr) {
+                            try enc.loadRipRel32(machine_code, a, .rax, 0);
                         } else {
-                            try enc.leaRipRel32(b, a, .rax, 0);
+                            try enc.leaRipRel32(machine_code, a, .rax, 0);
                         }
-                        const at = math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
-                        try c.refs.append(a, switch (x.op) {
+                        const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
+                        try lowering.refs.append(a, switch (ssa_inst.op) {
                             .global_addr => .{ .global = .{
-                                .word_idx = at - 4,
-                                .target = .{ .global = x.lhs },
+                                .word_idx = code_offset - 4,
+                                .target = .{ .global = ssa_inst.lhs },
                                 .rd = 0,
                             } },
-                            .extern_addr => .{ .external = .{ .word_idx = at - 4, .sym_id = x.lhs, .rd = 0 } },
-                            .str_ptr => .{ .data = .{ .word_idx = at - 4, .rodata_offset = x.lhs, .rd = 0 } },
-                            .fn_ptr => .{ .function = .{ .word_idx = at - 4, .target_fn = x.aux, .rd = 0 } },
+                            .extern_addr => .{ .external = .{
+                                .word_idx = code_offset - 4,
+                                .sym_id = ssa_inst.lhs,
+                                .rd = 0,
+                            } },
+                            .str_ptr => .{ .data = .{
+                                .word_idx = code_offset - 4,
+                                .rodata_offset = ssa_inst.lhs,
+                                .rd = 0,
+                            } },
+                            .fn_ptr => .{ .function = .{
+                                .word_idx = code_offset - 4,
+                                .target_fn = ssa_inst.aux,
+                                .rd = 0,
+                            } },
                             else => unreachable,
                         });
                     },
                     .thread_addr => {
-                        if (c.strict) return error.UnsupportedOp;
-                        const at = math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
-                        try b.appendNTimes(a, 0x90, image.thread_site); // NOP
-                        try c.refs.append(a, .{ .global = .{
-                            .word_idx = at,
-                            .target = .{ .thread = x.lhs },
+                        if (lowering.strict) return error.UnsupportedOp;
+                        const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
+                        try machine_code.appendNTimes(a, 0x90, image.thread_site); // NOP
+                        try lowering.refs.append(a, .{ .global = .{
+                            .word_idx = code_offset,
+                            .target = .{ .thread = ssa_inst.lhs },
                             .rd = 0,
                         } });
                     },
                     .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
                     .call, .call_indirect, .syscall, .vector => {
-                        const all = c.f.callArgsOf(i);
-                        const pair = x.ty.isPair();
+                        const all = lowering.f.callArgsOf(inst_index);
+                        const pair = ssa_inst.ty.isPair();
                         if (pair and
-                            (x.op == .syscall or x.ty.parts() != 2 or all.len == 0 or !c.f.pairSlot(all[0], x.ty)))
+                            (ssa_inst.op == .syscall or
+                                ssa_inst.ty.parts() != 2 or
+                                all.len == 0 or
+                                !lowering.f.pairSlot(all[0], ssa_inst.ty)))
                         {
                             return error.UnsupportedOp;
                         }
                         const args = all[@intFromBool(pair)..];
-                        if (x.op == .syscall or x.op == .vector) {
-                            if (x.op == .syscall and x.aux == ssa.SMULH) {
+                        if (ssa_inst.op == .syscall or ssa_inst.op == .vector) {
+                            if (ssa_inst.op == .syscall and ssa_inst.aux == ssa.SMULH) {
                                 if (args.len != 2) return error.UnsupportedOp;
-                                try c.read(args[0], .rax);
-                                try c.read(args[1], .r10);
-                                try enc.imulWideReg64(b, a, .r10);
-                                try c.emitMove(c.loc[i], register(.rdx));
+                                try lowering.read(args[0], .rax);
+                                try lowering.read(args[1], .r10);
+                                try enc.imulWideReg64(machine_code, a, .r10);
+                                try lowering.emitMove(lowering.loc[inst_index], register(.rdx));
                                 continue;
                             }
-                            if (ssa.Neon.decode(x.aux)) |op| {
-                                try floats.vector(c, op, x.aux, args);
-                                if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
+                            if (ssa.Neon.decode(ssa_inst.aux)) |op| {
+                                try floats.vector(lowering, op, ssa_inst.aux, args);
+                                if (ssa_inst.ty != .void) {
+                                    try lowering.emitMove(lowering.loc[inst_index], register(.rax));
+                                }
                                 continue;
                             }
-                            if (x.op == .vector) return error.UnsupportedOp;
+                            if (ssa_inst.op == .vector) return error.UnsupportedOp;
                         }
-                        if (x.op == .call_indirect) try c.read(x.aux, .r11);
-                        const called = c.callRow(i);
+                        if (ssa_inst.op == .call_indirect) try lowering.read(ssa_inst.aux, .r11);
+                        const called = lowering.callRow(inst_index);
                         // A callee type names the convention or that there are unnamed arguments, not both.
-                        const variadic = x.op == .call_indirect and
-                            (c.f.insts.items(.ty)[x.aux] == .variadic_ptr or c.f.callConvention(i) != .system);
+                        const variadic = ssa_inst.op == .call_indirect and
+                            (lowering.f.insts.items(.ty)[ssa_inst.aux] == .variadic_ptr or
+                                lowering.f.callConvention(inst_index) != .system);
                         try scalar.arguments(
-                            c,
+                            lowering,
                             args,
-                            if (x.op == .syscall) ssa.convention.of(.sysv) else called,
-                            x.op == .syscall,
+                            if (ssa_inst.op == .syscall) ssa.convention.of(.sysv) else called,
+                            ssa_inst.op == .syscall,
                             variadic,
                         );
-                        if (x.op != .syscall and c.f.tailCall(i)) {
+                        if (ssa_inst.op != .syscall and lowering.f.tailCall(inst_index)) {
                             // `become`: the frame is undone, and the callee returns to this function's caller. An
                             // argument on the stack would lie in the frame.
-                            if (pair or variadic or c.strict or scalar.stacked(c, args, called)) {
+                            if (pair or variadic or lowering.strict or scalar.stacked(lowering, args, called)) {
                                 return error.TailCallLost;
                             }
-                            try c.undo();
-                            if (x.op == .call_indirect) {
-                                try enc.jmpReg64(b, a, .r11);
+                            try lowering.undo();
+                            if (ssa_inst.op == .call_indirect) {
+                                try enc.jmpReg64(machine_code, a, .r11);
                             } else {
-                                try enc.jmpRel32(b, a, 0);
-                                const at = math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
-                                try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
+                                try enc.jmpRel32(machine_code, a, 0);
+                                const code_offset = math.cast(u32, machine_code.items.len) orelse
+                                    return error.BranchOutOfRange;
+                                try lowering.refs.append(a, .{ .call = .{
+                                    .word_idx = code_offset - 4,
+                                    .callee = ssa_inst.aux,
+                                } });
                             }
                             continue;
                         }
-                        if (x.op == .syscall) {
-                            try enc.movImm32(b, a, .rax, x.aux);
-                            try enc.syscall(b, a);
-                        } else if (x.op == .call_indirect) {
-                            try enc.callReg64(b, a, .r11);
+                        if (ssa_inst.op == .syscall) {
+                            try enc.movImm32(machine_code, a, .rax, ssa_inst.aux);
+                            try enc.syscall(machine_code, a);
+                        } else if (ssa_inst.op == .call_indirect) {
+                            try enc.callReg64(machine_code, a, .r11);
                         } else {
-                            try enc.callRel32(b, a, 0);
-                            const at = math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
-                            try c.refs.append(a, .{ .call = .{
-                                .word_idx = at - 4,
-                                .callee = x.aux,
-                                .site = @intCast(i),
+                            try enc.callRel32(machine_code, a, 0);
+                            const code_offset = math.cast(u32, machine_code.items.len) orelse
+                                return error.BranchOutOfRange;
+                            try lowering.refs.append(a, .{ .call = .{
+                                .word_idx = code_offset - 4,
+                                .callee = ssa_inst.aux,
+                                .site = @intCast(inst_index),
                             } });
                         }
-                        if (c.f.unwinds(i)) {
-                            try c.landings.append(
+                        if (lowering.f.unwinds(inst_index)) {
+                            try lowering.landings.append(
                                 a,
-                                .of(c.f, i, math.cast(u32, b.items.len) orelse return error.BranchOutOfRange),
+                                .of(
+                                    lowering.f,
+                                    inst_index,
+                                    math.cast(u32, machine_code.items.len) orelse return error.BranchOutOfRange,
+                                ),
                             );
                         }
                         if (pair) {
-                            const slot = c.loc[all[0]];
+                            const slot = lowering.loc[all[0]];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
-                            if (x.ty != .pair64) {
+                            if (ssa_inst.ty != .pair64) {
                                 if (called.records == .integer) return error.UnsupportedOp;
-                                try scalar.receivePair(c, x.ty, slot.val);
+                                try scalar.receivePair(lowering, ssa_inst.ty, slot.val);
                                 continue;
                             }
                             if (called.wide_result == .vector) {
-                                try scalar.fromXmm(c, 0, .f64);
-                                try b.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
+                                try scalar.fromXmm(lowering, 0, .f64);
+                                try machine_code.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
                             }
-                            try enc.storeRsp64(b, a, .rax, @intCast(slot.val));
-                            try enc.storeRsp64(b, a, .rdx, @intCast(slot.val + 8));
+                            try enc.storeRsp64(machine_code, a, .rax, @intCast(slot.val));
+                            try enc.storeRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
                             continue;
                         }
-                        if (x.ty.isFloat()) try scalar.fromXmm(c, 0, x.ty);
+                        if (ssa_inst.ty.isFloat()) try scalar.fromXmm(lowering, 0, ssa_inst.ty);
                     },
-                    else => try instruction(c, i, x),
+                    else => try instruction(lowering, inst_index, ssa_inst),
                 }
-                if (x.op.producesValue()) {
-                    if (x.ty == .u16) try scalar.narrow(c);
-                    try c.emitMove(c.loc[i], register(.rax));
+                if (ssa_inst.op.producesValue()) {
+                    if (ssa_inst.ty == .u16) try scalar.narrow(lowering);
+                    try lowering.emitMove(lowering.loc[inst_index], register(.rax));
                 }
             }
         }
-        const exit = b.items.len;
-        if (c.fuel) try c.finish();
-        for (c.edges.items) |e| try patch(b, e.end, if (e.block) |id| starts[id] else exit);
-        common.Landing.place(c.landings.items, starts);
+        const exit = machine_code.items.len;
+        if (lowering.fuel) try lowering.finish();
+        for (lowering.edges.items) |e| {
+            try patch(machine_code, e.end, if (e.block) |block_id| starts[block_id] else exit);
+        }
+        common.Landing.place(lowering.landings.items, starts);
         if (check.on) {
             try check.verify(
-                c.a,
-                c.f,
-                if (c.strict) .strict else if (c.mode == .native_windows) .win64 else .sysv,
-                c.loc,
-                c.refs.items,
+                lowering.a,
+                lowering.f,
+                if (lowering.strict) .strict else if (lowering.mode == .native_windows) .win64 else .sysv,
+                lowering.loc,
+                lowering.refs.items,
                 .{
-                    .code = b.items,
+                    .code = machine_code.items,
                     .marks = marks.items,
                     .starts = starts,
-                    .edges = c.edges.items,
+                    .edges = lowering.edges.items,
                     .exit = exit,
-                    .frame = @intCast(c.frame),
-                    .alignment = c.alignment,
-                    .landings = c.landings.items,
+                    .frame = @intCast(lowering.frame),
+                    .alignment = lowering.alignment,
+                    .landings = lowering.landings.items,
                 },
                 trace,
             );

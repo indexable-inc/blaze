@@ -1,10 +1,10 @@
 use super::*;
 
-// The browser allocates all fourteen rounds in zeroed WebAssembly pages.
-// Construct them on a larger stack than the native test runner provides.
+// Some tests compare two independent galleries. Keep their storage on
+// the heap, but construct each on the ordinary test thread.
+#[inline(never)]
 fn gallery() -> std::boxed::Box<Arcade> {
-    std::thread::Builder::new().stack_size(8 << 20)
-        .spawn(|| std::boxed::Box::<Arcade>::default()).unwrap().join().unwrap()
+    std::boxed::Box::<Arcade>::default()
 }
 
 #[test]

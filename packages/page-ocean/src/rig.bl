@@ -66,7 +66,36 @@ fn fan(mast:usize, port:bool) -> Option<[math::Vec3;7]> {
     Some(points)
 }
 
+// The original interleaved hull is uploaded directly from the asset.
+// Its three planked liners share material 7 with the wooden fittings.
+const LINERS: [(usize,usize);3] = [(14400,15300),(30324,31224),(37656,37776)];
+
+#[test]
+fn each_liner_is_a_single_course_of_planking() {
+    let bytes = page_ship::hull();
+    let read = |i:usize,k:usize| {
+        let start = 56*i+4*k;
+        f32::from_le_bytes(bytes[start..start+4].try_into().unwrap())
+    };
+    for (a,b) in LINERS {
+        assert_eq!(read(a,6),0.0);
+        // The last triangle ends back on the previous station.
+        assert_eq!(read(b-2,6),1.0);
+        for i in (a..b).step_by(6) {
+            assert_eq!(read(i,8),7.0);
+            assert_eq!(read(i,7),0.0);
+            assert_eq!(read(i+2,7),1.0);
+            assert!((1.49..1.61).contains(&(read(i,2)-read(i+2,2))));
+        }
+    }
+}
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("fn railLiner(i:u32) -> bool { return ")?;
+    for (a,b) in LINERS {
+        write!(out,"(i>={a}u && i<{b}u) || ")?;
+    }
+    out.write_str("false; }\n")?;
     out.write_str("const shroudPins = array(")?;
     for i in 0..MASTS.len() {
         for port in [true,false] {
@@ -381,6 +410,9 @@ fn placeShip(vertex: ShipVertex) -> Model {
         let swing = mat3x3f(x,cross(axis,x),axis);
         r.l = pivot+swing*(p-pivot);
         r.n = swing*r.n;
+    } else if m==11. && vertex.material.y>=pillow && uv.x>0. {
+        let rise = settleLayer(p,uv.x,vertex.material.y,&r.n);
+        r.l.z += rise;
     } else if m==13. || m==14. {
         let spin = u.winch;
         let pivot = vec2f(12.7,0.);
@@ -409,7 +441,153 @@ fn placeShip(vertex: ShipVertex) -> Model {
     r.x = uv;
     if m==11. { r.x.x = vertex.material.y; }
     r.m = select(m,7.,m>=12.);
+    // Replacement meshes start their own index at zero. Their fittings
+    // use height in metres as v, while a liner spans exactly v=0 to v=1.
+    if m==7. && (uv.y==0. || uv.y==1.) && uv.y!=p.z && railLiner(vertex.index) { r.m=7.125; }
     return r;
+}
+
+// Reuse the ten capsule rings. Rings 2 and 3 tuck into the belt, 4 and
+// 5 take the wind and 6 seats the yoke under the collar.
+fn drape(limb: LimbVertex, d: vec3f, s: vec3f, e: vec3f, side: vec3f, len: f32, r: ptr<function,Model>) {
+    let c = limb.capsule;
+    let ring = round(c.z*2.546479)+4.+c.w;
+    let t = saturate((ring-2.)*.25);
+    let arc = (ring-2.-4.*t)*select(.5235988,.78539816,ring<2.);
+    let radial = max(0.,cos(arc));
+    let axial = sin(arc);
+    // Match the leather ellipse in figure::shape. The first quarter
+    // reaches 151 mm above the hip, clear of the upper roll at 140 mm.
+    // Follow the band's 2% taper at the smaller radius of the shirt.
+    let panel = saturate((t-.25)/.75);
+    let waist = limb.a.w*(1.+.02*min(4.*t,1.));
+    let radius = mix(waist,limb.b.w,panel);
+    let yoke = smoothstep(.75,1.,t)*max(c.x,0.);
+    let depth = mix(.76,limb.side.w,smoothstep(.25,.75,t))-.025*yoke;
+    // Undo the length and axial offsets packed by Rig.part.
+    let draft = 4.*vec2f(length(side)-1.,dot(limb.side.xyz,d));
+    let load = dot(c.xy,draft);
+    let release = 1.-smoothstep(.74,.99,c.x);
+    // Zero displacement and slope at both attachments.
+    let bow = panel*(1.-panel);
+    let span = 16.*bow*bow;
+    let pull = release*radial*max(load,0.);
+    let loose = .16*pull*span;
+    let section = s*c.x*depth+e*c.y;
+    let point = mix(limb.a.xyz,limb.b.xyz,t);
+    (*r).l = point+radius*(section*radial*(1.+loose)+d*axial*.52);
+    (*r).w = u.body*(*r).l+vec3f(0,0,u.lift);
+    let slope = .16*pull*32.*bow*(1.-2.*panel)*radius/(.75*len);
+    let normal = (s*c.x/depth+e*c.y)*radial+d*(axial/.52-slope);
+    (*r).n = u.body*normalize(normal);
+    // Interpolate a direction, never an angle across the rear seam.
+    // Its positive length carries the signed panel load to the folds.
+    let cloth = c.xy*(1.+.5*load*release*radial*span);
+    (*r).x = vec2f(cloth.y,limb.color.w+.62*(t-.5)+.15*axial);
+    (*r).furl = cloth.x;
+}
+
+// The capsule supplies ten rings. A palm spans the wrist, the raised
+// ball of the thumb and a shallow arch across the metacarpals. Each
+// row holds the station, breadth, thickness and axial normal component.
+const palmSections = array<vec4f,10>(
+    vec4f(-.91,0.,0.,-1.),vec4f(-.73,.63,.75,-.77),
+    vec4f(-.43,.84,1.04,-.33),vec4f(-.10,.95,1.08,-.15),
+    vec4f(.26,1.,1.,-.06),vec4f(.61,1.03,.85,.04),
+    vec4f(.88,1.04,.79,.10),vec4f(1.,.99,.73,.28),
+    vec4f(1.18,.76,.54,.80),vec4f(1.28,0.,0.,1.)
+);
+
+fn palmShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
+             r: ptr<function,Model>) {
+    let q = palmSections[ring];
+    let t = saturate(q.x);
+    let u0 = limb.a.w;
+    let u1 = limb.b.w;
+    let width = mix(u0,u1,t);
+    let depth = .72*limb.side.w;
+    let travel = t*len+min(0.,q.x)*u0+max(0.,q.x-1.)*u1;
+    let heel = select(0.,.55*u0,limb.side.w>.775);
+    let c = limb.capsule.xy;
+    // The sign of the thumb is carried by the unprojected side length.
+    let thumb = select(1.,-1.,length(limb.side.xyz)>1.05);
+    let pad = smoothstep(-.25,.85,thumb*c.y)*(1.-smoothstep(.08,.92,t));
+    let inside = max(0.,-c.x);
+    let arch = .13*c.y*c.y;
+    let lateral = c.y*(1.+.13*c.x*c.x+.06*pad);
+    let dorsal = c.x*(1.+.18*c.y*c.y)-arch-.25*pad*inside;
+    let section = width*(q.y*lateral*e+q.z*depth*dorsal*s);
+    (*r).l = limb.a.xyz+d*travel+s*(heel*(1.-t))+section;
+    let tilt = q.w+heel*c.x*t*(1.-t)*4./max(len,.01);
+    let n = s*(c.x*q.z/depth)+e*(c.y*q.y*(1.+.20*c.x)) + d*tilt;
+    (*r).n = u.body*normalize(n);
+    (*r).x = vec2f(.44*inside*q.z,-3.);
+    (*r).furl = -.18*inside*select(0.,1.,ring==3u || ring==6u);
+}
+
+// Two cap rings at either end leave six stations for the three bones.
+// Station, radius multiplier, slope at the knuckle, crease strength.
+const digitSections = array<vec4f,10>(
+    vec4f(0.,1.,0.,0.),vec4f(0.,1.,0.,0.),vec4f(0.,1.035,.04,.18),
+    vec4f(.23,.95,-.04,0.),vec4f(.42,1.10,.01,.51),
+    vec4f(.57,.93,.04,0.),vec4f(.74,1.055,.06,.38),
+    vec4f(1.,.94,.04,0.),vec4f(1.,.94,0.,0.),vec4f(1.,.94,0.,0.)
+);
+
+fn fingerShape(limb: LimbVertex, ring: u32, d: vec3f, s: vec3f, e: vec3f, len: f32,
+               r: ptr<function,Model>) {
+    let q = digitSections[ring];
+    let t = q.x;
+    let c = limb.capsule.xy;
+    let bend = (f32(ring)-clamp(f32(ring),2.,7.))*.78539816;
+    let radial = max(0.,cos(bend));
+    let axial = sin(bend);
+    let thumb = limb.color.w == -3.75;
+    let held = limb.color.w == -4.;
+    let width = mix(limb.a.w,limb.b.w,t);
+    // The palm already carries the thenar pad. Seat the proximal thumb
+    // in that pad with a short, narrow cap and one prominent joint.
+    let thumbWidth = mix(.68,.93,smoothstep(0.,.36,t))-.09*smoothstep(.58,1.,t);
+    let thick = width*q.y*select(1.,thumbWidth,thumb);
+    var center: vec3f;
+    var outer: vec3f;
+    var along: vec3f;
+    var slope = (limb.a.w-limb.b.w)/len;
+    if held {
+        // Keep the inner envelope exactly on the cylinder. An enlarged
+        // joint thickens the back of the finger without lifting its pad.
+        let radius = max(0.,.5*(len-limb.a.w-limb.b.w));
+        let axis = limb.a.xyz+d*(radius+limb.a.w);
+        let angle = 3.14159265*t;
+        outer = s*sin(angle)-d*cos(angle);
+        along = d*sin(angle)+s*cos(angle);
+        center = axis+outer*(radius+thick);
+        slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(radius+thick));
+    } else {
+        // Side points into the curl. Arch away from it between the
+        // endpoints so the final phalanx flexes towards the palm.
+        // A thumb opposed to a shaft turns more sharply at the joint.
+        // Move only its intermediate sections. Both anchors stay fixed.
+        let bow = select(-.11,-.10-.94*(1.-limb.side.w),thumb);
+        let rise = 4.*t*(1.-t)*(.82+.36*t);
+        let grade = 4.*bow*(.82-.92*t-1.08*t*t);
+        along = normalize(d+s*grade);
+        outer = normalize(s-d*grade);
+        center = mix(limb.a.xyz,limb.b.xyz,t)+s*(len*bow*rise);
+    }
+    let back = select(-c.x,c.x,held);
+    let nail = smoothstep(.51,.94,back)*select(0.,1.,ring==7u || ring==8u);
+    let pad = max(0.,-back);
+    let lateral = .96-.06*t;
+    let cap = select(select(.88,.35,thumb),.73,ring>7u);
+    let depth = select(1.,mix(limb.side.w,1.,t),thumb);
+    let section = outer*c.x*depth*(1.-.09*nail)+e*c.y*lateral;
+    (*r).l = center+thick*(section*radial+along*(axial*cap));
+    let normal = outer*(c.x/depth)+e*(c.y*(1.-.38*nail)/lateral);
+    (*r).n = u.body*normalize(normal*radial+along*(axial/cap+(slope+q.z)*radial));
+    (*r).x = vec2f(radial*(.25*abs(c.y)+.55*pad+.16*(1.-t)),-3.);
+    let crease = select(q.w,0.,thumb && ring==6u);
+    (*r).furl = nail-crease*radial*(.31+.69*pad);
 }
 
 // Limb coordinates use an axial segment and two oriented hemispheres.
@@ -427,7 +605,6 @@ fn placeMan(limb: LimbVertex) -> Model {
     let kind = limb.color.w;
     var cap = select(1.,.10,kind == -1. || kind == -8. || kind == -9.);
     if kind == -10. { cap = .38; }
-    if kind <= -11. { cap = .52; }
     let radius = mix(limb.a.w,limb.b.w,c.w);
     let radial = cos(c.z);
     let axial = sin(c.z);
@@ -444,8 +621,27 @@ fn placeMan(limb: LimbVertex) -> Model {
     r.w = u.body*r.l+vec3f(0,0,u.lift);
     r.x = vec2f(c.w*len+axial*radius*cap,limb.color.w);
     if kind <= -11. {
-        r.x = vec2f(atan2(c.y,c.x),kind+.62*(c.w-.5)+.15*axial);
-        r.furl = c.x;
+        drape(limb,d,s,e,side,len,&r);
+    }
+    if kind == -3. {
+        r.x.x = 0.;
+        // Carry the forearm taper through the wrist instead of ending
+        // the shaft in a spherical bead against the heel of the hand.
+        if c.w>.5 && len>3.*radius && limb.a.w>radius && limb.side.w<1. {
+            let taper = .84+.16*axial*axial;
+            let rim = s*c.x*limb.side.w+e*c.y;
+            r.l = point+radius*(rim*(radial*taper)+d*axial);
+            r.w = u.body*r.l+vec3f(0,0,u.lift);
+            let slope = (limb.a.w-radius*taper)/len;
+            let n = (s*c.x/limb.side.w+e*c.y)*radial;
+            r.n = u.body*normalize(n+d*(axial*axial*taper+slope*radial));
+        }
+    }
+    if kind<=-3.25 && kind>=-4. {
+        let ring = u32(round(c.z*2.546479)+4.+c.w);
+        if kind == -3.25 { palmShape(limb,ring,d,s,e,len,&r); }
+        else { fingerShape(limb,ring,d,s,e,len,&r); }
+        r.w = u.body*r.l+vec3f(0,0,u.lift);
     }
     let face = kind <= -2. && kind >= -2.5;
     if face || kind == -5. {

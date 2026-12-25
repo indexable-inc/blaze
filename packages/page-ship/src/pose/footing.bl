@@ -42,10 +42,14 @@ impl Footing {
         let mode = q.path.next().map(|leg|leg.mode);
         let aloft = mode.map_or((2..=12).contains(&q.slot),|m|m>=2);
         let wheel = mode.is_none() && q.slot==0;
-        let kneeling = mode.is_none() && q.slot==15;
+        // A kneeling hand is already supported on the planks.
+        if mode.is_none() && q.slot==15 {
+            self.catch = Step::default();
+            return;
+        }
         // Grip limits crouch. Feet on a rung or a footrope cannot step out.
         pose.hip -= self.brace*if aloft || wheel { 0.045 } else { 0.10 };
-        if mode.is_some() || aloft || kneeling {
+        if mode.is_some() || aloft {
             self.catch = Step::default();
             return;
         }
@@ -62,22 +66,18 @@ impl Footing {
 }
 
 /// The walker's centre leaves 42 cm clear. Give 15 cm to the ankle and
-/// keep the rest for the toe and boot radius, including the distant lens.
+/// keep the rest for the toe and boot radius.
 fn inboard(mut pose:figure::Pose, rig:Rig, q:Sailor) {
     let mode = q.path.next().map(|leg|leg.mode);
     if mode.is_some_and(|m|m>=2) || mode.is_none() && !crate::deck::deck(q.path.n) { return; }
     for boot in &mut pose.feet {
         let at = rig.origin+rig.direction(*boot)*rig.size;
         let x = at.x.clamp(-18.35,16.15);
-        let y = if mode==Some(1) {
-            let centre = crate::deck::node(q.path.n)[1];
-            centre+(at.y-centre).clamp(-0.27,0.27)
-        } else {
-            let side = crate::deck::rail(x).max(0.0)+0.15;
-            at.y.clamp(-side,side)
-        };
-        if x!=at.x || y!=at.y {
-            *boot = rig.local_offset(Vec3::new(x,y,at.z)-rig.origin);
+        let side = crate::deck::rail(x).max(0.0)+0.15;
+        let y = at.y.clamp(-side,side);
+        if mode.is_none() || x!=at.x || y!=at.y {
+            let support = crate::pose::gait::over_coils(Vec3::new(x,y,at.z),rig,0.0);
+            if support!=at { *boot = rig.local_offset(support-rig.origin); }
         }
     }
 }

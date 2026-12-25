@@ -4,11 +4,13 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
     gpu::coverage::emit_wgsl(mut *out)?;
     gpu::volume::emit_wgsl(mut *out)?;
+    crate::fire::emit(mut *out)?;
     crate::portrait::emit(mut *out)?;
     crate::material::emit(mut *out)?;
     crate::rope::wgsl(mut *out)?;
     crate::anchor::wgsl(mut *out)?;
     writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
+    writeln!(out,"const FIRE_SITES: u32 = {}u;",page_ship::fire::SITES)?;
     out.write_str("const soundings = array<vec2f,11>(")?;
     for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }
     out.write_str("vec2f(17,0));\n")?;
@@ -20,6 +22,11 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
 }
 
 const COMMON: &str = r#"
+struct Fire {
+  point: vec4f,  // ship coordinates and heat
+  damage: vec4f, // charring, smoke, repair and water
+  span: vec4f,   // first particle, exclusive end, stable ship slot, reserved
+}
 struct Frame {
   eye: vec3f, A: f32,
   F: vec3f, T: f32,
@@ -29,7 +36,7 @@ struct Frame {
   view: vec2f, grid: vec2f,
   body: mat3x3f, hull: mat3x3f, light: mat3x3f,
   lift: f32, over: f32, night: f32, wind: f32,
-  lean: vec2f, highlight: vec2f,
+  bolt_tip: vec2f, highlight: vec2f,
   dt: f32, high: f32, speed: f32, went: f32,
   blow: f32, helm: f32, close: f32, dir: f32,
   bolt: vec4f, run: vec2f, by: vec2f,
@@ -41,9 +48,19 @@ struct Frame {
   strain: vec4f, flow: array<vec4f,11>,
   lamps: array<vec4f,6>,
   winch: f32,
-  flood: vec4f, fire: vec4f, damage: vec4f,
+  flood: vec4f, strike: vec4f, incidents: vec4f, fires: array<Fire,FIRE_SITES>,
+  nozzles: array<vec4f,FIRE_SITES>,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
+// Only the occupied prefix is sent. A charred site can still receive light
+// even when its empty particle range is skipped by this search.
+fn fireIndex(instance: u32) -> u32 {
+  var k = 0u;
+  while k+1u < u32(u.incidents.x) && instance >= u32(u.fires[k].span.y) {
+    k += 1u;
+  }
+  return k;
+}
 struct Quad {
   @builtin(position) pos: vec4f,
   @location(0) v: vec2f,

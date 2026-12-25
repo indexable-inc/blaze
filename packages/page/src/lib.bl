@@ -111,6 +111,11 @@ fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
     let mut lessons = page_lessons::Lessons::default();
     lessons.ask(&mut out, r#"code.item("total").rename("amount")"#).unwrap();
     assert!(out.len() <= FRAME_BYTES && out.contains("amount"));
+}
+
+#[test]
+fn every_game_preview_fits_the_browser() {
+    let mut out = std::string::String::new();
     let mut games = page_games::Arcade::default();
     for id in 0..7 {
         out.clear();

@@ -81,6 +81,7 @@ Pay per item and pipeline: no barrier per crate, no heap allocation per node. Re
 ## Keep it simple
 
 - Run `dev tidy` before a commit, never `zig fmt`: it breaks lines at 120 columns and gives one name to one path, and `zig build quick` refuses anything else. `dev tidy --strings` finds strings that need a name, `--name PLAN` puts it in.
+- `dev ask names [--apply] [--small] [--with codex] FILE|DIR...` finds unclear names of locals in `.zig`, `.rs` and `.bl`, asks a model for better ones, puts them in place and takes back a file that then does not compile. It uses the account that `claude` or `codex` is signed in with, and asks a question once. For another kind of question write a finder and an edit like `ask_names.zig`; `model.zig` makes the schema of the answer from a Zig type.
 - Write new tools and checks in Zig, under `tools/dev/` or as build steps.
 - Comment only why, invariants and traps. Machine output is stable, unwrapped and free of escapes.
 - Remove dead and duplicate paths: `dev jank` finds clones and nested decisions, `dev reach` unimported files, `dev jank --unused` what no program or only a test uses. Code is done when a real command uses it.

@@ -154,47 +154,7 @@ pub fn closest_points_segment_segment(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) ->
     if ![p0, p1, q0, q1].iter().copied().all(contact_point_valid) {
         return (0.0, 0.0, Vec3::ZERO, Vec3::ZERO);
     }
-    let d1 = p1 - p0;
-    let d2 = q1 - q0;
-    let r = p0 - q0;
-    let a = d1.dot(d1);
-    let e = d2.dot(d2);
-    let f = d2.dot(r);
-
-    const EPS: f64 = f64::MIN_POSITIVE;
-    let (s, t) = if a <= EPS && e <= EPS {
-        (0.0, 0.0)
-    } else if a <= EPS {
-        (0.0, f.clamp(0.0, e) / e)
-    } else {
-        let c = d1.dot(r);
-        if e <= EPS {
-            ((-c).clamp(0.0, a) / a, 0.0)
-        } else {
-            let b = d1.dot(d2);
-            let denom = a * e - b * b;
-            let mut s = if denom.is_finite() && denom > f64::EPSILON * a * e {
-                (b * f - c * e).clamp(0.0, denom) / denom
-            } else {
-                0.0
-            };
-            let t_nom = b * s + f;
-            let t = if t_nom < 0.0 {
-                s = (-c).clamp(0.0, a) / a;
-                0.0
-            } else if t_nom > e {
-                s = (b - c).clamp(0.0, a) / a;
-                1.0
-            } else {
-                t_nom / e
-            };
-            (s, t)
-        }
-    };
-
-    let c1 = p0 + d1 * s;
-    let c2 = q0 + d2 * t;
-    (s, t, c1, c2)
+    blaze_math::closest_points_segment_segment(p0, p1, q0, q1)
 }
 
 #[inline]
