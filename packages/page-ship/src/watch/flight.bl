@@ -2,7 +2,7 @@
 //! before the cursor can consume the short link onto the first tread.
 use crate::{deck,watch::{CORE,Sailor,Watch}};
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug)]
 type Passage(from:usize,to:usize,wait:f64,granted:bool)
 
 // Measure the approach along the route. A landing can be separated
@@ -64,6 +64,31 @@ test opposing_walkers_take_turns_and_both_clear_the_flight {
         }
         for q in &crew.hands[..2] {
             assert_eq!(q.path.left,0,"{hz} Hz stopped at {} {:?}",q.path.n,position(*q));
+        }
+    }
+}
+
+test changes_of_watch_and_fire_calls_preserve_stair_direction {
+    let mut crew = Watch::default();
+    let mut fire = crate::fire::Fire::default();
+    let dt = 1.0/30.0;
+    for tick in 0..2250 {
+        let n = if tick<90 {24} else if tick<690 {40} else if tick<1080 {8} else if tick<1740 {40} else {24};
+        let (wind,gale) = if tick<150 {(18.0,0.606414)} else if tick<1230 {(32.0,1.0)} else {(12.0,0.19825)};
+        let flash = tick==270 || tick==1140;
+        if flash { fire.ignite(if tick==270 {[10.2,0.0,4.4]} else {[-11.0,0.0,4.6]},0.7); }
+        crew.step(dt,n,wind,gale,if (180..780).contains(&tick) {0.8} else {0.0},if flash {1.0} else {0.0});
+        fire.advance(mut crew,0.7,dt);
+        for (i,q) in crew.hands.iter().enumerate() {
+            if q.away || q.hidden { continue; }
+            let Some(leg) = q.path.next().filter(|l|l.mode==1) else { continue; };
+            assert!(q.passage.is_some_and(|p|p.granted && p.from==q.path.n && p.to==leg.n),
+                "tick {tick}, sailor {i}, {} to {}, at {:?}, reservation {:?}",q.path.n,leg.n,q.path.at,q.passage);
+            for o in &crew.hands[..i] {
+                if o.away || o.hidden { continue; }
+                assert!(!o.path.next().is_some_and(|l|l.mode==1 && l.n==q.path.n),
+                    "opposing traffic at {tick}, {} to {}, reservations {:?} {:?}",q.path.n,leg.n,q.passage,o.passage);
+            }
         }
     }
 }
