@@ -99,16 +99,21 @@ fn support(at:deck::Point, candidate:[f64;2]) -> [f64;2] {
     [u,v.clamp(-limit,limit)]
 }
 
-// Slide on the face approached from the route. A corrected sidestep
-// never changes the path node, the job reservation or the stair lane.
+#[cfg(test)]
 fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
+    slide(at,delta,at)
+}
+
+// Stay on the face approached last frame. The route can cut across
+// a corner while the sailor is still sliding along the previous side.
+fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
     let [x,y,z] = at;
     let mut p = support(at,[x+delta[0],y+delta[1]]);
     for _ in 0..3 {
         let [u,v] = p;
         let Some(b) = contact(u,v,z) else { break; };
-        let dx = x-b.x;
-        let dy = y-b.y;
+        let dx = old[0]-b.x;
+        let dy = old[1]-b.y;
         let a = [b.x+dx.signum()*(b.half+1e-6),v];
         let c = [u,b.y+dy.signum()*(b.beam+1e-6)];
         let (first,second) = if dy.abs()-b.beam>dx.abs()-b.half { (c,a) } else { (a,c) };
@@ -164,6 +169,13 @@ fn recovery_steps_along_routes_clear_fittings() {
             start=end;
         }
     }
+}
+
+#[test]
+fn a_turn_around_a_pump_keeps_the_side_already_in_contact() {
+    let [x,y] = slide([-1.38,1.27,2.18],[-0.20,-0.06],[-1.6,1.35,2.18]);
+    assert!((x+0.20).abs()<1e-7);
+    assert!((y-0.08).abs()<1e-5);
 }
 
 #[test]
