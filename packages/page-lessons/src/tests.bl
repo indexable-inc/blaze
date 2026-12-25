@@ -53,6 +53,26 @@ fn all_views_have_the_same_callers() {
 }
 
 #[test]
+fn editing_and_switching_back_to_text_preserve_effect_links_and_highlighting() {
+    let mut s = Lessons::default();
+    let mut draft = String::new();
+    s.ask(&mut draft, r#"code.item("total").rename("amount")"#).unwrap();
+    assert!(draft.contains(r#"<span class="q">(</span>"amount"<span class="q">)</span>"#));
+    step(&mut s, 103, 0);
+    let restored = step(&mut s, 101, 0);
+    for view in [&draft, &restored] {
+        let using = r#"<a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a>"#;
+        assert_eq!(view.matches(using).count(), 2);
+        assert!(view.contains(r#"19<span class="q">%</span>"#));
+        assert!(view.contains(r#"tax<span class="q">(</span>goods<span class="q">)</span>"#));
+        assert!(view.contains(r#""To pay: {<u>amount</u>"#));
+    }
+    let mut remove = String::new();
+    s.ask(&mut remove, r#"code.item("pay").remove()"#).unwrap();
+    assert_eq!(remove.matches(r#"data-more="using""#).count(), 1);
+}
+
+#[test]
 fn reject_markup() {
     let mut s = Lessons::default();
     let mut html = String::new();
@@ -64,12 +84,14 @@ fn reject_markup() {
 #[test]
 fn views_preserve_drafts_and_filters() {
     let mut s = Lessons::default();
-    assert!(step(&mut s, 106, 0).contains("Percent"));
+    let lifted = step(&mut s, 106, 0);
+    assert!(lifted.contains(r#"<u>rate</u><u><span class="q">:</span></u> <u>Percent</u>"#));
     assert!(step(&mut s, 102, 0).contains("rate"));
     step(&mut s, 112, 0);
     assert!(step(&mut s, 104, 0).contains("lift"));
     step(&mut s, 101, 0);
-    assert!(step(&mut s, 108, 0).contains("goods * 19%"));
+    let inline = step(&mut s, 108, 0);
+    assert!(inline.contains(r#"goods <u><span class="q">*</span></u> <u>19<span class="q">%</span></u>"#));
     assert!(step(&mut s, 110, 0).contains("in this build"));
 }
 
