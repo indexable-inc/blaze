@@ -710,9 +710,9 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.eh_frame_hdr, 12 + 8 * framed, 4);
     }
     const readable = l.end;
-    if (tls) |t| {
-        try l.add(.tdata, t.template, t.alignment);
-        try l.add(.tbss, t.size - t.template, 1);
+    if (tls) |thread_locals| {
+        try l.add(.tdata, thread_locals.template, thread_locals.alignment);
+        try l.add(.tbss, thread_locals.size - thread_locals.template, 1);
     }
     if (linked) {
         const fixed = 9;
@@ -762,9 +762,9 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
     const table = mem.alignForward(usize, l.end, 8);
 
-    const b = try a.alloc(u8, table + 64 * @as(usize, count));
-    errdefer a.free(b);
-    @memset(b, 0);
+    const output = try a.alloc(u8, table + 64 * @as(usize, count));
+    errdefer a.free(output);
+    @memset(output, 0);
     start.at = l.address(.start);
     start.main = l.address(.text) + input.entry_offset;
     start.template = l.address(.tdata);
@@ -772,8 +772,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const code = start.code(machine);
     std.debug.assert(code.len == l.places.get(.start).len);
 
-    b[0..16].* = "\x7fELF\x02\x01\x01".* ++ @as([9]u8, @splat(0));
-    record(b, 16, .{
+    output[0..16].* = "\x7fELF\x02\x01\x01".* ++ @as([9]u8, @splat(0));
+    record(output, 16, .{
         @as(u16, @backingInt(elf.ET.EXEC)), @as(u16, @backingInt(facts.number)), @as(u32, 1),
         start.at + code.entry,              @as(u64, 64),                        @as(u64, table),
         @as(u32, 0),                        @as(u16, 64),                        @as(u16, 56),
@@ -831,10 +831,10 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .alignment = facts.page,
         };
     }
-    if (tls) |t| {
+    if (tls) |thread_locals| {
         list[3] = place(&l, .tdata);
         list[3].?.kind = .TLS;
-        list[3].?.memory = t.size;
+        list[3].?.memory = thread_locals.size;
     }
     // Without this the loader gives every thread a stack that can run code.
     list[5] = .{ .kind = .GNU_STACK, .flags = 6, .alignment = 16 };
@@ -842,7 +842,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         list[6] = place(&l, .eh_frame_hdr);
         list[6].?.kind = .GNU_EH_FRAME;
         frameIndex(
-            b[l.at(.eh_frame_hdr)..][0..l.places.get(.eh_frame_hdr).len],
+            output[l.at(.eh_frame_hdr)..][0..l.places.get(.eh_frame_hdr).len],
             &input.unwind,
             l.address(.eh_frame_hdr),
             l.address(.text),
@@ -850,7 +850,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
     for (list) |entry| {
         if (entry) |s| {
-            record(b, segment, .{
+            record(output, segment, .{
                 @as(u32, @backingInt(s.kind)), s.flags,     @as(u64, s.at),
                 s.address,                     s.address,   @as(u64, s.file),
                 @as(u64, s.memory),            s.alignment,
@@ -866,7 +866,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         const p = l.places.get(s);
         if (p.len == 0) continue;
         const skip = if (s == .data) data_skip else 0;
-        record(b, table + 64 * @as(usize, numbers.get(s)), .{
+        record(output, table + 64 * @as(usize, numbers.get(s)), .{
             name,                                                row.kind,
             row.flags,                                           l.address(s) + skip,
             @as(u64, p.at + skip),                               @as(u64, p.len - skip),
@@ -884,7 +884,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     var number: usize = count - 1 - named;
     for (input.sections) |s| {
         if (s.len != 0) {
-            record(b, table + 64 * number, .{
+            record(output, table + 64 * number, .{
                 name,                                    @as(u32, elf.SHT_PROGBITS),
                 @as(u64, elf.SHF_ALLOC | elf.SHF_WRITE), l.address(.data) + s.at,
                 @as(u64, l.at(.data) + s.at),            @as(u64, s.len),
@@ -896,40 +896,44 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         }
     }
 
-    @memcpy(b[l.at(.start)..][0..code.len], code.bytes[0..code.len]);
-    const text = b[l.at(.text)..][0 .. input.code.len + input.rodata.len];
+    @memcpy(output[l.at(.start)..][0..code.len], code.bytes[0..code.len]);
+    const text = output[l.at(.text)..][0 .. input.code.len + input.rodata.len];
     @memcpy(text[0..input.code.len], input.code);
     @memcpy(text[input.code.len..], input.rodata);
-    @memcpy(b[l.at(.data)..][0..filled], globals[0..filled]);
-    if (tls) |t| @memcpy(b[l.at(.tdata)..][0..t.template], input.globals[globals.len..]);
+    @memcpy(output[l.at(.data)..][0..filled], globals[0..filled]);
+    if (tls) |thread_locals| @memcpy(output[l.at(.tdata)..][0..thread_locals.template], input.globals[globals.len..]);
     var text_at: usize = 1;
     for (input.functions, 1..) |f, i| {
         const STT_FUNC = 2;
-        record(b, l.at(.symtab) + 24 * i, .{
+        record(output, l.at(.symtab) + 24 * i, .{
             @as(u32, @intCast(text_at)), @as(u8, STT_FUNC),       @as(u8, 0),
             numbers.get(.text),          l.address(.text) + f.at, @as(u64, f.len),
         });
-        @memcpy(b[l.at(.strtab) + text_at ..][0..f.name.len], f.name);
+        @memcpy(output[l.at(.strtab) + text_at ..][0..f.name.len], f.name);
         text_at += f.name.len + 1;
     }
-    @memcpy(b[l.at(.shstrtab)..][0..names.items.len], names.items);
+    @memcpy(output[l.at(.shstrtab)..][0..names.items.len], names.items);
     if (linked) {
-        @memcpy(b[l.at(.interp)..][0..facts.loader.len], facts.loader);
-        @memcpy(b[l.at(.dynstr)..][0..strings.items.len], strings.items);
+        @memcpy(output[l.at(.interp)..][0..facts.loader.len], facts.loader);
+        @memcpy(output[l.at(.dynstr)..][0..strings.items.len], strings.items);
         // One empty bucket: the image exports nothing, and the loader looks here for every symbol of every library.
-        record(b, l.at(.hash), .{ @as(u32, 1), @as(u32, @intCast(imports + 1)) });
+        record(output, l.at(.hash), .{ @as(u32, 1), @as(u32, @intCast(imports + 1)) });
         for (symbols, 0..) |symbol, i| {
             // no type
-            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) });
-            record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
+            record(output, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) });
+            record(output, l.at(.rela) + 24 * i, .{
+                l.address(.got) + 8 * i,
+                facts.glob_dat,
+                @as(u32, @intCast(i + 1)),
+            });
         }
         if (versions.items.len != 0) {
             // 0 and 1 are taken: a symbol of this image, and one without a version.
             const first = 2;
             for (symbols, 1..) |symbol, i| {
-                put(u16, b, l.at(.versym) + 2 * i, if (symbol.version) |at| @intCast(first + at) else 1);
+                put(u16, output, l.at(.versym) + 2 * i, if (symbol.version) |at| @intCast(first + at) else 1);
             }
-            for (versions.items, 0..) |m, i| record(b, l.at(.verneed) + 32 * i, .{
+            for (versions.items, 0..) |m, i| record(output, l.at(.verneed) + 32 * i, .{
                 // One file with one version, and where the next is.
                 @as(u16, 1),
                 @as(u16, 1),
@@ -943,7 +947,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                 @as(u32, 0),
             });
         }
-        for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
+        for (tags.items, 0..) |tag, i| record(output, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
     }
 
     for (enums.values(Site)) |site| {
@@ -1001,9 +1005,9 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .data = l.address(.data),
             .got = if (linked) l.address(.got) else 0,
             .threads = input.threads,
-            .tp = if (tls) |t| t.fromPointer(machine) else 0,
+            .tp = if (tls) |thread_locals| thread_locals.fromPointer(machine) else 0,
         };
-        try layout.apply(input.fields, text, b[l.at(.data)..][0..filled]);
+        try layout.apply(input.fields, text, output[l.at(.data)..][0..filled]);
     }
     // The image always loads at its base, so the addresses are final.
     var bind: usize = imports;
@@ -1011,16 +1015,16 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         const target = switch (p.target) {
             .external => |to| {
                 const at = if (p.at < globals.len) l.address(.data) + p.at else l.address(.tdata) + p.at - globals.len;
-                record(b, l.at(.rela) + 24 * bind, .{ at, facts.address, to.sym + 1, @as(i64, to.distance) });
+                record(output, l.at(.rela) + 24 * bind, .{ at, facts.address, to.sym + 1, @as(i64, to.distance) });
                 bind += 1;
                 continue;
             },
             .image => |offset| if (offset <= text.len) l.address(.text) + offset else return error.InvalidPatch,
             .global => |offset| if (offset <= globals.len) l.address(.data) + offset else return error.InvalidPatch,
         };
-        put(u64, b, if (p.at < globals.len) l.at(.data) + p.at else l.at(.tdata) + p.at - globals.len, target);
+        put(u64, output, if (p.at < globals.len) l.at(.data) + p.at else l.at(.tdata) + p.at - globals.len, target);
     }
-    return b;
+    return output;
 }
 
 /// Code for Linux, with where each machine's compiler left its references.

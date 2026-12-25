@@ -31,6 +31,7 @@
 //! | lives past any one frame | [`crate::AppendVec`] | one writer, stable addresses for readers |
 //! | a `blaze_own::Vec<T, &Frame>` under interleaved allocations | avoid | every doubling abandons the old block: this file counts it |
 
+use blaze_int::Cast;
 use core::{cell::Cell, fmt};
 
 use super::Frame;
@@ -74,16 +75,13 @@ impl Abandoned {
         if peak_bytes == 0 || self.bytes == 0 {
             return 0;
         }
-        const fn wide(bytes: u64) -> u128 {
-            let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
-            u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
-        }
         let peak = crate::tag::as_u64(peak_bytes);
         if self.bytes >= peak {
             return 10_000;
         }
         // The product fits in 78 bits and the quotient is strictly below 10_000.
-        let [lo, hi, ..] = (wide(self.bytes) * 10_000 / wide(peak)).to_le_bytes();
+        let bps = Cast::<u64, u128>::widen(self.bytes) * 10_000 / Cast::<u64, u128>::widen(peak);
+        let [lo, hi, ..] = bps.to_le_bytes();
         u32::from_le_bytes([lo, hi, 0, 0])
     }
 

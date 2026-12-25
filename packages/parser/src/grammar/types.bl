@@ -3,7 +3,7 @@ use super::{
     expressions, generic_params, items, lifetime, name, name_ref, opt_ret_type, params, paths, uniq,
 };
 use crate::SyntaxKind::{
-    self, AMP, ARRAY_TYPE, BANG, BUILTIN_KW, BYTE, CHAR, COLON, COMMA, COMPTIME_KW, CONST_ARG, CONST_KW,
+    self, AMP, ARRAY_TYPE, BANG, BUILTIN_KW, BYTE, CHAR, COLON, COLON2, COMMA, COMPTIME_KW, CONST_ARG, CONST_KW,
     CRATE_KW, DOT, DOT2, DOT2EQ, DYN_KW, DYN_TRAIT_TYPE, EFFECT_ROW, EOF, EQ, ERROR, EXTERN_KW,
     FALSE_KW, FN_KW, FN_PTR_TYPE, FOR_BINDER, FOR_KW, FOR_TYPE, IDENT, IMPL_KW, IMPL_TRAIT_TYPE,
     INFER_TYPE, INT_NUMBER, IN_KW, IN_REGION_TYPE, IS_KW, LIFETIME_IDENT, L_ANGLE, L_BRACK, L_CURLY,
@@ -150,6 +150,37 @@ pub(super) fn opt_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 /// Without the extension, or where Rust lets a `|` follow a type (a closure's parameters, after
 /// `as`: [`Parser::with_unions`]), this is the type alone and the parse is Rust's.
 fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
+    // A `?` after `x as T` belongs to the expression.
+    if p.in_cast() || !p.blaze_enabled_at(0) {
+        return plain_type_or_union(p, allow_bounds);
+    }
+    let m = p.start();
+    if p.at(INT_NUMBER) && p.nth_at(1, DOT2) {
+        // `0..100`: the whole numbers of the range.
+        super::patterns::literal_pat(p);
+        p.bump(DOT2);
+        super::patterns::literal_pat(p);
+        m.complete(p, PATTERN_TYPE);
+        return true;
+    }
+    if !plain_type_or_union(p, allow_bounds) {
+        m.abandon(p);
+        return false;
+    }
+    // `T?`, and `T ! own::Error`, whose error is a path and so no row of effect names.
+    if p.eat(QUESTION) {
+        m.complete(p, UNION_TYPE);
+    } else if p.at(BANG) && p.nth_at(1, IDENT) && p.nth_at(2, COLON2) {
+        p.bump(BANG);
+        plain_type_or_union(p, allow_bounds);
+        m.complete(p, UNION_TYPE);
+    } else {
+        m.abandon(p);
+    }
+    true
+}
+
+fn plain_type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     if !p.unions() {
         return type_with_bounds_cond(p, allow_bounds);
     }
@@ -412,8 +443,15 @@ fn paren_or_tuple_type<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump(L_PAREN);
     let has_type = !p.at(EOF) && !p.at(R_PAREN);
     let mut has_comma = false;
+    let mut named = false;
     p.with_unions(true, |p| {
         while !p.at(EOF) && !p.at(R_PAREN) {
+            if p.blaze_enabled_at(0) && p.at(IDENT) && p.nth_at(1, COLON) && !p.nth_at(1, COLON2) {
+                // `(width: f32, height: f32)`: a tuple whose fields have names.
+                named = true;
+                name(p);
+                p.bump(COLON);
+            }
             type_maybe_refined(p);
             if !p.eat(COMMA) {
                 break;
@@ -423,7 +461,9 @@ fn paren_or_tuple_type<S: Sink>(p: &mut Parser<'_, S>) {
     });
     p.expect_token(R_PAREN);
 
-    let kind = if has_type && !has_comma {
+    let kind = if named {
+        RECORD_TYPE
+    } else if has_type && !has_comma {
         // test paren_type
         // type T = (i32);
         PAREN_TYPE

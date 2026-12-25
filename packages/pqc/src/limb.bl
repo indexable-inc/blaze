@@ -2,8 +2,7 @@
 
 #[inline]
 pub(crate) const fn u128_lo(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+    blaze_int::Cast::<u128, u64>::truncate(x)
 }
 
 #[inline]

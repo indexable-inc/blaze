@@ -162,25 +162,55 @@ const Conversion = struct {
     }
 
     fn outside(c: *Conversion, p: m.Package, d: m.Dep) !void {
-        if (d.git != null) return error.UnsupportedGitDependency;
-        const req = try sv.Req.parse(d.req);
-        var version: ?S = null;
-        var ids = c.lock.registry.keyIterator();
-        while (ids.next()) |id| {
-            if (!eq(id.name, d.package) or !req.matches(try sv.Version.parse(id.version))) continue;
-            const edge = c.lock.edge(p.name, p.version, d.package, id.version);
-            if (version == null or edge) version = id.version;
-            if (edge) break;
-        }
-        const found = version orelse {
-            // An optional dependency that nothing turns on is not in the lock.
-            try c.note("{s}: {s} {s} is not in Cargo.lock, so it is left out", .{ p.dir, d.package, d.req });
-            return;
+        const found: S = if (d.git) |source| blk: {
+            const pin = c.lock.gitPin(d.package, source) catch |err| switch (err) {
+                error.MissingGitPin => {
+                    if (d.optional) {
+                        try c.note("{s}: {s} ({s}) is not in Cargo.lock, so it is left out", .{
+                            p.dir,
+                            d.package,
+                            source,
+                        });
+                        return;
+                    }
+                    return err;
+                },
+                else => return err,
+            };
+            if (!eq(d.req, "*")) {
+                if (pin.version.len == 0) return error.MissingGitPin;
+                if (!(try sv.Req.parse(d.req)).matches(try sv.Version.parse(pin.version))) {
+                    return error.PathVersionMismatch;
+                }
+            }
+            const remote = @import("gh_fetch.zig");
+            if (remote.githubSpec(pin.url, pin.commit)) |spec| {
+                break :blk try fmt.allocPrint(c.a, "github:{s}/{s}@{s}", .{ spec.owner, spec.repo, pin.commit });
+            }
+            break :blk try fmt.allocPrint(c.a, "git+{s}#{s}", .{ pin.url, pin.commit });
+        } else blk: {
+            const req = try sv.Req.parse(d.req);
+            var version: ?S = null;
+            var ids = c.lock.registry.keyIterator();
+            while (ids.next()) |id| {
+                if (!eq(id.name, d.package) or !req.matches(try sv.Version.parse(id.version))) continue;
+                const edge = c.lock.edge(p.name, p.version, d.package, id.version);
+                if (version == null or edge) version = id.version;
+                if (edge) break;
+            }
+            break :blk version orelse {
+                // An optional dependency that nothing turns on is not in the lock.
+                try c.note("{s}: {s} {s} is not in Cargo.lock, so it is left out", .{ p.dir, d.package, d.req });
+                return;
+            };
         };
         const slot = try c.uses.getOrPut(c.a, d.package);
         if (!slot.found_existing) slot.value_ptr.* = .{ .version = found };
         const use = slot.value_ptr;
         if (!eq(use.version, found)) {
+            const found_git = mem.startsWith(u8, found, "github:") or mem.startsWith(u8, found, "git+");
+            const use_git = mem.startsWith(u8, use.version, "github:") or mem.startsWith(u8, use.version, "git+");
+            if (found_git or use_git) return error.VersionConflict;
             try c.note(
                 "{s}: takes {s} {s}, and others take {s}. A project has one version of a package that it names.",
                 .{ p.dir, d.package, found, use.version },
@@ -752,4 +782,92 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     // Windows has its own separator.
     mem.replaceScalar(u8, out.written(), '\\', '/');
     try t.expect(mem.find(u8, out.written(), "packages/app/src/lib.rs: does not name ours_json\n") != null);
+}
+
+test "rust.package from-cargo converts locked git dependencies and compares cleanly" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]S{
+        .{ "repo/Cargo.toml", "[workspace]\nmembers = [\"crates/ext\"]\n" },
+        .{ "repo/crates/ext/Cargo.toml", "[package]\nname = \"ext\"\nversion = \"0.3.0\"\nedition = \"2024\"\n" },
+        .{ "repo/crates/ext/src/lib.rs", "pub fn ping() -> i32 { 7 }\n" },
+        .{ "ws/Cargo.toml", "[workspace]\nmembers = [\"packages/app\"]\n" },
+        .{ "ws/packages/app/src/lib.rs", "pub fn go() -> i32 { ext::ping() }\n" },
+    }) |f| {
+        try tmp.dir.createDirPath(io, path.dirname(f[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    try tmp.dir.createDirPath(io, "home");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", a);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    const root = try tmp.dir.realPathFileAlloc(io, "ws", a);
+    var env = try t.environ.createMap(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    for ([_][]const S{
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "init", "--quiet", "-b", "main", "--", repo },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.email", "test@example.invalid" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.name", "Test" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "add", "." },
+        &.{
+            "git",                  "-c",     "core.hooksPath=/dev/null",
+            "-C",                   repo,     "-c",
+            "commit.gpgsign=false", "commit", "--quiet",
+            "-m",                   "init",
+        },
+    }) |argv| {
+        const res = try std.process.run(a, io, .{ .argv = argv, .environ_map = &env });
+        try t.expect(res.term == .exited and res.term.exited == 0);
+    }
+    const rev_res = try std.process.run(a, io, .{
+        .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
+        .environ_map = &env,
+    });
+    try t.expect(rev_res.term == .exited and rev_res.term.exited == 0);
+    const rev = mem.trimEnd(u8, rev_res.stdout, "\r\n");
+    const url = try fmt.allocPrint(a, "file://{s}", .{repo});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/packages/app/Cargo.toml", .data = try fmt.allocPrint(a,
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[dependencies]
+        \\ext = {{ git = "{s}", branch = "main" }}
+        \\
+    , .{url}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/Cargo.lock", .data = try fmt.allocPrint(a,
+        \\version = 4
+        \\[[package]]
+        \\name = "ext"
+        \\version = "0.3.0"
+        \\source = "git+{s}?branch=main#{s}"
+        \\
+    , .{ url, rev }) });
+
+    var out: Io.Writer.Allocating = .init(a);
+    try convert(a, io, root, &.{}, &out.writer);
+    const project_text = try tmp.dir.readFileAlloc(io, "ws/project.bl", a, .limited(4096));
+    const expected_pin = try fmt.allocPrint(a, "ext: \"git+{s}#{s}\"", .{ url, rev });
+    try t.expect(mem.find(u8, project_text, expected_pin) != null);
+
+    var log: Io.Writer.Allocating = .init(a);
+    var cache: graph.Cache = .{
+        .a = a,
+        .io = io,
+        .until = null,
+        .home = home,
+        .src_dir = "",
+        .index_dir = root,
+        .download = .{ .allocator = a, .log = &log.writer, .env = &env },
+    };
+    try graph.updateLock(a, &cache, root);
+    out.clearRetainingCapacity();
+    try t.expectEqual(0, try compare(a, &cache, root, &out.writer));
 }

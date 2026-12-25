@@ -49,59 +49,73 @@ const Writer = struct {
         try w.line(" bra BB{d};", .{to});
     }
 
-    fn emitInst(w: *Writer, id: usize, i: ssa.Inst, block: u32) !void {
-        const x = i.lhs;
-        const y = i.rhs;
-        const z = i.aux;
-        const n = bits(i.ty);
-        switch (i.op) {
-            .block => try w.line("BB{d}:", .{z}),
+    fn emitInst(w: *Writer, id: usize, inst: ssa.Inst, block: u32) !void {
+        const first_operand = inst.lhs;
+        const second_operand = inst.rhs;
+        const third_operand = inst.aux;
+        const bit_width = bits(inst.ty);
+        switch (inst.op) {
+            .block => try w.line("BB{d}:", .{third_operand}),
             .ret => try w.line(" ret;", .{}),
             .phi, .nop => {},
-            .jump => try w.edge(block, z),
+            .jump => try w.edge(block, third_operand),
             .branch => {
-                try w.line(" setp.ne.u{d} %p, %v{d}, 0;\n @!%p bra False{d};", .{ w.size(x), x, id });
-                try w.edge(block, y);
+                try w.line(" setp.ne.u{d} %p, %v{d}, 0;\n @!%p bra False{d};", .{
+                    w.size(first_operand),
+                    first_operand,
+                    id,
+                });
+                try w.edge(block, second_operand);
                 try w.line("False{d}:", .{id});
-                try w.edge(block, z);
+                try w.edge(block, third_operand);
             },
-            .param => if (i.ty == .ptr)
-                try w.line(" ld.param.u64 %v{d}, [arg{d}];", .{ id, z })
+            .param => if (inst.ty == .ptr)
+                try w.line(" ld.param.u64 %v{d}, [arg{d}];", .{ id, third_operand })
             else
                 try w.line(
                     " mov.u32 %r32_0, %ctaid.x;\n mov.u32 %r32_1, %ntid.x;\n mov.u32 %v{d}, %tid.x;\n mad.lo.u32 %v{d}, %r32_0, %r32_1, %v{d};",
                     .{ id, id, id },
                 ),
-            .const_u64 => try w.line(" mov.b{d} %v{d}, {d};", .{ n, id, if (n == 64) i.constVal() else x }),
-            .copy => try w.line(" mov.b{d} %v{d}, %v{d};", .{ n, id, x }),
+            .const_u64 => try w.line(" mov.b{d} %v{d}, {d};", .{
+                bit_width,
+                id,
+                if (bit_width == 64) inst.constVal() else first_operand,
+            }),
+            .copy => try w.line(" mov.b{d} %v{d}, %v{d};", .{ bit_width, id, first_operand }),
             .gep => {
                 // Keep a 32-bit lane index in its original register. The wide
                 // product preserves byte offsets beyond the first 4 GiB.
-                const op = if (w.size(y) == 32) "mad.wide.u32" else "mad.lo.u64";
-                try w.line(" {s} %v{d}, %v{d}, {d}, %v{d};", .{ op, id, y, z, x });
+                const mnemonic = if (w.size(second_operand) == 32) "mad.wide.u32" else "mad.lo.u64";
+                try w.line(" {s} %v{d}, %v{d}, {d}, %v{d};", .{
+                    mnemonic,
+                    id,
+                    second_operand,
+                    third_operand,
+                    first_operand,
+                });
             },
             .load8, .load32, .load64 => try w.line(" ld.global.u{d} %v{d}, [%v{d}+{d}];", .{
-                @as(u8, if (i.op == .load8) 8 else if (i.op == .load32) 32 else 64),
+                @as(u8, if (inst.op == .load8) 8 else if (inst.op == .load32) 32 else 64),
                 id,
-                x,
-                y,
+                first_operand,
+                second_operand,
             }),
             .store8, .store32, .store64 => try w.line(" st.global.u{d} [%v{d}+{d}], %v{d};", .{
-                @as(u8, if (i.op == .store8) 8 else if (i.op == .store32) 32 else 64),
-                x,
-                z,
-                y,
+                @as(u8, if (inst.op == .store8) 8 else if (inst.op == .store32) 32 else 64),
+                first_operand,
+                third_operand,
+                second_operand,
             }),
             .select => {
-                try w.operand(y, n, 0);
-                try w.operand(z, n, 1);
+                try w.operand(second_operand, bit_width, 0);
+                try w.operand(third_operand, bit_width, 1);
                 try w.line(" setp.ne.u{d} %p, %v{d}, 0;\n selp.b{d} %v{d}, %r{d}_0, %r{d}_1, %p;", .{
-                    w.size(x),
-                    x,
-                    n,
+                    w.size(first_operand),
+                    first_operand,
+                    bit_width,
                     id,
-                    n,
-                    n,
+                    bit_width,
+                    bit_width,
                 });
             },
             .add,
@@ -123,7 +137,7 @@ const Writer = struct {
             .lsr,
             .asr,
             => {
-                const op: []const u8 = switch (i.op) {
+                const mnemonic: []const u8 = switch (inst.op) {
                     .add => "add.u",
                     .sub => "sub.u",
                     .mul => "mul.lo.u",
@@ -144,15 +158,15 @@ const Writer = struct {
                     .asr => "shr.s",
                     else => unreachable,
                 };
-                const shift = i.op == .shl or i.op == .lsr or i.op == .asr;
-                const m = if (shift) @as(u8, 32) else n;
-                try w.operand(x, n, 0);
-                try w.operand(y, m, 1);
-                if (shift) try w.line(" and.b32 %r32_1, %r32_1, {d};", .{n - 1});
-                try w.line(" {s}{d} %v{d}, %r{d}_0, %r{d}_1;", .{ op, n, id, n, m });
+                const shift = inst.op == .shl or inst.op == .lsr or inst.op == .asr;
+                const m = if (shift) @as(u8, 32) else bit_width;
+                try w.operand(first_operand, bit_width, 0);
+                try w.operand(second_operand, m, 1);
+                if (shift) try w.line(" and.b32 %r32_1, %r32_1, {d};", .{bit_width - 1});
+                try w.line(" {s}{d} %v{d}, %r{d}_0, %r{d}_1;", .{ mnemonic, bit_width, id, bit_width, m });
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
-                const op: []const u8 = switch (i.op) {
+                const mnemonic: []const u8 = switch (inst.op) {
                     .cmp_eq => "eq.u",
                     .cmp_ne => "ne.u",
                     .cmp_lt => "lt.s",
@@ -165,18 +179,18 @@ const Writer = struct {
                     .fcmp_le => "le.f",
                     else => unreachable,
                 };
-                try w.operand(y, w.size(x), 1);
+                try w.operand(second_operand, w.size(first_operand), 1);
                 try w.line(" setp.{s}{d} %p, %v{d}, %r{d}_1;\n selp.u{d} %v{d}, 1, 0, %p;", .{
-                    op,
-                    w.size(x),
-                    x,
-                    w.size(x),
-                    n,
+                    mnemonic,
+                    w.size(first_operand),
+                    first_operand,
+                    w.size(first_operand),
+                    bit_width,
                     id,
                 });
             },
             .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
-                const op: []const u8 = switch (i.op) {
+                const mnemonic: []const u8 = switch (inst.op) {
                     .fneg => "neg.f64",
                     .fsqrt => "sqrt.rn.f64",
                     .u64_to_f64 => "cvt.rn.f64.u64",
@@ -185,33 +199,39 @@ const Writer = struct {
                     .f64_to_i64 => "cvt.rzi.s64.f64",
                     else => unreachable,
                 };
-                try w.line(" {s} %v{d}, %v{d};", .{ op, id, x });
+                try w.line(" {s} %v{d}, %v{d};", .{ mnemonic, id, first_operand });
             },
-            .atomic_fence => if (i.aux > @backingInt(ssa.Barrier.Kind.compiler))
+            .atomic_fence => if (inst.aux > @backingInt(ssa.Barrier.Kind.compiler))
                 return error.UnsupportedGpuOp
             else
                 try w.line(" fence.sc.gpu;", .{}),
             .atomic_load => try w.line(" ld.acquire.gpu.global.u{d} %v{d}, [%v{d}];", .{
-                if (i.ty == .u8) @as(u8, 8) else n, id,
-                x,
+                if (inst.ty == .u8) @as(u8, 8) else bit_width, id,
+                first_operand,
             }),
             .atomic_store => {
-                try w.operand(y, n, 0);
+                try w.operand(second_operand, bit_width, 0);
                 try w.line(" st.release.gpu.global.u{d} [%v{d}], %r{d}_0;", .{
-                    if (i.ty == .u8) @as(u8, 8) else n, x,
-                    n,
+                    if (inst.ty == .u8) @as(u8, 8) else bit_width, first_operand,
+                    bit_width,
                 });
                 return;
             },
             .atomic_cas => {
-                if (i.ty == .u8) return error.UnsupportedGpuOp;
-                try w.operand(y, n, 0);
-                try w.operand(z, n, 1);
-                try w.line(" atom.acq_rel.gpu.global.cas.b{d} %v{d}, [%v{d}], %r{d}_0, %r{d}_1;", .{ n, id, x, n, n });
+                if (inst.ty == .u8) return error.UnsupportedGpuOp;
+                try w.operand(second_operand, bit_width, 0);
+                try w.operand(third_operand, bit_width, 1);
+                try w.line(" atom.acq_rel.gpu.global.cas.b{d} %v{d}, [%v{d}], %r{d}_0, %r{d}_1;", .{
+                    bit_width,
+                    id,
+                    first_operand,
+                    bit_width,
+                    bit_width,
+                });
             },
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => {
-                if (i.ty == .u8) return error.UnsupportedGpuOp;
-                const op: []const u8 = switch (i.op) {
+                if (inst.ty == .u8) return error.UnsupportedGpuOp;
+                const mnemonic: []const u8 = switch (inst.op) {
                     .atomic_rmw_add, .atomic_rmw_sub => "add.u",
                     .atomic_rmw_xchg => "exch.b",
                     .atomic_rmw_and => "and.b",
@@ -219,13 +239,21 @@ const Writer = struct {
                     .atomic_rmw_xor => "xor.b",
                     else => unreachable,
                 };
-                try w.operand(y, n, 0);
-                if (i.op == .atomic_rmw_sub) try w.line(" neg.s{d} %r{d}_0, %r{d}_0;", .{ n, n, n });
-                try w.line(" atom.acq_rel.gpu.global.{s}{d} %v{d}, [%v{d}], %r{d}_0;", .{ op, n, id, x, n });
+                try w.operand(second_operand, bit_width, 0);
+                if (inst.op == .atomic_rmw_sub) {
+                    try w.line(" neg.s{d} %r{d}_0, %r{d}_0;", .{ bit_width, bit_width, bit_width });
+                }
+                try w.line(" atom.acq_rel.gpu.global.{s}{d} %v{d}, [%v{d}], %r{d}_0;", .{
+                    mnemonic,
+                    bit_width,
+                    id,
+                    first_operand,
+                    bit_width,
+                });
             },
             else => return error.UnsupportedGpuOp,
         }
-        if (i.ty == .u8) try w.line(" and.b32 %v{d}, %v{d}, 255;", .{ id, id });
+        if (inst.ty == .u8) try w.line(" and.b32 %v{d}, %v{d}, 255;", .{ id, id });
     }
 };
 

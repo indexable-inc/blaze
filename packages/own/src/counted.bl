@@ -1,0 +1,141 @@
+//! The block that an [`Arc`](crate::Arc) and an [`Rc`](crate::Rc) share with their `Weak`s: two
+//! counts, then the value. The two differ in the count alone, atomic or a plain cell.
+
+use core::{
+    alloc::{Allocator, Layout},
+    any::type_name,
+    cell::Cell,
+    mem::DropGuard,
+    ptr::{self, NonNull},
+    sync::atomic::AtomicUsize,
+};
+
+use crate::{error::AllocFailure, vec::Refused};
+
+/// A count of owners.
+pub(crate) trait Count {
+    /// The count of a block with one owner.
+    fn one() -> Self;
+}
+
+impl Count for AtomicUsize {
+    fn one() -> AtomicUsize {
+        AtomicUsize::new(1)
+    }
+}
+
+impl Count for Cell<usize> {
+    fn one() -> Cell<usize> {
+        Cell::new(1)
+    }
+}
+
+/// `strong` counts the owners. `weak` counts the `Weak`s plus one that every owner holds
+/// together, given up when the last owner goes. The block is freed when `weak` reaches 0.
+///
+/// `repr(C)` so a slice value's block can be laid out by hand ([`try_slice_block`]).
+#[repr(C)]
+pub(crate) struct Inner<C, T: ?Sized> {
+    pub(crate) strong: C,
+    pub(crate) weak: C,
+    pub(crate) value: T,
+}
+
+impl<C: Count, T> Inner<C, T> {
+    /// `value` with its first owner.
+    pub(crate) fn owned_once(value: T) -> Inner<C, T> {
+        Inner { strong: C::one(), weak: C::one(), value }
+    }
+}
+
+/// A new block of `alloc` that holds `value` with its first owner, or `value` back.
+pub(crate) fn try_block<C: Count, T, A: Allocator>(
+    value: T,
+    alloc: &A,
+) -> Result<NonNull<Inner<C, T>>, Refused<T>> {
+    let layout = Layout::new::<Inner<C, T>>();
+    let Ok(block) = alloc.allocate(layout) else {
+        let why = AllocFailure::Refused { what: type_name::<T>(), layout };
+        return Err(Refused { value, why });
+    };
+    let block = block.cast::<Inner<C, T>>();
+    // SAFETY: a fresh block of `Inner<C, T>`'s layout, empty.
+    unsafe { block.as_ptr().write(Inner::owned_once(value)) };
+    Ok(block)
+}
+
+/// The layout of an `Inner<C, [T]>` of `len` values, as the compiler lays out a `repr(C)` struct
+/// with a slice last.
+fn slice_layout<C, T>(len: usize) -> Option<Layout> {
+    let values = Layout::array::<T>(len).ok()?;
+    let (layout, _offset) = Layout::new::<Inner<C, ()>>().extend(values).ok()?;
+    Some(layout.pad_to_align())
+}
+
+/// A new block of `alloc` that holds a clone of each value with its first owner. Where there is
+/// no block, or a clone panics, nothing is left allocated.
+pub(crate) fn try_slice_block<C: Count, T: Clone, A: Allocator>(
+    values: &[T],
+    alloc: &A,
+) -> Result<NonNull<Inner<C, [T]>>, AllocFailure> {
+    let len = values.len();
+    let Some(layout) = slice_layout::<C, T>(len) else {
+        let what = type_name::<T>();
+        return Err(AllocFailure::CapacityOverflow { what, len: 0, additional: len });
+    };
+    let block = alloc
+        .allocate(layout)
+        .map_err(|_| AllocFailure::Refused { what: type_name::<[T]>(), layout })?
+        .cast::<u8>();
+    // A slice's metadata is its length, and a struct with a slice last takes the slice's.
+    let inner = ptr::slice_from_raw_parts_mut(block.as_ptr().cast::<T>(), len) as *mut Inner<C, [T]>;
+    // SAFETY: `inner` is the fresh block, laid out as `Inner<C, [T]>` of `len` (`slice_layout`);
+    // its counts are written before anything reads them.
+    let first = unsafe {
+        (&raw mut (*inner).strong).write(C::one());
+        (&raw mut (*inner).weak).write(C::one());
+        (&raw mut (*inner).value).cast::<T>()
+    };
+    // A panicking clone drops the clones made and frees the block.
+    let mut made = DropGuard::new(0usize, |made| {
+        // SAFETY: the first `made` slots hold clones, dropped once; the block is `alloc`'s,
+        // freed once, and no owner was made of it.
+        unsafe {
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, made));
+            alloc.deallocate(block, layout);
+        }
+    });
+    for value in values {
+        let clone = value.clone();
+        // SAFETY: slot `made < len` is in the block and empty.
+        unsafe { first.add(*made).write(clone) };
+        *made += 1;
+    }
+    DropGuard::dismiss(made);
+    // SAFETY: `inner` came from a non-null block.
+    Ok(unsafe { NonNull::new_unchecked(inner) })
+}
+
+/// Offset after a sized header for a value with a valid layout alignment.
+/// Both the header size and the padding are at most isize::MAX, so their sum fits.
+pub(crate) const fn header_offset(header: usize, align: usize) -> usize {
+    header + (header.wrapping_neg() & (align - 1))
+}
+
+/// The block of the value at `value`: the header's size rounded up to the value's alignment
+/// before it, as `repr(C)` places the last field.
+///
+/// # Safety
+///
+/// `value` points to the value of a live block (its value dropped or not), with metadata
+/// valid for it.
+pub(crate) unsafe fn value_block<C, T: ?Sized>(value: *const T) -> NonNull<Inner<C, T>> {
+    // SAFETY: the metadata is valid (the caller's promise); only the alignment is read.
+    let align = unsafe { Layout::for_value_raw(value) }.align();
+    let offset = header_offset(Layout::new::<Inner<C, ()>>().size(), align);
+    // SAFETY: the block begins `offset` bytes before its value, in one
+    // allocation; the metadata carries over.
+    let block = unsafe { value.byte_sub(offset) } as *mut Inner<C, T>;
+    // SAFETY: inside a block, so not null.
+    unsafe { NonNull::new_unchecked(block) }
+}

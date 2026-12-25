@@ -1,12 +1,12 @@
 //! Targets in body space, measured forward, left and up. Gaits follow
 //! distance travelled. Work cycles follow the sailor's individual clock.
 use crate::watch::{Sailor, PUMP, MEND, TALK, EAT};
-use math::{Vec3, sin, cos};
-use core::f64::consts::PI;
+use math::{Vec3, sin};
 use crate::body::Rig;
 
 mod aloft;
 mod contact;
+mod equipment;
 mod footing;
 mod gait;
 #[cfg(test)]
@@ -14,12 +14,78 @@ mod tests;
 
 #[derive(Clone,Copy,Default)]
 type Pose(frame:figure::Pose, gait:gait::Gait, footing:footing::Footing, wheel:f64, speed:f64,
-    ready:bool, work:usize, held:f64)
+    ready:bool, transfer:bool, right_first:bool, work:usize, held:f64, soles:[[f32;3];2])
 
 fn cycle(x: f64) -> f64 { x-math::floor(x) }
 fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
+
+test both_pads_rest_on_the_crown_or_both_hands_stay_free {
+    for size in [1.0,1.145] {
+        let mut supports = 0;
+        for spot in crate::deck::spots(17) {
+            let mut q = Sailor { spot,slot:17,..Sailor::default() };
+            q.path.arrive(spot);
+            q.body.height = size*figure::HEIGHT;
+            let mut pose = Pose::default();
+            let mut braced = false;
+            for roll in [-0.22,0.0,0.22] {
+                let mut rig = Rig::new(q,Vec3::new(0.12,roll,1.0),1.0);
+                pose.advance(q,spot,0.0,1.0/60.0,rig);
+                if pose.frame.tangent==[Vec3::ZERO;2] {
+                    assert!(!braced && pose.frame.lean<0.1);
+                    continue;
+                }
+                braced = true;
+                let mut parts = [[0.0;16];crate::body::LIMIT];
+                let palms = rig.draw(mut parts,q,pose.frame,figure::HairPose::default());
+                for i in 0..2 {
+                    let side = rig.origin.y.signum();
+                    let x = rig.origin.x-side*contact::sign(i)*0.30*size;
+                    let (lip,d) = crate::helm::rail::crown(x,side).unwrap();
+                    let normal = rig.local_axis(Vec3::new(-d.z,0.0,d.x));
+                    let pad = palms[i]+rig.direction(pose.frame.pad_offset(i,normal).unwrap())*size;
+                    assert!((pad.x-x).abs()<1e-5 && (pad.z-lip.z).abs()<1e-5,"spot {spot}, size {size}, roll {roll}");
+                    assert!(((pad.y-lip.y)*side)>0.0 && ((pad.y-lip.y)*side)<0.10);
+                }
+            }
+            if braced { supports+=1; }
+        }
+        assert_eq!(supports,5);
+    }
+}
+
 impl Pose {
-    fn target(mut self, q: Sailor, index: usize, helm: f64, rig: Rig) -> f64 {
+    // Lay both hands over the inboard lip. The fingertips bear the
+    // weight on the flat top while the wrists remain clear of the edge.
+    fn guard(mut self, rig:Rig, p:figure::Proportions) {
+        let side = rig.origin.y.signum();
+        let mut pose = self.frame;
+        let mut reach = 0.0f64;
+        for i in 0..2 {
+            let x = rig.origin.x-side*contact::sign(i)*0.30*rig.size;
+            let Some((lip,d)) = crate::helm::rail::crown(x,side) else { return; };
+            let normal = rig.local_axis(Vec3::new(-d.z,0.0,d.x));
+            pose.tangent[i] = rig.local_axis(d*side);
+            let Some(pad) = pose.pad_offset(i,normal) else { return; };
+            let gap = (lip.y-rig.origin.y)*side/rig.size;
+            let inset = (0.38-gap).clamp(0.020,0.048);
+            pose.hands[i] = rig.local_offset(lip-rig.origin)+rig.local_axis(Vec3::new(0.0,side*inset,0.0))-pad;
+            reach = reach.max(gap);
+        }
+        // A lower, more distant rail takes a deeper stance. Keep the
+        // watch upright with relaxed arms if either palm cannot reach.
+        pose.lean = (reach-0.27).clamp(0.05,0.36);
+        pose.hip = (0.90-0.55*(reach-0.36)).clamp(0.76,0.90);
+        let (s,c) = math::sin_cos(pose.lean);
+        let sh = figure::SHOULDER_HEIGHT;
+        for i in 0..2 {
+            let shoulder = Vec3::new(s*sh,contact::sign(i)*p.shoulder(),pose.hip+c*sh);
+            if (pose.hands[i]-shoulder).length()>p.reach() { return; }
+        }
+        self.frame = pose;
+    }
+
+    fn target(mut self, q: Sailor, index: usize, helm: f64, rig: Rig, dt: f64) -> f64 {
         self.frame.lean = 0.03;
         let t = q.time;
         let mode = q.path.next();
@@ -28,14 +94,16 @@ impl Pose {
             let go = leg.mode;
             if go <= 1 {
                 let mut gait = self.gait;
-                gait.walk(mut self,q,rig,go==1);
+                gait.walk(mut self,q,rig,go==1,dt);
                 self.gait = gait;
                 rate = 24.0;
-            } else if go==2 && q.path.landing().is_some_and(|s| s.progress<0.5) {
-                self.approach(q,rig);
-                rate = 24.0;
             } else if go == 2 {
-                self.climb(q,rig,Vec3::from_array(leg.point()));
+                let end = Vec3::from_array(leg.point());
+                if let Some(landing) = q.path.landing() {
+                    self.board(q,rig,end,landing);
+                } else {
+                    self.climb(q,rig,end);
+                }
                 rate = 40.0;
             } else {
                 self.yard(rig,q,true);
@@ -48,8 +116,11 @@ impl Pose {
                     self.steer(rig,helm,self.speed,t);
                 }
                 1 => {
-                    self.frame.hands[1] = Vec3::new(0.17,-0.10,1.56);
                     self.frame.yaw = sin(t*0.35)*0.9;
+                    // Shade the eyes on the outside of the cheek as the
+                    // lookout scans the horizon.
+                    let (s,c) = math::sin_cos(self.frame.yaw);
+                    self.frame.hands[1] = Vec3::new(0.016+0.196*c+0.115*s,0.196*s-0.115*c,1.59);
                     self.frame.feet[0].x = 0.14;
                 }
                 2..=12 => {
@@ -57,41 +128,29 @@ impl Pose {
                     self.yard(rig,q,false);
                 }
                 13 => {
-                    let k = cycle(t*0.42+index as f64*0.02);
-                    let a = if k<0.6 { ease(k/0.6) } else { 1.0-ease((k-0.6)/0.4) };
                     rate = 16.0;
-                    self.frame.hip = 0.80-a*0.06;
-                    self.frame.lean = 0.12-a*0.50;
-                    self.frame.feet[0].x = 0.30;
-                    self.frame.feet[1].x = -0.30;
-                    self.frame.hands = [Vec3::new(0.62-a*0.36,0.06,1.14),Vec3::new(0.42-a*0.30,-0.04,1.06)];
+                    self.haul(q,rig);
                 }
                 PUMP => {
-                    let a = sin(t*3.4+if cos(q.path.target)>0.0 { 0.0 } else { PI });
                     rate = 20.0;
-                    self.frame.hip = 0.83+a*0.05;
-                    self.frame.lean = 0.34-a*0.14;
-                    self.frame.feet[0].x = 0.16;
-                    self.frame.feet[1].x = -0.16;
-                    self.grip(0.52,0.10,0.92+a*0.24);
+                    self.pump(q,rig);
                 }
                 15 => {
                     rate = 16.0;
-                    self.frame.hip = 0.43;
-                    self.frame.lean = 1.05;
-                    self.frame.feet = [Vec3::new(-0.44,0.10,0.04),Vec3::new(-0.44,-0.10,0.04)];
-                    self.grip(0.62+sin(t*5.0)*0.17,0.10,0.06);
+                    self.scrub(rig,t);
                 }
                 16 => {
-                    self.frame.hands = [Vec3::new(0.34,0.06,1.02+sin(t*0.8)*0.03),Vec3::new(0.20,-0.08,0.92)];
+                    let (s,c) = math::sin_cos(0.60+0.12*sin(t*0.8));
+                    let rod = Vec3::new(c,0.0,s);
+                    let butt = Vec3::new(0.27,0.0,0.95);
+                    self.frame.hands = [butt+rod*0.19,butt];
+                    self.frame.tangent = [rod;2];
                     self.frame.lean = 0.08;
                     self.frame.feet[0].x = 0.16;
                 }
                 17 => {
-                    self.frame.lean = 0.42;
-                    self.frame.hip = 0.87;
-                    self.grip(0.46,0.20,1.02);
-                    self.frame.feet[1].x = -0.14;
+                    self.guard(rig,q.body.proportions);
+                    self.frame.feet[1].x = -0.09;
                     self.frame.yaw = sin(t*0.22)*0.5;
                 }
                 MEND => {
@@ -118,9 +177,16 @@ impl Pose {
         }
         if q.start > 0.0 {
             let k = (q.start*2.2).min(1.0);
-            self.frame.hip -= 0.14*k;
-            self.frame.lean += 0.35*k;
-            if !mode.is_some_and(|leg| leg.mode>=2) && q.activity != 0 { self.grip(0.16,0.14,1.52); }
+            if self.frame.tangent != [Vec3::ZERO;2] {
+                // Brace against the fitting during a flash. Raising both
+                // hands would leave the load unsupported.
+                if q.slot!=15 || mode.is_some() { self.frame.hip -= 0.035*k; }
+                self.frame.yaw += 0.22*k;
+            } else {
+                self.frame.hip -= 0.14*k;
+                self.frame.lean += 0.35*k;
+                if !mode.is_some_and(|leg| leg.mode>=2) && q.activity != 0 { self.grip(0.16,0.14,1.52); }
+            }
             rate = 16.0;
         }
         rate
@@ -133,49 +199,83 @@ impl Pose {
     fn advance(mut self, q: Sailor, i: usize, helm: f64, dt: f64, rig: Rig) {
         let mut to = Pose::default();
         to.gait = self.gait;
+        to.soles = self.soles;
         to.footing = self.footing;
+        let mode = q.path.next().map(|leg| leg.mode);
+        let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);
+        let walking = matches!(mode,Some(0|1));
+        let striding = self.gait.walking && walking;
+        let change = self.ready && self.work!=work;
+        if change {
+            self.transfer = !striding;
+            self.right_first = self.frame.feet[1].z>self.frame.feet[0].z;
+        }
+        self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
+        if self.held>=0.24 { self.transfer = false; }
+        self.work = work;
+        to.held = self.held;
         if dt>0.0 && self.ready {
             let speed = ((helm-self.wheel).abs()/(dt*1.2)).min(1.0);
             to.speed = self.speed+(speed-self.speed)*physics::response(18.0,dt);
         } else {
             to.speed = self.speed;
         }
-        let rate = to.target(q,i,helm,rig);
+        let rate = to.target(q,i,helm,rig,dt);
         to.footing.support(mut to.frame,rig,q,dt);
+        if self.transfer { self.handoff(mut to,rig,q,dt,change); }
         footing::inboard(mut to.frame,rig,q);
         self.footing = to.footing;
-        let mode = q.path.next().map(|leg| leg.mode);
         self.gait = to.gait;
-        self.gait.walking = matches!(mode,Some(0|1));
+        self.gait.walking = walking;
         self.speed = to.speed;
         self.wheel = helm;
-        // Lower the hips just enough to keep both legs within reach
-        // on a sloping deck. This avoids the IK drawing a floating boot.
-        for j in 0..2 {
-            let p = to.frame.feet[j];
-            let dy = p.y-contact::sign(j)*0.085*q.body.proportions.hips;
-            let length = 0.836*q.body.proportions.legs;
-            let drop = math::sqrt((length*length-p.x*p.x-dy*dy).max(0.0));
-            to.frame.hip = to.frame.hip.min(drop+p.z+0.10);
-        }
-        let work = mode.map(|m| crate::watch::FREE+1+m as usize).unwrap_or(q.slot);
-        self.held = if !self.ready { 1.0 } else if work==self.work { self.held+dt } else { 0.0 };
-        self.work = work;
         let k = if self.ready { physics::response(rate,dt) } else { 1.0 };
         // Ease into a new job. Once grasped, follow the hardware without
         // filtering its angle a second time or sliding a planted foot.
         let contact = k+(1.0-k)*ease((self.held/0.24).min(1.0));
-        let grip = work==0 || (2..=12).contains(&work) || mode.is_some_and(|m| m>=2);
-        let hands = if grip { contact } else { k };
-        let feet = contact;
+        let hands = if mode.is_some_and(|m| m>=2) { 1.0 }
+            else if work==0 || (2..=15).contains(&work) || work==17 { contact }
+            else { k };
+        // A change from planking to stairs is still one continuous walk.
+        // Blending the old body-space target here drags the anchored heel.
+        let feet = if striding { 1.0 } else { contact };
         self.frame.hip += (to.frame.hip-self.frame.hip)*feet;
         self.frame.lean += (to.frame.lean-self.frame.lean)*k;
         self.frame.yaw += (to.frame.yaw-self.frame.yaw)*k;
         for j in 0..2 {
-            self.frame.feet[j] = self.frame.feet[j]+(to.frame.feet[j]-self.frame.feet[j])*feet;
-            self.frame.hands[j] = self.frame.hands[j]+(to.frame.hands[j]-self.frame.hands[j])*hands;
+            // Solve reach after placing the actual soles. The hip joint
+            // is 2 cm below the pelvis and the ankle 8 cm above the sole.
+            let p = to.frame.feet[j];
+            self.frame.feet[j] = p;
+            let dy = p.y-contact::sign(j)*0.085*q.body.proportions.hips;
+            let length = 0.836*q.body.proportions.legs;
+            let drop = math::sqrt((length*length-p.x*p.x-dy*dy).max(0.0));
+            self.frame.hip = self.frame.hip.min(drop+p.z+0.10);
+            self.soles[j] = (rig.origin+rig.direction(p)*rig.size).to_array().map(|v|v as f32);
+            let delta = to.frame.hands[j]-self.frame.hands[j];
+            let mut weight = hands;
+            // Every travelling hand can be coming off a support. Cap
+            // the actual step, retaining the gait's softer arm swing.
+            if self.ready && mode.is_some() {
+                let travel = 5.0*dt.max(0.0);
+                let distance = delta.length();
+                // Two loaded targets can be different rungs. Allow a
+                // planted palm to compensate for the body's translation
+                // and turn, but open it for a longer transfer.
+                let loaded = self.frame.tangent[j]!=Vec3::ZERO && to.frame.tangent[j]!=Vec3::ZERO;
+                let limit = if loaded && self.held>=0.24 { 1.5*travel } else { travel };
+                if distance*weight>limit {
+                    weight = travel/distance;
+                    to.frame.tangent[j] = Vec3::ZERO;
+                    to.frame.grip_radius[j] = 0.0;
+                    to.frame.opening[j] = 0.0;
+                }
+            }
+            self.frame.hands[j] = self.frame.hands[j]+delta*weight;
         }
         self.frame.tangent = to.frame.tangent;
+        self.frame.grip_radius = to.frame.grip_radius;
+        self.frame.opening = to.frame.opening;
         self.ready = true;
     }
 }

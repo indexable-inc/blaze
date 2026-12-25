@@ -9,7 +9,7 @@ use syntax::{NodeOrToken, SyntaxKind};
 
 use super::{Lower, first_token, last_token, prev_real_token};
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
-use crate::span::{Ident, Span, kw, sym};
+use crate::span::{Ident, Span, Symbol, kw, sym};
 
 impl Lower<'_> {
     /// The crate root: rustc's `parse_mod(Eof)`, whose inner span runs from the file's first
@@ -98,7 +98,8 @@ impl Lower<'_> {
             // typed accessor only returns the first occurrence.
             let repeated = matches!(part, SyntaxKind::UNSAFE_KW | SyntaxKind::ASYNC_KW | SyntaxKind::CONST_KW)
                 && child.into_token() != node.child_token(part);
-            if matches!(part, SyntaxKind::PURE_KW | IMPL_RESTRICTION)
+            if part == IMPL_RESTRICTION
+                || (part == SyntaxKind::PURE_KW && owner != FN)
                 || (part == SyntaxKind::FINAL_KW && owner != FN)
                 || repeated
                 || (part == VISIBILITY && vis.is_none())
@@ -156,7 +157,12 @@ impl Lower<'_> {
                     .variant_list()
                     .map(|l| l.variants().map(|v| self.variant(v)).collect())
                     .unwrap_or_default();
-                ast::ItemKind::Enum(ident, generics, ast::EnumDef { variants })
+                ast::ItemKind::Enum(
+                    ident,
+                    generics,
+                    ast::EnumDef { variants },
+                    self.data_keyword(node),
+                )
             }
             ra::Item::ExternBlock(b) => {
                 let safety = self.safety(b.unsafe_token(), None);
@@ -265,7 +271,7 @@ impl Lower<'_> {
                 let ident = self.item_name(s.name(), span);
                 let (data, tuple_end) = self.variant_data(s.field_list());
                 let generics = self.adt_generics(s, ident.span, tuple_end);
-                ast::ItemKind::Struct(ident, generics, data)
+                ast::ItemKind::Struct(ident, generics, data, self.data_keyword(node))
             }
             ra::Item::Trait(t) => {
                 let (tr, attrs) = self.trait_item(t, span);
@@ -292,6 +298,22 @@ impl Lower<'_> {
         Some(self.mk_item(node, vis, inner, kind))
     }
 
+    /// Which keyword declared the struct or enum `node`.
+    fn data_keyword(&self, node: ra::Node<'_>) -> ast::DataKeyword {
+        if node.child_token(SyntaxKind::TYPE_KW).is_none() {
+            return ast::DataKeyword::Classic;
+        }
+        // A name is a node: the only identifier that is a direct child stands before `type`.
+        match node.child_token(SyntaxKind::IDENT) {
+            None => ast::DataKeyword::Type,
+            Some(word) if word.text() == "sealed" => ast::DataKeyword::SealedType,
+            Some(word) => {
+                self.unsupported(self.tsp(word), "an unknown word before `type`");
+                ast::DataKeyword::Type
+            }
+        }
+    }
+
     fn item_err<T>(&self, span: Span) -> Option<T> {
         self.unsupported(span, "an item rust-analyzer did not parse");
         None
@@ -305,6 +327,29 @@ impl Lower<'_> {
                 Ident::new(sym::empty, span)
             }
         }
+    }
+
+    /// `(ptr, len)` after the `unsafe` of a function, whose parameters are in a node of their own.
+    fn hazards(&self, function: ra::Node<'_>) -> Option<Symbol> {
+        function.child_token(SyntaxKind::L_PAREN)?;
+        let mut text = String::new();
+        let inside = function
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .skip_while(|token| token.kind() != SyntaxKind::L_PAREN);
+        for token in inside {
+            match token.kind() {
+                SyntaxKind::WHITESPACE => {}
+                SyntaxKind::COMMENT => self.unsupported(self.tsp(token), "a comment between hazards"),
+                SyntaxKind::COMMA => text.push_str(", "),
+                SyntaxKind::PIPE => text.push_str(" | "),
+                _ => text.push_str(token.text()),
+            }
+            if token.kind() == SyntaxKind::R_PAREN {
+                break;
+            }
+        }
+        Some(Symbol::intern(&text))
     }
 
     fn safety(&self, unsafe_: Option<ra::Token<'_>>, safe: Option<ra::Token<'_>>) -> ast::Safety {
@@ -351,8 +396,16 @@ impl Lower<'_> {
         let ident = self.item_name(f.name(), span);
         let params = f.param_list();
         let params_span = params.map(|p| self.nsp(p.syntax())).unwrap_or(ident.span);
-        let mut decl = self.fn_decl(params, f.ret_type(), span);
-        decl.effects = f.effect_row().map(|row| self.effect_row(row));
+        let is_test = f.fn_token().is_none();
+        if is_test && !node.child_token(SyntaxKind::IDENT).is_some_and(|word| word.text() == "test") {
+            self.unsupported(span, "an item that starts with an unknown word");
+        }
+        let mut decl = if is_test {
+            ast::FnDecl::empty(span)
+        } else {
+            self.fn_decl(params, f.ret_type(), span)
+        };
+        decl.effects = self.signature_tail(f);
         let decl_end = match &decl.output {
             ast::FnRetTy::Ty(ty) => ty.span,
             ast::FnRetTy::Default(_) => params_span,
@@ -360,6 +413,8 @@ impl Lower<'_> {
         let decl_end = decl.effects.as_ref().map_or(decl_end, |row| row.span);
         let generics = self.item_generics(f, ident.span, decl_end);
         let header = ast::FnHeader {
+            is_pure: node.child_token(SyntaxKind::PURE_KW).is_some(),
+            hazards: self.hazards(node),
             constness: match f.const_token() {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,
@@ -422,6 +477,7 @@ impl Lower<'_> {
             None => self.defaultness(f.default_token()),
         };
         let func = ast::Fn {
+            is_test,
             defaultness,
             ident,
             generics,
@@ -722,7 +778,16 @@ impl Lower<'_> {
             ),
             Some(ra::FieldList::TupleFieldList(list)) => (
                 ast::VariantData::Tuple(
-                    list.fields().map(|f| self.tuple_field(f)).collect(),
+                    list.syntax()
+                        .children()
+                        .filter_map(|child| {
+                            if let Some(named) = ra::RecordField::cast(child) {
+                                Some(self.record_field(named))
+                            } else {
+                                ra::TupleField::cast(child).map(|f| self.tuple_field(f))
+                            }
+                        })
+                        .collect(),
                     DUMMY_NODE_ID,
                 ),
                 Some(self.nsp(list.syntax())),

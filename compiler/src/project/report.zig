@@ -599,45 +599,45 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     }
 }
 
-fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
-    if (f.record_hint.len != 0) return w.writeAll(f.record_hint);
-    switch (f.cause) {
+fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
+    if (fault.record_hint.len != 0) return w.writeAll(fault.record_hint);
+    switch (fault.cause) {
         .names => |code| switch (code) {
-            .compile_error => return w.writeAll(f.reason),
-            .syntax => return w.print("this is not valid syntax: {s}", .{f.reason}),
-            .unresolved_import => return w.print("the import `{s}` leads to nothing", .{f.reason}),
-            .unresolved_path => return if (f.right.len != 0)
-                w.writeAll(f.right)
+            .compile_error => return w.writeAll(fault.reason),
+            .syntax => return w.print("this is not valid syntax: {s}", .{fault.reason}),
+            .unresolved_import => return w.print("the import `{s}` leads to nothing", .{fault.reason}),
+            .unresolved_path => return if (fault.right.len != 0)
+                w.writeAll(fault.right)
             else
-                w.print("cannot find `{s}` here", .{f.reason}),
+                w.print("cannot find `{s}` here", .{fault.reason}),
             .unresolved_unstable => return w.print(
                 "cannot find `{s}`: it is in an unstable module, which may have had it in another version",
-                .{f.reason},
+                .{fault.reason},
             ),
             .outer_parameter => return w.print(
                 "`{s}` belongs to the item around this one, which cannot name it",
-                .{f.reason},
+                .{fault.reason},
             ),
             .outer_local => return w.print(
                 "`{s}` is a local of the function around this item, which cannot use it",
-                .{f.reason},
+                .{fault.reason},
             ),
             .constant_local => return w.print(
                 "`{s}` has a value only when the program runs, and a constant needs one before",
-                .{f.reason},
+                .{fault.reason},
             ),
             .shadowed => return w.print(
                 "a binding cannot be named `{s}`: that is a static, a constant or a constructor",
-                .{f.reason},
+                .{fault.reason},
             ),
-            .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{f.reason}),
+            .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{fault.reason}),
             .dependent_parameter => return w.print(
                 "the type of a constant parameter cannot name `{s}`, another parameter",
-                .{f.reason},
+                .{fault.reason},
             ),
             .module_arguments => return w.print(
                 "`{s}` is a module here, which takes no generic arguments",
-                .{f.reason},
+                .{fault.reason},
             ),
             .parameter_pattern => return w.writeAll(
                 "a function without a body only names its parameters: write `name` or `_` here",
@@ -646,46 +646,49 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .needless_visibility => return w.writeAll(
                 "nothing decides who sees this but the item that it belongs to: remove the `pub`",
             ),
-            .lifetime_name => return w.print("a lifetime parameter cannot be called `{s}`", .{f.reason}),
+            .lifetime_name => return w.print("a lifetime parameter cannot be called `{s}`", .{fault.reason}),
             .unrelated_module => return w.print(
                 "`{s}` is not around this item, so the item cannot be visible only there",
-                .{f.reason},
+                .{fault.reason},
             ),
-            .outer_label => return w.print("the label `{s}` is outside this closure or block", .{f.reason}),
-            .unresolved_macro => return if (f.right.len != 0)
-                w.writeAll(f.right)
+            .outer_label => return w.print("the label `{s}` is outside this closure or block", .{fault.reason}),
+            .unresolved_macro => return if (fault.right.len != 0)
+                w.writeAll(fault.right)
             else
-                w.print("cannot find the macro `{s}` here", .{f.reason}),
-            .no_rule_matched => return w.print("no rule of this macro accepts these tokens ({s})", .{f.reason}),
-            .ambiguous => return w.print("`{s}` can mean more than one thing here", .{f.reason}),
-            .private => return w.print("`{s}` is private", .{f.reason}),
-            .duplicate => return w.print("`{s}` is defined more than once", .{f.reason}),
-            .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
-            .refused_file => return w.print("this file is not read: {s}", .{f.reason}),
-            .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
-            .malformed_attribute => return w.print("`{s}` takes other arguments than these", .{f.reason}),
-            .attribute_arguments => return w.print("`{s}` does not take this argument", .{f.reason}),
-            .attribute_count => return w.print("`{s}` takes exactly one argument", .{f.reason}),
-            .attribute_twice => return w.print("`{s}` gives an argument twice", .{f.reason}),
+                w.print("cannot find the macro `{s}` here", .{fault.reason}),
+            .no_rule_matched => return w.print("no rule of this macro accepts these tokens ({s})", .{fault.reason}),
+            .ambiguous => return w.print("`{s}` can mean more than one thing here", .{fault.reason}),
+            .private => return w.print("`{s}` is private", .{fault.reason}),
+            .duplicate => return w.print("`{s}` is defined more than once", .{fault.reason}),
+            .missing_file => return w.print("there is no file for this module ({s})", .{fault.reason}),
+            .refused_file => return w.print("this file is not read: {s}", .{fault.reason}),
+            .recursion_limit => return w.print("this expands without an end in sight ({s})", .{fault.reason}),
+            .malformed_attribute => return w.print("`{s}` takes other arguments than these", .{fault.reason}),
+            .attribute_arguments => return w.print("`{s}` does not take this argument", .{fault.reason}),
+            .attribute_count => return w.print("`{s}` takes exactly one argument", .{fault.reason}),
+            .attribute_twice => return w.print("`{s}` gives an argument twice", .{fault.reason}),
             .attribute_alignment => return w.print(
                 "`{s}` asks for an alignment that is no power of two up to 2^29",
-                .{f.reason},
+                .{fault.reason},
             ),
-            .attribute_reason => return w.print("`{s}` has something after its reason, which comes last", .{f.reason}),
-            .attribute_since => return w.print("`{s}` does not say since when", .{f.reason}),
-            .attribute_feature => return w.print("`{s}` does not name its feature", .{f.reason}),
-            .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
-            .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
+            .attribute_reason => return w.print(
+                "`{s}` has something after its reason, which comes last",
+                .{fault.reason},
+            ),
+            .attribute_since => return w.print("`{s}` does not say since when", .{fault.reason}),
+            .attribute_feature => return w.print("`{s}` does not name its feature", .{fault.reason}),
+            .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{fault.reason}),
+            .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{fault.reason}),
             .missing_library => return w.print(
                 "its build script makes this only with {s}, which is not on this machine",
-                .{f.reason},
+                .{fault.reason},
             ),
-            .missing_env => return w.writeAll(f.reason),
-            .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
+            .missing_env => return w.writeAll(fault.reason),
+            .gap => return w.print("blaze does not support this yet ({s})", .{fault.reason}),
         },
         .typed => |code| {
-            const l = f.left;
-            const r = f.right;
+            const l = fault.left;
+            const r = fault.right;
             const one = l.len != 0;
             const both = one and r.len != 0;
             switch (code) {
@@ -705,8 +708,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_a_struct_field => return w.writeAll("the struct has no field with this name"),
                 // The bound, and the one that it comes down to: `E: From<u64>` by an impl that asks `E: IntFrom<u64>`.
                 .unsatisfied_bound, .projection_mismatch => {
-                    if (f.field.len != 0 and both) {
-                        return w.print("field `{s}` has type `{s}`, which fails the bound `{s}`", .{ f.field, r, l });
+                    if (fault.field.len != 0 and both) {
+                        return w.print("field `{s}` has type `{s}`, which fails the bound `{s}`", .{
+                            fault.field,
+                            r,
+                            l,
+                        });
                     }
                     if (!one) {
                         return if (r.len == 0)
@@ -827,9 +834,9 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .opaque_parameters => return w.writeAll(
                     "an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others",
                 ),
-                .unproved, .counterexample => return w.writeAll(f.reason),
-                .literal_panic => return w.print("the literal constructor panicked with {s}", .{f.reason}),
-                .bad_code => return w.print("cannot run this quoted code ({s})", .{f.reason}),
+                .unproved, .counterexample => return w.writeAll(fault.reason),
+                .literal_panic => return w.print("the literal constructor panicked with {s}", .{fault.reason}),
+                .bad_code => return w.print("cannot run this quoted code ({s})", .{fault.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
                 .added_auto_trait => return w.writeAll("a pointer cast cannot add an auto trait to a trait object"),
                 .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),
@@ -915,14 +922,14 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             }
         },
         .flow => |code| return w.writeAll(switch (code) {
-            .lifetime => if (f.through.len != 0)
-                return w.print("the context cannot end `{s}` because the lifetimes do not match", .{f.through})
+            .lifetime => if (fault.through.len != 0)
+                return w.print("the context cannot end `{s}` because the lifetimes do not match", .{fault.through})
             else
                 "a reference may not live long enough here",
-            .unproved_lifetime => if (f.through.len != 0)
+            .unproved_lifetime => if (fault.through.len != 0)
                 return w.print(
                     "cannot prove that the context may end `{s}` here: end it by name, or give it a type with fewer lifetimes",
-                    .{f.through},
+                    .{fault.through},
                 )
             else
                 "cannot prove that this lives long enough: copy or own the value here, or name its lifetime in the signature",
@@ -930,8 +937,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .bound => "what this holds while it is suspended does not meet a bound",
             .mismatched => "the types differ in the lifetimes of a `for<..>` within them",
             .uninitialized => "this is used before it has a value on every path",
-            .moved => if (f.through.len != 0)
-                return w.print("`{s}` was moved before", .{f.through})
+            .moved => if (fault.through.len != 0)
+                return w.print("`{s}` was moved before", .{fault.through})
             else
                 "this value was moved before",
             .constant_drop => "the destructor of this value cannot run while compiling",
@@ -947,13 +954,15 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .borrowed_move => "this is moved while it is borrowed",
             .borrowed_assign => "this is assigned while it is borrowed",
             .borrowed_content => {
-                if (f.look_param) {
+                if (fault.look_param) {
                     return w.print(
                         "`{s}` only looks at the value: write `move {s}: T` in the signature, or `.clone()`",
-                        .{ f.through, f.through },
+                        .{ fault.through, fault.through },
                     );
                 }
-                if (f.through.len != 0) return w.print("cannot move out of `{s}` because it is borrowed", .{f.through});
+                if (fault.through.len != 0) {
+                    return w.print("cannot move out of `{s}` because it is borrowed", .{fault.through});
+                }
                 return w.writeAll("a value cannot be moved out of a borrow");
             },
             .tested => "a value cannot be replaced while an index into it, or the guard of a `match` on it, is evaluated",
@@ -966,10 +975,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .dangling => "this does not live as long as the reference to it",
             .suspended_borrow => "this borrows what the function itself owns, and the borrow is still in use after a `yield`: take the value as a reference, `&T`, so that the caller keeps it, or go through the value itself",
             .temporary => "this temporary value ends while it is still borrowed; bind it with `let` to keep it",
-            .head_temporary => if (f.left.len != 0)
+            .head_temporary => if (fault.left.len != 0)
                 return w.print(
                     "this keeps `{s}` for every arm: name it with `let`. Write `let guard = {s};` and use `guard` here",
-                    .{ f.left, f.left },
+                    .{ fault.left, fault.left },
                 )
             else
                 "this keeps a temporary for every arm: name it with `let`",
@@ -980,7 +989,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .destroyed => "the destructor of what holds this could still use it, so it cannot stay borrowed",
             .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
             .arithmetic_may_overflow, .arithmetic_always_overflows => {
-                const o = f.operation.?;
+                const o = fault.operation.?;
                 const wider = if (o.widens()) ", use a wider type" else "";
                 if (code == .arithmetic_always_overflows) {
                     return w.print(
@@ -990,19 +999,22 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 }
                 return w.print(
                     "this `{s}` may overflow, which is a panic, and this function must not panic{s}: write {s}{s}, or check the operands first",
-                    .{ o.sign(), f.limit, o.explicit(), wider },
+                    .{ o.sign(), fault.limit, o.explicit(), wider },
                 );
             },
-            .divisor_may_be_zero => return w.print("this divisor may be zero{s}", .{f.limit}),
+            .divisor_may_be_zero => return w.print("this divisor may be zero{s}", .{fault.limit}),
             .length_mismatch => {
-                if (f.right.len == 0) return w.writeAll("the result must have the promised input length");
-                return w.print("cannot prove `{s}`. Test `if {s} {{ … }}` before the call", .{ f.right, f.right });
+                if (fault.right.len == 0) return w.writeAll("the result must have the promised input length");
+                return w.print("cannot prove `{s}`. Test `if {s} {{ … }}` before the call", .{
+                    fault.right,
+                    fault.right,
+                });
             },
             .index_may_be_outside => {
-                const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
+                const guard = if (fault.right.len == 0) "index < slice.len()" else fault.right;
                 return w.print("cannot prove `{s}`{s}. Guard the access with `if {s} {{ … }}`", .{
                     guard,
-                    f.limit,
+                    fault.limit,
                     guard,
                 });
             },
@@ -1013,41 +1025,41 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .linear_suspend => "this value must be used up before the function suspends",
             .unhandled => "this result must be handled",
             .linear_context => {
-                if (f.field.len != 0) {
+                if (fault.field.len != 0) {
                     return w.print(
                         "several providers could end this value ({s}). Tie it to one provider with a lifetime in the signature",
-                        .{f.field},
+                        .{fault.field},
                     );
                 }
-                if (f.right.len != 0) {
+                if (fault.right.len != 0) {
                     return w.print("this value can come from {s} or {s}. End it on each path before they join", .{
-                        f.left,
-                        f.right,
+                        fault.left,
+                        fault.right,
                     });
                 }
                 return w.writeAll("several contexts could end this value. Choose one explicitly");
             },
-            .wrong_provider => if (f.right.len != 0)
-                return w.print("this value was made with {s} but gets {s} here", .{ f.left, f.right })
+            .wrong_provider => if (fault.right.len != 0)
+                return w.print("this value was made with {s} but gets {s} here", .{ fault.left, fault.right })
             else
                 "this provider differs from the one that made the value",
-            .provider_gone => if (f.left.len != 0)
-                return w.print("the provider {s} ends before this value", .{f.left})
+            .provider_gone => if (fault.left.len != 0)
+                return w.print("the provider {s} ends before this value", .{fault.left})
             else
                 "the provider that made this value is no longer available at its end",
             .code_once => "call each code parameter exactly once on every path, in parameter order",
             .code_effect => "call the code parameter before any other effect or loop",
         }),
         .item => {
-            const code = if (f.codes.len == 1) f.codes[0] else 0;
+            const code = if (fault.codes.len == 1) fault.codes[0] else 0;
             // The evaluator says why after the number.
-            if (code == 38 and mem.eql(u8, f.reason, "E0038 callback")) {
+            if (code == 38 and mem.eql(u8, fault.reason, "E0038 callback")) {
                 return w.writeAll(
                     "a method compiled per callback cannot be called through `dyn`. Use a concrete receiver",
                 );
             }
-            if (code == 80 and f.reason.len > "E0080 ".len) {
-                return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
+            if (code == 80 and fault.reason.len > "E0080 ".len) {
+                return w.print("this cannot be evaluated: {s}", .{fault.reason["E0080 ".len..]});
             }
             if (code == 282) {
                 return w.writeAll(
@@ -1055,14 +1067,14 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 );
             }
             // `items/error_set.zig` says what to write.
-            if (f.reason.len > "E0121 ".len and
-                (code == 121 or code == 391 and !mem.eql(u8, f.reason, "E0391 ConstantCycle")))
+            if (fault.reason.len > "E0121 ".len and
+                (code == 121 or code == 391 and !mem.eql(u8, fault.reason, "E0391 ConstantCycle")))
             {
-                return w.writeAll(f.reason["E0121 ".len..]);
+                return w.writeAll(fault.reason["E0121 ".len..]);
             }
             return w.writeAll(if (rule(code)) |r| r.text else "this item breaks a rule of the language");
         },
-        .script, .failed, .cut => return skip(w, f),
+        .script, .failed, .cut => return skip(w, fault),
     }
 }
 

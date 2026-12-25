@@ -673,19 +673,19 @@ fn Walk(comptime Q: type) type {
             };
         }
 
-        fn assign(w: *W, p: g.Place, v: g.Rvalue) !void {
-            const dest = try w.node(p, false);
+        fn assign(w: *W, target_place: g.Place, v: g.Rvalue) !void {
+            const dest = try w.node(target_place, false);
             var copies: ArrayList(Copy) = .empty;
             var result: ?Id = null;
             switch (v) {
-                .use => |op| {
-                    result = try w.value(op);
-                    if (op != .constant and dest.whole) {
-                        const src = try w.node(if (op == .copy) op.copy else op.move, false);
+                .use => |operand| {
+                    result = try w.value(operand);
+                    if (operand != .constant and dest.whole) {
+                        const src = try w.node(if (operand == .copy) operand.copy else operand.move, false);
                         if (src.whole) try w.gather(dest.id, src.id, &copies, false);
                     }
                 },
-                .ref => |r| result = try w.reference(p, dest.id, dest.whole, r.place, &copies),
+                .ref => |r| result = try w.reference(target_place, dest.id, dest.whole, r.place, &copies),
                 .raw_ref => {},
                 .cast => |c| {
                     const from = try w.typeOf(c.value);
@@ -709,23 +709,23 @@ fn Walk(comptime Q: type) type {
                     }
                 },
                 .binary => |x| {
-                    const t = try w.typeOf(x.lhs);
+                    const operand_type = try w.typeOf(x.lhs);
                     const l = try w.value(x.lhs);
                     const r = try w.value(x.rhs);
-                    if (w.integer(t)) {
-                        if (t == T.bool and x.op == .bit_and) {
+                    if (w.integer(operand_type)) {
+                        if (operand_type == T.bool and x.op == .bit_and) {
                             result = try w.t.truth(.both, l, r);
                         } else {
-                            result = try w.compare(x.op, l, r) orelse try w.wrapping(x.op, l, r, t);
+                            result = try w.compare(x.op, l, r) orelse try w.wrapping(x.op, l, r, operand_type);
                         }
                     }
                 },
                 .checked => |x| {
-                    const t = try w.typeOf(x.lhs);
+                    const operand_type = try w.typeOf(x.lhs);
                     const l = try w.value(x.lhs);
                     const r = try w.value(x.rhs);
-                    if (dest.whole and w.integer(t)) {
-                        const range = w.typeRange(t);
+                    if (dest.whole and w.integer(operand_type)) {
+                        const range = w.typeRange(operand_type);
                         const shifts = x.op == .shl or x.op == .shr;
                         const kind: terms.Kind = switch (x.op) {
                             .add => .overflow_add,
@@ -738,10 +738,10 @@ fn Walk(comptime Q: type) type {
                         if (w.child(dest.id, .{ .parent = 0, .kind = .field, .index = 0 })) |n| {
                             // A shift may lose bits and still be right.
                             const exact = if (x.op == .shl)
-                                try w.wrapping(x.op, l, r, t)
+                                try w.wrapping(x.op, l, r, operand_type)
                             else
-                                try w.arithmetic(x.op, l, r, t);
-                            if (exact) |id| try copies.append(w.a, .{ .to = n, .value = id });
+                                try w.arithmetic(x.op, l, r, operand_type);
+                            if (exact) |term_id| try copies.append(w.a, .{ .to = n, .value = term_id });
                         }
                         const flag = try w.t.make(.{
                             .kind = kind,
@@ -749,7 +749,7 @@ fn Walk(comptime Q: type) type {
                             .b = @backingInt(r),
                             .lo = if (shifts) 0 else range.lo,
                             .hi = if (shifts)
-                                layout.primitive(w.ts.get(t).prim, w.ts.word()).size * 8 - 1
+                                layout.primitive(w.ts.get(operand_type).prim, w.ts.word()).size * 8 - 1
                             else
                                 range.hi,
                         });
@@ -760,21 +760,21 @@ fn Walk(comptime Q: type) type {
                 },
                 .unary => |x| {
                     const in = try w.value(x.value);
-                    const t = try w.typeOf(x.value);
+                    const operand_type = try w.typeOf(x.value);
                     switch (x.op) {
-                        .not => if (t == T.bool) {
+                        .not => if (operand_type == T.bool) {
                             result = try w.t.truth(.not, in, try w.t.int(0));
                         },
-                        .neg => if (w.integer(t)) {
+                        .neg => if (w.integer(operand_type)) {
                             // The check of `-x` comes before it, where there is one, and has said that `x` is not the
                             // least.
                             w.t.ask();
-                            const least = w.typeRange(t).lo;
+                            const least = w.typeRange(operand_type).lo;
                             const fits = w.t.range(&w.now.facts, in, terms.Terms.deep).lo > least or
                                 w.t.misses(&w.now.facts, in, least);
-                            if (fits) result = try w.arithmetic(.sub, try w.t.int(0), in, t);
+                            if (fits) result = try w.arithmetic(.sub, try w.t.int(0), in, operand_type);
                         },
-                        .ptr_metadata => result = try w.length(in, t),
+                        .ptr_metadata => result = try w.length(in, operand_type),
                     }
                 },
                 .discriminant => |of| {
@@ -812,27 +812,27 @@ fn Walk(comptime Q: type) type {
                         .tuple, .closure, .coroutine => {},
                     }
                     if (base) |to| {
-                        for (fields, 0..) |op, i| {
+                        for (fields, 0..) |operand, i| {
                             const n = w.child(to, .{ .parent = 0, .kind = .field, .index = @intCast(i) }) orelse
                                 continue;
-                            try copies.append(w.a, .{ .to = n, .value = try w.value(op) });
-                            if (op == .constant) continue;
-                            const src = try w.node(if (op == .copy) op.copy else op.move, false);
+                            try copies.append(w.a, .{ .to = n, .value = try w.value(operand) });
+                            if (operand == .constant) continue;
+                            const src = try w.node(if (operand == .copy) operand.copy else operand.move, false);
                             if (src.whole) try w.gather(n, src.id, &copies, false);
                         }
                     }
                 },
                 .repeat, .thread_local, .unchecked, .size_of, .align_of, .runtime_check => {},
             }
-            const to = try w.overwrite(p) orelse return;
-            if (result) |id| {
-                w.set(to, id);
+            const to = try w.overwrite(target_place) orelse return;
+            if (result) |term_id| {
+                w.set(to, term_id);
                 if (w.observe) |out| {
                     if (w.integer(w.nodes.items[to].ty) and w.b.statement_origins.len != 0) {
                         // A query has its own fuel. It cannot affect a proof.
                         var reader = w.t;
                         reader.ask();
-                        const r = reader.range(&w.now.facts, id, terms.Terms.deep);
+                        const r = reader.range(&w.now.facts, term_id, terms.Terms.deep);
                         if (r.lo <= r.hi and r.lo >= math.minInt(i128) and r.hi <= math.maxInt(i128)) {
                             try out.ranges.append(w.output, .{
                                 .at = w.b.statement_origins[w.point - 1],

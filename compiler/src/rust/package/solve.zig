@@ -30,6 +30,7 @@ const State = struct {
     enabled: []const S = &.{},
     edges: ArrayList(m.Edge) = .empty,
     choice: ?usize = null,
+    git_source: ?S = null,
 };
 const Selection = struct { v: sv.Version, id: usize };
 const Decision = struct { skip: usize = 0, more: bool = false };
@@ -49,6 +50,28 @@ fn newer(x: S, y: S) !bool {
     return false;
 }
 
+const LocalKey = struct {
+    dir: S,
+    git_source: ?S = null,
+
+    pub fn hash(_: Context, k: LocalKey) u64 {
+        const h = std.hash.Wyhash.hash(0, k.dir);
+        return if (k.git_source) |src| std.hash.Wyhash.hash(h, src) else h;
+    }
+
+    pub fn eql(_: Context, a: LocalKey, b: LocalKey) bool {
+        if (!eq(a.dir, b.dir)) return false;
+        if (a.git_source == null and b.git_source == null) return true;
+        if (a.git_source == null or b.git_source == null) return false;
+        return eq(a.git_source.?, b.git_source.?);
+    }
+
+    const Context = struct {
+        pub const hash = LocalKey.hash;
+        pub const eql = LocalKey.eql;
+    };
+};
+
 const Solver = struct {
     a: A,
     in: Inputs,
@@ -56,7 +79,7 @@ const Solver = struct {
     next: usize = 0,
     nodes: ArrayList(State) = .empty,
     queue: ArrayList(usize) = .empty,
-    locals: std.StringHashMapUnmanaged(usize) = .empty,
+    locals: std.HashMapUnmanaged(LocalKey, usize, LocalKey.Context, 80) = .empty,
     registry: std.StringHashMapUnmanaged(ArrayList(Selection)) = .empty,
     links: std.StringHashMapUnmanaged(usize) = .empty,
     conflict: ArrayList(usize) = .empty,
@@ -84,9 +107,15 @@ const Solver = struct {
         return false;
     }
 
-    fn add(s: *Solver, p: m.Package, host: bool, root: bool, choice: ?usize) !usize {
+    fn add(s: *Solver, p: m.Package, host: bool, root: bool, choice: ?usize, git_source: ?S) !usize {
         const id = s.nodes.items.len;
-        try s.nodes.append(s.a, .{ .p = p, .host = host or proc(p), .root = root, .choice = choice });
+        try s.nodes.append(s.a, .{
+            .p = p,
+            .host = host or proc(p),
+            .root = root,
+            .choice = choice,
+            .git_source = git_source,
+        });
         if (p.links) |link| {
             const e = try s.links.getOrPut(s.a, link);
             if (e.found_existing) {
@@ -114,7 +143,13 @@ const Solver = struct {
         if (n.peer) |i| return i;
         const other = s.nodes.items.len;
         s.nodes.items[id].peer = other;
-        try s.nodes.append(s.a, .{ .p = n.p, .host = host, .peer = id, .choice = n.choice });
+        try s.nodes.append(s.a, .{
+            .p = n.p,
+            .host = host,
+            .peer = id,
+            .choice = n.choice,
+            .git_source = n.git_source,
+        });
         try s.enqueue(other);
         try s.unite(other);
         if (s.in.roots[0].resolver == 1) try s.request(other, n.requested.keys(), n.defaults);
@@ -124,9 +159,13 @@ const Solver = struct {
     fn choose(s: *Solver, provider: anytype, parent: usize, d: m.Dep, host: bool) !usize {
         const req = try sv.Req.parse(d.req);
         var path = d.path;
+        // Intra-repository path dependencies inside a Git checkout share their parent's Cargo.lock Git source.
+        var git_source: ?S = if (d.path != null) s.nodes.items[parent].git_source else null;
         if (d.git) |source| {
             if (comptime !std.meta.hasMethod(@TypeOf(provider), "git")) return error.UnsupportedGitDependency;
-            path = try provider.git(try s.in.lock.gitPin(d.package, source));
+            const pin = try s.in.lock.gitPin(d.package, source);
+            git_source = pin.source;
+            path = try provider.git(pin, d.req);
         }
         if (path == null) {
             for (s.in.patches) |patch| {
@@ -143,9 +182,10 @@ const Solver = struct {
             }
         }
         if (path) |dir| {
-            const id = s.locals.get(dir) orelse blk: {
-                const i = try s.add(try provider.local(dir), host, false, null);
-                try s.locals.put(s.a, dir, i);
+            const key: LocalKey = .{ .dir = dir, .git_source = git_source };
+            const id = s.locals.get(key) orelse blk: {
+                const i = try s.add(try provider.local(dir), host, false, null, git_source);
+                try s.locals.put(s.a, key, i);
                 break :blk i;
             };
             const p = s.nodes.items[id].p;
@@ -157,12 +197,21 @@ const Solver = struct {
         const entry = try s.registry.getOrPut(s.a, d.package);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         const selected = entry.value_ptr;
-        const from = s.nodes.items[parent].p;
+        const from_state = s.nodes.items[parent];
+        const from = from_state.p;
+        const from_is_registry = from_state.choice != null;
         var reuse: ?usize = null;
         for (selected.items) |prev| {
             if (req.matches(prev.v)) {
                 reuse = prev.id;
-                if (s.in.lock.edge(from.name, from.version, d.package, s.nodes.items[prev.id].p.version)) {
+                if (s.in.lock.edgeFor(
+                    from.name,
+                    from.version,
+                    from_state.git_source,
+                    from_is_registry,
+                    d.package,
+                    s.nodes.items[prev.id].p.version,
+                )) {
                     return s.domain(prev.id, host);
                 }
             }
@@ -192,7 +241,14 @@ const Solver = struct {
                 const locked = s.in.lock.contains(d.package, r.text);
                 if (r.yanked and !locked) continue;
                 const score: usize = if (locked)
-                    (if (s.in.lock.edge(from.name, from.version, d.package, r.text)) @as(usize, 0) else @as(usize, 1))
+                    (if (s.in.lock.edgeFor(
+                        from.name,
+                        from.version,
+                        from_state.git_source,
+                        from_is_registry,
+                        d.package,
+                        r.text,
+                    )) @as(usize, 0) else @as(usize, 1))
                 else if (msrv != null and r.rust_version != null and try newer(r.rust_version.?, msrv.?))
                     @as(usize, 3)
                 else
@@ -244,7 +300,7 @@ const Solver = struct {
         s.next += 1;
         const p = try provider.registry(d.package, r);
         if (!eq(p.name, d.package) or !eq(p.version, r.text)) return error.RegistryMismatch;
-        const id = try s.add(p, host, false, idx);
+        const id = try s.add(p, host, false, idx, null);
         try selected.append(s.a, .{ .v = r.version, .id = id });
         return id;
     }
@@ -252,8 +308,8 @@ const Solver = struct {
     fn run(s: *Solver, provider: anytype) ![]m.Node {
         const opts = s.in.opts;
         for (s.in.roots) |root| {
-            const id = try s.add(root, false, true, null);
-            try s.locals.put(s.a, root.dir, id);
+            const id = try s.add(root, false, true, null, null);
+            try s.locals.put(s.a, .{ .dir = root.dir }, id);
             try s.request(
                 id,
                 if (opts.all_features) try @import("features.zig").every(s.a, root) else opts.features,

@@ -1,44 +1,59 @@
 //! Deck carriages replace the old run of 12 guns before the wheel.
-//! The lower guns retain their barrels, with new lips and inset bores.
+//! Both batteries have lined openings, turned lips and inset bores.
 use crate::helm::{Mesh,Section,Color,turn_count,X,Y,Z};
 use math::Vec3;
 
-const DECK: usize = 12;
+/// Deck guns on both sides, alternating port and starboard.
+pub const DECK: usize = 12;
 const OLD_GUN: usize = 552;
 const LOWER: [usize;2] = [15300,31224];
 const PORTS: usize = 13;
 pub const FIRST: usize = crate::helm::FIRST-DECK*OLD_GUN;
 
-const IRON: Color = [0.020,0.024,0.027];
-const BAND: Color = [0.040,0.046,0.053];
-const STEEL: Color = [0.085,0.094,0.102];
+const IRON: Color = [0.016,0.019,0.022];
+const BAND: Color = [0.053,0.055,0.056];
+const STEEL: Color = [0.117,0.126,0.133];
 const BORE: Color = [0.002,0.001,0.001];
 const PAINT: Color = [0.23,0.035,0.022];
 const CHEEK: Color = [0.32,0.062,0.031];
 const ELM: Color = [0.32,0.141,0.048];
 
-// The profile turns back inside the muzzle. The last strip closes
-// the bore well behind its bright edge, even when viewed straight on.
+// From the button at the breech, over the base ring and the raised
+// reinforce just behind the pivots, then back inside the muzzle. Turn
+// the brighter shoulders into the light on opposite sides of each ring.
 const BARREL: &[Section] = &[
-    (-0.084,0.0,BAND),(-0.084,0.048,IRON),(-0.013,0.056,IRON),
-    (0.046,0.205,BAND),(0.083,0.205,IRON),(0.86,0.188,BAND),
-    (0.90,0.188,IRON),(1.98,0.126,BAND),(2.035,0.157,IRON),
-    (2.176,0.151,STEEL),(2.201,0.139,BAND),(2.201,0.086,BORE),
+    (BUTTON,0.0,BAND),(-0.056,0.061,STEEL),(-0.014,0.039,IRON),
+    (0.034,0.179,BAND),(0.054,BASE_RADIUS,STEEL),(0.086,0.204,IRON),
+    (0.691,0.185,STEEL),(0.711,0.202,BAND),(0.747,0.184,IRON),
+    (1.984,0.126,BAND),(2.047,0.158,IRON),(2.166,0.151,STEEL),
+    (MUZZLE,0.086,BORE),
     (1.955,0.081,BORE),(1.955,0.0,BORE),
 ];
 const LIP: &[Section] = &[
-    (-0.077,0.131,BAND),(-0.038,0.148,IRON),(0.038,0.144,STEEL),
-    (0.048,0.079,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
+    (-0.077,0.119,BAND),(0.021,0.153,STEEL),
+    (0.048,0.082,BORE),(-0.211,0.075,BORE),(-0.211,0.0,BORE),
 ];
-const WHEEL: &[Section] = &[
-    (0.0,0.0,ELM),(0.0,0.171,IRON),(0.107,0.171,ELM),
-    (0.107,0.054,BAND),(0.142,0.046,STEEL),(0.142,0.0,STEEL),
-];
+const TREAD: f64 = 0.107;
+// The collision solids share the turned profile and the axle stations.
+const HUB_END: f64 = 0.142;
+const HALF_AXLE: f64 = 0.286;
+const BED_HALF: f64 = 0.562;
+const BED_AT: f64 = 0.72;
+const BASE_RADIUS: f64 = 0.217;
+const BUTTON: f64 = -0.084;
+const MUZZLE: f64 = 2.201;
+const fn wheel(r: f64) -> [Section;5] {
+    [(0.0,0.0,ELM),(0.0,r,[0.148,0.064,0.024]),(TREAD,r,ELM),
+     (TREAD,0.052,IRON),(HUB_END,0.0,IRON)]
+}
 const TRUNNION: &[Section] = &[
-    (0.147,0.066,IRON),(0.313,0.066,BAND),(0.313,0.0,BAND),
+    (0.147,0.066,IRON),(0.313,0.066,STEEL),(0.313,0.0,STEEL),
 ];
-const GUN: usize = 5*36+turn_count(12,BARREL)+4*turn_count(8,WHEEL)+2*turn_count(6,TRUNNION)+4*6;
-const INSERT: usize = turn_count(12,LIP);
+const SEATED: usize = 5*6;
+const AXLE: usize = 3*6;
+const GUN: usize = 2*36+6*SEATED+2*AXLE+turn_count(12,BARREL)
+    +4*turn_count(8,&wheel(1.0))+2*turn_count(6,TRUNNION)+4*6;
+const INSERT: usize = turn_count(12,LIP)+14*6;
 pub const VERTICES: usize = DECK*GUN+2*PORTS*INSERT;
 pub type Gunnery(vertices: [[f32;14];VERTICES])
 
@@ -64,11 +79,14 @@ fn point(i: usize) -> Vec3 {
     Vec3::new(component(0),component(4),component(8))
 }
 
+fn breech(i: usize) -> Vec3 {
+    point(FIRST+i*OLD_GUN+36)
+}
+
 fn axis(i: usize) -> (Vec3,Vec3) {
-    let first = FIRST+i*OLD_GUN+36;
-    let breech = point(first);
-    let direction = point(first+323)-breech;
-    (breech,direction)
+    let back = breech(i);
+    let direction = point(FIRST+i*OLD_GUN+36+323)-back;
+    (back,direction)
 }
 
 /// Half width, depth and height of the opening through both layers of planking.
@@ -89,11 +107,11 @@ pub fn openings() -> [Vec3;DECK/2] {
 // Intersect one corner with the inner and outer skins. The hull stream
 // before the first lower battery describes one side. Reflect the result
 // for its twin. Measure once per upload, never in the frame loop.
-fn jamb(p: Vec3) -> [Vec3;2] {
-    let mut inside = p.y.abs()+PORT.y;
-    let mut outside = p.y.abs()-PORT.y;
-    let mut i = 0;
-    while i<LOWER[0] {
+fn skins(p: Vec3, depth:f64, start:usize, end:usize) -> (f64,f64) {
+    let mut inside = p.y.abs()+depth;
+    let mut outside = p.y.abs()-depth;
+    let mut i = start;
+    while i<end {
         let a = point(i);
         let b = point(i+1);
         let c = point(i+2);
@@ -107,10 +125,16 @@ fn jamb(p: Vec3) -> [Vec3;2] {
         let v = ab.cross(p-a).y/det;
         if u<0.0 || v<0.0 || u+v>1.0 { continue; }
         let y = a.y+u*ab.y+v*ac.y;
-        if (y-p.y.abs()).abs()>PORT.y { continue; }
+        if (y-p.y.abs()).abs()>depth { continue; }
         inside = inside.min(y);
         outside = outside.max(y);
     }
+    debug_assert!(inside<=outside);
+    (inside,outside)
+}
+
+fn jamb(p: Vec3) -> [Vec3;2] {
+    let (inside,outside) = skins(p,PORT.y,0,LOWER[0]);
     debug_assert!(inside<outside);
     // The straight lining laps the curved skin by one centimetre.
     let sign = p.y.signum();
@@ -119,29 +143,60 @@ fn jamb(p: Vec3) -> [Vec3;2] {
     if sign>0.0 { [a,b] } else { [b,a] }
 }
 
-// The muzzle brightens where the coating has rubbed off. Even its
-// brightest face is metal, so don't let the timber finish take over.
-fn barrel(mut mesh: Mesh<'_>, origin: Vec3, axis: Vec3, profile: [Section]) {
+// Rubbed shoulders, pins and lips are all exposed metal. Give them
+// the iron finish even where the underlying steel is bright.
+fn ironwork(mut mesh: Mesh<'_>, origin: Vec3, axis: Vec3, seam: Vec3, sides: usize, profile: [Section]) {
     let previous = mesh.material;
     mesh.material = 7.5;
-    mesh.turn(origin,axis,X,12,profile);
+    mesh.turn(origin,axis,seam,sides,profile);
     mesh.material = previous;
+}
+
+// A seated block is mortised into the piece below it. The bed covers
+// the top of an axle tree and the wheels cap its ends. Omitting the
+// twelve buried faces pays for a full extra turn around the barrel.
+fn seated(mut mesh: Mesh<'_>, center:Vec3, half:Vec3, tint:Color) {
+    let [a,b,c,d,_,top] = math::Aabb3::new(center-half,center+half).faces();
+    for face in [a,b,c,d,top] { panel(mut mesh,face,face[0]-center,tint); }
+}
+
+fn axletree(mut mesh: Mesh<'_>, center:Vec3) {
+    let half = Vec3::new(HALF_AXLE,0.073,0.058);
+    let [_,_,a,b,bottom,_] = math::Aabb3::new(center-half,center+half).faces();
+    for face in [a,b,bottom] { panel(mut mesh,face,face[0]-center,PAINT); }
 }
 
 fn carriage(mut mesh: Mesh<'_>, i: usize) {
     let (breech,direction) = axis(i);
     let out = Y*direction.y.signum();
-    let center = breech+out*0.72;
-    barrel(mut mesh,breech,direction,BARREL);
-    mesh.board(center-Z*0.408,Vec3::new(0.289,0.566,0.084),PAINT);
+    let center = breech+out*BED_AT;
+    ironwork(mut mesh,breech,direction,X,12,BARREL);
+    // The axle trees carry the bed and its elevation block. Preserve
+    // the level axles on the cambered deck by fitting the wooden trucks
+    // to the higher edge of each tread. The forward pair is larger.
+    mesh.board(center-Z*0.393,Vec3::new(HALF_AXLE,BED_HALF,0.055),PAINT);
+    mesh.board(center-out*0.390-Z*0.258,Vec3::new(0.103,0.122,0.082),ELM);
+    for y in [-0.38,0.38] {
+        let axle = center+out*y-Z*0.495;
+        axletree(mut mesh,axle);
+        for sign in [-1.0,1.0] {
+            let side = X*sign;
+            let hub = axle+side*HALF_AXLE;
+            let floor = |x:f64| crate::planks::waist(x,hub.y);
+            let radius = hub.z-floor(hub.x).max(floor(hub.x+sign*TREAD));
+            mesh.turn(hub,side,Z,8,&wheel(radius));
+        }
+    }
+    // Stepped red cheeks cradle the pivots. A black iron cap covers
+    // each seat and the trunnion end projects beyond the ironwork.
+    let pivot = breech+direction*(0.826/direction.y.abs());
     for s in [-1.0,1.0] {
         let side = X*s;
-        let axle = center+side*0.286-Z*0.495;
-        let cheek = center+side*0.235;
-        mesh.board(cheek-Z*0.244,Vec3::new(0.059,0.565,0.113),PAINT);
-        mesh.board(cheek+out*0.163-Z*0.091,Vec3::new(0.055,0.363,0.072),CHEEK);
-        mesh.turn(center+out*0.106+Z*0.026,side,Z,6,TRUNNION);
-        for y in [-0.38,0.38] { mesh.turn(axle+Y*y,side,Z,8,WHEEL); }
+        let cheek = center+side*0.229;
+        seated(mut mesh,cheek-Z*0.246,Vec3::new(0.055,0.546,0.098),CHEEK);
+        seated(mut mesh,cheek+out*0.195-Z*0.065,Vec3::new(0.049,0.329,0.088),PAINT);
+        seated(mut mesh,pivot+side*0.229+Z*0.028,Vec3::new(0.046,0.122,0.047),IRON);
+        ironwork(mut mesh,pivot,side,Z,6,TRUNNION);
     }
     // Lining boards cover the whole depth of the curved side. The visible
     // surfaces face inward. Leave the inboard and outboard ends open.
@@ -161,11 +216,137 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
     mesh.material = timber;
 }
 
+/// Half-width and half-height in the plane across a lower gun.
+pub const LOWER_SIZE: [f64;2] = [0.35,0.30];
+
+fn heel(base:usize) -> Vec3 {
+    (point(base)+point(base+24))*0.5
+}
+
+/// Lower gun centres. The hull UV selects a bay, never its aperture.
+pub fn battery() -> [Vec3;PORTS] {
+    core::array::from_fn(|i| heel(LOWER[0]+48*i))
+}
+
+fn panel(mut mesh: Mesh<'_>, corners:[Vec3;4], toward:Vec3, tint:Color) {
+    let [a,b,c,d] = corners;
+    let n = (b-a).cross(d-a).normalized().unwrap_or(Vec3::ZERO);
+    let forward = n.dot(toward)>0.0;
+    let normal = if forward { n } else { -n };
+    for p in if forward { [a,b,c,a,c,d] } else { [a,d,c,a,c,b] } {
+        mesh.emit(p,normal,tint);
+    }
+}
+
 fn insert(mut mesh: Mesh<'_>, base: usize) {
     // Opposite vertices on each of the two octagonal rims.
-    let root = (point(base)+point(base+24))*0.5;
+    let root = heel(base);
     let mouth = (point(base+2)+point(base+26))*0.5;
-    barrel(mut mesh,mouth,mouth-root,LIP);
+    ironwork(mut mesh,mouth,mouth-root,X,12,LIP);
+    let out = Y*root.y.signum();
+    let frame = |origin:Vec3,w:f64,h:f64| {
+        [origin-X*w-Z*h,origin+X*w-Z*h,origin+X*w+Z*h,origin-X*w+Z*h]
+    };
+    let [w,h] = LOWER_SIZE;
+    let throat = frame(root+out*0.13,w,h);
+    // Intersect the four jambs with the lower shell. Only the strakes
+    // crossing the battery can meet a corner. A straight board meets
+    // up to 41 mm of crown between corners at the ends of the ship.
+    let rim = throat.map(|p| {
+        let (_,y) = skins(p+out*0.36,0.32,10*90*6,16*90*6);
+        Vec3::new(p.x,out.y*(y+0.046),p.z)
+    });
+    let back = frame(root,0.48,0.44);
+    let timber = mesh.material;
+    mesh.material = 7.25;
+    for i in 0..4 {
+        let j = (i+1)%4;
+        let n = [Z,-X,-Z,X][i];
+        let oak = if i==0 { ELM } else { [0.142,0.054,0.024] };
+        panel(mut mesh,[rim[i],rim[j],throat[j],throat[i]],n,oak);
+        panel(mut mesh,[throat[i],throat[j],back[j],back[i]],n,[0.071,0.029,0.016]);
+    }
+    panel(mut mesh,back,out,[0.046,0.019,0.012]);
+    // The root of the barrel meets the dark gun deck. Only the forward
+    // face of the bed and the two stepped cheeks are visible through it.
+    let bed = root+out*0.116-Z*0.31;
+    panel(mut mesh,frame(bed,0.24,0.13),out,[0.121,0.023,0.013]);
+    for sign in [-1.0,1.0] {
+        let cheek = root+X*(sign*0.182)+out*0.115-Z*0.154;
+        panel(mut mesh,frame(cheek,0.049,0.075),out,PAINT);
+        let a = cheek-X*0.049+Z*0.075;
+        let b = a+X*0.098;
+        panel(mut mesh,[a,b,b-out*0.115,a-out*0.115],Z,CHEEK);
+    }
+    mesh.material = timber;
+}
+
+#[test]
+fn every_truck_meets_the_deck_without_cutting_through_it() {
+    let mut vertices = [[0.0;14];GUN];
+    for i in 0..DECK {
+        let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+        carriage(mut mesh,i);
+        let back = breech(i);
+        let mut contact = [false;4];
+        for vertex in &vertices {
+            let p = position(vertex);
+            if p.z>=2.25 { continue; }
+            let height = crate::planks::height(p.x,p.y).unwrap();
+            assert!(p.z>=height-0.00001);
+            if p.z-height<0.00001 {
+                let wheel = 2*(p.x>back.x) as usize+(p.y.abs()>back.y.abs()+0.72) as usize;
+                contact[wheel] = true;
+            }
+        }
+        assert_eq!(contact,[true;4]);
+    }
+}
+
+#[test]
+fn axles_carry_the_bed_and_clamped_pivots_inside_the_gun_station() {
+    let mut vertices = [[0.0;14];GUN];
+    for i in 0..DECK {
+        let mut mesh = Mesh { vertices: &mut vertices, cursor:0, material:7.0 };
+        carriage(mut mesh,i);
+        let (back,direction) = axis(i);
+        let mut at = turn_count(12,BARREL);
+        let mut part = |count:usize| {
+            let mut bounds = math::Aabb3::EMPTY;
+            for vertex in &vertices[at..at+count] {
+                let p = position(vertex);
+                assert_eq!(crate::walk::floor(p.x,p.y),None);
+                bounds = bounds.union(&math::Aabb3::new(p,p));
+            }
+            at += count;
+            bounds
+        };
+        let bed = part(36);
+        assert!(part(36).overlaps(&bed));
+        for _ in 0..2 {
+            let axle = part(AXLE);
+            // All four corners of the omitted top must be inside the bed.
+            for corner in axle.faces()[5] { assert!(bed.contains(*corner)); }
+            for _ in 0..2 {
+                let hub = part(turn_count(8,&wheel(1.0)));
+                assert!(hub.overlaps(&axle));
+                assert!((hub.center().z-axle.center().z).abs()<0.00001);
+            }
+        }
+        for _ in 0..2 {
+            let cheek = part(SEATED);
+            let seat = part(SEATED);
+            let cap = part(SEATED);
+            let pivot = part(turn_count(6,TRUNNION));
+            for (base,block) in [(bed,cheek),(cheek,seat),(seat,cap)] {
+                for corner in block.faces()[4] { assert!(base.contains(*corner)); }
+            }
+            assert!(pivot.overlaps(&seat) && pivot.overlaps(&cap));
+            let p = pivot.center()-back;
+            assert!((p.z-p.y*direction.z/direction.y).abs()<0.00001);
+        }
+        assert_eq!(at,GUN-24);
+    }
 }
 
 #[test]
@@ -249,6 +430,36 @@ fn bore(vertices: [[f32;14]], breech: Vec3, mouth: Vec3) {
 }
 
 #[test]
+fn the_lower_battery_is_backed_and_lined_on_both_sides() {
+    let lip = turn_count(12,LIP);
+    for base in LOWER {
+        for i in 0..PORTS {
+            let at = base+i*48;
+            let mut vertices = [[0.0;14];INSERT];
+            let mut mesh = Mesh { vertices:&mut vertices, cursor:0, material:7.0 };
+            insert(mut mesh,at);
+            assert_eq!(mesh.cursor,INSERT);
+            assert!(vertices.len()>=lip+9*6);
+            let root = (point(at)+point(at+24))*0.5;
+            let mut wall = [false;4];
+            let mut backing = false;
+            for face in vertices[lip..].chunks_exact(3) {
+                let [a,b,c] = face else { unreachable!() };
+                let n = (position(b)-position(a)).cross(position(c)-position(a));
+                assert!(n.dot(Vec3::new(a[3] as f64,a[4] as f64,a[5] as f64))>0.0001);
+                let p = position(a)-root;
+                if p.y.abs()<0.01 && n.y*root.y>0.0 { backing=true; }
+                for (present,axis) in wall.iter_mut().zip([X,-X,Z,-Z]) {
+                    if n.dot(axis)>0.02 && p.dot(axis) < -0.28 { *present=true; }
+                }
+            }
+            assert_eq!(wall,[true;4]);
+            assert!(backing);
+        }
+    }
+}
+
+#[test]
 fn lower_guns_keep_the_original_axis_and_gain_a_recessed_bore() {
     for base in LOWER {
         for i in 0..PORTS {
@@ -260,7 +471,7 @@ fn lower_guns_keep_the_original_axis_and_gain_a_recessed_bore() {
             let breech = (point(at+6)+point(at+30))*0.5;
             let mouth = (point(at+8)+point(at+32))*0.5;
             assert!((mouth.z-1.33).abs()<0.00001);
-            bore(&vertices,breech,mouth);
+            bore(&vertices[..turn_count(12,LIP)],breech,mouth);
         }
     }
 }

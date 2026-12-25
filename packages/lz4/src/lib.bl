@@ -327,30 +327,30 @@ fn compress_block_into_cursor<A: Allocator>(
     }
 
     let mut anchor: usize = 0;
-    let mut ip: usize = 1;
-    let mut op: usize = 0;
+    let mut input_pos: usize = 1;
+    let mut bytes_written: usize = 0;
 
-    while ip <= mf_limit {
+    while input_pos <= mf_limit {
         let mut cand: usize = 0;
         let mut found = false;
         let mut search_match_nb: usize = 1usize << ACCEL_SHIFT;
 
-        while ip <= mf_limit {
-            let Some(cur_seq) = read_u32_le_fast(input, ip) else {
+        while input_pos <= mf_limit {
+            let Some(cur_seq) = read_u32_le_fast(input, input_pos) else {
                 break;
             };
             let h = match_hash(cur_seq, HASH_PRIME);
             let prev = match table.get_mut(h) {
                 Some(slot) => {
                     let prev_u32 = *slot;
-                    *slot = u32::try_from(ip).unwrap_or(0);
+                    *slot = u32::try_from(input_pos).unwrap_or(0);
                     usize::try_from(prev_u32).unwrap_or(0)
                 }
                 None => break,
             };
 
-            if prev < ip
-                && ip - prev <= MAX_DISTANCE
+            if prev < input_pos
+                && input_pos - prev <= MAX_DISTANCE
                 && read_u32_le_fast(input, prev) == Some(cur_seq)
             {
                 cand = prev;
@@ -360,7 +360,7 @@ fn compress_block_into_cursor<A: Allocator>(
 
             let step = search_match_nb >> ACCEL_SHIFT;
             search_match_nb = search_match_nb.saturating_add(1);
-            ip = ip.saturating_add(step);
+            input_pos = input_pos.saturating_add(step);
         }
 
         if !found {
@@ -369,32 +369,32 @@ fn compress_block_into_cursor<A: Allocator>(
 
         // Extend match backwards into pending literals while preserving distance.
         let mut match_len = MINMATCH;
-        while ip > anchor && cand > 0 && input.get(ip - 1) == input.get(cand - 1) {
-            ip -= 1;
+        while input_pos > anchor && cand > 0 && input.get(input_pos - 1) == input.get(cand - 1) {
+            input_pos -= 1;
             cand -= 1;
             match_len += 1;
         }
 
-        let max_extra = match_limit.saturating_sub(ip + match_len);
+        let max_extra = match_limit.saturating_sub(input_pos + match_len);
         if max_extra > 0 {
             if let (Some(a), Some(b)) = (
                 input.get(cand + match_len..cand + match_len + max_extra),
-                input.get(ip + match_len..match_limit),
+                input.get(input_pos + match_len..match_limit),
             ) {
                 match_len += count_match(a, b);
             }
         }
 
-        let lit_len = ip - anchor;
-        let offset = ip - cand;
+        let lit_len = input_pos - anchor;
+        let offset = input_pos - cand;
         let offset_u16 = u16::try_from(offset).map_err(|_| Lz4Error::InvalidOffset {
             offset,
-            available: ip,
+            available: input_pos,
         })?;
         let ml_code = match_len - MINMATCH;
 
         let seq_bytes = 1 + extra_len_bytes(lit_len) + lit_len + 2 + extra_len_bytes(ml_code);
-        if op.saturating_add(seq_bytes) > limit_bytes {
+        if bytes_written.saturating_add(seq_bytes) > limit_bytes {
             return Ok(false);
         }
 
@@ -406,7 +406,7 @@ fn compress_block_into_cursor<A: Allocator>(
             write_extra_len(cur, lit_len - 15)?;
         }
         if lit_len > 0 {
-            cur.try_write_slice(input.get(anchor..ip).ok_or(Lz4Error::Truncated)?)?;
+            cur.try_write_slice(input.get(anchor..input_pos).ok_or(Lz4Error::Truncated)?)?;
         }
 
         cur.try_write_slice(&offset_u16.to_le_bytes())?;
@@ -414,15 +414,15 @@ fn compress_block_into_cursor<A: Allocator>(
         if ml_code >= 15 {
             write_extra_len(cur, ml_code - 15)?;
         }
-        op += seq_bytes;
+        bytes_written += seq_bytes;
 
-        ip += match_len;
-        anchor = ip;
-        if ip > mf_limit {
+        input_pos += match_len;
+        anchor = input_pos;
+        if input_pos > mf_limit {
             break;
         }
 
-        if let Some(prev_idx) = ip.checked_sub(2) {
+        if let Some(prev_idx) = input_pos.checked_sub(2) {
             if let Some(prev_seq) = read_u32_le_fast(input, prev_idx) {
                 if let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME)) {
                     *slot = u32::try_from(prev_idx).unwrap_or(0);
@@ -433,7 +433,7 @@ fn compress_block_into_cursor<A: Allocator>(
 
     let tail_len = input.len() - anchor;
     let tail_bytes = 1 + extra_len_bytes(tail_len) + tail_len;
-    if op.saturating_add(tail_bytes) > limit_bytes {
+    if bytes_written.saturating_add(tail_bytes) > limit_bytes {
         return Ok(false);
     }
 

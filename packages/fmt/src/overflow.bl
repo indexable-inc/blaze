@@ -302,6 +302,25 @@ impl<'a> OverflowableItem<'a> {
         }
     }
 
+    /// `..EMPTY` at the end of `Group(tree: true, ..EMPTY)`, after which no comma may stand.
+    fn is_rest(&self) -> bool {
+        matches!(self, OverflowableItem::Expr(expr) if matches!(expr.kind, ast::ExprKind::Range(None, ..)))
+    }
+
+    /// `(0, 1, -1)`: a table of them fills its lines, as a table of numbers does.
+    fn is_point(&self) -> bool {
+        let OverflowableItem::Expr(expr) = self else { return false };
+        let (ast::ExprKind::Tup(parts) | ast::ExprKind::Array(parts)) = &expr.kind else { return false };
+        parts.iter().all(|part| {
+            let value = match &part.kind {
+                ast::ExprKind::Unary(_, value) => value,
+                _ => part,
+            };
+            matches!(&value.kind, ast::ExprKind::Lit(lit)
+                if matches!(lit.kind, ast::token::LitKind::Integer | ast::token::LitKind::Float))
+        })
+    }
+
     pub(crate) fn is_simple(&self) -> bool {
         match self {
             OverflowableItem::Expr(expr) => is_simple_expr(expr),
@@ -608,7 +627,7 @@ impl<'a> Context<'a> {
                     E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..)
                     | E::Tup(..) | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..)
                     | E::Cast(..) | E::Type(..) | E::Let(..) | E::Block(..) | E::Gen(..)
-                    | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+                    | E::Await(..) | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..)
                     | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
                     | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
                     | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
@@ -774,11 +793,17 @@ impl<'a> Context<'a> {
                             {
                                 tactic = DefinitiveListTactic::SpecialMacro(num_args_before);
                             }
-                        } else if is_every_expr_simple(&self.items)
+                        } else if (is_every_expr_simple(&self.items)
                             && no_long_items(
                                 list_items,
                                 self.context.config.short_array_element_width_threshold(),
-                            )
+                            ))
+                            || (self.context.config.is_blaze()
+                                && self.items.len() > MAX_ROWS
+                                && !list_items.iter().any(ListItem::has_comment)
+                                && no_long_items(list_items, MAX_PACKED_WIDTH)
+                                && (is_every_expr_simple(&self.items)
+                                    || self.items.iter().all(OverflowableItem::is_point)))
                         {
                             tactic = DefinitiveListTactic::Mixed;
                         }
@@ -816,7 +841,9 @@ impl<'a> Context<'a> {
         let tactic = self.try_overflow_last_item(&mut list_items);
         let trailing_separator = if let Some(tactic) = self.force_separator_tactic {
             tactic
-        } else if !self.context.use_block_indent() {
+        } else if !self.context.use_block_indent()
+            || (self.context.config.is_blaze() && self.items.last().is_some_and(OverflowableItem::is_rest))
+        {
             SeparatorTactic::Never
         } else {
             self.context.config.trailing_comma()
@@ -966,6 +993,12 @@ fn shape_from_indent_style(
         ..shape
     }
 }
+
+/// Up to this many values can be the rows of a matrix, one on each line. A longer list fills its lines.
+const MAX_ROWS: usize = 8;
+
+/// The widest literal, name or group of numbers of which several stand on a line.
+const MAX_PACKED_WIDTH: usize = 24;
 
 fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) -> bool {
     list.iter()

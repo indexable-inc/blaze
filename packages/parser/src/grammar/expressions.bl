@@ -7,11 +7,12 @@ use super::{
     patterns, types, uniq,
 };
 use crate::SyntaxKind::{
-    AMP, AMP2, AMPEQ, ARG_LIST, AS_KW, AT, AWAIT_EXPR, AWAIT_KW, BANG, BIN_EXPR, CALL_EXPR, CARET,
+    AMP, AMP2, AMPEQ, ARG_LIST, ASYNC_KW, AS_KW, AT, AWAIT_EXPR, AWAIT_KW, BANG, BIN_EXPR, CALL_EXPR, CARET,
     CARETEQ, CAST_EXPR, COLON, COLON2, COMMA, CONST_KW, CRATE_KW, DOT, DOT2, DOT2EQ, DO_EXPR, DO_KW,
-    ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, GHOST_KW, GTEQ, IDENT,
+    ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, FN_KW, GHOST_KW, GTEQ, IDENT,
     INDEX_EXPR, INT_NUMBER, IS_KW, LET_ELSE, LET_EXPR, LET_KW, LET_STMT, LTEQ, L_ANGLE, L_BRACK,
-    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MUT_KW,
+    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MOVE_KW, MUT_KW,
+    NAME_REF, WHERE_KW,
     NEQ, OUT_KW, PATH_EXPR, PERCENT, PERCENTEQ, PIPE, PIPE2, PIPEEQ, PLUS, PLUSEQ, POUND,
     PREFIX_EXPR, QUESTION, RANGE_EXPR, RAW_KW, RECORD_EXPR, RECORD_EXPR_FIELD,
     RECORD_EXPR_FIELD_LIST, REF_EXPR, REGION_KW, REGION_STMT, R_ANGLE, R_BRACK, R_CURLY, R_PAREN,
@@ -60,6 +61,12 @@ pub(super) fn match_arm_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<(Complete
 pub(super) fn expr_no_struct<S: Sink>(p: &mut Parser<'_, S>) {
     let r = Restrictions { forbid_structs: true, ..Restrictions::EXPR };
     expr_bp(p, None, r, 1);
+}
+
+/// The value of a variant whose list goes on after a `|`: only operators that bind tighter.
+pub(super) fn expr_before_bar<S: Sink>(p: &mut Parser<'_, S>) {
+    const ABOVE_BAR: u8 = 9;
+    expr_bp(p, None, Restrictions::EXPR, ABOVE_BAR);
 }
 
 /// In a generic argument, group comparisons and shifts starting with `>` in parentheses.
@@ -418,26 +425,26 @@ fn expr_bp<S: Sink>(
 }
 
 fn expr_bp_here<S: Sink>(
-    p: &mut Parser<'_, S>,
-    m: Option<Marker>,
-    r: Restrictions,
-    bp: u8,
+    parser: &mut Parser<'_, S>,
+    marker: Option<Marker>,
+    restrictions: Restrictions,
+    min_precedence: u8,
 ) -> Option<(CompletedMarker, BlockLike)> {
-    let m = m.unwrap_or_else(|| {
-        let m = p.start();
-        attributes::outer_attrs(p);
-        m
+    let marker = marker.unwrap_or_else(|| {
+        let marker = parser.start();
+        attributes::outer_attrs(parser);
+        marker
     });
 
-    if !p.at_ts(EXPR_FIRST) {
-        p.err_recover("expected expression", atom::EXPR_RECOVERY_SET);
-        m.abandon(p);
+    if !parser.at_ts(EXPR_FIRST) && !at_mark(parser) {
+        parser.err_recover("expected expression", atom::EXPR_RECOVERY_SET);
+        marker.abandon(parser);
         return None;
     }
-    let (mut lhs, mut blocklike) = match lhs(p, r) {
+    let (mut lhs, mut blocklike) = match lhs(parser, restrictions) {
         Some((lhs, blocklike)) => {
-            let lhs = lhs.extend_to(p, m);
-            if r.ends_stmt(lhs.kind(), blocklike) {
+            let lhs = lhs.extend_to(parser, marker);
+            if restrictions.ends_stmt(lhs.kind(), blocklike) {
                 // test stmt_bin_expr_ambiguity
                 // fn f() {
                 //     let _ = {1} & 2;
@@ -448,39 +455,39 @@ fn expr_bp_here<S: Sink>(
             (lhs, blocklike)
         }
         None => {
-            m.abandon(p);
+            marker.abandon(parser);
             return None;
         }
     };
 
     loop {
-        if p.at_fragment_start() || (r.forbid_gt && p.at(R_ANGLE)) {
+        if parser.at_fragment_start() || (restrictions.forbid_gt && parser.at(R_ANGLE)) {
             break;
         }
         // Like a comparison, but the right operand is a pattern. Its single
         // bars belong to the pattern, while a joint `||` continues this loop.
-        if bp <= 6 && p.at_contextual_kw(IS_KW) && p.blaze_enabled_at(0) {
-            let m = lhs.precede(p);
-            p.bump_remap(IS_KW);
-            patterns::is_pattern(p, r.forbid_structs);
-            lhs = m.complete(p, LET_EXPR);
+        if min_precedence <= 6 && parser.at_contextual_kw(IS_KW) && parser.blaze_enabled_at(0) {
+            let marker = lhs.precede(parser);
+            parser.bump_remap(IS_KW);
+            patterns::is_pattern(parser, restrictions.forbid_structs);
+            lhs = marker.complete(parser, LET_EXPR);
             blocklike = BlockLike::NotBlock;
             continue;
         }
-        let is_range = p.at(DOT2) || p.at(DOT2EQ);
-        let (op_bp, op, associativity) = current_op(p);
-        if op_bp < bp {
+        let is_range = parser.at(DOT2) || parser.at(DOT2EQ);
+        let (op_bp, op, associativity) = current_op(parser);
+        if op_bp < min_precedence {
             break;
         }
         // test as_precedence
         // fn f() { let _ = &1 as *const i32; }
-        if p.at(AS_KW) {
-            lhs = cast_expr(p, lhs);
+        if parser.at(AS_KW) {
+            lhs = cast_expr(parser, lhs);
             blocklike = BlockLike::NotBlock;
             continue;
         }
-        let m = lhs.precede(p);
-        p.bump(op);
+        let marker = lhs.precede(parser);
+        parser.bump(op);
         blocklike = BlockLike::NotBlock;
 
         if is_range {
@@ -496,13 +503,13 @@ fn expr_bp_here<S: Sink>(
             //     || 1.. .method();
             //     || 1.. .field;
             // }
-            let has_access_after = p.at(DOT) && p.nth_at(1, SyntaxKind::IDENT);
-            let struct_forbidden = r.forbid_structs && p.at(L_CURLY);
+            let has_access_after = parser.at(DOT) && parser.nth_at(1, SyntaxKind::IDENT);
+            let struct_forbidden = restrictions.forbid_structs && parser.at(L_CURLY);
             let has_trailing_expression =
-                p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden;
+                parser.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden;
             if !has_trailing_expression {
                 // no RHS
-                lhs = m.complete(p, RANGE_EXPR);
+                lhs = marker.complete(parser, RANGE_EXPR);
                 break;
             }
         }
@@ -514,8 +521,8 @@ fn expr_bp_here<S: Sink>(
 
         // test binop_resets_statementness
         // fn f() { v = {1}&2; }
-        expr_bp(p, None, Restrictions { prefer_stmt: false, ..r }, op_bp);
-        lhs = m.complete(p, if is_range { RANGE_EXPR } else { BIN_EXPR });
+        expr_bp(parser, None, Restrictions { prefer_stmt: false, ..restrictions }, op_bp);
+        lhs = marker.complete(parser, if is_range { RANGE_EXPR } else { BIN_EXPR });
     }
     Some((lhs, blocklike))
 }
@@ -524,7 +531,7 @@ const LHS_FIRST: TokenSet =
     atom::ATOM_EXPR_FIRST.union(TokenSet::new(&[AMP, STAR, BANG, DOT, MINUS, UNDERSCORE, POUND]));
 
 fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMarker, BlockLike)> {
-    let m;
+    let open_node;
     let kind = if p.at(AMP) {
         // test ref_expr
         // fn foo() {
@@ -538,7 +545,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         //     let _ = &raw const foo;
         //     let _ = &raw foo;
         // }
-        m = p.start();
+        open_node = p.start();
         p.bump(AMP);
         if p.at_contextual_kw(RAW_KW) {
             if [MUT_KW, CONST_KW].contains(&p.nth(1)) {
@@ -561,6 +568,11 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
             }
         }
         REF_EXPR
+    } else if at_mark(p) {
+        open_node = p.start();
+        p.bump_any();
+        p.eat(MUT_KW);
+        PREFIX_EXPR
     } else if matches!(p.current(), STAR | BANG | MINUS) {
         // test unary_expr
         // fn foo() {
@@ -568,7 +580,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         //     !!true;
         //     --1;
         // }
-        m = p.start();
+        open_node = p.start();
         p.bump_any();
         PREFIX_EXPR
     } else {
@@ -577,7 +589,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         // A single dot followed by a brace reaches atom_expr as a record opener.
         for op in [DOT2EQ, DOT2] {
             if p.at(op) {
-                m = p.start();
+                open_node = p.start();
                 p.bump(op);
 
                 // test closure_range_method_call
@@ -591,7 +603,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
                 if p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden {
                     expr_bp(p, None, r, 2);
                 }
-                let cm = m.complete(p, RANGE_EXPR);
+                let cm = open_node.complete(p, RANGE_EXPR);
                 return Some((cm, BlockLike::NotBlock));
             }
         }
@@ -608,7 +620,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
     };
     // parse the interior of the unary expression
     expr_bp(p, None, r, 255);
-    let cm = m.complete(p, kind);
+    let cm = open_node.complete(p, kind);
     Some((cm, BlockLike::NotBlock))
 }
 
@@ -668,6 +680,13 @@ fn postfix_dot_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> (CompletedMark
         || p.at(L_PAREN)
     {
         method_call_expr(p, m)
+    } else if p.at(WHERE_KW) && p.nth_at(1, L_PAREN) && p.blaze_enabled_at(0) {
+        // `rows.where(..)`: after a dot no clause can start.
+        let name = p.start();
+        p.bump_remap(IDENT);
+        name.complete(p, NAME_REF);
+        arg_list(p);
+        m.complete(p, METHOD_CALL_EXPR)
     } else if p.eat(L_BRACK) {
         // Reflected field `x.[f]` (blaze_comptime).
         expr(p);
@@ -849,17 +868,7 @@ fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
         EXPR_FIRST,
         |p| {
             if p.blaze_comptime_enabled() && at_named_arg(p) {
-                let field = p.start();
-                attributes::outer_attrs(p);
-                name_ref(p);
-                // Malformed attribute recovery can leave us short of the predicted colon.
-                if p.at(COLON) {
-                    p.bump(COLON);
-                    expr(p);
-                } else {
-                    p.error("expected `:`");
-                }
-                field.complete(p, RECORD_EXPR_FIELD);
+                labelled_expr(p);
                 true
             } else {
                 expr(p).is_some()
@@ -867,6 +876,32 @@ fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
         },
     );
     m.complete(p, ARG_LIST);
+}
+
+/// `name: value`, or `name:` alone where the value has the name of its label.
+fn labelled_expr<S: Sink>(p: &mut Parser<'_, S>) {
+    let field = p.start();
+    attributes::outer_attrs(p);
+    name_ref(p);
+    if !p.at(COLON) {
+        p.error("expected `:`");
+    } else {
+        p.bump(COLON);
+        if !(p.blaze_enabled_at(0) && matches!(p.current(), COMMA | R_PAREN)) {
+            expr(p);
+        }
+    }
+    field.complete(p, RECORD_EXPR_FIELD);
+}
+
+/// Whether a value is marked where it is used: `f(mut x)` lets the call change it and `f(move x)`
+/// takes it. A closure has its own `move`.
+fn at_mark<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.blaze_enabled_at(0)
+        && (p.at(MUT_KW)
+            || (p.at(MOVE_KW)
+                && !matches!(p.nth(1), PIPE | ASYNC_KW | FN_KW)
+                && (p.nth_at(1, MUT_KW) || EXPR_FIRST.contains(p.nth(1)))))
 }
 
 // test path_expr

@@ -1712,7 +1712,10 @@ fn format_cfg_select(
                     nested_shape,
                     false,
                     arm.arrow.span,
-                    last_arm.is_some_and(|la| la == arm),
+                    crate::matches::ArmEnd {
+                        is_last: last_arm.is_some_and(|la| la == arm),
+                        after_block: context.config.match_block_trailing_comma(),
+                    },
                 ),
             }
         },

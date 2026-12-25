@@ -3961,7 +3961,7 @@ static CAP_EMPTY_THIN_STR: CapThinPrefix = CapThinPrefix {
 
 #[inline(always)]
 const fn thin_data_offset<H, T>() -> usize {
-    crate::arc::header_offset(size_of::<CapThinHeader<H>>(), align_of::<T>())
+    crate::counted::header_offset(size_of::<CapThinHeader<H>>(), align_of::<T>())
 }
 
 /// Zero-stored-allocator single-word atomically reference-counted header `H` + inline `[T]` slice

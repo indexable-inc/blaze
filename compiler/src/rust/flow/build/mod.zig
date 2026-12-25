@@ -1470,361 +1470,484 @@ const Builder = struct {
         try s.dispatch(i, d, .{ .start = at, .len = 1 });
     }
 
-    fn make(s: *Builder, e: E, d: P) anyerror!void {
-        const i = @backingInt(e);
-        const o = s.h.expr_origins[i];
-        const t = s.t.expr_ty[i];
-        const r = s.t.resolution[i];
-        const mark = s.active.items.len;
-        if (r == .item) if (s.facts.literals.get(i)) |call| return s.converted(i, d, call);
-        if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
-        switch (s.h.exprs[i]) {
-            .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
+    fn make(builder: *Builder, expression: E, destination: P) anyerror!void {
+        const expr_index = @backingInt(expression);
+        const expr_origin = builder.h.expr_origins[expr_index];
+        const expr_type = builder.t.expr_ty[expr_index];
+        const resolved = builder.t.resolution[expr_index];
+        const mark = builder.active.items.len;
+        if (resolved == .item) {
+            if (builder.facts.literals.get(expr_index)) |call| return builder.converted(expr_index, destination, call);
+        }
+        if (builder.facts.constructors.count() != 0 and try nominal.construct(builder, expr_index, destination)) return;
+        switch (builder.h.exprs[expr_index]) {
+            .lit => |v| try builder.assign(destination, .{ .use = try builder.literal(expr_type, v) }, expr_origin),
             .path, .local, .field, .downcast, .index => {
-                if (s.named(i)) |c| return s.assign(d, .{ .use = .{ .constant = c } }, o);
-                if (r == .const_param) {
-                    return s.assign(
-                        d,
-                        .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } },
-                        o,
+                if (builder.named(expr_index)) |c| {
+                    return builder.assign(destination, .{ .use = .{ .constant = c } }, expr_origin);
+                }
+                if (resolved == .const_param) {
+                    return builder.assign(
+                        destination,
+                        .{ .use = .{ .constant = .{ .ty = expr_type, .value = .{ .term = resolved.const_param } } } },
+                        expr_origin,
                     );
                 }
-                if (r == .item and s.ts.tag(t) == .fn_def) {
-                    return s.assign(
-                        d,
-                        .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } } },
-                        o,
+                if (resolved == .item and builder.ts.tag(expr_type) == .fn_def) {
+                    return builder.assign(
+                        destination,
+                        .{ .use = .{ .constant = .{
+                            .ty = expr_type,
+                            .value = .zero_sized,
+                            .written = builder.annotations.of(expr_index),
+                        } } },
+                        expr_origin,
                     );
                 }
-                try s.readInto(e, t, d, o);
+                try builder.readInto(expression, expr_type, destination, expr_origin);
             },
-            .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
+            .const_block => |def| try builder.assign(
+                destination,
+                .{ .use = builder.inlineConstant(expr_type, def) },
+                expr_origin,
+            ),
             .borrow => |b| {
-                if (adjust.shared(s, b.value)) |def| {
-                    if (b.mutability == .mut and s.facts.statics.get(def).?.mutability != .mut) {
+                if (adjust.shared(builder, b.value)) |def| {
+                    if (b.mutability == .mut and builder.facts.statics.get(def).?.mutability != .mut) {
                         return error.GapImmutableStaticBorrow;
                     }
-                    return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
+                    return builder.assign(
+                        destination,
+                        .{ .use = .{ .constant = .{ .ty = expr_type, .value = .{ .static = def } } } },
+                        expr_origin,
+                    );
                 }
-                if (try s.promotions.borrow(s, b, t, d, o)) return;
-                const p = try adjust.borrowed(s, b.value);
-                try adjust.borrow(s, b, p, d, o);
+                if (try builder.promotions.borrow(builder, b, expr_type, destination, expr_origin)) return;
+                const accessed_place = try adjust.borrowed(builder, b.value);
+                try adjust.borrow(builder, b, accessed_place, destination, expr_origin);
             },
-            .unary => |u| {
-                if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
-                if (r != .builtin and u.op != .deref) return error.GapOverloadedUnary;
-                switch (u.op) {
-                    .deref => try s.readInto(e, t, d, o),
+            .unary => |unary_expr| {
+                if (resolved == .item and unary_expr.op != .deref) {
+                    return builder.dispatch(
+                        expr_index,
+                        destination,
+                        try nominal.arguments(builder, &.{unary_expr.value}),
+                    );
+                }
+                if (resolved != .builtin and unary_expr.op != .deref) return error.GapOverloadedUnary;
+                switch (unary_expr.op) {
+                    .deref => try builder.readInto(expression, expr_type, destination, expr_origin),
                     .neg => {
-                        const n = s.h.exprs[@backingInt(u.value)];
+                        const n = builder.h.exprs[@backingInt(unary_expr.value)];
                         if (n == .lit and n.lit == .int) {
-                            return s.assign(
-                                d,
-                                .{ .use = try s.integer(
-                                    t,
-                                    if (numbers.integer(s.ts, t)) |k|
+                            return builder.assign(
+                                destination,
+                                .{ .use = try builder.integer(
+                                    expr_type,
+                                    if (numbers.integer(builder.ts, expr_type)) |k|
                                         k.stored(n.lit.int.value, true)
                                     else
                                         0 -% n.lit.int.value,
                                 ) },
-                                o,
+                                expr_origin,
                             );
                         }
-                        try math.neg(s, o, d, t, try s.operand(u.value));
+                        try math.neg(
+                            builder,
+                            expr_origin,
+                            destination,
+                            expr_type,
+                            try builder.operand(unary_expr.value),
+                        );
                     },
-                    .not => try s.assign(d, .{ .unary = .{ .op = .not, .value = try s.operand(u.value) } }, o),
+                    .not => try builder.assign(
+                        destination,
+                        .{ .unary = .{ .op = .not, .value = try builder.operand(unary_expr.value) } },
+                        expr_origin,
+                    ),
                 }
             },
             .binary => |b| {
-                if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ b.lhs, b.rhs }));
-                if (r != .builtin) return error.GapOverloadedBinary;
+                if (resolved == .item) {
+                    return builder.dispatch(
+                        expr_index,
+                        destination,
+                        try nominal.arguments(builder, &.{ b.lhs, b.rhs }),
+                    );
+                }
+                if (resolved != .builtin) return error.GapOverloadedBinary;
                 if (b.op == .and_ or b.op == .or_) {
-                    const rhs = try s.block();
-                    const join = try s.block();
-                    try s.alone(b.lhs, d);
-                    try s.branch(.{ .copy = d }, .bool, @intFromBool(b.op == .and_), rhs, join, o);
-                    s.start(rhs);
-                    try s.alone(b.rhs, d);
-                    s.finish(.{ .goto = join }, o);
-                    s.start(join);
+                    const rhs = try builder.block();
+                    const join = try builder.block();
+                    try builder.alone(b.lhs, destination);
+                    try builder.branch(
+                        .{ .copy = destination },
+                        .bool,
+                        @intFromBool(b.op == .and_),
+                        rhs,
+                        join,
+                        expr_origin,
+                    );
+                    builder.start(rhs);
+                    try builder.alone(b.rhs, destination);
+                    builder.finish(.{ .goto = join }, expr_origin);
+                    builder.start(join);
                 } else {
-                    const lhs = try s.operand(b.lhs);
-                    try math.binary(s, o, d, b.op, s.result(b.lhs), lhs, try s.operand(b.rhs));
+                    const lhs = try builder.operand(b.lhs);
+                    try math.binary(
+                        builder,
+                        expr_origin,
+                        destination,
+                        b.op,
+                        builder.result(b.lhs),
+                        lhs,
+                        try builder.operand(b.rhs),
+                    );
                 }
             },
             .assign => |v| {
-                const rhs = try s.queued(v.rhs);
-                const lhs = try s.place(v.lhs);
-                if (lhs.path.len == 0 and s.teardowns.contains(lhs.local)) {
-                    try s.destroy(lhs.local, s.active.items.len, o);
-                } else if (lhs.path.len == 0 and s.drops(lhs.local) or s.facts.behavior.get(s.result(v.lhs)) == .drop) {
-                    const next = try s.block();
-                    const failed = try s.block();
-                    s.finish(.{ .drop = .{ .place = lhs, .target = next, .unwind = .{ .cleanup = failed } } }, o);
+                const rhs = try builder.queued(v.rhs);
+                const lhs = try builder.place(v.lhs);
+                if (lhs.path.len == 0 and builder.teardowns.contains(lhs.local)) {
+                    try builder.destroy(lhs.local, builder.active.items.len, expr_origin);
+                } else if (lhs.path.len == 0 and builder.drops(lhs.local) or
+                    builder.facts.behavior.get(builder.result(v.lhs)) == .drop)
+                {
+                    const next = try builder.block();
+                    const failed = try builder.block();
+                    builder.finish(
+                        .{ .drop = .{ .place = lhs, .target = next, .unwind = .{ .cleanup = failed } } },
+                        expr_origin,
+                    );
                     // The place may be reached again after the panic, so it gets its new value there too.
-                    s.start(failed);
-                    try s.assign(lhs, .{ .use = rhs }, o);
-                    s.finish(switch (s.unwind(s.active.items.len)) {
+                    builder.start(failed);
+                    try builder.assign(lhs, .{ .use = rhs }, expr_origin);
+                    builder.finish(switch (builder.unwind(builder.active.items.len)) {
                         .cleanup => |to| .{ .goto = to },
                         .resume_, .terminate, .unreachable_ => .unwind_resume,
-                    }, o);
-                    s.blocks.items[@backingInt(failed)].cleanup = true;
-                    s.start(next);
+                    }, expr_origin);
+                    builder.blocks.items[@backingInt(failed)].cleanup = true;
+                    builder.start(next);
                 }
-                try s.assign(lhs, .{ .use = rhs }, o);
-                try s.assign(d, .{ .use = unit }, o);
+                try builder.assign(lhs, .{ .use = rhs }, expr_origin);
+                try builder.assign(destination, .{ .use = unit }, expr_origin);
             },
             .assign_op => |v| {
-                if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ v.lhs, v.rhs }));
-                if (r != .builtin) return error.GapOverloadedAssignment;
-                const rhs = try s.operand(v.rhs);
-                const p = try s.place(v.lhs);
-                try math.binary(s, o, p, v.op, s.result(v.lhs), .{ .copy = p }, rhs);
-                try s.assign(d, .{ .use = unit }, o);
+                if (resolved == .item) {
+                    return builder.dispatch(
+                        expr_index,
+                        destination,
+                        try nominal.arguments(builder, &.{ v.lhs, v.rhs }),
+                    );
+                }
+                if (resolved != .builtin) return error.GapOverloadedAssignment;
+                const rhs = try builder.operand(v.rhs);
+                const accessed_place = try builder.place(v.lhs);
+                try math.binary(
+                    builder,
+                    expr_origin,
+                    accessed_place,
+                    v.op,
+                    builder.result(v.lhs),
+                    .{ .copy = accessed_place },
+                    rhs,
+                );
+                try builder.assign(destination, .{ .use = unit }, expr_origin);
             },
             .call => |v| {
-                const callee, const args = switch (s.ts.tag(s.result(v.callee))) {
+                const callee, const args = switch (builder.ts.tag(builder.result(v.callee))) {
                     .fn_def, .fn_ptr => |tag| blk: {
                         // An item that stands for `F: FnOnce` is called through `call_once`: a
                         // `#[track_caller]` one reports that method and not this call.
-                        if (tag == .fn_def and r == .item and r.item.def != s.ts.get(s.result(v.callee)).fn_def.def)
-                            break :blk try nominal.indirect(s, v.callee, v.args, r, o);
-                        const callee = try s.operand(v.callee);
-                        break :blk .{ callee, try nominal.taking(s, e, v.args, null) };
+                        if (tag == .fn_def and
+                            resolved == .item and
+                            resolved.item.def != builder.ts.get(builder.result(v.callee)).fn_def.def)
+                            break :blk try nominal.indirect(builder, v.callee, v.args, resolved, expr_origin);
+                        const callee = try builder.operand(v.callee);
+                        break :blk .{ callee, try nominal.taking(builder, expression, v.args, null) };
                     },
-                    else => try nominal.indirect(s, v.callee, v.args, r, o),
+                    else => try nominal.indirect(builder, v.callee, v.args, resolved, expr_origin),
                 };
-                try s.invoke(callee, args, if (t == T.never) null else d, o);
+                try builder.invoke(callee, args, if (expr_type == T.never) null else destination, expr_origin);
             },
             .array, .tuple => |v| {
-                if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
-                const kind: g.Aggregate = if (s.ts.tag(t) == .array) .{ .array = s.ts.get(t).array.elem } else .tuple;
-                const fields = try nominal.operands(s, v, null);
-                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = fields } }, o);
-                try s.gave(s.operands.items[fields.start..][0..fields.len]);
+                if (expr_type == T.unit) return builder.assign(destination, .{ .use = unit }, expr_origin);
+                const kind: g.Aggregate = if (builder.ts.tag(expr_type) == .array)
+                    .{ .array = builder.ts.get(expr_type).array.elem }
+                else
+                    .tuple;
+                const fields = try nominal.operands(builder, v, null);
+                try builder.assign(destination, .{ .aggregate = .{ .kind = kind, .fields = fields } }, expr_origin);
+                try builder.gave(builder.operands.items[fields.start..][0..fields.len]);
             },
-            .match => try pattern.match(s, e, d),
-            .if_ => try pattern.conditional(s, e, d),
+            .match => try pattern.match(builder, expression, destination),
+            .if_ => try pattern.conditional(builder, expression, destination),
             .block => |v| {
                 // They run where the constant is borrowed.
-                const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
-                try adjust.outer(s, stmts, v.labelled);
-                var begin = s.active.items.len;
-                const exit = if (v.labelled) try s.block() else null;
-                if (exit) |x| try s.labels.append(s.a, .{ .of = e, .exit = x, .head = null, .dest = d, .mark = begin });
+                const stmts = if (builder.forever) &.{} else builder.h.list(v.stmts);
+                try adjust.outer(builder, stmts, v.labelled);
+                var begin = builder.active.items.len;
+                const exit = if (v.labelled) try builder.block() else null;
+                if (exit) |x| {
+                    try builder.labels.append(builder.a, .{
+                        .of = expression,
+                        .exit = x,
+                        .head = null,
+                        .dest = destination,
+                        .mark = begin,
+                    });
+                }
                 for (stmts) |st| switch (st) {
-                    .expr => |x| try s.discard(x.value),
+                    .expr => |x| try builder.discard(x.value),
                     .item => {},
                     .let => |l| {
-                        const at = s.h.pat_origins[@backingInt(l.pat)];
-                        if (adjust.super(s, l)) |init| {
-                            const base = s.active.items.len;
-                            const value = try adjust.taken(s, l.pat, init);
-                            if (!s.map.contains(s.h.pats[@backingInt(l.pat)].bind.local)) try s.declare(l.pat, at);
-                            try s.initialize(l.pat, value, at);
-                            if (s.active.items.len == base) continue;
+                        const at = builder.h.pat_origins[@backingInt(l.pat)];
+                        if (adjust.super(builder, l)) |init| {
+                            const base = builder.active.items.len;
+                            const value = try adjust.taken(builder, l.pat, init);
+                            if (!builder.map.contains(builder.h.pats[@backingInt(l.pat)].bind.local)) {
+                                try builder.declare(l.pat, at);
+                            }
+                            try builder.initialize(l.pat, value, at);
+                            if (builder.active.items.len == base) continue;
                             // The temporaries of the initializer belong to what the block is in.
                             if (base != begin or v.labelled) return error.GapSuperLet;
-                            begin = s.active.items.len;
+                            begin = builder.active.items.len;
                             continue;
                         }
-                        try s.letStatement(l, at);
+                        try builder.letStatement(l, at);
                     },
                 };
-                const tail = s.active.items.len;
+                const tail = builder.active.items.len;
                 // Each cell forms the tail block of its predecessor. Only the storage
                 // still active here can be used in the next cell.
-                if (s.cell == e) {
-                    for (s.active.items[begin..tail]) |l| try s.session.append(s.a, .{ .local = l });
-                    s.cell = v.tail.unwrap();
+                if (builder.cell == expression) {
+                    for (builder.active.items[begin..tail]) |l| try builder.session.append(builder.a, .{ .local = l });
+                    builder.cell = v.tail.unwrap();
                 }
-                const jumps = s.waits.items.len;
+                const jumps = builder.waits.items.len;
                 // Only written blocks let tail temporaries outlive their locals.
                 // A compiler-generated parameter scope ends the body first.
-                const legacy = !v.parameter_scope and s.h.longTemporaries(o);
-                const waits = legacy and s.anyDrops(s.active.items[begin..]);
-                if (waits) try s.tails.append(s.a, tail);
-                if (!legacy) s.root = v.tail.unwrap();
+                const legacy = !v.parameter_scope and builder.h.longTemporaries(expr_origin);
+                const waits = legacy and builder.anyDrops(builder.active.items[begin..]);
+                if (waits) try builder.tails.append(builder.a, tail);
+                if (!legacy) builder.root = v.tail.unwrap();
                 // A block that never ends has no value, whatever type it stands for.
-                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.bodyResult(i, v.tail, d, o);
-                if (waits) s.tails.items.len -= 1;
-                if (!legacy or s.active.items.len == tail) {
-                    try s.end(begin, o);
+                if (v.tail != .none or builder.t.expr_ty[expr_index] != T.never) {
+                    try builder.bodyResult(expr_index, v.tail, destination, expr_origin);
+                }
+                if (waits) builder.tails.items.len -= 1;
+                if (!legacy or builder.active.items.len == tail) {
+                    try builder.end(begin, expr_origin);
                 } else {
                     // Earlier editions keep tail temporaries in the enclosing statement.
-                    try s.outlive(begin, tail, jumps, o);
+                    try builder.outlive(begin, tail, jumps, expr_origin);
                 }
                 if (exit) |x| {
-                    s.finish(.{ .goto = x }, o);
-                    s.start(x);
-                    _ = s.labels.pop();
+                    builder.finish(.{ .goto = x }, expr_origin);
+                    builder.start(x);
+                    _ = builder.labels.pop();
                 }
             },
             .loop => |v| {
-                const head = try s.block();
-                const exit = try s.block();
-                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
-                s.finish(.{ .goto = head }, o);
-                s.start(head);
+                const head = try builder.block();
+                const exit = try builder.block();
+                try builder.labels.append(builder.a, .{
+                    .of = expression,
+                    .head = head,
+                    .exit = exit,
+                    .dest = destination,
+                    .mark = mark,
+                });
+                builder.finish(.{ .goto = head }, expr_origin);
+                builder.start(head);
                 // A loop without an end still ends the lifetimes around it, as if a round could panic.
-                const round = try s.block();
-                s.finish(.{ .false_unwind = .{ .real = round, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(round);
-                try s.discard(v.body);
-                s.finish(.{ .goto = head }, o);
-                s.start(exit);
-                _ = s.labels.pop();
+                const round = try builder.block();
+                builder.finish(
+                    .{ .false_unwind = .{ .real = round, .unwind = builder.unwind(builder.active.items.len) } },
+                    expr_origin,
+                );
+                builder.start(round);
+                try builder.discard(v.body);
+                builder.finish(.{ .goto = head }, expr_origin);
+                builder.start(exit);
+                _ = builder.labels.pop();
             },
             .break_ => |v| {
-                const l = s.label(v.label) orelse return error.InvalidBreak;
-                try s.optional(v.value, l.dest, o);
-                try s.leave(l.mark, .{ .goto = l.exit }, o);
-                s.start(try s.block());
+                const l = builder.label(v.label) orelse return error.InvalidBreak;
+                try builder.optional(v.value, l.dest, expr_origin);
+                try builder.leave(l.mark, .{ .goto = l.exit }, expr_origin);
+                builder.start(try builder.block());
             },
             .continue_ => |v| {
-                const l = s.label(v) orelse return error.InvalidContinue;
-                try s.leave(l.mark, .{ .goto = l.head orelse return error.InvalidContinue }, o);
-                s.start(try s.block());
+                const l = builder.label(v) orelse return error.InvalidContinue;
+                try builder.leave(l.mark, .{ .goto = l.head orelse return error.InvalidContinue }, expr_origin);
+                builder.start(try builder.block());
             },
             .return_ => |v| {
-                if (s.in_condition) return error.GapTailCall;
-                try s.bodyResult(i, v, .of(.ret), o);
-                if (s.post) |post| {
-                    try s.leave(
+                if (builder.in_condition) return error.GapTailCall;
+                try builder.bodyResult(expr_index, v, .of(.ret), expr_origin);
+                if (builder.post) |post| {
+                    try builder.leave(
                         post.mark,
-                        .{ .goto = if (s.h.succeeds(v)) post.target else post.past orelse post.target },
-                        o,
+                        .{ .goto = if (builder.h.succeeds(v)) post.target else post.past orelse post.target },
+                        expr_origin,
                     );
                 } else {
-                    try s.leave(0, .return_, o);
+                    try builder.leave(0, .return_, expr_origin);
                 }
-                s.start(try s.block());
+                builder.start(try builder.block());
             },
-            .closure => try closures.emit(s, i, t, d, o),
+            .closure => try closures.emit(builder, expr_index, expr_type, destination, expr_origin),
             .yield_, .suspend_ => {
-                const payload = if (s.h.exprs[i] == .yield_)
-                    if (s.h.exprs[i].yield_.unwrap()) |x| try s.operand(x) else unit
+                const payload = if (builder.h.exprs[expr_index] == .yield_)
+                    if (builder.h.exprs[expr_index].yield_.unwrap()) |x| try builder.operand(x) else unit
                 else
                     unit;
-                const next = try s.block();
-                const dropped: ?g.Block = if (s.anyDrops(s.active.items)) try s.block() else null;
-                s.finish(
+                const next = try builder.block();
+                const dropped: ?g.Block = if (builder.anyDrops(builder.active.items)) try builder.block() else null;
+                builder.finish(
                     .{ .yield = .{
                         .value = payload,
                         .resume_at = next,
-                        .resume_arg = if (s.context) |l| .of(l) else d,
+                        .resume_arg = if (builder.context) |l| .of(l) else destination,
                         .on_drop = dropped,
                     } },
-                    o,
+                    expr_origin,
                 );
                 if (dropped) |b| {
-                    s.start(b);
-                    try s.leave(0, .canceled, o);
+                    builder.start(b);
+                    try builder.leave(0, .canceled, expr_origin);
                 }
-                s.start(next);
-                if (s.context != null) try s.assign(d, .{ .use = unit }, o);
+                builder.start(next);
+                if (builder.context != null) try builder.assign(destination, .{ .use = unit }, expr_origin);
             },
             .cast => |v| {
-                try adjust.cast(s, v.value, d, t, o);
-                if (s.annotations.casts.get(e)) |index| if (s.claims) |list|
-                    try list.append(s.a, .{ .place = d, .ty = s.annotations.types.items[index], .origin = o })
+                try adjust.cast(builder, v.value, destination, expr_type, expr_origin);
+                if (builder.annotations.casts.get(expression)) |index| if (builder.claims) |list|
+                    try list.append(builder.a, .{
+                        .place = destination,
+                        .ty = builder.annotations.types.items[index],
+                        .origin = expr_origin,
+                    })
                 else
-                    try s.emit(
-                        .{ .ascribe = .{ .place = d, .to = .{ .annotation = index }, .variance = .covariant } },
-                        o,
+                    try builder.emit(
+                        .{ .ascribe = .{
+                            .place = destination,
+                            .to = .{ .annotation = index },
+                            .variance = .covariant,
+                        } },
+                        expr_origin,
                     );
             },
             .method => |v| {
-                if (r != .item) return error.GapMethod;
-                try s.dispatch(i, d, try nominal.taking(s, e, v.args, v.receiver));
+                if (resolved != .item) return error.GapMethod;
+                try builder.dispatch(
+                    expr_index,
+                    destination,
+                    try nominal.taking(builder, expression, v.args, v.receiver),
+                );
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
-            .repeat => |v| try s.repeat(v.value, t, d, o),
+            .repeat => |v| try builder.repeat(v.value, expr_type, destination, expr_origin),
             .assign_pat => return error.GapAssignmentPattern,
-            .become_ => |v| try s.tailCall(v, o),
-            .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
-            .format => try @import("format.zig").emit(s, i, d),
+            .become_ => |v| try builder.tailCall(v, expr_origin),
+            .asm_ => |v| try @import("assembly.zig").emit(builder, v, destination, expr_origin),
+            .format => try @import("format.zig").emit(builder, expr_index, destination),
             // The sum of one call for each field on the path.
             .offset_of => {
-                const steps = s.t.offsets[r.offset.start..][0..r.offset.len];
+                const steps = builder.t.offsets[resolved.offset.start..][0..resolved.offset.len];
                 if (steps.len == 0) return error.GapOffset;
-                const def = s.facts.offset_of orelse return error.GapOffset;
+                const def = builder.facts.offset_of orelse return error.GapOffset;
                 for (steps, 0..) |step, n| {
-                    const own = if (n == 0) d else try s.temp(t, o);
-                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-                    try s.operands.appendSlice(
-                        s.a,
-                        &.{ try s.integer(.prim(.u32), step.variant), try s.integer(.prim(.u32), step.field) },
+                    const own = if (n == 0) destination else try builder.temp(expr_type, expr_origin);
+                    const at = std.math.cast(u32, builder.operands.items.len) orelse return error.TooManyOperands;
+                    try builder.operands.appendSlice(
+                        builder.a,
+                        &.{
+                            try builder.integer(.prim(.u32), step.variant),
+                            try builder.integer(.prim(.u32), step.field),
+                        },
                     );
-                    const ft = try s.ts.make(.{ .fn_def = .{
+                    const ft = try builder.ts.make(.{ .fn_def = .{
                         .def = def,
-                        .args = try s.ts.list(&.{.of(.ty, step.ty)}),
+                        .args = try builder.ts.list(&.{.of(.ty, step.ty)}),
                     } });
-                    try s.invoke(
+                    try builder.invoke(
                         .{ .constant = .{ .ty = ft, .value = .zero_sized } },
                         .{ .start = at, .len = 2 },
                         own,
-                        o,
+                        expr_origin,
                     );
                     if (n != 0) {
-                        try s.assign(
-                            d,
-                            .{ .binary = .{ .op = .add, .lhs = .{ .copy = d }, .rhs = .{ .copy = own } } },
-                            o,
+                        try builder.assign(
+                            destination,
+                            .{ .binary = .{ .op = .add, .lhs = .{ .copy = destination }, .rhs = .{ .copy = own } } },
+                            expr_origin,
                         );
                     }
                 }
             },
-            .use_temp => |child| try s.into(child, d),
-            .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
-            .task_context => try @import("future.zig").context(s, d, t, o),
-            .zero_sized => try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o),
+            .use_temp => |child| try builder.into(child, destination),
+            .pin_mut => |child| try @import("future.zig").pinMut(builder, destination, expr_type, child, expr_origin),
+            .task_context => try @import("future.zig").context(builder, destination, expr_type, expr_origin),
+            .zero_sized => try builder.assign(
+                destination,
+                .{ .use = .{ .constant = .{ .ty = expr_type, .value = .zero_sized } } },
+                expr_origin,
+            ),
             .inline_for => |v| {
-                const key = s.t.pat_ty[@backingInt(v.pat)];
-                const subject = s.t.expr_ty[@backingInt(v.domain)];
-                const active = !v.from_value and s.ts.tag(subject) == .ref and s.ts.tag(key) == .param;
-                const payload = s.ts.tag(key) == .ref;
+                const key = builder.t.pat_ty[@backingInt(v.pat)];
+                const subject = builder.t.expr_ty[@backingInt(v.domain)];
+                const active = !v.from_value and builder.ts.tag(subject) == .ref and builder.ts.tag(key) == .param;
+                const payload = builder.ts.tag(key) == .ref;
                 // The borrow that the arm or the payload's members are parts of lasts as long as the loop.
                 const looked: P = if (active or payload) held: {
-                    const p = try s.temp(subject, o);
-                    try s.into(v.domain, p);
-                    break :held p;
+                    const accessed_place = try builder.temp(subject, expr_origin);
+                    try builder.into(v.domain, accessed_place);
+                    break :held accessed_place;
                 } else undefined;
-                if (!active and !payload and hir.reflection(s.h.exprs[@backingInt(v.domain)]) == null) {
-                    try s.discard(v.domain);
+                if (!active and !payload and hir.reflection(builder.h.exprs[@backingInt(v.domain)]) == null) {
+                    try builder.discard(v.domain);
                 }
-                if (active) try s.members.put(s.a, key, try s.project(looked, .deref));
-                const round_mark = s.active.items.len;
-                const done = try s.block();
-                const exit = try s.block();
-                const head = if (active) done else try s.block();
-                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = round_mark });
+                if (active) try builder.members.put(builder.a, key, try builder.project(looked, .deref));
+                const round_mark = builder.active.items.len;
+                const done = try builder.block();
+                const exit = try builder.block();
+                const head = if (active) done else try builder.block();
+                try builder.labels.append(builder.a, .{
+                    .of = expression,
+                    .head = head,
+                    .exit = exit,
+                    .dest = destination,
+                    .mark = round_mark,
+                });
                 // A value chooses exactly one arm. A query or payload can
                 // have zero or many members, so check both edges.
                 if (!active) {
-                    const round = try s.block();
-                    s.finish(.{ .goto = head }, o);
-                    s.start(head);
-                    s.finish(.{ .false_edge = .{ .real = done, .imaginary = round } }, o);
-                    s.start(round);
+                    const round = try builder.block();
+                    builder.finish(.{ .goto = head }, expr_origin);
+                    builder.start(head);
+                    builder.finish(.{ .false_edge = .{ .real = done, .imaginary = round } }, expr_origin);
+                    builder.start(round);
                 }
                 const value: g.Operand = if (payload)
-                    .{ .copy = try s.memberBorrow(try s.project(looked, .deref), key, o) }
+                    .{ .copy = try builder.memberBorrow(try builder.project(looked, .deref), key, expr_origin) }
                 else
                     .{ .constant = .{ .ty = key, .value = .zero_sized } };
-                try s.bind(v.pat, value, o);
-                try s.discard(v.body);
-                try s.end(round_mark, o);
-                s.finish(.{ .goto = head }, o);
-                s.start(done);
-                try s.assign(d, .{ .use = unit }, o);
-                s.finish(.{ .goto = exit }, o);
-                s.start(exit);
-                _ = s.labels.pop();
-                try s.end(mark, o);
+                try builder.bind(v.pat, value, expr_origin);
+                try builder.discard(v.body);
+                try builder.end(round_mark, expr_origin);
+                builder.finish(.{ .goto = head }, expr_origin);
+                builder.start(done);
+                try builder.assign(destination, .{ .use = unit }, expr_origin);
+                builder.finish(.{ .goto = exit }, expr_origin);
+                builder.start(exit);
+                _ = builder.labels.pop();
+                try builder.end(mark, expr_origin);
             },
-            .member => try s.readInto(e, t, d, o),
+            .member => try builder.readInto(expression, expr_type, destination, expr_origin),
             .err => return error.GapErrorExpression,
         }
     }

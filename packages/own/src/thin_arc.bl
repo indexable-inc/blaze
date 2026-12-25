@@ -107,7 +107,7 @@ static EMPTY_STR: HeaderPrefix = HeaderPrefix { strong: AtomicU32::new(u32::MAX)
 /// Independent of `len`; matches the offset returned by [`Layout::extend`] in [`block_layout`].
 #[inline(always)]
 const fn data_offset<H, T, A>() -> usize {
-    crate::arc::header_offset(size_of::<ThinArcHeader<H, A>>(), align_of::<T>())
+    crate::counted::header_offset(size_of::<ThinArcHeader<H, A>>(), align_of::<T>())
 }
 
 /// Computes the combined `(layout, data_offset, stored_len)` for either thin header followed by
@@ -119,7 +119,7 @@ pub(crate) fn block_layout<Header, T>(len: usize) -> Result<(Layout, usize, u32)
     let header_layout = Layout::new::<Header>();
     let slice_layout = Layout::array::<T>(len).map_err(|_| overflow)?;
     let (combined, offset) = header_layout.extend(slice_layout).map_err(|_| overflow)?;
-    debug_assert_eq!(offset, crate::arc::header_offset(header_layout.size(), align_of::<T>()));
+    debug_assert_eq!(offset, crate::counted::header_offset(header_layout.size(), align_of::<T>()));
     Ok((combined.pad_to_align(), offset, stored_len))
 }
 

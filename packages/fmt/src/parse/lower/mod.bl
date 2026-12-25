@@ -37,21 +37,16 @@ pub(super) fn unsupported_syntax(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::SPEC_CLAUSE
-            | SyntaxKind::USING_CLAUSE
             | SyntaxKind::IMPL_DELEGATE
             | SyntaxKind::MACHINE_DEF
             | SyntaxKind::REGION_STMT
             | SyntaxKind::DEFER_EXPR
             | SyntaxKind::ERRDEFER_EXPR
             | SyntaxKind::DO_EXPR
-            | SyntaxKind::WITH_EXPR
             | SyntaxKind::IN_REGION_TYPE
             | SyntaxKind::REFINED_TYPE
-            | SyntaxKind::UNION_TYPE
-            | SyntaxKind::RECORD_TYPE
             | SyntaxKind::REGEX_PAT
             | SyntaxKind::COMPTIME_KW
-            | SyntaxKind::INLINE_KW
             | SyntaxKind::SPEC_KW
             | SyntaxKind::PROOF_KW
             | SyntaxKind::GHOST_KW
@@ -203,6 +198,17 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn name_ref(&self, name: ra::NameRef<'_>) -> Ident {
         self.name_ident(name.syntax())
+    }
+
+    /// `name:` alone, a label whose value has the same name, as one word.
+    pub(crate) fn own_label(&self, name: ra::Node<'_>, field: ra::Node<'_>) -> Ident {
+        let name = self.name_ident(name);
+        let Some(colon) = field.child_token(SyntaxKind::COLON) else {
+            return name;
+        };
+        // alloc: the text of the label
+        let text = format!("{}:", name.name.as_str());
+        Ident::new(Symbol::intern(&text), name.span.to(self.tsp(colon)))
     }
 
     fn name_ident(&self, node: ra::Node<'_>) -> Ident {
@@ -592,7 +598,15 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn path_segment(&self, seg: ra::PathSegment<'_>) -> ast::PathSegment {
         let ident = match seg.name_ref() {
-            Some(name) => self.name_ref(name),
+            Some(name) => match seg.syntax().child_token(SyntaxKind::DOT) {
+                Some(dot) => {
+                    let name = self.name_ref(name);
+                    // alloc: the text of `.Name`, which is one word to the formatter
+                    let text = format!(".{}", name.name.as_str());
+                    Ident::new(Symbol::intern(&text), self.tsp(dot).to(name.span))
+                }
+                None => self.name_ref(name),
+            },
             None => {
                 let span = self.nsp(seg.syntax());
                 self.unsupported(span, "a path segment without a name");
@@ -756,7 +770,20 @@ impl<'a> Lower<'a> {
             self.unsupported(self.nsp(pat.syntax()), "a named return value");
         }
         match ret.and_then(|r| r.ty()) {
-            Some(ty) => ast::FnRetTy::Ty(self.ty(ty)),
+            Some(ty) => {
+                let ty = self.ty(ty);
+                let word = ret.and_then(|ret| ret.syntax().child_token(SyntaxKind::IDENT));
+                ast::FnRetTy::Ty(match word {
+                    Some(word) => {
+                        if word.text() != "yields" {
+                            self.unsupported(self.tsp(word), "a result without its `->`");
+                        }
+                        let span = self.tsp(word).to(ty.span);
+                        Box::new(ast::Ty { id: DUMMY_NODE_ID, kind: ast::TyKind::Yields(ty), span })
+                    }
+                    None => ty,
+                })
+            }
             None => {
                 if let Some(ret) = ret {
                     self.unsupported(
@@ -876,7 +903,21 @@ impl<'a> Lower<'a> {
                 lifetime: self.lifetime(lt),
                 bounds,
             })
+        } else if let Some(condition) = p.syntax().children().find_map(ra::Expr::cast) {
+            ast::WherePredicateKind::ConstPredicate(self.expr(condition))
         } else {
+            let each = p.syntax().child_token(SyntaxKind::IDENT);
+            if each.is_some_and(|word| word.text() != "each") {
+                self.unsupported(span, "a where predicate that starts with an unknown word");
+            }
+            let quantifier = match p.for_binder() {
+                // alloc: the text of the binder
+                Some(binder) if binder.syntax().child_token(SyntaxKind::IN_KW).is_some() => {
+                    Some(Symbol::intern(&format!("{} ", self.written(binder.syntax()))))
+                }
+                Some(_) => None,
+                None => each.map(|_| Symbol::intern("each ")),
+            };
             let bounded_ty = match p.ty() {
                 Some(ty) => self.ty(ty),
                 None => {
@@ -890,6 +931,7 @@ impl<'a> Lower<'a> {
                 .map(|l| l.generic_params().map(|g| self.generic_param(g)).collect())
                 .unwrap_or_default();
             ast::WherePredicateKind::BoundPredicate(ast::WhereBoundPredicate {
+                quantifier,
                 bound_generic_params,
                 bounded_ty,
                 bounds,
@@ -1007,11 +1049,7 @@ impl<'a> Lower<'a> {
                 owner,
                 "a function without parameters rust-analyzer could parse",
             );
-            return ast::FnDecl {
-                effects: None,
-                inputs: ThinVec::new(),
-                output: ast::FnRetTy::Default(owner),
-            };
+            return ast::FnDecl::empty(owner);
         };
         // The grammar can abandon its first parameter marker at ')', leaving
         // attributes directly on the list where params() would skip them.
@@ -1057,7 +1095,37 @@ impl<'a> Lower<'a> {
                 (ty, p.syntax().child_token(SyntaxKind::CONST_KW).is_some())
             }
         };
-        self.typed_param(p.pat(), attrs, span, ty, has_const_keyword)
+        let mut param = self.typed_param(p.pat(), attrs, span, ty, has_const_keyword);
+        param.passing = self.passing(p.syntax());
+        param
+    }
+
+    /// The words of `param` that say how it is passed.
+    fn passing(&self, param: ra::Node<'_>) -> Option<ast::Passing> {
+        let mut passing: Option<ast::Passing> = None;
+        for child in param.children_with_tokens() {
+            let NodeOrToken::Token(token) = child else {
+                if super::lower::is_attr_node(child.kind()) {
+                    continue;
+                }
+                break;
+            };
+            match token.kind() {
+                SyntaxKind::MOVE_KW | SyntaxKind::MUT_KW => {}
+                SyntaxKind::IDENT if token.text() == "code" => {}
+                SyntaxKind::WHITESPACE => continue,
+                _ => break,
+            }
+            let span = self.tsp(token);
+            passing = Some(match passing {
+                None => ast::Passing { words: format!("{} ", token.text()), span },
+                Some(first) => ast::Passing {
+                    words: format!("{}{} ", first.words, token.text()),
+                    span: first.span.to(span),
+                },
+            });
+        }
+        passing
     }
 
     fn typed_param(
@@ -1084,6 +1152,7 @@ impl<'a> Lower<'a> {
             span,
             is_placeholder: false,
             has_const_keyword,
+            passing: None,
         }
     }
 
@@ -1119,7 +1188,12 @@ impl<'a> Lower<'a> {
             node: kind,
             span: lo.to(eself_ident.span),
         };
-        ast::Param::from_self(attrs, eself, eself_ident)
+        let mut param = ast::Param::from_self(attrs, eself, eself_ident);
+        param.passing = sp.syntax().child_token(SyntaxKind::MOVE_KW).map(|token| ast::Passing {
+            words: "move ".to_owned(),
+            span: self.tsp(token),
+        });
+        param
     }
 
     // ---- bounds ----

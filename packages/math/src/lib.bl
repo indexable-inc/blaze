@@ -67,6 +67,7 @@ mod interval;
 mod real;
 mod revolve;
 mod single;
+mod sweep;
 mod turns;
 
 #[cfg(test)]
@@ -79,11 +80,12 @@ pub use fns::{
     TRIG_MEDIUM_BELOW, abs, acos, asin, atan, atan2, cbrt, ceil, copysign, cos, exp, exp2, floor, hypot, ln, log2, mul_add, pow, round,
     round_ties_even, sin, sin_cos, sqrt, tan, trunc,
 };
-pub use geom::{Aabb3, Affine3, Mat3, Metric, Singular, Vec2, Vec3};
+pub use geom::{Aabb3, Affine3, Mat3, Metric, Singular, Vec2, Vec3, closest_points_segment_segment};
 pub use interval::{Interval, IntervalError, IntervalPlant};
 pub use real::Real;
 pub use revolve::{revolution_vertices, revolve};
 pub use single::*;
+pub use sweep::Sweep;
 pub use turns::{NotQuarterable, TurnUnit, sin_cos_turns};
 
 /// The least f64 above `x` (`inf` stays, NaN stays, `-0` and `+0` both go to the least

@@ -4,6 +4,7 @@
 //! and uses Blaze's deterministic `blaze_math` functions so audio synthesis, vocoder inference, and
 //! WAV quantization are bit-for-bit identical across machines.
 
+use blaze_int::Int as _;
 use blaze_math::{expf, roundf, sqrtf};
 
 /// Mathematical constant `pi` in `f32`.
@@ -44,19 +45,13 @@ pub const fn f32_sanitize(x: f32) -> f32 {
 /// Converts a `u32` to `f32` without any `as` cast.
 #[inline]
 pub fn u32_to_f32(v: u32) -> f32 {
-    let hi = u16::try_from(v >> 16).unwrap_or(0);
-    let lo = u16::try_from(v & 0xFFFF).unwrap_or(0);
-    f32::from(hi) * 65_536.0 + f32::from(lo)
+    v.round_to()
 }
 
 /// Converts an `i32` to `f32` without any `as` cast.
 #[inline]
 pub fn i32_to_f32(v: i32) -> f32 {
-    if v >= 0 {
-        u32_to_f32(v.unsigned_abs())
-    } else {
-        -u32_to_f32(v.unsigned_abs())
-    }
+    v.round_to()
 }
 
 /// Converts a `usize` (saturated to `u32::MAX`) to `f32` without any `as` cast.

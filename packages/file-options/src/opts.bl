@@ -119,14 +119,13 @@ pub const MAX_BLOCK_SIZE: u32 = 1024 * 1024;
 pub const DEFAULT_MAX_NAME_BYTES: u16 = 255;
 
 // ============================================================================
-// Internal Zero-`as`-Cast Numeric Helpers
+// Numeric Helpers
 // ============================================================================
 
 #[inline]
 #[must_use]
 const fn u32_to_u64(v: u32) -> u64 {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+    blaze_int::Cast::<u32, u64>::widen(v)
 }
 
 #[inline]

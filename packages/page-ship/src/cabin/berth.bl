@@ -1,0 +1,178 @@
+//! Sea berth bolted to the cabin floor. A closed ticking supports both the
+//! pillow and a turned wool cover, with two straps secured to the side rails.
+use super::*;
+use cloth::drape::Cushion;
+
+// Exposed to the material and deformation shaders. The box heights are
+// nominal loft, before folds. Only free cloth has a displacement allowance.
+pub const MATTRESS: f32 = 3.0;
+pub const PILLOW: f32 = 4.0;
+pub const BLANKET: f32 = 5.0;
+pub const MAT_LO: Point = [-17.15,-3.09,2.03];
+pub const MAT_HI: Point = [-15.21,-2.19,2.17];
+pub const PILLOW_LO: Point = [-15.74,-3.00,MAT_HI[2]];
+pub const PILLOW_HI: Point = [-15.26,-2.28,2.33];
+pub const COVER_LO: Point = [-17.11,-3.05,MAT_HI[2]];
+pub const COVER_HI: Point = [-15.78,-2.23,2.24];
+
+const TICKING: Finish = ([0.43,0.35,0.22],MATTRESS);
+const CASE: Finish = ([0.66,0.59,0.46],PILLOW);
+const WOOL: Finish = ([0.018,0.098,0.115],BLANKET);
+const BINDING: Finish = ([0.37,0.085,0.025],BLANKET);
+const STRAP: Finish = ([0.092,0.037,0.017],2.0);
+const STRAPS: [usize;2] = [5,13];
+const LENGTH: usize = 20;
+const WIDTH: usize = 14;
+
+// Six vertices per quad, above, below and around the rolled perimeter.
+const fn stitched(nx:usize, ny:usize) -> usize { 12*(nx*ny+nx+ny) }
+const TEXTILES: usize = stitched(12,10)+stitched(12,WIDTH)+stitched(LENGTH,WIDTH);
+
+
+// The straps pass under the rail caps. Each buckle closes against a
+// stamped metal plate, clear of the locker doors underneath.
+const FRAME: &[(Point,Point,Finish)] = &[
+    ([-17.23,-3.09,FLOOR],[-15.12,-2.19,MAT_LO[2]],WALNUT),
+    ([-17.23,-3.09,FLOOR],[-15.12,-2.16,1.55],BEAM),
+    ([-15.21,-3.13,2.02],[-15.12,-2.16,2.39],OAK),
+    ([-17.23,-3.13,2.02],[-17.15,-2.16,2.29],OAK),
+    ([-15.21,-3.13,2.39],[-15.11,-2.145,2.418],WALNUT),
+    ([-17.24,-3.13,2.29],[-17.15,-2.145,2.318],WALNUT),
+    ([-17.23,-3.12,2.01],[-15.12,-3.09,2.105],OAK),
+    ([-17.24,-2.19,2.01],[-15.11,-2.15,2.105],OAK),
+    ([-17.24,-2.19,1.98],[-15.11,-2.145,2.01],BEAM),
+    ([-17.24,-2.15,2.018],[-15.11,-2.146,2.025],BRASS),
+];
+
+const STUD: &[Section] = &[
+    (0.0,0.014,BRONZE),(0.004,0.014,BRASS),(0.009,0.009,BRASS),(0.011,0.0,BRASS),
+];
+const KNOB: &[Section] = &[
+    (0.0,0.043,BRONZE),(0.007,0.043,BRASS),(0.014,0.029,BRONZE),
+    (0.014,0.012,BRONZE),(0.040,0.012,BRASS),(0.048,0.030,BRASS),
+    (0.061,0.030,BRASS),(0.070,0.019,BRASS),(0.072,0.0,BRASS),
+];
+const PIN: usize = math::revolution_vertices(6,STUD).unwrap();
+const DRAWER: usize = 2*36+4*6+2*PIN+math::revolution_vertices(10,KNOB).unwrap();
+const WEBBING: usize = (WIDTH+5)*6+2*36+PIN;
+pub const COUNT: usize = TEXTILES + FRAME.len()*36+2*DRAWER+4*PIN+STRAPS.len()*WEBBING;
+
+#[derive(Clone,Copy)]
+type Stitch(bottom:Vec3, top:Vec3, give:f64)
+const EMPTY: Stitch = Stitch(bottom:Vec3::ZERO,top:Vec3::ZERO,give:0.0);
+
+// Space samples more closely at the seams where the fabric bends fastest.
+fn unit(i:usize, steps:usize) -> f64 {
+    math::sin(core::f64::consts::PI*(i as f64/steps as f64-0.5))
+}
+
+impl Mesh<'_> {
+    fn pad(mut self, lo:Point, hi:Point, finish:Finish, round:f64, slack:f64, nx:usize, ny:usize) {
+        assert!(nx<=LENGTH && ny<=WIDTH);
+        let pad = Cushion(length:hi[0]-lo[0],width:hi[1]-lo[1],loft:hi[2]-lo[2],round:round,slack:slack);
+        let center = (Vec3::from_array(lo)+Vec3::from_array(hi))*0.5;
+        let cover = finish.1==BLANKET;
+        let mut grid = [[EMPTY;WIDTH+1];LENGTH+1];
+        for (i,column) in grid.iter_mut().take(nx+1).enumerate() {
+            for (j,stitch) in column.iter_mut().take(ny+1).enumerate() {
+                let [x,y] = pad.point(unit(i,nx),unit(j,ny));
+                // Both upper layers fit inside the level face of the ticking.
+                let layer = pad.rest(x,y,lo[2]);
+                let mut height = layer.top;
+                let mut give = layer.give;
+                if cover {
+                    // Turn back the head end in one continuous fold.
+                    let cuff = (x-pad.length*0.5+0.14)/0.032;
+                    height += 0.024*math::exp(-cuff*cuff);
+                    for k in STRAPS {
+                        if i.abs_diff(k)<=1 { give = 0.0; }
+                        if i==k { height -= 0.21*(height-layer.bottom); }
+                    }
+                }
+                let at = Vec3::new(center.x+x,center.y+y,0.0);
+                *stitch = Stitch(bottom:at+Z*layer.bottom,top:at+Z*height,give:give);
+            }
+        }
+        let sample = |x:usize,y:usize| *grid.get(x).unwrap().get(y).unwrap();
+        for top in [true,false] {
+            let point = |i:usize,j:usize| if top { sample(i,j).top } else { sample(i,j).bottom };
+            for i in 0..nx {
+                for j in 0..ny {
+                    if top {
+                        if j==0 { self.seam(sample(i,j),sample(i+1,j),finish); }
+                        if j+1==ny { self.seam(sample(i+1,ny),sample(i,ny),finish); }
+                        if i==0 { self.seam(sample(i,j+1),sample(i,j),finish); }
+                        if i+1==nx { self.seam(sample(nx,j),sample(nx,j+1),finish); }
+                    }
+                    let color = if cover && top && i>=nx-4 { BINDING } else { finish };
+                    let corners = [(i,j),(i+1,j),(i+1,j+1),(i,j+1)];
+                    for k in [0,1,2,0,2,3] {
+                        let (x,y) = *corners.get(if top { k } else { (4-k)%4 }).unwrap();
+                        let a = point((x+1).min(nx),y)-point(x.saturating_sub(1),y);
+                        let b = point(x,(y+1).min(ny))-point(x,y.saturating_sub(1));
+                        let n = a.cross(b).normalized().unwrap_or(Z);
+                        let give = if top { sample(x,y).give } else { 0.0 };
+                        self.vertex(point(x,y),if top { n } else { -n },color,give);
+                    }
+                }
+            }
+        }
+        if cover {
+            for i in STRAPS { self.webbing(grid.get(i).unwrap()); }
+        }
+    }
+
+    fn seam(mut self, a:Stitch, b:Stitch, finish:Finish) {
+        self.face(a.bottom,b.bottom,b.top,a.top,(finish.0.map(|v| v*0.65),finish.1));
+    }
+
+    fn webbing(mut self, cross:&[Stitch;WIDTH+1]) {
+        let x = cross[0].top.x;
+        let half = X*0.018;
+        let mut last = Vec3::new(x,-3.108,2.105);
+        let mut span = |p:Vec3| {
+            self.face(last-half,last+half,p+half,p-half,STRAP);
+            last = p;
+        };
+        span(Vec3::new(x,-3.092,2.17));
+        for stitch in cross { span(stitch.top+Z*0.004); }
+        span(Vec3::new(x,-2.183,2.17));
+        span(Vec3::new(x,-2.142,2.105));
+        span(Vec3::new(x,-2.142,2.052));
+        self.board([x-0.030,-2.15,2.036],[x+0.030,-2.139,2.080],BRONZE);
+        self.board([x-0.026,-2.15,2.082],[x+0.026,-2.137,2.090],BRASS);
+        self.turn(Vec3::new(x,-2.139,2.058),Y,X,6,STUD);
+    }
+
+    fn locker(mut self, x:f64) {
+        self.board([x-0.465,-2.19,1.57],[x+0.465,-2.16,1.96],OAK);
+        // A sloping raised panel catches a narrow highlight on each edge.
+        let rim = |w:f64,h:f64,y:f64| {
+            [(-w,-h),(-w,h),(w,h),(w,-h)].map(|(u,v)|Vec3::new(x+u,y,1.765+v))
+        };
+        let outer = rim(0.415,0.152,-2.16);
+        let inner = rim(0.378,0.114,-2.14);
+        for i in 0..4 {
+            let j = (i+1)%4;
+            self.face(outer[i],outer[j],inner[j],inner[i],WALNUT);
+        }
+        self.board([x-0.378,-2.16,1.651],[x+0.378,-2.14,1.879],OAK);
+        self.turn(Vec3::new(x,-2.14,1.765),Y,X,10,KNOB);
+        for dx in [-0.436,0.436] {
+            self.turn(Vec3::new(x+dx,-2.16,1.765),Y,X,6,STUD);
+        }
+    }
+
+    pub(super) fn berth(mut self) {
+        for &(lo,hi,finish) in FRAME { self.board(lo,hi,finish); }
+        for x in [-16.68,-15.67] { self.locker(x); }
+        for x in [-17.19,-15.165] {
+            for z in [2.056,2.229] {
+                self.turn(Vec3::new(x,if z<2.1 { -2.15 } else { -2.16 },z),Y,X,6,STUD);
+            }
+        }
+        self.pad(MAT_LO,MAT_HI,TICKING,0.028,0.0,12,10);
+        self.pad(PILLOW_LO,PILLOW_HI,CASE,0.17,0.03,12,WIDTH);
+        self.pad(COVER_LO,COVER_HI,WOOL,0.068,0.023,LENGTH,WIDTH);
+    }
+}

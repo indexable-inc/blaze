@@ -1,6 +1,62 @@
 //! The frigate's surfaces in direct light and in the water. Panel UVs stay
 //! with the sail as it fills. Wood is measured in ship space as the hull rolls.
+mod chart;
+
+// The brightest part of the deck map must include the camera's feet,
+// a portrait subject and the helm at the start of a walk, at any yaw.
+const AHEAD:f64 = 3.75;
+const EXTENT:[f64;2] = [12.0,10.0];
+
+// Radiance stores camera depth in the alpha channel of rgba16float.
+// A normal half has ten stored fraction bits. Allow half a step for
+// rounding, plus the footprint of a sloping surface inside the texel.
+const DEPTH_ROUNDING:f64 = 0.5/1024.0;
+
+test a_telephoto_lens_does_not_turn_depth_rounding_into_occlusion {
+    // At this range the stored depths are multiples of 1/256 metre.
+    // The same wall, just behind the stored value, must stay unshadowed.
+    let depth:f64 = 5.6581;
+    let stored = 5.65625;
+    let metres = 2.0*depth*0.056/370.0;
+    let footprint = (0.27*metres).max(0.00045);
+    let bias = footprint+depth*DEPTH_ROUNDING;
+    assert!(depth-stored>footprint);
+    assert!(depth-stored<bias && bias<0.005);
+    // A gap between a finger and a line at arm's length still resolves.
+    assert!(0.00045+0.5*DEPTH_ROUNDING<0.001);
+}
+
+test contact_map_covers_the_near_deck_and_the_working_distance {
+    for distance in [0.0,0.32,2.42,2.82,6.2,7.2] {
+        for width in EXTENT {
+            // The mask fades beyond 41% of either axis. Include the
+            // contact patch around the receiver, even across the beam.
+            assert!((distance-AHEAD).abs()+0.30 < 0.41*width);
+        }
+    }
+}
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out,"const contactAhead:f32 = {AHEAD};")?;
+    writeln!(out,"const depthRounding:f32 = {DEPTH_ROUNDING};")?;
+    writeln!(out,"const contactSize = vec2f({},{});",EXTENT[0],EXTENT[1])?;
+    // Only the broad falloff on a fitting needs a deck estimate. Sample
+    // the centreline slopes once. Receivers use the actual hull triangles.
+    out.write_str("const plankCrown = array<f32,5>(")?;
+    for x in [-18.0,-9.0,0.0,9.0,18.0] {
+        let z = page_ship::planks::height(x,0.0).ok_or(core::fmt::Error)?;
+        write!(out,"{},",z as f32)?;
+    }
+    out.write_str(");\n")?;
+    let [w,h] = page_ship::gunnery::LOWER_SIZE;
+    let battery = page_ship::gunnery::battery();
+    writeln!(out,"const lowerSize = vec2f({w},{h});")?;
+    writeln!(out,"const lowerCount = {}u;",battery.len())?;
+    out.write_str("const battery = array(")?;
+    for p in battery {
+        write!(out,"vec2f({},{}),",p.x as f32,p.z as f32)?;
+    }
+    out.write_str(");\n")?;
     let size = page_ship::gunnery::PORT;
     writeln!(out,"const opening = vec3f({},{},{});",size.x,size.y,size.z)?;
     let ports = page_ship::gunnery::openings();
@@ -9,7 +65,27 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for p in ports {
         write!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
     }
-    out.write_str(");\n")
+    out.write_str(");\n")?;
+    for (name,bounds) in [
+        ("desk",page_ship::cabin::navigation::TOP),("sheet",page_ship::cabin::navigation::CHART),
+        ("ledger",page_ship::cabin::navigation::LEDGER),("journal",page_ship::cabin::navigation::LOG),
+        ("inkwell",page_ship::cabin::navigation::INKSTAND),("bottle",page_ship::cabin::navigation::BOTTLE),
+    ] {
+        for (end,[x,y,z]) in [("Lo",bounds.lo.to_array()),("Hi",bounds.hi.to_array())] {
+            writeln!(out,"const {name}{end} = vec3f({x},{y},{z});")?;
+        }
+    }
+    let [left,right] = page_ship::cabin::navigation::ARMS;
+    for (name,pos) in [("hinge",page_ship::cabin::navigation::HINGE),("armA",left),("armB",right)] {
+        let [x,y,z] = pos.to_array();
+        writeln!(out,"const {name} = vec3f({x},{y},{z});")?;
+    }
+    let [wheel,compass] = page_ship::helm::BASES;
+    for (name,[x,y,length,beam]) in [("wheelBase",wheel),("compassBase",compass)] {
+        writeln!(out,"const {name} = vec4f({x},{y},{length},{beam});")?;
+    }
+    chart::emit(mut *out)?;
+    crate::bedding::emit(mut *out)
 }
 
 pub const SOURCE: &str = r#"
@@ -30,9 +106,16 @@ fn repeatDist(u: f32) -> f32 {
     return abs(fract(u + .5) - .5);
 }
 
+// Keep salt, damp ends and plugs registered to the same board.
+struct Plank {
+    grain: f32,
+    cut: f32,
+    endWet: f32,
+}
+
 // One board spans a unit square. Stagger the butts between courses and
 // bend the grain around each pin knot in the plane of its own board.
-fn timber(uv: vec2f, px: vec2f) -> f32 {
+fn sawnPlank(uv: vec2f, px: vec2f) -> Plank {
     let course = floor(uv.y);
     let run = uv.x + rnd(vec2f(course, 8.));
     let index = vec2f(floor(run), course);
@@ -46,7 +129,7 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
     let bevel = repeating_stripe(uv.y - .031, .013, px.y);
     let edge = repeating_stripe(uv.y, .059, px.y) - caulk;
     var tone = (.82 + .36 * board) * (1. - .78 * max(caulk, joint) - .15 * edge + .32 * bevel);
-    if scale > .68 { return tone; }
+    if scale > .68 { return Plank(tone,board,0.); }
 
     let seed = vec2f(rnd(index + 17.), rnd(index + 30.));
     let delta = (face - .18 - .64 * seed) * vec2f(25., 6.);
@@ -56,11 +139,16 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
              - delta.y * exp(-ring * .46) * .18;
     let fibre = uv.y + bend + 3. * cut;
     let broad = val(vec2f(run * 3.3, fibre * 8.));
-    let fine = val(vec2f(run * 11., fibre * 34. + broad));
-    let pore = val(vec2f(run * 51., fibre * 111.));
-    let tree = .32 * (broad - .5) * (1. - smoothstep(.065, .23, px.y))
-             + .51 * (fine - .5) * (1. - smoothstep(.012, .07, px.y))
-             + .46 * (pore - .5) * (1. - smoothstep(.003, .024, px.y));
+    let width = max(px.y,.5*px.x);
+    var tree = .32 * (broad - .5) * (1. - smoothstep(.065, .23, width));
+    if width < .055 {
+        let fine = val(vec2f(run * 11., fibre * 34. + broad));
+        tree += .51 * (fine - .5) * (1. - smoothstep(.012, .055, width));
+        if width < .016 {
+            let pore = val(vec2f(run * 51., fibre * 111.));
+            tree += .46 * (pore - .5) * (1. - smoothstep(.003, .016, width));
+        }
+    }
     tone *= 1. + tree - .52 * pit * (1. - smoothstep(.09, .5, scale));
 
     // Two plugged fasteners at each end. Their socket, head and bright
@@ -69,14 +157,28 @@ fn timber(uv: vec2f, px: vec2f) -> f32 {
     let socket = disc_coverage(length(seat), .068, scale);
     let head = disc_coverage(length(seat), .044, scale);
     let glint = disc_coverage(length(seat + vec2f(.016, .014)), .021, scale);
-    return tone * (1. - .77 * socket + .27 * head) + .56 * glint;
+    let stain = (1.-smoothstep(.005,.052,repeatDist(run)))*(1.-smoothstep(.19,.68,scale));
+    return Plank(tone * (1. - .77 * socket + .27 * head) + .56 * glint,board,stain);
+}
+
+fn timber(uv: vec2f, px: vec2f) -> f32 {
+    return sawnPlank(uv,px).grain;
 }
 
 // Both sides of the gun deck share one set of ports. The outer hull
 // and the oak boards inboard of it must open onto the same lining.
 fn portEdge(i: Model) -> vec2f {
     let p = vec3f(i.l.x,abs(i.l.y),i.l.z);
-    if i.m==0. || (i.m==7. && abs(i.tint.r-.30)<.003) {
+    // The strakes curve away at the bow. The bay identifies the gun,
+    // but the aperture follows the actual four corners of its lining.
+    if i.m==0. && p.z<2. {
+        let bay = u32(i.x.x*17.);
+        if bay>=2u && bay<2u+lowerCount {
+            return abs(p.xz-battery[bay-2u])-lowerSize;
+        }
+        return vec2f(1.);
+    }
+    if i.m==0. || i.m==7.125 {
         for (var j=0u; j<broadsideCount; j++) {
             let d = abs(p-broadside[j])-opening;
             if d.y<=0. && d.x<.15 { return d.xz; }
@@ -112,11 +214,9 @@ fn backing(i: Model, view: vec3f) -> bool {
     if abs(p.x+8.30)<.16 && p.z<4.26 && abs(p.y)>3.93 {
         if i.m==1. || (i.m==7. && abs(i.tint.r-.41)<.011) { return true; }
     }
-    if i.m==7. {
-        // Only the inboard side of the liner should be visible. The
-        // mirrored sides of the model use opposite winding.
-        if abs(i.tint.r-.30)<.003 && dot(view,i.n)*(u.hull*i.n).y*p.y>0. { return true; }
-    }
+    // Only the inboard side of the liner should be visible. The
+    // mirrored sides of the model use opposite winding.
+    if i.m==7.125 && dot(view,i.n)*(u.hull*i.n).y*p.y>0. { return true; }
     let edge = portEdge(i);
     if max(edge.x,edge.y)<0. { return true; }
     if p.x > -14.8 || i.m > 8.5 { return false; }
@@ -169,10 +269,71 @@ fn panes(i: Model, px: vec2f, view: vec3f) -> vec4f {
     return vec4f(mix(skyLight*reflectance,brass,frame),mix(reflectance,1.,frame));
 }
 
+// Project the near and far faces of each solid along the ray to a lamp.
+// The penumbra widens with distance from the occluder. The luminous
+// glass is about 12 cm in radius, with a narrow contact at its foot.
+fn lampCover(p: vec3f, ray: vec3f, lo: vec3f, hi: vec3f) -> f32 {
+    if p.z>=hi.z-.0005 { return 0.; }
+    let a = p.xy + ray.xy*max(0.,lo.z-p.z);
+    let b = p.xy + ray.xy*(hi.z-p.z);
+    let gap = max(lo.xy-max(a,b),min(a,b)-hi.xy);
+    let width = .004+.12*ray.z*(hi.z-p.z);
+    return 1.-smoothstep(-width,width,max(gap.x,gap.y));
+}
+
+// Each divider arm slopes from the raised hinge to a point resting on
+// the chart. Its cast line shortens and swings around that fixed point.
+fn armCover(p: vec2f, ray: vec2f, arm: vec3f) -> f32 {
+    let start = hinge.xy+ray*arm.z;
+    let span = hinge.xy+arm.xy-start;
+    let t = saturate(dot(p-start,span)/dot(span,span));
+    let d = length(p-start-t*span);
+    let width = .004+.006*(1.-t);
+    let radius = .016*(1.-t*t*t);
+    return 1.-smoothstep(radius-width,radius+width,d);
+}
+
+fn lampVisibility(p: vec3f, n: vec3f, delta: vec3f) -> f32 {
+    if delta.z<=.001 || p.z>=max(bottleHi.z,journalHi.z) { return 1.; }
+    let ray = vec3f(delta.xy,1.)/delta.z;
+    if p.z<=deskLo.z {
+        return 1.-lampCover(p,ray,deskLo,deskHi);
+    }
+    if n.z<.6 || p.z<deskHi.z-.001 || any(p.xy<deskLo.xy) || any(p.xy>deskHi.xy) { return 1.; }
+    var shade = 0.;
+    if p.y>sheetHi.y-.35 {
+        shade = max(lampCover(p,ray,ledgerLo,ledgerHi),lampCover(p,ray,journalLo,journalHi));
+    } else if p.y<sheetLo.y+.35 {
+        shade = max(lampCover(p,ray,inkwellLo,inkwellHi),lampCover(p,ray,bottleLo,bottleHi));
+    }
+    if p.z>=sheetHi.z-.0005 && p.z<=sheetHi.z+.004 && p.y>0. && p.x>hinge.x-.43 {
+        let pin = 1.-smoothstep(.022,.043,length(p.xy-hinge.xy+ray.xy*.02));
+        let arms = max(armCover(p.xy,ray.xy,armA),armCover(p.xy,ray.xy,armB));
+        shade = max(shade,max(pin,arms));
+    }
+    return 1.-shade;
+}
+
 fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
     let toLight = light-p;
     let r2 = dot(toLight,toLight);
-    return (.22+.78*max(dot(n,normalize(toLight)),0.))/(.18+r2);
+    let incidence = max(dot(n,normalize(toLight)),0.);
+    return (.075+.925*incidence*lampVisibility(p,n,toLight))/(.18+r2);
+}
+
+// Broad cool sources through the stern lights, both quarter galleries
+// and the skylight. Roll moves the lamps independently of these.
+fn windowFill(n: vec3f, delta: vec3f, area: f32) -> f32 {
+    return max(0.,dot(n,delta))/(area+dot(delta,delta));
+}
+
+fn cabinDaylight(p: vec3f, n: vec3f) -> vec3f {
+    let stern = vec3f(-19.5,clamp(p.y,-2.45,2.45),3.42)-p;
+    let gallery = windowFill(n,vec3f(-18.95,-3.48,3.12)-p,.71)
+                + windowFill(n,vec3f(-18.95, 3.48,3.12)-p,.71);
+    let top = windowFill(n,vec3f(-15.90,0.,4.54)-p,.53);
+    let sky = 1.18*windowFill(n,stern,.84)+.55*gallery+1.86*top;
+    return sky*vec3f(.53,.77,1.1)*mix(1.,.39,u.gale);
 }
 
 // Use the side of the surface facing the ray, even through the opposite
@@ -192,14 +353,22 @@ fn lining(i: Model, view: vec3f) -> bool {
 fn cabinLight(i: Model, view: vec3f) -> vec3f {
     if i.tint.r>2. { return i.tint; }
     let p = i.l;
-    let n = u.hull*(i.n*sign(dot(view,i.n)));
-    let warmth = lantern(p,n,u.lamps[1].xyz)*2.7
-        + lantern(p,n,u.lamps[3].xyz)*1.8
-        + lantern(p,n,u.lamps[5].xyz)*1.8;
-    let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
+    let n = normalize(u.hull*select(-i.n,i.n,dot(view,i.n)>=0.));
+    let warmth = lantern(p,n,u.lamps[1].xyz)*2.15
+        + lantern(p,n,u.lamps[3].xyz)*1.55
+        + lantern(p,n,u.lamps[5].xyz)*1.55;
+    let glow = vec3f(1.65,.83,.32)*warmth+cabinDaylight(p,n);
+    if i.m>10.5 && round(i.x.x)>=ticking {
+        return bedLight(i,n,view,glow);
+    }
+    // Keep engraving off the dividers, raised route and compass needles.
+    if i.m>10.5 && i.x.x>1.5 && n.z>.98 && abs(p.z-sheetHi.z-.001)<.0014
+        && all(p.xy>=sheetLo.xy) && all(p.xy<=sheetHi.xy) {
+        let pixel = 2.*u.T*length(i.w-u.eye)/(u.view.y*max(.18,abs(dot(n,u.hull*view))));
+        return chartInk(p,i.tint,pixel)*(vec3f(.14,.12,.105)+glow);
+    }
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
-    let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
     if i.m<10.5 {
         var trim = min(abs(p.z-2.09),abs(p.z-4.13));
         if i.m==7. { trim=min(trim,galleryFrame(i)); }
@@ -211,7 +380,7 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
         return oak*(.18+.82*boards)*(vec3f(.19,.19,.20)+glow*vec3f(.65,.71,.76));
     }
     let floor = smoothstep(1.46,1.60,p.z);
-    let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
+    let under = 1.-smoothstep(.0,.28,length(max(max(deskLo.xy-p.xy,p.xy-deskHi.xy),vec2f(0))));
     let foot = length(abs(p.xy-vec2f(-18.37,0))-vec2f(.595,1.06));
     let cabinets = length(max(abs(vec2f(p.x+16.15,abs(p.y)-2.60))-vec2f(1.,.50),vec2f(0)));
     let contact = max(.53*under+.35*(1.-smoothstep(.04,.25,foot)),.66*(1.-smoothstep(.0,.28,cabinets)));
@@ -230,28 +399,16 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
 const naval = vec3f(.007,.014,.024);
 const ivory = vec3f(.72,.696,.596);
 
-// Sight through the lower port to the inner face of the lining, 18 cm
-// behind the planks. More of the jamb and sill show at grazing angles.
-fn embrasure(port: vec2f, pixel: f32, view: vec3f) -> vec3f {
-    let ray = u.hull*view;
-    let inner = abs(port-vec2f(.085,.099)*ray.xz/max(.08,abs(ray.y)));
-    let lining = smoothstep(.165-.5*pixel,.165+.5*pixel,max(inner.x,inner.y));
-    let sill = smoothstep(.12,.17,-port.y);
-    let wood = vec3f(.064,.025,.012)*(.32+.55*sill);
-    return mix(vec3f(.002,.0026,.003),wood,lining);
-}
-
-fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, view: vec3f) -> Finish {
+fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, edge: f32) -> Finish {
     // The raised rail is a separate mesh with its own full range of v coordinates.
     let r = uv.y;
     let planks = timber(vec2f(uv.x * 8.6, select(r * 23., z * 4.1, rail)),
                         vec2f(px.x * 8.6, select(px.y * 23., dz * 4.1, rail)));
     // Paint fills the pores but leaves the caulking and the bolt holes.
-    var grain = 1. + min(0.,planks-1.)*.67 + max(0.,planks-1.)*.35;
+    let grain = 1. + min(0.,planks-1.)*.67 + max(0.,planks-1.)*.35;
     var f = surface(naval, .11 + .17 * u.gale);
     let wear = mix(.5,val(vec2f(uv.x * 108., z * 1.9)),1. - smoothstep(.002, .011, px.x));
     var moulding = r - .8;
-    var aperture = 0.;
     if rail {
         f.metal = stripe(moulding, .017, px.y);
     } else {
@@ -263,33 +420,16 @@ fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, view
         f.metal = max(stripe(moulding, .004, px.y), stripe(r - .559, .002, px.y));
         f.albedo *= 1.-.43*stripe(moulding+.011,.005,px.y);
 
-        // The paint follows the sheer, but the lower barrels cross
-        // the hull at the same height on the level gun deck.
-        let bay = uv.x * 17.;
-        let port = vec2f(fract(bay) - .5, (z - 1.302) * .55);
-        let d = max(abs(port.x), abs(port.y));
-        let p = max(max(px.x * 17., dz * .55), .0001);
-        if bay >= 2. && bay < 15. && d < .37+p {
-            let soot = exp(-32. * max(0., d - .205)) * smoothstep(-.17, .17, port.y);
+        if z<2. && edge<.4 {
+            let soot = exp(-16. * max(0., edge-.085)) * smoothstep(.98,1.58,z);
             f.albedo *= 1. - soot * (.24 + .48 * wear);
-            aperture = stripe(d,.165,p);
-            if aperture == 1. { return surface(embrasure(port,p,view),0.); }
-            let recess = stripe(d,.211,p);
-            grain = mix(grain, 1., recess);
-            let stud = disc_coverage(length(abs(port)-.19),.009,p);
-            let rebate = stripe(d-.177,.004,p);
-            f.albedo = mix(f.albedo,naval*(.65+.43*wear-.42*rebate),recess);
-            f.metal = max(f.metal,max(stud,stripe(d-.203,.003,p)));
-            if aperture > 0. {
-                f.albedo = mix(f.albedo,embrasure(port,p,view),aperture);
-            }
         }
     }
     let bead = stripe(moulding - select(.002, .009, rail), select(.001, .004, rail), px.y);
     let brass = bronze * (.24 + .19 * grain + .79 * bead + .32 * wear);
     let wet = 1. - smoothstep(.12, 2.25, mix(height,z,.62) - .46 * wear);
-    f.sheen = (f.sheen + .37 * wet)*(1.-aperture);
-    let salt = smoothstep(.67,.96,wear) * wet * (1.-aperture);
+    f.sheen += .37 * wet;
+    let salt = smoothstep(.67,.96,wear) * wet;
     f.albedo = f.albedo*(.88+.19*wear) + vec3f(.016,.021,.019)*salt;
     f.albedo = mix(f.albedo * grain, brass, f.metal) * (1. - .36 * wet);
     return f;
@@ -348,6 +488,13 @@ fn woven(uv: vec2f, px: vec2f) -> f32 {
     let warp = repeating_stripe(uv.x * 188. + fleck * .24, .23, px.x * 188.) - .46;
     let weft = repeating_stripe(uv.y * 156., .27, px.y * 156.) - .54;
     return (.095 * warp - .08 * weft + .18 * warp * weft + .13 * fleck) * (1. - smoothstep(.006, .011, min(px.x, px.y)));
+}
+
+// Fuzz catches light at grazing angles. Anchor the weave in the cut and
+// filter the threads in the same units as the sail panels.
+fn fabric(uv: vec2f, px: vec2f, facing: f32, roughness: f32) -> f32 {
+    let rim = 1.-saturate(facing);
+    return (1.+woven(uv,px))*(1.+.32*roughness*rim*rim*rim);
 }
 
 fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
@@ -417,12 +564,18 @@ fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
 }
 
 fn longGrain(uv: vec2f, pixel: vec2f) -> f32 {
+    let driftWidth = max(pixel.x,.5*pixel.y);
+    if driftWidth>=.21 { return .95; }
     let drift = val(uv * vec2f(6., 3.));
+    var grain = .95+.29*(drift-.5)*(1.-smoothstep(.08,.21,driftWidth));
+    let width = max(pixel.x,.25*pixel.y);
+    if width>=.046 { return grain; }
     let broad = val(uv * vec2f(28., 7.) + drift);
+    grain += .35*(broad-.5)*(1.-smoothstep(.012,.046,width));
+    let fine = max(pixel.x,.17*pixel.y);
+    if fine>=.015 { return grain; }
     let streak = val(vec2f(106. * uv.x + 7. * broad, 18. * uv.y));
-    return .95 + .29 * (drift - .5)
-         + .35 * (broad - .5) * (1. - smoothstep(.012, .046, pixel.x))
-         + .53 * (streak - .5) * (1. - smoothstep(.004, .015, pixel.x));
+    return grain+.53*(streak-.5)*(1.-smoothstep(.004,.015,fine));
 }
 
 // Sky glints reflected from a broken water surface into wet paint.
@@ -440,6 +593,12 @@ fn wetVarnish(i: Model, pixel: Footprint, height: f32, view: vec3f) -> vec3f {
     let wet = 1.-smoothstep(.2,1.22,i.l.z-.22*swell);
     let sky = edge(ray.xy+1e-4)*vec3f(.49,.74,.89);
     return sky * wet * (.008+.04*fresnel+.102*broken) * (.82-.59*u.gale);
+}
+
+// The face owns a separate latitude interval. Hand details share the
+// skin lighting of the forearm, including the close contact filter.
+fn limbSkin(i: Model) -> bool {
+    return i.m==10. && abs(i.x.y+3.)<.015;
 }
 
 fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function, vec3f>) -> Finish {
@@ -462,7 +621,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         return frame;
     }
     if m < .5 {
-        var paint = topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, view);
+        var paint = topsides(x, px, tint.r > .5, l.z, pixel.local.z, height, distance);
         if l.z<1.44 && paint.sheen>0. {
             paint.emission = wetVarnish(i,pixel,height,view)*(1.-paint.metal);
         }
@@ -471,13 +630,22 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
     if m < 1.5 {
         let scale = vec2f(.28, 4.2);
         let boards = l.xy * scale;
-        let plank = timber(boards, pixel.local.xy * scale);
-        // Rain darkens the low side and the seams before the ridges.
+        let width = pixel.local.xy * scale;
+        let plank = sawnPlank(boards,width);
+        // A scrubbed board goes silver on the exposed crown. Its open
+        // ends wick water along the grain before the rest darkens.
         let wear = val(l.xy * vec2f(.59, 1.8));
-        let seam = repeating_stripe(boards.y, .067, pixel.local.y * scale.y);
-        let wet = u.gale * smoothstep(.05, .90, wear + .23 * seam);
-        let timberColor = mix(vec3f(.35,.257,.165),vec3f(.485,.397,.278),wear);
-        return surface(timberColor * plank * (1. - .46 * wet), .14 + .55 * wet);
+        let seam = repeating_stripe(boards.y,.067,width.y);
+        let wet = u.gale*smoothstep(.05,.90,wear+.23*seam+.29*plank.endWet);
+        let salt = saturate(.36*plank.cut+.66*wear-.22*seam-.26*plank.endWet);
+        let oak = mix(vec3f(.306,.192,.104),vec3f(.486,.413,.325),salt);
+        // Roll the two lips towards the caulking. Fade both slopes together
+        // when the gap becomes narrower than a pixel.
+        let across = fract(boards.y+.5)-.5;
+        let tilt = clamp(across*28.,-1.,1.)*seam*(1.-smoothstep(.025,.11,width.y));
+        *n = normalize(*n-u.body[1]*(.125*tilt));
+        let pigment = oak*plank.grain*(1.-.46*wet)*(1.-.17*plank.endWet);
+        return surface(pigment,.18-.092*salt+.52*wet);
     }
     if m < 2.5 {
         // Spar grain runs lengthwise. Dark iron hoops reinforce the
@@ -541,8 +709,21 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         let scale = vec2f(1.9, .62);
         let axis = select(board, l.zx, face.y > .68);
         let footprint = select(size, pixel.local.zx, face.y > .68);
-        let grain = longGrain(select(axis * scale, x, m > 7.5), select(footprint * scale, px, m > 7.5));
-        return surface(tint * grain, .19);
+        var grain = longGrain(select(axis * scale, x, m > 7.5), select(footprint * scale, px, m > 7.5));
+        // Across the end of a fore-and-aft timber the growth layers
+        // appear as arcs. Integrate the narrow dark latewood per pixel.
+        var endCut = 0.;
+        if m==7. && face.x>.94 {
+            let width = length(pixel.local.yz);
+            endCut = smoothstep(.94,.999,face.x);
+            if width<.022 {
+                let radius = length(l.yz*vec2f(.88,1.)+vec2f(.29,-.18));
+                let layers = 74.*radius+.42*sin(8.*l.y+5.*l.z)+.18*sin(19.*radius);
+                let latewood = repeating_stripe(layers,.12,82.*width)-.24;
+                grain -= .24*endCut*latewood*(1.-smoothstep(.007,.022,width));
+            }
+        }
+        return surface(tint*grain*(1.-.14*endCut), .19-.08*endCut);
     }
     if m < 9.5 {
         var light = surface(vec3f(.018, .012, .008), .05);
@@ -560,82 +741,190 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
 @group(0) @binding(16) var dark: texture_depth_2d;
 @group(0) @binding(17) var shadowSampler: sampler_comparison;
 
-fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
-    let towards = normal * sign(dot(normal, u.S));
-    let q = u.light * (p + towards * .075 - vec3f(0., 0., 14.));
-    let uv = q.xy / 68. + .5;
-    let depth = q.z / 100. + .5 - .0009;
-    let spread = mix(.00083, .00038, u.close);
-    var s = 0.;
-    for (var j = 0; j < 12; j++) {
-        let k = f32(j) * 2.4;
-        let offset = vec2f(cos(k), sin(k)) * (sqrt(f32(j) + .5) * spread);
-        s += textureSampleCompareLevel(dark, shadowSampler, uv + offset, depth);
-    }
-    return s / 12.;
+// Keep the wider bias for the distant filter and grazing rays. On deck,
+// bring small casters back into contact as the filter tightens.
+fn shadowReceiver(p: vec3f, normal: vec3f) -> vec3f {
+    let cosine = dot(normal, u.S);
+    let close = u.close * smoothstep(.08,.42,abs(cosine));
+    let texel = 68. / f32(textureDimensions(dark).x);
+    let towards = normal * sign(cosine);
+    let offset = mix(.075, .36 * texel, close);
+    let bias = mix(.09, .38 * texel, close);
+    let q = u.light * (p + towards * offset - vec3f(0., 0., 14.));
+    return vec3f(q.xy / 68. + .5, (q.z - bias) / 100. + .5);
 }
 
-// The page silhouette uses red. G and B form a small orthographic map
-// around the boarding lens, independent of roll and perspective. Each sole
-// contributes its coverage and coverage times elevation. The ratio lets a
-// raised foot leave the deck without darkening a lower deck or a hatch.
+fn visibleSun(p: vec3f, normal: vec3f) -> f32 {
+    let q = shadowReceiver(p, normal);
+    // Follow the receiver plane across the filter. Light space covers
+    // 68 metres across and 100 deep. Fade the slope at grazing angles.
+    let axis = u.light*normal;
+    let slope = -axis.xy*(.68*u.close*axis.z/max(.09,axis.z*axis.z));
+    let spread = mix(.0009, .00029, u.close);
+    var s = 0.;
+    for (var j = 0; j < 10; j++) {
+        let k = f32(j) * 2.4;
+        let offset = vec2f(cos(k), sin(k)) * (sqrt(f32(j) + .5) * spread);
+        s += textureSampleCompareLevel(dark, shadowSampler, q.xy + offset, q.z+dot(slope,offset));
+    }
+    return s / 10.;
+}
+
+// The page silhouette and this ship-space map are mutually exclusive.
+// Aboard, red is incident light on the real planks, green and blue store
+// sole coverage and coverage times elevation, alpha is blocked skylight.
 struct Sole {
     @builtin(position) pos: vec4f,
     @location(0) offset: vec2f,
     @location(1) base: f32,
+    @location(2) cover: f32,
 }
 
 fn deckMap(p: vec2f) -> vec2f {
-    let center = ship(u.eye + 6.2 * u.F);
-    return .5 + (p - center.xy) / vec2f(12., 10.);
+    let center = ship(u.eye + contactAhead * u.F);
+    return .5 + (p - center.xy) / contactSize;
+}
+
+fn deckFade(uv: vec2f) -> f32 {
+    return 1. - smoothstep(.41, .50, max(abs(uv.x - .5), abs(uv.y - .5)));
+}
+
+fn crown(x: f32) -> f32 {
+    if x < -8.27 { return mix(plankCrown[0],plankCrown[1],(x+18.)/9.); }
+    if x > 8.10 { return mix(plankCrown[3],plankCrown[4],(x-9.)/9.); }
+    return plankCrown[2];
+}
+
+struct DeckPatch {
+    @builtin(position) pos: vec4f,
+    @location(0) p: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) @interpolate(flat) material: f32,
+}
+
+@vertex fn deckVertex(v: ShipVertex) -> DeckPatch {
+    let m = v.material.x;
+    // Exclude canvas, flags and rigging before deforming the moving gear.
+    if m>=3. && m<6. { return DeckPatch(vec4f(2,2,2,1),vec3f(0.),vertical,m); }
+    let model = placeShip(v);
+    let clip = (2.*deckMap(model.l.xy)-1.)*vec2f(1.,-1.);
+    // Clip tall spars, the keel and submerged hull before rasterisation.
+    return DeckPatch(vec4f(clip,(model.l.z-1.95)/4.35,1.),model.l,model.n,m);
+}
+
+@fragment fn deckMask(input: DeckPatch) -> @location(0) vec4f {
+    let p = input.p;
+    let h = p.z-crown(p.x);
+    if input.material==1. {
+        // Ignore the vertical risers and the lower deck under an overhang.
+        if abs(h)>.18 || abs((u.hull*input.normal).z)<.78 { discard; }
+        let n = normalize(input.normal)*sign(dot(input.normal,u.body[2]));
+        let w = u.body*p+vec3f(0,0,u.lift);
+        let q = shadowReceiver(w,n);
+        let clear = textureSampleCompareLevel(dark,shadowSampler,q.xy,q.z);
+        let sun = sunAt(w).g*clear*saturate(dot(n,u.S));
+        return vec4f(.18*(1.-.4*u.gale)+.22*sun,0.,0.,0.);
+    }
+    // The top and underside of a solid contribute together. A carriage
+    // close to its trucks blocks more of the sky than its raised barrel.
+    let coverage = smoothstep(-.19,-.08,h)*(1.-smoothstep(.02,1.37,h));
+    return vec4f(0.,0.,0.,.42*coverage*coverage);
 }
 
 @vertex fn soleVertex(limb: LimbVertex, @builtin(vertex_index) id: u32) -> Sole {
     // Boot and sole share the SHOE swatch. Only the thin sole touches the deck.
-    if u.close == 0. || limb.color.w != -7. || limb.side.w > .3 || limb.a.z > 5. {
-        return Sole(vec4f(2,2,2,1), vec2f(0), 0.);
+    let shoe = limb.color.w == -7. && limb.side.w <= .3;
+    let leg = limb.color.w == -6.;
+    if !shoe && !leg {
+        return Sole(vec4f(2,2,2,1),vec2f(0),0.,0.);
     }
     let center = .5 * (limb.a.xyz + limb.b.xyz);
-    let axis = unitFibre(vec3f(limb.b.xy - limb.a.xy, 0.)).xy;
+    let delta = limb.b.xyz-limb.a.xyz;
+    let h = center.z-crown(center.x);
+    if h < -.18 || h>1.4 || (leg && dot(delta,delta)<.01) {
+        return Sole(vec4f(2,2,2,1),vec2f(0),0.,0.);
+    }
+    let span = length(delta.xy);
+    let axis = select(vec2f(1.,0.),delta.xy/max(.001,span),span>.001);
     let side = vec2f(-axis.y, axis.x);
     let corner = quadCorners[id];
-    let p = center.xy + (axis * (7.8 * corner.x) + side * (6.4 * corner.y)) * limb.a.w;
+    // The lower leg blocks a wider, softer cone of skylight. Let its
+    // footprint broaden and weaken continuously as the knee rises.
+    let radius = 3.6*limb.a.w+.45*max(0.,h);
+    let extent = select(vec2f(7.8,6.4)*limb.a.w,vec2f(radius+.5*span,radius),leg);
+    let p = center.xy + axis*extent.x*corner.x + side*extent.y*corner.y;
     let clip = (2. * deckMap(p) - 1.) * vec2f(1., -1.);
     let height = center.z - limb.a.w * limb.side.w;
-    return Sole(vec4f(clip, 0., 1.), corner, (height - 1.7) / 3.5);
+    let cover = select(-1.,.44*(1.-smoothstep(.1,1.4,h)),leg);
+    return Sole(vec4f(clip, 0., 1.),corner,(height-1.7)/3.5,cover);
 }
 
 @fragment fn soleMask(input: Sole) -> @location(0) vec4f {
     // A tight contact strip under the sole and soft falloff from the ankle.
     let p = input.offset;
+    if input.cover>=0. {
+        return vec4f(0.,0.,0.,input.cover*exp(-4.2*dot(p,p)));
+    }
     let d = vec2f(max(0., abs(p.x) - .18), p.y);
-    let weight = .34 * exp(-20. * dot(d,d)) + .17 * exp(-3.8 * dot(p,p));
+    let weight = .45 * exp(-20. * dot(d,d)) + .21 * exp(-3.8 * dot(p,p));
     return vec4f(0., weight, weight * input.base, 0.);
 }
 
 fn deckVisibility(p: vec3f) -> f32 {
     let uv = deckMap(p.xy);
-    let sample = textureSampleLevel(ghost, smoothSampler, saturate(uv), 0.).gb;
+    let fade = deckFade(uv);
+    if fade<=0. { return 1.; }
+    let mask = textureSampleLevel(ghost, smoothSampler, uv, 0.);
+    let sample = mask.gb;
     // Compare weighted heights directly. Each channel can round by half
     // a byte, so allow that much error even at the edge of a soft shadow.
     let delta = abs(3.5 * sample.y - (p.z - 1.7) * sample.x);
     let contact = 1. - smoothstep(.014 + .03 * sample.x, .015 + .225 * sample.x, delta);
-    let fade = 1. - smoothstep(.41, .50, max(abs(uv.x - .5), abs(uv.y - .5)));
     let feet = min(.78, 1.48 * sample.x) * contact * fade;
+
+    // A small tent in metres, independent of resolution. The centre
+    // retains contact under narrow wheels. The shoulders soften edges
+    // under lockers, rails and the sides of the gun carriages.
+    let d = vec2f(.068)/contactSize;
+    let across = vec2f(d.x,-d.y);
+    let edge = textureSampleLevel(ghost,smoothSampler,uv+d,0.).a
+             + textureSampleLevel(ghost,smoothSampler,uv-d,0.).a
+             + textureSampleLevel(ghost,smoothSampler,uv+across,0.).a
+             + textureSampleLevel(ghost,smoothSampler,uv-across,0.).a;
+    let blocked = fade*(.24*mask.a+.104*edge);
 
     // Distance to the quarterdeck bases in metres. The pedestal and
     // binnacle seats follow page-ship/helm. The hatch edge meets the
     // skylight aperture in backing(). The open deck still sees the sky.
     var furniture = 0.;
     if p.x < -10. && p.z > 4. {
-        let wheel = max(abs(p.xy + vec2f(12.77,0)) - vec2f(.164,.26), vec2f(0));
-        let compass = max(abs(p.xy + vec2f(12.25,0)) - vec2f(.239,.308), vec2f(0));
+        let wheel = max(abs(p.xy-wheelBase.xy)-wheelBase.zw,vec2f(0));
+        let compass = max(abs(p.xy-compassBase.xy)-compassBase.zw,vec2f(0));
         let hatch = max(abs(p.xy + vec2f(15.90,0)) - vec2f(.85,.75), vec2f(0));
         let d = min(min(length(wheel),length(compass)),length(hatch));
         furniture = .42 * exp(-17. * d) + .27 * exp(-3.7 * d);
     }
-    let ambient = (1. - feet) * (1. - furniture);
+    let ambient = (1. - feet) * (1. - max(blocked,furniture));
     return mix(1., ambient, smoothstep(.25, .92, u.close));
+}
+
+// View-independent fill from the lit deck below the receiver. Sample
+// toward the exposed side and either side of that direction so a sailor
+// can stand in shadow and catch light from adjacent sunlit planks.
+fn boardLight(p: vec3f, n: vec3f) -> f32 {
+    let h = p.z-crown(p.x);
+    if h < -.12 || h>3.5 { return 0.; }
+    let local = u.hull*n;
+    let spread = .11+.32*max(0.,h);
+    let uv = deckMap(p.xy+.92*spread*local.xy);
+    let fade = deckFade(uv)*(1.-smoothstep(1.,3.5,h));
+    if fade<=0. { return 0.; }
+    let d = spread/contactSize;
+    let a = textureSampleLevel(ghost,smoothSampler,uv+vec2f(0.,d.y),0.);
+    let b = textureSampleLevel(ghost,smoothSampler,uv-d*vec2f(.866,.5),0.);
+    let c = textureSampleLevel(ghost,smoothSampler,uv+d*vec2f(.866,-.5),0.);
+    let light = vec3f(a.r,b.r,c.r)*(1.-.84*vec3f(a.a,b.a,c.a));
+    return fade*(1.-local.z)*dot(light,vec3f(1./6.));
 }
 
 // Visible-surface irradiance cache, half resolution in both axes. The
@@ -651,21 +940,70 @@ fn deckVisibility(p: vec3f) -> f32 {
         return vec4f(min(cabinLight(i,view),vec3f(2.)),depth);
     }
     let n = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
-    let q = u.light*(i.w+.072*n-vec3f(0,0,14));
-    let sunlit = textureSampleCompareLevel(dark,shadowSampler,q.xy/68.+.5,q.z/100.+.4991);
+    let q = shadowReceiver(i.w,n);
+    let sunlit = textureSampleCompareLevel(dark,shadowSampler,q.xy,q.z);
     // A low frequency estimate avoids evaluating textured finishes twice.
     var pigment = clamp(i.tint,vec3f(.018),vec3f(.77));
     if i.m<.5 { pigment=vec3f(.055,.063,.073); }
     else if i.m<1.5 { pigment=vec3f(.44,.265,.119); }
     else if i.m<2.5 { pigment=vec3f(.19,.085,.036); }
     else if i.m<3.5 { pigment=vec3f(.77,.71,.58); }
+    // A hand line carries palm distances in the tint lanes.
+    else if i.m==10. && abs(i.x.y+.5)<.24 { pigment=vec3f(.18,.111,.056); }
     let open = mix(vec3f(.10,.08,.06),vec3f(.32,.39,.47),.5+.5*n.z);
     return vec4f(pigment*(open+sunAt(i.w)*(sunlit*saturate(dot(n,u.S))*.52)),depth);
 }
 
-// Gather on a spiral fixed to the pixel grid. Project the falloff radius
-// at the receiver depth, then test actual 3D separation. Thin rigging in
-// the foreground must never darken the sail many metres behind it.
+// The sun map covers 33 mm per texel. Trace its first texel against
+// the visible surfaces to catch a finger on a line or a sleeve on a
+// spoke. This buffer has no view behind the first surface, so reject
+// large depth jumps rather than treating a silhouette as a solid wall.
+fn contactSun(i: Model, n: vec3f, view: vec3f) -> f32 {
+    if u.close<=.25 || i.m>10.5 { return 1.; }
+    let depth = dot(i.w-u.eye,u.F);
+    let size = vec2f(textureDimensions(radiance));
+    let metres = 2.*depth*u.T/size.y;
+    let incidence = smoothstep(.015,.24,dot(n,u.S));
+    let facing = dot(n,view);
+    let uv = i.pos.xy/u.view;
+    let margin = min(uv,1.-uv)*size;
+    let strength = incidence*smoothstep(.09,.32,facing)*smoothstep(.25,.85,u.close)
+                 * (1.-smoothstep(.003,.009,metres))*(1.-smoothstep(5.,9.,depth))
+                 * smoothstep(.5,4.,min(margin.x,margin.y));
+    if strength<=0. { return 1.; }
+    // Divide only after moving along the ray. The camera depth changes
+    // too, especially when looking nearly into the sun.
+    let along = dot(u.S,u.F);
+    let stepUV = .5/u.T*vec2f(dot(u.S,u.Q)/u.A,-dot(u.S,u.U))-(uv-.5)*along;
+    let slope = vec2f(-dot(n,u.Q),dot(n,u.U))*(metres/facing);
+    let bias = depthRounding*depth+.00045;
+    let steps = vec4f(.004,.009,.017,.029);
+    var transmission = 1.;
+    for(var j=0; j<4; j++) {
+        let travel = steps[j];
+        let z = depth+travel*along;
+        if z<=nearPlane() { break; }
+        let at = (uv+stepUV*(travel/z))*size;
+        let edge = min(at,size-at);
+        let border = min(edge.x,edge.y);
+        if border<.5 { break; }
+        // Gather at the centre of the quad, even when the requested
+        // position is very close to the next filtering footprint.
+        let cell = floor(at-.5);
+        let depths = textureGather(3,radiance,smoothSampler,(cell+1.)/size);
+        // Empty pixels store zero. Their gap exceeds the short trace
+        // because this lens clips the scene at least 12 cm from the eye.
+        let hit = contact_coverage(vec4f(z)-depths,at-.5-cell,slope,bias,vec3f(.003,.014,.032));
+        // Fade short or incomplete traces at the image boundary. A
+        // nearer blocker carries more weight than the last distant tap.
+        let weight = smoothstep(.5,4.,border)*(.68-12.*travel);
+        transmission *= 1.-weight*hit;
+    }
+    return mix(1.,transmission,.88*strength);
+}
+
+// Project the falloff radius at the receiver depth, then test actual
+// 3D separation. Thin rigging must not shadow a sail far behind it.
 fn indirect(i: Model, n: vec3f) -> vec4f {
     let neutral = vec4f(0,0,0,1);
     if u.close<=.25 { return neutral; }
@@ -673,27 +1011,47 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     let uv = i.pos.xy/u.view;
     let depth = dot(i.w-u.eye,u.F);
     let metres = 2.*depth*u.T/size.y;
-    let radius = mix(2.4,.82,u.close);
-    let span = clamp(radius/metres,2.,38.);
-    let bias = max(.003,depth*.00065);
+    // Resolve the same small crevices on a sleeve as on a bare wrist.
+    let person = select(0.,1.-smoothstep(.004,.024,metres),i.m==10.);
+    let reach = mix(mix(2.4,.82,u.close),.18,person);
+    let span = clamp(reach/metres,2.,38.);
+    // At long focal lengths the footprint can cover only centimetres
+    // of a wall. Scale the distance weighting down with that footprint
+    // so every tap on a nearby post is not counted as direct contact.
+    let radius = min(reach,1.5*metres*span);
+    // A narrow field of view can make one pixel smaller than the
+    // error in the stored depth. Bound both errors independently.
+    let bias = depthRounding*depth+max(.00045,.27*metres);
+    let core = max(2.*metres,.17*radius);
     let axis = u.Q*u.A;
     var rgb = vec3f(0.);
     var cover = 0.;
-    var dir = vec2f(.932,.362);
+    // Five turns in twelve taps visit every 30-degree sector once.
+    // Rotate the sectors together by up to one sector per pixel. The
+    // phase is independent of time. Reusing a single spiral everywhere
+    // prints a copy of each post and sleeve edge at every tap offset.
+    let phase = rnd(floor(i.pos.xy));
+    var dir = normalize(vec2f(1.,.57735027*phase));
     for(var j=0; j<12; j++) {
-        let t = (f32(j)+.5)/12.;
-        let cell = floor(uv*size+dir*(1.+span*t*t));
-        dir = mat2x2f(-.73737,.67549,-.67549,-.73737)*dir;
+        let t = (f32(j)+phase)/12.;
+        let cell = floor(uv*size+dir*(1.+span*t*(.32+.68*t)));
+        dir = mat2x2f(-.8660254,.5,-.5,-.8660254)*dir;
         let sample = textureLoad(radiance,vec2i(clamp(cell,vec2f(0),size-1.)),0);
         let xy = (cell+.5)/size*2.-1.;
         let delta = u.eye-i.w+sample.w*(u.F+u.T*(axis*xy.x-u.U*xy.y));
         let d2 = dot(delta,delta);
-        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+.0001)-.065);
-        let w = select(0.,cosIn*saturate(1.-d2/(radius*radius)),sample.w>0. && all(cell>=vec2f(0)) && all(cell<size));
+        let cosIn = saturate((dot(n,delta)-bias)*inverseSqrt(d2+bias*bias));
+        // Shading normals vary across a curved sleeve even within one
+        // triangle. Give points close to its tangent a smooth onset.
+        let facing = cosIn*smoothstep(.065,.24,cosIn);
+        let w = select(0.,facing*saturate(1.-d2/(radius*radius)),sample.w>0. && all(cell>=vec2f(0)) && all(cell<size));
         rgb += w*sample.rgb;
-        cover += w;
+        // Keep broad colour transfer but give occluders in contact a
+        // larger share of the blocked hemisphere than distant surfaces.
+        cover += w*(.7+1.25*core*core/(core*core+d2));
     }
-    let light = vec4f(rgb*(1.45/12.),1.-min(.61,cover*(1.95/12.)));
+    let open = max(.19,1./(1.+cover*.32));
+    let light = vec4f(rgb*((.64/12.)*open),open*open*.68+.32*open);
     return mix(neutral,light,smoothstep(.25,.85,u.close));
 }
 
@@ -773,7 +1131,120 @@ fn runoff(p: vec2f, pixel: f32, base: vec3f, view: vec3f, sun: vec3f, open: f32)
     return mix(boards, mix(water,vec3f(.60,.78,.84) * open + .22 * sun,foam), pool);
 }
 
-fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
+// The hull, crew, sail backs and sea see the same emitters. xyz points
+// toward the source in world axes, w is the incident irradiance. Integrate
+// a luminous core of finite radius so contact never produces a singularity.
+const flameColor = vec3f(1.,.248,.042);
+const arcColor = vec3f(.51,.71,1.);
+
+fn flameRay(site: Fire, delta: vec3f) -> vec4f {
+    let heat = site.point.w;
+    let offset = vec3f(.013*flameWind(),.66)*sqrt(heat);
+    let toFire = u.body*delta+offset;
+    let r2 = dot(toFire,toFire);
+    let power = 15.*heat*flamePulse(flamePhase(site.span.z));
+    return vec4f(toFire*inverseSqrt(max(.0001,r2)),power/(.54+r2));
+}
+
+fn strikeRay(local: vec3f) -> vec4f {
+    // Use the nearest point on the lower channel above the actual strike.
+    // An empty-sky flash has no contact. Reduced motion sets flash to zero.
+    var toArc = u.body*(u.strike.xyz-local);
+    toArc.z += clamp(-toArc.z,1.5,22.);
+    let r2 = dot(toArc,toArc);
+    return vec4f(toArc*inverseSqrt(max(.0001,r2)),104.*u.flash/(4.+r2));
+}
+
+fn litFinish(ray: vec4f, n: vec3f, reflection: vec3f, f: Finish) -> vec3f {
+    let facing = dot(n,ray.xyz);
+    let through = max(-facing,0.)*f.transmission;
+    let diffuse = .065+.16*f.scatter+max(facing,0.)+.86*through;
+    let shine = saturate(dot(reflection,ray.xyz));
+    let lobe = shine*shine*shine*shine;
+    let gloss = lobe*lobe*lobe*lobe*saturate(4.*facing);
+    let spec = mix(vec3f(.34),f.albedo*1.7,f.metal)*(f.sheen+f.metal);
+    return (f.albedo*diffuse+spec*gloss)*ray.w;
+}
+
+fn incidentLight(i: Model, n: vec3f, view: vec3f, f: Finish, pixel: Footprint, color: vec3f) -> vec3f {
+    let count = u32(u.incidents.x);
+    let strike = u.flash>0. && u.strike.w>0.;
+    if count==0u && !strike { return color; }
+    let reflection = reflect(-view,n);
+    var c = color;
+    if strike {
+        c += arcColor*litFinish(strikeRay(i.l),n,reflection,f);
+    }
+    var scorch = 0.;
+    var film = 0.;
+    var embers = 0.;
+    for (var j = 0u; j<count; j++) {
+        let site = u.fires[j];
+        let delta = site.point.xyz-i.l;
+        let d2 = dot(delta,delta);
+        if d2>=144. { continue; }
+        let heat = site.point.w;
+        if heat>0. {
+            let ray = flameRay(site,delta);
+            c += flameColor*litFinish(ray,n,reflection,f)*(1.-smoothstep(64.,144.,d2));
+        }
+        // A sailor passing the damage receives light but carries no scar.
+        // Combine overlapping marks by coverage, independent of slot order.
+        if i.m>=9. || d2>=6.25 || site.damage.x+site.damage.w<=0. { continue; }
+        let grain = vec2f(delta.x+delta.z,delta.y+.27*delta.z);
+        let footprint = max(pixel.local.x,max(pixel.local.y,pixel.local.z));
+        let fibre = mix(.5,val(grain*vec2f(6.,52.)),1.-smoothstep(.008,.045,footprint));
+        let edge = .24*val(4.*grain)+.12*fibre-.18;
+        let radius = length(delta*vec3f(.74,1.,.91))+edge;
+        let burn = sqrt(site.damage.x);
+        let mark = smoothstep(0.,.14,burn)*(1.-smoothstep(.37*burn,1.38*burn+.04,radius))*(1.-f.metal);
+        let wet = max(site.damage.w,(1.-heat)*min(burn,site.damage.y+.4*site.damage.z));
+        film = max(film,wet*(1.-smoothstep(.24,1.7,radius)));
+        scorch = max(scorch,mark*(.79+.16*fibre));
+        let seam = (1.-smoothstep(.02,.21,abs(radius-.56*burn)))*smoothstep(.49,.91,fibre);
+        embers = max(embers,seam*mark*heat);
+    }
+    c = mix(c,vec3f(.012,.006,.003),scorch);
+    c += flameColor*embers*(1.-film);
+    if film>0. {
+        let grazing = 1.-saturate(dot(n,view));
+        c *= 1.-.46*film;
+        c += vec3f(.13,.20,.26)*film*(.14+grazing*grazing*grazing);
+    }
+    return c;
+}
+
+// The ship and its mirror see the same prefiltered sky. A downward
+// reflection picks up the deck or sea instead, even on a polished rim.
+fn finishLight(f: Finish, ray: vec3f, below: vec3f, horizon: f32, sun: vec3f, halfCos: f32) -> vec3f {
+    let polish = saturate(f.sheen*1.5+.56*f.metal);
+    let blur = mix(.26,.055,polish);
+    let skyWeight = smoothstep(-blur,blur,ray.z);
+    var environment = below*mix(1.,.55,u.gale);
+    if skyWeight>0. {
+        var sky = edge(ray.xy)*mix(.86,.48,saturate(ray.z));
+        // Matte surfaces need only the broad sky gradient. Wet wood,
+        // polished metal and glass resolve individual passing clouds.
+        let gloss = smoothstep(.33,.78,polish);
+        if gloss>0. {
+            sky = mix(sky,domeColor(ray,mix(5.5,2.6,polish)),gloss);
+        }
+        environment = mix(environment,sky,skyWeight);
+    }
+    // A conductor returns colour in reflection. A clear finish returns
+    // an untinted glint, strongest where the view skims the surface.
+    let alloy = min(vec3f(.97),f.albedo*1.12+.045);
+    let base = mix(vec3f(.038),alloy,f.metal);
+    let fresnel = mix(base,vec3f(1.),horizon*(.34+.58*polish));
+    let strength = saturate(2.5*f.sheen+f.metal);
+    // GGX normal distribution. Keep a finite width on burnished rims.
+    let alpha2 = mix(.103,.033,polish);
+    let d = 1.-(1.-alpha2)*halfCos*halfCos;
+    let peak = .12*alpha2/(d*d);
+    return strength*(fresnel*environment+base*peak*sun);
+}
+
+fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f, contact: f32) -> vec3f {
     if i.m>10.5 || lining(i,view) {
         let light = cabinLight(i, view);
         if i.tint.r>2. { return light; }
@@ -781,9 +1252,8 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     }
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
-    let reflected = edge(reflect(-view, n).xy + 1e-4);
     let f = coating(i, pixel, p.z, view, &n);
-    let s = visibleSun(p, n);
+    let s = visibleSun(p,n)*mix(.32,1.,visibility)*contact;
     let k = dot(n, u.S);
     let sun = sunAt(p);
     let skyFacing = n.z * .5 + .5;
@@ -794,19 +1264,25 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let ambient = mix(below,vec3f(.36,.45,.56),skyFacing)
                 * mix(1.,.64,u.gale)*incoming.w+incoming.rgb;
     let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
-    let rim = pow(1. - clamp(dot(n, view), 0., 1.), 4.);
-    var c = f.albedo * (ambient * visibility + direct * s);
-    c += f.albedo * sun * (f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + rim * .08 * s);
+    let grazing = 1.-saturate(dot(n,view));
+    let skin = limbSkin(i);
+    // Recover the outward cosine packed by fingerShape. Light reaches
+    // the backs of the fingers directly and the web through diffuse fill.
+    let outward = saturate(1.-2.*i.x.x);
+    let aperture = select(1.,.18+.82*incoming.w*outward,skin && i.furl>0.);
+    let rim = grazing*grazing*grazing*grazing*aperture;
+    let diffuse = f.albedo*(1.-.87*f.metal);
+    var c = diffuse * (ambient * visibility + direct * s);
+    let scatter = select(vec3f(1.),vec3f(1.,.72,.58),skin);
+    c += diffuse * sun * (scatter * f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + vec3f(rim * .08 * s));
     let halfVector = normalize(u.S + view);
     let hair = i.m==10. && abs(i.x.y+5.)<.98;
     if hair {
         c = hairLight(i,pixel,n,halfVector,sun*s,c);
     } else {
-        let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
-        let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
-        c += sun * spec * shine * s * (f.sheen + f.metal * .81);
-        let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
-        c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+        let beam = sun*s*saturate(k*5.);
+        let reflection = finishLight(f,reflect(-view,n),below,rim*grazing,beam,saturate(dot(n,halfVector)));
+        c += reflection*incoming.w*visibility;
     }
     c += f.emission;
     if i.m == 1. && (u.hull*n).z > .78 && i.l.z >= 2. && (u.flood.x > 0. || u.close > .25) {
@@ -814,18 +1290,24 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         c = runoff(i.l.xy,width,c,view,sun*s,visibility*incoming.w);
     }
     if i.m==10. {
-        // Cool fill from the sky, warm reflected light from the deck and
-        // a narrow edge light keep faces legible in the shadow of the sails.
+        // Keep some cool skylight on faces even in the shadow of the sails.
+        // Warm light is already accounted for by the planks and neighbours.
         let sky = smoothstep(-.35,.58,n.z);
-        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w;
-        let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
+        // Soft tissue carries some diffuse light into the shaded side
+        // of a cheek. Eyelids and glossy nails keep their local contrast.
+        let fill = mix(incoming.w,1.,.55*f.scatter);
+        let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*fill
+                   * mix(1.,.46+.56*f.scatter,u.close);
+        let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)))*aperture;
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
-        let rimWeight = select(1.,.38,hair);
-        c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
+        // A tucked thumb sees little sky at its edge. Preserve the soft
+        // outline on open fingers without outlining the grip in shadow.
+        let rimWeight = select(select(1.,.38,hair),.62*incoming.w*(1.-saturate(i.x.x)),skin);
+        c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*incoming.w*vec3f(1.,.73,.42);
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
-    c = incidentLight(i,n,view,c);
+    c = incidentLight(i,n,view,f,pixel,c);
     let haze = 1. - exp(-pow(length(u.eye - i.w) / mix(2050., 810., u.gale), 1.32));
     return mix(c, edge(i.w.xy - u.eye.xy) * .86, haze);
 }
@@ -843,7 +1325,12 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         visibility = deckVisibility(i.l);
     }
     let normal = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
-    let c = shadeShip(i, facing, i.w, pixel, view, visibility, indirect(i,normal));
+    var incoming = indirect(i,normal);
+    if u.close>.25 && i.m>=2. && i.m<=10. {
+        let fill = boardLight(i.l,normal)*incoming.w*smoothstep(.25,.85,u.close);
+        incoming += vec4f(vec3f(.50,.32,.18)*fill,0.);
+    }
+    let c = shadeShip(i, facing, i.w, pixel, view, visibility, incoming,contactSun(i,normal,view));
     return vec4f(tone(c), 1.);
 }
 
@@ -856,6 +1343,6 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     if backing(i,view) { discard; }
     let pane = panes(i,pixel.uv,view);
     if pane.a>0. { return pane; }
-    return vec4f(shadeShip(i, facing, p, pixel, view, 1., vec4f(0,0,0,1)), 1.);
+    return vec4f(shadeShip(i, facing, p, pixel, view, 1., vec4f(0,0,0,1),1.), 1.);
 }
 "#;

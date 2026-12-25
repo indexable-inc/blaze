@@ -81,6 +81,9 @@ pre b[data-set]{cursor:pointer}
 #ocean .says{min-height:1.5em;margin-top:.8em;color:var(--soft)}
 #ocean [data-walk]{grid-column:1/-1;min-width:0}
 #ocean [data-walk] .stage{margin-bottom:0}
+#ocean [data-walk]:has([data-control="29"][aria-pressed=true]) canvas{touch-action:pinch-zoom}
+#ocean .touch-help{display:none}
+@media(pointer:coarse){#ocean .touch-help{display:inline}#ocean .key-help{display:none}}
 #ocean :is(.orders,.ship-notes,.wardrobe){display:flex;align-items:baseline;flex-wrap:wrap;gap:0 1.3em;font-size:14px}
 #ocean .orders{margin-top:.1em}
 #ocean .orders button{color:var(--soft);text-decoration:underline;text-underline-offset:.24em;text-decoration-color:color-mix(in srgb,currentColor 35%,transparent);min-height:44px;white-space:nowrap}
@@ -382,7 +385,7 @@ html:has(#play.open){overflow:hidden}#score{color:#151515}#play.night #score{col
 <div data-walk><div class="stage"><canvas tabindex="0" aria-label="A frigate under sail in a storm" aria-describedby="ship-state" style="cursor: grab;" data-surface="1" data-render="ocean" data-leave data-fps="60"></canvas></div>
 <div class="orders" role="group" aria-label="Ship controls"><button data-do="ocean.aboard" data-control="21">Go aboard</button><button data-control="29" aria-pressed="false">Walk</button><button data-control="30" style="display:none">Cabin</button><button data-control="23">Drop anchor</button><button data-control="31">Open ports</button><button data-control="32">Reset ship</button>
 <div class="wardrobe" role="group" aria-label="Dress the selected sailor" style="display:none"><button data-control="27" aria-label="Cycle hairstyles">Hair</button><button data-control="28" aria-label="Cycle facial hair">Beard</button><button data-control="24" aria-label="Cycle hats">Hat</button><button data-control="25" aria-label="Toggle coat">Coat</button><button data-control="26" aria-label="Cycle shirt colors">Shirt</button></div></div>
-<div class="ship-notes"><span class="ship-status" id="ship-state" role="status" aria-atomic="true"></span><span class="walk-help" role="status" style="display:none">WASD to walk · Drag to look · Esc to leave</span></div></div>
+<div class="ship-notes"><span class="ship-status" id="ship-state" role="status" aria-atomic="true"></span><span class="walk-help" role="status" style="display:none"><span class="key-help">WASD to walk · Drag to look · Esc to leave</span><span class="touch-help">Drag up or down on the left to walk · Drag on the right to look · Tap Walk to leave</span></span></div></div>
 <div class="say"><h2>A storm in a few lines</h2><p>Imagine asking an agent to put a ship to sea in a storm. It picks a frigate, gives it a crew of 24 and sets the wind speed. The ocean package handles the waves.</p><p class="hint">Drag to steer or tap a sailor to go aboard. Tap a sail for a lightning strike and watch the crew fight the fire.</p></div>
 <div class="code"><p class="guide">Drag 18 to 30&nbsp;m/s and watch the crew take in sail. Try switching off a module.</p><pre><span class="q">let</span> <span class="q">mut</span> world <span class="q">=</span> World<span class="q">(</span>
     <span data-part="ocean" tabindex="0" role="switch" aria-checked="true" data-control="18"><a class="p more" data-more="ocean">ocean</a><span class="q">,</span></span>

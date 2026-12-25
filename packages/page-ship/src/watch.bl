@@ -1,6 +1,9 @@
 //! The ship's watch. Only the opening state is settled instantly. New
 //! assignments reserve a place right away, then work waits for the walk.
 use crate::deck;
+use math::{Vec2,Vec3};
+use crate::pose::equipment::{Line,line};
+mod flight;
 
 const FREE: usize = 23;
 const LEAD: usize = 22;
@@ -17,6 +20,7 @@ type Sailor(
     body: figure::Body, clothing: figure::Clothing, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
     path: deck::Path, course: Option<deck::Point>, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
     delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3], responding: bool,
+    queued:f64, passage:Option<flight::Passage>,
 )
 
 type Watch(
@@ -188,19 +192,57 @@ impl Watch {
     fn step(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64) {
         // Evaluate routes and separation in time along each graph edge.
         // A landing changes the shape of a step, never its path cost.
+        let mut previous = [None;40];
         for q in &mut self.hands {
-            if let Some(at) = q.course.take() { q.path.at = at; }
+            // Plan on the straight graph edge. Retain the actual rendered
+            // origin for the sweep even when a new job changes the edge.
+            if let Some(at) = q.course.take() {
+                q.course = Some(q.path.at);
+                q.path.at = at;
+            }
         }
-        self.advance(dt,size,wind,gale,turn,flash);
+        self.advance(dt,size,wind,gale,turn,flash,mut previous);
         for q in &mut self.hands {
-            if let Some(landing) = q.path.landing() {
+            q.course = None;
+            if let Some(landing) = q.path.crossing() {
                 q.course = Some(q.path.at);
                 q.path.at = landing.point();
             }
         }
-        if dt>0.0 { self.separate(); }
+        if dt>0.0 { self.separate(previous,dt); }
     }
-    fn advance(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64) {
+
+    // Only a settled worker or a loaded line can close an edge. The
+    // normal swept solver handles passing traffic, including anyone who
+    // moves into this route after the search.
+    fn occupied(self,index:usize,from:deck::Point,to:deck::Point) -> bool {
+        let walker = Footing { at:to,old:Some(from),..Footing::default() };
+        self.hands.iter().enumerate().any(|(j,o)| {
+            if j==index || o.away || o.hidden || o.path.left!=0 { return false; }
+            let at = [o.path.at[0]+o.offset[0],o.path.at[1]+o.offset[1],o.path.at[2]];
+            let other = Footing { at,old:Some(at),..Footing::default() };
+            walker.sweep(other,CORE).is_some() || o.slot==13
+                && line(*o).crossing(Vec3::from_array(from),Vec3::from_array(to),0.35).is_some()
+        })
+    }
+
+    fn around_workers(self,mut q:Sailor,index:usize) {
+        if q.passage.is_some() || q.hidden || q.away { return; }
+        let Some(leg) = q.path.next() else { return; };
+        if leg.mode!=0 || !deck::deck(q.path.n) || leg.spot.is_some() { return; }
+        let at = [q.path.at[0]+q.offset[0],q.path.at[1]+q.offset[1],q.path.at[2]];
+        // A direct line can miss the worker by going through a hatch.
+        // Test the actual slide along the fitting as well.
+        let goal = leg.point();
+        let [dx,dy] = crate::obstacles::slide(at,[goal[0]-at[0],goal[1]-at[1]],at);
+        let slide = [at[0]+dx,at[1]+dy,at[2]];
+        if !self.occupied(index,at,goal) && !self.occupied(index,at,slide) { return; }
+        let open = |a:deck::Point,b:deck::Point| (a[2]-b[2]).abs()<0.20
+            && crate::obstacles::unobstructed(a,b) && !self.occupied(index,a,b);
+        if q.path.detour(at,open).is_some() { q.offset = [0.0;2]; }
+    }
+    fn advance(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64,
+        mut started:[Option<Step>;40]) {
         let n = size.clamp(4,40) as usize;
         self.wind = wind;
         self.gale = gale;
@@ -234,7 +276,9 @@ impl Watch {
                 } else if q.path.left == 0 { q.away = true; }
                 if !q.away {
                     q.hidden = false;
-                    self.walk(mut q,i,dt,true);
+                    let clear = q.turn_on_deck();
+                    started[i] = Some(Step::new(q));
+                    if clear { self.walk(mut q,i,dt,true); } else { q.path.speed = 0.0; }
                 }
                 self.hands[i] = q;
                 continue;
@@ -249,6 +293,7 @@ impl Watch {
                 q.away = false;
                 q.hidden = false;
                 q.offset = [0.0;2];
+                q.course = None;
                 q.path.n = deck::HATCH;
                 q.path.at = hatch;
                 q.path.left = 0;
@@ -276,7 +321,9 @@ impl Watch {
                 self.choose(mut q,i,false);
             }
             let rush = self.worth(q,q.slot) > 0.7;
-            self.walk(mut q,i,dt,rush);
+            let clear = q.turn_on_deck();
+            if !q.hidden { started[i] = Some(Step::new(q)); }
+            if clear { self.walk(mut q,i,dt,rush); } else { q.path.speed = 0.0; }
             if q.path.left == 0 {
                 q.activity = q.slot;
             }
@@ -300,12 +347,59 @@ impl Watch {
             let dx = p[0]-at[0];
             let dy = p[1]-at[1];
             let d = math::sqrt(dx*dx+dy*dy).max(0.01);
+            let stairs = q.path.left.checked_sub(2).and_then(|k|q.path.legs.get(k))
+                .filter(|l| leg.mode==0 && l.mode==1);
+            let mut yield_lane = false;
+            let mut yield_gate = false;
             for (i,o) in self.hands.iter().enumerate() {
                 if i == index || o.hidden || o.away { continue; }
                 let x = o.path.at[0]-at[0];
                 let y = o.path.at[1]-at[1];
                 let z = o.path.at[2]-at[2];
+                if let Some(stair) = stairs && let Some(other) = o.path.next() {
+                    // Let traffic already on the flight clear its landing.
+                    // The exit leg can run back along our approach.
+                    if (other.mode==1 && other.n==leg.n && deck::distance(p,o.path.at)<1.7)
+                        || (other.mode==0 && o.path.n==leg.n && other.n==q.path.n
+                            && x*dx+y*dy>=0.0) {
+                        yield_lane = true;
+                        pace = pace.min(((d-0.64)/0.45).max(0.0));
+                        continue;
+                    }
+                    let towards = other.mode==0 && other.n==leg.n;
+                    if towards || (other.mode==1 && other.n==stair.n) {
+                        let gap = deck::distance(o.path.at,p);
+                        // Order both arrivals by the same distance. Mixing
+                        // horizontal and sloping distances can make both wait.
+                        let lead = if towards { deck::distance(at,p)-gap } else { d+gap };
+                        if lead>0.0 || (lead==0.0 && i<index) {
+                            pace = pace.min(((lead-0.67)/0.32).max(0.0));
+                        }
+                    }
+                }
+                if leg.mode==1 && o.path.next().is_some_and(|l| l.mode==1 && l.n==leg.n) {
+                    // Queue before committing to a narrow tread. Leave the
+                    // second lane clear for someone going the other way.
+                    let lead = (x*dx+y*dy)/d;
+                    if lead>0.0 || (lead==0.0 && i<index) {
+                        pace = pace.min(((lead-0.64)/0.45).max(0.0));
+                    }
+                    continue;
+                }
                 if leg.mode == 2 && (p[2]-at[2]).abs() > 0.01 {
+                    // The short turn between gate and shroud is single
+                    // file. A sailor already boarding finishes first.
+                    // Otherwise keep the deck approach open for descent.
+                    if o.path.n==leg.n && o.path.next().is_some_and(|l|l.mode==2 && l.n==q.path.n)
+                        && let Some(a) = q.path.crossing() && let Some(b) = o.path.crossing() {
+                        let (outward,inward) = if up>0.0 { (a,b) } else { (b,a) };
+                        if inward.progress>=0.5 && (up>0.0)==(outward.progress<0.5) {
+                            yield_gate = true;
+                            pace = 0.0;
+                        }
+                        by[0] = up*0.36;
+                        continue;
+                    }
                     if x.abs() > 0.9 || y.abs() > 1.2 || z.abs() > 2.8 { continue; }
                     if let Some(other) = o.path.next() {
                         if other.mode == 2 && (other.point()[2]-o.path.at[2])*up > 0.0 {
@@ -320,6 +414,13 @@ impl Watch {
                 } else if z.abs() < 0.8 && x*x+y*y < 3.0 {
                     let ahead = (x*dx+y*dy)/d;
                     let across = (y*dx-x*dy)/d;
+                    // One file on a shared leg. Do not spend a second
+                    // lane trying to overtake a hand who cannot advance.
+                    if leg.mode==0 && (stairs.is_some() || o.queued>0.0) && ahead>0.0 && across.abs()<CORE
+                        && o.path.n==q.path.n && o.path.next().is_some_and(|l|l.mode==0 && l.n==leg.n) {
+                        pace = pace.min(((ahead-CORE)/0.45).max(0.0));
+                        continue;
+                    }
                     if ahead < -0.5 || across.abs() > 0.76 { continue; }
                     let room = (0.76-across.abs())*(1.7-ahead.abs()).min(1.0);
                     let sign = if across < -0.08 { 1.0 } else { -1.0 };
@@ -327,7 +428,16 @@ impl Watch {
                     by[1] += sign*room*dx/d;
                 }
             }
-            if leg.mode==2 && deck::deck(q.path.n) && pace<1.0 {
+            // A forecast cannot reserve a corridor indefinitely. A
+            // stalled deck queue probes at walking pace, still subject
+            // to the swept clearance test against every other sailor.
+            if leg.mode==0 && q.queued>1.0 { pace = pace.max(0.35); }
+            if yield_lane {
+                by = [0.32*dy/d,-0.32*dx/d];
+            }
+            if yield_gate && up>0.0 {
+                by = [0.0,-dy.signum()*0.36];
+            } else if leg.mode==2 && deck::deck(q.path.n) && pace<1.0 {
                 // Line up in order of clearance, the first hand nearest
                 // the shroud, the next a half-step back from the rail.
                 let rank = ahead as f64;
@@ -335,13 +445,31 @@ impl Watch {
                 by[1] = -dy.signum()*0.24*rank;
             }
         }
-        q.path.walk(dt,index,rush,pace);
-        if q.path.left == 0 && q.slot != FREE && !(q.responding && q.slot==MEND) {
-            q.path.target = deck::facing(q.spot);
+        let pace = self.admit(mut q,index,dt,pace,mut by);
+        if pace>0.0 { q.path.walk(dt,index,rush,pace); }
+        else { q.path.speed = 0.0; }
+        let mut aim = entry(q.path,rush).unwrap_or(q.path.target);
+        if q.slot != FREE && !(q.responding && q.slot==MEND) {
+            // Turn into the job during the last stride, including its
+            // approach to the anchor. Keep the route heading for dodging.
+            if q.path.left==0 {
+                aim = deck::facing(q.spot);
+                q.path.target = aim;
+            } else if q.path.left<=2 && q.path.next().is_some_and(|leg| leg.mode==0 && leg.n==deck::anchor(q.spot))
+                && deck::distance(q.path.at,deck::station(q.spot))<=1.0 {
+                aim = deck::facing(q.spot);
+            }
         }
         let pi = core::f64::consts::PI;
-        let delta = (q.path.target-q.path.facing+3.0*pi) % (2.0*pi)-pi;
-        q.path.facing += delta*physics::response(9.0,dt);
+        let delta = (aim-q.path.facing+3.0*pi) % (2.0*pi)-pi;
+        // Integrate a turn limited to one revolution per second. Switch
+        // to exponential easing exactly when its angular speed falls
+        // below the limit, even if that happens partway through a frame.
+        let speed = 2.0*pi;
+        let rate = 9.0;
+        let fast = (delta.abs()/speed-1.0/rate).max(0.0).min(dt);
+        let turn = delta.signum()*speed*fast;
+        q.path.facing += turn+(delta-turn)*physics::response(rate,dt-fast);
         if q.path.facing > pi { q.path.facing -= 2.0*pi; }
         if q.path.facing < -pi { q.path.facing += 2.0*pi; }
         for i in 0..2 {
@@ -350,86 +478,300 @@ impl Watch {
     }
 }
 
-// Keep navigation and the timing of reserved jobs independent from the last
-// half step to either side. Every pass uses both sailors' *current* offsets.
+// A short link can run back towards the bottom tread. Start turning
+// on the approach so the walker's boots enter the stair already aligned.
+// Scan just the distance covered in the next half second at cruise.
+fn entry(path:deck::Path,rush:bool) -> Option<f64> {
+    let mut at = path.at;
+    let mut room = if rush { 1.55 } else { 0.675 };
+    for leg in path.legs[..path.left].iter().rev() {
+        if leg.mode==1 {
+            let [x,y,_] = deck::node(leg.n);
+            return Some(math::atan2(y-at[1],x-at[0]));
+        }
+        if leg.mode!=0 || leg.spot.is_some() { break; }
+        let end = deck::node(leg.n);
+        room -= deck::distance(at,end);
+        if room<0.0 { break; }
+        at = end;
+    }
+    None
+}
+
+// Walking only consumes legs. Save the cursor after rerouting so waiting
+// never abandons a new reservation or completes work from a distance.
+#[derive(Clone,Copy)]
+type Step(at:deck::Point, course:Option<deck::Point>, offset:[f64;2], n:usize, left:usize,
+    activity:usize, stride:f64, facing:f64, target:f64)
+
+impl Step {
+    fn new(q:Sailor) -> Self {
+        Step(at:q.course.unwrap_or(q.path.at),course:q.course.map(|_|q.path.at),
+            offset:q.offset,n:q.path.n,left:q.path.left,activity:q.activity,stride:q.path.stride,
+            facing:q.path.facing,target:q.path.target)
+    }
+
+    fn point(self) -> deck::Point {
+        [self.at[0]+self.offset[0],self.at[1]+self.offset[1],self.at[2]]
+    }
+
+    fn wait(self, mut q:Sailor) {
+        q.path.at = self.at;
+        q.course = self.course;
+        q.offset = self.offset;
+        q.path.n = self.n;
+        q.path.left = self.left;
+        q.activity = self.activity;
+        q.path.stride = self.stride;
+        // Both the pelvis and the next foot aim belong to this step.
+        // A queue cannot turn the body over two stationary boots.
+        q.path.facing = self.facing;
+        q.path.target = self.target;
+        q.path.speed = 0.0;
+    }
+}
+
+// A shirt spans 2 * 0.208 m at unit scale and up to 1.145 times that
+// across this watch. Leave extra room where the route permits it.
+const CORE:f64 = 0.49;
+const ALOFT_ROOM:f64 = 0.68;
+
 #[derive(Clone,Copy,Default)]
-type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool)
+type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool, old:Option<deck::Point>, reach:f64, limit:f64)
 
 impl Footing {
-    fn new(q:Sailor) -> Self {
-        let mode = q.path.next().map_or(0,|leg| leg.mode);
-        let aloft = mode>=2 && q.path.landing().is_none_or(|s| s.progress>=0.5);
+    fn new(q:Sailor,old:Option<deck::Point>,limit:f64) -> Self {
+        let next = q.path.next();
+        let mode = next.map_or(0,|leg| leg.mode);
+        let landing = q.path.landing();
+        // A level walk can cross the mast platform. Both walkers and
+        // the lookout standing there share the aloft passing lane, clear
+        // of the deck fittings below. The shroud changes support at its gate.
+        let aloft = if mode==0 {
+            !deck::deck(q.path.n) && next.is_none_or(|leg|!deck::deck(leg.n))
+        } else { mode>=2 && landing.is_none_or(|s| s.progress>=0.5) };
+        // The lane already accounts for reach at first grip. Applying a
+        // reach circle on the walk out to the line collapses it to zero.
+        let reach = landing.map_or(0.72,|s| s.lane());
         let mut foot = Footing(at:q.path.at,offset:q.offset,moving:q.path.left>0,
-            stair:mode==1,aloft:aloft);
+            stair:mode==1,aloft:aloft,old:old,reach:reach,limit:limit);
         if foot.moving { foot.bound(); }
+        else if let Some(start) = old && deck::deck(q.path.n) {
+            // The cursor can reach the station before the body clears
+            // the last fitting. Sweep the remaining travel to the work
+            // point, then leave a planted worker on that exact mark.
+            foot.offset = [0.0;2];
+            if start!=foot.at { foot.bound(); }
+        } else { foot.limit_step(); }
         foot
     }
 
-    fn bound(mut self) {
-        let [x,y,_] = self.at;
-        if self.stair {
-            // Stay on the same tread, with room for one lane each way.
-            self.offset = [0.0,self.offset[1].clamp(-0.32,0.32)];
-        } else if self.aloft {
-            self.offset[0] = self.offset[0].clamp(-0.72,0.72);
-            self.offset[1] = self.offset[1].clamp(-0.08,0.08);
-        } else {
-            let u = (x+self.offset[0].clamp(-0.70,0.70)).clamp(-18.2,16.0);
-            // The hull narrows towards the bow. Check the new x before
-            // clamping the step, even for a route that follows the rail.
-            let limit = deck::rail(u);
-            self.offset = [u-x,((y+self.offset[1]).clamp(-limit,limit)-y).clamp(-0.70,0.70)];
+    fn distance(self) -> f64 {
+        let Some(p) = self.old else { return 0.0; };
+        deck::distance(p,[self.at[0]+self.offset[0],self.at[1]+self.offset[1],self.at[2]])
+    }
+
+    fn limit_step(mut self) {
+        let Some(p) = self.old else { return; };
+        let [x,y,z] = self.at;
+        let v = Vec2::new(x+self.offset[0]-p[0],y+self.offset[1]-p[1]);
+        let room = (self.limit*self.limit-(z-p[2])*(z-p[2])).max(0.0);
+        if v.dot(v)>room {
+            let k = math::sqrt(room/v.dot(v));
+            self.offset = [p[0]-x+v.x*k,p[1]-y+v.y*k];
         }
     }
 
-    fn separate(mut self, mut other:Footing) -> bool {
+    fn bound(mut self) {
+        self.limit_step();
+        if self.stair {
+            let room = crate::walk::stairs(self.at[0]).throat(CORE*0.5);
+            self.offset = [0.0,self.offset[1].clamp(-room,room)];
+        } else if self.aloft {
+            self.offset[0] = self.offset[0].clamp(-self.reach,self.reach);
+            self.offset[1] = self.offset[1].clamp(-0.08,0.08);
+        } else {
+            self.offset = crate::obstacles::slide(self.at,self.offset,self.old.unwrap_or(self.at));
+        }
+    }
+
+    // Feet can be on different treads while torsos still overlap. Use
+    // upright capsules with 1.1 m between cap centres. The horizontal
+    // section tapers smoothly as the upper foot clears the lower head.
+    fn sweep(self, other:Footing, span:f64) -> Option<(Vec2,Vec2,f64)> {
         let [x,y,z] = self.at;
         let [a,b,c] = other.at;
-        if (z-c).abs()>0.70 || !self.moving && !other.moving { return false; }
-        let mut dx = x-a+self.offset[0]-other.offset[0];
-        let mut dy = y-b+self.offset[1]-other.offset[1];
-        let mut span = 0.62;
-        if dx*dx+dy*dy >= span*span-1e-7 { return false; }
+        let now = Vec2::new(x-a+self.offset[0]-other.offset[0],y-b+self.offset[1]-other.offset[1]);
+        let (start,high) = match (self.old,other.old) {
+            (Some(p),Some(q)) => (Vec2::new(p[0]-q[0],p[1]-q[1]),p[2]-q[2]),
+            _ => (now,z-c),
+        };
+        if now.x*start.x>0.0 && now.x.abs().min(start.x.abs())>=span
+            || now.y*start.y>0.0 && now.y.abs().min(start.y.abs())>=span { return None; }
+        let height = if high*(z-c)>0.0 { high.abs().min((z-c).abs()) } else { 0.0 };
+        let dz = (height-1.10).max(0.0);
+        let r2 = span*span-dz*dz;
+        if r2<=0.0 { return None; }
+        let v = now-start;
+        let t = (-start.dot(v)/v.dot(v).max(1e-10)).clamp(0.0,1.0);
+        let close = start+v*t;
+        if close.dot(close)>=r2-1e-7 { return None; }
+        Some((start,now,r2))
+    }
+
+    fn correction(self, other:Footing, span:f64) -> Vec2 {
+        let Some((start,now,r2)) = self.sweep(other,span) else { return Vec2::ZERO; };
+        // If a trial would cut through the circle, slide along the
+        // nearest tangent from last frame's relative position.
+        let s2 = start.dot(start);
+        let d2 = now.dot(now);
+        let radius = math::sqrt(r2);
+        let push = if s2>=r2 && now.dot(start)<radius*math::sqrt(d2) {
+            let side = if start.cross(now)<0.0 { -1.0 } else { 1.0 };
+            let n = (start*radius+Vec2::new(-start.y,start.x)*(side*math::sqrt(s2-r2)))*(1.0/s2);
+            n*(radius-n.dot(now))
+        } else if d2>1e-12 {
+            now*((radius/math::sqrt(d2)-1.0).max(0.0))
+        } else if self.stair || other.stair { Vec2::new(0.0,radius) }
+        else { Vec2::new(radius,0.0) };
+        if d2>=r2 && s2<r2 { return Vec2::ZERO; }
         if self.stair && other.stair {
-            // Two abreast at a landing. A higher tread already provides
-            // some of their clearance, so a third walker can stagger.
-            let room = span*span-dx*dx-(z-c)*(z-c);
-            if room<=dy*dy+1e-7 { return false; }
-            span = math::sqrt(room);
-            dx = 0.0;
+            let y = math::sqrt((r2-now.x*now.x).max(0.0));
+            return Vec2::new(0.0,if now.y+push.y<0.0 { -y-now.y } else { y-now.y });
         }
-        if self.aloft || other.aloft {
-            dy = 0.0;
+        if self.aloft && other.aloft {
+            let x = math::sqrt((r2-now.y*now.y).max(0.0));
+            return Vec2::new(if now.x+push.x<0.0 { -x-now.x } else { x-now.x },0.0);
         }
-        let d = math::sqrt(dx*dx+dy*dy);
-        let (nx,ny) = if d>1e-6 { (dx/d,dy/d) }
-            else if self.stair || other.stair { (0.0,1.0) } else { (1.0,0.0) };
-        // A walker on the open deck yields to anyone on a narrow tread.
-        let left = self.moving && (!self.stair || other.stair || !other.moving);
-        let right = other.moving && (!other.stair || self.stair || !self.moving);
-        let push = if left && right { (span-d)*0.5 } else { span-d };
-        if left {
-            self.offset[0] += nx*push;
-            self.offset[1] += ny*push;
-            self.bound();
+        push
+    }
+
+    fn shift(mut self, d:Vec2) -> bool {
+        let before = self.offset;
+        self.offset[0] += d.x;
+        self.offset[1] += d.y;
+        self.bound();
+        self.limit_step();
+        self.offset!=before
+    }
+
+    fn separate(mut self, mut other:Footing) -> bool {
+        if !self.moving && !other.moving { return false; }
+        let d = self.correction(other,if self.aloft || other.aloft { ALOFT_ROOM } else { 0.62 });
+        if d.dot(d)<1e-10 { return false; }
+        // Share the correction. A hand on a narrow stair has priority.
+        if !other.moving || other.stair && !self.stair && self.moving { return self.shift(d); }
+        if !self.moving || self.stair && !other.stair { return other.shift(-d); }
+        self.shift(d*0.5) | other.shift(d*(-0.5))
+    }
+
+    fn held(self) -> Self {
+        let Some(at) = self.old else { return self; };
+        Self { at,offset:[0.0;2],moving:false,..self }
+    }
+
+    fn clears(self, others:&[Option<Footing>], index:usize) -> bool {
+        others.iter().enumerate().all(|(i,o)| i==index || o.is_none_or(|p|self.sweep(p,CORE).is_none()))
+    }
+
+    // Use the same tangent slide and speed bound as a stationary body.
+    // A newly loaded line can already be inside a stride. Allow retreat.
+    fn obstruction(self, lines:&[Line], radius:f64) -> Option<Self> {
+        if !self.moving || self.aloft || lines.is_empty() { return None; }
+        let p = self.at;
+        let to = Vec3::new(p[0]+self.offset[0],p[1]+self.offset[1],p[2]);
+        let from = self.old.map(Vec3::from_array).unwrap_or(to);
+        for rope in lines {
+            if let Some(hit) = rope.crossing(from,to,radius) {
+                let at = hit.to_array();
+                let post = Self { at,old:Some(at),..Self::default() };
+                if self.sweep(post,radius).is_some() { return Some(post); }
+            }
         }
-        if right {
-            other.offset[0] -= nx*push;
-            other.offset[1] -= ny*push;
-            other.bound();
-        }
-        true
+        None
+    }
+
+    fn blocked(self,lines:&[Line]) -> bool {
+        let radius = 0.35;
+        self.obstruction(lines,radius).is_some_and(|post| self.held().sweep(post,radius).is_none())
+    }
+}
+
+test a_sidestep_and_a_run_share_one_stride {
+    for hz in [24,30,60] {
+        let dt = 1.0/hz as f64;
+        let mut crew = Watch::default();
+        for q in &mut crew.hands { q.away = true; }
+        let mut q = Sailor::default();
+        q.path.at = [-3.5,1.4,2.18];
+        q.path.left = 1;
+        let start = Step::new(q);
+        let mut previous = [None;40];
+        previous[0] = Some(start);
+        let travel = deck::run_speed(0)*dt;
+        q.path.at[0] += travel;
+        q.offset[1] = travel;
+        crew.hands[0] = q;
+        crew.separate(previous,dt);
+        let end = Step::new(crew.hands[0]).point();
+        let moved = deck::distance(start.point(),end);
+        assert!(end[0]>start.at[0] && end[1]>start.at[1]);
+        assert!(moved<=travel+1e-6,"{hz} Hz moved {moved} m, budget {travel}");
     }
 }
 
 impl Watch {
-    fn separate(mut self) {
+    fn separate(mut self, previous:[Option<Step>;40],dt:f64) {
         let mut visible = [None;40];
-        for (p,q) in visible.iter_mut().zip(self.hands.iter()) {
-            if !q.hidden && !q.away { *p = Some(Footing::new(q)); }
+        for (i,((p,q),old)) in visible.iter_mut().zip(self.hands.iter_mut()).zip(previous).enumerate() {
+            if q.hidden || q.away { continue; }
+            // The shroud transfer can double the vertical component of
+            // a climb. On deck the route and every lateral correction
+            // share the runner's speed, including a retry after a hold.
+            let crossing = q.course.is_some() || old.is_some_and(|s|s.course.is_some());
+            let limit = dt*if crossing { 5.5 } else { deck::run_speed(i) };
+            let at = old.map(|s|s.point());
+            let mut foot = Footing::new(*q,at,limit);
+            // Set the target on the next support and walk towards
+            // it. Reprojecting the intermediate point back onto the old
+            // deck every frame traps a hand at a discontinuity, such as
+            // the gap between the stairs' outside and inside clearances.
+            if let Some(start) = old && foot.distance()>limit+1e-6 {
+                foot.limit_step();
+                let x = foot.at[0]+foot.offset[0];
+                let y = foot.at[1]+foot.offset[1];
+                // Retain approach speed while aligning. Otherwise the
+                // shorter next stride can land back on the old side of
+                // the boundary and undo all of this lateral travel.
+                let speed = q.path.speed;
+                start.wait(mut *q);
+                q.path.speed = speed;
+                foot.at = start.at;
+                foot.offset = [x-start.at[0],y-start.at[1]];
+            }
+            *p = Some(foot);
         }
-        for _ in 0..4 {
+        // The lead is fixed in ship space. Resolve the standing parts
+        // once per step, outside the iterative crowd solver.
+        let mut lines = [Line::default();40];
+        let mut n = 0;
+        for q in &self.hands {
+            if q.slot==13 && q.path.left==0 && !q.away && !q.hidden {
+                if let Some(place) = lines.get_mut(n) {
+                    *place = line(*q);
+                    n += 1;
+                }
+            }
+        }
+        let lines = lines.get(..n).unwrap();
+        for _ in 0..8 {
             let mut changed = false;
+            for foot in visible.iter_mut().flatten() {
+                if let Some(post) = foot.obstruction(lines,0.42) {
+                    let push = foot.correction(post,0.42);
+                    changed |= foot.shift(push);
+                }
+            }
             for i in 1..40 {
                 let (before,after) = visible.split_at_mut(i);
                 let Some(Some(q)) = after.first_mut() else { continue; };
@@ -439,10 +781,148 @@ impl Watch {
             }
             if !changed { break; }
         }
-        for (q,p) in self.hands.iter_mut().zip(visible) {
-            if let Some(p) = p { q.offset = p.offset; }
+        // No room to sidestep at this entrance. Keep a whole step only
+        // when the sweep clears both torsos. A new hold can block the
+        // walker behind it. Each pass stops at least one more walker.
+        let mut waiting = 0u64;
+        for (i,p) in visible.iter_mut().enumerate() {
+            if let Some(foot) = p.as_mut() && foot.blocked(lines) {
+                *foot = foot.held();
+                waiting |= 1<<i;
+            }
+        }
+        for _ in 0..40 {
+            let before = waiting;
+            for i in 1..40 {
+                let (earlier,after) = visible.split_at_mut(i);
+                let Some(Some(q)) = after.first_mut() else { continue; };
+                let Some(hand) = self.hands.get(i) else { continue; };
+                for (j,p) in earlier.iter_mut().enumerate() {
+                    let Some(o) = p.as_mut() else { continue; };
+                    if q.old.is_none() || o.old.is_none() || q.sweep(*o,CORE).is_none() { continue; }
+                    // A hold cannot repair a pre-existing contact.
+                    if q.held().sweep(o.held(),CORE).is_some() { continue; }
+                    // A hand who has waited longer goes first whenever
+                    // the other can safely hold. Stable index breaks ties.
+                    let first = self.hands.get(j).is_some_and(|h|h.queued>hand.queued);
+                    if q.sweep(o.held(),CORE).is_some() || (first && q.held().sweep(*o,CORE).is_none()) {
+                        *q = q.held();
+                        waiting |= 1<<i;
+                    }
+                    if q.sweep(*o,CORE).is_some() {
+                        *o = o.held();
+                        waiting |= 1<<j;
+                    }
+                }
+            }
+            if before==waiting { break; }
+        }
+        // If a corner clips the shared correction, try the previous lane
+        // then one bounded sidestep to each side of the route. Commit only
+        // a proposal clearing the whole watch, including other holds.
+        if waiting!=0 {
+            for i in 0..40 {
+                if waiting & (1<<i)==0 { continue; }
+                let Some(old) = previous[i] else { continue; };
+                let Some(hand) = self.hands.get_mut(i) else { continue; };
+                let Some(held) = visible[i] else { continue; };
+                let limit = held.limit;
+                let trial = Footing::new(*hand,Some(old.point()),limit);
+                if !trial.moving { continue; }
+                // On a tread only cross-beam room is available. On a
+                // ratline pass along the rope, never out over the sea.
+                let (s,c) = if trial.aloft { (1.0,0.0) }
+                    else if trial.stair { (0.0,1.0) }
+                    else { math::sin_cos(hand.path.target) };
+                for side in [0.0,-limit,limit] {
+                    let mut foot = trial;
+                    foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
+                    foot.bound();
+                    if foot.distance()>limit+1e-6 || foot.blocked(lines) { continue; }
+                    if foot.clears(&visible,i) {
+                        if let Some(slot) = visible.get_mut(i) { *slot = Some(foot); }
+                        waiting &= !(1<<i);
+                        break;
+                    }
+                }
+                // The sweep uses the closer height for the entire step.
+                // If the next height would put the start inside a cap,
+                // move along the current rung before changing height.
+                if waiting & (1<<i)==0 || !trial.aloft || trial.at[2]==old.at[2]
+                    || hand.course.is_some() || old.course.is_some() || deck::deck(old.n) { continue; }
+                let mut rung = Footing { at:old.at,offset:old.offset,..trial };
+                for (j,other) in visible.iter().enumerate() {
+                    let Some(o) = *other else { continue; };
+                    if j==i || !o.aloft || trial.sweep(o,CORE).is_none() { continue; }
+                    rung.shift(trial.correction(o,ALOFT_ROOM));
+                }
+                if rung.offset!=old.offset && rung.distance()<=limit+1e-6 && rung.clears(&visible,i) {
+                    old.wait(mut *hand);
+                    if let Some(slot) = visible.get_mut(i) { *slot = Some(rung); }
+                    waiting &= !(1<<i);
+                }
+            }
+        }
+        let mut stalled = 0u64;
+        for (i,((q,p),old)) in self.hands.iter_mut().zip(visible).zip(previous).enumerate() {
+            let Some(p) = p else { q.queued=0.0; continue; };
+            if let Some(step) = old && waiting & (1<<i)!=0 { step.wait(mut *q); }
+            else { q.offset = p.offset; }
+            // A sidestep can carry a sailor past the end of the nominal
+            // stride. Resume the deck leg from where the solver placed
+            // the feet. Leave rung and stair coordinates on their rails.
+            if !p.aloft && q.offset.iter().any(|v|v.abs()>crate::obstacles::RECOVERY)
+                && q.path.next().is_some_and(|leg|leg.mode==0) {
+                q.path.at[0] += q.offset[0];
+                q.path.at[1] += q.offset[1];
+                q.offset = [0.0;2];
+            }
+            let before = q.queued;
+            q.queued = if q.path.left>0 && q.path.speed==0.0 { before+dt } else { 0.0 };
+            // Search once on entering the same long wait that permits
+            // probing the queue, never during the collision iterations.
+            if before<=1.0 && q.queued>1.0 { stalled |= 1<<i; }
+        }
+        while stalled!=0 {
+            let i = stalled.trailing_zeros() as usize;
+            stalled &= stalled-1;
+            if let Some(q) = self.hands.get(i) {
+                let mut hand = *q;
+                self.around_workers(mut hand,i);
+                if let Some(slot) = self.hands.get_mut(i) { *slot = hand; }
+            }
         }
     }
+}
+
+test a_worker_closing_the_hatch_lane_can_be_walked_around {
+    let mut crew = Watch::default();
+    for q in &mut crew.hands { q.away = true; }
+    let mut walker = Sailor::default();
+    walker.path.n = 171;
+    walker.path.at = [2.54,1.19,2.18];
+    walker.offset = [0.188,0.140001];
+    walker.path.push(deck::Leg(n:164,mode:0,spot:None)).unwrap();
+    walker.path.push(deck::Leg(n:165,mode:0,spot:None)).unwrap();
+    let mut worker = Sailor::default();
+    worker.path.at = [2.45,1.75,2.18];
+    crew.hands[1] = worker;
+    let start = Step::new(walker).point();
+    let goal = deck::node(165);
+    assert!(!crate::obstacles::unobstructed(start,goal));
+    let [dx,dy] = crate::obstacles::slide(start,[goal[0]-start[0],goal[1]-start[1]],start);
+    assert!(crew.occupied(0,start,[start[0]+dx,start[1]+dy,start[2]]));
+    crew.around_workers(mut walker,0);
+    assert_eq!(Step::new(walker).point(),start);
+    assert!(walker.path.left>2);
+    assert_eq!(walker.path.legs[0].n,164);
+    let mut at = start;
+    for leg in walker.path.legs[1..walker.path.left].iter().rev() {
+        let end = leg.point();
+        assert!(!crew.occupied(0,at,end) && crate::obstacles::unobstructed(at,end));
+        at = end;
+    }
+    assert_eq!(at,deck::node(165));
 }
 
 #[test]
@@ -461,7 +941,8 @@ fn a_short_watch_keeps_the_wheel_and_reefs_with_two_hands() {
             assert_eq!(hands,2.0);
         }
     }
-    assert!(worked);
+    assert!(worked,"short watch routes (job, from, to, position, offset, wait) {:?}",
+        [crew.hands[2],crew.hands[3]].map(|q|(q.slot,q.path.n,q.path.next().map(|leg|leg.n),q.path.at,q.offset,q.queued)));
     assert_eq!(crew.set[10],0.0);
 }
 
@@ -530,12 +1011,56 @@ fn watch_changes_while_the_ship_sails() {
     let high = crew.water;
     assert!(high > 0.22 && high < 0.25);
     let mut low = high;
-    for _ in 600..3600 {
+    let mut pump_ticks = 0.0;
+    let mut longest = 0.0_f64;
+    let mut blocked = None;
+    let mut nearest = None;
+    let mut flight = [None;40];
+    for tick in 600..3600 {
+        pump_ticks += crew.pumps();
         crew.step(1.0/30.0,24,18.0,gale,0.0,0.0);
         low = low.min(crew.water);
+        for (i,q) in crew.hands[..24].iter().enumerate() {
+            if q.queued<=longest { continue; }
+            let Some(leg) = q.path.next() else { continue; };
+            if leg.mode!=0 { continue; }
+            longest = q.queued;
+            blocked = Some((tick,i,q.slot,q.path.n,leg.n,q.path.left,q.path.at,q.offset,leg.point()));
+            let center = |hand:Sailor| [hand.path.at[0]+hand.offset[0],hand.path.at[1]+hand.offset[1],hand.path.at[2]];
+            let at = center(*q);
+            if let Some(stair) = q.passage {
+                flight = crew.hands.map(|o| {
+                    let p = center(o);
+                    let close = |node| deck::distance(p,deck::node(node))<1.0;
+                    if !o.hidden && !o.away && (close(stair.from) || close(stair.to)
+                        || o.passage.is_some_and(|s|s.from==stair.from || s.from==stair.to)) {
+                        Some((o.path.n,o.path.next().map(|l|l.n),p,o.passage.map(|s|(s.from,s.to,s.wait,s.granted))))
+                    } else { None }
+                });
+            }
+            let mut closest = f64::INFINITY;
+            nearest = None;
+            for (j,o) in crew.hands.iter().enumerate() {
+                if i==j || o.away || o.hidden { continue; }
+                let p = center(*o);
+                let dz = ((p[2]-at[2]).abs()-1.10).max(0.0);
+                let gap = deck::distance(at,[p[0],p[1],at[2]+dz]);
+                if gap<closest {
+                    closest = gap;
+                    nearest = Some((j,o.slot,o.path.n,o.path.next().map(|l|l.n),o.queued,p,gap));
+                }
+            }
+        }
     }
-    assert!(low < 0.22 && crew.water < 0.35);
-    assert!((crew.water-0.25782322303350313).abs() < 1e-9);
+    // A routine queue on deck must clear within the time a walking
+    // sailor needs to traverse the entire 36 m ship.
+    assert!(longest<30.0,"stationary deck queue for {longest} seconds, (tick,hand,job,from,to,left,at,offset,target) {blocked:?}, nearest (hand,job,from,to,wait,position,gap) {nearest:?}, flight (from,to,position,request) {flight:?}");
+    assert!(low < 0.22 && crew.water < 0.35,"{low} {} {pump_ticks}",crew.water);
+    // Queues change individual arrival times. Balance 100 seconds of
+    // leakage against 1.1 percent of the bilge per occupied pump-second.
+    let incoming = 100.0*(0.030*gale*gale-0.004);
+    assert!(pump_ticks>=1550.0 && pump_ticks<2100.0,"{pump_ticks}");
+    assert!((crew.water-high-incoming+0.011*pump_ticks/30.0).abs()<1e-9);
     assert!(crew.hands[..24].iter().any(|q| q.slot == SLEEP && q.hidden));
     assert!(crew.hands[..24].iter().any(|q| q.slot == MEND));
 }
@@ -559,7 +1084,8 @@ fn squall_then_change_of_course_then_calm() {
         }
     }
     assert!(reefed);
-    assert_eq!(crew.set[..11],[1.0;11]);
+    assert_eq!(crew.set[..11],[1.0;11],"unfinished routes (job, from, to, position, offset, wait) {:?}",
+        crew.hands.map(|q|q.path.next().map(|leg|(q.slot,q.path.n,leg.n,q.path.at,q.offset,q.queued))));
     assert!(crew.water < 0.2,"{}",crew.water);
 }
 
@@ -612,22 +1138,23 @@ fn check_crowd(hz:usize, summon:usize, storm:usize, size:f64) {
 fn walkers_give_way_at_the_landings_and_stay_inside_the_bow() {
     for root in [245,247,249,251] {
         let origin = deck::node(root);
-        let mut a = Footing(at:origin, offset:[0.0;2],moving:true,stair:true,aloft:false);
+        let mut a = Footing(at:origin, offset:[0.0;2],moving:true,stair:true,aloft:false,old:None,reach:0.72,limit:2.0);
         let mut b = a;
         assert!(a.separate(mut b));
-        assert!(a.offset[1]-b.offset[1]>0.6);
-        let mut passer = Footing(at:origin,offset:[0.0;2],moving:true,stair:false,aloft:false);
+        let room = crate::walk::stairs(origin[0]).throat(CORE*0.5);
+        assert!(a.offset[1]>b.offset[1] && room*2.0<CORE);
+        let mut passer = Footing(at:origin,offset:[0.0;2],moving:true,stair:false,aloft:false,old:None,reach:0.72,limit:2.0);
         let lane = a.offset;
         assert!(a.separate(mut passer));
         assert_eq!(a.offset,lane);
         for p in [a,b] {
             assert_eq!(p.offset[0],0.0);
-            assert!(p.offset[1].abs()<=0.32);
+            assert!(p.offset[1].abs()<=room);
         }
     }
     let x = 14.0;
     let y = deck::rail(x);
-    let mut a = Footing(at:[x,y,3.95],offset:[0.70,0.70],moving:true,stair:false,aloft:false);
+    let mut a = Footing(at:[x,y,3.95],offset:[0.70,0.70],moving:true,stair:false,aloft:false,old:None,reach:0.72,limit:2.0);
     a.bound();
     assert!(y+a.offset[1]<=deck::rail(x+a.offset[0])+1e-8);
 }
@@ -660,9 +1187,13 @@ fn hands_wait_on_the_planks_until_they_can_reach_a_shroud() {
                 waiting+=1;
                 assert!((z-inside[2]).abs()<0.08);
                 assert!(pose.hands.iter().all(|p| p.z<1.2));
-                assert!(pose.feet.iter().all(|p| p.z.abs()<0.12));
+                assert!(pose.feet.iter().all(|p| p.z.abs()<0.12),
+                    "lifted boots while waiting {i} tick {tick} at {:?}, feet {:?}",q.path.at,pose.feet);
             }
         }
     }
     assert!(waiting>30 && mounted>30,"wait {waiting}, climb {mounted}");
 }
+
+#[cfg(test)]
+mod crossings;

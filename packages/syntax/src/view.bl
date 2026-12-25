@@ -55,7 +55,7 @@ pub use self::{
             TypeBoundList, TypeParam, UnderscoreExpr, Union, UnionType, UnsafeBinderCastExpr,
             UnsafeBinderType, UnsafeMeta, Use, UseBoundGenericArg, UseBoundGenericArgs, UseTree,
             UseTreeList, Variant, VariantDef, VariantList, Visibility, VisibilityInner, WhereClause,
-            WherePred, WhileExpr, WildcardPat, YeetExpr, YieldExpr,
+            WherePred, WhileExpr, WildcardPat, WithExpr, YeetExpr, YieldExpr,
         },
         tokens::{
             Byte, ByteString, CString, Char, Comment, FloatNumber, Ident, IntNumber, String,
@@ -214,6 +214,15 @@ impl<L: Typed, R: Typed> Typed for Either<L, R> {
 
 impl Typed for crate::ast::Macro {
     type Of<'t> = Macro<'t>;
+}
+
+/// The view of an owned node, borrowed from it.
+#[inline]
+pub fn of<N: crate::AstNode + Typed>(owned: &N) -> N::Of<'_> {
+    let Some(view) = <N::Of<'_> as AstNode<'_>>::cast(owned.syntax().as_view()) else {
+        panic!("a handle's node casts to its view type");
+    };
+    view
 }
 
 impl<T> Parse<T> {

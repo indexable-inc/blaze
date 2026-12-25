@@ -83,6 +83,25 @@ fn should_skip_module<T: FormatHandler>(
     Ok(!config.format_generated_files() && is_generated_file(src, config))
 }
 
+fn format_manifest<T: FormatHandler>(
+    file: FileName,
+    text: &str,
+    config: &Config,
+    psess: &ParseSess,
+    handler: &mut T,
+) -> Result<FormatReport, ErrorKind> {
+    let mut report = FormatReport::new();
+    let formatted = match crate::manifest::format(text, config.max_width()) {
+        Ok(formatted) => formatted,
+        Err(error) => return Err(ErrorKind::Manifest { file, error }),
+    };
+    if let Err(difference) = crate::fidelity::compare(text, &formatted) {
+        return Err(ErrorKind::Unfaithful { file, difference });
+    }
+    handler.handle_formatted_file(psess, file, formatted, &mut report)?;
+    Ok(report)
+}
+
 // Format an entire crate (or subset of the module tree).
 fn format_project<T: FormatHandler>(
     input: Input,
@@ -97,6 +116,15 @@ fn format_project<T: FormatHandler>(
     let psess = ParseSess::new(config)?;
     if config.skip_children() && psess.ignore_file(&main_file) {
         return Ok(FormatReport::new());
+    }
+
+    if let Input::File(path) = &input
+        && crate::manifest::has_name(path)
+    {
+        let text = std::fs::read_to_string(path)?;
+        if crate::manifest::has_fields(&text) {
+            return format_manifest(main_file, &text, config, &psess, handler);
+        }
     }
 
     // Parse the crate.
@@ -248,6 +276,13 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             snippet_provider.entire_snippet(),
         );
 
+        if source_file::is_blaze_name(&path)
+            && let Err(difference) =
+                crate::fidelity::compare(snippet_provider.entire_snippet(), &visitor.buffer)
+        {
+            return Err(ErrorKind::Unfaithful { file: path, difference });
+        }
+
         if visitor.macro_rewrite_failure {
             self.report.add_macro_format_failure();
         }
@@ -354,6 +389,8 @@ impl FormattingError {
             ErrorKind::DeprecatedAttr
             | ErrorKind::BadAttr
             | ErrorKind::VersionMismatch
+            | ErrorKind::Unfaithful { .. }
+            | ErrorKind::Manifest { .. }
             | ErrorKind::ModuleResolutionError(_)
             | ErrorKind::InvalidGlobPattern(_) => false,
         }
@@ -584,6 +621,8 @@ impl<'a> FormatLines<'a> {
             | ErrorKind::ModuleResolutionError(_)
             | ErrorKind::ParseError
             | ErrorKind::VersionMismatch
+            | ErrorKind::Unfaithful { .. }
+            | ErrorKind::Manifest { .. }
             | ErrorKind::InvalidGlobPattern(_) => true,
         }
     }

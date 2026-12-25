@@ -1,0 +1,382 @@
+//! Reserve a party and a pump independently for each incident. Crew
+//! indices name permanent members of the watch, even while below deck.
+//! A reused incident slot must never inherit the previous team's work.
+use crate::{deck,fire::{Fire,SITES},watch::{Watch,Sailor,FREE,LEAD,HELM,PUMP,MEND,YARDS}};
+
+const JOBS:[usize;2] = [MEND,PUMP];
+const REACH:f64 = 7.0;
+
+#[derive(Clone,Copy,Default)]
+type Team(id:Option<ecs::Entity>, hands:[Option<usize>;2], waiting:f64,
+    blocked:[Option<usize>;2])
+
+#[derive(Clone,Copy,Default)]
+type Response(teams:[Team;SITES])
+
+impl Fire {
+    /// Watch indices of the assigned bucket or repair hand and pump
+    /// operator, in that order. Includes hands walking to their stations.
+    pub fn responders(self, site:usize) -> [Option<usize>;2] {
+        if let Some(team) = self.response.teams.get(site) {
+            if team.id.is_some() && team.id==self.id(site) { return team.hands; }
+        }
+        [None;2]
+    }
+
+    fn safe(self, p:deck::Point) -> bool {
+        for i in 0..SITES {
+            let [x,y,z,heat,_,_,_,_] = self.site(i);
+            if heat>0.0 && deck::distance(p,[x,y,z])<0.9 { return false; }
+        }
+        true
+    }
+}
+
+// An ordinary queue is transient. After several seconds with no forward
+// progress, let a different hand try an approach from another station.
+fn blocked(q:Sailor) -> bool {
+    q.path.left>0 && q.queued>=3.0
+}
+
+fn available(q:Sailor) -> bool {
+    !q.away && !q.hidden && q.slot!=LEAD && q.slot!=HELM && !blocked(q)
+}
+
+// Estimate unobstructed travel at the same pace as the watch. Consume
+// the itinerary on a copy so each transfer sees its actual starting node.
+fn travel(path:deck::Path, index:usize) -> f64 {
+    let mut path = path;
+    let mut seconds = 0.0;
+    while let Some(leg) = path.next() {
+        let end = leg.point();
+        seconds += deck::distance(path.at,end)/path.cruise(leg,index,true);
+        path.at = end;
+        path.n = leg.n;
+        path.left -= 1;
+    }
+    seconds
+}
+
+impl Watch {
+    // Validate both ends of every reservation after a strike, relocation,
+    // change of watch, extinguishment or reset. Never clear a bilge job.
+    fn stand_down(mut self, mut fire:Fire) {
+        let mut kept = [false;40];
+        for i in 0..SITES {
+            let [x,y,z,heat,damage,_,_,_] = fire.site(i);
+            let id = fire.id(i);
+            let mut team = fire.response.teams[i];
+            if id.is_none() || (heat<=0.0 && damage<=0.0) {
+                fire.response.teams[i] = Team::default();
+                continue;
+            }
+            if id!=team.id { team = Team { id,..Team::default() }; }
+            for k in 0..2 {
+                let Some(j) = team.hands[k].take() else { continue; };
+                if k==1 && (heat<=0.0 || team.hands[0].is_none()) { continue; }
+                let Some(q) = self.hands[..self.n].get(j) else { continue; };
+                if !q.responding || q.slot!=JOBS[k] { continue; }
+                if blocked(*q) { team.blocked[k] = Some(q.spot); }
+                if !available(*q) { continue; }
+                let p = deck::station(q.spot);
+                if !fire.safe(p) || (k==0 && deck::distance(p,[x,y,z])>REACH) { continue; }
+                if let Some(used) = kept.get_mut(j) && !*used {
+                    *used = true;
+                    team.hands[k] = Some(j);
+                }
+            }
+            fire.response.teams[i] = team;
+        }
+        for (q,used) in self.hands.iter_mut().zip(kept) {
+            if q.responding && !used {
+                q.responding = false;
+                q.slot = FREE;
+                q.delay = 0.0;
+            }
+        }
+    }
+
+    fn dispatch(mut self, mut fire:Fire, dt:f64) -> [(f64,f64);SITES] {
+        self.stand_down(mut fire);
+        let mut effort = [(0.0,0.0);SITES];
+        if self.n==0 { return effort; }
+        // Ordinary pump reservations belong to the bilge. Leave a hand
+        // available to start pumping too if the water has just risen.
+        let mut free = 0usize;
+        let mut draining = false;
+        for (i,q) in self.hands[..self.n].iter().enumerate() {
+            if i==0 { continue; }
+            if !available(*q) { continue; }
+            if q.slot==PUMP && !q.responding { draining = true; }
+            else { free+=1; }
+        }
+        if self.water>0.22 && !draining { free = free.saturating_sub(1); }
+        let mut order = [(0.0_f64,0usize);SITES];
+        for i in 0..SITES {
+            let [_,_,_,heat,damage,_,_,_] = fire.site(i);
+            let team = fire.response.teams[i];
+            let risk = if heat>0.0 { 2.0+heat } else { damage };
+            // Give a walking party time to arrive. Waiting requests gain
+            // one priority unit per half minute, including cold repairs.
+            let priority = if team.hands[0].is_some() { 1.0 } else { team.waiting/30.0 };
+            order[i] = (risk+priority,i);
+        }
+        order.sort_unstable_by(|a,b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Give each fire a bucket before adding hose support. Release
+        // displaced reservations before looking for the nearest hand.
+        let mut need = [[false;2];SITES];
+        for k in 0..2 {
+            for &(_,i) in order.iter() {
+                if i>=SITES { continue; }
+                if fire.response.teams[i].id.is_none() { continue; }
+                if free>0 && (k==0 || fire.site(i)[3]>0.0) {
+                    need[i][k] = true;
+                    free-=1;
+                } else { fire.response.teams[i].hands[k] = None; }
+            }
+        }
+        self.stand_down(mut fire);
+        // An unreachable station cannot consume a crew slot. Offer it
+        // to the next request instead, preserving the order above.
+        let mut spare = 0usize;
+        for k in 0..2 {
+            for &(_,i) in order.iter() {
+                if i>=SITES { continue; }
+                if fire.response.teams[i].id.is_none() { continue; }
+                let [x,y,z,heat,_,_,_,_] = fire.site(i);
+                let at = [x,y,z];
+                let mut team = fire.response.teams[i];
+                if k==1 && (team.hands[0].is_none() || heat<=0.0) {
+                    if need[i][k] { spare+=1; }
+                    continue;
+                }
+                if (need[i][k] || spare>0) && team.hands[k].is_none() {
+                    team.hands[k] = self.reserve(fire,JOBS[k],at,team.blocked[k]);
+                    if need[i][k] && team.hands[k].is_none() { spare+=1; }
+                    if !need[i][k] && team.hands[k].is_some() { spare-=1; }
+                }
+                if k==0 { team.waiting = if team.hands[0].is_none() { team.waiting+dt } else { 0.0 }; }
+                fire.response.teams[i] = team;
+                let Some(j) = team.hands[k] else { continue; };
+                let Some(q) = self.hands.get_mut(j) else { continue; };
+                if q.path.left!=0 { continue; }
+                let [a,b,c] = q.path.at;
+                let p = [a+q.offset[0],b+q.offset[1],c];
+                if !fire.safe(p) || (k==0 && deck::distance(p,at)>REACH) { continue; }
+                let work = 1.0-0.22*q.tired-0.12*q.hungry;
+                if k==0 {
+                    q.path.target = math::atan2(y-p[1],x-p[0]);
+                    effort[i].0 = work;
+                } else { effort[i].1 = work; }
+            }
+        }
+        effort
+    }
+
+    fn reserve(mut self, fire:Fire, job:usize, at:deck::Point, avoid:Option<usize>) -> Option<usize> {
+        let pumps = deck::spots(PUMP);
+        let spots = if job==PUMP { pumps.start..pumps.end }
+            else { deck::spots(YARDS.start).start..deck::spots(MEND).end };
+        let mut best = None;
+        let mut cost = (true,f64::INFINITY,f64::INFINITY);
+        for spot in spots.start..spots.end {
+            if job==MEND && pumps.contains(&spot) { continue; }
+            let p = deck::station(spot);
+            let gap = if job==PUMP { 0.0 } else { deck::distance(p,at) };
+            if gap>REACH || !fire.safe(p) { continue; }
+            // Every station within reach delivers water at the same rate.
+            // Break ties by throw length, but never spend time climbing
+            // past a safe throwing position. Retry a blockage only last.
+            let rank = |seconds:f64| (avoid==Some(spot),seconds,gap);
+            for (i,q) in self.hands[..self.n].iter().enumerate() {
+                if i==0 || q.responding || q.slot==PUMP || !available(*q) { continue; }
+                // Skip pathfinding when even a straight sprint cannot win.
+                let start = q.course.unwrap_or(q.path.at);
+                if rank(deck::distance(start,p)/deck::run_speed(i))>=cost || !self.vacant(i,job,spot) { continue; }
+                if self.hands.iter().any(|o|o.responding && deck::distance(p,deck::station(o.spot))<0.63) { continue; }
+                let mut path = q.path;
+                path.at = start;
+                if path.route(spot).is_none() { continue; }
+                let arrival = rank(travel(path,i));
+                if arrival>=cost { continue; }
+                cost = arrival;
+                best = Some((i,spot,path));
+            }
+        }
+        let (i,spot,path) = best?;
+        let q = self.hands.get_mut(i)?;
+        q.path.legs = path.legs;
+        q.path.left = path.left;
+        q.slot = job;
+        q.spot = spot;
+        q.responding = true;
+        q.delay = 0.0;
+        q.since = 0.0;
+        Some(i)
+    }
+}
+
+#[test]
+fn a_hand_in_range_does_not_climb_past_the_first_throw() {
+    let mut watch = Watch::default();
+    watch.n = 3;
+    let spot = deck::spots(MEND).end-1;
+    let q = &mut watch.hands[2];
+    q.slot = MEND;
+    q.spot = spot;
+    q.path.arrive(spot);
+    let at = [-11.0,0.0,21.0];
+    assert!(deck::distance(q.path.at,at)<REACH);
+    let mut fire = Fire::default();
+    fire.ignite(at,0.0);
+    assert_eq!(watch.reserve(fire,MEND,at,None),Some(2));
+    assert_eq!(watch.hands[2].spot,spot);
+    assert_eq!(travel(watch.hands[2].path,2),0.0);
+}
+
+#[test]
+fn the_party_takes_the_closer_ladder_even_when_the_lookout_is_nearer_by_air() {
+    let mut watch = Watch::default();
+    watch.step(0.0,4,18.0,0.6,0.0,0.0);
+    // The lookout must descend the mainmast first. A hand on the
+    // quarterdeck can start up the mizzen immediately.
+    for (i,slot,spot) in [(2,1,deck::spots(1).start),(3,15,deck::spots(15).start+4)] {
+        let q = watch.hands.get_mut(i).unwrap();
+        q.slot = slot;
+        q.spot = spot;
+        q.path.arrive(spot);
+    }
+    let at = [-11.0,0.0,21.0];
+    assert!(deck::distance(watch.hands[2].path.at,at)<deck::distance(watch.hands[3].path.at,at));
+    let mut fire = Fire::default();
+    fire.ignite(at,0.0);
+    assert_eq!(watch.reserve(fire,MEND,at,None),Some(3));
+    assert!(watch.hands[3].path.left>0);
+}
+
+#[test]
+fn a_blocked_party_yields_its_bucket_without_work_from_a_distance() {
+    let mut watch = Watch::default();
+    watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    let mut fire = Fire::default();
+    fire.ignite([11.6,-1.4,3.9],0.0);
+    watch.dispatch(mut fire,0.1);
+    let first = fire.responders(0)[0].unwrap();
+    let q = watch.hands.get_mut(first).unwrap();
+    assert!(q.path.left>0);
+    let blocked_spot = q.spot;
+    q.queued = 0.5;
+    watch.dispatch(mut fire,0.1);
+    assert_eq!(fire.responders(0)[0],Some(first));
+    watch.hands.get_mut(first).unwrap().queued = 4.0;
+    let effort = watch.dispatch(mut fire,0.1);
+    let relief = fire.responders(0)[0].unwrap();
+    assert_ne!(first,relief);
+    assert_ne!(watch.hands.get(relief).unwrap().spot,blocked_spot);
+    assert!(!watch.hands.get(first).unwrap().responding);
+    assert_eq!(effort[0].0,0.0);
+    watch.hands.get_mut(relief).unwrap().path.walk(180.0,relief,true,1.0);
+    let arrived = watch.dispatch(mut fire,0.1);
+    assert!(arrived[0].0>0.0);
+}
+
+#[test]
+fn each_fire_gets_distinct_stations_and_only_arrivals_do_work() {
+    let mut watch = Watch::default();
+    watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    let mut fire = Fire::default();
+    fire.ignite([11.6,-1.4,3.9],0.0);
+    fire.ignite([-16.0,1.0,4.7],0.0);
+    assert_eq!(watch.dispatch(mut fire,0.1),[(0.0,0.0);SITES]);
+    let bow = (0..SITES).find(|&i|fire.site(i)[0]>10.0).unwrap();
+    let aft = (0..SITES).find(|&i|fire.site(i)[0]< -10.0).unwrap();
+    let mut seen = 0u64;
+    for i in [bow,aft] {
+        let [x,y,z,_,_,_,_,_] = fire.site(i);
+        for (job,index) in JOBS.into_iter().zip(fire.responders(i)) {
+            let j = index.unwrap();
+            assert!(j>=2 && j<watch.n);
+            assert_eq!(seen & (1u64<<j),0);
+            seen |= 1u64<<j;
+            let hand = watch.hands.get(j).unwrap();
+            assert!(hand.responding && hand.slot==job && hand.path.left>0);
+            let p = deck::station(hand.spot);
+            assert!(fire.safe(p));
+            if job==MEND { assert!(deck::distance(p,[x,y,z])<=REACH); }
+        }
+    }
+    let party = fire.responders(bow)[0].unwrap();
+    watch.hands.get_mut(party).unwrap().path.walk(180.0,party,true,1.0);
+    let effort = watch.dispatch(mut fire,0.1);
+    assert!(effort.get(bow).unwrap().0>0.0);
+    assert_eq!(effort.get(bow).unwrap().1,0.0);
+    assert_eq!(*effort.get(aft).unwrap(),(0.0,0.0));
+
+    // A moving flame can make a previously safe station untenable.
+    let at = watch.hands.get(party).unwrap().path.at;
+    assert!(fire.relocate(fire.id(bow).unwrap(),at));
+    let moved = watch.dispatch(mut fire,0.1);
+    assert_eq!(moved.get(bow).unwrap().0,0.0);
+    let replacement = fire.responders(bow)[0].unwrap();
+    assert!(fire.safe(deck::station(watch.hands.get(replacement).unwrap().spot)));
+
+    // Dismissals invalidate even an underway reservation.
+    watch.step(0.1,4,18.0,0.6,0.0,0.0);
+    watch.dispatch(mut fire,0.1);
+    assert!(watch.hands[4..].iter().all(|q|!q.responding));
+    for i in [bow,aft] {
+        assert!(fire.responders(i).into_iter().flatten().all(|j|j<4));
+    }
+}
+
+#[test]
+fn a_short_watch_gives_up_its_fire_pump_to_staff_two_sites() {
+    let mut watch = Watch::default();
+    watch.step(0.0,4,18.0,0.6,0.0,0.0);
+    let mut fire = Fire::default();
+    fire.ignite([11.6,-1.4,3.9],0.0);
+    watch.dispatch(mut fire,0.1);
+    assert_eq!(watch.hands.iter().filter(|q|q.responding && q.slot==PUMP).count(),1);
+    fire.ignite([-16.0,1.0,4.7],0.0);
+    watch.dispatch(mut fire,0.1);
+    assert!(watch.hands[2..4].iter().all(|q|q.responding && q.slot==MEND));
+    assert!(watch.hands[..2].iter().all(|q|!q.responding));
+    let site = (0..SITES).find(|&i|fire.id(i).is_some()).unwrap();
+    let id = fire.id(site);
+    fire.reset(mut watch);
+    assert!(watch.hands.iter().all(|q|!q.responding));
+    assert_eq!(fire.responders(site),[None;2]);
+    fire.ignite([11.6,-1.4,3.9],0.0);
+    assert_ne!(fire.id(site),id);
+    assert_eq!(fire.responders(site),[None;2]);
+}
+
+#[test]
+fn the_bilge_keeps_its_operator_while_waiting_requests_gain_priority() {
+    let mut watch = Watch::default();
+    watch.step(0.0,4,18.0,0.6,0.0,0.0);
+    watch.water = 0.5;
+    let station = deck::spots(PUMP).start;
+    watch.hands[3].slot = PUMP;
+    watch.hands[3].spot = station;
+    watch.hands[3].path.arrive(station);
+    let mut fire = Fire::default();
+    fire.ignite([11.6,-1.4,3.9],1.0);
+    fire.ignite([-16.0,1.0,4.7],0.0);
+    let cool = (0..SITES).find(|&i|fire.site(i)[0]>10.0).unwrap();
+    let hot = (0..SITES).find(|&i|fire.site(i)[0]< -10.0).unwrap();
+    watch.dispatch(mut fire,0.1);
+    assert_eq!(fire.responders(hot),[Some(2),None]);
+    assert_eq!(fire.responders(cool),[None;2]);
+    // Keep both requests pending to exercise the wait clock alone.
+    for _ in 0..120 {
+        watch.dispatch(mut fire,1.0);
+        if fire.responders(cool)[0].is_some() { break; }
+    }
+    assert_eq!(fire.responders(cool),[Some(2),None]);
+    assert_eq!(fire.responders(hot),[None;2]);
+    assert_eq!(watch.workers(PUMP),1.0);
+    fire.reset(mut watch);
+    assert_eq!(watch.workers(PUMP),1.0);
+    assert_eq!(watch.hands[1].slot,HELM);
+}

@@ -44,6 +44,16 @@ fn anchor(spot: usize) -> usize { short(SPOTS+26*spot) }
 fn station(spot: usize) -> Point {
     if spot == 0 { return [-13.53,0.0,4.4915]; }
     let p = point(SPOTS+26*spot+2);
+    // A lookout facing outboard needs a clear patch of rail. Keep the
+    // entrance free for the two files stepping onto and off the channel.
+    if spots(17).contains(&spot) {
+        let mast = if p[0]>5.0 { 0 } else if p[0]< -6.0 { 2 } else { 1 };
+        let entry = crate::standing::boarding(mast,p[1]>0.0).x+crate::standing::TURN;
+        if (p[0]-entry).abs()<0.9 {
+            let x = entry+(p[0]-entry).signum()*1.05;
+            return [x,p[1].signum()*rail(x),p[2]];
+        }
+    }
     if spots(18).contains(&spot) { shroud(anchor(spot),p) } else { p }
 }
 
@@ -51,12 +61,17 @@ fn station(spot: usize) -> Point {
 // the port fan in page-ocean's rigging, leaving the deck and yards fixed.
 // Only points reached entirely by climbing are on the shrouds.
 fn shroud(n: usize, p: Point) -> Point {
-    if p[1] <= 0.0 || deck(n) { return p; }
+    if deck(n) { return p; }
     let begin = short(28*n+24);
     let count = short(28*n+26) & 32767;
     for e in begin..begin+count {
         if short(EDGES+12*e+2) != 2 { return p; }
+        if deck(short(EDGES+12*e)) {
+            let mast = if p[0]>5.0 { 0 } else if p[0]< -6.0 { 2 } else { 1 };
+            return crate::standing::boarding(mast,p[1]>0.0).to_array();
+        }
     }
+    if p[1]<=0.0 { return p; }
     let (base,height) = if p[0] > 5.0 { (10.2,29.0) }
         else if p[0] > -6.0 { (-0.5,33.0) } else { (-11.0,25.0) };
     let (tip,y) = if p[2] > height*0.58 { (base-0.85,0.12) } else { (base-0.6,0.55) };
@@ -73,6 +88,9 @@ fn distance(a: Point, b: Point) -> f64 {
     math::sqrt(x*x+y*y+z*z)
 }
 
+fn pace_factor(index:usize) -> f64 { 0.92+(index%5) as f64*0.04 }
+fn run_speed(index:usize) -> f64 { 3.1*pace_factor(index) }
+
 #[derive(Clone,Copy,Default)]
 type Leg(n: usize, mode: u8, spot: Option<u8>)
 impl Leg {
@@ -81,7 +99,9 @@ impl Leg {
     fn point(self) -> Point {
         if let Some(spot) = self.spot { return station(spot as usize); }
         let p = node(self.n);
-        if self.mode == 2 { shroud(self.n,p) } else { p }
+        if self.mode == 2 { shroud(self.n,p) }
+        else if self.mode==0 && deck(self.n) { crate::obstacles::waypoint(p) }
+        else { p }
     }
 }
 #[derive(Clone,Copy,Default)]
@@ -116,6 +136,12 @@ impl Path {
     }
 
     fn route_to(mut self, end: usize, spot: Option<u8>) -> Option<()> {
+        self.route_if(end,spot,|_,_|true)
+    }
+
+    // A temporary restriction applies to both the graph edge and any
+    // shortcut that would otherwise cut straight through it.
+    fn route_if(mut self,end:usize,spot:Option<u8>,move allowed:impl Fn(usize,Leg)->bool) -> Option<()> {
         let next = self.next();
         let start = next.map(|leg| leg.n).unwrap_or(self.n);
         let mut far = [1e9;N];
@@ -141,8 +167,10 @@ impl Path {
                 let m = short(e);
                 let cost = *far.get(n)?+real(e+4);
                 if cost >= *far.get(m)?-1e-9 { continue; }
+                let mode = short(e+2) as u8;
+                if !allowed(n,Leg(n:m,mode:mode,spot:None)) { continue; }
                 *far.get_mut(m)? = cost;
-                *back.get_mut(m)? = Leg(n:n,mode:short(e+2) as u8,spot:None);
+                *back.get_mut(m)? = Leg(n:n,mode:mode,spot:None);
                 *open.get_mut(count)? = (cost+distance(node(m),dest),m);
                 count += 1;
             }
@@ -162,12 +190,22 @@ impl Path {
         let mut at = start;
         let mut path = Path::default();
         if let Some(leg) = next { path.push(leg)?; }
+        // A station can be offset from its anchor. Walk to the foot of
+        // the shroud before the landing curve starts at the deck node.
+        if len>0 && deck(start) && raw.get(len-1)?.mode==2
+            && next.map_or(self.at,|leg|leg.point())!=node(start) {
+            path.push(Leg(n:start,mode:0,spot:None))?;
+        }
         while len > 0 {
             len -= 1;
             let mut leg = *raw.get(len)?;
             while len > 0 && leg.mode == 0 && deck(leg.n) {
                 let after = *raw.get(len-1)?;
                 if after.mode != 0 || !deck(after.n) || !clear(at,after.n) { break; }
+                // The baked sight line starts at a node. A worker leaves a
+                // specific station, and the finished fittings can be wider.
+                let from = if path.left==0 { self.at } else { path.legs.get(path.left-1)?.point() };
+                if !crate::obstacles::unobstructed(from,after.point()) || !allowed(at,after) { break; }
                 leg = after;
                 len -= 1;
             }
@@ -183,18 +221,59 @@ impl Path {
         Some(())
     }
 
+    // Rejoin the blocked link at its far end. The shoulder may have
+    // backed away from the original start, so enter at the nearest
+    // reachable node. Leave the reserved job and later links intact.
+    fn detour(mut self,at:Point,move open:impl Fn(Point,Point)->bool) -> Option<()> {
+        let end = self.next()?;
+        if end.mode!=0 || end.spot.is_some() || !deck(end.n) { return None; }
+        let mut start = None;
+        let mut best = f64::INFINITY;
+        for n in 0..N {
+            if n==end.n || !deck(n) { continue; }
+            let leg = Leg(n:n,mode:0,spot:None);
+            let d = distance(at,node(n));
+            if d<best && open(at,leg.point()) {
+                start = Some(leg);
+                best = d;
+            }
+        }
+        let mut path = Path::default();
+        path.at = at;
+        path.push(start?)?;
+        path.route_if(end.n,None,|n,leg|leg.mode==0 && deck(leg.n)
+            && open(crate::obstacles::waypoint(node(n)),leg.point()))?;
+        let keep = self.left.checked_sub(1)?;
+        let left = keep+path.left;
+        self.legs.get_mut(keep..left)?.copy_from_slice(path.legs.get(..path.left)?);
+        self.left = left;
+        self.at = at;
+        Some(())
+    }
+
+    fn cruise(self, leg:Leg, index:usize, rush:bool) -> f64 {
+        if leg.mode==0 {
+            return if rush { run_speed(index) } else { 1.35*pace_factor(index) };
+        }
+        let mut speed = match leg.mode {
+            1 => if rush { 1.7 } else { 1.0 },
+            2 => if rush { 2.3 } else { 1.2 },
+            _ => 1.1,
+        }*pace_factor(index);
+        if leg.mode==2 && let Some(crossing) = self.transfer() {
+            // The sweep permits twice walking speed during the lift.
+            speed *= (2.0*crossing.scale()).min(1.0);
+        }
+        speed
+    }
+
     fn walk(mut self, dt: f64, index: usize, rush: bool, pace: f64) {
         let mut left = dt;
         while left > 0.0 {
             let Some(leg) = self.next() else { break; };
             let p = leg.point();
             let d = distance(self.at,p);
-            let cruise = match leg.mode {
-                0 => if rush { 3.1 } else { 1.35 },
-                1 => if rush { 1.7 } else { 1.0 },
-                2 => if rush { 2.3 } else { 1.2 },
-                _ => 1.1,
-            }*(0.92+(index%5) as f64*0.04);
+            let cruise = self.cruise(leg,index,rush);
             // Ease into a stride, brake to a stop at the final station,
             // and shed speed before transferring onto the ratlines.
             let limit = if self.left == 1 { cruise.min(math::sqrt(10.0*d)) } else { cruise };
@@ -228,30 +307,149 @@ impl Path {
 }
 
 // The graph measures a single edge from the last deck node to the
-// foot of the shroud. Walk across the planks before stepping over the
-// rail. Descending retraces exactly the same curve.
+// foot of the shroud. Walk to the open rail forward of the shroud,
+// step out, then turn aft onto the channel. Descending retraces it.
 #[derive(Clone,Copy)]
 type Landing(inside:Point, foot:Point, progress:f64)
 
 impl Landing {
+    fn gate(self) -> Point {
+        let x = self.foot[0]+crate::standing::TURN;
+        [x,rail(x)*self.foot[1].signum(),self.inside[2]]
+    }
+
+    // Leave a passing lane on either side of the turn.
+    fn lane(self) -> f64 {
+        0.32+0.40*((self.progress-0.75)*4.0).clamp(0.0,1.0)
+    }
+
+    // Step right up to the line before hauling up. The approach rises
+    // only as far as the toe of the lead boot; hands are still down.
+    fn approach(self) -> Point {
+        // With the full passing offset, the line remains within reach.
+        [self.foot[0]+0.45,self.foot[1],self.inside[2]+0.04]
+    }
+
+    fn distances(self) -> (f64,f64,f64,f64) {
+        let gate = self.gate();
+        let toe = self.approach();
+        let mid = Self { progress:0.75,..self }.point();
+        let a = distance(self.inside,gate);
+        let b = a+distance(gate,toe);
+        let c = b+distance(toe,mid);
+        (a,b,c,c+distance(mid,self.foot))
+    }
+
+    fn scale(self) -> f64 {
+        distance(self.inside,self.foot)/self.distances().3
+    }
+
+    // One graph step covers the same physical distance on either side
+    // of a corner. A fast stride cannot jump the narrow gate.
+    fn phase(self, fraction:f64) -> f64 {
+        let (a,b,c,end) = self.distances();
+        let d = end*fraction;
+        if d<=a { 0.5*d/a }
+        else if d<=b { 0.5+0.16*(d-a)/(b-a) }
+        else if d<=c { 0.66+0.09*(d-b)/(c-b) }
+        else { 0.75+0.25*(d-c)/(end-c) }
+    }
+
     fn point(self) -> Point {
         let [x,y,z] = self.inside;
         let [a,b,c] = self.foot;
+        let [u,v,_] = self.gate();
         let t = self.progress;
-        let walk = (2.0*t).min(1.0);
-        let lift = (2.0*t-1.0).max(0.0);
-        [x+(a-x)*walk,y+(b-y)*t,z+(c-z)*lift]
+        if t<=0.5 { return [x+(u-x)*2.0*t,y+(v-y)*2.0*t,z]; }
+        let [start,_,toe] = self.approach();
+        if t<=0.66 {
+            let out = (t-0.5)/0.16;
+            return [u+(start-u)*out,v+(b-v)*out,z+(toe-z)*out];
+        }
+        let turn = (z+c)*0.5;
+        let aft = ((t-0.66)/0.34).clamp(0.0,1.0);
+        let height = if t<=0.75 { toe+(turn-toe)*(t-0.66)/0.09 }
+            else { turn+(c-turn)*(4.0*t-3.0) };
+        [start+(a-start)*aft,b,height]
     }
 }
 
 impl Path {
-    fn landing(self) -> Option<Landing> {
+    fn transfer(self) -> Option<Landing> {
         let leg = self.next()?;
         if leg.mode!=2 || deck(self.n)==deck(leg.n) { return None; }
         let (inside,foot) = if deck(self.n) { (node(self.n),leg.point()) }
             else { (leg.point(),shroud(self.n,node(self.n))) };
-        let progress = ((self.at[1]-inside[1])/(foot[1]-inside[1])).clamp(0.0,1.0);
-        Some(Landing(inside:inside,foot:foot,progress:progress))
+        Some(Landing(inside:inside,foot:foot,progress:0.0))
+    }
+
+    fn crossing(self) -> Option<Landing> {
+        let mut l = self.transfer()?;
+        let fraction = ((self.at[1]-l.inside[1])/(l.foot[1]-l.inside[1])).clamp(0.0,1.0);
+        l.progress = l.phase(fraction);
+        Some(l)
+    }
+
+    // Pose and queue offsets see the physical path, after the graph
+    // cursor has been saved. Invert its walk and lift independently.
+    fn landing(self) -> Option<Landing> {
+        let mut l = self.transfer()?;
+        let toe = l.approach()[2];
+        let turn = (l.inside[2]+l.foot[2])*0.5;
+        let t = if self.at[2]<=l.inside[2] {
+            let gate = l.gate();
+            let i = if (gate[0]-l.inside[0]).abs()>(gate[1]-l.inside[1]).abs() { 0 } else { 1 };
+            0.5*(self.at[i]-l.inside[i])/(gate[i]-l.inside[i])
+        } else if self.at[2]<=toe {
+            0.5+0.16*(self.at[2]-l.inside[2])/(toe-l.inside[2])
+        } else if self.at[2]<=turn {
+            0.66+0.09*(self.at[2]-toe)/(turn-toe)
+        } else {
+            0.75+0.25*(self.at[2]-turn)/(l.foot[2]-turn)
+        };
+        l.progress = t.clamp(0.0,1.0);
+        Some(l)
+    }
+}
+
+#[test]
+fn both_directions_round_the_shrouds_before_taking_the_ratlines() {
+    use math::Vec3;
+    let clear = |p:Vec3,a:Vec3,b:Vec3| {
+        let d = b-a;
+        let t = ((p-a).dot(d)/d.dot(d)).clamp(0.0,1.0);
+        assert!((p-a-d*t).length()>0.27);
+    };
+    for (mast,inside,foot) in [(0,202,285),(0,210,253),(1,123,351),
+        (1,131,317),(2,54,403),(2,59,385)] {
+        let port = node(inside)[1]>0.0;
+        let root = crate::standing::foot(mast,port,0).unwrap();
+        let fan = crate::standing::Ratlines::at(root).unwrap();
+        for climbing in [false,true] {
+            let mut path = Path::default();
+            path.n = if climbing { inside } else { foot };
+            path.left = 1;
+            path.legs[0] = Leg(n:if climbing { foot } else { inside },mode:2,spot:None);
+            let mut line = path.crossing().unwrap();
+            assert!(line.scale()>0.0 && line.scale()<1.0);
+            let mut last = if climbing { line.inside } else { line.foot };
+            for step in 0..=100 {
+                let t = if climbing { step } else { 100-step };
+                line.progress = t as f64/100.0;
+                path.at = line.point();
+                assert!(distance(last,path.at)<0.10);
+                last = path.at;
+                assert!((path.landing().unwrap().progress-line.progress).abs()<1e-8);
+                for h in [0.85,1.25,1.65] {
+                    let p = Vec3::from_array(path.at)+Vec3::new(0.0,0.0,h);
+                    for i in 0..6 {
+                        clear(p,crate::standing::foot(mast,port,i).unwrap(),fan.head);
+                        let (a,b) = fan.rung(i+1);
+                        clear(p,a,b);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -267,11 +465,29 @@ fn wheel_and_port_ratlines_match_the_rig() {
     let foot = path.legs[..path.left].iter().rev().find(|leg| leg.mode == 2).unwrap();
     let p = node(foot.n);
     assert!(p[1] > 3.0);
-    assert!((foot.point()[0]-(9.6+0.5*(p[0]-9.6)-0.47*(p[1]-0.55))).abs() < 1e-8);
+    assert_eq!(foot.point(),crate::standing::boarding(0,true).to_array());
     // The braced yards themselves must stay put.
     for leg in &path.legs[..path.left] {
         if leg.mode == 3 { assert_eq!(leg.point(),node(leg.n)); }
     }
+}
+
+#[test]
+fn a_climb_starts_at_the_rail_after_leaving_a_work_station() {
+    let mut path = Path::default();
+    path.arrive(spots(17).end-1);
+    let station = path.at;
+    let rail = node(path.n);
+    assert!(distance(station,rail)>0.8);
+    // This station shares its graph node with the foot of a shroud.
+    path.route_to(253,None).unwrap();
+    assert_eq!(path.next().unwrap().point(),rail);
+    assert!(path.landing().is_none());
+    path.walk(1.0/30.0,0,true,1.0);
+    assert!(distance(station,path.at)<0.12);
+    assert!(distance(rail,path.at)<distance(rail,station));
+    path.walk(10.0,0,true,1.0);
+    assert_eq!(path.at,shroud(253,node(253)));
 }
 
 #[test]
@@ -317,6 +533,30 @@ fn every_reachable_node_has_a_route_back_to_the_hatch() {
         path.home().unwrap();
         path.walk(180.0,0,true,1.0);
         assert_eq!(path.at,node(HATCH));
+    }
+}
+
+#[test]
+fn deck_shortcuts_clear_the_fitted_ship() {
+    for i in 0..191 {
+        let mut path = Path::default();
+        path.arrive(i);
+        path.home().unwrap();
+        let mut n = path.n;
+        let mut from = path.at;
+        for leg in path.legs[..path.left].iter().rev() {
+            let to = leg.point();
+            if leg.mode==0 && leg.spot.is_none() && deck(n) && deck(leg.n) {
+                let start = short(n*28+24);
+                let len = short(n*28+26) & 32767;
+                if !(start..start+len).any(|e|short(EDGES+12*e)==leg.n) {
+                    assert!(crate::obstacles::unobstructed(from,to),
+                        "shortcut from {n} at {from:?} to {} at {to:?}",leg.n);
+                }
+            }
+            n = leg.n;
+            from = to;
+        }
     }
 }
 

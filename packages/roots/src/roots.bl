@@ -183,10 +183,7 @@ pub(crate) fn part(h: &mut blaze_blake3::Hasher, bytes: &[u8]) {
 
 /// A length as the 64 bits a digest is fed (blaze's targets have a `usize` of at most 64 bits).
 pub(crate) fn wide(n: usize) -> u64 {
-    let bytes = n.to_le_bytes();
-    let mut full = [0; 8];
-    full.split_at_mut(bytes.len()).0.copy_from_slice(&bytes);
-    u64::from_le_bytes(full)
+    blaze_int::Cast::<usize, u64>::widen(n)
 }
 
 /// Why names are not a listing.

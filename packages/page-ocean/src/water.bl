@@ -3,12 +3,10 @@
 pub const SOURCE: &str = r#"
 @group(0) @binding(7) var disp: texture_2d_array<f32>;
 @group(0) @binding(8) var slope: texture_2d_array<f32>;
-@group(0) @binding(9) var domeTex: texture_2d<f32>;
 @group(0) @binding(10) var mirror: texture_2d<f32>;
 @group(0) @binding(11) var foamTex: texture_2d<f32>;
 @group(0) @binding(12) var wake: texture_2d<f32>;
 @group(0) @binding(13) var tileSampler: sampler;
-@group(0) @binding(14) var horizonSampler: sampler;
 
 // Metres per repeat of the broad cells, shared by the crest and its foam.
 const foamSpan = 13.7;
@@ -60,17 +58,21 @@ struct WaterPoint {
     let vertex = clamp(i32(id) % strip - 1, 0, 2 * nx + 1);
     let cell = vec2i(vertex / 2, i32(u.grid.y) - row - vertex % 2);
     let uv = vec2f(cell) / u.grid;
-    let horizon = -u.F.z / (u.U.z * u.T) - .0006;
+    let horizon = -u.F.z / (u.U.z * u.T);
     let x = uv.x * 2. - 1.;
     let y = mix(-1.9, horizon, uv.y);
     let ray = u.F + (x * u.A * 1.22 * u.Q + y * u.U) * u.T;
-    let t = min(-u.eye.z / min(ray.z, -1e-5), 3600.);
+    // Project onto the flat wave field as before, ending at the tangent
+    // distance along this azimuth. The final row meets the sky's dip.
+    let eyeHeight = max(.01, u.eye.z);
+    let tangent = sqrt(2. * earthRadius * eyeHeight / max(1e-6, dot(ray.xy, ray.xy)));
+    let t = min(-eyeHeight / min(ray.z, -1e-6), tangent);
     let pad = 20. * (1. - smoothstep(25., 75., t));
     let q = u.eye.xy + ray.xy * t + u.Q.xy * x * pad;
 
     // Choose each band's mip from the footprint of the projected grid cell.
     let cx = (t * u.T * u.A * 2.44 + 2. * pad) / u.grid.x;
-    let cy = t * t * u.T * (horizon + 1.9) / u.grid.y / u.eye.z;
+    let cy = t * t * u.T * (horizon + 1.9) / u.grid.y / eyeHeight;
     let size = sqrt(cx * max(cx, min(cy, cx * 24.)));
     let lod = clamp(log2(vec3f(size * 1.1) / (u.size / 256.)), vec3f(0), vec3f(8));
     var w = vec3f(q, 0.) + moved(q, lod);
@@ -115,9 +117,13 @@ struct WaterPoint {
             wakeSlope -= (2. / width) * height * r * normal;
         }
     }
-    let e = w - u.eye;
+    // Drop only the projection, leaving local wave heights, the wake
+    // and the hull's soundings in metres above sea level. Pack the
+    // distant sea just inside the depth plane shared by nearby objects.
+    var e = w - u.eye;
+    e.z -= dot(e.xy, e.xy) / (2. * earthRadius);
     let f = dot(e, u.F);
-    let pos = vec4f(dot(e, u.Q) / (u.T * u.A), dot(e, u.U) / u.T, clipDepth(f), f);
+    let pos = vec4f(dot(e, u.Q) / (u.T * u.A), dot(e, u.U) / u.T, min(clipDepth(f), .999999 * f), f);
     return WaterPoint(pos, q, w, bow, wakeSlope);
 }
 
@@ -128,8 +134,7 @@ fn railWidth(t: f32) -> f32 {
     return 4.7 * .88 * top;
 }
 
-fn belowDeck(w: vec3f) -> bool {
-    let p = ship(w);
+fn belowDeck(p: vec3f) -> bool {
     // Once a crest clears the waist it can pass above the planks.
     // Water below that level is excluded only by the remaining dry hull.
     let ceiling = mix(2.1, -3., smoothstep(0., .6, u.flood.w));
@@ -141,11 +146,74 @@ fn belowDeck(w: vec3f) -> bool {
     return p.x > -18.6 && p.x < 16.6 - 3. * (1. - h) && abs(p.y) < y - .16;
 }
 
+// A flame or the lower lightning channel is a finite, bright source.
+// Resolve it on the same wave facets as the sun. Foam scatters the light
+// over a broad angle while clear water returns a broken specular path.
+fn waveGlint(ray: vec4f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, coverage: f32) -> f32 {
+    let nl = dot(n,ray.xyz);
+    if nl<=0. { return 0.; }
+    let nv = max(.02,dot(n,view));
+    let halfSum = view+ray.xyz;
+    let nh = saturate(dot(n,halfSum)*inverseSqrt(max(.0001,dot(halfSum,halfSum))));
+    let spread = .009+mss;
+    let den = 1.-nh*nh*(1.-spread);
+    let distribution = spread/(3.14159*den*den);
+    let glint = distribution*fresnel/(4.*max(nv+nl-nv*nl,.12));
+    return ray.w*mix(min(glint,18.),.45*nl,coverage);
+}
+
+fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, coverage: f32) -> vec3f {
+    let count = u32(u.incidents.x);
+    let strike = u.flash>0. && u.strike.w>0.;
+    if !strike && count==0u { return vec3f(0.); }
+    // The exposed hull and spars fit within 32 m of the origin.
+    let r2 = dot(w.xy,w.xy);
+    if r2>=10000. { return vec3f(0.); }
+    let local = ship(w);
+    var glow = vec3f(0.);
+    if strike {
+        let ray = strikeRay(local);
+        glow = arcColor*waveGlint(ray,n,view,mss,fresnel,coverage)*(1.-smoothstep(4900.,10000.,r2));
+    }
+    if r2>=5184. { return glow; }
+    for (var j = 0u; j<count; j++) {
+        let site = u.fires[j];
+        if site.point.w<=0. { continue; }
+        let delta = site.point.xyz-local;
+        let d2 = dot(delta,delta);
+        if d2>=1600. { continue; }
+        // Keep low fires from shining through the submerged hull.
+        if belowDeck(local+.5*delta) { continue; }
+        let ray = flameRay(site,delta);
+        let glint = waveGlint(ray,n,view,mss,fresnel,coverage);
+        glow += flameColor*glint*(1.-smoothstep(784.,1600.,d2));
+    }
+    return glow;
+}
+
 @fragment fn water(pixel: WaterPoint) -> @location(0) vec4f {
     let q = pixel.q;
     let w = pixel.w;
     let dx = dpdx(q);
     let dy = dpdy(q);
+    // The projected pixel can be a long, sheared strip near the horizon.
+    // Add a circular reconstruction filter to its covariance J J^T.
+    // The two columns of the positive square root give sampler gradients
+    // continuous even when the longer axis changes. As the footprint
+    // stretches over metres of water, use the tile sampler's full 8:1
+    // anisotropy. Broadening both axes here erases the crosswave chop.
+    let xx = dx.x * dx.x + dy.x * dy.x;
+    let yy = dx.y * dx.y + dy.y * dy.y;
+    let xy = dx.x * dx.y + dy.x * dy.y;
+    let extent = max(0., xx + yy - .09);
+    let strip = extent / (extent + .50);
+    let blur = max(mix(.0625, .016, strip) * (xx + yy), 1e-9);
+    let area = sqrt(max(0., (xx + blur) * (yy + blur) - xy * xy));
+    let width = mix(1.4, 1.1, strip);
+    let scale = width * inverseSqrt(xx + yy + 2. * (area + blur));
+    let gx = vec2f(xx + blur + area, xy) * scale;
+    let gy = vec2f(xy, yy + blur + area) * scale;
+    let footprint = width * sqrt(area);
     // Account for foam stretched across steep faces in the mip choice.
     let face = q - pixel.wakeSlope * .24;
     let fx = dpdx(face);
@@ -153,30 +221,34 @@ fn belowDeck(w: vec3f) -> bool {
     let screen = vec2f(pixel.pos.x, u.view.y - pixel.pos.y) / u.view;
     let p = (screen * 2. - 1.) * vec2f(u.A, 1.);
     if slash(p) > .05 { discard; }
-    if dot(w.xy, w.xy) < 900. && belowDeck(w) { discard; }
+    if dot(w.xy, w.xy) < 900. && belowDeck(ship(w)) { discard; }
 
     let e = w - u.eye;
     let t = length(e);
     let V = -e / t;
+    // Transfer the short waves from explicit slopes to the distribution
+    // of unresolved facets. Each FFT band spans a different set of octaves.
+    let texels = vec3f(footprint * 256.) / u.size;
+    let lost = saturate(log2(max(texels, vec3f(1.))) / vec3f(6., 4.5, 4.5));
+    // Slope amplitude scales with the square root of retained power. Keep
+    // the close reconstruction filter around the ship and its wake.
+    let power = vec3f(1.) - lost * lost;
+    let resolved = mix(power, sqrt(power), strip);
     var slopes = vec4f(0);
-    var turn = vec3f(0);
+    var turn = vec3f(1.);
     var mirrorSlope = vec2f(0);
     for (var band = 0; band < 3; band++) {
+        if resolved[band] <= 0. { continue; }
         let uv = waveUV(q, band);
-        let du = dx / u.size[band];
-        let dv = dy / u.size[band];
-        let bandSlope = textureSampleGrad(slope, tileSampler, uv, band, du, dv);
+        let du = gx / u.size[band];
+        let dv = gy / u.size[band];
+        let bandSlope = textureSampleGrad(slope, tileSampler, uv, band, du, dv) * resolved[band];
         slopes += bandSlope;
         mirrorSlope += bandSlope.xy * vec3f(1., .54, .13)[band];
-        turn[band] = textureSampleGrad(disp, tileSampler, uv, band, du, dv).w;
+        let history = textureSampleGrad(disp, tileSampler, uv, band, du, dv).w;
+        turn[band] = mix(1., history, power[band]);
     }
     let gradient = pixel.wakeSlope + slopes.xy / max(1. + slopes.zw, vec2f(.42));
-    let a = length(dx);
-    let b = length(dy);
-    let footprint = max(min(a, b), max(a, b) / 8.);
-    let lost = clamp(log2(vec3f(footprint * 256.) / u.size) / 6., vec3f(0), vec3f(1));
-    // Integrate unresolved facets over the pixel and the solar disc.
-    let variance = (.003 + .00512 * u.wind) * dot(lost, vec3f(.17, .33, .50));
 
     // Compression and wake turbulence form bubbles. Cellular ridges break
     // the advancing foam edge and leave translucent pools.
@@ -185,9 +257,9 @@ fn belowDeck(w: vec3f) -> bool {
         churned = textureSampleLevel(wake, smoothSampler, w.xy / 200. + .5, 0.).rgb;
     }
     let crest = smoothstep(-.32, .52, w.z / u.high);
-    let fold = clamp((mix(.60, .81, u.gale) - turn.x) * 3.6, 0., 1.)
-             + clamp((mix(.45, .70, u.gale) - turn.y) * 2.6, 0., .85)
-             + clamp((mix(.22, .56, u.gale) - turn.z) * .66, 0., .32);
+    let onset = mix(vec3f(.60, .45, .22), vec3f(.81, .70, .56), u.gale);
+    let compression = smoothstep(vec3f(0.), vec3f(.31, .36, .48), onset - turn);
+    let fold = dot(compression, vec3f(1., .85, .32));
     // Persistent bubbles fade down the back of each wave. Keep fresh
     // whitewater where the present surface is still collapsing.
     let crushing = smoothstep(.12, .55, -slopes.z - slopes.w);
@@ -201,8 +273,7 @@ fn belowDeck(w: vec3f) -> bool {
     let fo = face + u.run + vec2f(.42, -.31) * churned.g;
     let bank = textureSampleGrad(foamTex, tileSampler, fo / foamSpan, fx / foamSpan, fy / foamSpan);
     let froth = textureSampleGrad(foamTex, tileSampler, fo.yx / 4.1 + .3, fx.yx / 4.1, fy.yx / 4.1);
-    let grain = textureSampleGrad(foamTex, tileSampler, fo / 2.3, fx / 2.3, fy / 2.3).g;
-    let lace = dot(vec3f(bank.r, froth.r, grain), vec3f(.65, .28, .07));
+    let lace = mix(bank.r, froth.r, .28);
     var bubbles = bank.g;
     var beads = 0.;
     let swept = breaker * u.went;
@@ -217,23 +288,69 @@ fn belowDeck(w: vec3f) -> bool {
         beads = spray.a * bank.g * smoothstep(.15, .51, swept);
     }
     let broken = (bank.b - .5) * .92 + (bank.r - .5) * .26 + breaker * (bubbles - .54) * 1.72;
-    let whitecap = smoothstep(.72, 1.18, lace + much + broken) * smoothstep(0., .16, much);
+    // Once the cells fit inside a pixel, use their fractional coverage.
+    // Keep the connected crest and wake, not a threshold on averaged lace.
+    let pooled = smoothstep(foamSpan / 97., foamSpan / 17., footprint);
+    let whitecap = smoothstep(.68, 1.19, lace + much + broken) * smoothstep(0., .16, much);
     let wet = whitecap * (.25 + .48 * lace + .27 * bubbles);
-    let coverage = mix(mix(wet, 1., beads), much * .52, smoothstep(120., 700., t));
+    // Small bubbles average out before windrows do. Resolve longer
+    // streaks in the same water coordinates as the entrained bubbles.
+    // Average the streaks as well when the pixel spans a whole row.
+    let wind = vec3f(cos(u.dir), sin(u.dir), 0.);
+    let detail = pooled * (1. - smoothstep(5., 18., footprint)) * (1. - breaker);
+    var streak = .5;
+    if detail > .01 {
+        let axis = mat2x2f(wind.xy, vec2f(-wind.y, wind.x));
+        let stretch = vec2f(1./103., 1./39.);
+        let uv = (fo * axis) * stretch;
+        let row = textureSampleGrad(foamTex, tileSampler, uv, (fx * axis) * stretch, (fy * axis) * stretch);
+        streak = mix(.5, smoothstep(.31, .69, .64 * row.b + .36 * row.r), detail);
+    }
+    // Fresh, collapsing lips are bright. The same bubble population
+    // spread across the back of a swell leaves a thinner broken film.
+    let film = (.24 + .32 * crushing) * (.16 + 1.68 * streak);
+    let mean = much * mix(film, .46 + .20 * crushing, breaker);
+    let coverage = mix(mix(wet, 1., beads), mean, pooled);
 
     var N = normalize(vec3f(-gradient + (froth.rg - .5) * .20 * coverage, 1.));
-    if dot(N, V) < .02 { N = normalize(N + V * (.04 - dot(N, V))); }
+    // Cox & Munk (1954), clean-sea slope variance upwind and crosswind.
+    // Extend the measured wind trend into gales. The Beckmann parameters
+    // are twice the variance per tangent axis. Foam broadens both equally.
+    let missing = dot(lost, vec3f(.17, .33, .50));
+    // Gusts roughen the water under the streaks, varying the width of
+    // the reflected sky even where the air has not entrained bubbles.
+    let variance = vec2f(.00316 * u.wind, .003 + .00192 * u.wind) * missing * (.68 + .64 * streak);
+    let spread = 2. * variance + vec2f(.0016 + .018 * coverage);
+    let mss = .5 * (spread.x + spread.y);
+    // Back-facing ripples are masked by the facets in front of them.
+    // Round the horizon continuously instead of pinning every back face
+    // to one nearly edge-on, highly reflective direction.
+    let facing = dot(N, V);
+    let lift = .5 * (sqrt(facing * facing + mss) - facing);
+    N = normalize(N + V * lift);
     let nv = clamp(dot(N, V), .02, 1.);
     let nl = max(dot(N, u.S), 0.);
-    let mss = .0016 + variance + .018 * coverage;
-    let roughness = sqrt(mss);
+    // For sky reflection use the variance in the plane of incidence.
+    // Let it approach the mean at normal incidence where azimuth vanishes.
+    let tangent = normalize(wind - N * dot(N, wind));
+    let alongWind = (waveSquare(dot(V, tangent)) + .005) / (1.01 - nv * nv);
+    let roughness = sqrt(mix(spread.y, spread.x, saturate(alongWind)));
     let fresnel = .02 + .98 * pow(1. - nv, 5. * exp(-2.69 * roughness)) / (1. + 22.7 * pow(roughness, 1.5));
     let ray = reflect(-V, N);
-    let low = 1. - smoothstep(-.12, .10, ray.z);
-    let R = normalize(vec3f(ray.xy, abs(ray.z) + .015));
-    let uv = vec2f(atan2(R.y, R.x) / 6.2831853 + .5, sqrt(R.z));
-    let mip = clamp(log2(roughness * 90.), 0., 6.);
-    let reflected = textureSampleLevel(domeTex, horizonSampler, uv, mip).rgb * (1. - .67 * low);
+    // A patch reflecting across the skyline sees both sky and adjacent
+    // swells. Folding every downward ray onto the bright horizon makes a
+    // silver contour. Approximate the fraction above the horizon within
+    // two deviations of the reflected angle (sqrt(2) times roughness).
+    let visibleSky = smoothstep(-2.8 * roughness, 2.8 * roughness, ray.z);
+    // Near the horizon the mean absolute elevation of a Gaussian cone is
+    // 2 * roughness / sqrt(pi). Blend toward the central ray at the zenith.
+    let elevation = sqrt(mix(ray.z * ray.z, 1., 1.27324 * roughness * roughness));
+    // The dome stores sqrt(elevation), so the filter widens near its base.
+    let rows = f32(textureDimensions(domeTex).y);
+    let mip = clamp(log2(.5 * rows * roughness * inverseSqrt(elevation)), 0., 6.);
+    let skyLight = domeColor(vec3f(ray.xy, elevation), mip);
+    let ambient = textureSampleLevel(domeTex, horizonSampler, vec2f(.5, .8), 6.).rgb;
+    let reflected = mix(ambient * vec3f(.055, .15, .23), skyLight, visibleSky);
     // Intersect the reflected ray with a plane through the ship and
     // reproject from the mirrored camera. Far-side facets see only sky.
     // The half-resolution hull image cannot resolve capillary ripples.
@@ -261,33 +378,53 @@ fn belowDeck(w: vec3f) -> bool {
         light -= .78 * occluded * (1. - smoothstep(2., 4., p.z));
     }
 
-    // Long swells shadow the troughs. Short paths through a crest scatter
-    // turquoise light against the deep blue water.
+    // Long swells shadow the troughs. Over a short path through a steep
+    // crest, green light still reaches the viewer. Compression brings
+    // entrained air up to the surface even before the lip turns white.
     let exposure = .32 + .68 * crest;
     let back = pow(max(dot(u.S, -V), 0.), 3.);
-    let thin = crest * crest * back * clamp(.48 - .75 * dot(u.S, N), 0., 1.);
-    let direct = sunAt(w);
+    let thin = crest * crest * (.24 + .76 * crushing) * (1. - .72 * nl);
+    let transmission = sunTransmission(w);
+    let direct = sunColor() * transmission;
     let sun = direct * light;
-    let ambient = textureSampleLevel(domeTex, horizonSampler, vec2f(.5, .8), 6.).rgb;
-    let body = vec3f(.001, .009, .023) * (1. + 1.4 * nv * nv)
-             + ambient * vec3f(.004, .047, .094) * exposure
-             + vec3f(.009, .147, .183) * thin * light * (1.45 - .75 * u.gale)
-             + sun * vec3f(.001, .009, .018) * nl * exposure
+    let through = ambient * .35 + sun * (.08 + .45 * back);
+    let body = vec3f(.001, .010, .022) * (1. + 1.4 * nv * nv)
+             + ambient * vec3f(.005, .055, .078) * exposure
+             + through * vec3f(.012, .18, .155) * thin
+             + sun * vec3f(.001, .010, .016) * nl * exposure
              + vec3f(.25, .5, .6) * u.flash * .05
              + vec3f(.018, .135, .20) * much * (.45 + bank.b);
 
-    let nh = max(dot(N, normalize(u.S + V)), 1e-3);
+    // Evaluate the sun in the wind-aligned tangent frame. Its Fresnel
+    // angle belongs to the reflecting microfacet, not the mean normal.
+    let halfRay = (u.S + V) * inverseSqrt(max(.00001, dot(u.S + V, u.S + V)));
+    let nh = max(dot(N, halfRay), 1e-3);
     let c2 = nh * nh;
-    let distribution = exp((c2 - 1.) / (c2 * mss)) / (3.14159 * mss * c2 * c2);
-    let spec = min(distribution * fresnel / (4. * max(nv + nl - nv * nl, .12)), 26.);
+    let slopeH = vec2f(dot(halfRay, tangent), dot(halfRay, cross(N, tangent)));
+    let distribution = exp(-dot(slopeH, slopeH / spread) / c2) / (3.14159 * sqrt(spread.x * spread.y) * c2 * c2);
+    let sunFresnel = .02 + .98 * pow(1. - saturate(dot(V, halfRay)), 5.);
+    let spec = min(distribution * sunFresnel / (4. * max(nv + nl - nv * nl, .12)), 26.) * smoothstep(0., .08, nl);
     let surface = mix(body, reflection * (.29 + .48 * exposure) * (.72 + .28 * light), fresnel) + sun * spec * exposure * .68;
-    let white = vec3f(.85, .95, 1.) * (.26 + .74 * grain + .46 * froth.b + .53 * bubbles);
+    let white = vec3f(.85, .95, 1.) * (.43 + .40 * froth.g + .46 * froth.b + .53 * bubbles);
     let foamLight = vec3f(.10, .17, .23) + ambient * (.91 + .74 * N.z) + sun * (.105 + .54 * nl) * exposure
                   + direct * (.34 * breaker * (.38 + bubbles))
                   + vec3f(.5, .62, .85) * u.flash * .6;
-    let color = mix(surface, white * foamLight, coverage) + vec3f(.5, .62, .85) * u.flash * fresnel * .3;
-    let haze = 1. - exp(-pow(t / mix(1790., 765., u.gale), 1.57));
-    let distant = edge(-V.xy) * .93 + vec3f(.4, .5, .7) * u.flash * .2;
+    let color = mix(surface, white * foamLight, coverage) + vec3f(.5, .62, .85) * u.flash * fresnel * .3
+              + incidentWater(w,N,V,mss,fresnel,coverage);
+    // Marine haze admits distant breakers in clear weather. Sample the
+    // low sky above each bearing for the diffuse light entering the mist.
+    let storm = smoothstep(.54, 1., u.gale);
+    let haze = 1. - transmittance(t * mix(1./9300., 1./965., storm));
+    var air = edge(-V.xy) * .93;
+    if t > 180. {
+        let low = domeColor(vec3f(-V.xy,.074), 2.5);
+        let reach = smoothstep(180., 750., t) * (1. - storm);
+        air = mix(air, low, .56 * reach);
+        // Spray under a cloud receives less direct light. Retain a sky
+        // contribution and let the foreground mist mask distant shadows.
+        air *= 1. - .60 * reach * (1. - transmission) * (1. - .72 * haze);
+    }
+    let distant = air + vec3f(.4, .5, .7) * u.flash * .2;
     return vec4f(tone(mix(color, distant, haze)), 1.);
 }
 "#;

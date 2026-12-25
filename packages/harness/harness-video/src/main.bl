@@ -34,6 +34,7 @@ mod hdr;
 mod scene;
 
 #[cfg(target_os = "macos")]
+use blaze_int::Int as _;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
@@ -261,13 +262,6 @@ fn valid_mix_frames(seconds: f32, sr: u32) -> bool {
     mix_frames > 0 && mix_frames <= max_mix
 }
 
-/// Round only once at the timeline's f32 precision.
-#[cfg(target_os = "macos")]
-fn timeline_number(value: u32) -> f32 {
-    let [a, b, c, d] = value.to_le_bytes();
-    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
-}
-
 #[cfg(target_os = "macos")]
 impl Show for VideoError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
@@ -444,7 +438,7 @@ impl Stage {
             }
             let n = t.s.as_str().chars().filter(|c| !c.is_whitespace()).count();
             for i in 0..n {
-                let at = g.at + g.per * timeline_number(u32::try_from(i).unwrap_or(u32::MAX));
+                let at = g.at + g.per * u32::try_from(i).unwrap_or(u32::MAX).round_to::<f32>();
                 if at.is_finite() && at >= 0.0 {
                     glints.push(at);
                 }
@@ -532,7 +526,7 @@ impl Stage {
     /// Step the world to frame `i` (`dt` since the last step) and flatten it into a Draw.
     fn frame(&mut self, i: u32, dt: f32, upload: &mut Upload<'_>) -> Result<Draw, VideoError<'static>> {
         let v = self.video;
-        let time = timeline_number(i) / v.fps;
+        let time = i.round_to::<f32>() / v.fps;
         let w = self.world.world_ref();
         self.world.set(Viewport { w: v.width, h: v.height });
         let next = w.try_get::<&Paint>(|p| p.frame).unwrap_or(0).wrapping_add(1);
@@ -939,7 +933,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 o.str(p).str(" (").int(total).str(" frames, ").int(pw).byte(b'x').int(ph).str(" at ").float(v.fps);
                 o.str(" fps, HDR10, brightest pixel ").float_fixed(peak, 0).str(" nits)");
             }
-            Frames::Still(p, _) => _ = o.str(p).str(" (at ").float(timeline_number(first) / v.fps).str(" s)"),
+            Frames::Still(p, _) => _ = o.str(p).str(" (at ").float(first.round_to::<f32>() / v.fps).str(" s)"),
             Frames::Sheet(d, _) => _ = o.str(d).str(" (").int(count).str(" frames)"),
         }
     })?;
@@ -959,8 +953,8 @@ mod tests {
         assert_eq!(rounded_count(18_446_744_073_709_551_616.0), u64::MAX);
         assert_eq!(frame_index(f32::MAX, 60.0), u32::MAX);
         assert_eq!(frame_index(0.25, 10.0), 3);
-        assert_eq!(timeline_number(65_537), 65_537.0);
-        assert_eq!(timeline_number(u32::MAX), 4_294_967_296.0);
+        assert_eq!(65_537u32.round_to::<f32>(), 65_537.0);
+        assert_eq!(u32::MAX.round_to::<f32>(), 4_294_967_296.0);
     }
 
     /// The test heap (blaze-own's `testing`), in place of the grant `main` is handed.

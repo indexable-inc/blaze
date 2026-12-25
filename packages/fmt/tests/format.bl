@@ -113,12 +113,9 @@ fn a_syntax_error_is_refused() {
 fn unsupported_blaze_nodes_emit_no_partial_file() {
     for item in [
         "comptime fn Pair(T: type, U: type) -> type { T }",
-        "fn f() using alloc: Alloc {}",
-        "fn f() { inline for x in r { g(x); } }",
         "machine Conn { #[entry] state Idle { on Close => Closed, } state Closed; }",
         "fn f() { x ?: y }",
         "fn f() { f\"hello\" }",
-        "fn f() { .Variant }",
         "fn f() -> T / {A B} {}",
     ] {
         let (out, refused) = format(&format!("fn before(){{}}\n{item}\n"), &[]);

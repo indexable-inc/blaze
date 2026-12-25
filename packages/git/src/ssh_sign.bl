@@ -35,16 +35,14 @@ struct Fe([u64; 5]);
 
 #[inline]
 const fn wide(x: u64) -> u128 {
-    let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
-    u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+    blaze_int::Cast::<u64, u128>::widen(x)
 }
 
 // Extract the low limb without branching on secret data. The high limb
 // is propagated separately in the schoolbook product.
 #[inline]
 const fn low_word(x: u128) -> u64 {
-    let [a, b, c, d, e, f, g, h, ..] = x.to_le_bytes();
-    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    blaze_int::Cast::<u128, u64>::truncate(x)
 }
 
 #[inline]

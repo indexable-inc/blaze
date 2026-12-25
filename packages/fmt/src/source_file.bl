@@ -2,12 +2,50 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::NewlineStyle;
 use crate::config::FileName;
 use crate::emitter::{self, Emitter};
 use crate::parse::session::ParseSess;
+
+const BLAZE_EXTENSION: &str = "bl";
+const RUST_EXTENSION: &str = "rs";
+
+/// Whether `path` names a Blaze file.
+pub(crate) fn is_blaze(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == BLAZE_EXTENSION)
+}
+
+pub(crate) fn is_blaze_name(name: &FileName) -> bool {
+    matches!(name, FileName::Real(path) if is_blaze(path))
+}
+
+/// The extension of the file that `mod x;` in `name` names.
+pub(crate) fn module_extension(name: &FileName) -> &'static str {
+    if is_blaze_name(name) { BLAZE_EXTENSION } else { RUST_EXTENSION }
+}
+
+/// Adds every Blaze file below `directory` to `files`, in a fixed order. Hidden directories and
+/// `target` hold nothing that a person wrote.
+pub(crate) fn blaze_files(directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut entries = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            if !name.starts_with('.') && name != "target" {
+                blaze_files(&path, files)?;
+            }
+        } else if is_blaze(&path) {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn write_file<T>(
     psess: Option<&ParseSess>,

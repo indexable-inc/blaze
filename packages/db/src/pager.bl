@@ -26,6 +26,7 @@ use blaze_digest::Blake3;
 use blaze_storage::{BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, BlockVol, IoBatch, Lba, StorageError};
 pub use blaze_storage::{BlockIoDriver, ReadOnlySnapshot, SnapId, TimeTravelVolume};
 
+use crate::bytes::{copy_into, page_tag, read_u64_or_zero};
 use crate::error::DbError;
 
 /// Superblock header magic (`"BZDB02\0\0"`).
@@ -109,9 +110,9 @@ impl PageRef {
             return Err(DbError::CorruptPage { page: 0, reason: "truncated page reference" });
         }
         let reference = Self {
-            pba: read_u64_le(bytes, 0),
-            txg: read_u64_le(bytes, 8),
-            tag: read_u64_le(bytes, 16),
+            pba: read_u64_or_zero(bytes, 0),
+            txg: read_u64_or_zero(bytes, 8),
+            tag: read_u64_or_zero(bytes, 16),
         };
         if reference != Self::EMPTY && (reference.pba < 2 || reference.txg == 0) {
             return Err(DbError::CorruptPage {
@@ -126,14 +127,14 @@ impl PageRef {
     fn verify_header(self, block: &Block4K) -> Result<(), DbError> {
         let raw = block.as_bytes();
         let page = self.pba;
-        if page < 2 || read_u64_le(raw, 8) != page {
+        if page < 2 || read_u64_or_zero(raw, 8) != page {
             return Err(DbError::CorruptPage { page, reason: "misdirected page LBA" });
         }
-        let actual = read_u64_le(raw, 16);
+        let actual = read_u64_or_zero(raw, 16);
         if actual != self.txg {
             return Err(DbError::CorruptGeneration { page, expected: self.txg, actual });
         }
-        if read_u64_le(raw, 24) != self.tag {
+        if read_u64_or_zero(raw, 24) != self.tag {
             return Err(DbError::CorruptPage { page, reason: "parent BLAKE3 tag mismatch" });
         }
         Ok(())
@@ -199,8 +200,8 @@ impl<'a> CompleteFrame<'a> {
     // Only an incomplete frame can be dropped as a torn write during slot selection.
     fn read(expected_lba: u64, block: &'a Block4K) -> Result<Self, DbError> {
         let raw = block.as_bytes();
-        let txg = read_u64_le(raw, 16);
-        let trailer_txg = read_u64_le(raw, 4060);
+        let txg = read_u64_or_zero(raw, 16);
+        let trailer_txg = read_u64_or_zero(raw, 4060);
         if txg != trailer_txg {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
@@ -261,14 +262,14 @@ impl<'a> CompleteFrame<'a> {
                 reason: "nonzero superblock padding",
             });
         }
-        let version = read_u64_le(raw, 8);
+        let version = read_u64_or_zero(raw, 8);
         if version != SUPERBLOCK_VERSION {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "unsupported superblock version",
             });
         }
-        let lba_self = read_u64_le(raw, 120);
+        let lba_self = read_u64_or_zero(raw, 120);
         if txg == 0 || lba_self != expected_lba || (txg & 1) != expected_lba {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
@@ -278,8 +279,8 @@ impl<'a> CompleteFrame<'a> {
 
         let catalog_root_pba = PageRef::decode(raw.get(24..48).unwrap_or(&[]))?;
         let free_bitmap_pba = PageRef::decode(raw.get(48..72).unwrap_or(&[]))?;
-        let next_page = read_u64_le(raw, 72);
-        let page_count = read_u64_le(raw, 112);
+        let next_page = read_u64_or_zero(raw, 72);
+        let page_count = read_u64_or_zero(raw, 112);
         let mut schema_hash = [0u8; 32];
         if let Some(src) = raw.get(80..112) {
             schema_hash.copy_from_slice(src);
@@ -324,15 +325,6 @@ fn superblock_digest(prefix: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
-fn bitmap_tag(header_prefix: &[u8], body: &[u8]) -> u64 {
-    let mut hasher = Blake3::new();
-    hasher.update(BM_HASH_DOMAIN);
-    hasher.update(header_prefix);
-    hasher.update(body);
-    let digest = hasher.finalize();
-    read_u64_le(&digest, 0)
-}
-
 fn encode_bitmap_page(pba: u64, txg: u64, bits: &[u8]) -> (PageRef, Block4K) {
     let mut block = Block4K::ZERO;
     let raw = block.as_bytes_mut();
@@ -345,7 +337,8 @@ fn encode_bitmap_page(pba: u64, txg: u64, bits: &[u8]) -> (PageRef, Block4K) {
     {
         dst.copy_from_slice(src);
     }
-    let tag = bitmap_tag(
+    let tag = page_tag(
+        BM_HASH_DOMAIN,
         raw.get(0..24).unwrap_or(&[]),
         raw.get(BITMAP_HEADER_LEN..BITMAP_HEADER_LEN + BITMAP_DATA_BYTES).unwrap_or(&[]),
     );
@@ -365,15 +358,16 @@ fn decode_bitmap_page(expected: PageRef, block: &Block4K) -> Result<&[u8], DbErr
     if raw.get(4080..4088).unwrap_or(&[]) != BITMAP_TRAILER_MAGIC {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "torn bitmap trailer" });
     }
-    let stored_tag = read_u64_le(raw, 24);
-    let trailer_tag = read_u64_le(raw, 4088);
+    let stored_tag = read_u64_or_zero(raw, 24);
+    let trailer_tag = read_u64_or_zero(raw, 4088);
     if stored_tag != trailer_tag {
         return Err(DbError::CorruptPage {
             page: expected_pba,
             reason: "torn bitmap checksum mirror",
         });
     }
-    let actual_tag = bitmap_tag(
+    let actual_tag = page_tag(
+        BM_HASH_DOMAIN,
         raw.get(0..24).unwrap_or(&[]),
         raw.get(BITMAP_HEADER_LEN..BITMAP_HEADER_LEN + BITMAP_DATA_BYTES).unwrap_or(&[]),
     );
@@ -1691,24 +1685,8 @@ fn clear_bitmap_bit(bitmap: &mut [u8], pba: u64) {
     }
 }
 
-fn copy_into(dst: &mut [u8], off: usize, src: &[u8]) {
-    if let Some(target) = dst.get_mut(off..off + src.len()) {
-        target.copy_from_slice(src);
-    }
-}
-
 fn write_u64_le(dst: &mut [u8], off: usize, v: u64) {
     copy_into(dst, off, &v.to_le_bytes());
-}
-
-fn read_u64_le(src: &[u8], off: usize) -> u64 {
-    let Some(slice) = src.get(off..off + 8) else {
-        return 0;
-    };
-    let Ok(arr) = <[u8; 8]>::try_from(slice) else {
-        return 0;
-    };
-    u64::from_le_bytes(arr)
 }
 
 #[cfg(test)]

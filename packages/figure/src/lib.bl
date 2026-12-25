@@ -4,15 +4,20 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod arm;
 mod shape;
 mod hair;
-pub use shape::parts;
+mod drape;
+pub use drape::Drape;
+pub use shape::{parts,ANKLE,SHOE};
 pub use hair::{Groom,HairPose};
 
 /// Linear RGB.
 pub type Color = [f64;3];
 /// Standing height in metres of the reference skeleton without a hat.
 pub const HEIGHT: f64 = 1.66;
+/// Distance from the pelvis to the shoulder line along the reference spine.
+pub const SHOULDER_HEIGHT: f64 = 0.44;
 pub const BASE: usize = 19;
 // Basic body, coat, close-up parts, the fullest hairstyle and tailoring.
 pub const MAX_PARTS: usize = BASE+2+28+hair::MAX+shape::TAILORING;
@@ -30,6 +35,9 @@ impl Default for Proportions {
 impl Proportions {
     /// Half the distance between shoulder pivots in reference metres.
     pub fn shoulder(self) -> f64 { 0.203*self.shoulders }
+
+    /// Longest shoulder-to-palm reach in reference metres with the elbow bent.
+    pub fn reach(self) -> f64 { 0.633*self.arms }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -72,17 +80,21 @@ impl Default for Clothing {
 }
 
 /// Hip height and sole/palm targets in reference metres. Angles in radians.
-/// A nonzero hand tangent is the axis of a grip. Unreachable targets are
-/// limited at the joint. Use the returned attachments to fit accessories.
+/// A nonzero tangent gives the grip axis. Supply the radius of a narrow
+/// cylinder in reference metres to wrap the fingers around its far side.
+/// For a broad rail (zero radius), opening runs from curled (0) to
+/// extended (1) about the same tangent. Leave the tangent zero to follow
+/// the forearm. Use the returned attachments for reach-limited targets.
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub type Pose(hip:f64, lean:f64, yaw:f64, feet:[math::Vec3;2], hands:[math::Vec3;2], tangent:[math::Vec3;2])
+pub type Pose(hip:f64, lean:f64, yaw:f64, feet:[math::Vec3;2], hands:[math::Vec3;2], tangent:[math::Vec3;2],
+    grip_radius:[f64;2], opening:[f32;2])
 
 impl Default for Pose {
     fn default() -> Self {
         Self { hip:0.90, lean:0.0, yaw:0.0,
             feet:[math::Vec3::new(0.0,0.10,0.0),math::Vec3::new(0.0,-0.10,0.0)],
             hands:[math::Vec3::new(0.04,0.25,0.80),math::Vec3::new(0.04,-0.25,0.80)],
-            tangent:[math::Vec3::ZERO;2] }
+            tangent:[math::Vec3::ZERO;2], grip_radius:[0.0;2], opening:[0.0;2] }
     }
 }
 
@@ -92,7 +104,7 @@ pub type Attachments(head:math::Vec3, neck:math::Vec3, hands:[math::Vec3;2], fee
 
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub type Material {
-    Plain | Band | Face | Skin | Hair | Trousers | Shoe | Metal |
+    Plain | Band | Face | Skin | Nose | NasalWing | Ear | Palm | Finger | Thumb | Curl | Hair | Trousers | Shoe | Metal |
     Tricorn | Fold | Shirt(f64) | Sleeve(f64)
 }
 
@@ -103,7 +115,9 @@ impl Material {
     fn code(self) -> f64 {
         match self {
             Self::Plain => 0.0, Self::Band => -1.0, Self::Face => -2.0,
-            Self::Skin => -3.0, Self::Hair => -5.0, Self::Trousers => -6.0,
+            Self::Skin => -3.0, Self::Nose => -3.0625, Self::NasalWing => -3.09375, Self::Ear => -3.125,
+            Self::Palm => -3.25, Self::Finger => -3.5, Self::Thumb => -3.75,
+            Self::Curl => -4.0, Self::Hair => -5.0, Self::Trousers => -6.0,
             Self::Shoe => -7.0, Self::Metal => -8.0, Self::Tricorn => -9.0,
             Self::Fold => -10.0, Self::Shirt(n) => -11.0-n, Self::Sleeve(n) => n,
         }
@@ -112,6 +126,17 @@ impl Material {
 
 /// End centres a and b with respective radii r and s, in metres.
 /// The radius along the projected side direction is multiplied by flat.
+/// The nose runs from bridge to tip with side pointing toward the left
+/// ear. Each wing runs forward from the cheek with side toward the crown.
+/// An ear runs from the lobe to the upper rim. Its side points outward.
+/// A palm runs from the hand anchor to the knuckles. The projected
+/// side points dorsally. Its axial component is the cylinder radius
+/// divided by r, zero for an open hand or broad grip. The heel
+/// radius r includes this hollow. Subtract it for the hand width.
+/// A finger or thumb curves towards its side at the tip.
+/// For a curl the endpoints describe a full diameter across the pads
+/// and cylinder. Sweep from a towards `side` through `side.length()`
+/// radians, at most a half turn. A short finger ends before b.
 #[derive(Clone,Copy,Debug,Default,PartialEq)]
 pub type Part(a:math::Vec3, b:math::Vec3, r:f64, s:f64, color:Color,
     side:math::Vec3, flat:f64, kind:Material)
