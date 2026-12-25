@@ -4,15 +4,13 @@ use math::Vec3;
 
 pub const FIRST: usize = 55200;
 pub const END: usize = 57492;
-// A strip has two triangles per side except at a pole.
-const fn turn_count(sides: usize, sections: usize, poles: usize) -> usize {
-    3*sides*(2*(sections-1)-poles)
+const fn turn_count(sides: usize, profile: &[Section]) -> usize {
+    math::revolution_vertices(sides,profile).unwrap()
 }
-const WHEEL: usize = turn_count(40,RIM.len(),0)+turn_count(24,HUB.len(),2)
-    +8*(turn_count(8,SPOKE.len(),0)+turn_count(8,HANDLE.len(),1)+turn_count(6,BOLT.len(),1));
-const FITTINGS: usize = 18*36+4*turn_count(6,BOLT.len(),1)+turn_count(16,BEARING.len(),2)
-    +turn_count(8,PIN.len(),1)+turn_count(10,PIN.len(),1)
-    +2*turn_count(10,GIMBAL.len(),1)+turn_count(32,BOWL.len(),2);
+const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
+    +8*(turn_count(8,SPOKE)+turn_count(8,HANDLE)+turn_count(6,BOLT));
+const FITTINGS: usize = 18*36+4*turn_count(6,BOLT)+turn_count(16,BEARING)
+    +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(32,BOWL);
 pub const VERTICES: usize = WHEEL+FITTINGS+32*3+8*6+6;
 pub type Helm(vertices: [[f32;14];VERTICES])
 
@@ -63,34 +61,9 @@ impl Mesh<'_> {
         self.cursor += 1;
     }
 
-    // Revolve a succession of (axial distance, radius, finish) stations.
-    // The first finish on each strip runs to its next station. Keep sharp
-    // shoulders but smooth the circumference. Emit a fan at either pole.
     fn turn(mut self, origin: Vec3, axis: Vec3, start: Vec3, sides: usize, profile: [Section]) {
-        let cross = axis.cross(start);
-        for i in 0..sides {
-            let u = radial(start,cross,i,sides);
-            let v = radial(start,cross,i+1,sides);
-            for (&(a,r,color),&(b,s,_)) in profile.iter().zip(profile.iter().skip(1)) {
-                let h = b-a;
-                let dr = s-r;
-                let inverse = 1.0/math::sqrt(h*h+dr*dr);
-                let n = (u*h-axis*dr)*inverse;
-                let m = (v*h-axis*dr)*inverse;
-                let p = origin+axis*a;
-                let q = origin+axis*b;
-                if r>0.0 {
-                    self.emit(p+u*r,n,color);
-                    self.emit(p+v*r,m,color);
-                    self.emit(q+v*s,m,color);
-                }
-                if s>0.0 {
-                    self.emit(p+u*r,n,color);
-                    self.emit(q+v*s,m,color);
-                    self.emit(q+u*s,n,color);
-                }
-            }
-        }
+        let result = math::revolve(origin,axis,start,sides,profile,|p,n,color| self.emit(p,n,color));
+        debug_assert!(result.is_some());
     }
 
     fn board(mut self, center: Vec3, half: Vec3, color: Color) {
