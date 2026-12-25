@@ -197,10 +197,13 @@ fn foamSoft(uv: vec2f, count: f32) -> f32 {
     let spray = 1.0 - smoothstep(0.0, 0.6, foamCell(v, 97.0, 4.0));
     let n = foamSoft(v, 5.0) * 0.5 + foamSoft(v, 11.0) * 0.3 + foamSoft(v, 29.0) * 0.2;
     let pattern = coarse * 0.50 + medium * 0.34 + fine * 0.17 + spray * 0.07;
-    // Preserve open cells separately from the high-frequency bubbles.
-    // A mip of this channel measures the area covered by bubble walls.
-    let walls = coarse * .32 + medium * .48 + fine * .20;
-    return vec4f(saturate(pattern + (n - 0.5) * 0.74 + 0.10), fine * 0.6 + spray * 0.4, n, walls);
+    // One isolated droplet per cell. The alpha mips give the fractional
+    // area of distant spray without moving tiny highlights between pixels.
+    let cell = mix(v, warp, .34) * 47.;
+    let h = foamHash(floor(cell), 47., 11.);
+    let delta = fract(cell) - (.25 + .50 * h);
+    let bead = 1. - smoothstep(.001, .012 + .046 * h.x * h.y, dot(delta, delta));
+    return vec4f(saturate(pattern + (n - 0.5) * 0.74 + 0.10), fine * 0.6 + spray * 0.4, n, bead);
 }
 
 // Advect all four channels together as the ship moves. The red channel
@@ -241,9 +244,9 @@ fn foamSoft(uv: vec2f, count: f32) -> f32 {
         let wet = immersed * ends;
         pressure = .95 * wet * speed * speed * (1. - smoothstep(-1.7, .4, edge));
         let stem = smoothstep(6., 15., p.x);
-        let wash = exp(-waveSquare((edge - .18) / (1.15 + .45 * stem)));
+        let wash = exp(-waveSquare((edge - .18) / (.93 + .27 * stem)));
         let stern = exp(-waveSquare((p.x + 18.) / 1.9) - waveSquare(p.y / 2.7));
-        source = speed * (wet * wash * (.48 + 2.5 * stem) + immersed * stern * 1.9);
+        source = speed * (wet * wash * (.30 + 1.35 * stem) + immersed * stern * 1.9);
     }
     // Time-based foam diffusion and decay leave two ragged trails instead
     // of painting a solid stripe everywhere the hull passed.
