@@ -4,6 +4,7 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
     gpu::coverage::emit_wgsl(mut *out)?;
     crate::portrait::emit(mut *out)?;
+    crate::material::emit(mut *out)?;
     crate::rope::wgsl(mut *out)?;
     crate::anchor::wgsl(mut *out)?;
     writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
@@ -37,6 +38,8 @@ struct Frame {
   sails: array<vec4f,3>, trim: array<vec4f,11>,
   scope: vec4f, cable: vec4f,
   strain: vec4f, flow: array<vec4f,11>,
+  lamps: array<vec4f,6>,
+  winch: f32,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 struct Quad {
@@ -53,7 +56,10 @@ struct Model {
   @location(5) m: f32,
   @location(6) furl: f32,
 }
-fn far(f: f32) -> f32 { return 3000.0 / 2996.0 * (1.0 - 4.0 / f); }
+// Keep distant water precision while allowing close inspection on deck.
+fn nearPlane() -> f32 { return mix(4.,.12,smoothstep(.35,.95,u.close)); }
+fn clipDepth(f: f32) -> f32 { return (f-nearPlane())*(3000./(3000.-nearPlane())); }
+fn far(f: f32) -> f32 { return clipDepth(f)/f; }
 fn ship(p: vec3f) -> vec3f { return u.hull * (p - vec3f(0,0,u.lift)); }
 fn bed(q: vec2f) -> f32 { return u.lift - (u.hull[0].z*q.x + u.hull[1].z*q.y)/u.hull[2].z; }
 fn wide(x: f32) -> f32 {

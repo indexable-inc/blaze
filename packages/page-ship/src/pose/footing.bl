@@ -1,0 +1,113 @@
+//! Balance acts in ship space, independently of heading and camera scale.
+//! A walking sailor catches a roll on the next swing. A standing one can
+//! step out and back, keeping the opposite boot planted throughout.
+use crate::{body::Rig,pose::{contact::lift,ease},watch::Sailor};
+use math::{Vec2,Vec3};
+use physics::{balance::{Balance,Support},platform::Frame};
+
+#[derive(Clone,Copy,Default)]
+type Footing(balance:Balance, brace:f64, request:Vec2, catch:Step)
+
+#[derive(Clone,Copy,Default)]
+type Step(offset:Vec2, foot:usize, phase:f64, returning:bool)
+
+impl Footing {
+    fn follow(mut self, q:Sailor, motion:Frame, dt:f64, scale:f64) -> Rig {
+        let here = Vec3::from_array(q.path.at);
+        let leg = q.path.next();
+        let velocity = if let Some(next) = leg {
+            (Vec3::from_array(next.point())-here).normalized().unwrap_or(Vec3::ZERO)*q.path.speed
+        } else { Vec3::ZERO };
+        let standing = leg.is_none();
+        let h = q.body.scale()*if standing && q.slot==15 { 0.53 } else { 0.91 };
+        let point = here+Vec3::new(q.offset[0],q.offset[1],h);
+        let up = motion.support(point,velocity);
+        let half = if standing { Vec2::new(0.14,0.16) } else { Vec2::new(0.11,0.065) };
+        let plan = self.balance.step(Support(height:h,half:half,friction:0.62),up,dt);
+        self.brace += (plan.brace-self.brace)*physics::response(12.0,dt);
+        self.request = plan.step;
+        let axis = Vec3::new(plan.lean.x,plan.lean.y,1.0);
+        Rig::new(q,axis,scale)
+    }
+
+    fn landing(self, side:f64, left:Vec3) -> Vec3 {
+        let d = Vec3::new(self.request.x,self.request.y,0.0);
+        // Never cross the legs or shift the planted boot. Limit stride
+        // correction to 12 cm to leave room for the knee to bend.
+        if d.dot(left)*side < 0.0 { return Vec3::ZERO; }
+        d*(0.12/d.length().max(0.12))
+    }
+
+    fn support(mut self, mut pose:figure::Pose, rig:Rig, q:Sailor, dt:f64) {
+        let mode = q.path.next().map(|leg|leg.mode);
+        let aloft = mode.map_or((2..=12).contains(&q.slot),|m|m>=2);
+        let wheel = mode.is_none() && q.slot==0;
+        let kneeling = mode.is_none() && q.slot==15;
+        // Grip limits crouch. Feet on a rung or a footrope cannot step out.
+        pose.hip -= self.brace*if aloft || wheel { 0.045 } else { 0.10 };
+        if mode.is_some() || aloft || kneeling {
+            self.catch = Step::default();
+            return;
+        }
+        let (s,c) = math::sin_cos(q.path.facing);
+        let across = Vec3::new(-s,c,0.0);
+        if !wheel {
+            let forward = Vec3::new(c,s,0.0);
+            for foot in &mut pose.feet {
+                *foot = rig.local_axis(forward*foot.x+across*foot.y);
+            }
+        }
+        self.catch.place(mut pose,rig,across,self.request,dt);
+    }
+}
+
+/// The walker's centre leaves 42 cm clear. Give 15 cm to the ankle and
+/// keep the rest for the toe and boot radius, including the distant lens.
+fn inboard(mut pose:figure::Pose, rig:Rig, q:Sailor) {
+    let mode = q.path.next().map(|leg|leg.mode);
+    if mode.is_some_and(|m|m>=2) || mode.is_none() && !crate::deck::deck(q.path.n) { return; }
+    for boot in &mut pose.feet {
+        let at = rig.origin+rig.direction(*boot)*rig.size;
+        let x = at.x.clamp(-18.35,16.15);
+        let y = if mode==Some(1) {
+            let centre = crate::deck::node(q.path.n)[1];
+            centre+(at.y-centre).clamp(-0.27,0.27)
+        } else {
+            let side = crate::deck::rail(x).max(0.0)+0.15;
+            at.y.clamp(-side,side)
+        };
+        if x!=at.x || y!=at.y {
+            *boot = rig.local_offset(Vec3::new(x,y,at.z)-rig.origin);
+        }
+    }
+}
+
+impl Step {
+    fn place(mut self, mut pose:figure::Pose, rig:Rig, across:Vec3, request:Vec2, dt:f64) {
+        let magnitude = request.length();
+        if self.offset==Vec2::ZERO {
+            if magnitude<0.035 || dt<=0.0 { return; }
+            self.foot = if request.x*across.x+request.y*across.y>=0.0 { 0 } else { 1 };
+            self.offset = request*(0.16/magnitude.max(0.16));
+        }
+        self.phase += dt/0.24;
+        // Hold the widened stance until the support margin returns.
+        if !self.returning && self.phase>1.7 && (magnitude<0.015 || request.dot(self.offset)<0.0) {
+            self.phase = 0.0;
+            self.returning = true;
+        }
+        if self.returning && self.phase>=1.0 {
+            self = Step::default();
+            return;
+        }
+        let phase = self.phase.clamp(0.0,1.0);
+        let fraction = ease(if self.returning { 1.0-phase } else { phase });
+        let shift = self.offset*fraction;
+        let rise = lift(phase);
+        let d = Vec3::new(shift.x,shift.y,0.075*rise);
+        if let Some(foot) = pose.feet.get_mut(self.foot) {
+            *foot += rig.local_offset(d);
+        }
+        pose.hip -= 0.024*rise;
+    }
+}

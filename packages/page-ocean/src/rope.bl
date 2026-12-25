@@ -148,7 +148,7 @@ fn lineLoad(head: vec3f, direction: vec3f, span: f32, radius: f32, rung: bool) -
     let sun = sunColor()*(.38*max(dot(u.S,n),0.));
     let lit = (ambient+sun+vec3f(.21*u.flash))*vec3f(.126,.074,.038)*fibre;
     let color = tone(lit);
-    let frontDepth = max(4.,1./q.pos.w-radius*height);
+    let frontDepth = max(nearPlane(),1./q.pos.w-radius*height);
     return RopePixel(vec4f(color*alpha,alpha),far(frontDepth));
 }
 "#;
