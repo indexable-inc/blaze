@@ -16,22 +16,6 @@ fn val(p: vec2f) -> f32 {
                mix(rnd(i + vec2f(0., 1.)), rnd(i + 1.), f.x), f.y);
 }
 
-fn layers(p: vec2f, twist: mat2x2f, first: f32, decay: f32) -> f32 {
-    var layer = p;
-    var weight = first;
-    var f = 0.;
-    for (var i = 0; i < 5; i++) {
-        f += weight * val(layer);
-        layer = twist * layer + 3.7;
-        weight *= decay;
-    }
-    return f;
-}
-
-fn fbm(p: vec2f) -> f32 {
-    return layers(p, mat2x2f(1.6, 1.2, -1.2, 1.6), .5, .5);
-}
-
 fn slash(p: vec2f) -> f32 {
     let q = abs(p - vec2f(0., -.150)) - vec2f(u.A / 1.14, .79);
     return min(max(q.x, q.y), 0.) + length(max(q, vec2f(0.)));
@@ -185,17 +169,69 @@ fn tone(k: vec3f) -> vec3f {
     let p = (pixel.v * 2. - 1.) * vec2f(u.A, 1.);
     if slash(p) > .05 { discard; }
     let d = normalize(u.F + (p.x * u.Q + p.y * u.U) * u.T);
-    var k = sky(d, 1., pixel.pos.xy);
+    return vec4f(tone(sky(d, 1., pixel.pos.xy)), 1.);
+}
+
+// Linear segments at four scales. Return displacement and slope together,
+// so the core keeps its width on a slant. Every scale starts at zero.
+fn leader(h: f32, seed: f32) -> vec2f {
+    let rates = vec4f(3.7, 12., 43., 153.);
+    let step = max(0.,h)*rates;
+    let k = floor(step);
+    let key = seed+vec4f(.61,3.17,7.91,1.42);
+    let a = fract((key+k)*.1031);
+    let b = fract((key+k+1.)*.1031);
+    let l = select(fract(a*(a+33.33)*31.71),vec4f(.5),k==vec4f(0.));
+    let r = fract(b*(b+33.33)*31.71);
+    let gain = vec4f(.194,.095,.036,.014);
+    return vec2f(dot(gain,mix(l,r,fract(step))-.5), dot(gain*rates,r-l));
+}
+
+fn leaderLight(dx: f32, slope: f32, radius: f32) -> f32 {
+    let t = dx*dx/(radius*radius*(1.+slope*slope));
+    return 1./(1.+t);
+}
+
+// Final additive pass. The camera basis matches Deck.pointer, including
+// its positive-up y. Never displace the point where the channel touches.
+@fragment fn lightning(pixel: Quad) -> @location(0) vec4f {
     let bolt = u.bolt;
-    if bolt.w > 0. && d.z > 0. {
-        let x = bolt.x + (fbm(vec2f(p.y * 3.1 + bolt.z, bolt.z)) - .48) * .55
-                + (val(vec2f(p.y * 22., bolt.z * 3.)) - .5) * .035;
-        let split = max(bolt.y - p.y, 0.);
-        let branch = x + split * (fbm(vec2f(p.y * 4.3 + bolt.z * 2., 2.)) - .17);
-        let mainArc = .009 / (abs(p.x - x) + .0016);
-        let fork = .002 / (abs(p.x - branch) + .001) * smoothstep(0., .025, split);
-        k += vec3f(.70, .82, 1.) * bolt.w * (mainArc + fork) * smoothstep(0., .025, d.z);
+    if bolt.w<=0. { discard; }
+    let p = (pixel.v*2.-1.)*vec2f(u.A,1.)-bolt.xy;
+    if abs(p.x)>.67 || p.y< -.14 { discard; }
+    let unit = 2./max(1.,u.view.y);
+    let seed = 71.*rnd(floor(bolt.xy*200.)+bolt.z);
+    let lean = .23*(rnd(vec2f(seed,9.))-.5);
+    let h = max(p.y,0.);
+    let stem = leader(h,seed)+lean*vec2f(h,1.);
+    let dx = p.x-stem.x;
+    let width = max(.0025,unit*.82);
+    let main = leaderLight(dx,stem.y,width)*(1.-smoothstep(0.,width,-p.y));
+    // One steady, faint marker for reduced motion. No pulse or flare.
+    if bolt.z<=0. { return vec4f(vec3f(.18,.23,.32)*main*bolt.w,0.); }
+    let glow = leaderLight(dx,stem.y,.016)*(1.-smoothstep(0.,.02,-p.y));
+    var twigs = 0.;
+    for(var i=0; i<6; i++) {
+        let j = f32(i);
+        let u0 = rnd(vec2f(seed+2.,j));
+        let join = (.16+.138*j+.076*u0)*(1.-bolt.y);
+        let lengthY = min(.13+.29*u0,join*.89);
+        let down = join-p.y;
+        if down<0. || down>lengthY { continue; }
+        let root = leader(join,seed).x+lean*join;
+        let slope = select(-1.,1.,i%2==0)*(.43+.56*rnd(vec2f(seed,j+7.)));
+        let d = p.x-root-down*slope;
+        if abs(d)>.16 { continue; }
+        let curve = leader(2.*down,seed+13.71+7.53*j);
+        let fade = 1.-smoothstep(.18,1.,down/lengthY);
+        twigs += fade*leaderLight(d-.46*curve.x,slope+.92*curve.y,.57*width);
     }
-    return vec4f(tone(k), 1.);
+    // A short-lived ionized core and a wider, slower-decaying corona.
+    // Geometry is frozen across the discharge, including during a pause.
+    let hot = bolt.w*bolt.w;
+    let touch = exp(-dot(p,p)/.004);
+    let core = vec3f(1.55,1.73,1.95)*(main+.48*twigs)*bolt.w;
+    let aura = vec3f(.38,.56,1.)*(glow*.41+touch*.86)*hot;
+    return vec4f(core+aura,0.);
 }
 "#;

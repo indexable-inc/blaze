@@ -151,6 +151,7 @@ mod voyage;
 mod mooring;
 mod anchor;
 mod deck;
+mod lightning;
 mod watch;
 pub use storm::{render,frame,Surface};
 pub use voyage::Voyage;
@@ -224,7 +225,7 @@ fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
     assert_eq!(out.matches(r#"["draw","disp""#).count(),3);
     out.clear();
     wgsl(mut out).unwrap();
-    for name in ["full","flatScreen","water","front","lookShip","lookMan","spectrum","probe"] {
+    for name in ["full","flatScreen","water","front","lookShip","lookMan","spectrum","probe","lightning"] {
         assert!(out.contains(&std::format!("fn {name}(")));
     }
 }
