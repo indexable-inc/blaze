@@ -346,6 +346,17 @@ async function start() {
     });
   });
   const choices = [...document.querySelectorAll('[data-set]')];
+  function choose(node,key) {
+    if (key !== undefined) input(key);
+    const options = node.dataset.set.split(' ');
+    const value = w.choice(choices.indexOf(node),options.length,+(key !== undefined),+node.hasAttribute('data-bidirectional'));
+    if (value < 0) return false;
+    gesture(5,node);
+    node.dataset.choice = value;
+    node.textContent = options[value];
+    send(node.dataset.control,value);
+    return true;
+  }
   const dialog = pick('[data-close]');
   const links = [...document.querySelectorAll('[data-route] a[data-control]')];
   const coarse = matchMedia('(pointer: coarse)');
@@ -381,15 +392,8 @@ async function start() {
       return navigate(node.dataset.control,true);
     }
     if (node.matches('a[data-control]')) e.preventDefault();
-    let value = node.dataset.value ?? 0;
-    if (node.dataset.set) {
-      gesture(5,node);
-      const options = node.dataset.set.split(' ');
-      value = w.choice(choices.indexOf(node),options.length);
-      node.dataset.choice = value;
-      node.textContent = options[value];
-    }
-    send(node.dataset.control,value);
+    if (node.dataset.set) return choose(node);
+    send(node.dataset.control,node.dataset.value ?? 0);
   });
   document.addEventListener('submit',e => {
     e.preventDefault();
@@ -424,7 +428,9 @@ async function start() {
       if (!key) return;
       e.preventDefault();
       adjust(node,+node.getAttribute('aria-valuenow'),0,0,key);
-    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button],[data-set]')) {
+    } else if (node.dataset.set) {
+      if (choose(node,e.key)) e.preventDefault();
+    } else if (['Enter',' '].includes(e.key) && node.matches('[role=radio],[role=switch],[role=button]')) {
       e.preventDefault();
       if (node instanceof SVGElement) node.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
       else node.click();

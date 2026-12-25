@@ -20,8 +20,11 @@ pub extern "C" fn adjust(min: f64, max: f64, step: f64, dial: u32, start: f64, d
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn choice(index: usize, count: u32) -> u32 {
-    browser(|s| s.choices.advance(index, count))
+pub extern "C" fn choice(index: usize, count: u32, keyboard: u32, bidirectional: u32) -> i32 {
+    browser(|s| {
+        let key = if keyboard == 0 { None } else { Some(core::str::from_utf8(&s.search[..s.size]).unwrap_or("")) };
+        s.choices.advance(index, count, key, bidirectional != 0).map_or(-1, |value| value as i32)
+    })
 }
 
 #[unsafe(no_mangle)]
