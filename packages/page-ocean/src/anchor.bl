@@ -219,3 +219,21 @@ fn placeAnchor(i: u32) -> Model {
 @vertex fn downAnchor(@builtin(vertex_index) i: u32) -> Model { return projectModel(placeAnchor(i),true,true); }
 @vertex fn darkAnchor(@builtin(vertex_index) i: u32) -> Model { return castModel(placeAnchor(i)); }
 "#;
+
+#[test]
+fn the_stowed_chain_matches_both_ends_of_the_original_strop() {
+    let hull = page_ship::hull();
+    // The strop starts at vertex 66906. Each facet has a triangle pair
+    // whose first and third vertices lie on opposite ends of the cylinder.
+    for (offset, end) in [(0usize, CATHEAD), (2, STOW)] {
+        for (axis, coordinate) in end.into_iter().enumerate() {
+            let mut sum = 0.0;
+            for side in 0..5 {
+                let vertex = 66906 + side * 6 + offset;
+                let at = (vertex * 14 + axis) * 4;
+                sum += f32::from_le_bytes(hull[at..at + 4].try_into().unwrap()) as f64;
+            }
+            assert!((sum / 5.0 - coordinate).abs() < 0.0001);
+        }
+    }
+}
