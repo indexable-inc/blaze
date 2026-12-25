@@ -8,6 +8,54 @@ fn step(s: &mut Lessons, id: u32, n: u32) -> String {
 }
 
 #[test]
+fn lesson_events_follow_the_operation_that_actually_happened() {
+    let mut s = Lessons::default();
+    for id in [100, 109, 112, 115, 118, 122, 123, 124, 125, 127, 128, 130, 131] {
+        step(&mut s, id, 1);
+        assert_eq!(next_effect(mut s), None);
+    }
+    for (id, kind, level, size) in [
+        (101,5,0.5,1.0), (105,5,0.5,1.4), (114,4,0.2,0.7),
+        (112,3,0.6,0.9), (115,5,0.5,0.8), (106,5,0.5,1.4), (113,5,0.5,0.8),
+        (110,5,0.5,1.4), (117,5,0.4,1.2), (129,5,0.4,1.2),
+    ] {
+        step(&mut s, id, 1);
+        assert_eq!(next_effect(mut s), Some((kind, level, size, 0.0, 0.0)));
+        assert_eq!(next_effect(mut s), None);
+    }
+    for id in [119,120,121,126] {
+        step(&mut s, id, 0);
+        assert_eq!(next_effect(mut s), Some((3, 0.4, 0.8, 0.0, 0.0)));
+        step(&mut s, id, 0);
+        assert_eq!(next_effect(mut s), Some((5, 0.4, 1.2, 0.0, 0.0)));
+    }
+    let mut html = String::new();
+    for query in ["", "code", "code.item(\"total\").users()"] {
+        s.ask(mut html, query).unwrap();
+        assert_eq!(next_effect(mut s), None);
+    }
+    for query in ["code.item(\"unknown\")", "packages.where(.missing)"] {
+        s.ask(mut html, query).unwrap();
+        assert_eq!(next_effect(mut s), Some((3, 0.5, 0.7, 0.0, 0.0)));
+    }
+}
+
+#[test]
+fn an_upgrade_marks_every_third_removed_token_in_order() {
+    let mut s = Lessons::default();
+    for removed in [7, 18, 6] {
+        step(mut s, 116, 0);
+        assert_eq!(s.effects.removed, removed);
+        assert_eq!(next_effect(mut s), Some((5, 0.7, 1.4, 0.0, 0.0)));
+        for i in (0..removed).step_by(3) {
+            let side = (i * 37 % 60) as f64 - 30.0;
+            assert_eq!(next_effect(mut s), Some((6, 0.3, 0.8 + (i%5) as f64 * 0.15, side/40.0, 0.5 + i as f64 * 0.012)));
+        }
+        assert_eq!(next_effect(mut s), None);
+    }
+}
+
+#[test]
 fn promises_report_the_first_defined_counterexample() {
     let mut s = Lessons::default();
     for sign in 0..4 {
