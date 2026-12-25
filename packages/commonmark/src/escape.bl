@@ -211,7 +211,17 @@ impl Quotes {
     }
 }
 
-fn escape<W: StrWrite>(mut w: W, s: &str, table: &Escapes) -> Result<(), W::Error> {
+#[inline]
+fn escape<W: StrWrite>(w: W, s: &str, table: &Escapes) -> Result<(), W::Error> {
+    if s.len() < 16 {
+        return finish(w, s, table, 0, 0);
+    }
+    escape_chunks(w, s, table)
+}
+
+// Short text events should never set up the vector constants or save the chunk loop's registers.
+#[inline(never)]
+fn escape_chunks<W: StrWrite>(mut w: W, s: &str, table: &Escapes) -> Result<(), W::Error> {
     let mut mark = 0;
     // A chunk can split a UTF-8 character. Only ASCII matches delimit slices.
     let mut rest = s.as_bytes();
@@ -227,10 +237,15 @@ fn escape<W: StrWrite>(mut w: W, s: &str, table: &Escapes) -> Result<(), W::Erro
         }
         rest = tail;
     }
-    for (lane, &byte) in rest.iter().enumerate() {
-        let code = table.codes[usize::from(byte)];
+    finish(w, s, table, s.len() - rest.len(), mark)
+}
+
+// `from` is a byte offset and may split a character. `mark` is the first unwritten character.
+#[inline]
+fn finish<W: StrWrite>(mut w: W, s: &str, table: &Escapes, from: usize, mut mark: usize) -> Result<(), W::Error> {
+    for at in from..s.len() {
+        let code = table.codes[usize::from(s.as_bytes()[at])];
         if code != 0 {
-            let at = s.len() - rest.len() + lane;
             write_escape(&mut w, &s[mark..at], code)?;
             mark = at + 1;
         }
@@ -247,6 +262,40 @@ fn write_escape<W: StrWrite>(w: &mut W, prefix: &str, code: u8) -> Result<(), W:
 #[cfg(test)]
 mod test {
     pub use super::{escape_href, escape_html, escape_html_body_text};
+
+    #[test]
+    fn escaping_across_the_chunk_boundary_preserves_each_write_and_stops_at_errors() {
+        struct Sink<'a> {
+            expected: &'a [&'a str],
+            calls: usize,
+            fail: usize,
+        }
+        impl super::StrWrite for Sink<'_> {
+            type Error = usize;
+
+            fn write_str(&mut self, s: &str) -> Result<(), usize> {
+                let i = self.calls;
+                assert_eq!(s, self.expected[i]);
+                self.calls += 1;
+                if i == self.fail { Err(i) } else { Ok(()) }
+            }
+
+            fn write_fmt(&mut self, _: super::Arguments) -> Result<(), usize> {
+                panic!("unexpected formatted write")
+            }
+        }
+        for len in [15, 16, 17, 31, 32, 33] {
+            let prefix = "x".repeat(len - 2);
+            let input = format!("{prefix}<&");
+            let expected = [prefix.as_str(), "&lt;", "", "&amp;", ""];
+            for fail in 0..=expected.len() {
+                let mut sink = Sink { expected: &expected, calls: 0, fail };
+                let got = escape_html(&mut sink, &input);
+                assert_eq!(got, if fail == expected.len() { Ok(()) } else { Err(fail) });
+                assert_eq!(sink.calls, (fail + 1).min(expected.len()));
+            }
+        }
+    }
 
     #[test]
     fn html_escapes_match_the_scalar_definition_at_every_lane_and_tail() {
