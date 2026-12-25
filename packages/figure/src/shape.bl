@@ -211,7 +211,7 @@ impl<F:FnMut(Part)> Model<F> {
             for (offset,arch,length,r,curl) in digits {
                 let base = bend+span*offset+fingers*arch;
                 let tip = base+fingers*length+normal*curl+span*(offset*0.14);
-                self.limb(base,tip,r,r*0.78,skin,normal*(-1.0),1.0,Material::Finger);
+                self.limb(base,tip,r,r*0.78,skin,normal,1.0,Material::Finger);
             }
             return;
         }
@@ -224,7 +224,7 @@ impl<F:FnMut(Part)> Model<F> {
             let base = bend+span*(index*0.021);
             let base = base+fingers*0.020-span*(side*0.010);
             let tip = base+normal*length-span*(side*0.011);
-            self.limb(base,tip,0.012,0.010,skin,fingers,1.0,Material::Finger);
+            self.limb(base,tip,0.012,0.010,skin,fingers*(-1.0),1.0,Material::Finger);
         }
     }
 
@@ -432,7 +432,7 @@ fn relaxed_palms_bridge_the_wrist_and_follow_the_knuckle_arch() {
         for k in 0..4 {
             let digit = *model.get(count-14+10*i+k).unwrap();
             assert_eq!(digit.kind,Material::Finger);
-            assert!(digit.s<digit.r && digit.side.dot(palm.side)>0.0);
+            assert!(digit.s<digit.r && digit.side.dot(palm.side)<0.0);
             extent[k] = forward.dot(digit.b-palm.a);
         }
         assert!(extent[1]>extent[0] && extent[1]>extent[2]);
