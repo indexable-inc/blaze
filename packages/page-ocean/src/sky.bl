@@ -38,50 +38,55 @@ fn slash(p: vec2f) -> f32 {
 }
 
 fn sunColor() -> vec3f {
-    return vec3f(3.8, 2.34, 1.25) * mix(1., .52, u.gale);
+    return vec3f(3.55, 3.42, 3.18) * mix(1., .33, u.gale * u.gale);
 }
 
+// Shared by the sea haze, metallic reflections and the skyline.
 fn edge(d: vec2f) -> vec3f {
     let facing = saturate(dot(d, normalize(u.S.xy)) * inverseSqrt(max(dot(d, d), 1e-6)));
-    let beam = pow(facing, 22.);
-    return mix(vec3f(.24, .34, .45), vec3f(1.30, .58, .198), beam) * mix(1., .44, u.gale);
+    let haze = mix(vec3f(.68, .92, 1.21), vec3f(1.35, 1.52, 1.67), pow(facing, 6.));
+    return haze * mix(1., .29, u.gale * u.gale);
 }
 
 fn sky(d: vec3f, fine: f32) -> vec3f {
     let e = max(d.z, 0.);
     let s = saturate(dot(d, u.S));
-    let light = normalize(u.S.xy);
-    let side = dot(d.xy, vec2f(light.y, -light.x));
-    let vicinity = pow(s, 32.);
-    let glare = pow(s, 210.);
-    var horizon = mix(edge(d.xy), vec3f(.045, .10, .195), min(sqrt(e) * 1.35, 1.));
-    horizon += vec3f(1.3, .65, .25) * (vicinity * .32 + glare * .44);
+    let storm = smoothstep(.54, 1., u.gale);
+    let haze = exp(-e * 6.4);
+    let blue = mix(vec3f(.052, .305, .77), vec3f(.045, .095, .19), storm);
+    var air = mix(blue, edge(d.xy), haze);
+    let forward = pow(s, 22.);
+    air += vec3f(.78, .85, .92) * forward * (1. - .83 * storm);
 
-    // Compare the cloud surface with three layers closer to the sun.
-    // The difference picks out gaps and illuminates their windward rims.
-    let p = d.xy * (2.6 / (e + .19)) + u.time * vec2f(.012, -.020);
-    let twist = mat2x2f(1.9, 1.4, -1.4, 1.9);
-    let f = layers(p, twist, .45, .54);
-    let l = p + light * .23;
-    let m = twist * l + 3.7;
-    let front = .45 * val(l) + .24 * val(m) + .13 * val(twist * m + 3.7) + .075;
-    let cover = smoothstep(.36 - .10 * u.gale, .58 - .10 * u.gale, f + .11 * smoothstep(.04, .27, e) - .13 * glare);
-    let lit = saturate(.28 + (f - front) * 3.1);
-    let rim = cover * (1. - cover);
-    var shade = mix(vec3f(.014, .025, .047), vec3f(.19, .26, .34), lit * lit);
-    shade += vec3f(1.35, .65, .23) * (.075 + .925 * vicinity) * (.68 * lit * lit + 3.1 * rim);
-    let veil = cover * smoothstep(.012, .086, e);
-    var k = mix(horizon, shade, veil);
+    // A high, wind-stretched veil drifts behind lower banks of cumulus.
+    // The two layers meet different points along the same viewing ray.
+    let wind = vec2f(.012, -.020) * u.time;
+    let high = d.xy * vec2f(1.9, 5.6) / (e + .23) + wind * .46;
+    let veil = .7 * val(high) + .3 * val(high * 2.7);
+    let frost = smoothstep(.47, .79, veil) * smoothstep(.03, .42, e);
+    air = mix(air, vec3f(1.25, 1.46, 1.68), frost * .18 * (1. - storm));
 
-    // Water adds the direct specular reflection itself. Only the visible
-    // sky includes the solar disc, so the reflection is counted once.
-    let ray = side / max(u.S.z - e, .03);
-    let streak = val(vec2f(ray * 2.4, u.time * .04)) * .73 + val(vec2f(ray * 8., u.time * .05)) * .27;
-    k += vec3f(1., .67, .30) * streak * vicinity * (1. - smoothstep(.015, .14, e)) * .44;
-    k += vec3f(1.35, .84, .38) * (glare * glare * .64 + 1.3 * pow(s, 2200.)) * (1. - .92 * veil);
-    let disc = smoothstep(.99984, .99997, s);
-    k += vec3f(2., 1.55, .97) * disc * 4.5 * fine * (1. - .97 * veil);
-    return k + vec3f(.55, .68, .95) * u.flash * (.20 + veil * .9) * (.35 + .65 * f);
+    let p = d.xy * (2.35 / (e + .16)) + wind;
+    let twist = mat2x2f(1.76, 1.32, -1.32, 1.76);
+    let f = layers(p, twist, .5, .5);
+    let dense = f + .18 * storm;
+    let cover = smoothstep(.47, .64, dense) * smoothstep(.008, .14, e);
+
+    // Sample towards the light to estimate how much of the bank lies
+    // between this point and the sun. Thin edges transmit more light.
+    let l = p + normalize(u.S.xy) * .27;
+    let shadow = .5 * val(l) + .25 * val(twist * l + 3.7) + .115;
+    let light = saturate(.52 + 2.45 * (f - shadow) - .82 * (dense - .55));
+    let bottom = mix(vec3f(.23, .34, .47), vec3f(.048, .080, .133), storm);
+    let top = mix(vec3f(2.75, 2.81, 2.77), vec3f(.49, .58, .69), storm);
+    let bank = mix(bottom, top, mix(light * light, .82, .65 * (1. - cover)));
+    var k = mix(air, bank, cover);
+
+    // Water adds its own direct reflection. Keep the disc out of the map.
+    let glare = 1. - .98 * cover;
+    k += vec3f(1.43, 1.37, 1.24) * pow(s, 315.) * glare;
+    k += sunColor() * smoothstep(.99996, .99999, s) * 4.5 * fine * glare;
+    return k + vec3f(.55, .68, .95) * u.flash * (.20 + cover * .9) * (.35 + .65 * f);
 }
 
 fn tone(k: vec3f) -> vec3f {

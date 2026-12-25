@@ -124,7 +124,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let columns = axes.transpose();
     let [a,b,c] = columns.rows;
     let body = [a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2]];
-    let sun = unit(0.36,0.92,0.15);
+    let sun = unit(0.96,-0.24,0.74);
     let a = unit(-sun[1],sun[0],0.0);
     let b = cross(sun,a);
     let light = [a[0],b[0],-sun[0],a[1],b[1],-sun[1],a[2],b[2],-sun[2]];
