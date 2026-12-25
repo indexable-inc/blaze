@@ -534,6 +534,7 @@ impl Step {
 // A shirt spans 2 * 0.208 m at unit scale and up to 1.145 times that
 // across this watch. Leave extra room where the route permits it.
 const CORE:f64 = 0.49;
+const ALOFT_ROOM:f64 = 0.68;
 
 #[derive(Clone,Copy,Default)]
 type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool, old:Option<deck::Point>, reach:f64, limit:f64)
@@ -656,7 +657,7 @@ impl Footing {
 
     fn separate(mut self, mut other:Footing) -> bool {
         if !self.moving && !other.moving { return false; }
-        let d = self.correction(other,if self.aloft || other.aloft { 0.68 } else { 0.62 });
+        let d = self.correction(other,if self.aloft || other.aloft { ALOFT_ROOM } else { 0.62 });
         if d.dot(d)<1e-10 { return false; }
         // Share the correction. A hand on a narrow stair has priority.
         if !other.moving || other.stair && !self.stair && self.moving { return self.shift(d); }
@@ -667,6 +668,10 @@ impl Footing {
     fn held(self) -> Self {
         let Some(at) = self.old else { return self; };
         Self { at,offset:[0.0;2],moving:false,..self }
+    }
+
+    fn clears(self, others:&[Option<Footing>], index:usize) -> bool {
+        others.iter().enumerate().all(|(i,o)| i==index || o.is_none_or(|p|self.sweep(p,CORE).is_none()))
     }
 
     // Use the same tangent slide and speed bound as a stationary body.
@@ -819,25 +824,42 @@ impl Watch {
             for i in 0..40 {
                 if waiting & (1<<i)==0 { continue; }
                 let Some(old) = previous[i] else { continue; };
-                let Some(hand) = self.hands.get(i) else { continue; };
+                let Some(hand) = self.hands.get_mut(i) else { continue; };
                 let Some(held) = visible[i] else { continue; };
                 let limit = held.limit;
-                let mut foot = Footing::new(*hand,Some(old.point()),limit);
-                if !foot.moving { continue; }
+                let trial = Footing::new(*hand,Some(old.point()),limit);
+                if !trial.moving { continue; }
                 // On a tread only cross-beam room is available. On a
                 // ratline pass along the rope, never out over the sea.
-                let (s,c) = if foot.aloft { (1.0,0.0) }
-                    else if foot.stair { (0.0,1.0) }
+                let (s,c) = if trial.aloft { (1.0,0.0) }
+                    else if trial.stair { (0.0,1.0) }
                     else { math::sin_cos(hand.path.target) };
                 for side in [0.0,-limit,limit] {
+                    let mut foot = trial;
                     foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
                     foot.bound();
                     if foot.distance()>limit+1e-6 || foot.blocked(lines) { continue; }
-                    if visible.iter().enumerate().all(|(j,o)| j==i || o.is_none_or(|p|foot.sweep(p,CORE).is_none())) {
+                    if foot.clears(&visible,i) {
                         if let Some(slot) = visible.get_mut(i) { *slot = Some(foot); }
                         waiting &= !(1<<i);
                         break;
                     }
+                }
+                // The sweep uses the closer height for the entire step.
+                // If the next height would put the start inside a cap,
+                // move along the current rung before changing height.
+                if waiting & (1<<i)==0 || !trial.aloft || trial.at[2]==old.at[2]
+                    || hand.course.is_some() || old.course.is_some() || deck::deck(old.n) { continue; }
+                let mut rung = Footing { at:old.at,offset:old.offset,..trial };
+                for (j,other) in visible.iter().enumerate() {
+                    let Some(o) = *other else { continue; };
+                    if j==i || !o.aloft || trial.sweep(o,CORE).is_none() { continue; }
+                    rung.shift(trial.correction(o,ALOFT_ROOM));
+                }
+                if rung.offset!=old.offset && rung.distance()<=limit+1e-6 && rung.clears(&visible,i) {
+                    old.wait(mut *hand);
+                    if let Some(slot) = visible.get_mut(i) { *slot = Some(rung); }
+                    waiting &= !(1<<i);
                 }
             }
         }

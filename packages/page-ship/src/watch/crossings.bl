@@ -50,7 +50,6 @@ test the_mast_platform_passes_above_the_pumps_and_around_the_lookout {
     lookout.slot = 1;
     lookout.path.n = 352;
     lookout.path.at = deck::node(352);
-    let post = place(lookout).unwrap();
     let mut beside = crossing;
     beside.path.at = lookout.path.at;
     beside.offset = [-0.6,0.0];
@@ -59,6 +58,11 @@ test the_mast_platform_passes_above_the_pumps_and_around_the_lookout {
     let support = Footing::new(beside,Some(p.to_array()),0.1);
     assert_eq!(support.offset,beside.offset);
 
+    pass_lookout(crossing,lookout);
+}
+
+fn pass_lookout(crossing:Sailor,lookout:Sailor) {
+    let post = place(lookout).unwrap();
     for hz in [24,30,60] {
         let dt = 1.0/hz as f64;
         let mut crew = Watch::default();
@@ -82,6 +86,25 @@ test the_mast_platform_passes_above_the_pumps_and_around_the_lookout {
         }
         assert_eq!(crew.hands[0].path.n,lookout.path.n,"{hz} Hz");
     }
+}
+
+test a_climber_moves_along_the_rung_before_descending_past_a_lookout {
+    let mut lookout = Sailor::default();
+    lookout.slot = 1;
+    lookout.path.n = 352;
+    lookout.path.at = deck::node(352);
+    let post = place(lookout).unwrap();
+    let mut climber = Sailor::default();
+    climber.slot = FREE;
+    climber.path.n = 364;
+    // The climber's boots just clear the upper cap of the lookout.
+    // Taking another rung straight down would overlap that cap.
+    let top = Vec3::from_array(deck::node(climber.path.n));
+    climber.path.at = (post+(top-post)*(1.559/(top.z-post.z))).to_array();
+    climber.offset = [-0.159,-0.015];
+    climber.path.push(deck::Leg(n:318,mode:0,spot:None)).unwrap();
+    climber.path.push(deck::Leg(n:352,mode:2,spot:None)).unwrap();
+    pass_lookout(climber,lookout);
 }
 
 #[test]
