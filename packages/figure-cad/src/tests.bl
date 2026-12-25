@@ -1,0 +1,82 @@
+use crate::*;
+
+fn snapshot(world: &mut ecs::World<'_>, actor: ecs::Entity) -> (figure::Color, figure::Attachments, Gear) {
+    let mut shirt = None;
+    let mut fitted = None;
+    outfits(mut world, |id, part| {
+        if id == actor && matches!(part.kind, figure::Material::Shirt(_)) { shirt = Some(part.color); }
+    }, |id, joints, kit| {
+        if id == actor { fitted = Some((joints, kit.unwrap())); }
+    }).unwrap();
+    let (joints, kit) = fitted.unwrap();
+    (shirt.unwrap(), joints, kit)
+}
+
+#[test]
+fn outfit_follows_the_pose_and_survives_a_change_of_shirt() {
+    let a = own::testing::heap().alloc();
+    with alloc = a {
+        let mut world = ecs::World::new().unwrap();
+        let mut graph = cad_field::Graph::new(cad_field::GraphOpts { alloc: a, .. });
+        let body = figure::Body { height: 1.85, ..figure::Body::default() };
+        let kit = gear(&mut graph, body).unwrap();
+        let actor = world.spawn_bundle((body, figure::Clothing::default(), figure::Pose::default(), kit)).unwrap();
+        let (old, standing, _) = snapshot(&mut world, actor);
+        let mut pose = figure::Pose::default();
+        pose.lean = 0.15;
+        pose.hands[1].x = 3.0;
+        pose.tangent[1] = math::Vec3::new(0.0, 1.0, 0.0);
+        world.set(actor, pose).unwrap();
+        let (_, joints, worn) = snapshot(&mut world, actor);
+        assert_ne!(standing.head, joints.head);
+        assert_ne!(standing.hands[1], joints.hands[1]);
+        assert!(joints.hands[1].x < 2.0);
+        assert_eq!(kit.cap.solid, worn.cap.solid);
+        assert_eq!(kit.mallet.solid, worn.mallet.solid);
+
+        let blue = [0.07, 0.12, 0.65];
+        world.get_mut::<figure::Clothing>(actor).unwrap().unwrap().shirt = blue;
+        assert_ne!(old, blue);
+        assert_eq!(snapshot(&mut world, actor), (blue, joints, worn));
+        assert_eq!(world.get::<figure::Pose>(actor).unwrap(), Some(&pose));
+
+        let assembly = cad::assemble(&mut graph, &[worn.cap, worn.mallet]).unwrap();
+        let tape = cad_field::compile(&graph, assembly.id(), cad_field::CompileOpts { alloc: a, .. }).unwrap();
+        let mut scratch = cad_field::Scratch::new(a);
+        let mut field = |p| cad_field::eval_point(&tape, p, &mut scratch).unwrap();
+        let up = (joints.head - joints.neck).normalized().unwrap();
+        assert!(field(joints.head) > 0.0);
+        assert!(field(joints.head + up * (body.head_radius() + 0.0015)) < 0.0);
+        assert!(field(joints.head - up * (body.head_radius() + 0.0015)) > 0.0);
+        assert!(field(joints.hands[1]) < 0.0);
+        assert!(field(joints.hands[1] + pose.tangent[1] * 0.16) < 0.0);
+        world.free();
+    }
+}
+
+#[test]
+fn two_sizes_share_a_tool_and_have_distinct_caps() {
+    let a = own::testing::heap().alloc();
+    with alloc = a {
+        let mut graph = cad_field::Graph::new(cad_field::GraphOpts { alloc: a, .. });
+        let mut world = ecs::World::new().unwrap();
+        let small = figure::Body { height: 1.45, ..figure::Body::default() };
+        let large = figure::Body { height: 1.90, ..figure::Body::default() };
+        let shirt = figure::Clothing::default();
+        let pose = figure::Pose::default();
+        let first = world.spawn_bundle((small, shirt, pose, gear(&mut graph, small).unwrap())).unwrap();
+        let second = world.spawn_bundle((large, shirt, pose, gear(&mut graph, large).unwrap())).unwrap();
+        let _unequipped = world.spawn_bundle((small, shirt, pose)).unwrap();
+        let (_, lower, left) = snapshot(&mut world, first);
+        let (_, upper, right) = snapshot(&mut world, second);
+        assert!(lower.head.z < upper.head.z);
+        assert!(graph.aabb(left.cap.solid.id()).hi.x < graph.aabb(right.cap.solid.id()).hi.x);
+        assert_eq!(left.mallet.solid, right.mallet.solid);
+        assert_ne!(left.mallet.placement, right.mallet.placement);
+        assert!(left.fit(figure::Attachments::default(), math::Vec3::ZERO).is_none());
+        let mut count = 0;
+        outfits(&mut world, |_, _| {}, |_, _, _| count += 1).unwrap();
+        assert_eq!(count, 2);
+        world.free();
+    }
+}

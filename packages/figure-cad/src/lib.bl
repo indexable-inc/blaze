@@ -1,0 +1,64 @@
+//! Fit a hollow cap and a mallet to the head and right hand of a posed figure.
+//!
+//! Spawn `(body, clothes, pose, gear(mut graph, body)?)` together in an ECS world.
+//! Edit the clothing or pose component, then call `outfits` to draw the updated figure.
+//! Rebuild the gear when resizing the body. Each CAD solid belongs to its source graph.
+#![no_std]
+#![forbid(unsafe_code)]
+#![blaze::limit(io)]
+
+/// Local Z runs from the cap opening to its crown and along the grip of the mallet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub type Gear(cap: cad::Part, mallet: cad::Part)
+
+/// Size the opening to the bare head. The mallet has fixed dimensions.
+pub fn gear(g: &mut cad_field::Graph<'_>, body: figure::Body) -> Result<Gear, cad::ModelError> {
+    let radius = units::Length::m(body.head_radius());
+    let wall = units::Length::mm(3.0);
+    let crown = g.sphere(cad_field::SphereOpts { radius: radius + wall, .. })?;
+    let shell = g.shell(crown, cad_field::ShellOpts { thickness: wall, .. })?;
+    let bottom = g.half_space(cad_field::HalfSpaceOpts { .. })?;
+    let dome = g.difference(shell, bottom)?;
+    let cap = cad::Part::new(mut g, cad::PartOpts { name: "Cap", solid: dome })?;
+
+    let handle = g.cylinder(cad_field::CylinderOpts {
+        radius: units::Length::mm(14.0), height: units::Length::mm(280.0), ..
+    })?;
+    let head = g.cuboid(cad_field::BoxOpts {
+        size: [units::Length::mm(130.0), units::Length::mm(52.0), units::Length::mm(60.0)],
+        round: units::Length::mm(5.0), ..
+    })?;
+    let joint = cad_field::Placement::shift(units::Length::ZERO, units::Length::ZERO, units::Length::mm(150.0));
+    let top = g.place(head, joint)?;
+    let tool = g.union(handle, top)?;
+    let mallet = cad::Part::new(mut g, cad::PartOpts { name: "Mallet", solid: tool })?;
+    Ok(Gear(cap: cap.weaken(), mallet: mallet.weaken()))
+}
+
+impl Gear {
+    /// Follow the solved palm, even when the requested reach was impossible.
+    /// A free hand holds the mallet upright. Invalid CAD frames give no fit.
+    pub fn fit(self, joints: figure::Attachments, grip: math::Vec3) -> Gear? {
+        let axis = if grip == math::Vec3::ZERO { math::Vec3::new(0.0, 0.0, 1.0) } else { grip };
+        let head = cad_field::Placement::along(joints.head - joints.neck, joints.head)?;
+        let hand = cad_field::Placement::along(axis, joints.hands[1])?;
+        Some(Gear(cap: self.cap.moved_to(head), mallet: self.mallet.moved_to(hand)))
+    }
+}
+
+/// Stream the body and its accessories from one pose evaluation per equipped entity.
+pub fn outfits(
+    world: &mut ecs::World<'_>,
+    move mut draw: impl FnMut(ecs::Entity, figure::Part),
+    move mut equip: impl FnMut(ecs::Entity, figure::Attachments, Gear?),
+) -> Result<(), ecs::EcsError> {
+    world.each_with_entity::<(&figure::Body, &figure::Clothing, &figure::Pose, &Gear)>(
+        |id, (body, clothes, pose, kit)| {
+            let joints = figure::parts(*body, *clothes, *pose, true, |part| draw(id, part));
+            equip(id, joints, kit.fit(joints, pose.tangent[1]));
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests;

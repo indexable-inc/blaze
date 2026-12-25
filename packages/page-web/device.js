@@ -1,5 +1,14 @@
 // All WebGPU surfaces in a document share a device, including concurrent first paints.
 let current;
+export function unavailable(canvas,error) {
+  console.warn('WebGPU surface unavailable.',error);
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.setAttribute('role','status');
+  note.textContent = canvas.getAttribute('aria-label') + ' — This demo needs hardware WebGPU.';
+  canvas.replaceWith(note);
+}
+
 export function device() {
   if (!current) {
     const request = (async () => {

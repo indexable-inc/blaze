@@ -95,6 +95,7 @@ pub const fn u64_from_usize(value: usize) -> u64 {
 
 pub mod abi;
 pub mod compute;
+pub mod coverage;
 pub mod cpu;
 pub mod diff;
 pub mod emit;
